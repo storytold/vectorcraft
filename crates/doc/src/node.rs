@@ -43,7 +43,7 @@ pub use ops::{Clipped, clipping_path_in, flattens, keeps_gradient_fit, split_cli
 pub(crate) use ops::{held_guides, map_held, strip_held};
 use wire::NodeWire;
 pub(crate) use wire::counted_list;
-pub use wire::{MAX_READ_NODES, with_node_budget};
+pub use wire::{MAX_READ_NODES, node_budget_exceeded, with_node_budget};
 
 fn yes() -> bool {
     true

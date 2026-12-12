@@ -296,7 +296,7 @@ fn a_clipping_path_that_clips_by_nothing_hides_the_members() {
     let mask = rect(&mut s, 300.0, 300.0, 300.0, 100.0, green());
     let g = clip(&mut s, &[m1, m2, mask]);
     s.edit("empty clipping path", |d, _| {
-        let mut empty = vectorcraft_doc::Node::group(d.alloc_id(), vec![]);
+        let mut empty = vectorcraft_doc::Node::group(mask, vec![]);
         empty.set_clipping_path(true);
         let group = d.node_mut(g).unwrap();
         let at = group.clipping_path_index().unwrap();
@@ -305,6 +305,10 @@ fn a_clipping_path_that_clips_by_nothing_hides_the_members() {
         Ok(())
     })
     .unwrap();
+    let group = s.doc().unwrap().doc.node(g).unwrap();
+    assert!(group.clips(), "the fixture must keep its empty clipping path");
+    assert_eq!(group.clipping_path().unwrap().id, mask);
+    assert!(group.clipping_path().unwrap().geometric_bounds().is_none());
     select(&mut s, &[a, b, g]);
     let e = s.execute("object.pathfinder.intersect", &json!({})).unwrap_err().to_string();
     assert!(e.contains("empty result"), "not the squares' overlap: {e}");

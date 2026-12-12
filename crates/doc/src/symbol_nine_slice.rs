@@ -669,7 +669,8 @@ impl NineSliceMap {
                 let mut clip = Node::new(NodeId(0), NodeKind::Path { path: area, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
                 clip.appearance = Appearance::default().into();
                 clip.bbox_angle = crate::orient::transformed_angle(0.0, local);
-                let copy = transformed(n, local * self.natural);
+                let mut copy = transformed(n, local * self.natural);
+                copy.set_clipping_path(false);
                 let mut cell = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(copy)], clip: true });
                 cell.bbox_angle = crate::orient::transformed_angle(0.0, local);
                 cells.push(Arc::new(cell));
@@ -902,6 +903,15 @@ mod tests {
             let placed = m.place(&bar, &d);
             assert!(matches!(placed.kind, NodeKind::Group { .. }), "the gradient is split into cells");
             assert_eq!(placed.is_clipping_path(), marked);
+            let cells = placed.children().unwrap();
+            assert!(!cells.is_empty(), "the gradient has visible cells");
+            for cell in cells {
+                let (mask, art) = crate::split_clipping_path(cell.children().unwrap()).unwrap();
+                let art: Vec<_> = art.collect();
+                assert!(mask.is_clipping_path());
+                assert!(!art.is_empty(), "each cell must retain its gradient paint");
+                assert!(art.iter().all(|n| !n.is_clipping_path()), "cell paint must not compete with its region mask");
+            }
         }
     }
 

@@ -1115,8 +1115,8 @@ fn outline_kept(d: &mut Document, brushes: &[vectorcraft_brush::Brush], k: Kept,
             drop_overprints(&mut new);
         }
         let nid = new.id;
+        crate::cmd::object::mark_replacement(d, &[old], &mut new);
         let slot = d.node_mut(old).ok_or(EngineError::NoNode(old))?;
-        new.set_clipping_path(slot.is_clipping_path());
         *slot = new;
         replaced.insert(old);
         if old == *root {

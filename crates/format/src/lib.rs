@@ -602,15 +602,35 @@ fn load_file_within(bytes: &[u8], max_nodes: usize, max_values: usize) -> Result
 
 /// The document of `file`, within the budgets of [`load_file_within`].
 fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize) -> Result<NativeFile, FormatError> {
+    load_unpacked_attempt(file, max_nodes, max_values, false)
+}
+
+fn check_node_budget(max_nodes: usize) -> Result<(), FormatError> {
+    if vectorcraft_doc::node::node_budget_exceeded() {
+        return Err(FormatError::NotVectorcraft(format!("the document has more than {max_nodes} objects")));
+    }
+    Ok(())
+}
+
+fn load_unpacked_attempt(
+    file: unpack::Unpacked<'_>,
+    max_nodes: usize,
+    max_values: usize,
+    ignore_preference: bool,
+) -> Result<NativeFile, FormatError> {
+    vectorcraft_doc::node::with_node_budget(max_nodes, || load_unpacked_read(file, max_nodes, max_values, ignore_preference))
+}
+
+fn load_unpacked_read(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize, ignore_preference: bool) -> Result<NativeFile, FormatError> {
     // The JSON reader stops at 128 levels (a document's objects use three each), the paths read
     // at `MAX_READ_ANCHORS` anchors together, the document at `MAX_READ_NODES` objects, and the
     // fields read before an object's type at `MAX_BUFFERED_VALUES` values. The preview and the
     // PDF are skipped without being kept.
-    fn within_budgets<T>(max_nodes: usize, max_values: usize, read: impl FnOnce() -> T) -> T {
+    fn within_budgets<T>(max_values: usize, read: impl FnOnce() -> T) -> T {
         #[cfg(test)]
         DOCUMENT_READS.with(|n| n.set(n.get() + 1));
         vectorcraft_doc::geom::path::with_anchor_budget(vectorcraft_doc::geom::path::MAX_READ_ANCHORS, || {
-            vectorcraft_doc::node::with_node_budget(max_nodes, || vectorcraft_doc::node::with_buffered_value_budget(max_values, read))
+            vectorcraft_doc::node::with_buffered_value_budget(max_values, read)
         })
     }
     let read_error = |e| match e {
@@ -622,18 +642,22 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         e => FormatError::NotVectorcraft(e.to_string()),
     };
     // The document and the saved PDF preference come from one pass over the JSON.
-    let (mut f, pdf_compatible) = match within_budgets(max_nodes, max_values, || Contents::<Document>::read_with_pdf_preference(file.json())) {
-        Ok(read) => read,
-        // That pass refuses a `pdfCompatible` that is not a boolean, and any other data error.
-        // When it stopped at the preference, the file is read again without it, and only then is
-        // its JSON scanned for the preference a second time, so such a file opens as before. Any
-        // other error, such as a document past a budget, is returned without a second read.
-        Err(ReadError::Json(e)) if e.is_data() && refused_preference_at(file.json(), &e) => {
-            let f = within_budgets(max_nodes, max_values, || Contents::<Document>::read(file.json())).map_err(read_error)?;
-            let pdf_compatible = pdf_member(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
-            (f, pdf_compatible)
+    let (mut f, pdf_compatible) = if ignore_preference {
+        let f = within_budgets(max_values, || Contents::<Document>::read(file.json())).map_err(read_error)?;
+        let pdf = pdf_member(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
+        (f, pdf)
+    } else {
+        match within_budgets(max_values, || Contents::<Document>::read_with_pdf_preference(file.json())) {
+            Ok(read) => read,
+            // That pass refuses a `pdfCompatible` that is not a boolean, and any other data error.
+            // When it stopped at the preference, the file is read again without it, and only then is
+            // its JSON scanned for the preference a second time, so such a file opens as before. Any
+            // other error, such as a document past a budget, is returned without a second read.
+            Err(ReadError::Json(e)) if e.is_data() && refused_preference_at(file.json(), &e) => {
+                return load_unpacked_attempt(file, max_nodes, max_values, true);
+            }
+            Err(e) => return Err(read_error(e)),
         }
-        Err(e) => return Err(read_error(e)),
     };
     let info = FileInfo { version: f.version, legacy: f.format == LEGACY_EXTENSION, pdf_compatible };
     // A version 1 document saved before VectorCraft 0.21.0, or for an app before it (an older file
@@ -696,6 +720,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // the depth limit: the walk recurses; before the canvas check, which finds a clip's clipping
     // path by its mark and drops the clip with it when it lies beyond the canvas).
     let art = StoredArt::read_all(&doc);
+    check_node_budget(max_nodes)?;
     let mounted = std::mem::take(&mut doc.mounted_art);
     art.mount_as_stored(&mut doc);
     let native_roots = doc.mounted_art.len();
@@ -721,6 +746,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
     // A clip's clipping path, first in the file, goes on top of its art, marked (after the ruler
     // guides become nodes: it goes under them).
     put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
+    check_node_budget(max_nodes)?;
     // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
     // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
     doc.keep_type_values_in_range();
@@ -1048,6 +1074,30 @@ pub fn pdf_content(bytes: &[u8]) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stored_brush_projections_share_the_load_budget() {
+        use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+        let mut d = Document::new(100.0, 100.0);
+        let art = Node::group(d.alloc_id(), (0..20).map(|_| Arc::new(Node::group(d.alloc_id(), vec![]))).collect());
+        let brush = Brush { name: "bounded".into(), kind: BrushKind::Art(ArtBrush { art, ..Default::default() }) };
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::json!([brush, {"invalid": true}]));
+        let wire = serde_json::json!({"format": "vectorcraft", "version": VERSION, "document": d});
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        // The first projection reads the brush twice. Later normalization projects it again.
+        for cap in [20, 50, 1000] {
+            let result = load_file_within(&bytes, cap, vectorcraft_doc::node::MAX_BUFFERED_VALUES);
+            if cap == 1000 {
+                let loaded = result.unwrap().doc;
+                assert_eq!(vectorcraft_brush::library(&loaded).len(), 1);
+                assert_eq!(loaded.unknown[vectorcraft_brush::DOC_KEY][1], serde_json::json!({"invalid": true}));
+            } else {
+                let Err(FormatError::NotVectorcraft(why)) = result else { panic!("brush allocations must exhaust {cap}") };
+                assert!(why.contains("more than") && why.contains("objects"), "{why}");
+            }
+        }
+        assert!(load(&bytes).is_ok(), "an exhausted read must not poison the next load");
+    }
+
     #[test]
     fn loading_clears_stale_marks_in_all_stored_brush_art() {
         use std::sync::Arc;

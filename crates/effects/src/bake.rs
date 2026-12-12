@@ -521,6 +521,7 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     let mut art = |d: &mut Document, part: Option<Node>| {
         part.map(|p| {
             let mut a = bake_node(d, &p).unwrap_or(p);
+            a.set_clipping_path(false);
             fresh_ids(d, &mut a, &mut seen);
             Arc::new(a)
         })

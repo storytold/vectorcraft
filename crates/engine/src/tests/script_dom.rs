@@ -5934,3 +5934,59 @@ fn json_stringify_writes_a_collection() {
     );
     assert_eq!(out, vec![json!(["{}", "{\"list\":[{},{}]}"]), json!("Not found")]);
 }
+
+#[test]
+fn control_bounds_charge_mask_searches() {
+    let (mut s, art, mask) = doc();
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Wide clip", |d, _| {
+        for _ in 0..2000 {
+            let n = d.reid(&d.node(art).unwrap().clone());
+            d.insert(Some(group), 0, n)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let read = |s: &mut Session, what: &str| run(s, &format!("var g = app.activeDocument.groupItems[0]; for(var n=0;n<100;n++) g.{what};"));
+    let visible = read(&mut s, "visibleBounds");
+    let control = read(&mut s, "controlBounds");
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    visible.unwrap();
+    assert!(control.unwrap_err().to_string().contains("passed more data"));
+    log(&mut s, "vc.log(app.activeDocument.groupItems[0].controlBounds);");
+}
+
+#[test]
+fn moving_a_mask_cannot_turn_its_group_into_a_tracing() {
+    for tracing_name in [false, true] {
+        let (mut s, art, mask) = doc();
+        s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+        let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Image clip fixture", |d, _| {
+            d.node_mut(art).unwrap().kind = NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+                key: "missing".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            }));
+            d.node_mut(group).unwrap().name = Some(if tracing_name { crate::cmd::TRACE_NAME } else { "Picture" }.into());
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let source = "var g=app.activeDocument.groupItems[0]; g.pathItems[0].move(app.activeDocument.layers[0]); vc.log(g.clipped);";
+        if tracing_name {
+            assert!(failure(&mut s, source).contains("can make a tracing"));
+            assert_eq!(*s.doc().unwrap().doc, *before);
+        } else {
+            assert_eq!(log(&mut s, source), [json!(false)]);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(s.doc().unwrap().doc.node(group).unwrap().clips());
+        }
+    }
+}

@@ -413,6 +413,10 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// Source and result identities explicitly supplied by conversions during an edit.
+    /// Consumed by edit reconciliation; never saved.
+    #[serde(skip)]
+    pub clipping_replacements: Vec<(NodeId, NodeId)>,
 }
 
 fn ppi72() -> f64 {

@@ -1056,3 +1056,23 @@ fn crop_mark_wrappers_keep_the_selected_clipping_path_when_baked() {
         }
     }
 }
+
+#[test]
+fn baked_text_paint_copies_have_no_clipping_marks() {
+    for (fill, stroke) in [(true, false), (false, true), (true, true), (false, false)] {
+        let mut text = painted_type(3, fill, stroke);
+        text.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+        let group = clip_group_on_top(2, text);
+        let mut d = Document::new(400.0, 400.0);
+        d.insert(d.default_layer(), 0, group).unwrap();
+        let baked = bake_document(&d).unwrap();
+        let mut marks = 0;
+        baked.walk(|n| {
+            if n.is_clipping_path() {
+                marks += 1;
+                assert!(matches!(n.kind, NodeKind::Path { .. }), "only the region path is marked");
+            }
+        });
+        assert_eq!(marks, 1, "fill={fill}, stroke={stroke}");
+    }
+}

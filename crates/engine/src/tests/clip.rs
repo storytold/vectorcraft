@@ -1232,6 +1232,9 @@ fn outlining_a_compound_mask_keeps_its_replacement_as_the_mask() {
         source.set_clipping_path(marked);
         let outlined = crate::cmd::pathops::outline_strokes(&mut d, &[], &source).unwrap();
         assert_eq!(outlined.is_clipping_path(), marked);
+        let mut marks = 0;
+        outlined.walk(&mut |n| marks += usize::from(n.is_clipping_path()));
+        assert_eq!(marks, usize::from(marked), "paint copies must not inherit the mask role");
     }
     source.appearance = Appearance::default().into();
     assert!(crate::cmd::pathops::outline_strokes(&mut d, &[], &source).is_none(), "no stroke produces no replacement");
@@ -1598,4 +1601,122 @@ fn divided_masks_keep_their_paint() {
 #[test]
 fn gridded_masks_keep_their_paint() {
     check_mask_piece_paint("object.path.splitIntoGrid");
+}
+
+#[test]
+fn inherited_marks_do_not_replace_a_deleted_mask() {
+    for moved in [false, true] {
+        let mut s = session();
+        let mut clips = vec![];
+        for _ in 0..2 {
+            let art = ellipse(&mut s, 0.0, 100.0);
+            let mask = ellipse(&mut s, 10.0, 80.0);
+            select(&mut s, &[art, mask]);
+            let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+            clips.push((group, mask));
+        }
+        let (source, source_mask) = clips[0];
+        let (target, target_mask) = clips[1];
+        s.edit("Unrelated mask", |d, _| {
+            let copy = if moved { std::sync::Arc::unwrap_or_clone(d.remove(source_mask)?) } else { d.reid(&d.node(source_mask).unwrap().clone()) };
+            d.insert(Some(target), usize::MAX, copy)?;
+            d.remove(target_mask)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!s.doc().unwrap().doc.node(target).unwrap().clips());
+        assert_eq!(s.doc().unwrap().doc.node(source).unwrap().clips(), !moved);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(clips_by(&s, target), Some(target_mask));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert!(!s.doc().unwrap().doc.node(target).unwrap().clips());
+    }
+}
+
+#[test]
+fn arranging_a_blend_mask_preserves_the_clicked_art_anchor() {
+    for start in [None, Some(0), Some(5), Some(99)] {
+        let mut s = session();
+        let art = ellipse(&mut s, 0.0, 100.0);
+        let mask = ellipse(&mut s, 10.0, 80.0);
+        select(&mut s, &[art, mask]);
+        let key = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+        let other = ellipse(&mut s, 30.0, 20.0);
+        select(&mut s, &[key, other]);
+        let blend = id_of(&s.execute("object.blend.make", &json!({"steps":1})).unwrap());
+        s.edit("Set clicked anchor", |d, _| {
+            if let NodeKind::Blend { spec, .. } = &mut d.node_mut(blend).unwrap().kind {
+                spec.starts = vec![start, None];
+            }
+            Ok(())
+        })
+        .unwrap();
+        select(&mut s, &[mask]);
+        s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.node(key).unwrap().children().unwrap()[0].id, mask);
+        assert_eq!(clips_by(&s, key), Some(mask));
+        let NodeKind::Blend { spec, .. } = &d.node(blend).unwrap().kind else { panic!("blend") };
+        let expected = match start {
+            Some(0) => Some(4),
+            Some(5) => Some(1),
+            v => v,
+        };
+        assert_eq!(spec.starts, vec![expected, None]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        let NodeKind::Blend { spec, .. } = &s.doc().unwrap().doc.node(blend).unwrap().kind else { panic!("blend") };
+        assert_eq!(spec.starts, vec![start, None]);
+    }
+}
+
+#[test]
+fn failed_conversion_does_not_leave_a_mask_replacement() {
+    let mut s = session();
+    let art = ellipse(&mut s, 0.0, 100.0);
+    let mask = ellipse(&mut s, 10.0, 80.0);
+    select(&mut s, &[art, mask]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    let before = s.doc().unwrap().doc.clone();
+    let failed: Result<()> = s.edit("Failed conversion", |d, _| {
+        let copy = d.reid(&d.node(mask).unwrap().clone());
+        d.clipping_replacements.push((mask, copy.id));
+        d.remove(mask)?;
+        d.insert(Some(group), 1, copy)?;
+        Err(EngineError::NoNode(mask))
+    });
+    assert!(failed.is_err());
+    assert_eq!(*s.doc().unwrap().doc, *before);
+    s.edit("Unrelated copy", |d, _| {
+        let copy = d.reid(&d.node(mask).unwrap().clone());
+        d.remove(mask)?;
+        d.insert(Some(group), 1, copy)?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!s.doc().unwrap().doc.node(group).unwrap().clips());
+}
+
+#[test]
+fn outlining_a_legacy_mask_keeps_its_conversion_identity() {
+    let mut s = session();
+    let (art, mask) = art_and_donut(&mut s);
+    select(&mut s, &[art, mask]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.edit("Legacy mask", |d, _| {
+        d.move_node(mask, Some(group), 0)?;
+        d.node_mut(mask).unwrap().set_clipping_path(false);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!s.doc().unwrap().doc.node(mask).unwrap().is_clipping_path());
+    assert_eq!(clips_by(&s, group), Some(mask));
+    s.execute("paint.setFill", &json!({"ids":[mask.0],"color":"#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids":[mask.0],"color":"#000000"})).unwrap();
+    select(&mut s, &[mask]);
+    s.execute("stroke.set", &json!({"weight":2})).unwrap();
+    s.execute("object.path.outlineStroke", &json!({})).unwrap();
+    let replacement = s.doc().unwrap().selection.objects[0];
+    assert_ne!(replacement, mask);
+    assert_eq!(clips_by(&s, group), Some(replacement));
+    assert!(!opaque(&render(&s), 2, 2));
 }

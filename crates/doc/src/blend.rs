@@ -1398,6 +1398,23 @@ pub(crate) fn moved_start(before: &Node, after: &Node, s: usize, move_child: imp
     follow(before, after, s, &mut vec![], &move_child).unwrap_or(s)
 }
 
+/// Follow an explicit blend start through reordered group members by their identities.
+/// Missing members and invalid starts retain their value.
+pub fn reordered_start(before: &Node, after: &Node, start: usize) -> usize {
+    fn follow(before: &Node, after: &Node, start: usize) -> Option<usize> {
+        match (&before.kind, &after.kind) {
+            (NodeKind::Group { children: old, .. }, NodeKind::Group { children: new, .. }) => {
+                let (i, local) = child_start(old, Some(start))?;
+                let j = new.iter().position(|n| n.id == old[i].id)?;
+                let local = follow(&old[i], &new[j], local)?;
+                Some(new[..j].iter().map(|c| start_anchor_count(c)).sum::<usize>() + local)
+            }
+            _ => (start < start_anchor_count(before)).then_some(start),
+        }
+    }
+    follow(before, after, start).unwrap_or(start)
+}
+
 // =====================================================================================
 // Object interpolation
 // =====================================================================================
@@ -1597,8 +1614,11 @@ impl Lerp {
             Shape::Group { children, clip } => {
                 let mut members: Vec<Arc<Node>> = children.iter().map(|c| Arc::new(c.at_eased(t, tc))).collect();
                 // A clip's clipping path, paired on top ([`Self::new`]), marked as in a document.
-                if *clip && let Some(path) = members.last_mut() {
-                    Arc::make_mut(path).set_clipping_path(true);
+                if *clip {
+                    let last = members.len().saturating_sub(1);
+                    for (i, member) in members.iter_mut().enumerate() {
+                        Arc::make_mut(member).set_clipping_path(i == last);
+                    }
                 }
                 let mut g = Node::new(NodeId(0), NodeKind::Group { children: members, clip: *clip });
                 g.isolate = base.isolate;
@@ -5245,5 +5265,36 @@ mod tests {
         assert!(settled(gray(0.0), gray(100.0), BlendSpacing::SmoothColor));
         assert!(!settled(filled(0.0, 0.04, Color::rgb(0.5, 0.5, 0.5)), filled(100.0, 0.04, Color::rgb(0.5, 0.5, 0.5)), BlendSpacing::SmoothColor));
         assert!(settled(filled(0.0, 0.05, Color::rgb(0.5, 0.5, 0.5)), filled(100.0, 0.05, Color::rgb(0.5, 0.5, 0.5)), BlendSpacing::SmoothColor));
+    }
+    #[test]
+    fn generated_clip_steps_clear_competing_text_marks() {
+        for competing in [false, true] {
+            let mut mask = square(0.0, 0.0, 20.0);
+            mask.set_clipping_path(true);
+            let mut text = Node::new(NodeId(9), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "A", Default::default()))));
+            text.set_clipping_path(competing);
+            let key = Node::new(NodeId(10), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(text)], clip: true });
+            for t in [0.0, 0.5, 1.0] {
+                let step = Lerp::new(&key, &key, (None, None)).at(t);
+                let children = step.children().unwrap();
+                assert!(matches!(step.clipping_path().unwrap().kind, NodeKind::Path { .. }));
+                assert!(children.last().unwrap().is_clipping_path());
+                assert!(children[..children.len() - 1].iter().all(|n| !n.is_clipping_path()));
+            }
+        }
+    }
+    #[test]
+    fn reordered_starts_follow_nested_members_and_keep_missing_starts() {
+        let mut a = square(0.0, 0.0, 20.0);
+        a.id = NodeId(1);
+        let mut b = square(30.0, 0.0, 20.0);
+        b.id = NodeId(2);
+        let group = |children| Node::group(NodeId(10), vec![Arc::new(Node::group(NodeId(11), children))]);
+        let before = group(vec![Arc::new(a.clone()), Arc::new(b.clone())]);
+        let after = group(vec![Arc::new(b.clone()), Arc::new(a.clone())]);
+        assert_eq!(reordered_start(&before, &after, 1), start_anchor_count(&b) + 1);
+        assert_eq!(reordered_start(&before, &after, usize::MAX), usize::MAX);
+        let missing = group(vec![Arc::new(b)]);
+        assert_eq!(reordered_start(&before, &missing, 1), 1, "a removed member keeps an unresolved start");
     }
 }

@@ -2784,7 +2784,7 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     // An object with nothing in it reads zeros, as its other bounds do.
     let (Some(r), f) = item_rect(h, item, true)? else { return Ok(Data::Array(vec![num(0.0), num(0.0), num(0.0), num(0.0)])) };
-    // Each object and anchor the walk visits is charged, so reading a large group's bounds again
+    // Each object, anchor and sibling checked for a clipping mark is charged, so reading a group's bounds again
     // and again counts against the run.
     let mut steps = 0u64;
     let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps)));
@@ -2805,8 +2805,19 @@ fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64) -> Rect {
         *steps += 1;
         r = r.union_pt(a.p).union_pt(a.h_in).union_pt(a.h_out);
     }
-    if let Some(mask) = n.clipping_path() {
-        return take_in_handles(mask, r, steps);
+    if n.clips()
+        && let Some(children) = n.children()
+    {
+        let mask = children
+            .iter()
+            .find(|c| {
+                *steps += 1;
+                c.is_clipping_path()
+            })
+            .or_else(|| children.first());
+        if let Some(mask) = mask {
+            return take_in_handles(mask, r, steps);
+        }
     }
     for c in n.editing_children() {
         r = take_in_handles(c, r, steps);
@@ -3234,7 +3245,11 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         // An image left or put first in an ordinary group named as a tracing would make that group
         // one, in the group it leaves as in the group it goes into.
         let left = from.and_then(|(p, ..)| p).filter(|p| *p != to.parent);
-        if makes_tracing(d, to.parent, id, Some(at)) || left.is_some_and(|p| makes_tracing(d, p, id, None)) {
+        let released = if left.is_some() { masks_cleared_by(d, &[id]) } else { vec![] };
+        if makes_tracing(d, to.parent, id, Some(at))
+            || left.is_some_and(|p| makes_tracing(d, p, id, None))
+            || release_makes_tracing(d, &released, &[id])
+        {
             return Err(HostError::Error(NOT_A_TRACING.into()));
         }
         Ok::<_, HostError>(at)

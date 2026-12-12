@@ -1382,6 +1382,7 @@ fn outline_member_strokes(d: &mut Document, brushes: &[vectorcraft_brush::Brush]
 /// The copy is shown and unlocked.
 pub(crate) fn styled_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> Node {
     let mut f = d.reid(l);
+    f.set_clipping_path(false);
     f.appearance = Appearance { items, ..Default::default() }.into();
     f.opacity = 1.0;
     f.blend = BlendMode::Normal;
@@ -1405,6 +1406,7 @@ pub(crate) fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Opti
     };
     let mut root = with_transparency(d, root, l.opacity, l.blend);
     root.set_clipping_path(l.is_clipping_path());
+    d.clipping_replacements.push((l.id, root.id));
     (root.visible, root.locked, root.knockout_shape) = (l.visible, l.locked, l.knockout_shape);
     root.name = l.name.clone();
     root.extras_mut().mask = l.extras().mask.clone();
@@ -1725,6 +1727,7 @@ fn split_into_grid(s: &mut Session, p: &Value) -> Result<Value> {
             // All cells together replace the mask; no individual cell may take over its role.
             let mut group = Node::group(d.alloc_id(), nodes.into_iter().map(Arc::new).collect());
             group.set_clipping_path(true);
+            d.clipping_replacements.push((role.id, group.id));
             group.extras_mut().clip_pieces = true;
             nodes = vec![group];
         }
@@ -2020,6 +2023,7 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
                 // Both sides together replace the mask, preserving its whole clipping region.
                 let mut group = Node::group(d.alloc_id(), pieces.into_iter().map(Arc::new).collect());
                 group.set_clipping_path(true);
+                d.clipping_replacements.push((role.id, group.id));
                 group.extras_mut().clip_pieces = true;
                 pieces = vec![group];
             }
