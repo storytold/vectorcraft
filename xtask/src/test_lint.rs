@@ -3888,7 +3888,7 @@ impl Drop for ExecutionScope {
 fn runs_with_assertion_uncached(b: &[u8], from: usize, to: usize, start: usize, active: &[usize], may_run: bool) -> bool {
     #[cfg(test)]
     EXECUTION_CHECK_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
-    if active.contains(&start) || may_run && in_sibling_arm(b, from, start, to) {
+    if active.contains(&start) || may_run && (in_sibling_arm(b, from, start, to, true) || in_opposite_if_branch(b, from, start, to)) {
         return false;
     }
     let mut active = active.to_vec();
@@ -4562,9 +4562,13 @@ impl CallbackUses<'_> {
                 (eq < at && at < end && callback_alias(&b[eq + 1..end], name.as_bytes(), 0)).then_some((decl, eq, end))
             });
             if let Some((decl, eq, end)) = alias.filter(|_| depth < 32) {
+                if !runs_with_assertion_within(b, bound, to, decl, &[], true) {
+                    continue;
+                }
                 for (alias, (from, until)) in callback_bindings(b, &b[decl + 3..annotation_start(b, decl + 3, eq)], eq + 1, end, 0) {
                     if callback_alias(&b[from..until], name.as_bytes(), 0) && self.expanded.insert((decl, alias.clone())) {
                         let mut inherited = self.collect(&alias, decl, end + 1, depth + 1);
+                        inherited.retain(|site| runs_with_assertion_within(b, bound, site.at, decl, &[], true));
                         for site in &mut inherited {
                             site.gates.extend([decl, at]);
                         }
@@ -4579,8 +4583,9 @@ impl CallbackUses<'_> {
                 if target == name && declaration == bound {
                     continue;
                 }
-                if depth < 32 && self.expanded.insert((write, target.clone())) {
+                if depth < 32 && runs_with_assertion_within(b, bound, to, write, &[], true) && self.expanded.insert((write, target.clone())) {
                     let mut inherited = self.collect(&target, declaration, end + 1, depth + 1);
+                    inherited.retain(|site| runs_with_assertion_within(b, bound, site.at, write, &[], true));
                     for site in &mut inherited {
                         site.gates.extend([write, at]);
                     }
@@ -4624,6 +4629,17 @@ fn future_uses(b: &[u8], from: usize, to: usize, start: usize, end: usize, depth
                 uses
             })
             .collect();
+    }
+    if let Some((write, name, until)) = (from..start).rev().find_map(|eq| {
+        let (write, name, until) = callback_assignment(b, eq, to)?;
+        (eq < start && end <= until && callback_alias(&b[eq + 1..until], future, 0)).then_some((write, name, until))
+    }) {
+        let decl = shadow_binding(b, &name, write).unwrap_or(write);
+        let mut uses = callback_use_sites(b, &name, decl, until + 1, to, true, depth + 1);
+        for site in &mut uses {
+            site.gates.extend([write, start]);
+        }
+        return uses;
     }
     let statement = b[from..start].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(from, |at| from + at + 1);
     let until = statement_end(b, statement).min(to);
@@ -5156,7 +5172,11 @@ impl DropImports<'_> {
             .filter_map(|leaf| {
                 let (source, alias) = leaf.rsplit_once(" as ").map_or((leaf.as_str(), None), |(source, alias)| (source, Some(alias)));
                 let mut parts: Vec<_> = source.split("::").collect();
-                let original = parts.pop()?;
+                let mut original = parts.pop()?;
+                // A grouped `self` imports its parent module, optionally under an alias.
+                if original == "self" {
+                    original = parts.pop()?;
+                }
                 let glob = original == "*";
                 let output = alias.unwrap_or(original).trim_start_matches("r#");
                 if !glob && output != name {
@@ -8567,13 +8587,15 @@ fn arm_end(m: &[u8], from: usize) -> usize {
     m.len()
 }
 
-fn in_sibling_arm(m: &[u8], from: usize, at: usize, to: usize) -> bool {
+/// Sibling arms exclude definite overwrites even when a loop could execute both arms.
+/// Possible-execution checks may instead follow that loop across iterations.
+fn in_sibling_arm(m: &[u8], from: usize, at: usize, to: usize, may_repeat: bool) -> bool {
     (from..at.saturating_sub(1)).filter(|&arrow| &m[arrow..arrow + 2] == b"=>").any(|arrow| {
         let first = skip_ws(m, arrow + 2);
         let Some(owner) = enclosing_open(m, arrow).filter(|&open| m[open] == b'{') else { return false };
         let close = matching(m, owner).unwrap_or(m.len());
         let last = block_arm_end(m, first).unwrap_or_else(|| arm_end(m, first).min(close));
-        first <= at && at < last && owner < to && to < close && !(first <= to && to < last)
+        first <= at && at < last && owner < to && to < close && !(first <= to && to < last) && !(may_repeat && in_shared_loop(m, from, owner, to))
     })
 }
 
@@ -8618,6 +8640,59 @@ fn block_arm_end(b: &[u8], mut first: usize) -> Option<usize> {
     }
 }
 
+/// The conditional body for an `if` or `while`, skipping blocks in its condition.
+fn conditional_body(b: &[u8], keyword: usize, len: usize) -> Option<(usize, usize)> {
+    let after = skip_ws(b, keyword + len);
+    if b[after..].starts_with(b"let") && !b.get(after + 3).copied().is_some_and(is_ident) {
+        let_body(b, after + 3).map(|(_, open, close)| (open, close))
+    } else {
+        loop_body(b, after)
+    }
+}
+
+/// Whether a loop can execute both alternative branches on successive iterations.
+fn in_shared_loop(b: &[u8], from: usize, branch: usize, to: usize) -> bool {
+    [b"for".as_slice(), b"while", b"loop"].into_iter().any(|word| {
+        words(b, word, from, branch).into_iter().filter(|&kw| !b[..kw].ends_with(b"r#")).any(|kw| {
+            let body = match word {
+                b"while" => conditional_body(b, kw, word.len()),
+                b"for" => words(b, b"in", kw + word.len(), branch).first().and_then(|inside| loop_body(b, inside + 2)),
+                _ => block_after(b, kw + word.len()),
+            };
+            body.is_some_and(|(open, close)| open < branch && branch < close && open < to && to < close)
+        })
+    })
+}
+
+/// A then branch cannot reach its else branch unless a loop can repeat the conditional.
+fn in_opposite_if_branch(b: &[u8], from: usize, at: usize, to: usize) -> bool {
+    words(b, b"if", from, at).into_iter().filter(|&kw| !b[..kw].ends_with(b"r#")).any(|kw| {
+        let Some((open, close)) = conditional_body(b, kw, 2) else { return false };
+        let next = skip_ws(b, close + 1);
+        if !(open < at && at < close && b[next..].starts_with(b"else") && !b.get(next + 4).copied().is_some_and(is_ident)) {
+            return false;
+        }
+        let other = skip_ws(b, next + 4);
+        block_arm_end(b, other).is_some_and(|end| other <= to && to < end) && !in_shared_loop(b, from, kw, to)
+    })
+}
+
+/// Only guards enclosing the contributing execution site affect its changed-line evidence.
+fn execution_guard_gates(b: &[u8], from: usize, at: usize) -> Vec<usize> {
+    let mut gates = vec![];
+    for (word, len) in [(b"if".as_slice(), 2), (b"while".as_slice(), 5)] {
+        for kw in words(b, word, from, at).into_iter().filter(|&kw| !b[..kw].ends_with(b"r#")) {
+            if let Some((open, close)) = conditional_body(b, kw, len)
+                && open < at
+                && at < close
+            {
+                gates.extend(kw..open);
+            }
+        }
+    }
+    gates
+}
+
 fn in_unused_async_block(b: &[u8], from: usize, to: usize, start: usize) -> bool {
     async_execution_sites(b, from, to, start, &[]).is_none()
 }
@@ -8648,6 +8723,7 @@ fn clock_execution_gates(b: &[u8], from: usize, to: usize, start: usize) -> Vec<
             continue;
         }
         gates.extend(consumer_gates(b, at));
+        gates.extend(execution_guard_gates(b, from, at));
         let closures = closure_execution_sites(b, from, to, at, &[], true);
         let futures = async_execution_sites(b, from, to, at, &[]);
         for site in closures.into_iter().flatten().chain(futures.into_iter().flatten()) {
@@ -8713,7 +8789,7 @@ fn shadow_binding(body: &[u8], name: &str, at: usize) -> Option<usize> {
 
 /// Whether the assignment reaches `to` in the same block or through plain blocks.
 fn assignment_reaches(m: &[u8], mut at: usize, to: usize) -> bool {
-    if in_sibling_arm(m, 0, at, to) {
+    if in_sibling_arm(m, 0, at, to, false) {
         return false;
     }
     while let Some(open) = enclosing_open(m, at) {
@@ -10847,12 +10923,52 @@ fn cfgs_at(spans: &[CfgSpan], pos: usize) -> Vec<(String, usize, usize)> {
     spans.iter().filter(|s| s.span.0 <= pos && pos <= s.span.1).map(|s| (s.pred.clone(), s.at, s.end)).collect()
 }
 
-/// A `cfg` attribute and the item it covers, from its start to its closing brace.
+/// A `cfg` attribute and the item or statement it covers, including the complete attribute.
 struct CfgSpan {
     pred: String,
     at: usize,
     end: usize,
     span: (usize, usize),
+}
+
+/// The end of an attributed comma-separated member, excluding its enclosing delimiter.
+/// Fields and variants are not statements: an array type's semicolon cannot end them.
+fn cfg_member_end(m: &[u8], from: usize) -> Option<usize> {
+    let open = enclosing_open(m, from)?;
+    let close = matching(m, open)?;
+    let declares = |open: usize, keywords: &[&[u8]]| {
+        keywords.iter().any(|word| {
+            words(m, word, 0, open).last().is_some_and(|&kw| {
+                let mut next = skip_ws(m, name_at(m, kw + word.len()).1);
+                if m.get(next) == Some(&b'<') {
+                    next = skip_ws(m, angle_end(m, next));
+                }
+                next == open || (m[open] == b'{' && body_open(m, kw + word.len()) == Some(open))
+            })
+        })
+    };
+    let declaration = declares(open, &[b"struct", b"enum", b"union"]) || (m[open] == b'(' && declares(open, &[b"fn"]));
+    let variant = enclosing_open(m, open).is_some_and(|parent| m[parent] == b'{' && declares(parent, &[b"enum"]));
+    if !declaration && !variant {
+        return None;
+    }
+    let mut at = from;
+    let mut value = false;
+    while at < close {
+        match m[at] {
+            b',' => return Some(at),
+            b'(' | b'[' | b'{' => at = matching(m, at)?,
+            b'=' => value = true,
+            b'<' if !value || opens_angle(&m[from..at]) => {
+                // Type arguments may themselves contain commas, arrays and const blocks.
+                // In a variant's discriminant, comparisons and shifts remain operators.
+                at = angle_end(&m[..close], at).saturating_sub(1);
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    Some(close.saturating_sub(1))
 }
 
 /// Every `cfg` attribute in `src` ([`cfg_attrs`]) with the item it covers, read once per file and
@@ -10871,18 +10987,37 @@ fn cfg_spans(m: &[u8], src: &[u8]) -> Vec<CfgSpan> {
                 let Some(close) = matching(m, skip_ws(m, after) + 1) else { break };
                 after = close + 1;
             }
+            let mut start = m[..at].iter().rposition(|&c| c == b'#').unwrap_or(at);
+            // Earlier outer attributes belong to the same item and must disappear with it.
+            loop {
+                let before = m[..start].trim_ascii_end();
+                let Some(close) = before.len().checked_sub(1).filter(|&close| m[close] == b']') else { break };
+                let Some(open) = (0..close).rev().find(|&open| m[open] == b'[' && matching(m, open) == Some(close)) else { break };
+                let Some(hash) = m[..open].trim_ascii_end().len().checked_sub(1).filter(|&hash| m[hash] == b'#') else { break };
+                start = hash;
+            }
+            if let Some(close) = cfg_member_end(m, skip_ws(m, after)) {
+                out.push(CfgSpan { pred, at, end, span: (start, close) });
+                continue;
+            }
+            // A fallback statement scan must never consume its enclosing item's closing delimiter.
+            let bound = enclosing_open(m, after).and_then(|open| matching(m, open)).unwrap_or(m.len());
+            let m = &m[..bound];
             let Some(stop) = m[after..].iter().position(|&c| c == b'{' || c == b';').map(|p| p + after) else { continue };
             // A function's signature can hold `;` (`-> [u8; 2]`), so its body is found as `fn_after` finds it.
-            if let Some(&kw) = words(m, b"use", after, stop).first() {
-                (at, statement_end(m, kw))
+            if let Some(&kw) = words(m, b"fn", after, stop).first() {
+                let Some(close) = body_open(m, kw + 2).and_then(|open| matching(m, open)) else { continue };
+                (start, close)
+            } else if enclosing_open(m, stop) != enclosing_open(m, skip_ws(m, after)) {
+                // Braces inside a call argument do not end the attributed statement.
+                (start, statement_end(m, after).min(bound.saturating_sub(1)))
+            } else if let Some(&kw) = words(m, b"use", after, stop).first() {
+                (start, statement_end(m, kw).min(bound.saturating_sub(1)))
             } else {
-                let open = match words(m, b"fn", after, stop).first() {
-                    Some(&kw) => body_open(m, kw + 2),
-                    None => (m[stop] == b'{').then_some(stop),
-                };
+                let open = (m[stop] == b'{').then_some(stop);
                 match open.and_then(|open| matching(m, open)) {
-                    Some(close) => (at, close),
-                    None => continue,
+                    Some(close) => (start, close),
+                    None => (start, statement_end(m, after).min(bound.saturating_sub(1))),
                 }
             }
         };
@@ -11025,13 +11160,16 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Vi
         at_lines.push(lines.of(at));
         // Every line of a multiline attribute counts: an edit inside its predicate changes it.
         at_lines.extend(attrs.iter().flat_map(|a| lines.of(a.at)..=lines.of(a.end)));
-        let mut preds: Vec<String> = attrs.into_iter().map(|a| a.pred).collect();
+        let mut preds: Vec<String> = attrs.iter().map(|a| a.pred.clone()).collect();
         if let Some(route) = route {
             preds.push(route);
             at_lines.extend(lines.of(skip_ws(&m, item))..=lines.of(at));
         }
         preds.extend(inline_cond);
-        for (p, a, e) in cfgs_at(spans.get_or_insert_with(|| cfg_spans(&m, src.as_bytes())), at) {
+        for (p, a, e) in cfgs_at(spans.get_or_insert_with(|| cfg_spans(&m, src.as_bytes())), at)
+            .into_iter()
+            .filter(|(_, a, _)| !attrs.iter().any(|attr| attr.at == *a))
+        {
             preds.push(p);
             at_lines.extend(lines.of(a)..=lines.of(e));
         }
@@ -13771,6 +13909,315 @@ mod tests {
             }
         }
         differences
+    }
+
+    #[test]
+    fn clock_alias_transfers_require_a_reachable_path() {
+        let mut differences = vec![];
+        for (transfer, expected) in [
+            ("saved = set;", true),
+            ("if ready { saved = set; }", true),
+            ("if false { saved = set; }", false),
+            ("while false { saved = set; }", false),
+            ("let unused = || { saved = set; };", false),
+            ("let unused = async { saved = set; };", false),
+            ("if false { let alias = set; saved = alias; }", false),
+        ] {
+            let src = format!(
+                "#[test] fn t() {{ let mut took = Duration::ZERO; {{ let set: Box<dyn FnMut()> = Box::new(|| {{ took = start.elapsed(); }}); let mut saved: Box<dyn FnMut()> = Box::new(|| {{}}); {transfer} saved(); }} assert!(took < LIMIT); }}"
+            );
+            let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+            if actual != expected {
+                differences.push(format!("{transfer}: {actual}"));
+            }
+        }
+        let src = "#[test] fn t() { let mut took = Duration::ZERO; { let set: Box<dyn FnMut()> = Box::new(|| { took = start.elapsed(); }); let mut saved: Box<dyn FnMut()> = Box::new(|| {}); if ready { saved = set; } else { saved(); } } assert!(took < LIMIT); }";
+        if !wall_clock_lines("crates/x/src/tests.rs", src).is_empty() {
+            differences.push("transfer in opposite branch".to_owned());
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn clock_assigned_futures_follow_polling_and_discarding() {
+        let mut differences = vec![];
+        for creation in ["async { took = start.elapsed(); }", "set()", "(set)()"] {
+            for binding in ["let future =", "let future; future ="] {
+                for (usage, expected) in [
+                    ("future.await;", true),
+                    ("block_on(future);", true),
+                    ("std::mem::drop(future);", false),
+                    ("", false),
+                    ("if false { future.await; }", false),
+                    ("let unused = async { future.await; };", false),
+                ] {
+                    let src = format!(
+                        "#[tokio::test] async fn t() {{ let mut took = Duration::ZERO; {{ let mut set = async || {{ took = start.elapsed(); }}; {binding} {creation}; {usage} }} assert!(took < LIMIT); }}"
+                    );
+                    let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+                    if actual != expected {
+                        differences.push(format!("{binding} {creation}; {usage}: {actual}"));
+                    }
+                }
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn clock_grouped_self_imports_resolve_the_parent() {
+        let mut differences = vec![];
+        for (imports, call, expected) in [
+            ("use std::mem::{self};", "mem::drop(set)", false),
+            ("use std::mem::{self as sink};", "sink::drop(set)", false),
+            ("use core::{mem::{self as sink}};", "sink::drop(set)", false),
+            ("mod local { pub fn drop(mut cb: impl FnMut()) { cb(); } } use local::{self as sink};", "sink::drop(set)", true),
+            ("use external::{self as sink};", "sink::drop(set)", true),
+            ("use std::mem::{self as sink};", "invoke(set)", true),
+        ] {
+            let src = format!(
+                "{imports}\n#[test] fn t() {{ let mut took = Duration::ZERO; {{ let set = || {{ took = start.elapsed(); }}; {call}; }} assert!(took < LIMIT); }}"
+            );
+            let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+            if actual != expected {
+                differences.push(format!("{imports} {call}: {actual}"));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn clock_disabled_attributes_leave_later_statements_visible() {
+        let mut differences = vec![];
+        for item in [
+            "#[cfg(any())] fn unused() {}",
+            "#[cfg(any())] #[inline] fn unused() {}",
+            "#[inline] #[cfg(any())] fn unused() {}",
+            "#[cfg_attr(all(), cfg(any()))] fn unused() {}",
+            "#[cfg(any())] use std::mem;",
+        ] {
+            let src =
+                format!("#[test]\nfn t() {{\n let mut took = Duration::ZERO;\n {item}\n took = start.elapsed();\n assert!(took < LIMIT);\n}}\n");
+            let hits = lint_file("crates/x/src/tests.rs", &src, &ctx());
+            if !hits.iter().any(|hit| hit.rule == Rule::WallClock && hit.line == 6 && touches(hit, Some(&[5].into_iter().collect()))) {
+                differences.push(item.to_owned());
+            }
+            let control = src.replace("took = start.elapsed();", "took = Duration::ZERO;");
+            if !wall_clock_lines("crates/x/src/tests.rs", &control).is_empty() {
+                differences.push(format!("fixed overwrite: {item}"));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn clock_disabled_members_leave_siblings_and_later_tests_visible() {
+        for item in [
+            "struct S { #[cfg(any())] unused: [u8; 2], }",
+            "struct S { #[cfg(any())] unused: u8, kept: u8 }",
+            "union U { #[cfg(any())] unused: [u8; 2], kept: u8 }",
+            "struct S { #[cfg(any())] unused: [u8; 2] }",
+            "struct S { #[inline] #[cfg(any())] pub(crate) unused: [u8; 2], kept: u8 }",
+            "struct S(#[cfg(any())] [u8; 2], u8);",
+            "struct S(#[cfg(any())] [u8; 2]);",
+            "struct S(#[cfg(any())] Result<[u8; 2], [u8; 3]>, u8);",
+            "enum E { #[cfg(any())] Unused([u8; 2]), Kept }",
+            "enum E { #[cfg(any())] Unused = 1 << 2, Kept }",
+            "enum E { #[cfg(any())] Unused = size_of::<Result<u8, u16>>(), Kept }",
+            "enum E { V { #[cfg(any())] unused: [u8; 2], kept: u8 } }",
+            "struct S { #[cfg(any())] unused: Result<[u8; 2], [u8; 3]>, kept: u8 }",
+            "struct S { #[cfg(any())] unused: fn() -> [u8; 2], kept: u8 }",
+            "struct S { #[cfg_attr(all(), cfg(any()))] unused: Buffer<{ 2 }>, kept: u8 }",
+        ] {
+            let src = format!("{item}\n#[test] fn t() {{ assert!(start.elapsed() < LIMIT); }}");
+            assert!(!wall_clock_lines("crates/x/src/tests.rs", &src).is_empty(), "{item}");
+            let masked = mask(&src);
+            let spans = cfg_spans(&masked, src.as_bytes());
+            assert!(!spans.is_empty(), "The disabled member must have a span: {item}");
+            for sibling in ["kept", "Kept", "#[test]"] {
+                if let Some(at) = src.find(sibling) {
+                    assert!(cfgs_at(&spans, at).is_empty(), "Enabled sibling {sibling}: {item}");
+                }
+            }
+            let mut removed = masked.clone();
+            for cfg in spans {
+                blank(&mut removed, cfg.span.0, cfg.span.1 + 1);
+            }
+            for (at, &ch) in masked.iter().enumerate().filter(|(_, ch)| matches!(ch, b'{' | b'(')) {
+                if removed[at] == ch {
+                    assert_eq!(matching(&removed, at), matching(&masked, at), "Enclosing delimiter: {item}");
+                }
+            }
+            let control = src.replace("start.elapsed()", "Duration::ZERO");
+            assert!(wall_clock_lines("crates/x/src/tests.rs", &control).is_empty(), "{item}");
+        }
+    }
+
+    #[test]
+    fn clock_opposite_if_branches_do_not_share_writes() {
+        let mut differences = vec![];
+        for write in ["took = start.elapsed();", "set();"] {
+            for (branches, expected) in [
+                (format!("if ready {{ {write} }} else {{ assert!(took < LIMIT); }}"), false),
+                (format!("if ready {{ {write} }} else if other {{ assert!(took < LIMIT); }}"), false),
+                (format!("if ready {{ if other {{ {write} }} }} else {{ assert!(took < LIMIT); }}"), false),
+                (format!("if ready {{ {write} assert!(took < LIMIT); }} else {{}}"), true),
+                (format!("if ready {{ {write} }} else {{}} assert!(took < LIMIT);"), true),
+                (format!("if ready {{ {write} }} if other {{ assert!(took < LIMIT); }}"), true),
+            ] {
+                let src = format!("#[test] fn t() {{ let mut took = Duration::ZERO; let mut set = || {{ took = start.elapsed(); }}; {branches} }}");
+                let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+                if actual != expected {
+                    differences.push(format!("{branches}: {actual}"));
+                }
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn clock_alternative_branches_retain_cross_iteration_writes() {
+        let mut differences = vec![];
+        for write in ["took = start.elapsed();", "set();", "let future = async { took = start.elapsed(); }; future.await;"] {
+            for branches in [
+                format!("if i == 0 {{ {write} }} else {{ assert!(took < LIMIT); }}"),
+                format!("if i == 0 {{ {write} }} else if other {{ assert!(took < LIMIT); }}"),
+                format!("match i {{ 0 => {{ {write} }}, _ => {{ assert!(took < LIMIT); }} }}"),
+            ] {
+                for (prefix, suffix, expected) in [
+                    ("for i in 0..2 {", "}", true),
+                    ("while ready {", "}", true),
+                    ("while let Some(i) = next() {", "}", true),
+                    ("'outer: loop {", "}", true),
+                    ("for i in if ready { 0..2 } else { 0..3 } {", "}", true),
+                    ("for i in 0..2 { if other {", "} }", true),
+                    ("for i in 0..2 {}", "", false),
+                    ("", "for i in 0..2 {}", false),
+                    ("", "", false),
+                ] {
+                    let src = format!(
+                        "#[tokio::test] async fn t() {{ let mut took = Duration::ZERO; let mut set = || {{ took = start.elapsed(); }}; {prefix} {branches} {suffix} }}"
+                    );
+                    let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+                    if actual != expected {
+                        differences.push(format!("{prefix} {branches} {suffix}: {actual}"));
+                    }
+                }
+            }
+            let src = format!(
+                "#[test] fn t() {{ let mut took = Duration::ZERO; let mut set = || {{ took = start.elapsed(); }}; if ready {{ for i in 0..2 {{ {write} }} }} else {{ assert!(took < LIMIT); }} }}"
+            );
+            if !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty() {
+                differences.push(format!("loop only inside then: {write}"));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn clock_sibling_arm_resets_do_not_guarantee_overwrites() {
+        let mut differences = vec![];
+        for (prefix, suffix) in [("for i in [1, 0] {", "}"), ("while ready {", "}"), ("loop {", "}")] {
+            for reset in ["took = Duration::ZERO", "{ took = Duration::ZERO; }"] {
+                let src = format!(
+                    "#[test] fn t() {{ let mut took = start.elapsed(); {prefix} match i {{ 0 => {reset}, _ => assert!(took < LIMIT) }} {suffix} }}"
+                );
+                if wall_clock_lines("crates/x/src/tests.rs", &src).is_empty() {
+                    differences.push(format!("lost initial clock: {prefix} {reset}"));
+                }
+                let fixed = src.replace("let mut took = start.elapsed();", "let mut took = Duration::ZERO;");
+                if !wall_clock_lines("crates/x/src/tests.rs", &fixed).is_empty() {
+                    differences.push(format!("fixed source: {prefix} {reset}"));
+                }
+            }
+            let src = format!(
+                "#[test] fn t() {{ let mut took = Duration::ZERO; let mut set: Box<dyn FnMut()> = Box::new(|| {{ took = start.elapsed(); }}); {prefix} match i {{ 0 => set = Box::new(|| {{}}), _ => set() }} {suffix} assert!(took < LIMIT); }}"
+            );
+            if wall_clock_lines("crates/x/src/tests.rs", &src).is_empty() {
+                differences.push(format!("lost initial callback: {prefix}"));
+            }
+            let overwritten = src.replace("_ => set()", "_ => { set = Box::new(|| {}); set(); }");
+            if !wall_clock_lines("crates/x/src/tests.rs", &overwritten).is_empty() {
+                differences.push(format!("unconditional callback overwrite: {prefix}"));
+            }
+        }
+        let src = "#[test] fn t() { let mut took = start.elapsed(); for i in [1, 0] { match i { 0 => took = Duration::ZERO, _ => { took = Duration::ZERO; assert!(took < LIMIT); } } } }";
+        if !wall_clock_lines("crates/x/src/tests.rs", src).is_empty() {
+            differences.push("unconditional clock overwrite".to_owned());
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn clock_invocation_guards_contribute_changed_lines() {
+        let mut differences = vec![];
+        for (setup, invocation) in [
+            ("let mut set = || { took = start.elapsed(); };", "set();"),
+            ("let future = async { took = start.elapsed(); };", "future.await;"),
+            ("let mut set = || { took = start.elapsed(); }; let future = async { set(); };", "future.await;"),
+        ] {
+            for guard in ["if ready", "while ready", "if let Some(_) = option"] {
+                let src = format!(
+                    "#[tokio::test]\nasync fn t() {{\nlet mut took = Duration::ZERO;\n{setup}\nif unrelated {{ probe(); }}\n{guard}\n{{\n{invocation}\n}}\nassert!(took < LIMIT);\n}}\n"
+                );
+                let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &src, &ctx()).into_iter().filter(|hit| hit.rule == Rule::WallClock).collect();
+                if !hits.iter().any(|hit| touches(hit, Some(&[6].into_iter().collect()))) {
+                    differences.push(format!("missing {guard} {invocation}"));
+                }
+                if hits.iter().any(|hit| touches(hit, Some(&[5].into_iter().collect()))) {
+                    differences.push(format!("unrelated {guard} {invocation}"));
+                }
+                let disabled = src.replace(guard, "if false");
+                if !wall_clock_lines("crates/x/src/tests.rs", &disabled).is_empty() {
+                    differences.push(format!("disabled {invocation}"));
+                }
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    #[test]
+    fn clock_disabled_call_arguments_leave_later_writes_visible() {
+        for disabled in ["invoke(Some(|| { probe(); }));", "block_on(async { probe(); });"] {
+            let src = format!(
+                "#[test] fn t() {{ let mut took = Duration::ZERO; #[cfg(any())] {disabled} took = start.elapsed(); assert!(took < LIMIT); }}"
+            );
+            assert!(!wall_clock_lines("crates/x/src/tests.rs", &src).is_empty(), "{disabled}");
+            let mut masked = mask(&src);
+            let spans = cfg_spans(&masked, src.as_bytes());
+            let end = src.find(disabled).unwrap() + disabled.len() - 1;
+            assert!(!cfgs_at(&spans, end).is_empty(), "The complete disabled call must be covered: {disabled}");
+            assert!(cfgs_at(&spans, src.find("took = start").unwrap()).is_empty(), "The following assignment remains enabled: {disabled}");
+            for cfg in spans {
+                blank(&mut masked, cfg.span.0, cfg.span.1 + 1);
+            }
+            assert_eq!(matching(&masked, src.find('{').unwrap()), src.rfind('}'), "The enclosing function must remain balanced: {disabled}");
+        }
+    }
+
+    #[test]
+    fn clock_cfg_call_statements_require_enabled_attributes() {
+        let mut differences = vec![];
+        for (attribute, expected) in
+            [("#[cfg(any())]", false), ("#[cfg(all())]", true), ("#[cfg(unknown)]", true), ("#[cfg_attr(all(), cfg(any()))]", false)]
+        {
+            for invocation in [
+                "set();",
+                "(set)();",
+                "invoke(set);",
+                "invoke(Some(|| { took = start.elapsed(); }));",
+                "block_on(async { took = start.elapsed(); });",
+            ] {
+                let src = format!(
+                    "#[test] fn t() {{ let mut took = Duration::ZERO; {{ let mut set = || {{ took = start.elapsed(); }}; {attribute} {invocation} }} assert!(took < LIMIT); }}"
+                );
+                let actual = !wall_clock_lines("crates/x/src/tests.rs", &src).is_empty();
+                if actual != expected {
+                    differences.push(format!("{attribute} {invocation}: {actual}"));
+                }
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
     }
 
     #[test]
