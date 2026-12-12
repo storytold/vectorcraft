@@ -970,6 +970,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} → {current, units: the current workspace's units {stroke?, type?}, workspaces: every name, custom: the saved workspaces' records with their names}",
     ),
+    ("window.workspace.import", "Import Workspace…", "", "{path?} adds a saved workspace, keeping the current layout"),
+    ("window.workspace.export", "Export Workspace…", "", "{name, path?} writes a saved workspace file"),
     (
         "window.newWindow",
         "New Window",

@@ -915,8 +915,8 @@ pub(crate) struct WriteContext {
     pub(crate) over: Option<DialogId>,
 }
 
-/// [`write_named_as`], a failed write told over the dialog `over` when there is one.
-fn write_named_in(
+/// Write with the caller's file types and picker lifetime, reporting write errors over `over`.
+pub(crate) fn write_named_in(
     app: &mut VectorcraftApp,
     context: WriteContext,
     path: Option<String>,

@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use craft::behavior::dock::{NamedWorkspace, Workspace as DockWorkspace, WorkspaceChrome, WorkspaceError, WorkspaceKeeps, WorkspaceSet};
+use craft::host::{FileFilter, PickRequest, Picked};
 use craft::keymap::CommandRef;
 use craft::ui::dialog::{DialogResult, dialog_id};
 use craft::ui::patterns::dock::{HostedNewWorkspace, NewWorkspace, WorkspaceSwitcher};
@@ -29,6 +30,8 @@ use serde_json::{Value, json};
 use vectorcraft_engine::units::{Measure, UnitOverrides};
 
 use crate::VectorcraftApp;
+use crate::file_asks::{self, Owner};
+use crate::io::save::{WriteContext, write_named_in};
 use crate::layout_migration::Outcome;
 use crate::state::{CustomToolbar, DockTab, UiState};
 
@@ -591,6 +594,94 @@ pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+const WORKSPACE_EXT: &str = "vcworkspace";
+const WORKSPACE_FORMAT: &str = "vectorcraft-workspace";
+const WORKSPACE_FILE_LIMIT: usize = 2 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+struct WorkspaceFile {
+    format: String,
+    version: u32,
+    name: String,
+    layout: DockWorkspace<String>,
+    record: WorkspaceRecord,
+}
+
+fn export_workspace(app: &mut VectorcraftApp, key: &str, path: Option<String>) -> Result<Value, String> {
+    let saved = find(&app.ui, key).filter(|w| !is_builtin(&app.ui, &w.id)).ok_or_else(|| format!("no user workspace `{key}`"))?;
+    let file = WorkspaceFile {
+        format: WORKSPACE_FORMAT.to_owned(),
+        version: 1,
+        name: saved.name.clone(),
+        layout: saved.layout.clone(),
+        record: saved_record(&app.ui.workspaces, &saved.id),
+    };
+    let bytes = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
+    if bytes.len() > WORKSPACE_FILE_LIMIT {
+        return Err(tl!("This workspace is too large to export").into());
+    }
+    let filters = vec![FileFilter::new(tl!("VectorCraft Workspace"), &[WORKSPACE_EXT])];
+    let context = WriteContext { owner: Owner::Free, over: None };
+    write_named_in(app, context, path, "Workspace.vcworkspace", filters, bytes, |app, path| {
+        app.status(tl!("Workspace exported"));
+        Ok(json!({"path": path}))
+    })
+}
+
+fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, String> {
+    if bytes.len() > WORKSPACE_FILE_LIMIT {
+        return Err(tl!("This workspace file is too large").into());
+    }
+    let file: WorkspaceFile = serde_json::from_slice(bytes).map_err(|_| tl!("Invalid VectorCraft workspace file").to_string())?;
+    if file.format != WORKSPACE_FORMAT {
+        return Err(tl!("Invalid VectorCraft workspace file").into());
+    }
+    if file.version != 1 {
+        return Err(tl!("Unsupported VectorCraft workspace file version").into());
+    }
+    file.layout.validate().map_err(|_| tl!("Invalid VectorCraft workspace layout").to_string())?;
+    let base = file.name.trim();
+    if base.is_empty() {
+        return Err(tl!("The workspace file has no name").into());
+    }
+    let set = &mut ui.workspaces.set;
+    let free = |name: &str| set.check_name(name).is_ok_and(|(_, existing)| existing.is_none());
+    let name = if free(base) {
+        base.to_owned()
+    } else {
+        (2..).map(|n| format!("{base} {n}")).find(|name| free(name)).ok_or_else(|| tl!("No available workspace name").to_string())?
+    };
+    let current = set.current.clone();
+    let id = set.save(&name, file.layout, chrome_of(&file.record), WorkspaceKeeps::NONE).map_err(|e| refusal(e, &name))?;
+    set.current = current;
+    ui.workspaces.records.insert(id, file.record);
+    Ok(name)
+}
+
+fn import_workspace(app: &mut VectorcraftApp, path: Option<String>) -> Result<Value, String> {
+    let finish = |app: &mut VectorcraftApp, bytes: Vec<u8>| {
+        let name = import_workspace_bytes(&mut app.ui, &bytes)?;
+        app.status(format!("{} {name}", tl!("Imported workspace")));
+        Ok(json!({"workspace": name}))
+    };
+    let read = move |app: &mut VectorcraftApp, path: &str| {
+        let bytes = match (&app.services.read_head, &app.services.read) {
+            (Some(read), _) => read(path, WORKSPACE_FILE_LIMIT + 1)?,
+            (None, Some(read)) => read(path)?,
+            _ => return Err(tl!("No file reader is available").into()),
+        };
+        finish(app, bytes)
+    };
+    if let Some(path) = path {
+        return read(app, &path);
+    }
+    let request = PickRequest::open("workspace").filter(tl!("VectorCraft Workspace"), &[WORKSPACE_EXT]);
+    Ok(file_asks::ask(app, request, Owner::Free, move |app, picked| match picked {
+        Picked::Contents(files) => finish(app, files.into_iter().next().ok_or("cancelled")?.1),
+        picked => read(app, &picked.first_path().ok_or("cancelled")?.to_string_lossy()),
+    }))
+}
+
 /// Delete the saved workspace `key`; built-ins and the current workspace stay.
 pub fn delete(ui: &mut UiState, key: &str) -> Result<(), String> {
     let Some(id) = find(ui, key).map(|w| w.id.clone()) else { return Err(format!("no workspace `{key}`")) };
@@ -654,6 +745,8 @@ const BUILTIN: u32 = 0;
 const SAVED: u32 = 1;
 const NEW: &str = "new";
 const DELETE: &str = "delete";
+const IMPORT: &str = "import";
+const EXPORT: &str = "export";
 /// The key Manage Workspaces opens with, which names it on the dialog host.
 const MANAGE: &str = "window.workspace.manage";
 
@@ -673,6 +766,8 @@ fn open_manage(app: &mut VectorcraftApp) {
         ListManagerAction::new("ok", tl!("OK"), ActionEnabled::Always),
         ListManagerAction::new(NEW, tl!("New"), ActionEnabled::Always).keeps_open(),
         ListManagerAction::new(DELETE, tl!("Delete"), ActionEnabled::Always).kind(SAVED),
+        ListManagerAction::new(IMPORT, tl!("Import…"), ActionEnabled::Always).keeps_open(),
+        ListManagerAction::new(EXPORT, tl!("Export…"), ActionEnabled::on_entry()).kind(SAVED).keeps_open(),
     ];
     let dialog = HostedListManager::new(MANAGE, tl!("Manage Workspaces"), tl!("Name:"), actions).entries(manage_entries(&app.ui)).renames(SAVED);
     dialogs.with(|host| {
@@ -713,21 +808,23 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         [kept, host.take_by_id::<HostedListManager>(id).and_then(DialogResult::ok)]
     });
     for choice in choices.into_iter().flatten() {
-        if let Err(e) = run_choice(&mut app.ui, &choice) {
+        if let Err(e) = run_choice(app, &choice) {
             app.status(e);
         }
     }
 }
 
-/// Does what a Manage Workspaces button asked: rename, save the layout as a new workspace, or delete.
-fn run_choice(ui: &mut UiState, choice: &ListManagerChoice) -> Result<(), String> {
+/// Apply a Manage Workspaces action, keeping the dialog available during file selection.
+fn run_choice(app: &mut VectorcraftApp, choice: &ListManagerChoice) -> Result<(), String> {
     let entry = choice.entry.as_deref().unwrap_or_default();
     if choice.is_rename() {
-        return rename(ui, entry, &choice.name);
+        return rename(&mut app.ui, entry, &choice.name);
     }
     match choice.action.as_str() {
-        NEW => save_as(ui, &choice.name),
-        DELETE => delete(ui, entry),
+        NEW => save_as(&mut app.ui, &choice.name),
+        DELETE => delete(&mut app.ui, entry),
+        IMPORT => import_workspace(app, None).map(drop),
+        EXPORT => export_workspace(app, entry, None).map(drop),
         _ => Ok(()),
     }
 }
@@ -752,6 +849,10 @@ fn listed(ui: &UiState) -> Vec<Value> {
 
 pub fn run_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
+    let path = || match p.get("path") {
+        None => Ok(None),
+        Some(value) => value.as_str().map(|path| Some(path.to_owned())).ok_or_else(|| "`path` must be a string".to_owned()),
+    };
     let r = match id {
         "window.workspace" => switch(app, &s("name").unwrap_or_default()).map(|name| json!({"workspace": name})),
         "window.workspace.reset" => Ok(json!({"workspace": reset(app)})),
@@ -772,6 +873,8 @@ pub fn run_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resu
         "window.workspace.setUnits" => set_units(app, p).map(|units| json!({"workspace": current_name(&app.ui), "units": units})),
         "window.workspace.delete" => delete(&mut app.ui, &s("name").unwrap_or_default()).map(|_| Value::Null),
         "window.workspace.rename" => rename(&mut app.ui, &s("name").unwrap_or_default(), &s("to").unwrap_or_default()).map(|_| Value::Null),
+        "window.workspace.import" => path().and_then(|path| import_workspace(app, path)),
+        "window.workspace.export" => path().and_then(|path| export_workspace(app, &s("name").unwrap_or_default(), path)),
         "window.workspace.list" => Ok(json!({
             "current": current_name(&app.ui),
             "units": app.ui.workspace_units,
@@ -802,6 +905,57 @@ mod tests {
 
     fn id_of(ui: &UiState, name: &str) -> String {
         find(ui, name).unwrap().id.clone()
+    }
+
+    #[test]
+    fn workspace_file_import_preserves_the_saved_layout_and_live_workspace() {
+        let mut editor = app();
+        switch(&mut editor, "Painting").unwrap();
+        editor.ui.control_bar = true;
+        save_as(&mut editor.ui, "Studio").unwrap();
+        set_units(&mut editor, &json!({"stroke": "millimeters", "type": "pixels"})).unwrap();
+        let saved = find(&editor.ui, "Studio").unwrap();
+        let file = WorkspaceFile {
+            format: WORKSPACE_FORMAT.into(),
+            version: 1,
+            name: saved.name.clone(),
+            layout: saved.layout.clone(),
+            record: saved_record(&editor.ui.workspaces, &saved.id),
+        };
+        switch(&mut editor, "Essentials").unwrap();
+        let live_layout = editor.ui.dock_workspace.clone();
+        let bytes = serde_json::to_vec(&file).unwrap();
+        assert_eq!(import_workspace_bytes(&mut editor.ui, &bytes).unwrap(), "Studio 2");
+        assert_eq!(current_name(&editor.ui), "Essentials");
+        assert_eq!(editor.ui.dock_workspace, live_layout);
+        let imported = find(&editor.ui, "Studio 2").unwrap();
+        assert_eq!(imported.layout, file.layout);
+        assert_eq!(saved_record(&editor.ui.workspaces, &imported.id), file.record);
+        switch(&mut editor, "Studio 2").unwrap();
+        assert!(editor.ui.control_bar);
+        assert!(crate::panel_docking::showing(&editor.ui, "brushes"));
+        assert_eq!(editor.ui.workspace_units, file.record.units);
+
+        let before = editor.ui.workspaces.clone();
+        let mut invalid_layout = serde_json::to_value(&file).unwrap();
+        invalid_layout["layout"]["version"] = json!(u32::MAX);
+        assert_eq!(
+            import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&invalid_layout).unwrap()).unwrap_err(),
+            "Invalid VectorCraft workspace layout"
+        );
+        let future = WorkspaceFile { version: 2, ..file };
+        assert!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&future).unwrap()).is_err());
+        assert!(import_workspace_bytes(&mut editor.ui, b"{}").is_err());
+        assert_eq!(editor.ui.workspaces, before);
+    }
+
+    #[test]
+    fn workspace_file_commands_refuse_null_paths_without_opening_a_picker() {
+        let mut editor = app();
+        for command in ["window.workspace.import", "window.workspace.export"] {
+            let error = run_command(&mut editor, command, &json!({"path": null})).unwrap().unwrap_err();
+            assert_eq!(error, "`path` must be a string");
+        }
     }
 
     /// What a workspace applies and what it leaves alone: a switch does not touch UI brightness.
