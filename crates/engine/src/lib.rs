@@ -72,6 +72,9 @@ pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
     pub prefs: Prefs,
+    /// The units the current workspace uses in place of Preferences ▸ Units ([`Session::unit`]);
+    /// the UI sets them when a workspace becomes current. Never saved with the preferences.
+    pub unit_overrides: units::UnitOverrides,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
     pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,

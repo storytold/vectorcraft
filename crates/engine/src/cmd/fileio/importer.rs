@@ -309,6 +309,7 @@ pub(super) fn load(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value) -> Resu
         text_as: vectorcraft_pdf::TextAs::default(),
         native_pdf_compatible: None,
         svg_physical_size: false,
+        native_editable_eps: false,
     })
 }
 

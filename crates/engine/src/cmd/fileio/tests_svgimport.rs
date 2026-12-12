@@ -412,6 +412,9 @@ fn png(w: u32, h: u32) -> Vec<u8> {
 /// An SVG linking to `img/photo.png` (here) and `img/gone.png` (missing).
 fn write_svg(dir: &Folder) -> String {
     std::fs::write(dir.file("img/photo.png"), png(300, 200)).unwrap();
+    // A time the link keeps: older than the file system's time step.
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::options().write(true).open(dir.file("img/photo.png")).unwrap().set_modified(old).unwrap();
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="400" height="300">
         <image xlink:href="img/photo.png" x="10" y="10" width="150" height="100"/>
         <image href="img/gone.png" x="200" y="10" width="100" height="100"/></svg>"#;
