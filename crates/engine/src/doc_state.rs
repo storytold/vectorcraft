@@ -845,12 +845,25 @@ impl DocState {
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
     pub(crate) fn keep_interaction(&mut self, it: Interaction) {
         if !Arc::ptr_eq(&it.doc, &self.doc) {
+            let rows = |d: &Document, id| d.node_uncached(id).map(|n| n.appearance.items.len());
+            let changed = it.appearance_rows_changed || it.selection.subjects().first().is_some_and(|id| rows(&it.doc, *id) != rows(&self.doc, *id));
             let selection = match self.history.undo.last() {
                 Some(l) if l.selection == it.selection => l.selection.clone(),
                 _ => it.selection,
             };
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
+            let baseline = Arc::as_ptr(&it.doc);
             self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks));
+            if let Some(e) = self.history.undo.last_mut()
+                && Arc::as_ptr(&e.doc) == baseline
+                && e.appearance_item.is_none()
+            {
+                e.appearance_item = Some(it.appearance_item_baseline);
+            }
+            if let Some(e) = self.history.undo.last_mut() {
+                e.appearance_item_changed |= changed;
+                e.appearance_item_remaps = e.appearance_item_remaps.saturating_add(u64::from(changed));
+            }
             self.effect_step = effect;
             if let Some(paints) = it.color_mode_paints
                 && let Some(e) = self.history.undo.last_mut()

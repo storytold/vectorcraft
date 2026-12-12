@@ -482,6 +482,17 @@ pub(crate) fn interpolates_handles(s: &mut Session, p: &Value, cmd: &str) -> Res
     Ok(on)
 }
 
+/// Keep Handle Angles: does a segment reshape keep its handles' directions (`keepAngles` param,
+/// else Selection & Anchor Display › Keep Handle Angles When Reshaping Segments)? Noted in the journal as
+/// [`interpolates_handles`] notes its param, and a saved step without it bends as it did before
+/// the preference existed.
+pub(crate) fn keeps_handle_angles(s: &mut Session, p: &Value, cmd: &str) -> Result<bool> {
+    let default = s.prefs.reshape_keeps_handle_angles && !s.replaying();
+    let on = switch_or(p, "keepAngles", default, cmd)?;
+    s.note_journal("keepAngles", json!(on));
+    Ok(on)
+}
+
 /// [`transform_selected`] on the active document's selection, as one undo step `label`. A
 /// transform other than a move also transforms the selected ruler guides
 /// ([`Document::transform_ruler_guides`], with the guide paths' boxes turned when `turn_box`). Returns the ids of the
