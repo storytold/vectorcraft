@@ -996,11 +996,18 @@ fn a_file_opened_while_a_panel_shows_in_its_flyout_opens() {
     assert!(!app.ui.status.starts_with("Opening"), "{}", app.ui.status);
 }
 
-/// A window with a document and the Image Trace panel showing in its icon column's flyout → the app and a runner of
-/// whole app frames.
+/// A window with a document and the Image Trace panel showing in its icon column's flyout ([`panel_in_flyout`]) → the
+/// app and a runner of whole app frames.
 pub(crate) fn with_panel_in_flyout() -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp)) {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
     app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    panel_in_flyout(app)
+}
+
+/// `app` in a window (the one it has, or a new one) with the Image Trace panel showing in its icon column's flyout → the
+/// app and a runner of whole app frames.
+pub(crate) fn panel_in_flyout(app: VectorcraftApp) -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp)) {
+    let mut app = if app.ui_ctx.is_some() { app } else { crate::testing::windowed(app) };
     let ctx = app.ui_ctx.clone().expect("a window");
     let mut time = 0.0;
     let mut frame = move |app: &mut VectorcraftApp| {

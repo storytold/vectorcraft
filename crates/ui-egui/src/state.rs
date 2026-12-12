@@ -536,6 +536,14 @@ pub struct UiState {
     pub strips_hidden_with: std::collections::BTreeMap<String, Vec<String>>,
     /// The saved workspaces, the current one and the changes made in each since it was saved.
     pub workspaces: crate::workspaces::Workspaces,
+    /// Identity of the current workspace opening in this window. Replaced on transitions,
+    /// including New Workspace; held dialogs detect leaving and returning between frames.
+    #[serde(skip)]
+    pub(crate) workspace_transition: std::sync::Arc<()>,
+    /// The units the current workspace uses in place of Preferences ▸ Units (Window ▸ Workspace ▸
+    /// Workspace Options…); the session reads them ([`crate::workspaces::sync_units`]).
+    #[serde(skip_serializing_if = "vectorcraft_engine::units::UnitOverrides::is_empty")]
+    pub workspace_units: vectorcraft_engine::units::UnitOverrides,
     /// The panel fields of files from before the shared dock: read once to build
     /// [`Self::dock_workspace`] ([`crate::layout_migration::migrate_ui`]), never written.
     #[serde(flatten)]
@@ -1532,6 +1540,8 @@ impl Default for UiState {
             tools_last_used: Default::default(),
             strips_hidden_with: Default::default(),
             workspaces: Default::default(),
+            workspace_transition: Default::default(),
+            workspace_units: Default::default(),
             legacy: LegacyDock::default(),
             open_panel: None,
             transient_panel: None,
