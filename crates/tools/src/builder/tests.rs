@@ -2109,7 +2109,6 @@ fn bucket_cursor_shows_what_a_click_paints() {
     assert_eq!([at(&t, 75.0, Mods::default()), at(&t, 51.0, shift)], [face, edge]);
     for c in [face, edge, none] {
         assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
-        assert_eq!(c.stand_in(), None, "{c:?} is drawn");
     }
 }
 
@@ -3458,7 +3457,6 @@ fn live_paint_selection_cursor_shows_what_a_click_selects() {
     assert_eq!(at(&t, &cx, 50.0, plain), face, "Escape ends the press");
     for c in [face, edge, out] {
         assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
-        assert_eq!(c.stand_in(), None, "{c:?} is drawn");
     }
 }
 

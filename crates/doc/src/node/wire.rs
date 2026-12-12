@@ -54,6 +54,7 @@ impl Serialize for Node {
             e.objects_on_path.is_none(),
             e.colorize.is_none(),
             is_default(&e.colorize_overprint),
+            is_default(&e.colorize_opaque),
             is_default(&e.compound_shape),
             is_default(&e.shape_mode),
             e.symbol_overrides.is_empty(),
@@ -108,6 +109,7 @@ impl Serialize for Node {
         field!("objects_on_path", &e.objects_on_path);
         field!("colorize", &e.colorize);
         field!("colorize_overprint", &e.colorize_overprint);
+        field!("colorize_opaque", &e.colorize_opaque);
         field!("compound_shape", &e.compound_shape);
         field!("shape_mode", &e.shape_mode);
         field!("symbol_overrides", &e.symbol_overrides);
@@ -258,6 +260,8 @@ pub(super) struct NodeWire {
     colorize: Option<Box<vectorcraft_color::Paint>>,
     #[serde(default)]
     colorize_overprint: bool,
+    #[serde(default)]
+    colorize_opaque: bool,
     #[serde(default)]
     compound_shape: bool,
     #[serde(default)]
@@ -506,6 +510,7 @@ impl From<NodeWire> for Node {
             objects_on_path: w.objects_on_path,
             colorize: w.colorize,
             colorize_overprint: w.colorize_overprint,
+            colorize_opaque: w.colorize_opaque,
             compound_shape: w.compound_shape,
             shape_mode: w.shape_mode,
             symbol_overrides: w.symbol_overrides,

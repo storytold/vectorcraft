@@ -1574,12 +1574,12 @@ fn recolor_commands_refuse_params_of_the_wrong_form() {
     }
     assert_eq!(fill(&s, art).to_hex(), "#1a1a1a", "nothing changed");
     assert_eq!(undo(&s), before, "no undo step");
-    let r = run(&mut s, "recolor.reduce", json!({"colors": null, "method": null, "limitTo": null, "preserve": null}));
+    let r = run(&mut s, "recolor.reduce", json!({}));
     assert_eq!(r["method"], "scaleTints");
-    let r = run(&mut s, "recolor.randomize", json!({"map": map, "seed": null, "order": null, "saturationBrightness": null}));
+    assert!(s.execute("recolor.randomize", &json!({"map": map, "seed": null})).is_err());
+    let r = run(&mut s, "recolor.randomize", json!({"map": map}));
     assert_eq!(r["map"][0]["to"], "rgb 255 0 0");
-    let p = json!({"map": map, "limitTo": null, "method": null, "includeImages": null, "includePatterns": null, "group": null, "rename": null, "groupColors": null});
-    run(&mut s, "recolor.apply", p);
+    run(&mut s, "recolor.apply", json!({"map": map}));
     assert_eq!(fill(&s, art).to_hex(), "#ff0000");
 }
 
@@ -1730,6 +1730,7 @@ fn global_adjust_refuses_params_of_the_wrong_form() {
     for (adjust, msg) in [
         (json!(5), "`globalAdjust` must be an object"),
         (json!({"saturation": "50"}), "`saturation` must be a number"),
+        (json!({"saturation": null}), "`saturation` must be a number"),
         (json!({"brightness": 101}), "`brightness` must be between -100 and 100 (got 101)"),
         (json!({"luminosity": -100.5}), "`luminosity` must be between -100 and 100 (got -100.5)"),
     ] {
@@ -1738,8 +1739,10 @@ fn global_adjust_refuses_params_of_the_wrong_form() {
     }
     assert_eq!(fill(&s, art).to_hex(), "#ff0000", "nothing changed");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
-    run(&mut s, "recolor.apply", json!({"map": map, "globalAdjust": null}));
-    run(&mut s, "recolor.apply", json!({"map": map, "globalAdjust": {"saturation": null, "temperature": -100}}));
+    assert!(s.execute("recolor.apply", &json!({"map": {"#ff0000": "#0000ff"}, "globalAdjust": null})).is_err());
+    assert_eq!(fill(&s, art).to_hex(), "#ff0000");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    run(&mut s, "recolor.apply", json!({"map": map, "globalAdjust": {"temperature": -100}}));
     assert_ne!(fill(&s, art).to_hex(), "#ff0000", "an amount at the end of the range applies");
 }
 
