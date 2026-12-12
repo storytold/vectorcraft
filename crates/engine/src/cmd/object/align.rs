@@ -352,7 +352,7 @@ fn anchors_beside_key(s: &Session, key: Option<NodeId>) -> Result<crate::cmd::pa
 /// [`align`] of the selected anchor points (whole paths among them give all theirs): each point
 /// moves to the edge or centre of the points' bounds, of the artboard with Align To Artboard, or of
 /// the key object (measured by `m`) or to the key anchor when aligning to it. The key object's own
-/// points stay where they are.
+/// points stay where they are. Pixel snapping can move a key anchor on a newly straight segment.
 fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v): (Option<&str>, Option<&str>)) -> Result<Value> {
     let key = key_object(s, p, false);
     let targets = anchors_beside_key(s, key)?;
@@ -508,7 +508,8 @@ struct Spot {
 /// [`distribute`] and [`distribute_spacing`] of the selected anchor points (whole paths among them
 /// give all theirs): the points between the first and the last along the axis are spaced evenly,
 /// or `gap` apart from the first. With a gap and a `key`, the key stays where it is and the points
-/// are placed `gap` apart outward from it, in their order along the axis. A key object's own points
+/// are placed in their original order along the axis, stepping outward for a positive gap and
+/// across the reference for a negative gap. A key object's own points
 /// stay where they are when it is the `key`, and the other points are spaced without them. A point
 /// has no size; the chosen edge or center matters only with a key object and a gap.
 fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64>, key: Option<AnchorsKey>) -> Result<Value> {
