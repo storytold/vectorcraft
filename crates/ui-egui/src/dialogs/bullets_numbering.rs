@@ -132,8 +132,8 @@ pub(crate) struct BulletsDialog {
     active_document: bool,
     held: HeldAnswer<Map<String, Value>>,
     open: bool,
-    /// The canvas the dialog previews on (from [`preview_canvas`]): the modal layer leaves it undimmed, and the wheel
-    /// still moves its view.
+    /// The canvas the dialog previews on (from [`preview_canvas`]): the wheel still moves its view under the modal
+    /// layer.
     canvas: Option<egui::Id>,
 }
 

@@ -912,7 +912,5 @@ pub(super) fn listed_notes(notes: &[String], most: usize) -> String {
     lines.join("\n")
 }
 
-/// Contextual hint for the active tool: segments of (text, bold). Keys in bold segments are
-/// written as shortcuts are ("Alt+Click"); [`hint_segments`] names them for the platform.
 /// The hint of the Zoom tool with Performance › Animated Zoom on.
 pub(super) const ANIMATED_ZOOM_HINT: &str = "zoom.animated";

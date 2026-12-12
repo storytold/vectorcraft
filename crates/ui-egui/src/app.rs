@@ -20,7 +20,7 @@ use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogButtonLook, QuietTitleRow};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, CanvasPanel, Slot};
-use craft::ui::style::TrackFill;
+use craft::ui::style::{ModalBackdrop, TrackFill};
 use craft::ui::tabs::{DocumentTabLook, TabCloseLook};
 use craft::ui::text::{NumberLook, NumberPrecision};
 use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
@@ -1026,6 +1026,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(FloatingGroupLook::Palette);
     root.values.set(TrackFill::Accent);
     root.values.set(DialogButtonLook::Filled);
+    // The window behind a dialog keeps its colors: the dialog stands on its border and shadow, and still takes every
+    // press and key.
+    root.values.set(ModalBackdrop::Clear);
     // Sections stand apart with production's room around their dividers.
     root.values.set(SectionRhythm::Spaced);
     // The Properties kind line ("Ellipse") heads the sections under it, so the first draws no divider above it, as

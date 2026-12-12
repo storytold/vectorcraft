@@ -469,16 +469,23 @@ pub(crate) fn requested_effect(p: &Value) -> Option<&str> {
 }
 
 /// `effect.apply`: adds effect `effect` (or `id`) with `params`, its defaults filled in, to the
-/// targets' active item as one undo step. A 3D effect must fit each target, which takes only one.
+/// targets' active item as one undo step; the legacy `id` form defaults to the object itself.
+/// A 3D effect must fit each target, which takes only one.
 /// A Pathfinder effect on loose objects groups them first. → `{ids, index, item}`.
 pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.apply";
     let id = requested_effect(p).ok_or_else(|| bad(C, "missing `effect` id"))?;
-    // An effect given as `id` names no objects: the targets are read with that `id` as null.
+    // An effect given as `id` names no objects: the targets are read with that `id` left out.
+    // The legacy alias has always applied to each path, even when the selection is loose.
+    let legacy_alias = str_param(p, "effect").is_none();
     let effect_as_id;
-    let p = if str_param(p, "effect").is_none() {
+    let p = if legacy_alias {
         let mut q = p.clone();
-        q["id"] = Value::Null;
+        if let Some(o) = q.as_object_mut() {
+            // Removing the effect alias must not make the active appearance row the default.
+            o.entry("item").or_insert(Value::Null);
+            o.remove("id");
+        }
         effect_as_id = q;
         &effect_as_id
     } else {
@@ -525,7 +532,7 @@ pub(crate) fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let effect = effects::new_effect(id, &params).ok_or_else(|| bad(C, format!("unknown effect `{id}`")))?;
     let label = effects::effect_info(id).map(|e| e.label.trim_end_matches('…').to_string()).unwrap_or_default();
     aligned(p, C)?;
-    if let Some(loose) = loose_for_pathfinder(s, p, id)? {
+    if let Some(loose) = if legacy_alias { None } else { loose_for_pathfinder(s, p, id)? } {
         let gid = s.edit_effect(id, |s| {
             s.edit(&label, |d, sel| {
                 let gid = super::object::group_nodes(d, &loose)?;
