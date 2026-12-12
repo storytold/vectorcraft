@@ -1294,7 +1294,10 @@ fn a_document_placed_without_link_says_how_to_edit_its_clip_group() {
         assert_eq!(st.doc.node(st.selection.objects[0]).unwrap().kind_label(), "Clip Group", "{path}");
         // A placed PDF page also notes that art past the page was clipped; the hint comes first.
         let hint = app.ui.status == crate::placing::PLACED_CLIP_GROUP
-            || app.ui.status.starts_with("Placed in a clip group (double-click it to edit its contents) with 1 note: ");
+            || app
+                .ui
+                .status
+                .starts_with("Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with 1 note: ");
         assert!(hint, "{path}: {}", app.ui.status);
     }
     // The EPS file, placed last, has no notes: the hint alone.
@@ -1362,6 +1365,91 @@ fn embedding_a_placed_document_says_how_to_edit_its_clip_group() {
     let r = app.run("file.place", json!({"path": png, "link": true})).unwrap();
     crate::panels::links::embed_images(&mut app, vec![r["ids"][0].as_u64().unwrap()]);
     assert_eq!(app.ui.status, "Embedded 1 image");
+}
+
+/// Partial success keeps both the unreadable-file warning and the editing instructions.
+fn embedding_with_missing_links(break_link: bool) {
+    for template in [false, true] {
+        for documents in 0..=2 {
+            let mut app = app();
+            let dir = Folder::new("ui-embed-partial-clip-hint");
+            let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+            let mut ids = Vec::new();
+            for _ in 0..documents {
+                let r = app.run("file.place", json!({"path": path, "link": true, "template": template})).unwrap();
+                ids.push(r["ids"][0].as_u64().unwrap());
+            }
+            let image = dir.file("missing.png", &png(10, 10, 72.0));
+            let r = app.run("file.place", json!({"path": image, "link": true})).unwrap();
+            let missing = r["ids"][0].as_u64().unwrap();
+            // A saved preview with its original file unavailable.
+            app.session
+                .edit("Use preview", |doc, _| {
+                    let NodeKind::Image(im) = &doc.node(vectorcraft_doc::NodeId(missing)).unwrap().kind else { panic!("image") };
+                    let key = im.key.clone();
+                    let blob = doc.images.get_mut(&key).unwrap();
+                    blob.proxy = Some(blob.bytes.clone());
+                    Ok(())
+                })
+                .unwrap();
+            std::fs::remove_file(&image).unwrap();
+            ids.push(missing);
+            if break_link {
+                crate::panels::links::break_link(&mut app, ids.clone());
+            } else {
+                crate::panels::links::embed_images(&mut app, ids.clone());
+            }
+            let status = &app.ui.status;
+            let verb = if break_link { "Broke" } else { "Embedded" };
+            assert!(status.starts_with(&format!("{verb} {documents} ")) && status.contains("relink"), "{status}");
+            assert!(status.contains("1 missing") || status.contains("1 can't be read"), "{status}");
+            assert_eq!(status.contains("Object › Clipping Mask › Release"), documents > 0 && !template, "{status}");
+            assert_eq!(status.contains("double-click"), documents > 0 && !template, "{status}");
+            for id in ids.iter().take(documents) {
+                assert_eq!(crate::placing::editable_clip_group(&app.session.active().unwrap().doc, vectorcraft_doc::NodeId(*id)), !template);
+            }
+            let info = app.run("links.info", json!({"id": missing})).unwrap();
+            assert_eq!(info["status"], "missing", "{info}");
+            // A command error must remain an error, without successful-placement guidance.
+            if break_link {
+                crate::panels::links::break_link(&mut app, vec![u64::MAX]);
+            } else {
+                crate::panels::links::embed_images(&mut app, vec![u64::MAX]);
+            }
+            assert!(app.ui.status.contains("not an image or a placed document"), "{}", app.ui.status);
+            assert!(!app.ui.status.contains("double-click"), "{}", app.ui.status);
+        }
+    }
+}
+
+#[test]
+fn embedding_documents_keeps_clip_group_guidance_when_some_links_are_missing() {
+    embedding_with_missing_links(false);
+}
+
+#[test]
+fn breaking_links_keeps_clip_group_guidance_when_some_links_are_missing() {
+    embedding_with_missing_links(true);
+}
+
+/// Notes retain their count and full hover details alongside both editing instructions.
+#[test]
+fn placed_clip_group_notes_keep_release_guidance_and_hover_details() {
+    let mut app = app();
+    let dir = Folder::new("ui-place-notes-clip-hint");
+    let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+    for linked in [false, true] {
+        let mut r = app.run("file.place", json!({"path": path, "link": linked})).unwrap();
+        for notes in [vec!["First note"], vec!["First note", "Second note"]] {
+            r["warnings"] = json!(notes);
+            crate::placing::Placed::of(&app, &r).report(&mut app);
+            assert_eq!(app.ui.status.contains("Object › Clipping Mask › Release"), !linked, "{}", app.ui.status);
+            assert_eq!(app.ui.status.contains("double-click"), !linked, "{}", app.ui.status);
+            assert!(app.ui.status.contains(&format!("with {} note", notes.len())), "{}", app.ui.status);
+            assert!(app.ui.status.ends_with(": First note"), "{}", app.ui.status);
+            assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes.into_iter().map(str::to_string).collect())));
+        }
+    }
 }
 
 /// Tool key `key` as the Control bar's Apply (Enter) and Cancel (Escape) send it.

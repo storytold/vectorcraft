@@ -948,6 +948,13 @@ pub(crate) fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
             )
         } else if missing == 0 {
             crate::i18n::msg_n(n as u64, "Broke {n} link", "Broke {n} links", &[])
+        } else if clip_groups {
+            crate::i18n::msg_n(
+                n as u64,
+                "Broke {n} link; {missing} can't be read: relink or update them first; placed art is in a clip group: double-click it to edit its contents, or use Object › Clipping Mask › Release",
+                "Broke {n} links; {missing} can't be read: relink or update them first; placed art is in clip groups: double-click one to edit its contents, or use Object › Clipping Mask › Release",
+                &[("missing", &missing.to_string())],
+            )
         } else {
             crate::i18n::msg_n(
                 n as u64,
@@ -980,6 +987,13 @@ pub(crate) fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
                 )
             } else if missing == 0 {
                 crate::i18n::msg_n(n as u64, "Embedded {n} linked file", "Embedded {n} linked files", &[])
+            } else if clip_groups {
+                crate::i18n::msg_n(
+                    n as u64,
+                    "Embedded {n} linked file; {missing} missing: relink or update them first; placed art is in a clip group: double-click it to edit its contents, or use Object › Clipping Mask › Release",
+                    "Embedded {n} linked files; {missing} missing: relink or update them first; placed art is in clip groups: double-click one to edit its contents, or use Object › Clipping Mask › Release",
+                    &[("missing", &missing.to_string())],
+                )
             } else {
                 crate::i18n::msg_n(
                     n as u64,

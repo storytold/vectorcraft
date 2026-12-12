@@ -656,7 +656,7 @@ impl Placed {
 
     /// Show it in the status bar: the first warning, with how many there are, and all of them in the
     /// status bar's hover ([`crate::io::show_with_notes`]). Art placed in a clip group also says how
-    /// to edit its contents. A place without warnings outside a clip group shows nothing.
+    /// to edit its contents or release it. A place without warnings outside a clip group shows nothing.
     pub(crate) fn report(self, app: &mut VectorcraftApp) {
         let Placed { warnings, clip_group } = self;
         let Some(first) = warnings.first() else {
@@ -667,8 +667,8 @@ impl Placed {
         };
         let (one, other) = if clip_group {
             (
-                "Placed in a clip group (double-click it to edit its contents) with {n} note: {first}",
-                "Placed in a clip group (double-click it to edit its contents) with {n} notes: {first}",
+                "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} note: {first}",
+                "Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with {n} notes: {first}",
             )
         } else {
             ("Placed with {n} note: {first}", "Placed with {n} notes: {first}")
