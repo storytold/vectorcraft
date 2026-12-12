@@ -329,6 +329,30 @@ fn arabic_is_offered_and_a_saved_preference_restores_it() {
     assert!(offered_codes(true, &[&["Arab"]]).contains(&"ar"));
 }
 
+/// On the web, a language whose served face failed to load is not offered: the picker leaves it
+/// out and a saved preference for it opens in English. A later load offers it again.
+#[test]
+fn web_stops_offering_a_language_whose_face_failed_to_load() {
+    let (gu, ar) = (lang("gu"), lang("ar"));
+    const GUJR: &str = "test://served/gujarati-face";
+    const ARAB: &str = "test://served/arabic-face";
+    let served: [(&str, &[&str]); 2] = [(GUJR, &["Gujr"]), (ARAB, &["Arab"])];
+    let faces = loaded_served(served);
+    assert!(drawable(gu, true, &faces) && drawable(ar, true, &faces));
+    note_served_face(GUJR, false);
+    let faces = loaded_served(served);
+    assert!(!drawable(gu, true, &faces), "Gujarati's only face failed to load");
+    assert!(drawable(ar, true, &faces));
+    assert!(drawable(gu, false, &faces), "the desktop does not depend on served faces");
+    let now = |l: Lang| drawable(l, true, &faces);
+    assert!(!picker_languages(now).contains(&gu));
+    assert!(picker_languages(now).contains(&ar));
+    assert_eq!(pref_language("gu", now), Lang::EN);
+    assert_eq!(pref_language("ar", now), ar);
+    note_served_face(GUJR, true);
+    assert!(drawable(gu, true, &loaded_served(served)), "a later load offers it again");
+}
+
 /// The web build serves Noto Sans Arabic before the first frame (a `startup` line of
 /// `crates/text/web-fonts.txt`), so the web offers Arabic. Checked where the craft-fonts checkout
 /// has the face.
