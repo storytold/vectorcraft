@@ -437,7 +437,6 @@ fn layer_z_order(h: &Host, a: &[Data]) -> Answer {
     let (parent, index) = with_doc(h, doc, |_, st| {
         let d = &st.doc;
         let (parent, i, _) = d.position(id).ok_or_else(|| HostError::Error(STALE_LAYER.into()))?;
-        let floor = usize::from(parent.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips));
         let count = art_count(d, parent);
         let last = count.saturating_sub(1);
         // One step passes the next layer beside it, and the art between them.
@@ -445,8 +444,8 @@ fn layer_z_order(h: &Host, a: &[Data]) -> Answer {
         let to = match method {
             "ZOrderMethod.BRINGTOFRONT" => last,
             "ZOrderMethod.BRINGFORWARD" => (i + 1..count).find(layer_at).unwrap_or(i),
-            "ZOrderMethod.SENDBACKWARD" => (floor.min(i)..i).rev().find(layer_at).unwrap_or(i),
-            "ZOrderMethod.SENDTOBACK" => floor.min(i),
+            "ZOrderMethod.SENDBACKWARD" => (0..i).rev().find(layer_at).unwrap_or(i),
+            "ZOrderMethod.SENDTOBACK" => 0,
             _ => return Err(HostError::Type("zOrder needs a ZOrderMethod value".into())),
         };
         Ok((parent, to))
@@ -501,7 +500,6 @@ fn layer_move(h: &Host, a: &[Data]) -> Answer {
         let from = d.position(id);
         let here = |p: Option<NodeId>| from.is_some_and(|(q, ..)| q == p);
         let count = art_count(d, into) - usize::from(here(into));
-        let floor = usize::from(into.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips) && count > 0);
         let index = match (how, beside) {
             (Placement::Above | Placement::Below, Some(b)) => {
                 if b == id {
@@ -519,7 +517,7 @@ fn layer_move(h: &Host, a: &[Data]) -> Answer {
             (Placement::Bottom, _) => 0,
             _ => count,
         };
-        Ok((into, index.max(floor)))
+        Ok((into, index))
     })?;
     put_layer(h, doc, id, into, index)?;
     Ok(arg(a, 0).clone())
@@ -867,6 +865,7 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
 pub(super) fn kept_clipping_paths(d: &Document, ids: &[NodeId]) -> Vec<u64> {
     let mut going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
     let mut seen = std::collections::HashSet::new();
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
     let mut emptied: Vec<NodeId> = Vec::new();
     for p in ids.iter().filter_map(|i| d.parent_of(*i)) {
         if going.contains(&p) || !seen.insert(p) {
@@ -883,9 +882,7 @@ pub(super) fn kept_clipping_paths(d: &Document, ids: &[NodeId]) -> Vec<u64> {
         .filter(|i| {
             d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
                 let kids = p.children().map_or(&[][..], Vec::as_slice);
-                p.clips()
-                    && kids.first().is_some_and(|f| f.id == **i)
-                    && kids.iter().any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
+                clips.get(d, p.id) == Some(**i) && kids.iter().any(|k| !going.contains(&k.id) && !matches!(k.kind, NodeKind::RulerGuide { .. }))
             })
         })
         .map(|i| i.0)

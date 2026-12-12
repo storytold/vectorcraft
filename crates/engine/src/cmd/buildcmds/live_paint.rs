@@ -48,6 +48,7 @@ fn make_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId]) -> Result<
     let gid = d.alloc_id();
     let mut g = Node::group(gid, children);
     g.name = Some(LIVE_PAINT_NAME.into());
+    crate::cmd::object::mark_replacement(d, roots, &mut g);
     replace_roots(d, roots, vec![g])?;
     sel.set([gid]);
     Ok((gid, nf, ne))

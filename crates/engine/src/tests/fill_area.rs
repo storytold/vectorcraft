@@ -458,8 +458,7 @@ fn fill_area_finds_nothing_while_a_compound_path_is_isolated() {
     let square = rect(&mut s, 10.0, 10.0, 80.0, 80.0);
     assert_eq!(s.doc().unwrap().doc.parent_of(square), Some(mask));
     deselect(&mut s);
-    let first = node(&s, clip).children().unwrap()[0].id;
-    assert_eq!(first, mask, "the group is the clipping mask");
+    assert_eq!(node(&s, clip).clipping_path().map(|c| c.id), Some(mask), "the group is the clipping mask");
     let (undo, kids) = (undo_len(&s), stack(&s));
     let members = node(&s, mask).children().unwrap().len();
     assert!(s.execute("shapeBuilder.copyRegion", &json!({"point": [50, 70]})).is_err());

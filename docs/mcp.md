@@ -573,7 +573,9 @@ nothing truncated the reply is the plain summary. Both must be non-negative inte
 (the full object JSON is never truncated); anything else is an error.
 
 In the summary an object reports its paint as `fill`, `stroke` (labels) and `strokeWidth`. So does a compound path,
-whose paint is its own: its member paths report `compoundMember: true` instead of a paint they don't have. Every
+whose paint is its own: its member paths report `compoundMember: true` instead of a paint they don't have. A clip
+group or clipping layer reports the id of its clipping path as `clippingPathId`, and the clipping path itself
+`clippingPath: true` (the Layers panel underlines its name), wherever it is among the members. Every
 node (layers and groups too) reports its opacity when it is below 1, in both scales: `opacity` is the 0–1 fraction
 the document stores and `opacityPct` the 0–100 % that `object.setProps`, `transparency.set`, `draw_path` and
 `draw_shape` take (so an agent passes `opacityPct` back, never `opacity`); and `blend` when it isn't Normal, as
@@ -3399,14 +3401,9 @@ through `$`:
   on the copy the same way; without one, the copy stays where `edit.duplicate` puts it. The relative object is a page item or a layer of the same
   document; `ElementPlacement.INSIDE` and `PLACEATBEGINNING` (the default) put the object on top of a layer's, a
   group's or a compound path's contents, `PLACEATEND` under them (a compound path takes only paths), `PLACEBEFORE`
-  directly above the relative object and `PLACEAFTER` directly below it. A move that leaves the object where it is runs no command. The clipping path of a clip group or clipping layer stays at its bottom: `PLACEATEND` puts the
-  object directly above the clipping path, and `PLACEAFTER` with the clipping path as the relative object throws
-  `an object cannot go below a clipping mask` and moves or copies nothing (VectorCraft's own rule). The exceptions
-  are `mask.move(mask, ElementPlacement.PLACEAFTER)` on the clipping path itself, `mask.move(art,
-  ElementPlacement.PLACEAFTER)` with the object directly above it and `mask.move(group, ElementPlacement.PLACEATEND)`
-  with its own clip group, which succeed and leave the document unchanged;
-  `mask.duplicate(mask, ElementPlacement.PLACEAFTER)` still throws. Any other place for the clipping path, such as
-  `INSIDE` or `PLACEATBEGINNING` of its own clip group, throws the `node.move` error below and moves nothing. Moving a tracing's visible,
+  directly above the relative object and `PLACEAFTER` directly below it. A move that leaves the object where it is runs no command.
+  Moving a clipping path within its clip group or layer preserves its role. Moving it outside releases the clip.
+  A copy of the clipping path alone is plain art. Moving a tracing's visible,
   unlocked source image (`TracingObject.sourceArt`) out of its tracing throws `a tracing's source image cannot leave
   its tracing` and changes nothing; a hidden source image (the default) throws `Cannot move`. Moving or duplicating
   an image to the bottom of an ordinary group named `Image Trace` throws `Only Image Trace can make a tracing` before
@@ -3421,8 +3418,8 @@ through `$`:
   `locked`, `opacity`, `blendingMode`, `position`, `left`, `top`, `width` or `height` to an object in a hidden or locked layer or on a locked artboard
   throws `Cannot edit` and changes nothing, even when the value is the one the object has, and `zOrder()` on such
   an object throws `Cannot edit` too. `zOrder()` that would leave the object where it is runs no command: bringing
-  forward the topmost art of a layer whose ruler guides are above it, sending backward the lowest object above a
-  clipping path, or any method on the clipping path itself. The one exception is `opacity` or `blendingMode` given the value the object already has, which
+  forward the topmost art of a layer whose ruler guides are above it, or sending backward the bottommost art.
+  A clipping path can move below adjacent artwork and keeps its clipping role. The one exception is `opacity` or `blendingMode` given the value the object already has, which
   changes nothing and does not throw; on a graph's mark or label whose series or kind keeps another opacity or blend mode, that
   value would still change the graph, so it throws `Cannot edit` as well. Its `name` and `note` still change, and an
   object that is hidden or locked itself takes `hidden`, `locked`, `opacity` and `blendingMode` (VectorCraft's own rule). Position,
@@ -3523,7 +3520,7 @@ through `$`:
   and delete nothing. If these checks pass, `remove()` on a tracing's shown, unlocked source image that is not on a
   locked artboard throws `a tracing's source image cannot leave its tracing` and deletes nothing. `remove()`, the document's `pageItems.removeAll()` and any `textFrames.removeAll()` that
   delete the clipping path of a clip group or clipping layer also release that clipping mask in the same undo step,
-  so the object above the clipping path does not become the new clipping path; a deletion that leaves the clipping
+  so no other member becomes the new clipping path; a deletion that leaves the clipping
   path keeps the mask. When the released group is named `Image Trace` and an image would be left at its bottom, they
   throw `Only Image Trace can make a tracing` and delete nothing. `textFrames.removeAll()` and the `removeAll()` of a
   group's `pageItems`, `groupItems` or `compoundPathItems` throw the same error and delete nothing when they would
@@ -3677,8 +3674,8 @@ through `$`:
   `showPresets`, and `Document.exportPerspectiveGridPreset` and `importPerspectiveGridPreset`, throw an error that
   says they are not available yet.
 - `object.newGroup {parent?, index?, compound?}` adds an empty group to a shown, unlocked layer or group (`parent`;
-  default: the current layer), on top of its contents or at `index` (0 is the bottom; in a clipping layer or group,
-  index 0 puts it directly above the clipping path; in an Image Trace object, index 0 is refused and changes nothing,
+  default: the current layer), on top of its contents or at `index` (0 is the bottom).
+  In an Image Trace object, index 0 is refused and changes nothing,
   since the source image stays at the bottom, and index 1 puts it directly above the source image), as one undo step
   named Group, and
   gives `{id}`. With `compound: true` it adds an empty compound path instead, as one undo step named Compound Path.
@@ -3688,11 +3685,10 @@ through `$`:
   Explicit `null` is refused for `parent`, `index` and `compound`.
   The selection stays as it is. `node.move` also puts a path into a shown, unlocked compound path (its layer and
   groups shown and unlocked too, and not on a locked artboard unless it is new art there that is still selected), where the path
-  gives up its own paint (a clip group's or clipping layer's clipping path is refused until its mask is released), and an empty compound path takes the paint the first path that goes in was drawn with. A
+  gives up its own paint. An empty compound path takes the paint the first path that goes in was drawn with. A
   path that `node.move` takes out of a compound path into a layer or a group takes the compound path's paint and pixel
-  alignment, and a pixel-aligned compound path snaps a path it takes to the pixel grid. `node.move` leaves the
-  clipping path of a clip group or clipping layer at its bottom: it refuses to move the clipping path until the mask
-  is released, and puts a row given index 0 there directly above the clipping path.
+  alignment, and a pixel-aligned compound path snaps a path it takes to the pixel grid. Moving a clipping path
+  among its siblings retains the mask. Moving the clipping path out releases the clip.
 - `app.preferences` (https://ai-scripting.docsforadobe.dev/jsobjref/Preferences/) has `getBooleanPreference(key)`,
   `getIntegerPreference(key)`, `getRealPreference(key)`, `getStringPreference(key)`, the four matching `set…(key,
   value)` and `removePreference(key)`. The key `ShowExternalJSXWarning` is the preference `showExternalScriptWarning`.
@@ -5644,9 +5640,19 @@ rulers back in the General unit from the ruler origin; they stay shown. It retur
 ## Clipping masks
 
 `object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound path or a
-text object (it loses its paint). Compound holes, even-odd fills, glyph outlines and the union of a group's members
+text object (it loses its paint and stays on top of the clip group). Compound holes, even-odd fills, glyph outlines and the union of a group's members
 clip alike on screen, in raster export and in SVG and PDF. `object.clippingMask.release` turns the clip group into a
 plain group and keeps the clipping path with whatever paint it has.
+
+The clipping path stays the clipping path wherever it goes among the members of its clip group or clipping layer
+(`layer.move`, `node.move`, Object › Arrange, art pasted or drawn behind it): what shows does not change. Deleting it,
+or moving it out (into another layer or group, or into a group made of it and art inside the clip), releases the clip
+as `object.clippingMask.release` does; the path it moved is a plain path, and stays one if it goes back. A copy of a
+clipping path alone (pasted or duplicated) is a plain object too.
+
+Files keep each clipping path first among its clip's members, under the art, where versions that take a clip's first
+member as its clipping path find it. Opening a document, from any format, puts every clipping path back on top of its
+art.
 
 A clipping path can be painted after Make (`paint.setFill`, `paint.setStroke`, `stroke.set` with its `ids`): its fill
 paints behind the clipped art and its stroke over it, not clipped, on screen and in SVG and PDF.
@@ -5657,8 +5663,8 @@ paints behind the clipped art and its stroke over it, not clipped, on screen and
 ```
 
 `layer.clippingMask.toggle {id?}` is the Layers panel's clipping mask button: the top object of the layer `id` (default:
-the one highlighted layer or group row, else the one selected group, else the current layer) becomes its clipping path (unpainted, moved to the bottom of the layer,
-so art added later is clipped too); called again it releases the mask. It returns `{clip}`, and the Layers panel
+the one highlighted layer or group row, else the one selected group, else the current layer) becomes its clipping path (unpainted, staying on top of the layer;
+art added later, over it, is clipped too); called again it releases the mask. It returns `{clip}`, and the Layers panel
 underlines clipping-path names. Making a mask in a Shaper group is refused and changes nothing, since the group's
 source art stays at its bottom.
 
@@ -9259,8 +9265,8 @@ and `layerRows`, the rows highlighted in the panel.
 - **Buttons**: `layer.new {name?, top?, below?, …options}` (above the current layer at its level, or directly
   below it in Draw Behind; `top` with Ctrl/Cmd; `below`, directly below the current layer at its level, with
   Ctrl/Cmd+Alt; `top` and `below` apply in every drawing mode),
-  `layer.newSublayer {parent?, bottom?, name?, …options}` (on top of the parent's contents; `bottom`, under them but
-  above a clipping layer's clipping path, with Ctrl/Cmd+Alt; both refused while an opacity mask is edited),
+  `layer.newSublayer {parent?, bottom?, name?, …options}` (on top of the parent's contents; `bottom`, under them,
+  with Ctrl/Cmd+Alt; both refused while an opacity mask is edited),
   `layer.delete {ids?}` (rows with what they hold; the
   last layer stays; it does not ask), `ui.layerDelete {ids?|id?}` (the panel's trash, rows dropped on it, Delete
   Selection, and Delete or Backspace on highlighted rows: when a layer or sublayer among the rows holds art, hidden,
@@ -12760,7 +12766,7 @@ object drawn into (its clip group, made on the first paste), whatever Paste Reme
 `edit.pasteInBack` ignore the drawing mode. In Draw Behind, an Alt-drag (Option-drag on macOS) of whole objects with
 the Selection or Direct Selection tool puts each copy directly below its own original, in the original's group or layer,
 and selects the copies: the tools send `object.transform` with `copy` and `drawBehind: true`. The copy of the clipping
-path of a clip group or a clipping layer goes directly above it, so the clipping path stays the bottom object. Without `drawBehind`, and
+path of a clip group or a clipping layer goes directly below it as plain art, and the clipping path keeps clipping. Without `drawBehind`, and
 in Draw Normal and Draw Inside, the copies go directly above; `object.move` and the transform dialogs' Copy,
 `edit.duplicate` and `object.transformAgain` put them above in every drawing mode. When the object drawn into is the one isolation mode isolates (`object.isolate`,
 or a double-click on it with the Selection tool), art drawn or pasted inside it takes isolation mode into its clip group,

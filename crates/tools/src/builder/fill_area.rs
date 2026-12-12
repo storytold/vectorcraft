@@ -169,8 +169,7 @@ fn unmasked(doc: &Document, leaf: &Node, shape: po::Shape, masks: &mut Masks, un
     let filled = leaf.appearance.has_drawn_fill();
     let (mut out, mut around, mut cut) = (Some(shape), vec![], vec![]);
     for a in line.iter().filter(|a| **a != leaf.id) {
-        let Some(n) = doc.node(*a).filter(|n| n.clips()) else { continue };
-        let Some(mask) = n.children().and_then(|c| c.first()) else { continue };
+        let Some(mask) = doc.node(*a).and_then(Node::clipping_path) else { continue };
         if line.contains(&mask.id) {
             continue;
         }

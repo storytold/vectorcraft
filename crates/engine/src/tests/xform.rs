@@ -474,26 +474,32 @@ fn only_an_alt_drag_copy_follows_draw_behind() {
     assert_eq!(undo_len(&s), undo);
 }
 
-/// In Draw Behind, the copy of a clip group's clipping path goes directly above it, so the clipping
-/// path stays the group's bottom child; the copy of the clipped art goes below that art.
+/// In Draw Behind, the copy of a clip group's clipping path goes directly below it as plain art, so
+/// the clipping path stays the group's clipping path; the copy of the clipped art goes below that art.
 #[test]
-fn a_copy_in_draw_behind_leaves_the_clipping_path_at_the_bottom() {
+fn a_copy_in_draw_behind_keeps_the_clipping_path() {
     let mut s = session();
     let art = rect(&mut s, 100.0, 100.0, 80.0, 80.0);
     rect(&mut s, 110.0, 110.0, 40.0, 40.0);
     s.execute("select.all", &json!({})).unwrap();
     let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     let kids = |s: &Session| -> Vec<NodeId> { s.doc().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect() };
-    let [mask, clipped] = kids(&s)[..] else { panic!("{:?}", kids(&s)) };
+    let clip_of = |s: &Session| s.doc().unwrap().doc.node(g).unwrap().clipping_path().map(|n| n.id);
+    let marked = |s: &Session| s.doc().unwrap().doc.node(g).unwrap().children().unwrap().iter().filter(|n| n.is_clipping_path()).count();
+    let [clipped, mask] = kids(&s)[..] else { panic!("{:?}", kids(&s)) };
     assert_eq!(clipped, art);
+    assert_eq!(clip_of(&s), Some(mask));
     s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
     let params = |ids: [NodeId; 2]| json!({"matrix": [1, 0, 0, 1, 0, 80], "copy": true, "drawBehind": true, "ids": [ids[0].0, ids[1].0]});
     let copies = ids_of(&s.execute("object.transform", &params([mask, art])).unwrap());
-    assert_eq!(kids(&s), vec![mask, copies[0], copies[1], art]);
+    assert_eq!(kids(&s), vec![copies[1], art, copies[0], mask]);
+    assert!(s.doc().unwrap().doc.node(g).unwrap().clips());
+    assert_eq!((clip_of(&s), marked(&s)), (Some(mask), 1));
     s.execute("edit.undo", &json!({})).unwrap();
-    // An object listed twice is copied one at a time, over the clipping path too.
+    // An object listed twice is copied one at a time, below the clipping path each time.
     let copies = ids_of(&s.execute("object.transform", &params([mask, mask])).unwrap());
-    assert_eq!(kids(&s), vec![mask, copies[1], copies[0], art]);
+    assert_eq!(kids(&s), vec![art, copies[0], copies[1], mask]);
+    assert_eq!((clip_of(&s), marked(&s)), (Some(mask), 1));
 }
 
 /// Returns the `ids` of a command's reply.

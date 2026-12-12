@@ -118,7 +118,7 @@ pub(super) fn isolated_root(doc: &Document, id: NodeId) -> Option<(&Arc<Node>, b
             colour = Color32::from_rgb(r, g, b);
         }
         shown &= cur.visible;
-        clip_path = i == 0 && cur.clips();
+        clip_path = cur.clipping_path_index() == Some(i);
         cur = cur.children()?.get(i)?;
     }
     Some((cur, clip_path, (colour, shown)))
@@ -513,7 +513,7 @@ impl LayerRows {
         info.italic = prints_italic(n);
         // A clipping path's name is underlined, a masked object's with a dashed line.
         let parent = self.doc.parent_of(n.id).and_then(|p| self.doc.node(p));
-        let clip_path = parent.is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == n.id));
+        let clip_path = parent.and_then(Node::clipping_path).is_some_and(|c| c.id == n.id);
         info.underline = if clip_path {
             LabelUnderline::Solid
         } else if n.extras().mask.is_some() {

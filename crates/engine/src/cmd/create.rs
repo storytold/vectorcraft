@@ -294,8 +294,7 @@ fn insert_look_turned(
 /// on top of the group's children.
 pub(crate) fn draw_inside_group(d: &mut vectorcraft_doc::Document, target: NodeId) -> Result<NodeId> {
     if let Some(p) = d.parent_of(target)
-        && d.node(p)
-            .is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, children } if children.first().is_some_and(|c| c.id == target)))
+        && d.node(p).is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, .. } if pn.clipping_path().is_some_and(|c| c.id == target)))
     {
         return Ok(p);
     }
@@ -303,10 +302,8 @@ pub(crate) fn draw_inside_group(d: &mut vectorcraft_doc::Document, target: NodeI
     let gid = d.alloc_id();
     d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
     d.move_node(target, Some(gid), 0)?;
-    // A compound path or type is the clipping path by being the group's first child; a path is
-    // marked as well, as Make Clipping Mask marks it.
-    if let Some(NodeKind::Path { clipping, .. }) = d.node_mut(target).map(|n| &mut n.kind) {
-        *clipping = true;
+    if let Some(path) = d.node_mut(target) {
+        path.set_clipping_path(true);
     }
     Ok(gid)
 }

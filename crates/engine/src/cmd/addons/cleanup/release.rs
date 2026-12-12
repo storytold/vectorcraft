@@ -154,14 +154,12 @@ impl Release<'_> {
     /// compound path's take its paint; a clipping group's clipping path becomes a plain path.
     fn take_apart(&mut self, d: &mut Document, n: Arc<Node>, clip: bool, compound: bool, out: &mut Vec<Arc<Node>>) -> Result<()> {
         let Some(children) = n.children() else { return Ok(()) };
+        let clip_index = n.clipping_path_index();
         let mut parts = vec![];
         for (k, c) in children.iter().enumerate() {
             let mut c = (**c).clone();
-            if clip
-                && k == 0
-                && let NodeKind::Path { clipping, .. } = &mut c.kind
-            {
-                *clipping = false;
+            if clip && (c.is_clipping_path() || clip_index == Some(k)) {
+                c.set_clipping_path(false);
             }
             if compound {
                 c.appearance = n.appearance.clone();
@@ -212,25 +210,25 @@ impl Release<'_> {
             self.made(1)?;
         }
         let before = self.total();
-        let mut clips = n.clips();
+        let clips = n.clips();
         if clips && n.is_layer() && self.kinds.clips && !n.children().is_some_and(|children| children.iter().any(|c| self.holds_art(c))) {
             self.counts[1] += 1;
             let n = Arc::make_mut(&mut n);
             n.set_clips(false);
-            clips = false;
-            if let Some(first) = n.children_mut().and_then(|c| c.first_mut())
-                && let NodeKind::Path { clipping, .. } = &mut Arc::make_mut(first).kind
-            {
-                *clipping = false;
+            if let Some(children) = n.children_mut() {
+                for child in children.iter_mut().filter(|c| c.is_clipping_path()) {
+                    Arc::make_mut(child).set_clipping_path(false);
+                }
             }
         }
+        let clip_index = n.clipping_path_index();
         let Some(children) = n.children() else {
             out.push(n);
             return Ok(());
         };
         let mut kept = Vec::with_capacity(children.len());
         for (k, c) in children.iter().enumerate() {
-            if clips && k == 0 {
+            if clip_index == Some(k) {
                 if member {
                     self.made(1)?;
                 }
@@ -284,11 +282,7 @@ fn shows_on(locks: &LockedArtboards<'_>, n: &Node) -> bool {
 
 /// Whether `id` is in the clipping mask subtree of a clipping group or layer.
 fn in_clipping_mask(d: &Document, id: NodeId) -> bool {
-    d.ancestry(id).is_some_and(|chain| {
-        chain
-            .windows(2)
-            .any(|pair| d.node(pair[0]).is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == pair[1])))
-    })
+    d.ancestry(id).is_some_and(|chain| chain.windows(2).any(|pair| d.node(pair[0]).and_then(Node::clipping_path).is_some_and(|c| c.id == pair[1])))
 }
 
 fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
@@ -364,7 +358,10 @@ fn release_all(s: &mut Session, p: &Value) -> Result<Value> {
             let shown = d.ancestry(id).is_some_and(|chain| chain.iter().all(|a| Some(*a) != pattern_layer && d.node(*a).is_some_and(|n| n.visible)));
             if shown
                 && let Some(n) = d.node(id)
-                && n.children().is_some_and(|c| c.iter().skip(1).any(|c| shows_on(&locks, c)))
+                && n.children().is_some_and(|children| {
+                    let clip_index = n.clipping_path_index();
+                    children.iter().enumerate().any(|(k, c)| Some(k) != clip_index && shows_on(&locks, c))
+                })
             {
                 held.insert(id);
             }

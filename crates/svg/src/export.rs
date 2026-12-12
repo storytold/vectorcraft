@@ -286,6 +286,9 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
 
 type ColorizedKey = (String, u32, u32, Option<[u8; 3]>);
 
+/// Shared image identity includes its linked source, which supplies the href in Link mode.
+type SharedImageKey = (String, u32, u32, Option<String>);
+
 struct Writer<'a> {
     doc: &'a Document,
     opts: &'a ExportOptions,
@@ -351,9 +354,9 @@ struct Writer<'a> {
     inline_graphic: bool,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
-    /// Images written once in the defs and drawn with `<use>`, by key and size: the pieces an
-    /// envelope cuts a distorted image into share its pixels.
-    shared_images: HashMap<(String, u32, u32), String>,
+    /// Images written once in the defs and drawn with `<use>`, by key, size and linked source:
+    /// the pieces an envelope cuts a distorted image into share its pixels.
+    shared_images: HashMap<SharedImageKey, String>,
     /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB.
     colorized_counts: HashMap<ColorizedKey, usize>,
     colorized_hrefs: HashMap<ColorizedKey, String>,

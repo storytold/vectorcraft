@@ -102,13 +102,13 @@ fn release_all_takes_apart_every_level_as_one_step() {
     assert_eq!(r["scope"], "selection");
     assert_eq!(undo_steps(&s), steps + 1, "one undo step");
     assert_eq!(s.doc().unwrap().history.undo.last().unwrap().label, "Release All Containers");
-    assert_eq!(layer(&s, 0), [a, b, p, q, clip, clipped], "only paths are left, in their stacking order");
+    assert_eq!(layer(&s, 0), [a, b, p, q, clipped, clip], "only paths are left, in their stacking order");
     assert!([a, b, p, q, clip, clipped].iter().all(|id| plain(&s, *id)), "the clipping path is a plain path");
     assert!(node(&s, outer).is_none() && node(&s, inner).is_none() && node(&s, holes).is_none() && node(&s, masked).is_none());
     assert_eq!((node(&s, b).unwrap().opacity, node(&s, p).unwrap().opacity), (0.5, 0.5), "members keep their groups' opacity");
     assert_eq!(*node(&s, q).unwrap().appearance, red(), "a compound path's paths take its paint");
-    assert_eq!(selected(&s), [a, b, p, q, clip, clipped], "what the selected group left is selected");
-    assert_eq!(r["ids"], json!([a.0, b.0, p.0, q.0, clip.0, clipped.0]));
+    assert_eq!(selected(&s), [a, b, p, q, clipped, clip], "what the selected group left is selected");
+    assert_eq!(r["ids"], json!([a.0, b.0, p.0, q.0, clipped.0, clip.0]));
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(layer(&s, 0), [outer]);
 }
@@ -180,13 +180,13 @@ fn release_all_takes_only_the_kinds_asked_for() {
     // Without compound paths, the groups go and the compound path stays.
     let r = s.execute(C, &json!({"compoundPaths": false})).unwrap();
     assert_eq!(counts(&r), (1, 1, 0), "{r}");
-    assert_eq!(layer(&s, 0), [p, q, clip, clipped]);
+    assert_eq!(layer(&s, 0), [p, q, clipped, clip]);
     assert!(matches!(node(&s, clip).unwrap().kind, NodeKind::Compound { .. }));
     // Then only compound paths: the clipping path's paths, unpainted as it was.
     select(&mut s, &[clip]);
     let r = s.execute(C, &json!({"groups": false, "clipGroups": false})).unwrap();
     assert_eq!(counts(&r), (0, 0, 1), "{r}");
-    assert_eq!(layer(&s, 0), [p, q, e, f, clipped]);
+    assert_eq!(layer(&s, 0), [p, q, clipped, e, f]);
 }
 
 #[test]
@@ -515,6 +515,10 @@ fn release_all_keeps_a_clipping_group_whose_clipped_art_overlaps_a_locked_artboa
     let art = rect(&mut s, 10.0, 10.0);
     let mask = rect(&mut s, 500.0, 10.0);
     let g = clip_group(&mut s, &[art, mask]);
+    let container = node(&s, g).unwrap();
+    assert_eq!(container.children().unwrap().last().unwrap().id, mask);
+    assert_eq!(container.clipping_path().unwrap().id, mask);
+    assert!(node(&s, mask).unwrap().is_clipping_path());
     select(&mut s, &[]);
     s.edit("Lock Artboard", |d, _| {
         d.artboards[0].locked = true;
@@ -761,6 +765,47 @@ fn release_all_keeps_a_directly_named_blend_key() {
 }
 
 #[test]
+fn release_all_keeps_a_top_compound_mask_while_releasing_an_ordinary_compound() {
+    for clipping_layer in [false, true] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0, 10.0);
+        let b = rect(&mut s, 40.0, 10.0);
+        let art = compound(&mut s, &[a, b]);
+        let p = rect(&mut s, 5.0, 5.0);
+        let q = rect(&mut s, 8.0, 8.0);
+        let mask = compound(&mut s, &[p, q]);
+        let container = if clipping_layer {
+            change(&mut s, mask, |n| n.set_clipping_path(true));
+            let id = s.doc().unwrap().doc.layers[0].id;
+            change(&mut s, id, |n| n.set_clips(true));
+            id
+        } else {
+            clip_group(&mut s, &[art, mask])
+        };
+        let before = node(&s, mask).unwrap();
+        assert_eq!(node(&s, container).unwrap().children().unwrap().last().unwrap().id, mask);
+        assert_eq!(node(&s, container).unwrap().clipping_path().unwrap().id, mask);
+        assert!(before.is_clipping_path());
+        select(&mut s, &[container]);
+        let r = s.execute(C, &json!({"ids": [container.0], "clipGroups": false})).unwrap();
+        assert_eq!(counts(&r), (0, 0, 1));
+        assert!(node(&s, art).is_none());
+        assert_eq!(node(&s, mask).unwrap(), before, "the entire compound mask stays intact");
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.parent_of(a), Some(container));
+        assert_eq!(d.parent_of(b), Some(container));
+        assert_eq!(d.node(container).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>(), [a, b, mask]);
+        if clipping_layer {
+            let r = s.execute(C, &json!({"ids": [container.0]})).unwrap();
+            assert_eq!(counts(&r), (0, 1, 1));
+            assert!(!node(&s, container).unwrap().clips());
+            assert!(node(&s, mask).is_none());
+            assert!([a, b, p, q].iter().all(|id| !node(&s, *id).unwrap().is_clipping_path()));
+        }
+    }
+}
+
+#[test]
 fn release_all_keeps_a_direct_target_inside_a_compound_clipping_mask() {
     for clipping_layer in [false, true] {
         let mut s = session();
@@ -784,7 +829,7 @@ fn release_all_keeps_a_direct_target_inside_a_compound_clipping_mask() {
         } else {
             clip_group(&mut s, &[art, mask])
         };
-        assert_eq!(node(&s, container).unwrap().children().unwrap()[0].id, mask);
+        assert_eq!(node(&s, container).unwrap().clipping_path().map(|c| c.id), Some(mask));
         let before = s.doc().unwrap().doc.clone();
         let steps = undo_steps(&s);
         for named in [false, true] {

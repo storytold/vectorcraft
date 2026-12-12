@@ -208,8 +208,8 @@ fn outline_points(n: &Node, symbols: &SymbolBoxes, out: &mut Gathered, depth: us
                 out.compact();
             }
         }
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-            if let Some(c) = children.first() {
+        NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => {
+            if let Some(c) = n.clipping_path() {
                 outline_points(c, symbols, out, depth + 1);
             }
         }

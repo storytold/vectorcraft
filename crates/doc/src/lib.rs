@@ -120,6 +120,7 @@ pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
 pub use node::Scaling;
 pub use node::changed_nodes;
+pub use node::{Clipped, clipping_path_in, split_clipping_path};
 pub use node::{Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask};
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
@@ -155,6 +156,7 @@ use vectorcraft_color::{Swatch, SwatchGroup};
 
 mod artboard;
 mod canvas_range;
+mod clipping_paths;
 mod document;
 mod document_ext;
 mod document_guides;
@@ -170,6 +172,7 @@ mod units;
 pub use artboard::locked_artboard_measures;
 pub use artboard::{ARTBOARD_GAP, Artboard, ArtboardSide, LockedArtboards, RetiredArtboardId, VIDEO_PIXEL_ASPECT_RANGE, VIDEO_SAFE_INSETS};
 pub use canvas_range::BeyondCanvas;
+pub use clipping_paths::{ClippingPathAt, ClippingPathCache, child_index_after_move};
 #[cfg(test)]
 use document_ext::free_id;
 pub use document_guides::GuideTransform;
@@ -410,6 +413,10 @@ pub struct Document {
     /// find its objects too. Empty otherwise; never saved.
     #[serde(skip)]
     pub mounted_art: Vec<(Arc<Node>, serde_json::Value)>,
+    /// Source and result identities explicitly supplied by conversions during an edit.
+    /// Consumed by edit reconciliation; never saved.
+    #[serde(skip)]
+    pub clipping_replacements: Vec<(NodeId, NodeId)>,
 }
 
 fn ppi72() -> f64 {

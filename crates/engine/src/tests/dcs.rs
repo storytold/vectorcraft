@@ -615,8 +615,8 @@ fn a_clipping_mask_of_ones_own_stays_when_the_link_is_updated() {
     s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
     assert_eq!(s.doc().unwrap().doc.parent_of(id), Some(g), "the clipping mask made in the document stays");
     let mask_width = |s: &Session| {
-        let NodeKind::Group { children, .. } = &s.doc().unwrap().doc.node(g).unwrap().kind else { panic!("the mask's group") };
-        children[0].geometric_bounds().map(|b| b.width().round())
+        let mask = s.doc().unwrap().doc.node(g).unwrap().clipping_path().cloned().expect("the mask's group");
+        mask.geometric_bounds().map(|b| b.width().round())
     };
     assert_eq!(mask_width(&s), Some(4.0));
     // The file gains a clipping path: its clip group goes inside the mask, which keeps its path.
@@ -641,7 +641,8 @@ fn two_plates_square() -> Vec<u8> {
 /// The bounds (width, height) of the clipping path of clip group `g`.
 fn clip_size(doc: &Document, g: NodeId) -> (f64, f64) {
     let NodeKind::Group { children, clip: true } = &doc.node(g).unwrap().kind else { panic!("a clip group: {:?}", doc.node(g).unwrap().kind) };
-    let b = children[0].geometric_bounds().expect("a clipping path");
+    let clip = vectorcraft_doc::clipping_path_in(children).expect("a clipping path");
+    let b = children[clip].geometric_bounds().expect("a clipping path");
     (b.width(), b.height())
 }
 

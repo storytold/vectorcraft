@@ -2435,7 +2435,7 @@ fn place_and_break_link_round_trip_geometry() {
 }
 
 /// In Draw Behind, Place Symbol Instance puts the instance directly below the bottommost selected
-/// object (beside the compound path that holds a selected path, above a clipping path), or at the
+/// object (beside the compound path that holds a selected path, below a clipping path too), or at the
 /// bottom of the current layer with nothing selected, selected and in one undo step. Draw Normal
 /// and Draw Inside keep it on top, and a locked layer refuses it with no edit.
 #[test]
@@ -2484,14 +2484,16 @@ fn placed_instances_go_below_the_selection_in_draw_behind() {
         assert_eq!(kids(&s, layer), vec![inst, compound, p], "{mode}");
         s.execute("edit.undo", &json!({})).unwrap();
     }
-    // In a clipping layer the clipping path stays at the bottom, the selected clipping path too.
+    // In a clipping layer drawing behind stays independent of the mask's position.
     s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
     s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
-    assert_eq!(kids(&s, layer), vec![compound, inst]);
+    assert_eq!(kids(&s, layer), vec![inst, compound]);
     for picked in [&[][..], &[compound]] {
         select(&mut s, picked);
         let p = place(&mut s);
-        assert_eq!(kids(&s, layer), vec![compound, p, inst], "{picked:?}");
+        let expected = if picked.is_empty() { vec![p, inst, compound] } else { vec![inst, p, compound] };
+        assert_eq!(kids(&s, layer), expected, "{picked:?}");
+        assert_eq!(s.doc().unwrap().doc.node(layer).unwrap().clipping_path().map(|c| c.id), Some(compound));
         s.execute("edit.undo", &json!({})).unwrap();
     }
     // A locked layer takes nothing.

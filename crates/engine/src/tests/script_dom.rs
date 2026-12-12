@@ -1079,43 +1079,24 @@ fn move_and_duplicate_place_by_element_placement() {
     assert!(e.contains("hidden or locked"), "{e}");
 }
 
-/// An object cannot go behind a clip group's clipping path; one put at the end of the group goes
-/// directly above the clipping path.
+/// The mask keeps its role when scripts move it below the clipped art or back on top.
 #[test]
-fn an_object_cannot_go_behind_a_clipping_path() {
-    let (mut s, a, b) = doc();
-    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
-    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
-    let kids = |s: &Session| s.active().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
-    let before = kids(&s);
-    s.execute("object.setProps", &json!({"id": before[0].0, "name": "mask"})).unwrap();
-    s.execute("object.setProps", &json!({"id": before[1].0, "name": "art"})).unwrap();
-    s.execute("select.none", &json!({})).unwrap();
-    let e = failure(&mut s, "var p = app.activeDocument.pageItems; p.getByName('art').move(p.getByName('mask'), ElementPlacement.PLACEAFTER);");
-    assert!(e.contains("an object cannot go below a clipping mask"), "{e}");
-    assert_eq!(kids(&s), before);
-    // The clipping path moved directly below the object above it stays where it is.
-    let steps = undo_steps(&s);
+fn scripted_reordering_keeps_the_same_clipping_path() {
+    let (mut s, art, mask) = doc();
+    s.execute("object.setProps", &json!({"ids": [art.0], "name": "art"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [mask.0], "name": "mask"})).unwrap();
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let kids = |s: &Session| s.active().unwrap().doc.node(group).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+    assert_eq!(kids(&s), [art, mask]);
     log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art'), ElementPlacement.PLACEAFTER);");
-    assert_eq!(kids(&s), before);
-    assert_eq!(undo_steps(&s), steps);
-    // The clipping path put at the end of its own clip group stays where it is; put on top of the
-    // group's contents, it is refused.
+    assert_eq!(kids(&s), [mask, art]);
+    let steps = undo_steps(&s);
     log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art').parent, ElementPlacement.PLACEATEND);");
-    assert_eq!(kids(&s), before);
-    assert_eq!(undo_steps(&s), steps);
-    for place in ["INSIDE", "PLACEATBEGINNING"] {
-        let e = failure(
-            &mut s,
-            &format!("var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art').parent, ElementPlacement.{place});"),
-        );
-        assert!(e.contains("the clipping path stays at the bottom of its clip group"), "{place}: {e}");
-        assert_eq!(kids(&s), before, "{place}");
-    }
-    let c = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
-    s.execute("object.setProps", &json!({"id": c.0, "name": "c"})).unwrap();
-    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('c').move(p.getByName('art').parent, ElementPlacement.PLACEATEND);");
-    assert_eq!(kids(&s), [before[0], c, before[1]]);
+    assert_eq!(undo_steps(&s), steps, "repeating the same position adds no undo step");
+    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('mask').move(p.getByName('art').parent, ElementPlacement.PLACEATBEGINNING);");
+    assert_eq!(kids(&s), [art, mask]);
+    assert_eq!(s.active().unwrap().doc.node(group).unwrap().clipping_path().map(|n| n.id), Some(mask));
 }
 
 #[test]
@@ -1141,32 +1122,22 @@ fn a_copy_goes_beside_its_source() {
     assert!(e.contains("into itself"), "{e}");
 }
 
-/// A clipping group's clipping path stays at the bottom of the group, so an object cannot go
-/// below it; above it is the bottom of the clipped art.
 #[test]
-fn nothing_goes_below_a_clipping_path() {
-    let (mut s, a, b) = doc();
-    let c = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
-    s.execute("object.setProps", &json!({"ids": [b.0], "name": "mask"})).unwrap();
-    s.execute("object.setProps", &json!({"ids": [c.0], "name": "loose"})).unwrap();
-    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
-    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
-    s.execute("select.none", &json!({})).unwrap();
-    let children = |s: &Session| -> Vec<NodeId> { s.active().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect() };
-    assert_eq!(children(&s)[0], b, "the clipping path is the group's first child");
-    let before = format!("{:?}", s.active().unwrap().doc.layers);
-    let steps = undo_steps(&s);
-    for source in [
-        "var p = app.activeDocument.pageItems; p.getByName('loose').move(p.getByName('mask'), ElementPlacement.PLACEAFTER);",
-        "var p = app.activeDocument.pageItems; p.getByName('loose').duplicate(p.getByName('mask'), ElementPlacement.PLACEAFTER);",
-    ] {
-        let e = failure(&mut s, source);
-        assert!(e.contains("an object cannot go below a clipping mask"), "{source}: {e}");
-    }
-    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before, "a refused move changes nothing");
-    assert_eq!(undo_steps(&s), steps);
-    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('loose').move(p.getByName('mask'), ElementPlacement.PLACEBEFORE);");
-    assert_eq!(children(&s), [b, c, a]);
+fn scripted_move_and_duplicate_can_go_behind_a_mask() {
+    let (mut s, art, mask) = doc();
+    let loose = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
+    s.execute("object.setProps", &json!({"ids": [mask.0], "name": "mask"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [loose.0], "name": "loose"})).unwrap();
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('loose').move(p.getByName('mask'), ElementPlacement.PLACEAFTER);");
+    log(&mut s, "var p = app.activeDocument.pageItems; p.getByName('loose').duplicate(p.getByName('mask'), ElementPlacement.PLACEAFTER);");
+    let node = s.active().unwrap().doc.node(group).unwrap();
+    let children = node.children().unwrap();
+    assert_eq!((children[0].id, children[1].id, children[3].id), (art, loose, mask));
+    assert_ne!(children[2].id, loose);
+    assert_eq!(children[2].path_data(), children[1].path_data());
+    assert_eq!(node.clipping_path().map(|n| n.id), Some(mask));
 }
 
 #[test]
@@ -1266,7 +1237,7 @@ fn clip_group() -> (Session, NodeId, NodeId, NodeId, NodeId) {
     s.execute("select.set", &json!({"ids": [a.0, b.0, c.0]})).unwrap();
     let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
-    assert_eq!(children_of(&s, g), [c, a, b], "the clipping path is at the bottom");
+    assert_eq!(children_of(&s, g), [a, b, c], "the clipping path stays on top");
     (s, g, a, b, c)
 }
 
@@ -1276,41 +1247,21 @@ fn children_of(s: &Session, id: NodeId) -> Vec<NodeId> {
 }
 
 #[test]
-fn nothing_is_placed_below_a_clipping_path() {
-    let (mut s, g, a, b, c) = clip_group();
-    let d = rect(&mut s, 300.0, 10.0, 5.0, 5.0);
-    s.execute("select.none", &json!({})).unwrap();
-    let (before, steps) = (format!("{:?}", s.active().unwrap().doc.layers), undo_steps(&s));
-    // From outside the group, from above the clipping path inside it, a copy, and a copy of the
-    // clipping path below itself.
-    let out = log(
-        &mut s,
-        "var p = app.activeDocument.pageItems, mask = p[4], out = [];\
-         var tries = [function () { p[0].move(mask, ElementPlacement.PLACEAFTER); },\
-           function () { p[3].move(mask, ElementPlacement.PLACEAFTER); },\
-           function () { p[0].duplicate(mask, ElementPlacement.PLACEAFTER); },\
-           function () { mask.duplicate(mask, ElementPlacement.PLACEAFTER); }];\
-         for (var i = 0; i < tries.length; i++) { try { tries[i](); out.push('ran'); } catch (e) { out.push(e.message); } }\
-         vc.log(out);",
-    );
-    let messages = out[0].as_array().cloned().unwrap_or_default();
-    assert_eq!(messages.len(), 4, "{out:?}");
-    for m in &messages {
-        assert!(m.as_str().is_some_and(|m| m.contains("an object cannot go below a clipping mask")), "{out:?}");
-    }
-    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
-    assert_eq!(undo_steps(&s), steps);
-    // Directly above the clipping path is allowed, and so is moving the clipping path beside itself.
-    log(&mut s, "var p = app.activeDocument.pageItems; p[0].move(p[4], ElementPlacement.PLACEBEFORE);");
-    assert_eq!(children_of(&s, g), [c, d, a, b]);
-    let steps = undo_steps(&s);
-    log(&mut s, "var p = app.activeDocument.pageItems; p[4].move(p[4], ElementPlacement.PLACEAFTER);");
-    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![c, d, a, b], steps));
+fn a_copy_of_the_mask_can_go_below_it_without_becoming_the_mask() {
+    let (mut s, g, a, b, mask) = clip_group();
+    s.execute("object.setProps", &json!({"ids": [mask.0], "name": "mask"})).unwrap();
+    log(&mut s, "var mask = app.activeDocument.pageItems.getByName('mask'); mask.duplicate(mask, ElementPlacement.PLACEAFTER);");
+    let children = children_of(&s, g);
+    assert_eq!((children[0], children[1], children[3]), (a, b, mask));
+    let d = &s.active().unwrap().doc;
+    let copy = d.node(children[2]).unwrap();
+    assert!(!copy.is_clipping_path());
+    assert_eq!(copy.path_data(), d.node(mask).unwrap().path_data());
+    assert_eq!(d.node(g).unwrap().clipping_path().map(|n| n.id), Some(mask));
 }
 
 #[test]
 fn zorder_that_leaves_an_object_in_place_runs_no_command() {
-    // The topmost art of a layer with a ruler guide above it.
     let (mut s, a, b) = doc();
     let layer = s.active().unwrap().doc.layers[0].id;
     s.execute("guide.add", &json!({"vertical": true, "pos": 50, "layer": layer.0})).unwrap();
@@ -1321,22 +1272,21 @@ fn zorder_that_leaves_an_object_in_place_runs_no_command() {
         run(&mut s, "var p = app.activeDocument.pageItems; p[0].zOrder(ZOrderMethod.BRINGTOFRONT); p[0].zOrder(ZOrderMethod.BRINGFORWARD);").unwrap();
     assert_eq!((&r["slowestCommands"], undo_steps(&s)), (&json!([]), steps));
     assert_eq!(layer_order(&s)[..2], [a, b]);
-    // The lowest object above a clipping path, and the clipping path itself.
-    let (mut s, g, a, b, c) = clip_group();
+    // Art at the bottom and a mask at the top cannot move further in those directions.
+    let (mut s, g, a, b, mask) = clip_group();
+    s.execute("object.setProps", &json!({"ids": [a.0], "name": "back"})).unwrap();
+    s.execute("object.setProps", &json!({"ids": [mask.0], "name": "mask"})).unwrap();
     let steps = undo_steps(&s);
     let r = run(
         &mut s,
-        "var p = app.activeDocument.pageItems, ways = [ZOrderMethod.BRINGTOFRONT, ZOrderMethod.BRINGFORWARD,\
-           ZOrderMethod.SENDBACKWARD, ZOrderMethod.SENDTOBACK];\
-         p[2].zOrder(ZOrderMethod.SENDBACKWARD); p[2].zOrder(ZOrderMethod.SENDTOBACK);\
-         for (var k = 0; k < ways.length; k++) p[3].zOrder(ways[k]);",
+        "var p = app.activeDocument.pageItems; p.getByName('back').zOrder(ZOrderMethod.SENDTOBACK); p.getByName('mask').zOrder(ZOrderMethod.BRINGTOFRONT);",
     )
     .unwrap();
     assert_eq!((&r["slowestCommands"], undo_steps(&s)), (&json!([]), steps));
-    assert_eq!(children_of(&s, g), [c, a, b]);
-    // A change still runs the command.
-    log(&mut s, "app.activeDocument.pageItems[1].zOrder(ZOrderMethod.SENDTOBACK);");
-    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![c, b, a], steps + 1));
+    assert_eq!(children_of(&s, g), [a, b, mask]);
+    log(&mut s, "app.activeDocument.pageItems.getByName('mask').zOrder(ZOrderMethod.SENDTOBACK);");
+    assert_eq!((children_of(&s, g), undo_steps(&s)), (vec![mask, a, b], steps + 1));
+    assert_eq!(s.active().unwrap().doc.node(g).unwrap().clipping_path().map(|n| n.id), Some(mask));
 }
 
 #[test]
@@ -2871,7 +2821,8 @@ fn removing_all_the_paths_of_a_clipping_compound_path_is_refused() {
     s.execute("object.group", &json!({})).unwrap();
     run(&mut s, "var g = app.activeDocument.groupItems[0]; g.compoundPathItems[0].zOrder(ZOrderMethod.BRINGTOFRONT); g.clipped = true;").unwrap();
     let d = &s.active().unwrap().doc;
-    assert_eq!(d.parent_of(compound).and_then(|g| d.node(g)).and_then(|g| g.children()).map(|k| k[0].id), Some(compound));
+    let group = d.parent_of(compound).and_then(|g| d.node(g)).unwrap();
+    assert_eq!(group.children().unwrap().last().map(|k| k.id), Some(compound));
     let before = s.active().unwrap().doc.clone();
     let steps = undo_steps(&s);
     let e = failure(&mut s, "app.activeDocument.compoundPathItems[0].pathItems.removeAll();");
@@ -3425,7 +3376,8 @@ fn group_items_list_every_depth_and_clipped_toggles_the_mask() {
     let st = s.active().unwrap();
     let g = st.doc.node(gid).unwrap();
     assert!(g.clips());
-    assert_eq!(g.children().unwrap()[0].id, b);
+    assert_eq!(children_of(&s, gid), [a, b]);
+    assert_eq!(g.clipping_path().map(|node| node.id), Some(b));
     assert_eq!(undo_steps(&s), steps + 1);
     assert!(failure(&mut s, "app.activeDocument.groupItems[0].clipped = 'yes';").contains("true or false"));
     assert!(failure(&mut s, "app.activeDocument.groupItems.getByName('none');").contains("Not found"));
@@ -3802,27 +3754,20 @@ fn node_move_refuses_a_guide_and_a_locked_or_hidden_compound_path() {
     assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
 }
 
-/// `node.move` refuses a clip group's clipping path for a compound path and leaves the group
-/// clipped as it was; the art the group clips still goes in.
+/// Moving a mask into an existing compound releases the original clip.
 #[test]
-fn node_move_refuses_a_clipping_path_for_a_compound_path() {
-    let (mut s, a, b) = doc();
-    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
-    let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+fn node_move_into_a_compound_releases_the_original_clip() {
+    let (mut s, art, mask) = doc();
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
-    let cid = NodeId(s.execute("object.newGroup", &json!({"compound": true})).unwrap()["id"].as_u64().unwrap());
+    let compound = NodeId(s.execute("object.newGroup", &json!({"compound": true})).unwrap()["id"].as_u64().unwrap());
+    s.execute("node.move", &json!({"id": mask.0, "parent": compound.0, "index": 0})).unwrap();
     let d = &s.active().unwrap().doc;
-    assert_eq!(d.position(b).map(|(p, i, _)| (p, i)), Some((Some(g), 0)));
-    let (before, steps) = (format!("{:?}", d.layers), undo_steps(&s));
-    let err = s.execute("node.move", &json!({"id": b.0, "parent": cid.0, "index": 0})).unwrap_err().to_string();
-    assert!(err.contains("clipping path"), "{err}");
-    assert_eq!(format!("{:?}", s.active().unwrap().doc.layers), before);
-    assert_eq!(undo_steps(&s), steps);
-    s.execute("node.move", &json!({"id": a.0, "parent": cid.0, "index": 0})).unwrap();
-    let d = &s.active().unwrap().doc;
-    assert_eq!(d.parent_of(a), Some(cid));
-    assert!(d.node(g).unwrap().clips());
-    assert_eq!(d.position(b).map(|(p, i, _)| (p, i)), Some((Some(g), 0)));
+    assert_eq!(d.parent_of(mask), Some(compound));
+    assert!(!d.node(mask).unwrap().is_clipping_path());
+    assert_eq!(d.parent_of(art), Some(group));
+    assert!(!d.node(group).unwrap().clips());
 }
 
 /// `duplicate(compoundPath)` puts the copy into the compound path; an empty one takes its paint.
@@ -4167,7 +4112,8 @@ fn document_path_items_remove_all_refuses_a_clipping_path() {
     s.execute("object.arrange.bringToFront", &json!({})).unwrap();
     run(&mut s, "app.activeDocument.groupItems[0].clipped = true;").unwrap();
     let d = &s.active().unwrap().doc;
-    assert_eq!(d.parent_of(a).and_then(|g| d.node(g)).and_then(|g| g.children()).map(|k| k[0].id), Some(a));
+    let group = d.parent_of(a).and_then(|g| d.node(g)).unwrap();
+    assert_eq!(group.children().unwrap().last().map(|k| k.id), Some(a));
     let before = s.active().unwrap().doc.clone();
     let steps = undo_steps(&s);
     // The script catches the error and counts the paths before the run ends, so the run's own
@@ -4197,7 +4143,8 @@ fn document_path_items_remove_all_refuses_to_empty_a_clipping_compound_path() {
     s.execute("object.arrange.bringToFront", &json!({})).unwrap();
     run(&mut s, "app.activeDocument.groupItems[0].clipped = true;").unwrap();
     let d = &s.active().unwrap().doc;
-    assert_eq!(d.parent_of(compound).and_then(|g| d.node(g)).and_then(|g| g.children()).map(|k| k[0].id), Some(compound));
+    let group = d.parent_of(compound).and_then(|g| d.node(g)).unwrap();
+    assert_eq!(group.children().unwrap().last().map(|k| k.id), Some(compound));
     let before = s.active().unwrap().doc.clone();
     let steps = undo_steps(&s);
     let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
@@ -4591,7 +4538,7 @@ fn document_path_items_remove_all_keeps_empty_groups_but_removes_empty_compounds
         s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
         let d = &s.active().unwrap().doc;
         assert!(d.node(layer).unwrap().clips());
-        assert_eq!(d.node(layer).and_then(|n| n.children()).map(|k| k[0].id), Some(a));
+        assert_eq!(d.node(layer).and_then(|n| n.children()).and_then(|k| k.last()).map(|k| k.id), Some(a));
         let before = d.clone();
         let steps = undo_steps(&s);
         let out = log(&mut s, CAUGHT_PATHS_REMOVE_ALL);
@@ -5135,7 +5082,7 @@ fn remove_all_on_a_clip_group_releases_its_mask() {
 }
 
 /// `remove()` on a clip group's clipping path while other art stays in the group releases the
-/// mask, so the art above it is not made the clipping path, and so does emptying a clipping layer
+/// mask, so no other member is made the clipping path, and so does emptying a clipping layer
 /// with the document's `pageItems.removeAll()`.
 #[test]
 fn deleting_a_clipping_path_releases_its_mask() {
@@ -5148,7 +5095,8 @@ fn deleting_a_clipping_path_releases_its_mask() {
     let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.none", &json!({})).unwrap();
     let kids = |s: &Session| s.active().unwrap().doc.node(g).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
-    let mask = kids(&s)[0];
+    let mask = s.active().unwrap().doc.node(g).unwrap().clipping_path().unwrap().id;
+    assert_eq!(kids(&s).len(), 3);
     assert!(matches!(s.active().unwrap().doc.node(mask).unwrap().kind, NodeKind::Compound { .. }));
     s.execute("object.setProps", &json!({"id": mask.0, "name": "mask"})).unwrap();
     let clips = |s: &Session| s.active().unwrap().doc.node(g).unwrap().clips();
@@ -5985,4 +5933,60 @@ fn json_stringify_writes_a_collection() {
          try { p.toJSON; } catch (e) { m = e.message; } vc.log(m);",
     );
     assert_eq!(out, vec![json!(["{}", "{\"list\":[{},{}]}"]), json!("Not found")]);
+}
+
+#[test]
+fn control_bounds_charge_mask_searches() {
+    let (mut s, art, mask) = doc();
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Wide clip", |d, _| {
+        for _ in 0..2000 {
+            let n = d.reid(&d.node(art).unwrap().clone());
+            d.insert(Some(group), 0, n)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let read = |s: &mut Session, what: &str| run(s, &format!("var g = app.activeDocument.groupItems[0]; for(var n=0;n<100;n++) g.{what};"));
+    let visible = read(&mut s, "visibleBounds");
+    let control = read(&mut s, "controlBounds");
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    visible.unwrap();
+    assert!(control.unwrap_err().to_string().contains("passed more data"));
+    log(&mut s, "vc.log(app.activeDocument.groupItems[0].controlBounds);");
+}
+
+#[test]
+fn moving_a_mask_cannot_turn_its_group_into_a_tracing() {
+    for tracing_name in [false, true] {
+        let (mut s, art, mask) = doc();
+        s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+        let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.edit("Image clip fixture", |d, _| {
+            d.node_mut(art).unwrap().kind = NodeKind::Image(Box::new(vectorcraft_doc::ImageObject {
+                key: "missing".into(),
+                width: 10,
+                height: 10,
+                xf: Affine::IDENTITY,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            }));
+            d.node_mut(group).unwrap().name = Some(if tracing_name { crate::cmd::TRACE_NAME } else { "Picture" }.into());
+            Ok(())
+        })
+        .unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let source = "var g=app.activeDocument.groupItems[0]; g.pathItems[0].move(app.activeDocument.layers[0]); vc.log(g.clipped);";
+        if tracing_name {
+            assert!(failure(&mut s, source).contains("can make a tracing"));
+            assert_eq!(*s.doc().unwrap().doc, *before);
+        } else {
+            assert_eq!(log(&mut s, source), [json!(false)]);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(s.doc().unwrap().doc.node(group).unwrap().clips());
+        }
+    }
 }

@@ -1873,12 +1873,13 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let id = s.edit(if on_path { "Type on a Path" } else { "Area Type" }, |d, sel| {
         let (par, idx, _) = d.position(pid).ok_or(EngineError::NoNode(pid))?;
-        d.remove(pid)?;
         let id = d.alloc_id();
         let mut n = Node::new(id, NodeKind::Text(Box::new(t)));
         n.appearance = Appearance::default().into();
         n.opacity = node.opacity;
         n.name = node.name.clone();
+        super::object::mark_replacement(d, &[pid], &mut n);
+        d.remove(pid)?;
         d.insert(par, idx, n)?;
         sel.set([id]);
         Ok(id)

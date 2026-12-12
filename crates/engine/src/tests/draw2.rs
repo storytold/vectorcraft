@@ -1755,7 +1755,8 @@ fn knife_keeps_both_pieces_of_a_clipping_path_in_the_mask() {
     s.execute("select.set", &json!({"ids": [mask.0]})).unwrap();
     let children = |s: &Session| s.doc().unwrap().doc.node(group).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
     let check = |s: &Session, contours: usize| {
-        assert_eq!(children(s), [mask, art], "the mask stays first and the art stays the art");
+        assert_eq!(children(s), [art, mask], "the mask stays on top and the art stays the art");
+        assert_eq!(s.doc().unwrap().doc.node(group).unwrap().clipping_path().map(|n| n.id), Some(mask));
         assert_eq!(path(s, mask).subpaths.len(), contours);
         let image = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default());
         for (x, y) in [(100, 150), (200, 150), (60, 60), (240, 240)] {

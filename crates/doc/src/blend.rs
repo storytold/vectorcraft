@@ -1379,6 +1379,42 @@ fn child_start(children: &[Arc<Node>], s: Option<usize>) -> Option<(usize, usize
     None
 }
 
+/// Follow a persisted start through child moves, addressed by their post-move parent paths.
+/// Invalid starts keep their value, just as interpolation leaves them unselected.
+pub(crate) fn moved_start(before: &Node, after: &Node, s: usize, move_child: impl Fn(&[u32], usize) -> usize) -> usize {
+    fn follow(before: &Node, after: &Node, s: usize, path: &mut Vec<u32>, move_child: &impl Fn(&[u32], usize) -> usize) -> Option<usize> {
+        match (&before.kind, &after.kind) {
+            (NodeKind::Group { children: old, .. }, NodeKind::Group { children: new, .. }) => {
+                let (i, local) = child_start(old, Some(s))?;
+                let j = move_child(path, i);
+                path.push(u32::try_from(j).ok()?);
+                let local = follow(old.get(i)?, new.get(j)?, local, path, move_child)?;
+                path.pop();
+                Some(new[..j].iter().map(|c| start_anchor_count(c)).sum::<usize>() + local)
+            }
+            _ => (s < start_anchor_count(before)).then_some(s),
+        }
+    }
+    follow(before, after, s, &mut vec![], &move_child).unwrap_or(s)
+}
+
+/// Follow an explicit blend start through reordered group members by their identities.
+/// Missing members and invalid starts retain their value.
+pub fn reordered_start(before: &Node, after: &Node, start: usize) -> usize {
+    fn follow(before: &Node, after: &Node, start: usize) -> Option<usize> {
+        match (&before.kind, &after.kind) {
+            (NodeKind::Group { children: old, .. }, NodeKind::Group { children: new, .. }) => {
+                let (i, local) = child_start(old, Some(start))?;
+                let j = new.iter().position(|n| n.id == old[i].id)?;
+                let local = follow(&old[i], &new[j], local)?;
+                Some(new[..j].iter().map(|c| start_anchor_count(c)).sum::<usize>() + local)
+            }
+            _ => (start < start_anchor_count(before)).then_some(start),
+        }
+    }
+    follow(before, after, start).unwrap_or(start)
+}
+
 // =====================================================================================
 // Object interpolation
 // =====================================================================================
@@ -1460,6 +1496,28 @@ fn center_of(n: &Node) -> Point {
     n.geometric_bounds().map(|b| b.center()).unwrap_or_default()
 }
 
+/// Group pairing order: art in paint order, then the clipping path. Keep physical indices
+/// alongside children so explicit starts still name anchors in the original group.
+struct GroupChildren<'a> {
+    children: &'a [Arc<Node>],
+    mask: Option<usize>,
+}
+
+impl<'a> GroupChildren<'a> {
+    fn new(children: &'a [Arc<Node>], clip: bool) -> Self {
+        Self { children, mask: if clip { crate::clipping_path_in(children) } else { None } }
+    }
+
+    fn get(&self, i: usize) -> Option<(usize, &'a Node)> {
+        if i >= self.children.len() {
+            return None;
+        }
+        // Invert the move of the mask to the end to recover the original child index.
+        let i = self.mask.map_or(i, |k| crate::child_index_after_move(i, self.children.len() - 1, k));
+        self.children.get(i).map(|c| (i, c.as_ref()))
+    }
+}
+
 impl Lerp {
     /// Prepare `a` → `b`; `starts` as in [`PathPair::new`].
     pub fn new(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>)) -> Self {
@@ -1467,16 +1525,18 @@ impl Lerp {
             (NodeKind::Group { children: ca, clip: k1 }, NodeKind::Group { children: cb, clip: k2 })
                 if k1 == k2 && !(*k1 && ca.len() != cb.len()) =>
             {
+                // Two clips pair their clipping paths, wherever each is among its members, and their
+                // other members in order; a step has its clipping path on top ([`Self::at_eased`]).
+                let (sa, sb) = (child_start(ca, starts.0), child_start(cb, starts.1));
                 let (oa, ob) = (center_of(a), center_of(b));
                 let n = ca.len().max(cb.len());
-                // A start goes to the child holding it, counted in that child.
-                let (sa, sb) = (child_start(ca, starts.0), child_start(cb, starts.1));
+                let (ca, cb) = (GroupChildren::new(ca, *k1), GroupChildren::new(cb, *k2));
                 let at = |s: Option<(usize, usize)>, i: usize| s.filter(|s| s.0 == i).map(|s| s.1);
                 let children = (0..n)
                     .filter_map(|i| match (ca.get(i), cb.get(i)) {
-                        (Some(x), Some(y)) => Some(Lerp::new(x, y, (at(sa, i), at(sb, i)))),
-                        (Some(x), None) => Some(Lerp::new(x, &collapsed(x, ob), (at(sa, i), at(sa, i)))),
-                        (None, Some(y)) => Some(Lerp::new(&collapsed(y, oa), y, (at(sb, i), at(sb, i)))),
+                        (Some((ix, x)), Some((iy, y))) => Some(Lerp::new(x, y, (at(sa, ix), at(sb, iy)))),
+                        (Some((ix, x)), None) => Some(Lerp::new(x, &collapsed(x, ob), (at(sa, ix), at(sa, ix)))),
+                        (None, Some((iy, y))) => Some(Lerp::new(&collapsed(y, oa), y, (at(sb, iy), at(sb, iy)))),
                         (None, None) => None,
                     })
                     .collect();
@@ -1552,8 +1612,15 @@ impl Lerp {
         let base = if t < 0.5 { a } else { b };
         let mut n = match &self.shape {
             Shape::Group { children, clip } => {
-                let mut g =
-                    Node::new(NodeId(0), NodeKind::Group { children: children.iter().map(|c| Arc::new(c.at_eased(t, tc))).collect(), clip: *clip });
+                let mut members: Vec<Arc<Node>> = children.iter().map(|c| Arc::new(c.at_eased(t, tc))).collect();
+                // A clip's clipping path, paired on top ([`Self::new`]), marked as in a document.
+                if *clip {
+                    let last = members.len().saturating_sub(1);
+                    for (i, member) in members.iter_mut().enumerate() {
+                        Arc::make_mut(member).set_clipping_path(i == last);
+                    }
+                }
+                let mut g = Node::new(NodeId(0), NodeKind::Group { children: members, clip: *clip });
                 g.isolate = base.isolate;
                 g.knockout = base.knockout;
                 g
@@ -1864,7 +1931,9 @@ fn color_distance(a: &Node, b: &Node) -> Option<f64> {
         paints_difference(&[(&a.appearance.fill_paint(), &b.appearance.fill_paint()), (&a.appearance.stroke_paint(), &b.appearance.stroke_paint())])?;
     match (&a.kind, &b.kind) {
         (NodeKind::Group { children: ca, clip: k1 }, NodeKind::Group { children: cb, clip: k2 }) if k1 == k2 && !(*k1 && ca.len() != cb.len()) => {
-            for (x, y) in ca.iter().zip(cb) {
+            let n = ca.len().min(cb.len());
+            let (ca, cb) = (GroupChildren::new(ca, *k1), GroupChildren::new(cb, *k2));
+            for ((_, x), (_, y)) in (0..n).filter_map(|i| ca.get(i).zip(cb.get(i))) {
                 d = d.max(color_distance(x, y)?);
             }
         }
@@ -2661,10 +2730,12 @@ impl StepCount {
             (NodeKind::Group { children: ca, clip: k1 }, NodeKind::Group { children: cb, clip: k2 })
                 if k1 == k2 && !(*k1 && ca.len() != cb.len()) =>
             {
-                (0..ca.len().max(cb.len()))
+                let n = ca.len().max(cb.len());
+                let (ca, cb) = (GroupChildren::new(ca, *k1), GroupChildren::new(cb, *k2));
+                (0..n)
                     .map(|i| match (ca.get(i), cb.get(i)) {
-                        (Some(x), Some(y)) => self.step(x, y).saturating_sub(1),
-                        (Some(x), None) | (None, Some(x)) => self.node(x, true),
+                        (Some((_, x)), Some((_, y))) => self.step(x, y).saturating_sub(1),
+                        (Some((_, x)), None) | (None, Some((_, x))) => self.node(x, true),
                         (None, None) => 0,
                     })
                     .fold(0, usize::saturating_add)
@@ -3480,6 +3551,50 @@ mod tests {
             assert_eq!(start_point(&b, 6), Some(Point::new(120.0, 0.0)));
             assert!(second_height(&Lerp::new(&a, &b, (Some(4), Some(4))).at(0.5)) < 1e-6);
             assert!((second_height(&Lerp::new(&a, &b, (Some(4), Some(6))).at(0.5)) - 10.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn reordered_clips_keep_clicked_anchors_inside_their_original_contours() {
+        let key = |x: f64, mask_index: usize, turned: bool| {
+            let path = |y: f64| {
+                let mut p = shapes::rectangle(Rect::new(x, y, x + 10.0, y + 10.0));
+                p.subpaths.extend(shapes::rectangle(Rect::new(x, y + 20.0, x + 10.0, y + 30.0)).subpaths);
+                if turned {
+                    for sp in &mut p.subpaths {
+                        sp.anchors.rotate_left(2);
+                    }
+                }
+                Node::path(NodeId(0), p, Appearance::default_art())
+            };
+            let mut mask = path(100.0);
+            mask.set_clipping_path(true);
+            let mut children = vec![Arc::new(path(0.0)), Arc::new(path(50.0))];
+            children.insert(mask_index, Arc::new(mask));
+            Node::new(NodeId(0), NodeKind::Group { children, clip: true })
+        };
+        for mask_index in 0..3 {
+            let (a, b) = (key(0.0, mask_index, false), key(100.0, (mask_index + 1) % 3, true));
+            // Select each art child and the mask, including a later contour and a nonzero
+            // anchor within it. The two keys have different paint orders.
+            for selected in 0..3 {
+                let start = |n: &Node, anchor| {
+                    let k = n.clipping_path_index().unwrap();
+                    let i = if selected == 2 {
+                        k
+                    } else if selected >= k {
+                        selected + 1
+                    } else {
+                        selected
+                    };
+                    n.children().unwrap()[..i].iter().map(|c| start_anchor_count(c)).sum::<usize>() + 4 + anchor
+                };
+                let (sa, sb) = (start(&a, 1), start(&b, 3));
+                let clicked = start_point(&a, sa).unwrap().lerp(start_point(&b, sb).unwrap(), 0.5);
+                let step = Lerp::new(&a, &b, (Some(sa), Some(sb))).at(0.5);
+                let p = step.children().unwrap()[selected].path_data().unwrap();
+                assert!(p.subpaths[1].anchors[0].p.distance(clicked) < 1e-6, "mask {mask_index}, child {selected}: the clicked corners pair");
+            }
         }
     }
 
@@ -4846,6 +4961,21 @@ mod tests {
         assert!(drawn <= MAX_BLEND_STEPS && drawn > MAX_BLEND_STEPS - each, "{drawn}");
     }
 
+    #[test]
+    fn clip_blend_budget_counts_the_same_nested_art_as_interpolation() {
+        let key = |x, mask_first| {
+            let mut mask = square(x, 0.0, 100.0);
+            mask.set_clipping_path(true);
+            let (art, mask) = (Arc::new(nested(2, x)), Arc::new(mask));
+            let children = if mask_first { vec![mask, art] } else { vec![art, mask] };
+            Node::new(NodeId(1), NodeKind::Group { children, clip: true })
+        };
+        let (a, b) = (key(0.0, true), key(150.0, false));
+        let drawn = drawn_steps(&Lerp::new(&a, &b, (None, None)).at_eased(0.5, 0.5));
+        assert_eq!(drawn, nested_steps(2));
+        assert_eq!(StepCount::default().step(&a, &b), 1 + drawn, "one interpolated step draws one nested blend");
+    }
+
     /// Nested blends within the budget make every step their spacing asks for, as before.
     #[test]
     fn nested_blends_within_the_budget_draw_every_step() {
@@ -4968,6 +5098,30 @@ mod tests {
         let nothing = |c: Color| Node::path(NodeId(1), PathData::new(vec![]), Appearance::basic(Paint::solid(c), Paint::None, 0.0));
         assert_eq!(steps(&nothing(red), &nothing(blue)), 254, "keys without bounds whose colors differ");
         assert_eq!(steps(&nothing(red), &nothing(red)), 1, "keys without bounds of the same color");
+    }
+
+    #[test]
+    fn smooth_color_pairs_clip_art_regardless_of_mask_position() {
+        let (red, blue) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255));
+        let key = |x: f64, color: Color, mask_index: usize| {
+            let mut mask = smooth_key((x, 150.0), (20.0, 20.0), Paint::None, Paint::None, 0.0);
+            mask.set_clipping_path(true);
+            let art = smooth_key((x, 150.0), (20.0, 20.0), Paint::solid(color), Paint::None, 0.0);
+            let mut children = vec![Arc::new(art)];
+            children.insert(mask_index, Arc::new(mask));
+            Arc::new(Node::new(NodeId(1), NodeKind::Group { children, clip: true }))
+        };
+        let spec = BlendSpec { spacing: BlendSpacing::SmoothColor, ..Default::default() };
+        for mask_index in 0..2 {
+            let a = key(50.0, red, mask_index);
+            let same_position = blend_steps(&[a.clone(), key(250.0, blue, mask_index)], &spec);
+            let reversed = blend_steps(&[a.clone(), key(250.0, blue, 1 - mask_index)], &spec);
+            // Red-to-blue art needs the color count, not the nine spatial steps obtained
+            // when raw indices pair each painted child with an unpainted mask.
+            assert_eq!(same_position, vec![254]);
+            assert_eq!(reversed, same_position);
+            assert_eq!(blend_steps(&[a, key(250.0, red, 1 - mask_index)], &spec), vec![9]);
+        }
     }
 
     /// Smooth Color makes at most eight steps per point of the largest of the keys' widths and
@@ -5111,5 +5265,36 @@ mod tests {
         assert!(settled(gray(0.0), gray(100.0), BlendSpacing::SmoothColor));
         assert!(!settled(filled(0.0, 0.04, Color::rgb(0.5, 0.5, 0.5)), filled(100.0, 0.04, Color::rgb(0.5, 0.5, 0.5)), BlendSpacing::SmoothColor));
         assert!(settled(filled(0.0, 0.05, Color::rgb(0.5, 0.5, 0.5)), filled(100.0, 0.05, Color::rgb(0.5, 0.5, 0.5)), BlendSpacing::SmoothColor));
+    }
+    #[test]
+    fn generated_clip_steps_clear_competing_text_marks() {
+        for competing in [false, true] {
+            let mut mask = square(0.0, 0.0, 20.0);
+            mask.set_clipping_path(true);
+            let mut text = Node::new(NodeId(9), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "A", Default::default()))));
+            text.set_clipping_path(competing);
+            let key = Node::new(NodeId(10), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(text)], clip: true });
+            for t in [0.0, 0.5, 1.0] {
+                let step = Lerp::new(&key, &key, (None, None)).at(t);
+                let children = step.children().unwrap();
+                assert!(matches!(step.clipping_path().unwrap().kind, NodeKind::Path { .. }));
+                assert!(children.last().unwrap().is_clipping_path());
+                assert!(children[..children.len() - 1].iter().all(|n| !n.is_clipping_path()));
+            }
+        }
+    }
+    #[test]
+    fn reordered_starts_follow_nested_members_and_keep_missing_starts() {
+        let mut a = square(0.0, 0.0, 20.0);
+        a.id = NodeId(1);
+        let mut b = square(30.0, 0.0, 20.0);
+        b.id = NodeId(2);
+        let group = |children| Node::group(NodeId(10), vec![Arc::new(Node::group(NodeId(11), children))]);
+        let before = group(vec![Arc::new(a.clone()), Arc::new(b.clone())]);
+        let after = group(vec![Arc::new(b.clone()), Arc::new(a.clone())]);
+        assert_eq!(reordered_start(&before, &after, 1), start_anchor_count(&b) + 1);
+        assert_eq!(reordered_start(&before, &after, usize::MAX), usize::MAX);
+        let missing = group(vec![Arc::new(b)]);
+        assert_eq!(reordered_start(&before, &missing, 1), 1, "a removed member keeps an unresolved start");
     }
 }

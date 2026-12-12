@@ -2784,7 +2784,7 @@ fn item_control(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     // An object with nothing in it reads zeros, as its other bounds do.
     let (Some(r), f) = item_rect(h, item, true)? else { return Ok(Data::Array(vec![num(0.0), num(0.0), num(0.0), num(0.0)])) };
-    // Each object and anchor the walk visits is charged, so reading a large group's bounds again
+    // Each object, anchor and sibling checked for a clipping mark is charged, so reading a group's bounds again
     // and again counts against the run.
     let mut steps = 0u64;
     let r = with_doc(h, item.doc, |_, st| st.doc.node(item.id).map_or(r, |n| take_in_handles(n, r, &mut steps)));
@@ -2805,9 +2805,21 @@ fn take_in_handles(n: &crate::doc::Node, mut r: Rect, steps: &mut u64) -> Rect {
         *steps += 1;
         r = r.union_pt(a.p).union_pt(a.h_in).union_pt(a.h_out);
     }
-    let children = n.editing_children();
-    let children = if n.clips() { &children[..children.len().min(1)] } else { children };
-    for c in children {
+    if n.clips()
+        && let Some(children) = n.children()
+    {
+        let mask = children
+            .iter()
+            .find(|c| {
+                *steps += 1;
+                c.is_clipping_path()
+            })
+            .or_else(|| children.first());
+        if let Some(mask) = mask {
+            return take_in_handles(mask, r, steps);
+        }
+    }
+    for c in n.editing_children() {
         r = take_in_handles(c, r, steps);
     }
     r
@@ -3006,11 +3018,11 @@ fn item_remove(h: &Host, a: &[Data]) -> Answer {
 /// The clip groups and clipping layers whose clipping path is one of `ids`. Deleting a clipping
 /// path releases its mask, so the object above it does not become the clipping path.
 pub(super) fn masks_cleared_by(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
     ids.iter()
         .filter_map(|i| {
             let p = d.parent_of(*i)?;
-            let n = d.node(p)?;
-            (n.clips() && n.children()?.first().is_some_and(|c| c.id == *i)).then_some(p)
+            (clips.get(d, p) == Some(*i)).then_some(p)
         })
         .collect()
 }
@@ -3080,8 +3092,7 @@ struct Destination {
 
 /// The object a relative object of `move` or `duplicate` names: a page item or a layer of the
 /// same document as `item`. An object may go directly above or below itself: a copy goes there, as
-/// `layer.move` puts copies, and a move there leaves the object where it is. A copy (`copy`) of a
-/// clipping path cannot go below it.
+/// `layer.move` puts copies, and a move there leaves the object where it is.
 fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> std::result::Result<Destination, HostError> {
     let how = placement_of(how)?;
     let beside = matches!(how, Placement::Above | Placement::Below);
@@ -3125,15 +3136,6 @@ fn destination(h: &Host, item: Item, target: &Data, how: &Data, copy: bool) -> s
                 (parent, Some(target))
             }
         };
-        // The clipping path stays at the bottom of its clip group or clipping layer. Moving the
-        // clipping path below itself leaves it where it is.
-        if how == Placement::Below
-            && (target != item.id || copy)
-            && d.node(parent).is_some_and(crate::doc::Node::clips)
-            && d.position(target).is_some_and(|(_, i, _)| i == 0)
-        {
-            return Err(HostError::Error("an object cannot go below a clipping mask".into()));
-        }
         if !editable(d, parent) {
             return Err(HostError::Error("the layer or group is hidden or locked".into()));
         }
@@ -3204,17 +3206,14 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         let d = &st.doc;
         let from = d.position(id);
         let count = d.children(Some(to.parent)).map_or(0, Vec::len) - usize::from(from.is_some_and(|(p, ..)| p == Some(to.parent)));
-        // A clip group's first child is its clipping path, and an Image Trace object's its source
-        // image: both stay first, and the source image moved within its own tracing stays where it is.
+        // An Image Trace object's source image stays first.
         if crate::cmd::is_trace_source(d, id) {
             if d.parent_of(id) == Some(to.parent) {
                 return Ok(0);
             }
             return Err(HostError::Error(SOURCE_STAYS.into()));
         }
-        let clips = d.node(to.parent).is_some_and(|n| n.clips() || crate::cmd::is_trace_group(n)) && count > 0;
-        // The clipping path itself, put back where it is, stays the clipping path.
-        let mask_stays = from.is_some_and(|(p, j, _)| p == Some(to.parent) && j == 0);
+        let tracing = d.node(to.parent).is_some_and(crate::cmd::is_trace_group) && count > 0;
         let at = match (to.how, to.beside) {
             (Placement::Top, _) => count,
             (Placement::Bottom, _) => 0,
@@ -3227,18 +3226,14 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
                     i -= 1;
                 }
                 let at = if how == Placement::Above { i + 1 } else { i };
-                // A place behind a clipping path is refused; an object put into the clip group
-                // itself goes directly above the clipping path.
-                if clips && at == 0 && !mask_stays {
-                    return Err(HostError::Error("an object cannot go below a clipping mask".into()));
+                if tracing && at == 0 {
+                    return Err(HostError::Error(SOURCE_STAYS.into()));
                 }
                 at
             }
             (_, None) => count,
         };
-        // Any other place for the clipping path is left to `node.move`, which refuses it.
-        let stays = mask_stays && at == 0;
-        let at = if clips && !stays { at.max(1) } else { at };
+        let at = if tracing { at.max(1) } else { at };
         // The index `node.move` puts the object at: art stays below the ruler guides.
         // This is `Node::insert_index` on the parent's children without the object, read in place
         // so that no list of them is copied.
@@ -3250,7 +3245,11 @@ fn place(h: &Host, doc: Doc, id: NodeId, to: &Destination) -> std::result::Resul
         // An image left or put first in an ordinary group named as a tracing would make that group
         // one, in the group it leaves as in the group it goes into.
         let left = from.and_then(|(p, ..)| p).filter(|p| *p != to.parent);
-        if makes_tracing(d, to.parent, id, Some(at)) || left.is_some_and(|p| makes_tracing(d, p, id, None)) {
+        let released = if left.is_some() { masks_cleared_by(d, &[id]) } else { vec![] };
+        if makes_tracing(d, to.parent, id, Some(at))
+            || left.is_some_and(|p| makes_tracing(d, p, id, None))
+            || release_makes_tracing(d, &released, &[id])
+        {
             return Err(HostError::Error(NOT_A_TRACING.into()));
         }
         Ok::<_, HostError>(at)
@@ -3346,17 +3345,15 @@ fn item_z_order(h: &Host, a: &[Data]) -> Answer {
     }
     refuse_protected_edit(h, item)?;
     selection_ids(h, item.doc, arg(a, 0))?;
-    // The Arrange commands keep a clipping path at the bottom of its parent and the art below the
-    // parent's ruler guides, so the item's place is counted among the art above the clipping path.
-    // The source image an Image Trace object keeps first stays first, and the other objects in it
-    // stay above it.
+    // Arrange keeps art below the ruler guides and keeps Shaper and Image Trace source objects
+    // first in their containers.
     let (before, floor, art, parent, source, in_trace) = with_doc(h, item.doc, |_, st| {
         let d = &st.doc;
         let at = d.position(item.id);
         let parent = at.and_then(|(p, ..)| p);
         let in_trace = parent.and_then(|p| d.node(p)).is_some_and(crate::cmd::is_trace_group);
-        let clips = parent.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips);
-        let floor = usize::from(clips || in_trace);
+        let shaper = parent.and_then(|p| d.node(p)).is_some_and(|n| n.extras().shaper.is_some());
+        let floor = usize::from(shaper || in_trace);
         let art = at.and_then(|(p, ..)| d.children(p)).map_or(0, |c| crate::doc::Node::guide_run_start(c));
         (at.map(|(_, i, _)| i), floor, art, parent, crate::cmd::is_trace_source(d, item.id), in_trace)
     });

@@ -39,6 +39,11 @@ impl Scratch {
             Some(m) => m,
             None => n.clone(),
         };
+        // What a clipping path becomes (type's outlines, outlined strokes, expanded art) stays its
+        // clip's clipping path, wherever it lies among the members.
+        if n.is_clipping_path() && !m.is_clipping_path() {
+            m.set_clipping_path(true);
+        }
         if !matches!(m.kind, NodeKind::Compound { .. })
             && let Some(ch) = m.children_mut()
         {
@@ -55,8 +60,9 @@ pub(crate) fn outlined_text(n: &Node) -> Option<Node> {
     effects::outline_text(n).map(|g| Node { knockout: Knockout::Off, ..carry(n, g) })
 }
 
-/// `to` (art made from `from`) with `from`'s name, transparency, opacity mask and effects.
+/// `to` (art made from `from`) with `from`'s clipping role, name, transparency, opacity mask and effects.
 pub(crate) fn carry(from: &Node, mut to: Node) -> Node {
+    to.set_clipping_path(from.is_clipping_path());
     to.name = from.name.clone();
     to.opacity = from.opacity;
     to.blend = from.blend;

@@ -571,14 +571,17 @@ fn cropped_by(mode: &str, width: f64, art: Art, layer: bool) -> (Session, u64) {
     };
     let [x, y, w, h] = CROP;
     let clip = run(&mut s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h}))["id"].clone();
-    if let Some(layer) = layer {
+    let container = if let Some(layer) = layer {
         run(&mut s, "layer.clippingMask.toggle", json!({"id": layer}));
         run(&mut s, "select.set", json!({"ids": [art]}));
-        return (s, layer);
-    }
-    run(&mut s, "select.set", json!({"ids": [art, clip]}));
-    let group = run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap();
-    (s, group)
+        layer
+    } else {
+        run(&mut s, "select.set", json!({"ids": [art, clip]}));
+        run(&mut s, "object.clippingMask.make", json!({}))["id"].as_u64().unwrap()
+    };
+    let group = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(container)).unwrap();
+    assert_eq!(group.clipping_path().map(|path| path.id.0), Some(clip.as_u64().unwrap()), "the crop rectangle became the clipping path");
+    (s, container)
 }
 
 /// `document.exportPdf` with `p`, read back.
@@ -690,12 +693,13 @@ fn flattening_cropped_art_for_pdfx_keeps_the_art_under_its_hidden_part() {
             run(s, "transparency.set", json!({"opacity": 80}));
             let doc = s.doc_mut().unwrap();
             let mut d = (*doc.doc).clone();
-            let clip = d.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[0].id;
+            let clip = d.node(vectorcraft_doc::NodeId(group)).unwrap().clipping_path().unwrap().id;
             let mut ring = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 50.0, 130.0, 110.0));
             ring.subpaths.extend(craft_geom::shapes::rectangle(craft_geom::Rect::new(70.0, 65.0, 110.0, 95.0)).subpaths);
-            if let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &mut d.node_mut(clip).unwrap().kind {
-                (*path, *rule) = (ring, craft_geom::FillRule::EvenOdd);
-            }
+            let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &mut d.node_mut(clip).unwrap().kind else {
+                panic!("the crop rectangle should be a path");
+            };
+            (*path, *rule) = (ring, craft_geom::FillRule::EvenOdd);
             doc.doc = d.into();
         }),
     ];
@@ -725,8 +729,13 @@ fn flattening_cropped_art_for_pdfx_keeps_the_art_under_its_hidden_part_with_each
     }
     // A cropped rectangle with a solid fill, rasterized whole.
     let (mut s, group) = cropped("cmyk", 400.0, Art::Gradient);
-    let art = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[1].id.0;
+    let clip = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap();
+    let mask = clip.clipping_path().unwrap().id;
+    let art = clip.children().unwrap().iter().find(|c| c.id != mask).unwrap().id.0;
     run(&mut s, "paint.setFill", json!({"ids": [art], "color": "#c04020"}));
+    let group_node = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap();
+    let clipped_art = group_node.children().unwrap().iter().find(|c| c.id != mask).unwrap();
+    assert!(matches!(clipped_art.appearance.fill_paint(), vectorcraft_color::Paint::Solid { .. }), "the clipped art has a solid fill");
     run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 80}));
     check_flat_files(&mut s, &json!({"flattener": {"balance": 0}}), "solid fill, balance 0", &mut wrong);
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -909,7 +918,7 @@ fn flattening_for_pdfx_keeps_the_art_of_a_clipping_layer_over_its_clipping_path_
     let mut wrong = vec![];
     for mode in ["cmyk", "rgb"] {
         let (mut s, layer) = clipping_layer_over_a_rectangle(mode);
-        let clip = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(layer)).unwrap().children().unwrap()[0].id.0;
+        let clip = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(layer)).unwrap().clipping_path().unwrap().id.0;
         run(&mut s, "paint.setFill", json!({"ids": [clip], "color": "#ffdd00"}));
         let reference = drawn(&read_back(&mut s, &json!({})));
         for flat in FLAT_FILES {

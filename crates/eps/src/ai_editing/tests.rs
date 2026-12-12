@@ -17038,6 +17038,45 @@ fn dynamic_instance_doc(art: impl FnOnce(&mut Document) -> Node, overrides: Vec<
     doc
 }
 
+#[test]
+fn dynamic_instance_changes_follow_art_when_the_reader_puts_the_clipping_path_first() {
+    let doc = dynamic_instance_doc(
+        |doc| {
+            let mut art = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+            art.name = Some("Changed art".into());
+            let mut mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 15.0, 15.0)), Appearance::default());
+            mask.name = Some("Mask".into());
+            mask.set_clipping_path(true);
+            let clip = group(doc, vec![art, mask], true);
+            let outside = square(doc, Rect::new(20.0, 0.0, 30.0, 10.0), LEAF);
+            group(doc, vec![outside, clip], false)
+        },
+        vec![vectorcraft_doc::SymbolOverride { path: vec![1, 0], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+    );
+    let source_art = doc.symbols[0].art.clone();
+    let source_changes = doc.layers[0].children().unwrap()[0].extras().symbol_overrides.clone();
+    let back = read_back(&doc);
+    assert!(back.symbols[0].dynamic);
+    let instance = &back.layers[0].children().unwrap()[0];
+    assert!(matches!(instance.kind, NodeKind::SymbolInstance { .. }));
+    let changes = &instance.extras().symbol_overrides;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, [1, 1]);
+    assert_eq!(changes[0].fill, source_changes[0].fill);
+    let back_clip = &back.symbols[0].art.children().unwrap()[1];
+    assert_eq!(back_clip.clipping_path_index(), Some(0));
+    let back_mask = back_clip.clipping_path().unwrap();
+    assert_eq!(back_mask.name.as_deref(), Some("Mask"));
+    assert_eq!(back_mask.geometric_bounds().unwrap().width(), 15.0);
+    let target = vectorcraft_doc::symbol_overrides::part(&back.symbols[0].art, &changes[0].path).unwrap();
+    assert_eq!(target.name.as_deref(), Some("Changed art"));
+    assert_eq!(doc.symbols[0].art, source_art);
+    let source_clip = &doc.symbols[0].art.children().unwrap()[1];
+    assert_eq!(source_clip.clipping_path_index(), Some(1));
+    assert_eq!(source_clip.children().unwrap()[0].name.as_deref(), Some("Changed art"));
+    assert_eq!(doc.layers[0].children().unwrap()[0].extras().symbol_overrides, source_changes);
+}
+
 /// Exports `doc`, checks that its one instance is written as its art with [`writer::SYMBOL_ART`], and
 /// returns the fills of the paths it reads back as and the opacities of all its objects.
 fn dynamic_instance_as_art(doc: &Document) -> (Vec<Paint>, Vec<f32>) {

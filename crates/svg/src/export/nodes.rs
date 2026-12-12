@@ -131,10 +131,13 @@ fn image_pieces(children: &[std::sync::Arc<Node>]) -> bool {
     children.len() > 1
         && children.iter().all(|c| {
             let (shape, im) = match (&c.kind, c.extras().mask.as_deref()) {
-                (NodeKind::Group { children, clip: true }, _) => match children.as_slice() {
-                    [clip, im] => (&**clip, &**im),
-                    _ => return false,
-                },
+                // The triangle below or above the image ([`vectorcraft_doc::split_clipping_path`]).
+                (NodeKind::Group { children, clip: true }, _) if children.len() == 2 => {
+                    let Some((clip, mut clipped)) = vectorcraft_doc::split_clipping_path(children) else { return false };
+                    let Some(im) = clipped.next() else { return false };
+                    (&**clip, &**im)
+                }
+                (NodeKind::Group { clip: true, .. }, _) => return false,
                 (NodeKind::Image(_), Some(m)) => (&*m.art, &**c),
                 _ => return false,
             };
@@ -928,7 +931,9 @@ impl Writer<'_> {
                 self.line("</g>");
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                let Some((clip, rest)) = children.split_first() else { return };
+                let Some((clip, rest)) = vectorcraft_doc::split_clipping_path(children) else { return };
+                // The clipped members, bottom to top, wherever the clipping path sits among them.
+                let rest: Vec<std::sync::Arc<Node>> = rest.cloned().collect();
                 let cid = self.fresh_id("clip-path");
                 self.def(1, &format!("<clipPath id=\"{cid}\">"));
                 // The region every output clips to; with nothing to clip by, an empty clip path
@@ -955,7 +960,7 @@ impl Writer<'_> {
                 if let Some(fill) = &paint.fill {
                     self.node(fill);
                 }
-                self.group_children(n, rest);
+                self.group_children(n, &rest);
                 self.depth -= 1;
                 self.line("</g>");
                 if let Some(stroke) = &paint.stroke {
@@ -1010,7 +1015,7 @@ impl Writer<'_> {
                     props.push(("image-rendering", "pixelated".into()));
                 }
                 let a = self.attrs(&props);
-                if let Some(shared) = self.shared_images.get(&(im.key.clone(), im.width, im.height)) {
+                if let Some(shared) = self.shared_images.get(&(im.key.clone(), im.width, im.height, im.link.as_ref().map(|l| l.path.clone()))) {
                     let shared = shared.clone();
                     self.line(&format!("<use{id} transform=\"{m}\"{a} xlink:href=\"#{shared}\"/>"));
                     return;

@@ -676,7 +676,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         if by_members {
             // A clipping path paints its fills and strokes when they are set (`Node::clip_paint`),
             // its strokes outside the clip too, whether or not it is shown.
-            if clips && let Some(path) = node.children().into_iter().flatten().next() {
+            if let Some(path) = node.clipping_path() {
                 let paint = path.clip_paint();
                 for part in [paint.fill, paint.stroke].into_iter().flatten() {
                     if let Some(b) = vectorcraft_render::painted_bounds_with(&symbols, &part).and_then(cut) {
@@ -691,7 +691,8 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
             } else {
                 within
             };
-            stack.extend(node.children().into_iter().flatten().skip(usize::from(clips)).map(|c| (c, within)));
+            let mask = node.clipping_path_index();
+            stack.extend(node.children().into_iter().flatten().enumerate().filter(|(i, _)| Some(*i) != mask).map(|(_, c)| (c, within)));
         } else if let Some(b) = painted() {
             obstacles.push(b);
         }

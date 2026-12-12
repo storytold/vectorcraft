@@ -1001,7 +1001,7 @@ fn rasterize_sources(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
             return Err(bad(cmd, format!("id {} is part of a compound path or another object; give that object's id", id.0)));
         }
         // A clipping path's image would clip its siblings to a rectangle.
-        if parent.is_some_and(Node::clips) && d.position(*id).is_some_and(|(_, i, _)| i == 0) {
+        if parent.and_then(Node::clipping_path).is_some_and(|c| c.id == *id) {
             let message = if parent.is_some_and(Node::is_layer) {
                 "is a layer's clipping path and cannot be rasterized on its own"
             } else {
@@ -1064,7 +1064,8 @@ fn rasterize(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (id, image_id) = s.edit("Rasterize", |d, sel| {
         let threaded = super::threads::frames(d);
-        let node = image.into_node(d);
+        let mut node = image.into_node(d);
+        super::object::mark_replacement(d, &roots, &mut node);
         let image_id = image_in(&node);
         let id = d.wrap(&roots, |_| node)?;
         // Rasterized frames of threaded text leave their threads with the text they show.

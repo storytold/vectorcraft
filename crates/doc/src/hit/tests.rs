@@ -904,9 +904,12 @@ fn a_clip_groups_own_effect_moves_where_its_mask_outline_is_hit() {
     set_drawn_art(shifted_art);
     let mut d = Document::new(400.0, 200.0);
     let l = d.layers[0].id;
-    let (mask, art) = half_clipped(&mut d);
+    let (contour, _) = half_clipped(&mut d);
+    let mut mask = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(contour)], rule: FillRule::NonZero });
+    mask.set_clipping_path(true);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 60.0)), Appearance::default_art());
     let (g, mask_id, art_id) = (d.alloc_id(), mask.id, art.id);
-    let mut clip = Node::group(g, vec![Arc::new(mask), Arc::new(art)]);
+    let mut clip = Node::group(g, vec![Arc::new(art), Arc::new(mask)]);
     clip.set_clips(true);
     clip.appearance.effects.push(effect("test.shift"));
     d.insert(Some(l), 0, clip).unwrap();
@@ -914,6 +917,10 @@ fn a_clip_groups_own_effect_moves_where_its_mask_outline_is_hit() {
     assert_eq!(hit_at(&d, 199.5, 50.0, tools), Some((mask_id, HitKind::Outline)), "the drawn edge, over the art");
     assert_eq!(hit_at(&d, 150.0, 50.0, tools).map(|h| h.0), Some(art_id), "the drawn art inside the mask");
     assert_eq!(hit_at(&d, 0.5, 50.0, tools), None, "the mask's own edge");
+    let interiors = HitOptions { unfilled_interiors: true, ..tools };
+    assert_eq!(hit_at(&d, 180.0, 80.0, interiors), None, "the compound mask's empty drawn interior");
+    assert_eq!(hit_at(&d, 150.0, 50.0, interiors).map(|h| h.0), Some(art_id), "painted art still hits");
+    assert_eq!(hit_at(&d, 199.5, 50.0, interiors), Some((mask_id, HitKind::Outline)), "the mask outline still hits");
     // The same clip group in a group whose own effect moves it.
     let mut d = Document::new(400.0, 200.0);
     let l = d.layers[0].id;

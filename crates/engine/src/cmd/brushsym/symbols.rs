@@ -54,16 +54,14 @@ impl Placement {
         Ok(Self { parent, behind, anchor })
     }
 
-    /// Inserts instance `n` where this placement puts it. In a clip group or a clipping layer the
-    /// clipping path stays at the bottom.
+    /// Inserts instance `n` where this placement puts it.
     pub(crate) fn insert(&self, d: &mut Document, n: Node) -> Result<NodeId> {
         let (parent, index) = match (self.behind, self.anchor.and_then(|a| d.position(a))) {
             (false, _) => return Ok(d.insert(self.parent, usize::MAX, n)?),
             (true, Some((par, i, _))) => (par, i),
             (true, None) => (self.parent, 0),
         };
-        let floor = usize::from(parent.and_then(|p| d.node(p)).is_some_and(Node::clips));
-        Ok(d.insert(parent, index.max(floor), n)?)
+        Ok(d.insert(parent, index, n)?)
     }
 }
 
@@ -277,13 +275,19 @@ pub(crate) fn instance_in_place(d: &mut Document, ids: &[NodeId], name: &str, xf
 /// Replace the root nodes `ids` with one instance of `name` (art already stored). Returns the id.
 fn replace_with_instance(d: &mut Document, ids: &[NodeId], name: &str, xf: Affine) -> Result<NodeId> {
     let top = *ids.last().ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+    let id = d.alloc_id();
+    let mut node = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
+    crate::cmd::object::mark_replacement(d, ids, &mut node);
+    // Symbol instances have no clipping outline (Node::clip_shapes). Keep the source intact
+    // rather than replacing its mask by an instance that would hide all the clipped art.
+    if node.is_clipping_path() {
+        return Err(EngineError::Other("A clipping path cannot be replaced with a symbol instance; keep the original art instead".into()));
+    }
     if separate(d, ids) {
-        let id = d.alloc_id();
-        return Ok(d.wrap(ids, |_| Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }))?);
+        return Ok(d.wrap(ids, |_| node)?);
     }
     let (par, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
-    let id = d.alloc_id();
-    d.insert(par, idx + 1, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf }))?;
+    d.insert(par, idx + 1, node)?;
     for r in ids {
         d.remove(*r)?;
     }
@@ -513,6 +517,7 @@ fn expanded_instance(d: &mut Document, inst: &Node, own: bool) -> Option<Node> {
         }
         art.extras_mut().mask = Some(mask.clone());
     }
+    crate::cmd::object::mark_replacement(d, &[inst.id], &mut art);
     Some(art)
 }
 
@@ -1431,28 +1436,27 @@ fn recolor_keeping_amount(d: &mut Document, id: NodeId, fill: Option<(Paint, f64
 
 /// Bring each of `ids` one place forward among its siblings past a sibling that is not one of them
 /// (`back`: one place backward). Ones already in front of (behind) every other sibling stay, and
-/// so do the clipping path of a clip group and the ruler guides above a layer's art. Returns how
+/// so do the ruler guides above a layer's art. Returns how
 /// many moved.
 fn restack(d: &mut Document, ids: &std::collections::HashSet<NodeId>, back: bool) -> Result<usize> {
     let parents: std::collections::BTreeSet<Option<NodeId>> = ids.iter().map(|id| d.parent_of(*id)).collect();
     let mut moved = 0;
     for par in parents {
-        let floor = usize::from(par.and_then(|p| d.node(p)).is_some_and(Node::clips));
         let ch = d.children_mut(par)?;
         let len = Node::guide_run_start(ch);
-        if len <= floor + 1 {
+        if len <= 1 {
             continue;
         }
         let picked = |n: &Arc<Node>| ids.contains(&n.id);
         if back {
-            for i in floor + 1..len {
+            for i in 1..len {
                 if picked(&ch[i]) && !picked(&ch[i - 1]) {
                     ch.swap(i - 1, i);
                     moved += 1;
                 }
             }
         } else {
-            for i in (floor..len - 1).rev() {
+            for i in (0..len - 1).rev() {
                 if picked(&ch[i]) && !picked(&ch[i + 1]) {
                     ch.swap(i, i + 1);
                     moved += 1;

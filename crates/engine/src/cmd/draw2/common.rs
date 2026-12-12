@@ -526,12 +526,23 @@ pub(in super::super) fn replace_with_pieces(d: &mut Document, cut: &mut Beside, 
     Ok(ids)
 }
 
-/// [`replace_with_pieces`] for the tools that also cut a clip group's clipping path (its first
-/// child): the clipping path keeps the contours of every piece in its own slot, and an empty mask
-/// stays there too, so the clipped art never becomes the mask. Other targets become the pieces.
-pub(in super::super) fn replace_cut_pieces(d: &mut Document, cut: &mut Beside, id: NodeId, pieces: Vec<PathData>) -> Result<Vec<NodeId>> {
-    let clipping_path = d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(|p| p.clips()));
-    if !clipping_path {
+/// The masks among `ids`, resolved once per parent before any replacements change the tree.
+pub(in super::super) fn clipping_targets(d: &Document, ids: impl IntoIterator<Item = NodeId>) -> std::collections::HashSet<NodeId> {
+    let mut masks = vectorcraft_doc::ClippingPathCache::default();
+    ids.into_iter().filter(|id| d.parent_of(*id).and_then(|parent| masks.get(d, parent)) == Some(*id)).collect()
+}
+
+/// [`replace_with_pieces`] with the mask role resolved before the edit: a clipping path keeps
+/// every contour in its own slot, including an empty mask, so clipped art never becomes the mask.
+/// Other targets become separate pieces.
+pub(in super::super) fn replace_cut_pieces(
+    d: &mut Document,
+    cut: &mut Beside,
+    id: NodeId,
+    pieces: Vec<PathData>,
+    clipping: bool,
+) -> Result<Vec<NodeId>> {
+    if !clipping {
         return replace_with_pieces(d, cut, id, pieces);
     }
     set_geometry(d, id, PathData::new(pieces.into_iter().flat_map(|p| p.subpaths).collect()))?;
