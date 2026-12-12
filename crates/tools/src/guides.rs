@@ -28,7 +28,7 @@ pub(crate) use bitangent::TangentLine;
 pub use snap::{
     DEFAULT_CONSTRUCTION_ANGLES, DrawSnap, HandleSnap, Leave, PointSnap, construction_angles, distance_guides, snap_draw, snap_pick, square,
 };
-pub(crate) use snap::{SnapSettings, hold_on_path};
+pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path};
 use targets::Kind;
 pub use targets::Targets;
 #[cfg(test)]

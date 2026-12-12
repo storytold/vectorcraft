@@ -107,6 +107,55 @@ fn snap_with(cx: &ToolContext, p: Point, targets: impl FnOnce() -> Targets) -> (
     PointSnap::new(cx, targets).snap(cx, p)
 }
 
+/// Show one short guide per axis where a moved point or edge actually meets a gridline.
+pub(crate) fn grid_snap_guides(cx: &ToolContext, points: impl IntoIterator<Item = Point>) -> Vec<Overlay> {
+    grid_snap_guides_near(cx, points, None)
+}
+
+/// Keep a long snapped edge's mark beside the drag, even with its corners outside the canvas.
+pub(crate) fn grid_move_guides(cx: &ToolContext, bounds: Rect, drag: Point) -> Vec<Overlay> {
+    let near = Point::new(drag.x.clamp(bounds.x0, bounds.x1), drag.y.clamp(bounds.y0, bounds.y1));
+    grid_snap_guides_near(cx, [bounds.origin(), Point::new(bounds.x1, bounds.y1)], Some(near))
+}
+
+pub(super) fn aligned_grid_line(value: f64, step: f64) -> Option<f64> {
+    let line = craft_geom::snap::snap_to_grid(value, step, 0.0);
+    ((value - line).abs() <= step * 1e-8).then_some(line)
+}
+
+fn grid_snap_guides_near(cx: &ToolContext, points: impl IntoIterator<Item = Point>, near: Option<Point>) -> Vec<Overlay> {
+    let step = cx.grid_step();
+    if !cx.snap_to_grid || !cx.alignment_guides || !step.is_finite() || step <= 0.0 {
+        return vec![];
+    }
+    let on_grid = |n: f64| aligned_grid_line(n, step).is_some();
+    let arm = cx.tol(34.0);
+    let visible = |p| {
+        cx.screen
+            .is_none_or(|screen| screen.to_screen(p).is_some_and(|(x, y)| (0.0..=screen.size.0).contains(&x) && (0.0..=screen.size.1).contains(&y)))
+    };
+    let mut vertical = None;
+    let mut horizontal = None;
+    let prefer = |current: &mut Option<(Point, Vec2)>, p: Point, arm: Vec2| {
+        if current.is_none_or(|(q, _)| !visible(q) && visible(p)) {
+            *current = Some((p, arm));
+        }
+    };
+    for p in points {
+        if on_grid(p.x) {
+            prefer(&mut vertical, Point::new(p.x, near.map_or(p.y, |near| near.y)), Vec2::new(0.0, arm));
+        }
+        if on_grid(p.y) {
+            prefer(&mut horizontal, Point::new(near.map_or(p.x, |near| near.x), p.y), Vec2::new(arm, 0.0));
+        }
+    }
+    [vertical, horizontal]
+        .into_iter()
+        .flatten()
+        .map(|(p, arm)| Overlay::GridSnapGuide { a: p - arm, b: p + arm, color: cx.smart_guide_color })
+        .collect()
+}
+
 /// Snapping for a dragged point, its targets gathered once (when the drag begins): what
 /// [`snap_draw`] does for a point at a time.
 pub struct PointSnap {
@@ -185,7 +234,8 @@ impl PointSnap {
             return (keep(Point::new(p.x.round(), p.y.round())), vec![]);
         }
         if cx.snap_to_grid {
-            return (keep(craft_geom::snap::snap_point_to_grid(p, cx.grid_step())), vec![]);
+            let q = keep(craft_geom::snap::snap_point_to_grid(p, cx.grid_step()));
+            return (q, grid_snap_guides(cx, [q]));
         }
         match &self.targets {
             Some((t, tol)) => t.snap_from(p, from, cx.tol(*tol)),
@@ -195,8 +245,8 @@ impl PointSnap {
 
     /// Snap a bounding-box resize ([`Targets::snap_scale`]) as [`Self::snap`] snaps a point. With
     /// Snap to Pixel on for scaling, the corner or side the handle moves lines up with whole
-    /// pixels, and with Snap to Grid on it lines up with the nearest gridline, however far that
-    /// is; neither shows guides. Otherwise the handle snaps to the targets [`Self::scaling`]
+    /// pixels, and with Snap to Grid on it lines up with the nearest gridline. Otherwise
+    /// the handle snaps to the targets [`Self::scaling`]
     /// gathered. With Smart Guides and Use Preview Bounds on, the edges of the selection's
     /// geometric bounds line up with the targets, which are the other art's geometric bounds, while
     /// the handle stays on the visual box (#6436). The margins between the two boxes keep their
@@ -210,7 +260,8 @@ impl PointSnap {
         proportional: bool,
         from_center: bool,
     ) -> (Affine, Vec<Overlay>) {
-        let step = if cx.snaps_to_pixel(PixelOp::Scaling) {
+        let pixel = cx.snaps_to_pixel(PixelOp::Scaling);
+        let step = if pixel {
             Some(1.0)
         } else if cx.snap_to_grid {
             Some(cx.grid_step()).filter(|s| s.is_finite() && *s > 0.0)
@@ -221,7 +272,8 @@ impl PointSnap {
             let moved = Handle::ALL.map(|h| bx.to_doc() * (a * h.pos(bx.rect)));
             // Every point the handle moves is within half a step of a gridline, so a tolerance of
             // one step always finds one.
-            return (Targets::grid_lines(moved, step).snap_scale(bx, handle, a, proportional, from_center, step).0, vec![]);
+            let mark = (!pixel && cx.alignment_guides).then(|| (cx.tol(34.0), cx.smart_guide_color));
+            return Targets::grid_lines(moved, step, mark).snap_scale(bx, handle, a, proportional, from_center, step);
         }
         // The geometric box lines up when it turns with the box the handle drags.
         let edges = self.edges.filter(|g| (g.angle - bx.angle).abs() <= 1e-9).map(|g| (g.rect, !cx.scale_strokes));

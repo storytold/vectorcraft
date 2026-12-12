@@ -514,7 +514,16 @@ impl Tool for ArtboardTool {
                 };
                 let mut nr = scale.transform_rect_bbox(rect);
                 if proportional {
-                    nr = keep_min_side(nr, if m.alt { rect.center() } else { handle.opposite().pos(rect) });
+                    let minimum = keep_min_side(nr, if m.alt { rect.center() } else { handle.opposite().pos(rect) });
+                    if minimum != nr {
+                        let tolerance = cx.grid_step() * 1e-8;
+                        self.guides.retain(|guide| {
+                            let Overlay::GridSnapGuide { a, b, .. } = guide else { return true };
+                            let (at, edges) = if a.x == b.x { (a.x, [minimum.x0, minimum.x1]) } else { (a.y, [minimum.y0, minimum.y1]) };
+                            edges.into_iter().any(|edge| (at - edge).abs() <= tolerance)
+                        });
+                    }
+                    nr = minimum;
                 }
                 self.preview = Some(nr);
                 let mut v = rect_json(index, nr);

@@ -1735,6 +1735,14 @@ fn a_move_keeps_an_object_on_the_grid_when_its_center_is_off_it() {
     assert!(moved_by(m, (0.0, 0.0)), "{m:?}");
     let m = moved((181.0, 179.0));
     assert!(moved_by(m, (40.0, 20.0)), "{m:?}");
+    let mut tool = SelectionTool::default();
+    tool.pointer(&cx, &ev(PointerKind::Down, 150.0, 150.0));
+    tool.pointer(&cx, &ev(PointerKind::Drag, 181.0, 179.0));
+    let marks = tool.overlays(&cx);
+    assert!(marks.iter().any(|o| matches!(o, Overlay::GridSnapGuide { a, b, .. } if a.x == 140.0 && b.x == 140.0)));
+    assert!(marks.iter().any(|o| matches!(o, Overlay::GridSnapGuide { a, b, .. } if a.y == 120.0 && b.y == 120.0)));
+    tool.pointer(&cx, &ev(PointerKind::Up, 181.0, 179.0));
+    assert!(!tool.overlays(&cx).iter().any(|o| matches!(o, Overlay::GridSnapGuide { .. })));
     // With Shift, level and diagonal moves by 8 come back to where they started too.
     let (m, _) = shift_moved(&cx, (158.0, 150.0));
     assert!(moved_by(m, (0.0, 0.0)), "{m:?}");

@@ -740,6 +740,81 @@ fn draw_snap_gathers_once_per_document_state() {
     assert!((q.y - 0.0).abs() < 1e-9, "{q:?}");
 }
 
+#[test]
+fn grid_feedback_marks_reached_axes_and_the_alignment_switch_only_hides_the_marks() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&d, &s, &p) };
+    let point = Point::new(39.0, 57.0);
+    let (snapped, marks) = snap_draw(&c, point, &[]);
+    assert_eq!(snapped, Point::new(40.0, 60.0));
+    assert_eq!(marks.len(), 2);
+    assert!(matches!(&marks[0], Overlay::GridSnapGuide { a, b, .. } if a.x == 40.0 && b.x == 40.0));
+    assert!(matches!(&marks[1], Overlay::GridSnapGuide { a, b, .. } if a.y == 60.0 && b.y == 60.0));
+    let one_axis = snap::grid_snap_guides(&c, [Point::new(40.0, 61.0)]);
+    assert!(matches!(one_axis.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 40.0 && b.x == 40.0));
+    let off = ToolContext { alignment_guides: false, ..c };
+    assert_eq!(snap_draw(&off, point, &[]), (snapped, vec![]));
+}
+
+#[test]
+fn a_long_grid_snapped_edge_marks_the_visible_area_near_the_drag() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&d, &s, &p) };
+    let marks = grid_move_guides(&c, Rect::new(40.0, -5000.0, 241.0, 5001.0), Point::new(82.0, 403.0));
+    assert!(
+        marks.iter().any(|mark| { matches!(mark, Overlay::GridSnapGuide { a, b, .. } if a.x == 40.0 && b.x == 40.0 && a.y < 403.0 && b.y > 403.0) })
+    );
+}
+
+#[test]
+fn a_vertical_path_resize_marks_the_horizontal_gridline_only() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    let bounds = OrientedBox { rect: Rect::new(41.0, 0.0, 41.0, 15.0), angle: 0.0 };
+    let scale = Affine::scale_non_uniform(1.0, 1.25);
+    let (snapped, marks) = PointSnap::scaling(&c, Targets::default).snap_scale(&c, &bounds, Handle::Bottom, scale, false, false);
+    assert!(((snapped * Handle::Bottom.pos(bounds.rect)).y - 20.0).abs() < 1e-8);
+    assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.y == 20.0 && b.y == 20.0 && a.x < b.x));
+}
+
+#[test]
+fn a_proportional_resize_marks_both_moving_axes_at_a_grid_intersection() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    let snap = PointSnap::scaling(&c, Targets::default);
+    for height in [20.0, 18.0] {
+        let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, 20.0, height), angle: 0.0 };
+        let (scale, marks) = snap.snap_scale(&c, &bounds, Handle::BottomRight, Affine::scale(1.97), true, false);
+        let corner = scale * Handle::BottomRight.pos(bounds.rect);
+        assert!((corner.x - 40.0).abs() < 1e-8 && (corner.y - 2.0 * height).abs() < 1e-8, "{corner:?}");
+        assert!(marks.iter().any(|m| matches!(m, Overlay::GridSnapGuide { a, b, .. } if a.x == 40.0 && b.x == 40.0)));
+        assert_eq!(
+            marks.iter().any(|m| matches!(m, Overlay::GridSnapGuide { a, b, .. } if a.y == 40.0 && b.y == 40.0)),
+            height == 20.0,
+            "only a corner that lands at the intersection marks both axes"
+        );
+    }
+}
+
+#[test]
+fn the_grid_mark_prefers_the_visible_edge_when_both_edges_align() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (selection, paint) = (Selection::default(), paint());
+    let screen = ScreenFrame { origin: Point::new(95.0, 200.0), right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (200.0, 250.0) };
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, screen: Some(screen), ..cx(&doc, &selection, &paint) };
+    let marks = grid_move_guides(&c, Rect::new(40.0, 201.0, 240.0, 401.0), Point::new(150.0, 350.0));
+    assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 240.0 && b.x == 240.0));
+}
+
 /// A document holding point type `text` at (100, 300), 60 pt, turned `angle` radians about
 /// where it starts, and the type.
 fn glyph_doc(text: &str, angle: f64) -> (vectorcraft_doc::Document, vectorcraft_doc::TextObject) {

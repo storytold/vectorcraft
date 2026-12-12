@@ -431,6 +431,8 @@ impl MoveSnap {
         {
             d = Vec2::new((b.x0 + d.x).round() - b.x0, (b.y0 + d.y).round() - b.y0);
             guides.clear();
+        } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid) {
+            guides.extend(crate::guides::grid_move_guides(cx, b + d, start + d));
         }
         (d, guides)
     }
@@ -498,6 +500,8 @@ impl MoveSnap {
             let at = Point::new(b.x0, b.y0) + d;
             d += u * along(Vec2::new(at.x.round() - at.x, at.y.round() - at.y));
             guides.clear();
+        } else if let Some(b) = self.bounds.filter(|_| cx.snap_to_grid) {
+            guides.extend(crate::guides::grid_move_guides(cx, b + d, start + d));
         }
         (d, guides)
     }

@@ -242,9 +242,9 @@ const SNAPPED: f64 = 1e-9;
 
 /// Whether a drag step snapped: the snapped move `d` left where the pointer alone put it
 /// (`unsnapped`). With Shift the constraint (General › Constrain Angle) moves it too, so only a
-/// snap's guide tells then.
+/// smart-guide snap changes the arrow then. Dotted grid marks do not affect the cursor.
 fn snapped(d: Vec2, unsnapped: Vec2, shift: bool, guides: &[Overlay]) -> bool {
-    if shift { !guides.is_empty() } else { (d - unsnapped).hypot() > SNAPPED }
+    if shift { guides.iter().any(|guide| !matches!(guide, Overlay::GridSnapGuide { .. })) } else { (d - unsnapped).hypot() > SNAPPED }
 }
 
 pub struct DirectSelectionTool {

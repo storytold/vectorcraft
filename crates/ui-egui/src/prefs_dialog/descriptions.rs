@@ -221,7 +221,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("smartGuideColor", "The color of Smart Guide lines and labels."),
     (
         "alignmentGuides",
-        "Shows a line along the edge or center that art lines up with; off, art still lines up without the line, and Snap to Glyph does not apply.",
+        "Shows lines where art lines up with an edge or center, and dotted guides where art meets a gridline. With this off, Snap to Glyph does not apply.",
     ),
     ("objectHighlighting", "With a selection tool, outlines the unselected object under the pointer in its layer color while you are not dragging."),
     ("transformToolsGuides", "Shows the size or angle next to the pointer while you scale, rotate, shear or reflect art."),
