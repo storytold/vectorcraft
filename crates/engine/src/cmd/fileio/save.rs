@@ -124,7 +124,7 @@ impl SavePlan {
 /// File Info's dates for a save to a file: the modified date (and the created date, when it has
 /// none) become `at`. Not an undo step.
 pub fn stamp_save_dates(st: &mut DocState, at: i64) {
-    stamp_doc_dates(std::sync::Arc::make_mut(&mut st.doc), at);
+    st.stamp_dates(|doc| stamp_doc_dates(std::sync::Arc::make_mut(doc), at));
 }
 
 fn stamp_doc_dates(d: &mut Document, at: i64) {
@@ -1259,7 +1259,7 @@ impl SaveJob {
             st.opened_from_pdf_content = false;
             if let Some(at) = self.stamped {
                 if Arc::ptr_eq(&st.doc, &self.source) {
-                    st.doc = self.snapshot.clone();
+                    st.stamp_dates(|doc| doc.clone_from(&self.snapshot));
                 } else if st.same_content(&self.source) {
                     // Changed while the save ran only by changes that are not edits to save
                     // (Puppet Warp pins dropped, Edit Text ended, type laid out again after a font
