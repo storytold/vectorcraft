@@ -56,7 +56,7 @@ finish-args:
 build-options:
   no-debuginfo: true
 modules:
-  # CUPS client tools for craft-print: the runtime has libcups but not lpstat/lp/lpoptions.
+  # CUPS client tools for craft-print: queue discovery, submission, and remote media over IPPS.
   # Linked statically against this release's libcups, so a runtime update can't break them;
   # the socket path matches the host's, which --socket=cups mounts.
   - name: cups-client
@@ -67,8 +67,9 @@ modules:
         --with-dnssd=avahi --with-tls=gnutls --disable-pam --disable-dbus
       - make -C cups libs
       - make -C systemv lp lpoptions lpstat
-      - install -Dm755 -t /app/libexec/cups systemv/lp systemv/lpoptions systemv/lpstat
-      - for tool in lp lpoptions lpstat; do install -Dm755 cups-socket.sh "/app/bin/$tool"; done
+      - make -C tools ipptool
+      - install -Dm755 -t /app/libexec/cups systemv/lp systemv/lpoptions systemv/lpstat tools/ipptool
+      - for tool in lp lpoptions lpstat ipptool; do install -Dm755 cups-socket.sh "/app/bin/$tool"; done
       - install -Dm644 -t /app/share/licenses/cups LICENSE NOTICE
     sources:
       - type: archive
