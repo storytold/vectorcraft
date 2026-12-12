@@ -133,24 +133,25 @@ fn line_edit(l: &LiveShape, len: Option<f64>, angle: Option<f64>) -> Option<Live
 /// Whether a star's anchors are laid out differently after an edit: a new point count, or a ratio
 /// that changes which corners a rounded star cuts (each drawn anchor's source corner).
 fn star_relaid(old: &LiveShape, new: &LiveShape) -> bool {
-    fn layout(l: &LiveShape) -> Option<Vec<Vec<usize>>> {
-        let path = l.to_path();
-        LiveCorners::new(&path, Some(l)).map(|c| c.sources().to_vec())
-    }
-    old.star_points().is_some() && (old.star_points() != new.star_points() || layout(old) != layout(new))
+    old.star_points().is_some() && (old.star_points() != new.star_points() || corner_layout(old) != corner_layout(new))
+}
+
+/// Each drawn anchor's source corner, including cuts skipped on very small outlines.
+fn corner_layout(l: &LiveShape) -> Option<Vec<Vec<usize>>> {
+    let path = l.to_path();
+    LiveCorners::new(&path, Some(l)).map(|c| c.sources().to_vec())
 }
 
 /// Whether a live shape's anchors are laid out differently after an edit: a star's
-/// ([`star_relaid`]), a polygon's with a new side count, or an ellipse's whose pie opens, closes or
-/// changes its effective pie angles.
+/// ([`star_relaid`]), a polygon's side count or drawn corners, or an ellipse's effective pie angles.
 fn relaid(old: &LiveShape, new: &LiveShape) -> bool {
-    let whole = |(start, end): (f64, f64)| {
+    let pie = |(start, end): (f64, f64)| {
         let span = (end - start).rem_euclid(360.0);
-        span.min(360.0 - span) < 1e-9
+        (start.is_finite() && end.is_finite() && span.min(360.0 - span) >= 1e-9).then_some((start.rem_euclid(360.0), span))
     };
     match (old, new) {
-        (LiveShape::Polygon { sides: was, .. }, LiveShape::Polygon { sides: now, .. }) => was != now,
-        (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) => was != now && !(whole(*was) && whole(*now)),
+        (LiveShape::Polygon { sides: was, .. }, LiveShape::Polygon { sides: now, .. }) => was != now || corner_layout(old) != corner_layout(new),
+        (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) => pie(*was) != pie(*now),
         _ => star_relaid(old, new),
     }
 }

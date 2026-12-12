@@ -98,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Configure Shape",
             [],
             None,
-            "{ids?, radius?: pt (0 or more; fitted to half each rectangle's shorter side), radii?: [tl,tr,br,bl] (each 0 or more), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar?, spokeRatio?: 0.01 to 1, rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool} an omitted or null value keeps each shape's setting; a change to a shape's anchors drops its selected anchors and segments → {updated}",
+            "{ids?, radius?: pt (0 or more; fitted to half each rectangle's shorter side), radii?: [tl,tr,br,bl] (each 0 or more), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar?, spokeRatio?: 0.01 to 1, rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool} an omitted or null value keeps each shape's setting; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
             has_selection,
             configure
         ),
@@ -416,7 +416,7 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether an edit changes the anchor layout. Equal outlines keep it. Otherwise, only stored
 /// shapes whose current anchors match the stored outline in order, within a size-relative 1e-6,
 /// and with matching new anchor counts keep it: rectangles with the same drawn corner cuts and
-/// effective arc cut; polygons with the same side count, star status and effective arc cut;
+/// effective arc cut; polygons with the same side count, star status, corner-cut mode and effective arc cut;
 /// ellipses with the same mode and effective pie angles (dormant on whole ellipses);
 /// spirals with the same turns and direction.
 fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bool {
@@ -450,6 +450,10 @@ fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bo
             || !(pie.0.is_finite() && pie.1.is_finite())
             || (*mode != shapes::EllipseMode::Arc && (span < 1e-9 || 360.0 - span < 1e-9))
     };
+    let ellipse_pie = |pie: &(f64, f64), mode: &shapes::EllipseMode| {
+        let span = (pie.1 - pie.0).rem_euclid(360.0);
+        (!whole(pie, mode)).then_some((pie.0.rem_euclid(360.0), if span.min(360.0 - span) < 1e-9 { 360.0 } else { span }))
+    };
     let same = match (old, new) {
         (
             CustomShape::Rectangle { w, h, radii, radii_relative, pie, arc_mode, .. },
@@ -458,12 +462,17 @@ fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bo
             cut(*w, *h, radii, *radii_relative) == cut(*w2, *h2, radii2, *relative2) && effective_cut(pie, arc_mode) == effective_cut(pie2, arc_mode2)
         }
         (CustomShape::Ellipse { pie, arc_mode, .. }, CustomShape::Ellipse { pie: pie2, arc_mode: arc_mode2, .. }) => {
-            arc_mode == arc_mode2 && ((whole(pie, arc_mode) && whole(pie2, arc_mode2)) || pie == pie2)
+            arc_mode == arc_mode2 && ellipse_pie(pie, arc_mode) == ellipse_pie(pie2, arc_mode2)
         }
         (
-            CustomShape::Polygon { sides, spoke_ratio, pie, arc_mode, .. },
-            CustomShape::Polygon { sides: sides2, spoke_ratio: spoke_ratio2, pie: pie2, arc_mode: arc_mode2, .. },
-        ) => (sides, spoke_ratio.is_some(), effective_cut(pie, arc_mode)) == (sides2, spoke_ratio2.is_some(), effective_cut(pie2, arc_mode2)),
+            CustomShape::Polygon { sides, spoke_ratio, rounded, pie, arc_mode, .. },
+            CustomShape::Polygon { sides: sides2, spoke_ratio: spoke_ratio2, rounded: rounded2, pie: pie2, arc_mode: arc_mode2, .. },
+        ) => {
+            // Configured rounding suppresses stored Live Corner cuts, even when an arc leaves
+            // the same number of anchors. Compare that mode before trusting the old indices.
+            (sides, spoke_ratio.is_some(), rounded.abs() < 1e-9, effective_cut(pie, arc_mode))
+                == (sides2, spoke_ratio2.is_some(), rounded2.abs() < 1e-9, effective_cut(pie2, arc_mode2))
+        }
         (CustomShape::Spiral { turns, clockwise, .. }, CustomShape::Spiral { turns: turns2, clockwise: clockwise2, .. }) => {
             (turns, clockwise) == (turns2, clockwise2)
         }

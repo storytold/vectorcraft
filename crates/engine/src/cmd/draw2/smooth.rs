@@ -710,7 +710,7 @@ fn mark_reached_with_key(sp: &SubPath, reach: &DragReach, (share, shared): (usiz
 /// `sp` with the anchors in the drag's reach smoothed and refitted, `None` when none are in reach.
 /// A closed path whose first anchor is in reach starts at the point of the refitted path nearest
 /// that anchor's place (VectorCraft's own rule). `search` is each curved segment's share of the
-/// drag's search and the pieces the drag has left ([`mark_reached`]).
+/// drag's search and the pieces the drag has left ([`mark_reached_with_key`]).
 #[cfg(test)]
 fn smooth_subpath(sp: &SubPath, reach: &DragReach, search: (usize, &mut usize), tol: f64, sigma: f64) -> Option<SubPath> {
     smooth_subpath_with_key(sp, reach, search, tol, sigma, &mut None)

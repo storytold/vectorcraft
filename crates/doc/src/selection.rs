@@ -166,8 +166,8 @@ impl Selection {
             self.key_anchor = None;
         }
     }
-    /// Leave path `id` selected whole, without its direct-selected anchors and segments or a key
-    /// anchor on it, after an edit numbered its anchors again.
+    /// Clear path `id`'s direct-selected anchors and segments and any key anchor on it after an
+    /// edit renumbered its anchors. If the path was selected, it stays selected whole.
     pub fn select_path_whole(&mut self, id: NodeId) {
         self.anchors.remove(&id);
         self.segments.remove(&id);
