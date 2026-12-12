@@ -325,6 +325,7 @@ fn type_path_paint_routes_validate_target_and_aligned() {
             let mut p = match cmd {
                 "appearance.setItem" => json!({"index": 0, "color": "#00ff00"}),
                 "stroke.set" => json!({"weight": 7}),
+                "stroke.weightUp" | "stroke.weightDown" => json!({}),
                 _ => json!({"stroke": false}),
             };
             p[key] = value;
@@ -366,6 +367,52 @@ fn uneditable_and_perspective_type_paths_preserve_selection() {
                 assert_eq!(s.doc().unwrap().selection, before, "{reason} {mode}");
             }
         }
+    }
+}
+
+/// Attaching selected type to perspective ends type path mode, so subsequent paint follows the
+/// ordinary object selection route and cannot write a hidden type path appearance.
+#[test]
+fn perspective_attachment_returns_type_path_paint_to_the_ordinary_route() {
+    let mut ordinary = None;
+    for select_path in [false, true] {
+        let mut s = session();
+        let id = area(&mut s);
+        let command = if select_path { "select.typePath" } else { "select.set" };
+        s.execute(command, &json!({"ids": [id.0]})).unwrap();
+        s.execute("perspective.attach", &json!({"plane": "left"})).unwrap();
+        assert!(s.doc().unwrap().doc.node(id).unwrap().extras().perspective.is_some());
+        assert_eq!(s.doc().unwrap().selection.objects, [id]);
+        assert!(s.doc().unwrap().selection.type_paths.is_empty());
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        assert!(text(&s, id).type_path_paint.is_none());
+        let after = s.doc().unwrap().doc.clone();
+        if let Some(expected) = &ordinary {
+            assert_eq!(&after, expected, "painting after attachment matches ordinary object selection");
+        } else {
+            ordinary = Some(after);
+        }
+    }
+}
+
+/// Invalid blend names and non-string blends in a type path appearance row are refused before
+/// a valid opacity can change the document, selection, or undo history.
+#[test]
+fn type_path_appearance_refuses_invalid_blends_atomically() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let n = undo_len(&s);
+    for blend in [json!("bogus"), json!(42), Value::Null] {
+        let params = json!({"index": 0, "opacity": 40, "blend": blend});
+        let err = s.execute("appearance.setItem", &params).unwrap_err().to_string();
+        assert!(err.contains(&format!("unknown blend mode {blend}")), "{params}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(undo_len(&s), n);
     }
 }
 
@@ -727,6 +774,49 @@ fn transparency_edits_the_type_path_row_and_preserves_the_type() {
     assert_eq!(undo_len(&s), n + 1, "the active row is the same target");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(type_path(&s, id), before);
+}
+
+/// Invalid blend values and item-only transparency requests leave the entire document,
+/// selection, and undo history unchanged, even when an invalid blend accompanies valid opacity.
+#[test]
+fn type_path_transparency_refuses_invalid_blends_and_missing_values() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let n = undo_len(&s);
+    for (params, message) in [
+        (json!({"item": 0, "opacity": 40, "blend": "bogus"}), "unknown blend mode"),
+        (json!({"item": 0, "opacity": 40, "blend": 42}), "unknown blend mode"),
+        (json!({"item": 0}), "give opacity or blend"),
+    ] {
+        let err = s.execute("transparency.set", &params).unwrap_err().to_string();
+        assert!(err.contains(message), "{params}: {err}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(undo_len(&s), n);
+    }
+}
+
+/// Omitted transparency properties stay omitted when forwarding a selected type path row edit;
+/// opacity-only and blend-only requests preserve the other property.
+#[test]
+fn type_path_transparency_preserves_omitted_properties() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("transparency.set", &json!({"item": 0, "blend": "Multiply"})).unwrap();
+    s.execute("transparency.set", &json!({"item": 0, "opacity": 40})).unwrap();
+    let before = type_path(&s, id);
+    assert_eq!(before.fill().unwrap().opacity, 0.4);
+    assert_eq!(before.fill().unwrap().blend, vectorcraft_color::BlendMode::Multiply);
+    s.execute("transparency.set", &json!({"item": 0, "blend": "Screen"})).unwrap();
+    let after = type_path(&s, id);
+    assert_eq!(after.fill().unwrap().opacity, before.fill().unwrap().opacity);
+    assert_eq!(after.fill().unwrap().blend, vectorcraft_color::BlendMode::Screen);
 }
 
 /// Type path row edits refuse object transparency and object-only keys without changing paint or

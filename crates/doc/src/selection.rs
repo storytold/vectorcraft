@@ -376,7 +376,8 @@ impl Selection {
         let previous = ai.checked_sub(1).or_else(|| sp.closed.then_some(sp.segment_count()).and_then(|n| n.checked_sub(1)));
         (previous.is_some_and(|i| segments.contains(&(si, i))), segments.contains(&(si, ai)))
     }
-    /// Drop ids that no longer exist or are no longer editable.
+    /// Drop ids that no longer exist or are no longer editable, and end type path selection
+    /// when a selected object no longer has a type path outside perspective.
     pub fn prune(&mut self, doc: &Document) {
         // Every id this looks up, found in one walk of the tree.
         let ids = self.objects.iter().chain(self.anchors.keys()).chain(self.segments.keys()).copied().chain(self.key).chain(self.target);
@@ -384,14 +385,13 @@ impl Selection {
         // A ruler guide is selected in `guides` only, never as an object, an anchor or the key.
         found.retain(|_, p| !doc.node_at(p).is_some_and(|n| n.is_ruler_guide()));
         self.objects.retain(|id| found.contains_key(id));
-        // A type path stays selected while its type is and still has a type path, and while the
-        // selected objects are all type paths.
+        // A type path stays selected while its type is and still has a type path outside
+        // perspective, and while the selected objects are all type paths.
         self.type_paths.retain(|id| {
             self.objects.contains(id)
-                && found
-                    .get(id)
-                    .and_then(|p| doc.node_at(p))
-                    .is_some_and(|n| matches!(&n.kind, crate::NodeKind::Text(t) if t.type_path_outline().is_some()))
+                && found.get(id).and_then(|p| doc.node_at(p)).is_some_and(|n| {
+                    n.extras().perspective.is_none() && matches!(&n.kind, crate::NodeKind::Text(t) if t.type_path_outline().is_some())
+                })
         });
         if !self.objects.iter().all(|id| self.type_paths.contains(id)) {
             self.type_paths.clear();

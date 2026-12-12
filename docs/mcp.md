@@ -994,7 +994,8 @@ mode: "set"|"add"|"toggle"|"subtract"}`:
 A click with Direct Selection or Group Selection on the frame of area type that is not selected, or with Direct
 Selection on an anchor of type on a path that is not selected, selects the type path: `select.typePath {ids, mode?:
 "set"|"add"|"toggle"}` (Shift adds it). Point type has no type path, and `select.typePath` refuses it, type in
-perspective and other objects. While only type paths are selected, `paint.setFill`, `paint.setStroke`, `paint.none`,
+perspective and other objects. Attaching selected type to perspective ends type path mode and keeps the object
+selection. While only type paths are selected, `paint.setFill`, `paint.setStroke`, `paint.none`,
 `paint.swap`, `paint.default`, `paint.invert`, `paint.complement`, `paint.editGradient`, `paint.setGradientGeom`,
 `stroke.set`, `stroke.weightUp` and `stroke.weightDown` without `ids` paint the type path's own fill and stroke and
 leave the characters as they are; `item` names a fill or stroke of the type path, and `paint.proxies` and the Stroke
@@ -1006,10 +1007,12 @@ default `span: "object"` fits each path separately; invalid span values are refu
 path's visible fill or stroke reaches the type. The Appearance panel lists it as Path with its fill and stroke rows,
 which `appearance.setItem` edits. Its `index` names
 the first listed type path's row; each other type path edits the row of the same kind and rank in paint order, and a
-type path without that row is skipped. A missing first row is an error. `transparency.set` without `ids` or `id`
-edits only that row's `opacity` and `blend`, using `item` or the Appearance panel's active row and the same row
-matching, and the proxies and the Transparency panel read the type path's row. Object transparency (no row or `item:
-null`), object-only keys such as `isolate`, `knockout` and `knockoutShape`, and `target: "contents"` are refused; give
+type path without that row is skipped. A missing first row is an error. For selected type paths,
+`appearance.setItem` refuses invalid blend mode names and non-string blends before editing. `transparency.set`
+without `ids` or `id` edits only that row's `opacity` and `blend`, using `item` or the Appearance panel's active row
+and the same row matching, and the proxies and the Transparency panel read the type path's row. Invalid blend mode
+names, non-string blends, and requests with neither `opacity` nor `blend` are refused before editing. Object
+transparency (no row or `item: null`), object-only keys such as `isolate`, `knockout` and `knockoutShape`, and `target: "contents"` are refused; give
 the type object's id to edit its own transparency. `appearance.setActiveItem` also supports selected type paths and
 sets their active fill or stroke row. Other `appearance.*` commands without `ids` are refused while type paths are
 selected. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path
