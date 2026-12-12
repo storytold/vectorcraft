@@ -92,6 +92,68 @@ impl RootUnits {
         };
         Self { dpi, k, unit }
     }
+
+    /// The root's size in pixels at `self.dpi`, with attribute precision recovered where it
+    /// agrees with usvg. The caller multiplies by `k` to get points: `172.8pt` gives 230.4 pixels
+    /// at 96 DPI. With a usable `viewBox`, a side is an absolute length, a percentage of its size
+    /// (100% when missing), or follows the other side by its aspect ratio when only one is given.
+    /// A `width` or `height` that does not parse as a length counts as missing, as usvg treats it.
+    /// An unusable `viewBox` is treated as absent. Without one, a missing or percentage side
+    /// keeps both usvg values; otherwise, absolute sides can still be recovered independently.
+    /// Each recovered side must be finite, round to a finite positive f32, and be within two f32
+    /// steps of usvg's value. A side that fails this check or uses `em` or `ex` keeps usvg's value.
+    pub(super) fn size(&self, root: XNode, usvg: usvg::Size) -> (f64, f64) {
+        use svgtypes::LengthUnit as U;
+        let length = |name: &str| root.attribute(name).and_then(|v| svgtypes::Length::from_str(v.trim()).ok());
+        let absolute = |l: svgtypes::Length| match l.unit {
+            U::None | U::Px => Some(l.number),
+            U::In => Some(l.number * self.dpi),
+            U::Cm => Some(l.number * self.dpi / 2.54),
+            U::Mm => Some(l.number * self.dpi / 25.4),
+            U::Pt => Some(l.number * self.dpi / 72.0),
+            U::Pc => Some(l.number * self.dpi / 6.0),
+            U::Em | U::Ex | U::Percent => None,
+        };
+        let view_box = root
+            .attribute("viewBox")
+            .and_then(|v| svgtypes::ViewBox::from_str(v).ok())
+            // Use the same rectangle validation as usvg, including reconstructed size overflow.
+            .filter(|b| usvg::NonZeroRect::from_xywh(b.x as f32, b.y as f32, b.w as f32, b.h as f32).is_some());
+        let (w_attr, h_attr) = (length("width"), length("height"));
+        let (w, h) = match view_box {
+            Some(b) => {
+                // Missing sides are 100%, and a percentage is of the viewBox.
+                let side = |l: Option<svgtypes::Length>, full: f64| match l {
+                    None => Some(full),
+                    Some(l) if l.unit == U::Percent => Some(full * l.number / 100.0),
+                    Some(l) => absolute(l),
+                };
+                let (w, h) = (side(w_attr, b.w), side(h_attr, b.h));
+                // One side given: the other follows the viewBox's aspect ratio.
+                match (w_attr, h_attr) {
+                    (Some(_), None) => (w, w.map(|w| b.h * w / b.w)),
+                    (None, Some(_)) => (h.map(|h| b.w * h / b.h), h),
+                    _ => (w, h),
+                }
+            }
+            None => {
+                let percent = |l: Option<svgtypes::Length>| l.is_none_or(|l| l.unit == U::Percent);
+                if percent(w_attr) || percent(h_attr) {
+                    return (f64::from(usvg.width()), f64::from(usvg.height()));
+                }
+                (w_attr.and_then(absolute), h_attr.and_then(absolute))
+            }
+        };
+        let agree = |exact: Option<f64>, single: f32| {
+            exact
+                .filter(|v| {
+                    let rounded = *v as f32;
+                    v.is_finite() && rounded.is_finite() && rounded > 0.0 && rounded.to_bits().abs_diff(single.to_bits()) <= 2
+                })
+                .unwrap_or(f64::from(single))
+        };
+        (agree(w, usvg.width()), agree(h, usvg.height()))
+    }
 }
 
 /// Root user units → viewport coordinates. Use the same f32 rectangle validation and
@@ -353,5 +415,38 @@ mod tests {
         assert!(all.iter().all(|g| g.layer != Some(duplicate)), "a duplicate name goes to the first layer depth first");
         assert_eq!(all.iter().filter(|g| g.layer == Some(nested)).count(), GUIDES / 2);
         assert!(all.iter().filter(|g| g.layer != Some(nested)).all(|g| g.layer == Some(top[(g.pos as usize) % LAYERS])));
+    }
+
+    fn size(svg: &str, usvg: (f32, f32)) -> (f64, f64) {
+        let xml = roxmltree::Document::parse(svg).unwrap();
+        let root = xml.root_element();
+        RootUnits::of(root).size(root, usvg::Size::from_wh(usvg.0, usvg.1).unwrap())
+    }
+
+    #[test]
+    fn root_size_keeps_usvgs_value_when_the_attributes_disagree() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="172.8" height="100.1"/>"#;
+        assert_eq!(size(svg, (172.8, 100.1)), (172.8, 100.1));
+        let (w, h) = (172.8_f32, 100.1_f32);
+        let two = (f32::from_bits(w.to_bits() + 2), f32::from_bits(h.to_bits() + 2));
+        assert_eq!(size(svg, two), (172.8, 100.1));
+        let three = (f32::from_bits(w.to_bits() + 3), f32::from_bits(h.to_bits() + 3));
+        assert_eq!(size(svg, three), (f64::from(three.0), f64::from(three.1)));
+        // usvg resolved another size (its fallback from the art's bounds, say): its value stands.
+        assert_eq!(size(svg, (100.0, 100.0)), (100.0, 100.0));
+        // Overflow and zero stay usvg's even one step away; the other side is recovered.
+        let overflow = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1e39" height="100.1"/>"#;
+        assert_eq!(size(overflow, (f32::MAX, 100.1_f32)), (f64::from(f32::MAX), 100.1));
+        let zero = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1e-50" height="100.1"/>"#;
+        assert_eq!(size(zero, (f32::from_bits(1), 100.1_f32)), (f64::from(f32::from_bits(1)), 100.1));
+        // A viewBox whose origin single precision cannot hold is one usvg drops.
+        let far = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="1e100 0 100.00001 100.00001"/>"#;
+        assert_eq!(size(far, (100.0, 100.0)), (100.0, 100.0));
+        // So is one whose width vanishes in single precision next to its origin.
+        let flat = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="1e20 0 100.00001 100.00001"/>"#;
+        assert_eq!(size(flat, (100.0, 100.0)), (100.0, 100.0));
+        // Without a viewBox, a percentage side sizes the root from the art: both sides stay usvg's.
+        let part = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100.00001" height="100%"/>"#;
+        assert_eq!(size(part, (100.0, 100.0)), (100.0, 100.0));
     }
 }

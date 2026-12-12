@@ -10,7 +10,10 @@ use super::{
 use kurbo::{CubicBez, Line, PathSeg};
 use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::StrokeLayer;
-use vectorcraft_tools::draw2::MIN_BRUSH_SIZE;
+use vectorcraft_tools::draw2::{ERASER_MAX_FIT_TOLERANCE, MIN_BRUSH_SIZE, MIN_FIT_TOLERANCE};
+
+/// Longer sweeps keep the sampled cutter and avoid doing an additional whole-gesture fit.
+const MAX_ERASER_FIT_SAMPLES: usize = 1024;
 
 /// Split a filled path into connected pieces (each outer contour with its holes).
 pub(in super::super) fn components(pd: &PathData) -> Vec<PathData> {
@@ -294,9 +297,17 @@ pub(super) fn knife(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.eraseRegion";
+    let fidelity = p
+        .get("fidelity")
+        .filter(|v| !v.is_null())
+        .map(|_| ranged(p, "fidelity", MIN_FIT_TOLERANCE, (MIN_FIT_TOLERANCE, ERASER_MAX_FIT_TOLERANCE), C))
+        .transpose()?;
     if let Some(rect) = p.get("rect").filter(|v| !v.is_null()) {
         if p.get("points").is_some_and(|v| !v.is_null()) {
             return Err(bad(C, "give `points` or `rect`, not both"));
+        }
+        if fidelity.is_some() {
+            return Err(bad(C, "`fidelity` applies to `points`, not `rect`"));
         }
         return erase_rect(s, marquee_param(rect, C)?);
     }
@@ -334,14 +345,25 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
         (None, _) => None,
     };
     let reach = pressure.as_ref().map_or(r, |(_, v)| (size + v) / 2.0);
-    let region = pressed.clone().unwrap_or_else(|| eraser_area(&pts, size, angle, roundness));
+    let mut target_area = poly_bounds(&pts, reach);
+    let fitted = fidelity
+        .filter(|_| vary.iter().all(|(mode, variation)| *mode == Variation::Fixed || *variation == 0.0))
+        .and_then(|tol| fit_eraser_spine(&pts, tol.min(short / 64.0), squash))
+        .map(|spine| po::outline_stroke(&spine, size, Cap::Round, Join::Round, 4.0))
+        .filter(|cutter| !cutter.is_empty())
+        .map(|cutter| cutter.transformed(stretch));
+    // A fitted path can curve outside its samples' bounds.
+    if let Some(bounds) = fitted.as_ref().and_then(PathData::control_bounds) {
+        target_area = target_area.union(bounds);
+    }
+    let region = fitted.or_else(|| pressed.clone()).unwrap_or_else(|| eraser_area(&pts, size, angle, roundness));
     let outline = pressed.map(|pd| pd.to_bezpath());
     let under = |q: Point| match &outline {
         Some(bp) => fill_contains(bp, FillRule::NonZero, q),
         None => dist_to_polyline(&round, squash * q) <= r,
     };
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
-    for (id, pd, rule) in fill_targets(&st.doc, &st.selection, poly_bounds(&pts, reach), true)? {
+    for (id, pd, rule) in fill_targets(&st.doc, &st.selection, target_area, true)? {
         if erase_as_area(&st.doc, id, &pd) {
             let pd = eraser_fill_operand(pd);
             if po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
@@ -353,6 +375,44 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     apply_plan(s, "Eraser", plan)
+}
+
+/// A compact cutter spine for a smooth forward sweep. Sharp turns and loops stay sampled.
+fn fit_eraser_spine(pts: &[Point], fidelity: f64, squash: craft_geom::Affine) -> Option<PathData> {
+    if !(3..=MAX_ERASER_FIT_SAMPLES).contains(&pts.len()) {
+        return None;
+    }
+    let [first, .., last] = pts else {
+        return None;
+    };
+    let axis = squash * *last - squash * *first;
+    // A forward-only sweep in the circular tip's space avoids fitting paths that loop back.
+    if pts.windows(2).any(|w| (squash * w[1] - squash * w[0]).dot(axis) <= 0.0) {
+        return None;
+    }
+    let corner = 30_f64.to_radians().cos();
+    let sharp_turn = |w: &[Point]| {
+        let (a, b) = (w[1] - w[0], w[2] - w[1]);
+        a.dot(b) < a.hypot() * b.hypot() * corner
+    };
+    if pts.windows(3).any(sharp_turn) {
+        return None;
+    }
+    let sampled = PathData::single(SubPath::polyline(pts, false));
+    let fitted = po::simplify(&sampled, fidelity);
+    // A stroke with no substantial reduction keeps its sampled geometry.
+    if fitted.anchor_count() >= sampled.anchor_count() / 2 {
+        return None;
+    }
+    let fitted = fitted.transformed(squash);
+    // Ordered projections of all controls keep the fitted curve moving forward too.
+    let forward = fitted.subpaths.iter().all(|sp| {
+        (0..sp.segment_count()).all(|i| {
+            let c = sp.segment(i);
+            (c.p3 - c.p0).dot(axis) > 0.0 && [c.p1 - c.p0, c.p2 - c.p1, c.p3 - c.p2].iter().all(|step| step.dot(axis) >= 0.0)
+        })
+    });
+    forward.then_some(fitted)
 }
 
 /// Whether the target is erased as filled area rather than as an open outline.
