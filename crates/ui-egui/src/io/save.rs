@@ -1396,7 +1396,7 @@ pub(crate) struct ReplaceAsk {
 }
 
 impl ReplaceAsk {
-    /// For an export to `path`, the file a save panel picked (empty for an export into a folder).
+    /// `path` is the file whose replacement the save panel approved, or empty without that approval.
     pub(crate) fn new(app: &mut VectorcraftApp, path: &str) -> Self {
         let (exists, allowed) = checks_replaced(app);
         let (path, known) = (path.to_string(), allowed.clone());

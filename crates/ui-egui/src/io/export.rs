@@ -655,15 +655,17 @@ pub fn export_for_screens(app: &mut VectorcraftApp, params: Value) -> Result<Val
 /// those that are there, as a save asks ([`ReplaceAsk`]): the reply is `{pending: "replaceFiles"}`,
 /// or comes once the background thread gets to the export.
 pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
-    export_files_then(app, id, params, None)
+    export_files_then(app, id, params, None, None)
 }
 
-/// Runs the continuation only after the export writes successfully, carrying it through replacement questions.
+/// Runs `then` after a successful write. A synchronous replacement answer resumes `retry` when supplied,
+/// so a joint export can validate both requests again before either writes.
 pub(crate) fn export_files_then(
     app: &mut VectorcraftApp,
     id: &str,
     mut params: Value,
     then: Option<crate::dialogs::confirm::Then>,
+    retry: Option<crate::dialogs::confirm::Then>,
 ) -> Result<Value, String> {
     let asking = ReplaceAsk::new(app, "");
     let (again, p) = (id.to_string(), params.clone());
@@ -691,15 +693,19 @@ pub(crate) fn export_files_then(
         // Made at once, after the exports and saves started before it.
         background::wait_all(app);
         let r = if folder.is_empty() && is_web(app) { app.run_for_download(id, params) } else { run_asking(app, &asking, id, params) }?;
-        let replaces = ReplaceAsk::replaces(&r);
+        let mut replaces = ReplaceAsk::replaces(&r);
+        if hidden.is_some() {
+            replaces = replaces.into_iter().map(|p| format!("{folder}/{p}")).collect();
+        }
         if !replaces.is_empty() {
-            return Ok(asking.ask(app, &replaces, Box::new(move |app| export_files_then(app, &again, p, then))));
+            let retry = retry.unwrap_or_else(|| Box::new(move |app| export_files_then(app, &again, p, then, None)));
+            return Ok(asking.ask(app, &replaces, retry));
         }
         let r = report_exported(app, r, &folder, hidden.as_deref(), open_location)?;
         return then.map_or(Ok(r), |then| then(app));
     }
     let at = app.session.journal.len();
-    let export = asking
+    let mut export = asking
         .checking(app, |app| app.session.prepare_screen_export(id, &params))
         .map_err(|e| e.to_string())
         .inspect_err(|e| app.ui.status = e.clone())?;
@@ -711,9 +717,10 @@ pub(crate) fn export_files_then(
     if !replaces.is_empty() {
         // Asked before the export starts: it is journaled, and its settings remembered, when it
         // runs again.
-        return Ok(asking.ask(app, &replaces, Box::new(move |app| export_files_then(app, &again, p, then))));
+        return Ok(asking.ask(app, &replaces, Box::new(move |app| export_files_then(app, &again, p, then, retry))));
     }
-    write_prepared(app, Arc::new(Mutex::new(Some(export))), ExportTo { folder, hidden, open_location }, asking, step, then)
+    let settings = export.take_settings();
+    write_prepared(app, Arc::new(Mutex::new(Some(export))), ExportTo { folder, hidden, open_location }, asking, step, then, settings)
 }
 
 /// Where a prepared export goes.
@@ -733,6 +740,7 @@ fn write_prepared(
     asking: ReplaceAsk,
     step: Option<WrittenStep>,
     then: Option<crate::dialogs::confirm::Then>,
+    settings: Option<fileio::ScreenExportSettings>,
 ) -> Result<Value, String> {
     let label = format!("Exporting {}", fileio::file_name(&to.folder));
     let started = format!("{label}…");
@@ -766,11 +774,14 @@ fn write_prepared(
             }
             let again = move |app: &mut VectorcraftApp| {
                 let asking = ReplaceAsk::new(app, "");
-                write_prepared(app, export, to, asking, step, then)
+                write_prepared(app, export, to, asking, step, then, settings)
             };
             return Ok(asking.ask(app, &replaces, Box::new(again)));
         }
         let r = r.inspect_err(|e| report_write_error(app, true, &to.folder, e))?;
+        if let Some(settings) = settings {
+            settings.remember(&mut app.session);
+        }
         let r = report_exported(app, r, &to.folder, to.hidden.as_deref(), to.open_location)?;
         if let Some(step) = step {
             step.journal(app);

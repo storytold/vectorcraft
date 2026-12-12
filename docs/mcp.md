@@ -2597,7 +2597,8 @@ the folder, and `file.saveForWeb` before it replaces output files other than the
 The reply is `{"pending": "replaceFiles"}`, and nothing is written until the question is answered (`replaceFiles` in
 [control-protocol.md](control-protocol.md)). The engine's `document.exportForScreens`, `assets.export`,
 `assets.export3D` and `document.exportForWeb` replace them without asking.
-The Asset Export panel rejects mesh and picture outputs that share a path before writing either.
+The Asset Export panel rejects mesh and picture outputs that resolve to the same file before writing either.
+Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
 
 A saved PDF preset or Export for Screens preset that holds a key that is no longer read keeps loading. The Export for
 Screens dialog opens remembered settings and presets without such keys, and the Asset Export panel leaves them out of

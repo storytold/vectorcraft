@@ -220,22 +220,24 @@ pub(crate) fn export_file(app: &mut VectorcraftApp, p: &Value) -> Result<Value, 
     let mut q = p.clone();
     let path = q.as_object_mut().and_then(|o| o.remove("path")).and_then(|v| v.as_str().map(str::to_string));
     let r = app.session.execute("css.export", &q).map_err(|e| e.to_string())?;
-    // PLAN: assumed `io::target_path(app, path, ext, then)` as files-w9 (decide files-2) gives it.
     let picked = path.is_none();
-    io::target_path(app, path, "css", move |app, path| write_export(app, r, path, picked))
+    io::target_path(app, path, "css", move |app, path| {
+        let approved = picked && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
+        write_export(app, r, path, approved)
+    })
 }
 
 /// The sheet and the pictures of `css.export`'s reply `r`, written at `path` and beside it, after
 /// asking whether to replace existing output files except the file confirmed by the save panel ([`io::ReplaceAsk`]).
-fn write_export(app: &mut VectorcraftApp, r: Value, path: String, picked: bool) -> Result<Value, String> {
+fn write_export(app: &mut VectorcraftApp, r: Value, path: String, approved: bool) -> Result<Value, String> {
     let folder = std::path::Path::new(&path).parent();
     let beside = |name: &str| folder.map_or_else(|| name.to_string(), |f| f.join(name).to_string_lossy().into_owned());
-    let asking = io::ReplaceAsk::new(app, if picked { &path } else { "" });
+    let asking = io::ReplaceAsk::new(app, if approved { &path } else { "" });
     let mut pictures: Vec<String> = r["images"].as_array().into_iter().flatten().filter_map(|im| im["name"].as_str()).map(beside).collect();
     pictures.push(path.clone());
     let there = asking.files(&pictures);
     if !there.is_empty() {
-        return Ok(asking.ask(app, &there, Box::new(move |app| write_export(app, r, path, picked))));
+        return Ok(asking.ask(app, &there, Box::new(move |app| write_export(app, r, path, approved))));
     }
     io::write_to(&mut app.services, &path, r["data"].as_str().unwrap_or_default().as_bytes())?;
     let mut images = Vec::new();

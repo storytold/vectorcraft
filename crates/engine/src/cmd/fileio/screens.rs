@@ -630,7 +630,7 @@ pub(crate) fn check_settings(s: &Session, p: &Value) -> Result<()> {
 /// same key, and so do `ΟΣ`, `ος` and `οσ` (`ΟΣ`); `ᾈ` and `ᾀ` give `ᾀ`, and `ß` stays `ß`.
 /// Dotless `ı` stays `ı`, as NTFS and Unicode case folding outside Turkic languages keep it apart
 /// from `i` and `I`.
-pub fn fold(name: &str) -> String {
+pub(super) fn fold(name: &str) -> String {
     name.to_lowercase()
         .chars()
         .map(|c| {
@@ -782,15 +782,20 @@ pub(super) fn export_for_screens(s: &mut Session, p: &Value) -> Result<Value> {
         Some(folder) => super::access::naming_in_error(e, folder),
         None => e,
     })?;
-    // It asks before it replaces files ([`Session::replace_check`]): nothing is exported yet.
-    if r.get("replaces").is_some() {
-        return Ok(r);
-    }
-    remember(s, &p);
-    // A prepared export is written later, maybe on another thread: it names the folder as this
-    // request may see it.
-    if let (Some(folder), Some(Some(export))) = (hidden, s.screens_hand_off.as_mut()) {
+    if let Some(Some(export)) = s.screens_hand_off.as_mut()
+        && let Some(folder) = hidden
+    {
         export.hidden = Some((folder.to_string(), super::access::error_name(folder)));
+    }
+    if r.get("replaces").is_none() {
+        if s.screens_hand_off.is_some() {
+            let settings = ScreenExportSettings::prepare(s, &p);
+            if let Some(Some(export)) = s.screens_hand_off.as_mut() {
+                export.settings = settings;
+            }
+        } else {
+            remember(s, &p);
+        }
     }
     if !given && let Some(folder) = str_param(&p, "folder").filter(|f| !f.is_empty()) {
         leave_out_unreadable_folder(&mut r, folder);
@@ -801,7 +806,7 @@ pub(super) fn export_for_screens(s: &mut Session, p: &Value) -> Result<Value> {
 /// The reply `r` of an export into `folder`, a folder the client did not give, as the request being
 /// served may see it: when `folder` is outside the read roots ([`super::access::shown`]), the ZIP's
 /// `path` is left out and `files` names each file written relative to `folder` (`2x/Logo@2x.png`),
-/// as the reply of an export to a ZIP names them.
+/// as the reply of an export to a ZIP names them. Replacement names use the same relative form.
 fn leave_out_unreadable_folder(r: &mut Value, folder: &str) {
     if !super::access::shown(folder) {
         leave_out_folder(r, folder);
@@ -814,11 +819,13 @@ fn leave_out_folder(r: &mut Value, folder: &str) {
     let Some(o) = r.as_object_mut() else { return };
     o.remove("path");
     let inside = format!("{folder}/");
-    if let Some(Value::Array(files)) = o.get_mut("files") {
-        for file in files {
-            // A ZIP's files are named relative to it already.
-            if let Some(name) = file.as_str().and_then(|path| path.strip_prefix(&inside)) {
-                *file = json!(name);
+    for key in ["files", "replaces"] {
+        if let Some(Value::Array(files)) = o.get_mut(key) {
+            for file in files {
+                // A ZIP's files are named relative to it already.
+                if let Some(name) = file.as_str().and_then(|path| path.strip_prefix(&inside)) {
+                    *file = json!(name);
+                }
             }
         }
     }
@@ -1300,7 +1307,7 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
             Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
         })
         .collect::<Result<Vec<_>>>()?;
-    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, hidden: None, ungrown };
+    let export = ScreenExport { cmd: C, o, rows, naming, items, unused, hidden: None, ungrown, settings: None };
     let replaced = export.replaced(s.replace_check.as_ref());
     let asks = (!replaced.is_empty()).then(|| replaces_reply(&replaced));
     match (&mut s.screens_hand_off, asks) {
@@ -1328,6 +1335,7 @@ fn pdf_bleeds(options: &Value) -> bool {
 pub struct ScreenExport {
     /// The command whose errors it gives: `document.exportForScreens` or `assets.export`.
     cmd: &'static str,
+    settings: Option<ScreenExportSettings>,
     o: ScreenParams,
     rows: Vec<Row>,
     naming: Naming,
@@ -1359,7 +1367,7 @@ impl Session {
     }
 
     /// Run `assets.export` when `id` names it, else `document.exportForScreens`, with `params` as
-    /// a command (checked and journaled as any other; Export for Screens remembers its settings)
+    /// a command (checked and journaled as any other; settings are taken with `ScreenExport::take_settings`)
     /// that encodes and writes nothing → the export it prepared, which [`ScreenExport::write`]
     /// encodes and writes (on the desktop with Background Export on, Export for Screens and the
     /// Asset Export panel do this on the background thread).
@@ -1377,7 +1385,44 @@ impl Session {
     }
 }
 
+/// Settings of a prepared export, committed only after all its files were written.
+pub struct ScreenExportSettings {
+    uid: u64,
+    reverts: u64,
+    order: u64,
+    settings: Map<String, Value>,
+}
+
+impl ScreenExportSettings {
+    fn prepare(s: &mut Session, p: &Value) -> Option<Self> {
+        let mut settings = p.as_object()?.clone();
+        settings.remove("zip");
+        settings.remove("assets");
+        remove_passwords(&mut settings);
+        let st = s.active_mut()?;
+        st.exports_started += 1;
+        Some(Self { uid: st.uid, reverts: st.reverts, order: st.exports_started, settings })
+    }
+
+    /// Remember for the owning document unless it was closed, reverted, or a newer export completed.
+    pub fn remember(self, s: &mut Session) {
+        let Some(st) = s.document_mut(self.uid) else { return };
+        if st.reverts != self.reverts || st.exports_remembered >= self.order {
+            return;
+        }
+        st.exports_remembered = self.order;
+        if st.doc.export_settings != self.settings {
+            Arc::make_mut(&mut st.doc).export_settings = self.settings;
+            st.revision += 1;
+        }
+    }
+}
+
 impl ScreenExport {
+    /// Take the settings to remember after a successful write.
+    pub fn take_settings(&mut self) -> Option<ScreenExportSettings> {
+        self.settings.take()
+    }
     /// The files [`ScreenExport::write`] writes into the export folder that `check` says to ask
     /// about before they are replaced; none without a folder.
     pub fn replaced(&self, check: Option<&ReplaceCheck>) -> Vec<String> {
@@ -1712,12 +1757,9 @@ fn items(
 /// Keep the params of a successful export in the document (without `zip`, a delivery detail, and
 /// `assets`, a choice of art), so the dialog reopens on them.
 fn remember(s: &mut Session, p: &Value) {
-    let Some(o) = p.as_object() else { return };
-    let mut settings = o.clone();
-    settings.remove("zip");
-    settings.remove("assets");
-    // Only after a successful export, which had a document.
-    let _ = store_settings(s, settings);
+    if let Some(settings) = ScreenExportSettings::prepare(s, p) {
+        settings.remember(s);
+    }
 }
 
 /// The PDF passwords an export may be given (`security` of a PDF row or of `settings.pdf`).
@@ -1776,6 +1818,8 @@ fn remove_passwords_in(v: &mut Value) {
 pub(crate) fn store_settings(s: &mut Session, mut settings: Map<String, Value>) -> Result<()> {
     remove_passwords(&mut settings);
     let st = s.doc_mut()?;
+    st.exports_started += 1;
+    st.exports_remembered = st.exports_started;
     if st.doc.export_settings != settings {
         Arc::make_mut(&mut st.doc).export_settings = settings;
         st.revision += 1;

@@ -353,8 +353,8 @@ fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Optio
         let mesh_paths = io::export_paths(app, EXPORT_3D, m.clone())?;
         let picture_paths = io::export_paths(app, EXPORT, p.clone())?;
         let picture_names: std::collections::HashSet<String> =
-            picture_paths.iter().map(|p| vectorcraft_engine::cmd::fileio::export_name_key(p)).collect();
-        if let Some(path) = mesh_paths.iter().find(|m| picture_names.contains(&vectorcraft_engine::cmd::fileio::export_name_key(m))) {
+            picture_paths.iter().map(|p| vectorcraft_engine::cmd::fileio::export_destination_key(p)).collect();
+        if let Some(path) = mesh_paths.iter().find(|m| picture_names.contains(&vectorcraft_engine::cmd::fileio::export_destination_key(m))) {
             return Err(crate::i18n::fmt(
                 tl!("Asset exports would write the same file: {path}. Rename an asset or use subfolders."),
                 &[("path", path)],
@@ -378,7 +378,18 @@ fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<
     if let Some(meshes) = meshes {
         let allowed = allowed.to_vec();
         io::save::allow_replacing(app, &allowed);
-        io::export_files_then(app, EXPORT_3D, meshes, Some(Box::new(move |app| write_both(app, None, pictures, &allowed).map(|()| Value::Null))))?;
+        let (again_meshes, again_pictures) = (meshes.clone(), pictures.clone());
+        let retry: Option<crate::dialogs::confirm::Then> = pictures.as_ref().map(|_| {
+            Box::new(move |app: &mut VectorcraftApp| write_assets(app, Some(again_meshes), again_pictures).map(|()| Value::Null))
+                as crate::dialogs::confirm::Then
+        });
+        io::export_files_then(
+            app,
+            EXPORT_3D,
+            meshes,
+            Some(Box::new(move |app| write_both(app, None, pictures, &allowed).map(|()| Value::Null))),
+            retry,
+        )?;
     } else if let Some(pictures) = pictures {
         io::save::allow_replacing(app, allowed);
         io::export_files(app, EXPORT, pictures)?;

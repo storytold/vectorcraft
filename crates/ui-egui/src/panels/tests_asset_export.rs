@@ -968,12 +968,52 @@ fn joint_exports_reject_overlapping_paths_before_writing() {
     }
 }
 
+/// A subfolder alias cannot make the picture replace a newly written mesh texture.
+#[cfg(unix)]
+#[test]
+fn joint_exports_reject_aliased_destinations_before_writing() {
+    for alias in ["1x", "pics"] {
+        let (subfolders, mesh_name, picture_name) = (true, "Box", "Box-texture-1");
+        let dir = vectorcraft_testkit::TempDir::new("joint-export-overlap");
+        let folder = dir.join("new").to_string_lossy().replace('\\', "/");
+        std::fs::create_dir(&folder).unwrap();
+        std::os::unix::fs::symlink(".", std::path::Path::new(&folder).join(alias)).unwrap();
+        let (mut app, _, [a, b]) = app(false);
+        let picker = crate::tests::picks::scripted(&mut app);
+        app.services.exists = Some(std::sync::Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        app.run("threeD.addGraphic", json!({"name": "Mark", "ids": [b]})).unwrap();
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+        app.run("threeD.mapGraphic", json!({"symbol": "Mark", "ids": [a]})).unwrap();
+        app.run("layer.setProps", json!({"id": a, "name": mesh_name})).unwrap();
+        app.run("assets.add3D", json!({"ids": [a], "format": "obj"})).unwrap();
+        app.run("assets.add", json!({"ids": [b], "name": picture_name})).unwrap();
+        app.run("assets.settings.set", json!({"subfolders": subfolders, "formats": [{"format": "png", "folder": alias}]})).unwrap();
+        let ids = asset_ids(&mut app);
+        super::asset_export::export(&mut app, ids, 1);
+        picker.answer(&[&folder]);
+        let ctx = app.ui_ctx.clone().unwrap();
+        crate::tests::picks::poll(&mut app, &ctx);
+        crate::background::wait_all(&mut app);
+        assert!(app.ui.status.contains("same file"), "{}", app.ui.status);
+        assert!(!std::path::Path::new(&folder).join("Box.obj").exists());
+        assert!(!std::path::Path::new(&folder).join("Box-texture-1.png").exists());
+    }
+}
+
 /// A mesh appearing during the picture question is asked about before either half writes.
 #[test]
 fn joint_exports_recheck_late_mesh_collisions_and_stop_on_failure() {
-    for (outcome, between_checks) in
-        [("cancel", false), ("accept", false), ("fail", false), ("invalid", false), ("cancel", true), ("accept", true), ("fail", true)]
-    {
+    for (outcome, between_checks) in [
+        ("cancel", false),
+        ("accept", false),
+        ("fail", false),
+        ("invalid", false),
+        ("cancel", true),
+        ("accept", true),
+        ("fail", true),
+        ("late-invalid", true),
+    ] {
         let dir = vectorcraft_testkit::TempDir::new("joint-export-late");
         let folder = dir.to_string_lossy().replace('\\', "/");
         let (mut app, _, [a, b]) = app(false);
@@ -1013,12 +1053,19 @@ fn joint_exports_recheck_late_mesh_collisions_and_stop_on_failure() {
         crate::tests::picks::answer_replace(&mut app, true);
         assert_eq!(crate::dialogs::confirm::open_replace_files(&app), Some(vec![format!("{folder}/Box.usda")]));
         assert_eq!(std::fs::read(&picture).unwrap(), b"old picture", "the picture waits for the mesh");
+        if outcome == "late-invalid" {
+            let picture_id = assets(&mut app).iter().find(|a| a["name"] == "Flat").unwrap()["id"].clone();
+            app.run("assets.remove", json!({"assets": [picture_id]})).unwrap();
+        }
         if outcome == "fail" {
             std::fs::remove_file(&mesh).unwrap();
             std::fs::create_dir(&mesh).unwrap();
         }
         crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
         crate::background::wait_all(&mut app);
+        if outcome == "late-invalid" {
+            assert_eq!(std::fs::read(&mesh).unwrap(), b"late mesh", "invalid pictures stop the mesh retry");
+        }
         if outcome == "accept" {
             assert!(std::fs::read(&mesh).unwrap().starts_with(b"#usda"));
             assert!(std::fs::read(&picture).unwrap().starts_with(b"\x89PNG"));

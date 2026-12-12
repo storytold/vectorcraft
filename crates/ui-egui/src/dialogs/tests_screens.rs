@@ -741,6 +741,7 @@ fn cancel_stops_the_export_before_its_next_file() {
     background::wait_all(&mut app);
     assert_eq!(written(&files), [format!("{folder}/Artboard-1.svg")]);
     assert_eq!(app.ui.status, crate::io::EXPORT_CANCELLED);
+    assert!(app.session.active().unwrap().doc.export_settings.is_empty(), "a canceled worker does not remember its settings");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2184,4 +2185,67 @@ fn a_completed_background_export_is_journaled_once() {
     app.run("file.exportForScreens", json!({"folder": dir.to_string_lossy(), "formats": [{"format": "svg"}]})).unwrap();
     background::wait_all(&mut app);
     assert_eq!(app.session.journal.since(before).iter().filter(|(id, _)| id == "document.exportForScreens").count(), 1);
+}
+
+/// A queued cancellation or write error leaves the last successful settings alone.
+#[test]
+fn queued_exports_remember_settings_only_after_success() {
+    for outcome in ["cancel", "accept", "fail"] {
+        let gate = Gate::default();
+        let (mut app, _) = app(1, false);
+        let dir = vectorcraft_testkit::TempDir::new("queued-export-settings");
+        let folder = dir.to_string_lossy().replace('\\', "/");
+        let g = gate.clone();
+        app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+            g.wait();
+            std::fs::write(p, b).map_err(|e| e.to_string())
+        }));
+        app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        let mut p = json!({"folder": folder, "formats": [{"format": "svg"}], "openLocation": false});
+        app.run("file.exportForScreens", p.clone()).unwrap();
+        p["openLocation"] = json!(true);
+        app.run("file.exportForScreens", p).unwrap();
+        assert!(app.session.active().unwrap().doc.export_settings.is_empty());
+        gate.open();
+        background::wait_all(&mut app);
+        assert!(super::confirm::open_replace_files(&app).is_some());
+        assert_eq!(app.session.active().unwrap().doc.export_settings["openLocation"], false);
+        if outcome == "fail" {
+            let path = dir.join("Artboard-1.svg");
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        }
+        crate::tests::picks::answer_replace(&mut app, outcome != "cancel");
+        background::wait_all(&mut app);
+        assert_eq!(app.session.active().unwrap().doc.export_settings["openLocation"], outcome == "accept");
+    }
+}
+
+/// Relative replacement names from a write-only preset still grant the exact file on approval.
+#[test]
+fn a_write_only_presets_replacement_can_be_confirmed() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+    for worker in [false, true] {
+        let (mut app, _) = app(1, false);
+        let dir = vectorcraft_testkit::TempDir::new("preset-replace-scope");
+        let (read, write) = (dir.join("read"), dir.join("write"));
+        std::fs::create_dir(&read).unwrap();
+        std::fs::create_dir(&write).unwrap();
+        let folder = write.to_string_lossy().replace('\\', "/");
+        let file = write.join("Artboard-1.svg");
+        std::fs::write(&file, b"old picture").unwrap();
+        app.run("document.exportPresets.save", json!({"name": "Kept", "settings": {"folder": folder, "formats": [{"format": "svg"}]}})).unwrap();
+        background_export(&mut app, worker);
+        app.services.write_shared = Some(Arc::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
+        app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        let roots = AutomationRoots::new(&[read.as_path()], &[write.as_path()]).unwrap();
+        confine(roots.as_ref(), || app.run("file.exportForScreens", json!({"exportPreset": "Kept"}))).unwrap();
+        background::wait_all(&mut app);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old picture");
+        assert_eq!(super::confirm::open_replace_files(&app), Some(vec![file.to_string_lossy().into_owned()]));
+        crate::tests::picks::answer_replace(&mut app, true);
+        background::wait_all(&mut app);
+        assert!(std::fs::read_to_string(&file).unwrap().contains("<svg"), "{}", app.ui.status);
+        assert!(super::confirm::open_replace_files(&app).is_none());
+    }
 }

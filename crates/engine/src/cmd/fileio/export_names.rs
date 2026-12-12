@@ -306,3 +306,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A destination compared by its resolved parent, including parents not yet created.
+/// Case folding follows export naming on every platform.
+pub fn export_destination_key(path: &str) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    let path = crate::file_access::resolve(path)
+        .ok()
+        .or_else(|| dangling_target(path))
+        .or_else(|| std::path::absolute(path).ok())
+        .unwrap_or_else(|| std::path::PathBuf::from(path))
+        .to_string_lossy()
+        .into_owned();
+    super::screens::fold(&path)
+}
+
+#[cfg(all(test, unix))]
+mod destination_tests {
+    use super::export_destination_key;
+
+    #[test]
+    fn destinations_resolve_aliases_above_missing_parents() {
+        let dir = vectorcraft_testkit::TempDir::new("export-destination");
+        std::os::unix::fs::symlink(".", dir.join("alias")).unwrap();
+        let key = |name: &str| export_destination_key(&dir.join(name).to_string_lossy());
+        assert_eq!(key("alias/new/nested/picture.png"), key("new/nested/picture.png"));
+        assert_ne!(key("alias/new/other.png"), key("new/nested/picture.png"));
+        std::os::unix::fs::symlink("missing", dir.join("dangling")).unwrap();
+        assert_ne!(key("dangling/picture.png"), key("new/nested/picture.png"));
+        std::os::unix::fs::symlink("picture.png", dir.join("linked.png")).unwrap();
+        assert_eq!(key("linked.png"), key("picture.png"), "a file link is compared by the file its write creates");
+    }
+}

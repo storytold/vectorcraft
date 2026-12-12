@@ -124,6 +124,9 @@ pub struct DocState {
     /// pasted bitmap) is dropped when this has changed by the time it finishes; edits do not
     /// change it, and a batch that fails puts it back with the document.
     pub reverts: u64,
+    /// Ordering of prepared and successfully remembered screen exports, scoped to this document.
+    pub(crate) exports_started: u64,
+    pub(crate) exports_remembered: u64,
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
@@ -599,6 +602,8 @@ impl DocState {
             uid: NEXT_DOC_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             activated: 0,
             reverts: 0,
+            exports_started: 0,
+            exports_remembered: 0,
             history_restores: 0,
             canceled_interactions: Vec::new(),
             rollbacks: 0,
