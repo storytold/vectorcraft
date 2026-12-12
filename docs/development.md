@@ -369,7 +369,7 @@ The app decides which cursors exist; whoever draws them works from the list. For
 
 The tests run on Linux, macOS and Windows. On Windows, paths are written with `\` between names, letter case does not matter, and `std::fs::canonicalize` returns paths that start with `\\?\`. To write a test that passes on every system:
 
-- Compare `Path`s, not their text: `assert_eq!(Path::new(&found), dir.join("sub/a.png"))`. For spellings that differ in letter case or the `\\?\` prefix, use `vectorcraft_engine::cmd::findfiles::same_path`.
+- Compare `Path`s, not their text: `assert_eq!(Path::new(&found), dir.join("sub/a.png"))`. Use `vectorcraft_engine::cmd::findfiles::same_path` to compare components. On Windows it ignores letter case and removable `\\?\` prefixes. On Linux and macOS, unequal paths differing only in case return false. Paths requiring a verbatim prefix, such as `report.ai.`, remain distinct from their unprefixed spellings on Windows.
 - When the text itself is under test, join one name at a time (`dir.join("sub").join("a.png").to_string_lossy()`). `dir.join("sub/a.png")` keeps the `/` on Windows (`path-text`).
 - Build paths with `Path::join`, not `format!("{}/a.png", dir.display())` (`path-format`).
 - For a folder's real path, call `vectorcraft_engine::cmd::findfiles::real_path`. It calls `canonicalize` and removes the `\\?\` prefix, which a script's file access refuses (`verbatim-path`). It keeps the prefix when a name cannot be written without it, such as a folder name that ends in a dot.

@@ -689,9 +689,7 @@ fn same_path_compares_names_as_the_system_does() {
 fn same_path_compares_single_character_uppercase_forms() {
     let same = |a: &str, b: &str| same_path(Path::new(a), Path::new(b));
     assert_eq!(same(r"C:\work\Σ.png", r"C:\work\ς.png"), cfg!(windows));
-    for (a, b) in
-        [(r"C:\work\ß.png", r"C:\work\SS.png"), (r"C:\work\ı.png", r"C:\work\I.png"), (r"C:\work\ſ.png", r"C:\work\S.png")]
-    {
+    for (a, b) in [(r"C:\work\ß.png", r"C:\work\SS.png"), (r"C:\work\ı.png", r"C:\work\I.png"), (r"C:\work\ſ.png", r"C:\work\S.png")] {
         assert!(!same(a, b), "{a} and {b}");
     }
 }
@@ -705,7 +703,7 @@ fn same_path_keeps_a_required_verbatim_prefix() {
     assert_eq!(same_path(verbatim, Path::new(r"\\?\c:\WORK\REPORT.AI.")), cfg!(windows));
 }
 
-/// The real path of a file has no `\\?\` prefix, and one that is not there is an error.
+/// An ordinary file loses a removable verbatim prefix; a missing file is an error.
 #[test]
 fn real_path_has_no_verbatim_prefix() {
     let root = tree("real-path", &["sub/font.ttf"]);

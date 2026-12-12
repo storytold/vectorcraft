@@ -7781,7 +7781,16 @@ fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBi
 
 /// Whether a statement starts at this offset.
 fn at_statement_start(m: &[u8], at: usize) -> bool {
-    m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}'))
+    let mut head = m[..at].trim_ascii_end();
+    while head.last() == Some(&b']') {
+        let Some(open) = head.iter().enumerate().rev().find_map(|(i, &c)| (c == b'[' && matching(head, i) == Some(head.len() - 1)).then_some(i))
+        else {
+            return false;
+        };
+        let Some(before) = head[..open].trim_ascii_end().strip_suffix(b"#") else { return false };
+        head = before.trim_ascii_end();
+    }
+    head.last().is_some_and(|c| matches!(c, b'{' | b';' | b'}'))
 }
 
 /// Declarations and the ends of the blocks that contain them.
@@ -9965,7 +9974,7 @@ fn cfg_spans(m: &[u8], src: &[u8]) -> Vec<CfgSpan> {
     cfg_spans_of(m, src, false)
 }
 
-/// [`cfg_spans`], and with `statements` the attributes on statements, each through its `;`.
+/// [`cfg_spans`], and with `statements` the attributes through each complete statement.
 fn cfg_spans_of(m: &[u8], src: &[u8], statements: bool) -> Vec<CfgSpan> {
     let mut out = vec![];
     for CfgAttr { pred, at, end, inner } in cfg_attrs(m, src, 0, m.len()) {
@@ -10004,20 +10013,22 @@ fn cfg_spans_of(m: &[u8], src: &[u8], statements: bool) -> Vec<CfgSpan> {
     out
 }
 
-/// The `;` that ends the statement at `from`: `None` for a block or an item with a body.
+/// The last byte of a semicolon-terminated statement or a semicolon-free conditional.
 fn cfg_statement_end(m: &[u8], from: usize) -> Option<usize> {
     let mut at = skip_ws(m, from);
     let starts_with = |at: usize, word: &[u8]| m[at..].strip_prefix(word).is_some_and(|rest| rest.first().is_none_or(|&c| !is_ident(c) && c < 0x80));
     let binding = starts_with(at, b"let");
+    let conditional = starts_with(at, b"if");
     while let Some(&c) = m.get(at) {
         at = match c {
             b';' => return Some(at),
             b')' | b']' | b'}' => return None,
             b'(' | b'[' => matching(m, at)? + 1,
             b'{' => {
-                let next = skip_ws(m, matching(m, at)? + 1);
+                let close = matching(m, at)?;
+                let next = skip_ws(m, close + 1);
                 if !binding && !matches!(m.get(next), Some(b';' | b'.' | b'?')) && !starts_with(next, b"else") {
-                    return None;
+                    return conditional.then_some(close);
                 }
                 next
             }
