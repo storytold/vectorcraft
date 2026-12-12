@@ -698,6 +698,23 @@ fn shadow_row(s: &mut Session, id: NodeId, row: usize) {
     run(s, "effect.apply", json!({"ids": [id.0], "item": row, "effect": "stylize.dropShadow", "params": params}));
 }
 
+/// A blur on a hidden fill draws nothing: Expand Appearance makes vector art without an image.
+#[test]
+fn a_hidden_blurred_fill_expands_to_vector_art() {
+    let mut s = session();
+    let id = square(&mut s);
+    run(&mut s, "appearance.addFill", json!({"ids": [id.0]}));
+    let row = node(&s, id).appearance.items.len() - 1;
+    run(&mut s, "effect.apply", json!({"ids": [id.0], "item": row, "effect": "blur.gaussian", "params": {"radius": 5}}));
+    run(&mut s, "appearance.setItem", json!({"ids": [id.0], "index": row, "visible": false}));
+    let before = render(&s);
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let n = node(&s, id);
+    n.walk(&mut |part| assert!(!matches!(part.kind, NodeKind::Image(_)), "an image"));
+    no_effects_left(&n);
+    assert_eq!(differing(&before, &render(&s), 24), 0, "the look stays");
+}
+
 /// Is `p` dark: a shadow, not the white page or the red fill?
 fn dark(p: [u8; 4]) -> bool {
     p[..3].iter().all(|c| *c < 100)
