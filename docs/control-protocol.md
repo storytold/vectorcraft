@@ -549,8 +549,10 @@ there. The same menu's Add Command submenu searches the Command Palette's result
 `toolbar.addCommand {command, toolbar, at}` moves one to place `at` among the command buttons (Move Up and Move Down
 in the button's context menu), and `toolbar.removeCommand {command, toolbar}` takes one off (Remove Command in the
 menu, Remove from Toolbar in the context menu). `command` is a palette result's id: a command's id, or
-`plugin:<id>`, `effect:<id>` or `panel:<id>`. A click on the button runs what the command's menu item runs, and the
-button is dimmed while that item is. A missing `toolbar` is an error for both and changes nothing. For
+`plugin:<id>`, `effect:<id>` or `panel:<id>`; or a menu bar item's, which the menu's Add Menu Item submenu adds: a
+command's id, a space and the item's params as JSON with no spaces (`object.align {"horizontal":"left"}`), or `menu:`
+and the English menu path of an item that is not built yet. A click on the button runs what the command's menu item
+runs, and the button is dimmed while that item is, and pressed while it is checked. A missing `toolbar` is an error for both and changes nothing. For
 `toolbar.addCommand`, an unknown command, a tool, a command that needs params a click does not give
 (`toolbar.addTool`) or a place past the end is also an error and changes nothing. `toolbar.removeCommand` with a
 command the toolbar has no button for, a tool's id included, is not an error: it answers with the toolbar's command
@@ -583,8 +585,9 @@ selected toolbar and the groups torn off it (`window.toolbar.delete {name}`). Re
 the drawer and a group's flyout open on it; a new name that changes only the case leaves them open. Each change is
 kept with the current workspace.
 
-The Contextual Task Bar: its handle (the grip at its left end) drags it anywhere on the canvas, which always holds
-it whole, also when the window shrinks. Unpinned, the bar keeps that offset as it follows the selection, until
+The Contextual Task Bar's handle (the grip at its left end) lets you drag the bar within its placement area.
+The area leaves a gap at the canvas edges and excludes the scroll bar strips in modes that show them.
+These limits also apply when the window shrinks. Unpinned, the bar keeps that offset as it follows the selection, until
 another document becomes active. Its More Options (…) menu has Hide Bar (`window.taskBar`); Pin Bar Position
 (`window.taskBar.pin {pinned?}`, omitted toggles, checked while pinned), which holds the bar where it is across
 selection changes (the handle still moves it) and, turned off, lets it follow the selection again from there; Reset
@@ -604,8 +607,9 @@ compound shape (`object.compoundShape.make`) and Alt-click gives the permanent P
 shape always take the clicked mode (`object.compoundShape.setMode`). Its submenu, Object › Plug-ins › Compound Shapes, also lists
 Make, Release and Expand Compound Shape.
 
-The Free Transform widget: while the Free Transform tool (E) is active, a small box at the canvas's top left holds
-Constrain over the tool's three modes, Free Transform, Perspective Distort and Free Distort. The buttons set the tool's
+While the Free Transform tool (E) is active, a small widget appears near the canvas's top left. Its placement area
+excludes the scroll bar strips in modes that show them. The widget holds Constrain above the tool's three modes,
+Free Transform, Perspective Distort and Free Distort. The buttons set the tool's
 options, as `tool.setOption {key: "mode", value: "free"|"perspective"|"distort"}` and `{key: "constrain", value}` do:
 Constrain acts as Shift held (proportional scaling, moves and rotations by 45°) and does nothing in the distort modes,
 where it is greyed. The modifier keys still work while dragging (Cmd on a corner distorts it freely, Cmd+Alt+Shift in
@@ -1151,7 +1155,7 @@ Colour adjustment effects (Effect → Color Adjustments) open the `effect` dialo
 Halftone… (`engine.execute {command: "ui.menuDialog", params: {command: "object.vectorHalftone"}}`) opens the
 `object.vectorHalftone` dialog (fields `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`,
 `keepOriginal`, `preview`): it previews live and `ui.dialog.confirm` keeps the halftone as one undo step.
-The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, and `gridDotsAngle`. A named style hides
+The `style` field accepts `custom`, `grid`, `gridAngle`, `gridDots`, `gridDotsAngle`, `mergingDots`, and `mergingDotsAngle`. A named style hides
 Shape and Angle, which apply only with Custom.
 
 Tool options last: `tool.setOption {key, value}` or `{values: {…}}` (and `tool` to set another tool's) sets them, and
