@@ -282,6 +282,11 @@ fn model_value(color: &Color) -> Option<String> {
         .then(|| color_channels(*color).into_iter().map(|(channel, value)| format!("{channel} {value}{unit}")).collect::<Vec<_>>().join(" "))
 }
 
+/// The values of a color in its own model: [`model_value`], or the hex of an RGB color.
+pub(super) fn own_value(color: &Color) -> String {
+    model_value(color).unwrap_or_else(|| color.to_hex())
+}
+
 impl Look<'_> {
     fn paint(&self, cx: &ContentPainterCx<'_>, rect: Rect) {
         match self {
@@ -681,7 +686,7 @@ impl<'a> View<'a> {
                 row.icon(IconSpec::svg(IconId::new(icon))).tooltip(tl!("Click to apply to the selected type"))
             }
             (_, Some(Look::Color(color))) => {
-                let value = model_value(&color).unwrap_or_else(|| color.to_hex());
+                let value = own_value(&color);
                 // Named, so a screen reader reads the value with the row, as it is seen beside the name.
                 let row = if value.eq_ignore_ascii_case(name) { row } else { row.trailing_named(value.clone(), value) };
                 row.thumb(ThumbSize::Small, move |cx, rect| Look::Color(color).paint(cx, rect))

@@ -533,12 +533,12 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
 /// error unless it names Custom or one of the named styles, in any letter case. `effect.apply` and
 /// `effect.setParams` run this themselves before they edit, as they run [`check_effect_channel`].
 pub(crate) fn check_effect_halftone_style(id: &str, effect: &str, params: &Value) -> Result<()> {
-    use vectorcraft_render::effects::addons::halftone::{HALFTONE, style};
+    use vectorcraft_render::effects::addons::halftone::{HALFTONE, style, style_ids};
     let Some(v) = params.get("style") else { return Ok(()) };
     if effect != HALFTONE || v.as_str().and_then(style).is_some() {
         return Ok(());
     }
-    Err(bad(id, "`style` must be one of custom, grid, gridAngle, gridDots, gridDotsAngle"))
+    Err(bad(id, format!("`style` must be one of {}", style_ids(", "))))
 }
 
 /// The Pathfinder Options in `params` of a Pathfinder effect (`effect`), as command `id` was given
