@@ -506,10 +506,12 @@ impl Document {
     /// Apply `xf` to the ruler guides selected in `sel`, each as the line [`Self::guide_line`]
     /// gives it. A line that stays vertical or horizontal stays a ruler guide, at its new place. A
     /// line at any other angle becomes a guide path with that line, on the guide's layer, named
-    /// as the guide was; `sel` then holds the path as a selected object instead of the guide.
-    /// Guides that cannot be edited ([`Self::guide_editable`]) stay as they are. Returns the ids
-    /// of the guide paths it adds, in the order it adds them.
-    pub fn transform_ruler_guides(&mut self, sel: &mut Selection, xf: Affine) -> Vec<NodeId> {
+    /// as the guide was, with its bounding box transformed from page-aligned axes
+    /// ([`crate::orient::transformed_angle`]) when `turn_box`, else square to the page; `sel` then holds the path
+    /// as a selected object instead of the guide. Guides that cannot be edited
+    /// ([`Self::guide_editable`]) stay as they are. Returns the ids of the guide paths it adds, in
+    /// the order it adds them.
+    pub fn transform_ruler_guides(&mut self, sel: &mut Selection, xf: Affine, turn_box: bool) -> Vec<NodeId> {
         let mut paths = vec![];
         for id in sel.guides.clone() {
             let Some(g) = self.ruler_guide(id).filter(|g| self.guide_editable(g)) else { continue };
@@ -527,6 +529,9 @@ impl Document {
             let mut n = Node::path(path, craft_geom::shapes::line(a, b), look);
             if let NodeKind::Path { guide, .. } = &mut n.kind {
                 *guide = true;
+            }
+            if turn_box {
+                n.bbox_angle = crate::orient::transformed_angle(0.0, xf);
             }
             n.name = g.name.clone();
             if self.insert(Some(layer), usize::MAX, n).is_err() {

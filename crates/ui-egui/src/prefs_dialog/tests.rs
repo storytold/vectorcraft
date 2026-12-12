@@ -1889,14 +1889,14 @@ fn interface_rtl(a: &mut VectorcraftApp) -> (bool, bool) {
     (root, ctx.global_style().right_to_left)
 }
 
-/// User Interface › Direction: Language lays an Arabic or Persian interface out right to left and an English one left to
-/// right, egui's own widgets included; Left to Right and Right to Left override the language both ways.
+/// User Interface › Direction: Language lays an Arabic, Persian or Hebrew interface out right to left and an English one
+/// left to right, egui's own widgets included; Left to Right and Right to Left override the language both ways.
 #[test]
 fn direction_follows_the_language_unless_set() {
     let mut a = app();
     assert_eq!(a.session.prefs.ui_direction, "language");
     assert_eq!(interface_rtl(&mut a), (false, false), "English runs left to right");
-    for rtl in ["ar", "fa"] {
+    for rtl in ["ar", "fa", "he"] {
         a.run("prefs.set", json!({"key": "interfaceLanguage", "value": rtl})).unwrap();
         assert_eq!(interface_rtl(&mut a), (true, true), "{rtl} runs right to left");
     }

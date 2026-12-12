@@ -953,3 +953,19 @@ fn editing_data_notices_edits_made_elsewhere() {
     let unique = export_full(&d, &ExportOptions { object_ids: vectorcraft_svg::ObjectIds::Unique, ..opts }, Some(b"native bytes")).svg;
     assert!(editing(&unique).unwrap().intact);
 }
+
+#[test]
+fn editing_data_reads_physical_root_size_independently_of_native_units() {
+    for size in ["1pt", "1pc", "1in", "1mm", "1cm", "96", "96px", "100%", "invalid"] {
+        for dimension in ["width", "height"] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" {dimension}="{size}">
+                <metadata><vc:document xmlns:vc="urn:vectorcraft:editing">bmF0aXZl</vc:document></metadata></svg>"#
+            );
+            let read = editing(&svg).unwrap();
+            assert_eq!(read.physical_size, matches!(size, "1pt" | "1pc" | "1in" | "1mm" | "1cm"), "{svg}");
+        }
+    }
+    assert!(editing("<svg").is_none());
+    assert!(editing("<svg xmlns=\"http://www.w3.org/2000/svg\"/>").is_none());
+}
