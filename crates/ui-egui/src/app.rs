@@ -181,6 +181,7 @@ impl VectorcraftApp {
                 host_caps_lock: None,
                 theme_handle_side: None,
                 committed_preview: false,
+                contour_edit: None,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,

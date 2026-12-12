@@ -114,6 +114,14 @@ pub(crate) enum EditPath {
     Preview,
 }
 
+/// Keeps `response` in `slot` when it reports events. A body that is laid out more than once in a pass gives its events
+/// in one of the runs, and an empty response of another run does not replace them.
+pub(crate) fn keep_events<V: Clone>(slot: &mut Option<EditResponse<V>>, response: EditResponse<V>) {
+    if !response.events.is_empty() {
+        *slot = Some(response);
+    }
+}
+
 /// Applies the events of `response` in order through `apply`, which gets each value with the phase
 /// it arrives in (`Live::Dragging` for a preview, `Live::Released` for a run).
 pub(crate) fn apply_edits<V: Clone>(
@@ -125,6 +133,16 @@ pub(crate) fn apply_edits<V: Clone>(
     for event in response.events.iter() {
         apply_event(app, event, &path, &mut apply);
     }
+}
+
+/// Applies a number field's edits through `apply`, which previews a value or runs it ([`crate::panels::live_run`]): the
+/// art shows each value of a scrub, a wheel run and typing as it comes, and the gesture is one undo step. A blank field
+/// has no value to show or run: what the edit previewed goes, and the art is as the edit began with it.
+pub(crate) fn apply_number(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, mut apply: impl FnMut(&mut VectorcraftApp, f64, Live)) {
+    apply_edits(app, edit, EditPath::Preview, |app, value: &Option<f64>, phase| match *value {
+        Some(value) => apply(app, value, phase),
+        None => end_preview(app, CancelReason::Dismissed),
+    });
 }
 
 /// Applies one event. Only the events of the pass that received the input are applied, so a rerun

@@ -421,6 +421,37 @@ fn a_stops_opacity_steps_at_every_arrow_press() {
     }
 }
 
+/// The selected freeform point follows a wheel run over its Opacity or Spread before the run ends, and the run is one
+/// undo step that leaves the other points alone.
+#[test]
+fn a_wheel_run_on_a_point_shows_in_the_gradient_as_it_turns() {
+    use craft::ui::testing::pointer::{moved, wheel_lines};
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+    app.run("paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5, "spread": 0.5})).unwrap();
+    let mut rig = Rig::new(app);
+    let points = |rig: &Rig| fill(&rig.app()).freeform.unwrap().points.iter().map(|p| (p.opacity, p.spread)).collect::<Vec<_>>();
+    let steps = |rig: &Rig| rig.app().session.active().unwrap().history.undo.len();
+    let (before, depth) = (points(&rig), steps(&rig));
+    for (label, turned) in [("Opacity", (0.53, 0.5)), ("Spread", (0.5, 0.53))] {
+        let mut want = before.clone();
+        want[0] = turned;
+        rig.click(label);
+        let at = rig.at(label);
+        for _ in 0..3 {
+            rig.fixture.frame(vec![moved(at), wheel_lines(1.0)]);
+        }
+        rig.fixture.frame(vec![]);
+        assert_eq!((points(&rig), steps(&rig)), (want.clone(), depth), "{label} shows before the run ends");
+        rig.fixture.advance(craft::behavior::GESTURE_GAP * 2.0).idle(3);
+        assert_eq!((points(&rig), steps(&rig)), (want, depth + 1), "{label} is one undo step");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        rig.fixture.settle();
+        assert_eq!(points(&rig), before, "{label}");
+    }
+}
+
 /// An unfinished value in a freeform point's Opacity or Spread field does not reach the next point selected, and one
 /// in Angle does not reach another object's gradient.
 #[test]

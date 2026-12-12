@@ -25,7 +25,7 @@ mod alternates_bar;
 mod artboards;
 pub(crate) mod bar_place;
 mod context_menu;
-mod contour_bar;
+pub(crate) mod contour_bar;
 mod cursor;
 mod drops;
 mod fill;

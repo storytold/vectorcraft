@@ -11,10 +11,10 @@
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use craft::behavior::IconId;
+use craft::behavior::{CancelReason, IconId};
 use craft::ui::buttons::Button;
 use craft::ui::choice::Segmented;
-use craft::ui::contract::{Bind, Entry, FieldLabelRole, Props as _, Show as _, ShowContainer as _, SideLabel, clicked};
+use craft::ui::contract::{Bind, EditResponse, Entry, FieldLabelRole, Props as _, Show as _, ShowContainer as _, SideLabel, clicked};
 use craft::ui::display::Divider;
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::form::{SliderField, SliderFieldLayout};
@@ -26,12 +26,12 @@ use serde_json::{Value, json};
 use vectorcraft_doc::live::BlendSpineMode;
 use vectorcraft_doc::{NodeId, NodeKind, SymbolPart};
 
-use super::selection_len;
+use super::{Live, live_run, selection_len};
 use crate::VectorcraftApp;
 use crate::dialogs::blend_options::SPACING;
 // PLAN: assumed `edits` module path for wg.A16 and `widgets::general_lengths` for cv.B5b
 use crate::canvas::general_lengths;
-use crate::edits::{EditPath, apply_edits};
+use crate::edits::{EditPath, apply_edits, apply_number, end_preview};
 
 pub const ID: &str = "blend";
 
@@ -104,7 +104,7 @@ fn percent_slider(app: &mut VectorcraftApp, ui: &mut Ui, target: &EditTarget, sl
             .edit_target(target)
             .show(ui);
         apply_edits(app, &out.edit, EditPath::Preview, |app, v, phase| {
-            crate::panels::live_run(app, "Blend Options", "object.blend.options", json!({ key: *v }), phase);
+            live_run(app, "Blend Options", "object.blend.options", json!({ key: *v }), phase);
         });
     });
 }
@@ -163,6 +163,23 @@ pub(super) fn edit_target(app: &VectorcraftApp, ctx: &egui::Context) -> EditTarg
     Some((document, objects))
 }
 
+/// Applies the edits of the Steps or Distance field through `params`, the `object.blend.options` parameters of a value.
+/// With a blend selected (`selected`), the art shows each value of a scrub or a wheel run as it comes and the gesture
+/// is one undo step. Without one the value is the spacing new blends start with, a preference no undo step holds: it is
+/// set when the gesture ends, so Escape leaves it as it was. The command refuses a distance of 0: the "0" of a "0.5"
+/// being typed shows the blend as it was, and a 0 entered shows the refusal.
+fn apply_count(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, selected: bool, params: impl Fn(f64) -> Value) {
+    apply_number(app, edit, |app, count, phase| {
+        if count <= 0.0 && phase == Live::Dragging {
+            end_preview(app, CancelReason::Dismissed);
+        } else if selected {
+            live_run(app, "Blend Options", "object.blend.options", params(count), phase);
+        } else if phase == Live::Released {
+            app.run("object.blend.options", params(count)).ok();
+        }
+    });
+}
+
 /// Spacing and Orientation, as `object.blend.info` reports them; a change runs
 /// `object.blend.options`.
 fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -171,6 +188,7 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mode = info["spacing"].as_str().unwrap_or("smooth");
     let steps = info["steps"].as_f64().unwrap_or(5.0);
     let distance = info["distance"].as_f64().unwrap_or(10.0);
+    let selected = info["target"] == "blend";
     let mut change = None;
     let spacings: Vec<Entry<&'static str>> = SPACING.iter().map(|(v, l)| Entry::new(*v, *l)).collect();
     Field::new(tl!("Spacing:")).show(ui, |ui, _| {
@@ -182,9 +200,7 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
     if mode == "distance" {
         Field::new(tl!("Distance:")).show(ui, |ui, _| {
             let out = NumberField::length(tl!("Distance:"), Bind::given(Some(distance)), general_lengths(app)).edit_target(target).show(ui);
-            if let Some(d) = out.events.committed().copied().flatten() {
-                change = Some(spacing_params("distance", steps, d));
-            }
+            apply_count(app, &out.edit, selected, |d| spacing_params("distance", steps, d));
         });
     } else {
         // Smooth Color picks the count itself: the field shows the steps, disabled.
@@ -196,9 +212,7 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .enabled(on)
                 .edit_target(target)
                 .show(ui);
-            if let Some(n) = out.events.committed().copied().flatten() {
-                change = Some(spacing_params("steps", n, distance));
-            }
+            apply_count(app, &out.edit, selected, |n| spacing_params("steps", n.round(), distance));
         });
     }
     let orientations = [
@@ -212,7 +226,6 @@ fn settings(app: &mut VectorcraftApp, ui: &mut Ui) {
             change = Some(json!({ "orientation": value }));
         }
     });
-    let selected = info["target"] == "blend";
     // Position easing needs a spine to run along: a replaced one, or Align to Path. A blend made
     // without a spine has none, and easing is refused while one is selected.
     let spined =
@@ -351,19 +364,19 @@ mod tests {
             let mut app = app();
             app.run("object.blend.options", json!({"spacing": mode, "steps": 5, "distance": 10})).unwrap();
             let original = app.session.active().unwrap().doc.clone();
-            let revision = app.session.active().unwrap().revision;
             let undo = app.session.active().unwrap().history.undo.len();
             let mut panel = Panel::new(app, show);
             panel.room(egui::vec2(400.0, 900.0));
             panel.click_role(label, Role::SPIN_BUTTON);
             panel.key(egui::Key::A, egui::Modifiers::COMMAND);
             panel.type_text(typed);
+            assert_eq!(panel.app().run("object.blend.info", json!({})).unwrap()[key], value, "the blend shows {label} as it is typed");
             panel.key(egui::Key::Escape, egui::Modifiers::NONE);
             {
                 let app = panel.app();
                 let state = app.session.active().unwrap();
                 assert_eq!(state.doc, original, "canceling {label} keeps the blend");
-                assert_eq!(state.revision, revision);
+                assert!(state.interaction.is_none(), "canceling {label} ends its preview");
                 assert_eq!(state.history.undo.len(), undo);
             }
             panel.click_role(label, Role::SPIN_BUTTON);

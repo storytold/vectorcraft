@@ -2718,6 +2718,26 @@ fn dynamic_text_gaps_drop_an_unfinished_value_when_the_selection_changes() {
     }
 }
 
+/// The type follows a wheel run over Word Gap or Line Gap before the run ends, and the run is one undo step.
+#[test]
+fn a_wheel_run_on_a_dynamic_text_gap_shows_in_the_type_as_it_turns() {
+    for (name, turned) in [("Word Gap", (120.0, 2.0)), ("Line Gap", (100.0, 4.0))] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let (a, _) = dynamic_text_frames(&mut app);
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let steps = undo_depth(&app);
+        let mut panel = Panel::new(app, type_sections);
+        panel.wheel_field(name, 2);
+        assert_eq!(block_gaps(&panel.app(), a), turned, "{name} shows before the run ends");
+        assert_eq!(undo_depth(&panel.app()), steps, "{name}: the run is not over");
+        panel.end_wheel();
+        assert_eq!(block_gaps(&panel.app(), a), turned, "{name} keeps the value");
+        assert_eq!(undo_depth(&panel.app()), steps + 1, "{name} is one undo step");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(block_gaps(&panel.app(), a), (100.0, 2.0), "{name}");
+    }
+}
+
 /// The gap fields' unfinished value follows the area type frames Dynamic Text changes, not the selected objects: a
 /// rectangle added to the selection keeps it, and a frame moved into a selected group drops it.
 #[test]

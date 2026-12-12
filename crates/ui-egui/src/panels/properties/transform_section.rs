@@ -18,7 +18,6 @@ use serde_json::json;
 use vectorcraft_doc::{LiveCorners, LiveShape, NodeKind};
 
 use crate::VectorcraftApp;
-use crate::edits::{EditPath, apply_edits};
 use crate::panels::{self, first_selected, transform};
 
 /// The Transform section for the selection: its position and size about the reference point, the
@@ -126,13 +125,7 @@ pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
     });
     if let Some(edit) = edit {
-        // Every value of a scrub sets the corners; the gesture is one undo step.
-        apply_edits(app, &edit, EditPath::Scope, |app, v: &Option<f64>, _| {
-            // A negative radius typed in rounds nothing: the command takes 0 or more.
-            if let Some(r) = v {
-                panels::set_picked_corners(app, &picked, json!({"radius": r.max(0.0)}));
-            }
-        });
+        panels::apply_picked_radius(app, &picked, &edit);
     }
 }
 

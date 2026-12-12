@@ -293,6 +293,73 @@ fn a_ramp_drag_is_one_undo_step() {
     assert_eq!(spec(&p.app(), id), before);
 }
 
+/// The blend follows a wheel run over Steps or Distance before the run ends, and the run is one undo step.
+#[test]
+fn a_wheel_run_on_steps_or_distance_shows_on_the_blend_as_it_turns() {
+    for (field, start, turned) in [
+        ("Steps:", json!({"spacing": "steps", "steps": 5}), BlendSpacing::Steps(8)),
+        ("Distance:", json!({"spacing": "distance", "distance": 10}), BlendSpacing::Distance(13.0)),
+    ] {
+        let (mut app, id) = blended();
+        app.run("object.blend.options", start).unwrap();
+        let (before, depth) = (spec(&app, id).spacing, undo_depth(&app));
+        let mut p = Panel::new(app, show);
+        p.wheel_field(field, 3);
+        assert_eq!(spec(&p.app(), id).spacing, turned, "{field} shows before the run ends");
+        assert_eq!(undo_depth(&p.app()), depth, "{field}: the run is not over");
+        p.end_wheel();
+        assert_eq!(spec(&p.app(), id).spacing, turned, "{field} keeps the value");
+        assert_eq!(undo_depth(&p.app()), depth + 1, "{field} is one undo step");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(spec(&p.app(), id).spacing, before, "{field}");
+    }
+}
+
+/// Typing 0.5 over a Distance that previewed goes on past its "0", which the command refuses: the typing stays in the
+/// field, the blend shows as it was at the "0", and Enter sets 0.5 pt.
+#[test]
+fn a_distance_under_one_types_over_a_previewed_one() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let (mut app, id) = blended();
+    app.run("object.blend.options", json!({"spacing": "distance", "distance": 10})).unwrap();
+    let depth = undo_depth(&app);
+    let mut p = Panel::new(app, show);
+    p.click_role("Distance:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("20");
+    assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Distance(20.0));
+    let status = p.app().ui.status.clone();
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("0");
+    p.frame();
+    assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Distance(10.0), "the blend as it was");
+    assert_eq!(p.app().ui.status, status, "no refusal shows while typing");
+    assert_eq!(p.value_role("Distance:", Role::SPIN_BUTTON).as_deref(), Some("0"), "the typing stays in the field");
+    p.type_text(".5");
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(spec(&p.app(), id).spacing, BlendSpacing::Distance(0.5));
+    assert_eq!(undo_depth(&p.app()), depth + 1);
+}
+
+/// With no blend selected, Steps sets what new blends start with once its edit ends: Escape leaves the setting alone.
+#[test]
+fn escape_in_steps_leaves_the_spacing_of_new_blends() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let mut app = app();
+    app.run("object.blend.options", json!({"spacing": "steps", "steps": 5})).unwrap();
+    let spacing = |p: &Panel| p.app().session.prefs.blend_options.unwrap().spacing;
+    let mut p = Panel::new(app, show);
+    p.click_role("Steps:", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("9");
+    p.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(spacing(&p), BlendSpacing::Steps(5));
+    p.type_into("Steps:", "9");
+    assert_eq!(spacing(&p), BlendSpacing::Steps(9));
+}
+
 #[test]
 fn ramp_and_shift_edit_every_selected_blend_and_keep_their_other_options() {
     let mut app = app();
