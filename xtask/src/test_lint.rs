@@ -2424,6 +2424,9 @@ fn item_at(m: &[u8], at: usize) -> Option<(&[u8], bool, usize, usize)> {
     if is_macro {
         start = skip_ws(m, start + usize::from(m.get(start) == Some(&b'!')));
     }
+    if m[start..].starts_with(b"r#") {
+        start += 2;
+    }
     let end = start + m[start..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
     if end == start {
         return None;
@@ -3735,6 +3738,11 @@ fn callee_path(head: &[u8]) -> Option<CalleePath<'_>> {
 /// integer range with literal bounds (`0..3` and `0..=0` do, `0..0` and `5..=4` do not) or an array
 /// literal (`[a, b]` and `[x; 2]` do, `[]` and `[x; 0]` do not). `None` for any other source.
 fn literal_source_yields(head: &[u8]) -> Option<bool> {
+    literal_source_count(head).map(|count| count > 0)
+}
+
+/// Exact literal iteration count, saturated at the addressable size.
+fn literal_source_count(head: &[u8]) -> Option<usize> {
     let &kw = words(head, b"in", 3, head.len()).first()?;
     let mut source: String = String::from_utf8_lossy(&head[kw + 2..]).chars().filter(|c| !c.is_whitespace()).collect();
     // A borrowed array literal (`&[a, b]`, `&mut [x; 0]`) yields as many items as the array.
@@ -3750,15 +3758,17 @@ fn literal_source_yields(head: &[u8]) -> Option<bool> {
     if source.starts_with('[') && matching(source.as_bytes(), 0) == Some(source.len() - 1) {
         let items = &source[1..source.len() - 1];
         return match top_level_at(items, ";").first() {
-            Some(&semi) => integer_literal(&items[semi + 1..]).map(|n| n > 0),
-            None => Some(!items.is_empty()),
+            Some(&semi) => integer_literal(&items[semi + 1..]).map(|n| usize::try_from(n.max(0)).unwrap_or(usize::MAX)),
+            None => Some(split_args(items.as_bytes(), 0, items.len()).len()),
         };
     }
     if let Some((low, high)) = source.split_once("..=") {
-        return integer_literal(low).zip(integer_literal(high)).map(|(low, high)| low <= high);
+        return integer_literal(low)
+            .zip(integer_literal(high))
+            .map(|(low, high)| usize::try_from(high.saturating_sub(low).saturating_add(1).max(0)).unwrap_or(usize::MAX));
     }
     let (low, high) = source.split_once("..")?;
-    integer_literal(low).zip(integer_literal(high)).map(|(low, high)| low < high)
+    integer_literal(low).zip(integer_literal(high)).map(|(low, high)| usize::try_from(high.saturating_sub(low).max(0)).unwrap_or(usize::MAX))
 }
 
 /// Where the name of a call whose `(` is at `open` ends: right before the `(`, or before the
@@ -3888,7 +3898,7 @@ impl Drop for ExecutionScope {
 fn runs_with_assertion_uncached(b: &[u8], from: usize, to: usize, start: usize, active: &[usize], may_run: bool) -> bool {
     #[cfg(test)]
     EXECUTION_CHECK_VISITS.with(|visits| visits.set(visits.get().saturating_add(1)));
-    if active.contains(&start) || may_run && (in_sibling_arm(b, from, start, to, true) || in_opposite_if_branch(b, from, start, to)) {
+    if active.contains(&start) || may_run && (in_sibling_arm(b, from, start, to, true) || in_opposite_if_branch(b, from, start, to, true)) {
         return false;
     }
     let mut active = active.to_vec();
@@ -4581,7 +4591,7 @@ impl CallbackUses<'_> {
                 for (alias, (from, until)) in callback_bindings(b, &b[decl + 3..annotation_start(b, decl + 3, eq)], eq + 1, end, 0) {
                     if callback_alias(&b[from..until], name.as_bytes(), 0) {
                         let mut inherited = self.collect(&alias, decl, end + 1, depth + 1);
-                        inherited.retain(|site| runs_with_assertion_within(b, bound, site.at, decl, &[], true));
+                        inherited.retain(|site| runs_with_assertion_within(b, decl, site.at, decl, &[], true));
                         for site in &mut inherited {
                             site.gates.extend([decl, at]);
                         }
@@ -4598,7 +4608,7 @@ impl CallbackUses<'_> {
                 }
                 if depth < 32 && runs_with_assertion_within(b, bound, to, write, &[], true) {
                     let mut inherited = self.collect(&target, declaration, end + 1, depth + 1);
-                    inherited.retain(|site| runs_with_assertion_within(b, bound, site.at, write, &[], true));
+                    inherited.retain(|site| runs_with_assertion_within(b, declaration, site.at, write, &[], true));
                     for site in &mut inherited {
                         site.gates.extend([write, at]);
                     }
@@ -4673,7 +4683,7 @@ fn future_uses(b: &[u8], from: usize, to: usize, start: usize, end: usize, depth
     }) {
         let decl = shadow_binding(b, &name, write).unwrap_or(write);
         let mut uses = callback_use_sites(b, &name, decl, until + 1, to, true, depth + 1);
-        uses.retain(|site| runs_with_assertion_within(b, from, site.at, write, &[], true));
+        uses.retain(|site| runs_with_assertion_within(b, decl, site.at, write, &[], true));
         for site in &mut uses {
             site.gates.extend([write, start]);
         }
@@ -8451,49 +8461,73 @@ fn bound_locals(
 ) -> Vec<Bound> {
     // Keep each write until its uses have been traced: clearing a local must not erase an
     // earlier copy. The write identifies which resets can intervene before each use.
-    let mut out: Vec<(Bound, &ValueBinding)> = vec![];
-    for binding @ ((at, names, value, end), decl, conditional) in bindings {
-        let tuple = if names.iter().any(|(_, pos)| pos.is_some()) { tuple_elements(m, *value, *end) } else { vec![] };
-        let next: Vec<_> = names
-            .iter()
-            .filter_map(|(name, pos)| {
-                let (from, to) = pos.and_then(|pos| pos.element(tuple.len())).and_then(|i| tuple.get(i).copied()).unwrap_or((*value, *end));
-                let (from, to) = block_tail(m, from, to);
-                let mut spans: Vec<_> = out
-                    .iter()
-                    .filter(|((local, source, _), write)| {
-                        reads_local(local, *source, from, to) && !clock_source_cleared(m, bindings, (write, local), from, reads, reads_local)
-                    })
-                    .flat_map(|((_, _, spans), _)| spans.iter().copied())
-                    .collect();
-                spans.extend(reads(from, to));
-                if spans.is_empty() {
-                    return None;
+    // Keep alternatives with different iteration budgets separate. Combining their spans
+    // first would let a short path lend its budget to a longer dependency chain.
+    type Flow<'a> = (Bound, &'a ValueBinding, Vec<(usize, usize)>);
+    let mut out: Vec<Flow<'_>> = vec![];
+    let mut previous: Vec<Flow<'_>> = vec![];
+    for _ in 0..=bindings.len() {
+        out.clear();
+        for binding @ ((at, names, value, end), decl, conditional) in bindings {
+            let tuple = if names.iter().any(|(_, pos)| pos.is_some()) { tuple_elements(m, *value, *end) } else { vec![] };
+            let mut next: Vec<Flow<'_>> = vec![];
+            for (name, pos) in names {
+                let (from, until) = pos.and_then(|pos| pos.element(tuple.len())).and_then(|i| tuple.get(i).copied()).unwrap_or((*value, *end));
+                let (from, until) = block_tail(m, from, until);
+                let mut sources = vec![(reads(from, until), vec![])];
+                for ((local, source, spans), write, turns) in out.iter().chain(previous.iter().filter(|(_, write, _)| {
+                    let ((write_at, _, _, _), source, _) = write;
+                    *write_at >= from && in_shared_loop(m, *source, from, *write_at)
+                })) {
+                    if reads_local(local, *source, from, until) && !clock_source_cleared(m, bindings, (write, local), from, reads, reads_local) {
+                        for budget in clock_copy_budgets(m, write, from, turns) {
+                            sources.push((spans.clone(), budget));
+                        }
+                    }
                 }
-                spans.push((*at, *end));
-                spans.sort_unstable();
-                spans.dedup();
-                Some((name.clone(), *decl, spans))
-            })
-            .collect();
-        if !conditional {
-            out.retain(|((local, source, spans), _)| {
-                source != decl
-                    || !names.iter().any(|(name, _)| name == local)
-                    || spans.iter().any(|&(start, _)| {
-                        closure_execution_sites(m, *source, to, start, &[], true)
-                            .into_iter()
-                            .flatten()
-                            .chain(async_execution_sites(m, *source, to, start, &[]).into_iter().flatten())
-                            .any(|site| *end < site && site < to)
-                    })
-            });
+                for (mut spans, turns) in sources {
+                    if spans.is_empty() {
+                        continue;
+                    }
+                    spans.push((*at, *end));
+                    if let Some(((.., existing), _, _)) = next.iter_mut().find(|((local, _, _), _, budget)| local == name && *budget == turns) {
+                        existing.extend(spans);
+                        existing.sort_unstable();
+                        existing.dedup();
+                    } else {
+                        spans.sort_unstable();
+                        spans.dedup();
+                        next.push(((name.clone(), *decl, spans), binding, turns));
+                    }
+                }
+            }
+            if !conditional {
+                out.retain(|((local, source, spans), _, _)| {
+                    source != decl
+                        || !names.iter().any(|(name, _)| name == local)
+                        || spans.iter().any(|&(start, _)| {
+                            closure_execution_sites(m, *source, to, start, &[], true)
+                                .into_iter()
+                                .flatten()
+                                .chain(async_execution_sites(m, *source, to, start, &[]).into_iter().flatten())
+                                .any(|site| *end < site && site < to)
+                        })
+                });
+            }
+            out.extend(next);
         }
-        out.extend(next.into_iter().map(|bound| (bound, binding)));
+        if out
+            .iter()
+            .map(|(bound, write, turns)| (bound, (write.0).0, turns))
+            .eq(previous.iter().map(|(bound, write, turns)| (bound, (write.0).0, turns)))
+        {
+            break;
+        }
+        previous.clone_from(&out);
     }
     let mut merged: Vec<Bound> = vec![];
-    for ((name, decl, spans), write) in out {
-        if clock_source_cleared(m, bindings, (write, &name), to, reads, reads_local) {
+    for ((name, decl, spans), write, turns) in out {
+        if clock_copy_budgets(m, write, to, &turns).is_empty() || clock_source_cleared(m, bindings, (write, &name), to, reads, reads_local) {
             continue;
         }
         if let Some((_, _, existing)) = merged.iter_mut().find(|(local, source, _)| local == &name && source == &decl) {
@@ -8505,6 +8539,31 @@ fn bound_locals(
         }
     }
     merged
+}
+
+/// Remaining iteration alternatives for a copy or assertion use of a clock source.
+fn clock_copy_budgets(m: &[u8], write: &ValueBinding, to: usize, turns: &[(usize, usize)]) -> Vec<Vec<(usize, usize)>> {
+    let ((at, _, _, end), decl, _) = write;
+    if *end < to && !in_sibling_arm(m, *decl, *at, to, false) && !in_opposite_if_branch(m, *decl, *at, to, false) {
+        return vec![turns.to_vec()];
+    }
+    shared_loops(m, *decl, (*at).min(to), (*at).max(to))
+        .into_iter()
+        .filter_map(|(open, close, count)| {
+            let used = turns.iter().find(|&&(body, _)| body == open).map_or(0, |&(_, used)| used);
+            if count.is_some_and(|count| used >= count.saturating_sub(1)) {
+                return None;
+            }
+            let mut next = turns.to_vec();
+            // An outer iteration starts fresh instances of its nested loops.
+            next.retain(|&(body, _)| !(open <= body && body < close));
+            if count.is_some() {
+                next.push((open, used + 1));
+            }
+            next.sort_unstable();
+            Some(next)
+        })
+        .collect()
 }
 
 /// A source cannot cross a definite independent overwrite on its path to a use, including
@@ -8524,7 +8583,7 @@ fn clock_source_cleared(
             && targets.iter().any(|(target, _)| target == name)
             && (*end < *write && *until < to && assignment_reaches(m, *write, to)
                 || loops.iter().any(|&(open, close)| {
-                    let crosses_iteration = *end >= to || in_sibling_arm(m, open, *at, to, false) || in_opposite_if_branch(m, open, *at, to);
+                    let crosses_iteration = *end >= to || in_sibling_arm(m, open, *at, to, false) || in_opposite_if_branch(m, open, *at, to, true);
                     crosses_iteration
                         && open < *write
                         && *write < close
@@ -8648,7 +8707,7 @@ fn value_bindings(m: &[u8], open: usize, close: usize, to: usize) -> Vec<ValueBi
             // The declaration must outlive the loop that joins alternative branches.
             // Check both directions because a next-iteration source can follow the assertion.
             if in_sibling_arm(m, *decl, at, to, true)
-                || in_opposite_if_branch(m, *decl, at.min(to), at.max(to))
+                || in_opposite_if_branch(m, *decl, at.min(to), at.max(to), true)
                 || !runs_with_assertion_within(m, *decl, if end < to { to } else { close }, at, &[], true)
             {
                 continue;
@@ -8766,6 +8825,11 @@ fn in_shared_loop(b: &[u8], from: usize, branch: usize, to: usize) -> bool {
 
 /// Repeating bodies shared by two source positions, with the loop keyword after `from`.
 fn shared_loop_bodies(b: &[u8], from: usize, branch: usize, to: usize) -> Vec<(usize, usize)> {
+    shared_loops(b, from, branch, to).into_iter().map(|(open, close, _)| (open, close)).collect()
+}
+
+/// Shared loop bodies and their literal iteration limits, if known.
+fn shared_loops(b: &[u8], from: usize, branch: usize, to: usize) -> Vec<(usize, usize, Option<usize>)> {
     [b"for".as_slice(), b"while", b"loop"]
         .into_iter()
         .flat_map(|word| {
@@ -8775,14 +8839,18 @@ fn shared_loop_bodies(b: &[u8], from: usize, branch: usize, to: usize) -> Vec<(u
                     b"for" => words(b, b"in", kw + word.len(), branch).first().and_then(|inside| loop_body(b, inside + 2)),
                     _ => block_after(b, kw + word.len()),
                 };
-                body.filter(|&(open, close)| open < branch && branch < close && open < to && to < close)
+                body.and_then(|(open, close)| {
+                    let count = if word == b"for" { literal_source_count(&b[kw..open]) } else { None };
+                    (open < branch && branch < close && open < to && to < close && count.is_none_or(|count| count > 1))
+                        .then_some((open, close, count))
+                })
             })
         })
         .collect()
 }
 
-/// A then branch cannot reach its else branch unless a loop can repeat the conditional.
-fn in_opposite_if_branch(b: &[u8], from: usize, at: usize, to: usize) -> bool {
+/// Opposite branches exclude same-iteration writes; possible-execution checks may follow a loop.
+fn in_opposite_if_branch(b: &[u8], from: usize, at: usize, to: usize, may_repeat: bool) -> bool {
     words(b, b"if", from, at).into_iter().filter(|&kw| !b[..kw].ends_with(b"r#")).any(|kw| {
         let Some((open, close)) = conditional_body(b, kw, 2) else { return false };
         let next = skip_ws(b, close + 1);
@@ -8790,7 +8858,7 @@ fn in_opposite_if_branch(b: &[u8], from: usize, at: usize, to: usize) -> bool {
             return false;
         }
         let other = skip_ws(b, next + 4);
-        block_arm_end(b, other).is_some_and(|end| other <= to && to < end) && !in_shared_loop(b, from, kw, to)
+        block_arm_end(b, other).is_some_and(|end| other <= to && to < end) && !(may_repeat && in_shared_loop(b, from, kw, to))
     })
 }
 
@@ -8832,6 +8900,7 @@ fn async_execution_sites(b: &[u8], from: usize, to: usize, start: usize, active:
 }
 
 fn clock_execution_gates(b: &[u8], cfgs: &[CfgSpan], from: usize, to: usize, start: usize) -> Vec<usize> {
+    let scan_to = shared_loop_bodies(b, from, to, to).into_iter().map(|(_, close)| close).max().unwrap_or(to);
     let mut pending = vec![start];
     let mut visited = HashSet::new();
     let mut gates = vec![];
@@ -8844,8 +8913,8 @@ fn clock_execution_gates(b: &[u8], cfgs: &[CfgSpan], from: usize, to: usize, sta
         for (_, first, last) in cfgs_at(cfgs, at) {
             gates.extend(first..=last);
         }
-        let closures = closure_execution_sites(b, from, to, at, &[], true);
-        let futures = async_execution_sites(b, from, to, at, &[]);
+        let closures = closure_execution_sites(b, from, scan_to, at, &[], true);
+        let futures = async_execution_sites(b, from, scan_to, at, &[]);
         for site in closures.into_iter().flatten().chain(futures.into_iter().flatten()) {
             gates.push(site);
             if !visited.contains(&site) {
@@ -11120,6 +11189,33 @@ fn cfg_brace_macro_end(m: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
+/// The last byte of an attributed match arm, including patterns and guarded arms.
+fn cfg_match_arm_end(m: &[u8], from: usize) -> Option<usize> {
+    let owner = enclosing_open(m, from).filter(|&open| m[open] == b'{')?;
+    if !words(m, b"match", 0, owner)
+        .into_iter()
+        .rev()
+        .any(|kw| !m[..kw].ends_with(b"r#") && loop_body(m, kw + 5).is_some_and(|(open, _)| open == owner))
+    {
+        return None;
+    }
+    let bound = matching(m, owner)?;
+    let mut at = from;
+    while at < bound {
+        if m[at..].starts_with(b"=>") {
+            let first = skip_ws(m, at + 2);
+            return Some(block_arm_end(m, first).unwrap_or_else(|| arm_end(m, first).min(bound)).saturating_sub(1));
+        }
+        match m[at] {
+            b'(' | b'[' | b'{' => at = matching(m, at)?,
+            b',' | b';' => return None,
+            _ => {}
+        }
+        at += 1;
+    }
+    None
+}
+
 /// Every `cfg` attribute in `src` ([`cfg_attrs`]) with the item it covers, read once per file and
 /// queried for each test or declaration with [`cfgs_at`].
 fn cfg_spans(m: &[u8], src: &[u8]) -> Vec<CfgSpan> {
@@ -11146,6 +11242,10 @@ fn cfg_spans(m: &[u8], src: &[u8]) -> Vec<CfgSpan> {
                 start = hash;
             }
             if let Some(close) = cfg_member_end(m, skip_ws(m, after)) {
+                out.push(CfgSpan { pred, at, end, span: (start, close) });
+                continue;
+            }
+            if let Some(close) = cfg_match_arm_end(m, skip_ws(m, after)) {
                 out.push(CfgSpan { pred, at, end, span: (start, close) });
                 continue;
             }
@@ -14067,6 +14167,167 @@ mod tests {
             }
         }
         differences
+    }
+
+    #[test]
+    fn callback_transfers_respect_destination_lifetime() {
+        review_clock_cases(&[
+            (
+                "{ let mut set = || { took = start.elapsed(); }; for i in 0..2 { let mut saved: &mut dyn FnMut() = &mut || {}; if i == 0 { saved = &mut set; } else { saved(); } } } assert!(took < LIMIT);",
+                false,
+            ),
+            (
+                "{ let mut set = || { took = start.elapsed(); }; let mut saved: &mut dyn FnMut() = &mut || {}; for i in 0..2 { if i == 0 { saved = &mut set; } else { saved(); } } } assert!(took < LIMIT);",
+                true,
+            ),
+            (
+                "{ let mut set = || { took = start.elapsed(); }; let mut saved: &mut dyn FnMut() = &mut || {}; if false { saved = &mut set; } saved(); } assert!(took < LIMIT);",
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn raw_function_names_shadow_prelude_discards() {
+        review_clock_cases(&[
+            ("{ fn r#drop<F: FnOnce()>(f: F) { f(); } let set = || { took = start.elapsed(); }; drop(set); } assert!(took < LIMIT);", true),
+            ("{ let set = || { took = start.elapsed(); }; drop(set); } assert!(took < LIMIT);", false),
+            (
+                "{ fn r#drop<F: FnOnce()>(f: F) { f(); } let set = || { took = start.elapsed(); }; if false { drop(set); } } assert!(took < LIMIT);",
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn next_iteration_invocations_contribute_evidence() {
+        for usage in ["set();", "future.await;"] {
+            let src = format!(
+                "#[tokio::test]\nasync fn t() {{\nlet mut took = Duration::ZERO;\nfor _ in 0..2 {{\nassert!(took < LIMIT);\nlet mut set = || {{ took = start.elapsed(); }};\nlet future = async {{ took = start.elapsed(); }};\n{usage}\n}}\n}}\n"
+            );
+            let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &src, &ctx()).into_iter().filter(|h| h.rule == Rule::WallClock).collect();
+            assert!(hits.iter().any(|h| touches(h, Some(&[8].into_iter().collect()))), "{usage}");
+            assert!(wall_clock_lines("crates/x/src/tests.rs", &src.replace(usage, "")).is_empty());
+            assert!(wall_clock_lines("crates/x/src/tests.rs", &src.replace(usage, &format!("if false {{ {usage} }}"))).is_empty());
+        }
+    }
+
+    #[test]
+    fn loop_backedges_propagate_clock_copies() {
+        review_clock_cases(&[
+            ("let mut saved = Duration::ZERO; for _ in 0..2 { saved = took; took = start.elapsed(); } assert!(saved < LIMIT);", true),
+            (
+                "let mut saved = Duration::ZERO; for _ in 0..2 { took = Duration::ZERO; saved = took; took = start.elapsed(); } assert!(saved < LIMIT);",
+                false,
+            ),
+            ("let mut saved = Duration::ZERO; for _ in 0..2 { saved = took; if false { took = start.elapsed(); } } assert!(saved < LIMIT);", false),
+            (
+                "let mut saved = Duration::ZERO; let mut copy = Duration::ZERO; for _ in 0..3 { saved = copy; copy = took; took = start.elapsed(); } assert!(saved < LIMIT);",
+                true,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn bounded_loop_copies_respect_iteration_budgets() {
+        for (iter, expected) in [
+            ("0..2", false),
+            ("0..3", true),
+            ("0..=1", false),
+            ("0..=2", true),
+            ("[(); 2]", false),
+            ("[(); 3]", true),
+            ("[(), ()]", false),
+            ("[(), (), ()]", true),
+            ("unknown()", true),
+        ] {
+            let body = format!(
+                "let mut saved = Duration::ZERO; let mut copy = Duration::ZERO; for _ in {iter} {{ saved = copy; copy = took; took = start.elapsed(); }} assert!(saved < LIMIT);"
+            );
+            review_clock_cases(&[(&body, expected)]);
+        }
+        for (count, expected) in [(2, false), (3, true)] {
+            let body =
+                format!("let mut saved = Duration::ZERO; for _ in 0..{count} {{ assert!(saved < LIMIT); saved = took; took = start.elapsed(); }}");
+            review_clock_cases(&[(&body, expected)]);
+        }
+        review_clock_cases(&[
+            (
+                "let mut saved = Duration::ZERO; let mut copy = Duration::ZERO; for _ in 0..2 { copy = took; took = start.elapsed(); } for _ in 0..2 { saved = copy; copy = Duration::ZERO; } assert!(saved < LIMIT);",
+                true,
+            ),
+            (
+                "let mut saved = Duration::ZERO; let mut copy = Duration::ZERO; for _ in 0..3 { saved = copy; copy = took; if false { took = start.elapsed(); } } assert!(saved < LIMIT);",
+                false,
+            ),
+            (
+                "let mut saved = Duration::ZERO; let mut copy = Duration::ZERO; for _ in 0..3 { copy = Duration::ZERO; saved = copy; copy = took; took = start.elapsed(); } assert!(saved < LIMIT);",
+                false,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn nested_loop_copies_reset_inner_iteration_budgets() {
+        for (outer, inner, expected) in [(1, 2, false), (2, 1, false), (2, 2, true), (3, 1, true)] {
+            let body = format!(
+                "let mut saved = Duration::ZERO; let mut copy = Duration::ZERO; for _ in 0..{outer} {{ for _ in 0..{inner} {{ saved = copy; copy = took; took = start.elapsed(); }} }} assert!(saved < LIMIT);"
+            );
+            review_clock_cases(&[(&body, expected)]);
+        }
+    }
+
+    #[test]
+    fn branch_copies_consume_iteration_budgets() {
+        for (count, expected) in [(2, false), (3, true)] {
+            for branches in [
+                "if ready { took = start.elapsed(); } else { copy = took; }",
+                "match ready { true => { took = start.elapsed(); }, false => { copy = took; } }",
+            ] {
+                let body = format!(
+                    "let mut saved = Duration::ZERO; let mut copy = Duration::ZERO; for _ in 0..{count} {{ saved = copy; {branches} }} assert!(saved < LIMIT);"
+                );
+                review_clock_cases(&[(&body, expected)]);
+            }
+        }
+    }
+
+    #[test]
+    fn single_iteration_loops_have_no_clock_backedge() {
+        for (iter, expected) in [
+            ("[()]", false),
+            ("[]", false),
+            ("[(); 1]", false),
+            ("0..1", false),
+            ("[(), ()]", true),
+            ("[(); 2]", true),
+            ("0..2", true),
+            ("unknown()", true),
+        ] {
+            let body = format!("for _ in {iter} {{ assert!(took < LIMIT); took = start.elapsed(); }}");
+            review_clock_cases(&[(&body, expected)]);
+        }
+        review_clock_cases(&[("for _ in [(), ()] { assert!(took < LIMIT); if false { took = start.elapsed(); } }", false)]);
+    }
+
+    #[test]
+    fn disabled_match_arms_preserve_enabled_siblings() {
+        for arm in [
+            "false => {},",
+            "false => {}",
+            "false => consume({ () }),",
+            "false => if ready {} else {},",
+            "false if value == 0 => {},",
+            "Row { value } if value == 0 => {},",
+        ] {
+            let src =
+                format!("#[test] fn t() {{ match true {{ #[cfg(any())] {arm} true => {{ assert!(start.elapsed() < LIMIT); }}, false => {{}} }} }}");
+            assert!(!wall_clock_lines("crates/x/src/tests.rs", &src).is_empty(), "{arm}");
+        }
+        for (attr, expected) in [("any()", false), ("all()", true), ("unknown", true)] {
+            let src = format!("#[test] fn t() {{ match true {{ #[cfg({attr})] true => {{ assert!(start.elapsed() < LIMIT); }}, false => {{}} }} }}");
+            assert_eq!(!wall_clock_lines("crates/x/src/tests.rs", &src).is_empty(), expected);
+        }
     }
 
     fn review_clock_cases(cases: &[(&str, bool)]) {
