@@ -229,3 +229,56 @@ fn the_summary_names_the_level_and_data_format() {
     assert_eq!(super::print::option_label("graphics.dataFormat"), "Graphics › Data Format");
     assert_eq!(super::print::option_label("ppd.path"), "General › PPD › Path");
 }
+
+#[test]
+fn ppd_first_confirmation_normalizes_the_held_size_and_level() {
+    let (mut app, written, picker) = app();
+    let path = ppd_file("held.ppd", 2);
+    set(&mut app, "printer", json!("PostScript File"));
+    let old = ppd_file("held-old.ppd", 3);
+    let previous = std::fs::read_to_string(&old).unwrap().replace("A4", "Legal");
+    std::fs::write(&old, previous).unwrap();
+    set(&mut app, "ppd.path", json!(old));
+    pump(&mut app);
+    set(&mut app, "ppd.pageSize", json!("Legal"));
+    set(&mut app, "ppd.path", json!(path));
+    print_to(&mut app, &picker, "/tmp/held.ps");
+    assert!(!is_open(&app));
+    let ps = text(&written.borrow()[0].1);
+    assert!(ps.contains("%%LanguageLevel: 2"));
+    assert_eq!(app.session.active().unwrap().doc.print_setup.as_ref().unwrap()["ppd"]["pageSize"], "Letter");
+    assert_eq!(app.session.active().unwrap().doc.print_setup.as_ref().unwrap()["graphics"]["postscript"], "2");
+}
+
+#[test]
+fn ppd_cached_metadata_resolves_empty_sizes_and_preserves_valid_choices() {
+    let (mut app, _, _) = app();
+    let path = ppd_file("cached.ppd", 3);
+    set(&mut app, "ppd.path", json!(path));
+    pump(&mut app);
+    set(&mut app, "ppd.pageSize", json!("A4"));
+    pump(&mut app);
+    assert_eq!(fields(&app)["ppd.pageSize"], "A4");
+    app.run("print.presets.save", json!({"name": "Empty PPD", "settings": {"ppd": {"path": path, "pageSize": ""}}})).unwrap();
+    pump(&mut app);
+    set(&mut app, "preset", json!("Empty PPD"));
+    pump(&mut app);
+    assert_eq!(fields(&app)["ppd.pageSize"], "Letter");
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+    for (wanted, expected) in [("", "Letter"), ("a4", "A4")] {
+        app.run("print.setup", json!({"settings": {"ppd": {"path": path, "pageSize": wanted}}})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        assert_eq!(fields(&app)["ppd.pageSize"], expected);
+        set(&mut app, "choice", json!("done"));
+        confirm(&mut app);
+    }
+    let mut contents = std::fs::read_to_string(&path).unwrap();
+    contents.push_str("*PageSize a4/Case alternate: \"/PageSize[400 500]\"\n");
+    std::fs::write(&path, contents).unwrap();
+    app.run("print.setup", json!({"settings": {"ppd": {"path": path, "pageSize": "a4"}}})).unwrap();
+    app.run("file.print", json!({})).unwrap();
+    assert_eq!(fields(&app)["ppd.pageSize"], "a4", "an exact keyword takes precedence over a case-insensitive match");
+    set(&mut app, "choice", json!("done"));
+    confirm(&mut app);
+}

@@ -536,3 +536,38 @@ fn the_missing_links_menu_item_uses_the_engine_toggle() {
     app.run("view.showMissingLinks", json!({"on": false})).unwrap();
     assert!(!app.session.active().unwrap().show_missing_links);
 }
+
+#[test]
+fn ppd_tiling_refreshes_after_external_edits_and_failed_reads() {
+    let mut app = app();
+    app.session.active_mut().unwrap().print_tiling = true;
+    marks_of(&mut app, &view());
+    let before = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    marks_of(&mut app, &view());
+    assert!(Arc::ptr_eq(&before, &app.canvas.print_tiling.as_ref().unwrap().1));
+    app.session.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    marks_of(&mut app, &view());
+    assert!(!Arc::ptr_eq(&before, &app.canvas.print_tiling.as_ref().unwrap().1));
+
+    let path = std::env::temp_dir().join(format!("vc-marks-ppd-{}.ppd", std::process::id()));
+    let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 800]\"\n");
+    std::fs::write(&path, ppd(600)).unwrap();
+    app.session.execute("print.setup", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false}})).unwrap();
+    app.session.active_mut().unwrap().print_tiling = true;
+    let first = marks_of(&mut app, &view()).tile_boxes;
+    assert!(!first.is_empty());
+    let kept = app.canvas.print_tiling.as_ref().unwrap().1.clone();
+    assert_eq!(marks_of(&mut app, &view()).tile_boxes, first);
+    assert!(Arc::ptr_eq(&kept, &app.canvas.print_tiling.as_ref().unwrap().1));
+    std::fs::write(&path, ppd(1000)).unwrap();
+    let changed = marks_of(&mut app, &view()).tile_boxes;
+    assert_ne!(changed, first);
+    std::fs::remove_file(&path).unwrap();
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    std::fs::write(&path, "invalid").unwrap();
+    assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
+    assert!(app.canvas.print_tiling.is_none(), "a failed PPD read is retried");
+    std::fs::write(&path, ppd(1000)).unwrap();
+    assert_eq!(marks_of(&mut app, &view()).tile_boxes, changed);
+    std::fs::remove_file(path).unwrap();
+}

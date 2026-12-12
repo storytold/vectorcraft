@@ -61,7 +61,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// The keys of the paper `print.setup` keeps in the preferences (`Prefs::last_print_paper`).
 pub const PAPER: [&str; 3] = ["media", "width", "height"];
 
-/// The PPD at `path` read and parsed, its size checked before it is read.
+/// Read at most the PPD size limit plus one byte from `path`, then parse or refuse it.
 fn read_ppd(cmd: &str, path: &str) -> Result<Ppd> {
     let bytes = super::fileio::read_file_head(path, MAX_PPD_BYTES + 1).map_err(|e| bad(cmd, format!("PPD: {e}")))?;
     vectorcraft_eps::parse_ppd(&bytes).map_err(|e| bad(cmd, format!("{path}: {e}")))

@@ -206,7 +206,7 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         return m;
     };
     let key = (st.uid, st.revision);
-    // The link watcher's last scan: nothing here reads files.
+    // Missing-link marks use only the link watcher's last scan.
     m.missing = missing_links(st, view);
     if fades && let Some(shown) = app.view() {
         m.fade = artboards::fade_quads(view, &artboards::frames(app, st, shown, shown.outline));
@@ -234,8 +234,23 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         m.arm_color = st.doc.layer_color(id);
     }
     if tiling_gate {
-        // Settings that can't print have no pages to show.
-        let pages = cached(&mut app.canvas.print_tiling, key, || vectorcraft_engine::cmd::printtiling::pages(&st.doc).unwrap_or_default());
+        // External PPD contents can change without a document revision. A missing stamp or a
+        // failed read must be retried so restoring the file can restore its pages.
+        let ppd = st.doc.print_setup.as_ref().and_then(|s| s["ppd"]["path"].as_str()).map(str::trim).filter(|p| !p.is_empty());
+        let stamp = ppd.and_then(crate::print::ppd_stamp);
+        if ppd.is_some() && stamp.is_none() {
+            app.canvas.print_tiling = None;
+        }
+        let mut failed = false;
+        let pages = cached(&mut app.canvas.print_tiling, (key, stamp), || {
+            vectorcraft_engine::cmd::printtiling::pages(&st.doc).unwrap_or_else(|_| {
+                failed = true;
+                Vec::new()
+            })
+        });
+        if failed && ppd.is_some() {
+            app.canvas.print_tiling = None;
+        }
         m.tiles = tiles_of(&pages, view);
         for page in pages.iter() {
             let boxes = if page.printed { &mut m.tile_boxes } else { &mut m.tile_boxes_dim };
@@ -314,7 +329,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
 }
 
 /// The cached value of `slot` for `key`, made by `make` when the slot holds another key.
-fn cached<T>(slot: &mut Option<((u64, u64), Arc<T>)>, key: (u64, u64), make: impl FnOnce() -> T) -> Arc<T> {
+fn cached<K: PartialEq, T>(slot: &mut Option<(K, Arc<T>)>, key: K, make: impl FnOnce() -> T) -> Arc<T> {
     if let Some((k, v)) = slot
         && *k == key
     {

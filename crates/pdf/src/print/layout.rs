@@ -232,7 +232,7 @@ pub(crate) fn region_scale(doc: &Document, set: &PrintSettings, r: Rect) -> Opti
     // The imageable area as `layout` finds it: the device's edges on the page as it prints, turned
     // back onto the paper.
     let (turn, page_size) = turns(set, paper, !set.auto_rotate && set.orientation.flipped());
-    let e = set.insets((page_size.0 > page_size.1) != (pw > ph));
+    let e = set.insets(landscape != set.transverse);
     let page_imageable = Rect::new(e[0], e[1], page_size.0 - e[2], page_size.1 - e[3]);
     if page_imageable.width() < 1.0 || page_imageable.height() < 1.0 {
         return None;
@@ -281,7 +281,7 @@ pub(crate) fn layout(
         let page = Rect::new(0.0, 0.0, page_size.0, page_size.1);
         // The device's unprintable edges are on the page as it prints; the art is laid out on the
         // paper before its turns, so the imageable area is turned back onto it.
-        let page_edges = set.insets((page_size.0 > page_size.1) != (pw > ph));
+        let page_edges = set.insets(orientation.landscape() != set.transverse);
         let page_imageable = Rect::new(page_edges[0], page_edges[1], page_size.0 - page_edges[2], page_size.1 - page_edges[3]);
         let imageable = turn.inverse().transform_rect_bbox(page_imageable);
         // The edges on the paper before its turns, `[left, top, right, bottom]`.

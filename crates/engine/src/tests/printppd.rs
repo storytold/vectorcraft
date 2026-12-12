@@ -200,3 +200,27 @@ fn print_presets_keep_the_ppd_level_and_data_format() {
     s.execute("print.setup", &json!({"preset": "Setter"})).unwrap();
     assert_eq!(s.doc().unwrap().history.undo.len(), before + 1);
 }
+
+#[test]
+fn square_ppd_paper_rotates_imageable_edges_and_fit_scale() {
+    let mut s = session();
+    let path = temp_file("square.ppd", b"*PPD-Adobe: \"4.3\"\n*PageSize Square: \"/PageSize[600 600]\"\n*ImageableArea Square: \"10 40 570 580\"\n");
+    for (orientation, transverse, expected) in [
+        ("portrait", false, [10.0, 20.0, 570.0, 560.0]),
+        ("landscape", false, [40.0, 10.0, 580.0, 570.0]),
+        ("portrait", true, [40.0, 10.0, 580.0, 570.0]),
+        ("landscape", true, [10.0, 20.0, 570.0, 560.0]),
+    ] {
+        let settings = json!({"ppd": {"path": path}, "autoRotate": false, "orientation": orientation, "transverse": transverse, "scaling": "fit"});
+        let v = s.execute("print.preview", &json!({"settings": settings})).unwrap();
+        assert_eq!(nums(&v["sheets"][0]["imageable"]), expected, "{orientation}, {transverse}");
+    }
+}
+
+#[test]
+fn out_of_paper_ppd_area_uses_the_configured_margin() {
+    let mut s = session();
+    let path = temp_file("outside.ppd", ppd_text(3).replace("18 36 570 720", "10 10 612.4 780").as_bytes());
+    let v = s.execute("print.preview", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false, "margin": 25}})).unwrap();
+    assert_eq!(nums(&v["sheets"][0]["imageable"]), [25.0, 25.0, 587.0, 767.0]);
+}

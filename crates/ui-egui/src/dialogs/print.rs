@@ -138,6 +138,8 @@ struct Open {
     discovery: Option<mpsc::Receiver<Vec<Printer>>>,
     /// The PPD path the rows were made for, and `print.ppd` of it (none for no PPD).
     ppd: (String, Option<Result<Value, String>>),
+    /// The external file state read into `ppd`; failed reads are retried.
+    ppd_stamp: Option<crate::print::PpdStamp>,
 }
 
 /// The document (uid, revision) and the settings a cached preview belongs to.
@@ -393,7 +395,7 @@ fn start(
     app: &mut VectorcraftApp,
     mode: PrintMode,
     document: Option<u64>,
-    fields: DialogFields,
+    mut fields: DialogFields,
     preset: String,
     (editing, name): (String, String),
 ) -> Result<Value, String> {
@@ -428,7 +430,9 @@ fn start(
     }
     let media = fields.text("media").map(str::to_string).unwrap_or_default();
     let ppd_path = fields.text("ppd.path").unwrap_or_default().trim().to_string();
+    let ppd_stamp = crate::print::ppd_stamp(&ppd_path);
     let ppd = ppd_of(app, &ppd_path);
+    normalize_ppd(&mut fields, ppd.as_ref());
     let lists = Lists::of(app, &papers, &media, ppd.as_ref());
     let media: Vec<String> = lists.media.iter().map(|(i, _)| i.clone()).collect();
     let companions = postscript_companions(mode, &state.settings.destination, lists.ppd_level2());
@@ -467,6 +471,7 @@ fn start(
         media,
         discovery,
         ppd: (ppd_path, ppd),
+        ppd_stamp,
     });
     Ok(Value::Null)
 }
@@ -910,29 +915,45 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     true
 }
 
-/// Another PPD in `settings`: it is read once, and the Size row is to list its page sizes. A PPD starts on its default
-/// page size unless the size chosen is one of its own. Whether the PPD changed.
+/// Resolve the Size and language level from the PPD for both live fields and held answers.
+fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>) {
+    let Some(Ok(info)) = ppd else { return };
+    let sizes = info["pageSizes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let size = fields.text("ppd.pageSize").unwrap_or_default();
+    let exact = sizes.iter().find_map(|s| s["name"].as_str().filter(|name| *name == size.trim()));
+    let selected = exact
+        .or_else(|| sizes.iter().find_map(|s| s["name"].as_str().filter(|name| name.eq_ignore_ascii_case(size.trim()))))
+        .or_else(|| info["defaultPageSize"].as_str())
+        .unwrap_or_default();
+    fields.set("ppd.pageSize", selected);
+    if info["languageLevel"].as_u64().is_some_and(|l| l < 3) {
+        fields.set("graphics.postscript", PostScriptLevel::Two.id());
+    }
+}
+
+/// Refresh external PPD metadata and normalize fields even when its path is unchanged.
 fn load_ppd(app: &mut VectorcraftApp, dialogs: &WindowDialogs, open: &mut Open, settings: &mut Value) -> bool {
     let path = settings["ppd"]["path"].as_str().unwrap_or_default().trim().to_string();
-    if path == open.ppd.0 {
-        return false;
+    let stamp = crate::print::ppd_stamp(&path);
+    let refresh =
+        path != open.ppd.0 || (!path.is_empty() && (stamp.is_none() || stamp != open.ppd_stamp || open.ppd.1.as_ref().is_some_and(Result::is_err)));
+    let mut changed = false;
+    if refresh {
+        let ppd = ppd_of(app, &path);
+        changed = path != open.ppd.0 || ppd != open.ppd.1;
+        open.ppd = (path, ppd);
+        open.ppd_stamp = stamp;
+        if changed {
+            open.preview = None;
+        }
     }
-    let ppd = ppd_of(app, &path);
-    if let Some(Ok(info)) = &ppd
-        && let Some(s) = on(dialogs, |p| {
-            let fields = p.fields_mut();
-            let sizes = info["pageSizes"].as_array().map(Vec::as_slice).unwrap_or_default();
-            let size = fields.text("ppd.pageSize").unwrap_or_default().to_string();
-            if !sizes.iter().any(|s| s["name"] == size.as_str()) {
-                fields.set("ppd.pageSize", info["defaultPageSize"].as_str().unwrap_or_default());
-            }
-            self::settings(fields)
-        })
-    {
+    if let Some(s) = on(dialogs, |p| {
+        normalize_ppd(p.fields_mut(), open.ppd.1.as_ref());
+        self::settings(p.fields_mut())
+    }) {
         *settings = s;
     }
-    open.ppd = (path, ppd);
-    true
+    changed
 }
 
 /// A PPD below Level 3 holds the language level at 2 in the dialog and in `settings`. Whether the PPD is one.
@@ -1022,7 +1043,9 @@ fn drags(moves: EditEvents<egui::Pos2>) -> Vec<(f64, f64)> {
 fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &str) -> Result<(), String> {
     // The answer holds the fields as they were when OK was pressed, which can be before the pump set a printer's
     // paper's size.
-    let settings = settings_with_paper(&answer.fields, &open.papers.1);
+    let mut fields = answer.fields.clone();
+    normalize_ppd(&mut fields, open.ppd.1.as_ref());
+    let settings = settings_with_paper(&fields, &open.papers.1);
     if open.mode == PrintMode::PresetEditor {
         return save_preset(app, open, name, settings);
     }
@@ -1769,5 +1792,37 @@ mod plate_cache_tests {
         );
         app.session = Session::new();
         assert!(art_texture(&mut app, &mut open, set.print_layers, area, None).is_none(), "no document cannot reuse stale art");
+    }
+}
+
+#[cfg(test)]
+mod ppd_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn ppd_preview_refreshes_changed_removed_and_restored_files() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let path = std::env::temp_dir().join(format!("vc-preview-ppd-{}.ppd", std::process::id()));
+        let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 800]\"\n");
+        std::fs::write(&path, ppd(600)).unwrap();
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("print.setup", json!({"settings": {"ppd": {"path": path}, "autoRotate": false}})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let preview = |app: &mut VectorcraftApp| {
+            super::super::tests_print::pump(app);
+            app.print_dialog.open.as_ref().unwrap().preview.as_ref().unwrap().1.clone()
+        };
+        let first = preview(&mut app);
+        assert_eq!(first.as_ref().as_ref().unwrap()["sheets"][0]["width"], 600.0);
+        assert!(Arc::ptr_eq(&first, &preview(&mut app)));
+        std::fs::write(&path, ppd(1000)).unwrap();
+        assert_eq!(preview(&mut app).as_ref().as_ref().unwrap()["sheets"][0]["width"], 1000.0);
+        std::fs::remove_file(&path).unwrap();
+        assert!(preview(&mut app).is_err());
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(preview(&mut app).is_err());
+        std::fs::write(&path, ppd(1000)).unwrap();
+        assert_eq!(preview(&mut app).as_ref().as_ref().unwrap()["sheets"][0]["width"], 1000.0);
+        std::fs::remove_file(path).unwrap();
     }
 }

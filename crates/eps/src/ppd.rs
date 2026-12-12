@@ -7,7 +7,7 @@
 //! value is a bare string or a quoted string that may run over several lines (`*End` after a
 //! quoted value is skipped). Keywords this reader doesn't use are skipped.
 
-/// The largest PPD file read (bytes); callers check a file's size before reading it.
+/// The largest PPD file accepted (bytes); callers bound their reads to this limit plus one.
 pub const MAX_PPD_BYTES: usize = 4 << 20;
 /// The most page sizes kept from one file.
 const MAX_PAGE_SIZES: usize = 4096;
@@ -79,8 +79,11 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
     if bytes.len() > MAX_PPD_BYTES {
         return Err(format!("the PPD file is larger than {} MB", MAX_PPD_BYTES >> 20));
     }
-    // PPD files are ISO 8859-1 or UTF-8 text; only ASCII keywords and numbers are read.
-    let text = String::from_utf8_lossy(bytes);
+    // Preserve UTF-8 when valid; otherwise decode each ISO 8859-1 byte without losing labels.
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(_) => std::borrow::Cow::Owned(bytes.iter().map(|&byte| char::from(byte)).collect::<String>()),
+    };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let header = "*PPD-Adobe:"; // brand-ok: the header keyword every PPD file starts with
     if !text.trim_start().starts_with(header) {
@@ -90,9 +93,10 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
     let mut model = String::new();
     // Page sizes by keyword, in the order they first appear; dimensions and areas come later.
     let mut sizes: Vec<(String, String)> = vec![];
-    let mut code_sizes: Vec<(String, (f64, f64))> = vec![];
-    let mut dims: Vec<(String, (f64, f64))> = vec![];
-    let mut areas: Vec<(String, [f64; 4])> = vec![];
+    let mut code_sizes = std::collections::HashMap::new();
+    let mut dims = std::collections::HashMap::new();
+    let mut areas = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
     let mut lines = text.split_inclusive(['\n', '\r']).enumerate();
     while let Some((n, line)) = lines.next() {
         let line = line.trim_end_matches(['\n', '\r']);
@@ -130,22 +134,22 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
             "DefaultResolution" => ppd.default_resolution = resolution(value),
             "DefaultPageSize" if !value.is_empty() => ppd.default_page_size = Some(value.to_string()),
             "PageSize" if !e.option.is_empty() && e.option != "Custom" => {
-                if !sizes.iter().any(|(k, _)| k == e.option) && sizes.len() < MAX_PAGE_SIZES {
+                if sizes.len() < MAX_PAGE_SIZES && seen.insert(e.option.to_string()) {
                     let label = if e.translation.trim().is_empty() { e.option } else { e.translation.trim() };
                     sizes.push((e.option.to_string(), clean(label)));
                 }
                 if let Some(s) = code_size(value) {
-                    code_sizes.push((e.option.to_string(), s));
+                    code_sizes.insert(e.option.to_string(), s);
                 }
             }
             "PaperDimension" if !e.option.is_empty() => {
                 if let [w, h] = numbers(value)[..] {
-                    dims.push((e.option.to_string(), (w, h)));
+                    dims.insert(e.option.to_string(), (w, h));
                 }
             }
             "ImageableArea" if !e.option.is_empty() => {
                 if let [l, b, r, t] = numbers(value)[..] {
-                    areas.push((e.option.to_string(), [l, b, r, t]));
+                    areas.insert(e.option.to_string(), [l, b, r, t]);
                 }
             }
             _ => {}
@@ -154,20 +158,13 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
     if ppd.nickname.is_empty() {
         ppd.nickname = model;
     }
-    let last = |list: &[(String, (f64, f64))], k: &str| list.iter().rev().find(|(n, _)| n == k).map(|(_, v)| *v);
     for (name, label) in sizes {
-        let Some((width, height)) = last(&dims, &name).or_else(|| last(&code_sizes, &name)) else { continue };
+        let Some((width, height)) = dims.get(&name).or_else(|| code_sizes.get(&name)).copied() else { continue };
         if !(PAPER.contains(&width) && PAPER.contains(&height)) {
             continue;
         }
-        let imageable = areas.iter().rev().find(|(n, _)| *n == name).map(|(_, a)| *a).filter(|&[l, b, r, t]| {
-            [l, b, r, t].iter().all(|v| v.is_finite())
-                && l >= 0.0
-                && b >= 0.0
-                && r <= width + 0.5
-                && t <= height + 0.5
-                && r - l >= 1.0
-                && t - b >= 1.0
+        let imageable = areas.get(&name).copied().filter(|&[l, b, r, t]| {
+            [l, b, r, t].iter().all(|v| v.is_finite()) && l >= 0.0 && b >= 0.0 && r <= width && t <= height && r - l >= 1.0 && t - b >= 1.0
         });
         ppd.page_sizes.push(PpdPageSize { name, label, width, height, imageable });
     }
@@ -268,6 +265,38 @@ mod tests {
         assert_eq!(ppd.nickname, "Plain");
         assert_eq!(ppd.default_size().map(|p| p.name.as_str()), Some("B"));
         assert_eq!((ppd.language_level, ppd.default_resolution), (None, None));
+    }
+
+    #[test]
+    fn ppd_text_preserves_utf8_and_latin1_labels() {
+        for (bytes, expected) in [
+            (b"*PPD-Adobe: \"4.3\"\n*NickName: \"Caf\xe9\"\n*PageSize A/Caf\xe9: \"/PageSize[200 300]\"\n".as_slice(), "Café"),
+            ("*PPD-Adobe: \"4.3\"\n*NickName: \"日本語\"\n*PageSize A/日本語: \"/PageSize[200 300]\"\n".as_bytes(), "日本語"),
+        ] {
+            let ppd = parse_ppd(bytes).unwrap();
+            assert_eq!(ppd.nickname, expected);
+            assert_eq!(ppd.page_sizes[0].label, expected);
+        }
+    }
+
+    #[test]
+    fn ppd_imageable_area_must_stay_inside_each_paper_edge() {
+        for area in ["10 10 612 792", "10 10 612.4 780", "10 10 600 792.4", "-0.1 10 600 780", "10 -0.1 600 780", "10 10 10 780"] {
+            let text = format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[612 792]\"\n*ImageableArea A: \"{area}\"\n");
+            let ppd = parse_ppd(text.as_bytes()).unwrap();
+            assert_eq!(ppd.page_sizes[0].imageable.is_some(), area == "10 10 612 792", "{area}");
+        }
+    }
+
+    #[test]
+    fn ppd_duplicate_metadata_keeps_last_values_and_first_size_order() {
+        let text = b"*PPD-Adobe: \"4.3\"\n*PageSize B/First: \"/PageSize[200 300]\"\n*PageSize A: \"/PageSize[350 450]\"\n*PageSize A/Last code: \"/PageSize[400 500]\"\n*PageSize B/Second: \"/PageSize[300 400]\"\n*PaperDimension B: \"500 600\"\n*PaperDimension B: \"600 700\"\n*ImageableArea B: \"10 20 300 400\"\n*ImageableArea B: \"20 30 500 600\"\n*PaperDimension A: \"bad\"\n*ImageableArea A: \"1 2 300 400\"\n*ImageableArea A: \"1 2 401 500\"\n*ImageableArea Missing: \"0 0 200 300\"\n";
+        let ppd = parse_ppd(text).unwrap();
+        assert_eq!(ppd.page_sizes.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["B", "A"]);
+        let b = &ppd.page_sizes[0];
+        assert_eq!((b.label.as_str(), b.width, b.height, b.imageable), ("First", 600.0, 700.0, Some([20.0, 30.0, 500.0, 600.0])));
+        let a = &ppd.page_sizes[1];
+        assert_eq!((a.width, a.height, a.label.as_str(), a.imageable), (400.0, 500.0, "A", None));
     }
 
     #[test]

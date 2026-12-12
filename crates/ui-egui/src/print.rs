@@ -19,6 +19,18 @@ use crate::{VectorcraftApp, io};
 
 pub use craft::print::ui::Printer;
 
+/// A PPD file's path, byte length and modification time, used to refresh preview caches.
+pub type PpdStamp = (String, u64, std::time::SystemTime);
+
+/// File metadata for a PPD cache. An unavailable stamp must not keep a failed read cached.
+pub(crate) fn ppd_stamp(path: &str) -> Option<PpdStamp> {
+    if path.is_empty() {
+        return None;
+    }
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((path.to_string(), metadata.len(), metadata.modified().ok()?))
+}
+
 /// A print job: a print-ready PDF, every page in it.
 pub struct PrintJob<'a> {
     /// The printer; `None` = the system's default (the web: the browser's print dialog).
