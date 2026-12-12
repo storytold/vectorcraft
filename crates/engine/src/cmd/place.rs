@@ -688,12 +688,12 @@ fn placeable(l: &Node) -> bool {
     l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })
 }
 
-/// The placeable art among `nodes`: guides left out, visible sublayers as groups (clip groups for
-/// clipping layers).
+/// The placeable art among `nodes`: guides left out, visible sublayers as groups (clip groups
+/// for clipping layers).
 fn art_of<'a>(nodes: impl Iterator<Item = &'a Arc<Node>>) -> Vec<Node> {
     nodes
+        .filter(|c| !c.is_guide())
         .filter_map(|c| match &c.kind {
-            _ if c.is_guide() => None,
             NodeKind::Layer { children, clip, .. } => placeable(c).then(|| {
                 let mut g = (**c).clone();
                 g.kind = NodeKind::Group { children: art_of(children.iter()).into_iter().map(Arc::new).collect(), clip: *clip };
@@ -1234,7 +1234,8 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
         }
-        let size = node.geometric_bounds_with(&d.symbol_boxes()).unwrap_or_default();
+        let symbols = d.symbol_boxes();
+        let size = shown_bounds(&symbols, std::slice::from_ref(&node)).or_else(|| node.geometric_bounds_with(&symbols)).unwrap_or_default();
         let (into, index) = match old {
             Some(old) => {
                 let (par, idx, _) = d.position(old).ok_or(EngineError::NoNode(old))?;
