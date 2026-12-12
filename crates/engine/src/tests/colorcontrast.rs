@@ -847,6 +847,53 @@ fn the_character_fill_of_a_clipping_type_is_not_drawn_over_the_selection() {
     assert!((ratio(&r) - 21.0).abs() < 1e-3, "{r}");
 }
 
+/// The fill of a piece nested inside a grouped clipping path is behind the selected square.
+#[test]
+fn a_grouped_clipping_paths_nested_fill_is_behind_the_selection() {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let square = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let clip = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap());
+    s.execute("select.set", &json!({"ids": [square.0, clip.0]})).unwrap();
+    let group = id(s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.execute("select.set", &json!({"ids": [clip.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.edit("Group Clipping Pieces", |d, sel| {
+        let piece = d.remove(clip)?;
+        let nested = Arc::new(vectorcraft_doc::Node::group(d.alloc_id(), vec![piece]));
+        let mut pieces = vectorcraft_doc::Node::group(d.alloc_id(), vec![nested]);
+        pieces.extras_mut().clip_pieces = true;
+        d.insert(Some(group), 0, pieces)?;
+        sel.set([square]);
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ff0000", "{r}");
+}
+
+/// A fill supplied by a dynamic symbol instance's override is behind the picked object it clips.
+#[test]
+fn a_symbol_clipping_paths_fill_override_is_behind_the_picked_object() {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let square = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let clip = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap());
+    s.execute("select.set", &json!({"ids": [square.0, clip.0]})).unwrap();
+    let group = id(s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.execute("select.set", &json!({"ids": [clip.0]})).unwrap();
+    s.execute("appearance.removeItem", &json!({"index": fill_index(&s)})).unwrap();
+    assert!(s.doc().unwrap().doc.node(clip).unwrap().appearance.fill().is_none());
+    let inst = id(s.execute("symbol.new", &json!({"name": "Clipped Square", "ids": [group.0], "type": "dynamic"})).unwrap());
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![0] });
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![1] });
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ff0000", "{r}");
+}
+
 /// The object of a symbol's art drawn after the picked object covers it as art in the document
 /// does.
 #[test]

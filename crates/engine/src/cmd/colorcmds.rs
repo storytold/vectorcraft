@@ -1818,7 +1818,8 @@ fn color_below(
         }
     }
     for path in &stack.art_clip_strokes {
-        hide_kind(art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?, true);
+        let sp = picked.ok_or_else(lost)?.0;
+        hide_art_kind(copy.as_mut().ok_or_else(lost)?, symbol, sp.instance, path, true).ok_or_else(lost)?;
     }
     // The levels around the one read draw what is inside them as it is. An instance's override of
     // an object of its art's opacity or blend mode is dropped with it.
@@ -2032,9 +2033,20 @@ impl Stack {
     }
 }
 
-/// Hides every fill row of `n` and for type its characters' fill, or with `stroke` every stroke row
-/// and its characters' stroke.
+/// Hides the clipping path's fills or, with `stroke`, its strokes, including character paint
+/// and the paint of pieces inside a grouped clipping path.
 fn hide_kind(n: &mut Node, stroke: bool) {
+    let pieces = n.extras().clip_pieces;
+    hide_clip_paint(n, stroke, pieces);
+}
+
+/// [`hide_kind`] for `n`, and with `pieces` for every object inside it through plain groups.
+fn hide_clip_paint(n: &mut Node, stroke: bool, pieces: bool) {
+    if pieces && let NodeKind::Group { children, clip: false } = &mut n.kind {
+        for c in children {
+            hide_clip_paint(Arc::make_mut(c), stroke, true);
+        }
+    }
     for r in &mut n.appearance.items {
         match r {
             vectorcraft_doc::AppearanceItem::Fill(f) if !stroke => f.visible = false,
@@ -2050,6 +2062,36 @@ fn hide_kind(n: &mut Node, stroke: bool) {
             }
         }
     }
+}
+
+/// Hides one kind of clipping paint in the symbol copy and clears overrides of that paint on
+/// the clipping path and its pieces in the instance copy.
+fn hide_art_kind(doc: &mut Document, symbol: Option<usize>, instance: NodeId, path: &[u32], stroke: bool) -> Option<()> {
+    let n = art_mut(Some(doc), symbol, path)?;
+    let pieces = n.extras().clip_pieces.then(|| n.clone());
+    hide_kind(n, stroke);
+    if let Some(e) = doc.node_mut(instance)?.extras_if_any() {
+        for o in &mut e.symbol_overrides {
+            let Some(rest) = o.path.strip_prefix(path) else { continue };
+            if rest.is_empty() || pieces.as_ref().is_some_and(|n| clip_piece_at(n, rest)) {
+                if stroke {
+                    o.stroke = None;
+                } else {
+                    o.fill = None;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+/// Checks whether a path through plain groups names a piece of a grouped clipping path.
+fn clip_piece_at(n: &Node, path: &[u32]) -> bool {
+    let piece = path.iter().try_fold(n, |n, &i| match &n.kind {
+        NodeKind::Group { children, clip: false } => children.get(usize::try_from(i).ok()?).map(Arc::as_ref),
+        _ => None,
+    });
+    piece.is_some()
 }
 
 /// Whether art the renderer draws over the selection ([`Stack`]) draws at the point [`color_below`]
@@ -2080,7 +2122,7 @@ fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black:
                 art_mut(Some(&mut *doc), symbol, path).ok_or_else(lost)?.visible = false;
             }
             for path in &stack.art_clip_strokes {
-                hide_kind(art_mut(Some(&mut *doc), symbol, path).ok_or_else(lost)?, false);
+                hide_art_kind(doc, symbol, sp.instance, path, false).ok_or_else(lost)?;
             }
         }
         Some(sp) => {
