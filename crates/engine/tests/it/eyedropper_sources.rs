@@ -1,7 +1,7 @@
 //! Visible art is readable by the Eyedropper without making it editable (#1251).
 
 use serde_json::json;
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{NodeId, NodeKind};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -50,6 +50,78 @@ fn assert_sample(s: &mut Session, source: NodeId, target: NodeId, mods: Mods) {
     assert_eq!(json!(s.doc().unwrap().doc), json!(before));
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(json!(s.doc().unwrap().doc), json!(after));
+}
+
+#[test]
+fn eyedropper_clicks_respect_the_selected_text_fill() {
+    let (mut s, source, other, _) = fixture();
+    s.execute("paint.setStroke", &json!({"ids": [source], "color": "#d83461"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let picked = doc.node(source).unwrap().appearance.clone();
+    let seed = doc.node(other).unwrap().appearance.clone();
+    assert_ne!(picked.stroke_paint(), seed.stroke_paint());
+    assert_ne!(picked.stroke_width(), seed.stroke_width());
+    let text = NodeId(s.execute("text.create", &json!({"x": 130, "y": 170, "text": "Type", "size": 30})).unwrap()["id"].as_u64().unwrap());
+    s.execute("text.setRangeStyle", &json!({"id": text, "start": 0, "end": 4, "fill": "#6224ad", "stroke": "#20a46d", "strokeWidth": 2})).unwrap();
+    s.execute("select.set", &json!({"ids": [text]})).unwrap();
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": text, "index": 0, "color": "#1265ba"})).unwrap();
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    s.execute("appearance.setItem", &json!({"id": text, "index": 1, "color": "#f5cc36"})).unwrap();
+
+    for (active, shift) in [(Some(0), false), (Some(0), true), (None, false)] {
+        s.execute("appearance.setActiveItem", &json!({"index": active})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let history = s.doc().unwrap().history.undo.len();
+        let original = before.node(text).unwrap();
+        let sample = picked.fill_paint();
+        s.paint.stroke = seed.stroke_paint();
+        s.paint.stroke_width = seed.stroke_width();
+
+        click(&mut s, Mods { shift, ..Default::default() });
+
+        if active.is_some() && !shift {
+            assert_eq!(s.paint.stroke, picked.stroke_paint());
+            assert_eq!(s.paint.stroke_width, picked.stroke_width());
+        }
+
+        let st = s.doc().unwrap();
+        let actual = st.doc.node(text).unwrap();
+        let NodeKind::Text(actual_text) = &actual.kind else { panic!("the target is still live text") };
+        assert_eq!(st.selection.objects, [text]);
+        assert_eq!(st.history.undo.len(), history + 1);
+        assert_eq!(json!(st.doc.node(source).unwrap()), json!(before.node(source).unwrap()));
+        if let Some(item) = active {
+            assert_eq!(json!(actual.kind), json!(original.kind), "the Characters paint and stroke stay as they were");
+            let mut expected = original.appearance.clone();
+            expected.fill_at_mut(Some(item)).unwrap().paint = sample;
+            assert_eq!(json!(actual.appearance), json!(expected), "only the selected Fill's paint changes");
+        } else {
+            assert_eq!(actual_text.runs[0].style.fill, sample);
+            assert_eq!(json!(actual.appearance), json!(original.appearance), "Characters leaves the additional Fill alone");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(json!(s.doc().unwrap().doc), json!(before));
+    }
+
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    for (color, weight) in [(true, true), (false, true), (true, false), (false, false)] {
+        let appearance = json!({"fill": {"color": false}, "stroke": {"color": color, "weight": weight}});
+        s.execute("eyedropper.setOptions", &json!({"apply": {"appearance": appearance}})).unwrap();
+        s.paint.fill = seed.fill_paint();
+        s.paint.stroke = seed.stroke_paint();
+        s.paint.stroke_width = seed.stroke_width();
+        let before = json!(s.doc().unwrap().doc);
+        let history = s.doc().unwrap().history.undo.len();
+
+        click(&mut s, Mods::default());
+
+        assert_eq!(json!(s.doc().unwrap().doc), before, "a disabled fill pick leaves the selected row and Characters alone");
+        assert_eq!(s.doc().unwrap().history.undo.len(), history);
+        assert_eq!(s.paint.fill, seed.fill_paint());
+        assert_eq!(s.paint.stroke, if color { picked.stroke_paint() } else { seed.stroke_paint() });
+        assert_eq!(s.paint.stroke_width, if weight { picked.stroke_width() } else { seed.stroke_width() });
+    }
 }
 
 fn read_modes() -> [Mods; 3] {

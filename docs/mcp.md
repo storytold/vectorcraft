@@ -9153,7 +9153,9 @@ selection (`ids`); `reverse: true` copies the selection's attributes onto `sourc
 what the last copy without `reverse` picked up (a copy made then, kept for the session), and `append: true` adds
 the source's fills and strokes on top of each target's stack (Shift+Alt-click). `defaultsOnly: true` copies the enabled
 fill, stroke and weight into paint defaults without changing selected art; it cannot be combined with `ids`, `reverse`
-or `append`. The Live Paint Bucket uses this for Alt-click sampling on vector art. On an image, it uses
+or `append`. With one text object selected and an additional Fill row active, a plain copy without `ids` applies
+only the enabled fill color to that row and leaves Characters and other attributes alone. A highlighted character
+range still takes priority. The Live Paint Bucket uses `defaultsOnly` for Alt-click sampling on vector art. On an image, it uses
 `paint.sampleColor {color, stroke: false, ids: [], clearStroke: true}` to set a solid fill default from the sampled
 pixel and clear the stroke default. `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`.
 Alt+Shift-click samples only the color at the pointer into the active paint default through
