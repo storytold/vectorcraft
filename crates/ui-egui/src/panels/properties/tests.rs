@@ -10,6 +10,26 @@ use crate::i18n::LangExt;
 use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
+#[test]
+fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
+    let mut app = new_app();
+    let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();
+    let mut panel = Panel::new(app, super::transform_section::transform_section);
+    assert!(panel.shows("Segment Angle") && panel.shows("45.0°"));
+    panel
+        .app()
+        .run(
+            "path.setAnchors",
+            json!({"id": id, "subpaths": [{"closed": false, "anchors": [
+                {"x": 40, "y": 150, "out": [70, 140]},
+                {"x": 140, "y": 50, "in": [110, 80]}
+            ]}]}),
+        )
+        .unwrap();
+    panel.frame();
+    assert!(!panel.shows("Segment Angle"), "a curve has no single geometric direction");
+}
+
 /// Two selected groups offer Ungroup and not Isolate Group. The same holds when a path is
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
 #[test]

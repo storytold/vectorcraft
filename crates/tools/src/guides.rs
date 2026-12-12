@@ -36,6 +36,47 @@ use targets::{lines_near, object_boxes};
 
 pub const MAGENTA: [u8; 3] = [0xff, 0x3d, 0xfc];
 
+/// Angle matching against the fixed artwork for one selection rotation.
+pub(crate) struct RotationEdges {
+    original: Vec<(Point, Point)>,
+    targets: Targets,
+}
+
+impl RotationEdges {
+    pub(crate) fn begin(cx: &ToolContext) -> Option<Self> {
+        if !cx.smart_guides || !cx.alignment_guides {
+            return None;
+        }
+        let &[id] = cx.selection.objects.as_slice() else { return None };
+        let path = cx.doc.node(id)?.path_data()?;
+        // A bounding box is not an artwork edge. Use actual straight segments and limit
+        // the number tested per drag, even for dense imported paths.
+        let original: Vec<_> = path
+            .subpaths
+            .iter()
+            .flat_map(|subpath| (0..subpath.segment_count()).map(move |index| (subpath, index)))
+            .take(64)
+            .filter(|(subpath, index)| subpath.segment_is_line(*index))
+            .map(|(subpath, index)| {
+                let segment = subpath.segment(index);
+                (segment.p0, segment.p3)
+            })
+            .collect();
+        if original.is_empty() {
+            return None;
+        }
+        Some(Self { original, targets: Targets::for_angle_guides(cx, &[id]) })
+    }
+
+    pub(crate) fn overlays(&self, cx: &ToolContext, transform: Affine) -> Option<[Overlay; 2]> {
+        self.original
+            .iter()
+            .filter_map(|&(a, b)| self.targets.parallel_edge(cx, transform * a, transform * b))
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, lines)| lines)
+    }
+}
+
 /// How Smart Guides look (Preferences › Smart Guides › Display Options): their colour, and whether
 /// the alignment lines and the anchor/path labels show. Snapping is the same either way.
 #[derive(Clone, Copy, Debug, PartialEq)]

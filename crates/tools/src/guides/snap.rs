@@ -546,6 +546,12 @@ impl DrawSnap {
         &self.guides
     }
 
+    /// Matching artwork edges from the targets the last drawing pass already gathered.
+    pub(crate) fn parallel_edge(&self, cx: &ToolContext, a: Point, b: Point) -> Option<[Overlay; 2]> {
+        let (_, PointSnap { targets: Some((targets, _)), .. }) = self.targets.as_ref()? else { return None };
+        targets.parallel_edge(cx, a, b).map(|(_, lines)| lines)
+    }
+
     /// Hide the guides (the gesture ended).
     pub fn clear(&mut self) {
         self.guides.clear();

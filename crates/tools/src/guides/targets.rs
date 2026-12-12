@@ -39,6 +39,10 @@ pub struct Targets {
     /// dragged anchors ([`Self::for_anchor_drag`]) and selections moved by an anchor
     /// ([`Self::for_move_by_anchor`]).
     pub(super) segments: Vec<(Rect, PathSeg)>,
+    /// Number of artwork segments available for parallel guides, before snap-only segments.
+    pub(super) artwork_segments: usize,
+    /// Built on the first request for matching edges during a gesture.
+    pub(super) straight_angles: std::sync::OnceLock<Vec<(f64, Line)>>,
     /// Ruler guides, which pull a point into line where they run (Snap to Point).
     pub(super) rulers: Vec<Ruler>,
     /// The bounds of the objects a moved selection spaces itself evenly with (Spacing Guides):
@@ -333,11 +337,58 @@ impl Targets {
     /// `glyphs` (Snap to Glyph on), live text gives the guides those options ask for.
     pub fn for_drawing(doc: &Document, exclude: &[NodeId], visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
         let mut t = Self::collect_inner(doc, exclude, None, visible, Gather::Drawing);
+        t.artwork_segments = t.segments.len();
         t.push_paths(doc, exclude, true);
         if let Some(o) = glyphs {
             t.push_glyphs(doc, exclude, visible, o);
         }
         t.index()
+    }
+
+    /// Visible artwork edges for a transform, with the moving art left out.
+    pub(crate) fn for_angle_guides(cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        let mut t = Self::collect_inner(cx.doc, exclude, None, super::snap::visible(cx), Gather::Segments).styled(cx);
+        t.artwork_segments = t.segments.len();
+        t
+    }
+
+    /// Mark the tested straight line and its nearest artwork edge with the same direction.
+    pub(crate) fn parallel_edge(&self, cx: &ToolContext, a: Point, b: Point) -> Option<(f64, [Overlay; 2])> {
+        use std::f64::consts::PI;
+        const ANGLE_TOLERANCE: f64 = PI / 360.0;
+        let minimum_length = cx.tol(5.0);
+        let d = b - a;
+        if !cx.smart_guides || !cx.alignment_guides || !self.style.lines || d.hypot() < minimum_length {
+            return None;
+        }
+        let dir = |v: Vec2| v.y.atan2(v.x).rem_euclid(PI);
+        let angle = dir(d);
+        // Existing horizontal and vertical alignment guides already cover the page axes.
+        if angle.min(PI - angle) <= ANGLE_TOLERANCE || (angle - PI / 2.0).abs() <= ANGLE_TOLERANCE {
+            return None;
+        }
+        let indexed = self.straight_angles.get_or_init(|| {
+            let mut lines: Vec<_> = self
+                .segments
+                .iter()
+                .take(self.artwork_segments)
+                .filter_map(|(_, segment)| match segment {
+                    PathSeg::Line(line) if (line.p1 - line.p0).hypot2() > 1e-12 => Some((dir(line.p1 - line.p0), *line)),
+                    _ => None,
+                })
+                .collect();
+            lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+            lines
+        });
+        let midpoint = a.midpoint(b);
+        let (distance, nearest) = within(indexed, |(angle, _)| *angle, angle, ANGLE_TOLERANCE)
+            .iter()
+            .map(|(_, line)| *line)
+            .filter(|line| (line.p1 - line.p0).hypot() >= minimum_length)
+            .map(|line| (line.nearest(midpoint, 1e-6).distance_sq, line))
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))?;
+        let color = self.style.color;
+        Some((distance, [Overlay::Line { a, b, color, dashed: false }, Overlay::Line { a: nearest.p0, b: nearest.p1, color, dashed: false }]))
     }
 
     /// Targets for the ends of a measurement: [`Self::collect`]'s, and with `glyphs` (Snap to Glyph

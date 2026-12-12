@@ -2,6 +2,32 @@ use super::*;
 use crate::testutil::*;
 
 #[test]
+fn diagonal_angle_guides_mark_both_edges_even_in_reverse_direction() {
+    let (mut doc, _) = doc_with_rect();
+    let layer = doc.layers[0].id;
+    let fixed = (Point::new(100.0, 130.0), Point::new(180.0, 170.0));
+    let mut path = BezPath::new();
+    path.move_to(fixed.0);
+    path.line_to(fixed.1);
+    let id = doc.alloc_id();
+    doc.insert(Some(layer), 1, Node::path(id, craft_geom::PathData::from_bezpath(&path), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let selection = Selection::default();
+    let appearance = paint();
+    let context = cx(&doc, &selection, &appearance);
+    let targets = Targets::for_drawing(&doc, &[], None, None).styled(&context);
+    let (a, b) = (Point::new(340.0, 275.0), Point::new(270.0, 240.0));
+    let (_, markings) = targets.parallel_edge(&context, a, b).unwrap();
+    assert!(matches!(markings[0], Overlay::Line { a: start, b: end, .. } if (start, end) == (a, b)));
+    assert!(matches!(markings[1], Overlay::Line { a, b, color, .. } if (a, b) == fixed && color == context.smart_guide_color));
+    assert!(targets.parallel_edge(&context, a, b + Vec2::new(0.0, 12.0)).is_none());
+
+    let excluded = Targets::for_drawing(&doc, &[id], None, None);
+    assert!(excluded.parallel_edge(&context, a, b).is_none(), "snap-only segments of the active path are excluded");
+    let hidden = ToolContext { alignment_guides: false, ..context };
+    assert!(targets.parallel_edge(&hidden, a, b).is_none());
+}
+
+#[test]
 fn artboard_bleed_is_a_target() {
     let (mut d, _) = doc_with_rect();
     let t = Targets::collect(&d, &[], None);
