@@ -2200,3 +2200,58 @@ fn a_pattern_swatch_image_is_handed_over_without_a_copy() {
     crate::canvas::assert_handed_over(&image, "the pattern swatch");
     assert!(pattern_image(&doc, "Missing", 24).is_none(), "no image for a pattern the document lacks");
 }
+
+/// A pattern swatch is drawn again when the document's color mode changes, though a Gray fill keeps its color and the
+/// pattern keeps its art, since a CMYK document draws the swatch through ink planes.
+#[test]
+fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
+    use vectorcraft_doc::pattern::PatternDef;
+    use vectorcraft_doc::{Appearance, ColorMode, Node, NodeId};
+    let mut rgb = Document::new(100.0, 100.0);
+    let gray = Node::path(
+        NodeId(900),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0),
+    );
+    let mut def = PatternDef::new("Gray", vec![Arc::new(gray)]);
+    def.tile = craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0);
+    rgb.patterns.push(def);
+    let mut cmyk = rgb.clone();
+    cmyk.color_mode = ColorMode::Cmyk;
+    let cms = vectorcraft_color::cms::active();
+    let (a, b) = (pattern_key(&rgb, &cms, "Gray", 24).expect("a key"), pattern_key(&cmyk, &cms, "Gray", 24).expect("a key"));
+    assert_eq!(a.1, b.1, "both documents hold the same art");
+    assert_ne!(a, b, "the swatch is keyed by the color mode");
+    let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
+    let other = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
+    assert_ne!(pattern_key(&cmyk, &other, "Gray", 24), Some(b), "the swatch is keyed by the color settings");
+    let center = |d: &Document| pattern_image(d, "Gray", 24).expect("the pattern draws").pixels[12 * 24 + 12];
+    assert_ne!(center(&rgb), center(&cmyk), "the CMYK swatch shows the black ink's color");
+    assert!(pattern_key(&rgb, &cms, "Missing", 24).is_none(), "no key for a pattern the document lacks");
+}
+
+/// The Swatches panel keeps a pattern swatch's image across idle frames and renders it again when the document's
+/// color mode changes without converting its colors, which leaves the pattern's art as it was.
+#[test]
+fn the_panel_renders_a_pattern_swatch_again_after_a_color_mode_change() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = app();
+    let square = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.pattern.make", json!({"ids": [square], "name": "Dots", "edit": false})).unwrap();
+    let art = |app: &VectorcraftApp| doc(app).pattern("Dots").expect("the pattern").art.iter().map(|a| Arc::as_ptr(a) as usize).collect::<Vec<_>>();
+    let renders = || PATTERN_RENDERS.with(std::cell::Cell::get);
+    let start = renders();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    panel.frame();
+    let shown = renders();
+    assert!(shown > start, "the panel renders the pattern swatch");
+    panel.frame();
+    assert_eq!(renders(), shown, "an idle frame reuses the swatch image");
+    let before = art(&panel.app());
+    panel.app().run("file.documentColorMode", json!({"mode": "cmyk", "convert": false})).unwrap();
+    assert_eq!(art(&panel.app()), before, "the pattern keeps its art");
+    panel.frame();
+    panel.frame();
+    assert!(renders() > shown, "the swatch is rendered again in the CMYK document");
+}

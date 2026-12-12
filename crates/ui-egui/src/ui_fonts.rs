@@ -71,6 +71,22 @@ pub(crate) fn follow_language(ctx: &egui::Context, language: Lang) {
     }
 }
 
+/// Request failed languages' glyphs without drawing them. When the loader's retry timer forgets
+/// missing glyphs and requests a frame, these glyph requests start the next fetch independently of
+/// the displayed language, document contents and picker options.
+pub(crate) fn retry_failed_languages(ctx: &egui::Context, served: &[craft::ui::fonts::ServedFace]) {
+    let names = crate::i18n::retry_language_names(served);
+    if names.is_empty() {
+        return;
+    }
+    ctx.fonts_mut(|fonts| {
+        let font = egui::FontId::default();
+        for c in names.iter().flat_map(|name| name.chars()) {
+            let _ = fonts.has_glyph(&font, c);
+        }
+    });
+}
+
 /// The interface's font stack as a build without craft-fonts has it.
 #[cfg(test)]
 pub(crate) fn stack_without_craft_fonts() -> craft::ui::fonts::Stack {
@@ -86,6 +102,56 @@ mod tests {
     use craft::ui::fonts::{FontRef, Sample, UiFonts, assert_covers, missing_glyphs};
 
     use super::*;
+
+    /// A blank English interface still asks the provider for the hidden language after each
+    /// retry wake, and stops asking once the face has loaded.
+    #[test]
+    fn failed_language_retries_without_visible_text() {
+        use craft::ui::fonts::ServedFace;
+        use std::sync::Mutex;
+        const URL: &str = "test://retry-hidden-gujarati";
+        const ARABIC: &str = "test://retry-hidden-arabic";
+        let served = [
+            ServedFace { family: "Test Gujarati", style: "Regular", scripts: &["Gujr"], index: 0, url: URL, size: 0, integrity: "", coverage: &[] },
+            ServedFace { family: "Test Arabic", style: "Regular", scripts: &["Arab"], index: 0, url: ARABIC, size: 0, integrity: "", coverage: &[] },
+        ];
+        let ctx = egui::Context::default();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let provider = Arc::new(move |request: &egui::FallbackRequest<'_>| {
+            recorded.lock().unwrap().push(request.cluster.to_string());
+            None
+        });
+        ctx.add_font_provider(provider.clone());
+        let measure = || {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| retry_failed_languages(ui.ctx(), &served));
+            output.textures_delta.clear();
+        };
+        measure();
+        assert!(requests.lock().unwrap().is_empty(), "no failure needs a retry");
+        crate::i18n::note_served_face(URL, false);
+        crate::i18n::note_served_face(ARABIC, false);
+        for _ in 0..2 {
+            requests.lock().unwrap().clear();
+            // The loader's timer reloads providers before requesting the next frame.
+            ctx.set_font_providers(vec![provider.clone()]);
+            measure();
+            assert!(requests.lock().unwrap().iter().any(|s| s.chars().any(|c| ('\u{0a80}'..='\u{0aff}').contains(&c))));
+            assert!(requests.lock().unwrap().iter().any(|s| s.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c))));
+            crate::i18n::note_served_face(URL, false);
+        }
+        crate::i18n::note_served_face(URL, true);
+        requests.lock().unwrap().clear();
+        ctx.set_font_providers(vec![provider.clone()]);
+        measure();
+        assert!(!requests.lock().unwrap().iter().any(|s| s.chars().any(|c| ('\u{0a80}'..='\u{0aff}').contains(&c))));
+        assert!(requests.lock().unwrap().iter().any(|s| s.chars().any(|c| ('\u{0600}'..='\u{06ff}').contains(&c))));
+        crate::i18n::note_served_face(ARABIC, true);
+        requests.lock().unwrap().clear();
+        ctx.set_font_providers(vec![provider]);
+        measure();
+        assert!(requests.lock().unwrap().is_empty(), "a loaded face needs no retry");
+    }
 
     const HINDI: &str = "हिन्दी क्षि त्रि क्रि प्रिंट फ़ाइल लेयर RGB 123";
     const JAPANESE: &str = "日本語の文字";

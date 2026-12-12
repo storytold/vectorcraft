@@ -108,10 +108,10 @@ pub struct Prefs {
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
-    /// General › Alt Key Selects the Menu Bar (on by default; Windows and Linux): a lone Alt press
-    /// gives the window's menu bar the keyboard and Alt with a letter opens its menu. Off, F10 and
-    /// clicks still reach the menus, and a shortcut bound to Alt with a letter still runs. A
-    /// preferences file without the key reads as on.
+    /// General › Alt Key Selects the Menu Bar (off by default; Windows and Linux). On, a lone Alt press
+    /// gives the window's menu bar the keyboard, except while the canvas has it, and Alt with a
+    /// letter opens its menu. Off, F10 and clicks still reach the menus, and a shortcut bound to Alt
+    /// with a letter still runs. A preferences file without the key reads as off.
     pub alt_selects_menu_bar: bool,
     /// A horizontal drag on a numeric field or its label steps its value (#400).
     pub scrub_numeric_fields: bool,
@@ -149,6 +149,12 @@ pub struct Prefs {
     pub ctrl_click_selects_behind: bool,
     pub zoom_to_selection: bool,
     pub move_locked_with_artboard: bool,
+    /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
+    /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
+    /// segment dragged with Direct Selection, the Anchor Point tool or the Pen with Alt). On, both handles keep their
+    /// directions and only change length; a handle pushed through its anchor makes that anchor a
+    /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
+    pub reshape_keeps_handle_angles: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -637,7 +643,7 @@ impl Default for Prefs {
             scale_strokes: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
-            alt_selects_menu_bar: true,
+            alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
             trackpad_rotate_view: true,
             hold_tool_keys: true,
@@ -654,6 +660,7 @@ impl Default for Prefs {
             ctrl_click_selects_behind: true,
             zoom_to_selection: true,
             move_locked_with_artboard: false,
+            reshape_keeps_handle_angles: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
