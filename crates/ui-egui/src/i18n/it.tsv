@@ -10723,3 +10723,336 @@ breakText	Glyphs	Glifi
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Modifica originale con:
 file-filter	Applications	Applicazioni
+
+# Rows untranslated_report listed for Italian: menu strings, tl! literals, undo labels, swatch names
+# and status and error messages.
+	Add as Single Graphic	Aggiungi come grafica singola
+	Add to Custom Dictionary	Aggiungi al dizionario personalizzato
+	Apply Gradient Preset	Applica preset sfumatura
+	Apply SVG Filter	Applica filtro SVG
+	Automatic Plane Positioning	Posizionamento automatico del piano
+	Bulgarian	Bulgaro
+	Cancel Image Trace	Annulla ricalco immagine
+	Cancel Opening	Annulla apertura
+	Caps Lock Cursor State	Stato del cursore con Bloc Maiusc
+	Catalan	Catalano
+	Change in Custom Dictionary	Cambia nel dizionario personalizzato
+	Check Spelling	Controllo ortografia
+	Check for Updates…	Cerca aggiornamenti…
+	Chinese	Cinese
+	Configure Shape	Configura forma
+	Croatian	Croato
+	Czech	Ceco
+	Danish	Danese
+	Delete Gradient Preset	Elimina preset sfumatura
+	Delete SVG Filter	Elimina filtro SVG
+	Delete from Custom Dictionary	Elimina dal dizionario personalizzato
+	Drop Script Engine	Rimuovi motore di script
+	Edit Character Style	Modifica stile carattere
+	Edit Paragraph Style	Modifica stile paragrafo
+	Edit Profile	Modifica profilo
+	Emboss	Rilievo
+	Expand as Wireframes	Espandi come reticoli
+	Export All Open Documents	Esporta tutti i documenti aperti
+	Finnish	Finlandese
+	German: Swiss	Tedesco: Svizzera
+	Glow	Bagliore
+	Glyph Categories	Categorie di glifi
+	Gradient Presets	Preset sfumatura
+	Heavy Blur	Sfocatura forte
+	Import Metadata Template…	Importa modello di metadati…
+	Import SVG Filter…	Importa filtro SVG…
+	List Installed Scripts	Elenca script installati
+	List Script Engines	Elenca motori di script
+	Map Graphic	Mappa grafica
+	Metadata Templates	Modelli di metadati
+	Move Document	Sposta documento
+	Move Object on Path	Sposta oggetto sul tracciato
+	Move Type Path Handle	Sposta maniglia del testo su tracciato
+	Neon & Glow	Neon e bagliore
+	New Document Profiles	Profili nuovo documento
+	New SVG Filter	Nuovo filtro SVG
+	Norwegian	Norvegese
+	PSD Info	Informazioni PSD
+	Polish	Polacco
+	Reshape Type Path	Rimodella testo su tracciato
+	Rough Edges	Bordi irregolari
+	Russian	Russo
+	SVG Filter	Filtro SVG
+	Save Gradient Preset	Salva preset sfumatura
+	Select Object on Path	Seleziona oggetto sul tracciato
+	Select Symbol Instance Part	Seleziona parte dell'istanza di simbolo
+	Serbian: Cyrillic	Serbo: cirillico
+	Serbian: Latin	Serbo: latino
+	Set Panel View	Imposta vista pannello
+	Show Hidden Panels at Edge	Mostra i pannelli nascosti sul bordo
+	Soft Blur	Sfocatura leggera
+	Spelling Suggestions	Suggerimenti ortografici
+	Stroke Weight Down	Riduci spessore traccia
+	Stroke Weight Up	Aumenta spessore traccia
+	Swedish	Svedese
+	Thicken	Ispessisci
+	Thin	Assottiglia
+	Add art with Add as Single Graphic, or drop art here.	Aggiungi una grafica con Aggiungi come grafica singola, oppure trascinala qui.
+	Anchor Point of Perspective Artwork	Punto di ancoraggio della grafica in prospettiva
+	Dimension Lines	Linee di quota
+	Dimension Text	Testo di quota
+	Distance:	Distanza:
+	Duplicate Effects	Duplica effetti
+	Extension Lines	Linee di estensione
+	Face	Faccia
+	Graphics map onto the Plane, Extrude, Revolve and Inflate object types.	Le grafiche si mappano sui tipi di oggetto Piano, Estrusione, Rivoluzione e Gonfia.
+	Harmony Rules	Regole di armonia
+	Hide Presets	Nascondi preset
+	Intersection of Gridlines	Intersezione delle linee della griglia
+	Invalid panel layout; restored the default dock	Layout dei pannelli non valido; è stato ripristinato l'ancoraggio predefinito
+	Line Gap	Spazio tra le linee
+	Manage Profiles	Gestisci profili
+	Mapped graphics	Grafiche mappate
+	Materials	Materiali
+	NEW DOCUMENT PROFILES	PROFILI NUOVO DOCUMENTO
+	Pick a graphic above to map it onto the object.	Scegli una grafica qui sopra per mapparla sull'oggetto.
+	Pixel	Pixel
+	Preparing the image…	Preparazione dell'immagine…
+	RGB	RGB
+	Remove Graphic	Rimuovi grafica
+	Replace the selected 3D objects with the edges of their faces, as stroked paths.	Sostituisce gli oggetti 3D selezionati con i bordi delle loro facce, come tracciati con traccia.
+	Save Gradient Preset…	Salva preset sfumatura…
+	Select a 3D object to map the graphic onto it.	Seleziona un oggetto 3D per mapparvi la grafica.
+	Show Presets	Mostra preset
+	Symbol	Simbolo
+	The selected objects have different graphics.	Gli oggetti selezionati hanno grafiche diverse.
+	Tracing the colors…	Ricalco dei colori…
+	Units & Scale	Unità e scala
+	Variation	Variante
+	VectorCraft Updates	Aggiornamenti di VectorCraft
+	Word Gap	Spazio tra le parole
+	[Custom]	[Personalizzato]
+	Edit SVG Filter	Modifica filtro SVG
+	Import SVG Filter	Importa filtro SVG
+	Remove Effects	Rimuovi effetti
+swatch	Amber	Ambra
+swatch	Aqua	Acqua
+swatch	Azure	Azzurro
+swatch	Black	Nero
+swatch	Blue	Blu
+swatch	Bright Blue	Blu vivo
+swatch	Bright Green	Verde vivo
+swatch	Bright Red	Rosso vivo
+swatch	Bright Violet	Viola vivo
+swatch	Bright Yellow	Giallo vivo
+swatch	Brights	Colori vivi
+swatch	Brown	Marrone
+swatch	Chocolate	Cioccolato
+swatch	Coffee	Caffè
+swatch	Copper	Rame
+swatch	Cyan	Ciano
+swatch	Cyan Green	Verde ciano
+swatch	Emerald	Smeraldo
+swatch	Espresso	Espresso
+swatch	Grays	Grigi
+swatch	Green	Verde
+swatch	Indigo	Indaco
+swatch	Lime	Lime
+swatch	Magenta	Magenta
+swatch	Ocean	Oceano
+swatch	Orange	Arancione
+swatch	Orange Red	Rosso arancio
+swatch	Pink	Rosa
+swatch	Purple	Porpora
+swatch	Radial White, Black	Bianco, nero radiale
+swatch	Red	Rosso
+swatch	Rose	Rosa antico
+swatch	Rust	Ruggine
+swatch	Sand	Sabbia
+swatch	Sunset	Tramonto
+swatch	Tan	Marrone chiaro
+swatch	Teal	Verde acqua
+swatch	Violet	Viola
+swatch	Walnut	Noce
+swatch	White	Bianco
+swatch	White, Black	Bianco, nero
+swatch	Yellow	Giallo
+swatch	Yellow Green	Verde giallo
+swatch	[None]	[Nessuno]
+swatch	[Registration]	[Registro]
+@msg	`anchor` must be a [subpath, anchor] pair	`anchor` deve essere una coppia [subpath, anchor]
+@msg	`anchor` needs `id`, the path the point is on	`anchor` richiede `id`, il tracciato su cui si trova il punto
+@msg	`artboard` must be a whole number	`artboard` deve essere un numero intero
+@msg	`artboard` must be an artboard's index	`artboard` deve essere l'indice di una tavola da disegno
+@msg	`artboards` must contain whole numbers	`artboards` deve contenere numeri interi
+@msg	`baseAlong` must be one of x, y	`baseAlong` deve essere uno tra x, y
+@msg	`family` is required	`family` è obbligatorio
+@msg	`family` must be a string	`family` deve essere una stringa
+@msg	`fontAxes` must be an object of axis tags and values, such as {{"wght": 650}}	`fontAxes` deve essere un oggetto di tag degli assi e valori, come {{"wght": 650}}
+@msg	`from.byte` is past the end of {id}'s text	`from.byte` va oltre la fine del testo di {id}
+@msg	`from.byte` must be a whole number	`from.byte` deve essere un numero intero
+@msg	`from.id` must be a type object's id	`from.id` deve essere l'id di un oggetto di testo
+@msg	`from.id` {id} is not a type object	`from.id` {id} non è un oggetto di testo
+@msg	`from.id` {id} is not one of the type objects checked	`from.id` {id} non è tra gli oggetti di testo controllati
+@msg	`from` must be {{id, byte}}	`from` deve essere {{id, byte}}
+@msg	`from` takes id and byte, not `{k}`	`from` accetta id e byte, non `{k}`
+@msg	`glyphForm` must be one of {_1}	`glyphForm` deve essere uno tra {_1}
+@msg	`index` must be a whole number	`index` deve essere un numero intero
+@msg	`index` must be the index of an applied SVG filter	`index` deve essere l'indice di un filtro SVG applicato
+@msg	`items` is a list of {{kind, item}}	`items` è un elenco di {{kind, item}}
+@msg	`items` must be a list of {{id, points}}	`items` deve essere un elenco di {{id, points}}
+@msg	`items` must be an array of {{id, anchors}}	`items` deve essere un array di {{id, anchors}}
+@msg	`limit` must be a whole number from 1 to {MAX_SIMILAR}	`limit` deve essere un numero intero compreso tra 1 e {MAX_SIMILAR}
+@msg	`lineWidth` must be a number, not {w}	`lineWidth` deve essere un numero, non {w}
+@msg	`lineWidth` must be from {min} to {max} pt, not {w}	`lineWidth` deve essere compreso tra {min} e {max} pt, non {w}
+@msg	`max` must be 1 to {MAX_WORDS}	`max` deve essere compreso tra 1 e {MAX_WORDS}
+@msg	`panel` is swatches, graphicStyles or symbols	`panel` è swatches, graphicStyles o symbols
+@msg	`reference` must be a whole number from 0 to 8	`reference` deve essere un numero intero compreso tra 0 e 8
+@msg	`ringSeed` must be below 2^53, not {r}	`ringSeed` deve essere inferiore a 2^53, non {r}
+@msg	`showImportOptions` must be true or false	`showImportOptions` deve essere true o false
+@msg	`side` must be left, right or null	`side` deve essere left, right o null
+@msg	`source` is the only path, line or label that graph group `target` stands for	`source` è l'unico tracciato, linea o etichetta rappresentato dal gruppo del grafico `target`
+@msg	`start` is a number up to 1 (below 0: before an open path's start)	`start` è un numero fino a 1 (sotto 0: prima dell'inizio di un tracciato aperto)
+@msg	`style` must be "pencil" or "brush", not {v}	`style` deve essere "pencil" o "brush", non {v}
+@msg	`tolerance` must be from {_1} to {_2} pt	`tolerance` deve essere compreso tra {_1} e {_2} pt
+@msg	`words` must be a list of {{id, start, end}}	`words` deve essere un elenco di {{id, start, end}}
+@msg	`{_1}`: U+{_2} is a control character or past U+FFFF	`{_1}`: U+{_2} è un carattere di controllo o va oltre U+FFFF
+@msg	`{_1}`: a character set keeps at most {CUSTOM_CHARS_MAX} characters	`{_1}`: un set di caratteri contiene al massimo {CUSTOM_CHARS_MAX} caratteri
+@msg	`{code}` is not a code from U+0000 to U+FFFF	`{code}` non è un codice compreso tra U+0000 e U+FFFF
+@msg	`{font}`: `{name}`: a character set keeps at most {CUSTOM_CHARS_MAX} characters	`{font}`: `{name}`: un set di caratteri contiene al massimo {CUSTOM_CHARS_MAX} caratteri
+@msg	`{font}`: `{name}`: characters must be a string	`{font}`: `{name}`: characters deve essere una stringa
+@msg	`{font}`: `{name}`: {e}	`{font}`: `{name}`: {e}
+@msg	`{font}`: each character set must be {{name, characters, font…}}	`{font}`: ogni set di caratteri deve essere {{name, characters, font…}}
+@msg	`{font}`: each character set needs a name	`{font}`: ogni set di caratteri richiede un nome
+@msg	`{font}`: unknown key `{k}` in a character set	`{font}`: chiave sconosciuta `{k}` in un set di caratteri
+@msg	`{key}` must be a list of artboard indices	`{key}` deve essere un elenco di indici di tavole da disegno
+@msg	`{key}` must be a non-empty list of artboard indices	`{key}` deve essere un elenco non vuoto di indici di tavole da disegno
+@msg	`{key}` must be a number from 0 to 1	`{key}` deve essere un numero compreso tra 0 e 1
+@msg	`{key}` must be a whole number between {min} and {max} (got {n})	`{key}` deve essere un numero intero compreso tra {min} e {max} (ricevuto {n})
+@msg	`{key}` must be a whole number of at least 0, not {v}	`{key}` deve essere un numero intero pari almeno a 0, non {v}
+@msg	`{key}` must be from 0 to {max} pt	`{key}` deve essere compreso tra 0 e {max} pt
+@msg	`{key}` must be from 0 to {max}, not {n}	`{key}` deve essere compreso tra 0 e {max}, non {n}
+@msg	`{key}` must contain whole numbers	`{key}` deve contenere numeri interi
+@msg	`{k}` isn't an export setting: {_1}, openLocation	`{k}` non è un'impostazione di esportazione: {_1}, openLocation
+@msg	`{name}` already carries the {_1} role	`{name}` ha già il ruolo {_1}
+@msg	`{name}` can't name a character set	`{name}` non può essere il nome di un set di caratteri
+@msg	`{name}` isn't a global or spot color	`{name}` non è un colore globale o un colore spot
+@msg	`{name}`: U+{code} is a control character or past U+FFFF	`{name}`: U+{code} è un carattere di controllo o va oltre U+FFFF
+@msg	`{name}`: U+{code} is listed twice	`{name}`: U+{code} è elencato due volte
+@msg	`{name}`: a character set keeps at most {CUSTOM_CHARS_MAX} characters	`{name}`: un set di caratteri contiene al massimo {CUSTOM_CHARS_MAX} caratteri
+@msg	`{name}`: a composite font keeps at most {CUSTOM_SETS_MAX} character sets	`{name}`: un font composito contiene al massimo {CUSTOM_SETS_MAX} set di caratteri
+@msg	`{name}`: custom must be a list of character sets	`{name}`: custom deve essere un elenco di set di caratteri
+@msg	`{raw}` can't name a character set (1 to {COMPOSITE_NAME_MAX} characters, no control characters)	`{raw}` non può essere il nome di un set di caratteri (da 1 a {COMPOSITE_NAME_MAX} caratteri, senza caratteri di controllo)
+@msg	`{var_key}` must be from {_1} to {most}	`{var_key}` deve essere compreso tra {_1} e {most}
+@msg	a composite font keeps at most {CUSTOM_SETS_MAX} character sets	un font composito contiene al massimo {CUSTOM_SETS_MAX} set di caratteri
+@msg	a document holds at most {_1} SVG filters, and applying a default filter adds it	un documento contiene al massimo {_1} filtri SVG, e applicare un filtro predefinito lo aggiunge
+@msg	a new document has no artboard	un nuovo documento non ha tavole da disegno
+@msg	a slice's text has more than the {MAX_SLICE_TEXT} characters a PSD file holds	il testo di una sezione supera i {MAX_SLICE_TEXT} caratteri che un file PSD può contenere
+@msg	a word's `id` must be a type object's id	l'`id` di una parola deve essere l'id di un oggetto di testo
+@msg	a word's `{k}` must be a whole number	`{k}` di una parola deve essere un numero intero
+@msg	alignToPixelGrid must be true or false	alignToPixelGrid deve essere true o false
+@msg	an image is too large to draw	un'immagine è troppo grande per essere disegnata
+@msg	an image of {sw} × {sh} pixels is too large to resample	un'immagine di {sw} × {sh} pixel è troppo grande per essere ricampionata
+@msg	anchor [{_1}, {_2}] of object {id} is not a selected anchor point	l'ancoraggio [{_1}, {_2}] dell'oggetto {id} non è un punto di ancoraggio selezionato
+@msg	artboardLayout must be {{layout?, columns?, spacing?, rightToLeft?}}	artboardLayout deve essere {{layout?, columns?, spacing?, rightToLeft?}}
+@msg	byColor needs the seam fills' group under every path: move it to the bottom or delete it	byColor richiede che il gruppo dei riempimenti di giunzione sia sotto ogni tracciato: spostalo in fondo o eliminalo
+@msg	can't open `{_1}`: not a PDF	impossibile aprire `{_1}`: non è un PDF
+@msg	cannot apply brush `{name}`: path has no stroke	impossibile applicare il pennello `{name}`: il tracciato non ha traccia
+@msg	could not decode image: {_1}	impossibile decodificare l'immagine: {_1}
+@msg	data set `{name}` holds a graph value for `{var}` with {_1}	il set di dati `{name}` contiene un valore di grafico per `{var}` con {_1}
+@msg	data set `{name}` holds a graph value for `{var}` without rows or series	il set di dati `{name}` contiene un valore di grafico per `{var}` senza righe né serie
+@msg	data set `{name}` holds an image value for `{var}` that isn't a file's absolute path	il set di dati `{name}` contiene un valore immagine per `{var}` che non è il percorso assoluto di un file
+@msg	data set `{set}` holds a graph value for `{var}` longer than {MAX_GRAPH_CSV} bytes	il set di dati `{set}` contiene un valore di grafico per `{var}` più lungo di {MAX_GRAPH_CSV} byte
+@msg	data set `{set}` holds a graph value for `{var}` with {_1}	il set di dati `{set}` contiene un valore di grafico per `{var}` con {_1}
+@msg	data set `{set}` holds a value for `{_1}` that isn't {what}	il set di dati `{set}` contiene un valore per `{_1}` che non è {what}
+@msg	data set `{set}` holds a value for `{var}` that isn't a graph's `data` element	il set di dati `{set}` contiene un valore per `{var}` che non è un elemento `data` di un grafico
+@msg	each format is an object {{format, scale?, suffix?}}	ogni formato è un oggetto {{format, scale?, suffix?}}
+@msg	each of `fonts` is {{family, style?}}; 1 to 1000 of them	ogni elemento di `fonts` è {{family, style?}}; da 1 a 1000 elementi
+@msg	each of `items` is {{kind, item}}	ogni elemento di `items` è {{kind, item}}
+@msg	each of `words` must be {{id, start, end}}	ogni elemento di `words` deve essere {{id, start, end}}
+@msg	each of `words` takes id, start and end, not `{k}`	ogni elemento di `words` accetta id, start e end, non `{k}`
+@msg	files must be {{name, dataBase64}}	files deve essere {{name, dataBase64}}
+@msg	give `anchor` or `guide`, not both	indica `anchor` o `guide`, non entrambi
+@msg	give `matches`: [{{kind, name, target}}]	indica `matches`: [{{kind, name, target}}]
+@msg	give `points` or `rect`, not both	indica `points` o `rect`, non entrambi
+@msg	give the settings to change, e.g. {{"formats": [{{"format": "png", "scale": "2x"}}]}}	indica le impostazioni da cambiare, ad es. {{"formats": [{{"format": "png", "scale": "2x"}}]}}
+@msg	give {{key, value}} or {{values}}	indica {{key, value}} o {{values}}
+@msg	image is too large to draw	l'immagine è troppo grande per essere disegnata
+@msg	importSlices must be true or false	importSlices deve essere true o false
+@msg	invalid 16-bit pixel buffer	buffer di pixel a 16 bit non valido
+@msg	invalid 8-bit pixel buffer	buffer di pixel a 8 bit non valido
+@msg	knockout groups with too many overlapping translucent elements are written as PDF knockout groups: their translucent elements knock out what they cover fully	i gruppi con foratura con troppi elementi traslucidi sovrapposti vengono scritti come gruppi con foratura PDF: i loro elementi traslucidi forano completamente ciò che coprono
+@msg	linkPages can't be used with textAs: outlines: linked pages show the file's own type	linkPages non può essere usato con textAs: outlines: le pagine collegate mostrano il testo del file stesso
+@msg	linkPages can't open a file with a password: linked pages are read again without it	linkPages non può aprire un file con password: le pagine collegate vengono rilette senza di essa
+@msg	linkPages must be true or false	linkPages deve essere true o false
+@msg	linkPages needs the file's path: linked pages are read from it	linkPages richiede il percorso del file: le pagine collegate vengono lette da lì
+@msg	linkPages: `{file}` is over {_1} MB	linkPages: `{file}` supera {_1} MB
+@msg	linkPages: `{file}` isn't a PDF or a PDF-compatible .ai file	linkPages: `{file}` non è un PDF né un file .ai compatibile con PDF
+@msg	match applies only with scope {scopes}	match si applica solo con scope {scopes}
+@msg	match must be a paint as the document stores it	match deve essere una pittura come la memorizza il documento
+@msg	missing `map` (rows [{{from, to}}] or {{current: new}})	manca `map` (righe [{{from, to}}] o {{current: new}})
+@msg	missing `newName` or `kind`	manca `newName` o `kind`
+@msg	missing `role`	manca `role`
+@msg	missing `swatch`	manca `swatch`
+@msg	mode must be replace or append	mode deve essere replace o append
+@msg	no character set	nessun set di caratteri
+@msg	no panels are docked on the {_1} side	nessun pannello è ancorato sul lato {_1}
+@msg	no pattern `{pat}`	nessun motivo `{pat}`
+@msg	no selected object fits on the sheet	nessun oggetto selezionato entra nel foglio
+@msg	not an RTF file: it doesn't start with {{\\rtf	non è un file RTF: non inizia con {{\\rtf
+@msg	pdfs `single` writes artboards as the pages of one PDF: assets, layers and selection `each` write a PDF each	pdfs `single` scrive le tavole da disegno come pagine di un unico PDF: assets, layers e selection `each` scrivono un PDF ciascuno
+@msg	plugin.remove: {_1}: {e}: nothing was removed	plugin.remove: {_1}: {e}: non è stato rimosso nulla
+@msg	preserveText writes type layers: it needs layers: true	preserveText scrive livelli di testo: richiede layers: true
+@msg	quotes must be {{double?, single?}}	quotes deve essere {{double?, single?}}
+@msg	rect is [x, y, width, height] in points, with a width and a height above 0	rect è [x, y, width, height] in punti, con larghezza e altezza maggiori di 0
+@msg	scope applies to a click: leave out points	scope si applica a un clic: ometti points
+@msg	scope must be "one", "connected" or "samePaint"	scope deve essere "one", "connected" o "samePaint"
+@msg	select a path that is neither locked nor hidden: text, images and symbol instances can't have a fold line role	seleziona un tracciato né bloccato né nascosto: testo, immagini e istanze di simbolo non possono avere un ruolo di linea di piegatura
+@msg	select another anchor point to align to the key anchor	seleziona un altro punto di ancoraggio da allineare all'ancoraggio chiave
+@msg	select at most {MAX_SHAPES} objects to nest	seleziona al massimo {MAX_SHAPES} oggetti da annidare
+@msg	slice {number} has no finite bounds and can't be written to PSD	la sezione {number} non ha limiti finiti e non può essere scritta in PSD
+@msg	sort `{x}`: name, kind, status or size	ordinamento `{x}`: name, kind, status o size
+@msg	style `{style}` of `{family}` is not available	lo stile `{style}` di `{family}` non è disponibile
+@msg	text must be {{characterSet?, platform?, removeLineReturns?, removeParagraphReturns?, replaceSpaces?}}	text deve essere {{characterSet?, platform?, removeLineReturns?, removeParagraphReturns?, replaceSpaces?}}
+@msg	textureImage: give {{path}} or {{name, dataBase64}} of an image file, or a texture as effect.list gives it	textureImage: indica {{path}} o {{name, dataBase64}} di un file immagine, oppure una texture come la restituisce effect.list
+@msg	the RGB policy can't be {_1}	il criterio RGB non può essere {_1}
+@msg	the character at byte {start} is not drawn: it falls before its path's start	il carattere al byte {start} non viene disegnato: cade prima dell'inizio del suo tracciato
+@msg	the composite fonts make a file larger than 4 MB, which Import can't read; export fewer of them	i font compositi producono un file più grande di 4 MB, che Importa non può leggere; esportane di meno
+@msg	the decoded samples don't fit the image	i campioni decodificati non corrispondono all'immagine
+@msg	the document has {count} slices, more than the {MAX_SLICES} a PSD file holds	il documento ha {count} sezioni, più delle {MAX_SLICES} che un file PSD può contenere
+@msg	the document it was dropped on was closed	il documento su cui è stato rilasciato è stato chiuso
+@msg	the document it was dropped on was reverted	il documento su cui è stato rilasciato è stato ripristinato
+@msg	the image is too large to change	l'immagine è troppo grande per essere modificata
+@msg	the image is too large to draw	l'immagine è troppo grande per essere disegnata
+@msg	the image's size can't be read	impossibile leggere le dimensioni dell'immagine
+@msg	the lines and labels in graph group {_1} have different appearance rows: pass `aligned: true` or their ids	le linee e le etichette nel gruppo del grafico {_1} hanno righe di aspetto diverse: passa `aligned: true` o i loro id
+@msg	the margin leaves no room on the sheet	il margine non lascia spazio sul foglio
+@msg	the panels are not hidden	i pannelli non sono nascosti
+@msg	the place cursor that asked for these import options is no longer loaded	il cursore di inserimento che ha chiesto queste opzioni di importazione non è più caricato
+@msg	the plug-in store can't be locked	impossibile bloccare l'archivio dei plug-in
+@msg	the selection has nothing to nest	la selezione non ha nulla da annidare
+@msg	the slices are too large for PSD (at most 4 GB)	le sezioni sono troppo grandi per PSD (al massimo 4 GB)
+@msg	the {_1} file holds no records	il file {_1} non contiene record
+@msg	the {_1} header is damaged	l'intestazione {_1} è danneggiata
+@msg	there is no artboard for the sheet	non c'è una tavola da disegno per il foglio
+@msg	there is no artboard {i}	non esiste la tavola da disegno {i}
+@msg	through applies to scope "connected"	through si applica a scope "connected"
+@msg	through must be an array of at most 4096 edge ids	through deve essere un array di al massimo 4096 id di bordi
+@msg	through: {id} is not an edge of {g}, or is given twice	through: {id} non è un bordo di {g}, oppure è indicato due volte
+@msg	two character sets are named `{name}`	due set di caratteri si chiamano `{name}`
+@msg	unknown `by` "{name}": expected one of {_1}	`by` "{name}" sconosciuto: previsto uno tra {_1}
+@msg	unknown key `{k}`; a font takes name, parts and custom	chiave sconosciuta `{k}`; un font accetta name, parts e custom
+@msg	unknown role `{id}`: cut, crease, partialCut or perforation	ruolo sconosciuto `{id}`: cut, crease, partialCut o perforation
+@msg	unknown role `{id}`: cut, crease, partialCut, perforation or none	ruolo sconosciuto `{id}`: cut, crease, partialCut, perforation o none
+@msg	variable `{_1}` starts or ends with white space or holds a control character, which a variable library can't hold	la variabile `{_1}` inizia o finisce con uno spazio o contiene un carattere di controllo, che una libreria di variabili non può contenere
+@msg	words of {_1} overlap at byte {a}	le parole di {_1} si sovrappongono al byte {a}
+@msg	{C}: {_1}: {e}: nothing was installed	{C}: {_1}: {e}: non è stato installato nulla
+@msg	{EXPORT_SELECTION} must be true or false, not {v}	{EXPORT_SELECTION} deve essere true o false, non {v}
+@msg	{_1} is not a type object	{_1} non è un oggetto di testo
+@msg	{a}..{b} is not a word of {_1}'s text	{a}..{b} non è una parola del testo di {_1}
+@msg	{label} failed: {e}	{label} non riuscito: {e}
+@msg	{label}: the clipping masks hide the selected art	{label}: le maschere di ritaglio nascondono la grafica selezionata
+@msg	{mode_key} is one of {ERASER_MODES}, not `{id}`	{mode_key} è uno tra {ERASER_MODES}, non `{id}`
+@msg	{mode_key} is one of {ERASER_MODES}, not {other}	{mode_key} è uno tra {ERASER_MODES}, non {other}
+@msg	{name} is a default SVG filter, and the document holds no copy of it to delete	{name} è un filtro SVG predefinito e il documento non ne contiene una copia da eliminare
+@msg	{path}: invalid pixel buffer	{path}: buffer di pixel non valido
+@msg	{var_key} must be 0 or more	{var_key} deve essere 0 o più
+@msg	{var_key} must be at most {most}	{var_key} deve essere al massimo {most}
+@msg	{why} (the {_1} role's swatch; addon.packaging.setRoleSwatch picks another)	{why} (il campione del ruolo {_1}; addon.packaging.setRoleSwatch ne sceglie un altro)
+@msg	{w} × {h} pixels take {rgba} bytes as RGBA	{w} × {h} pixel occupano {rgba} byte come RGBA
