@@ -405,6 +405,7 @@ const NOT_LOCATIONS: &[&str] = &[
     "includeLinkedFiles",
     "requireSavePath",
     "linksFolder",
+    "typePath",
 ];
 
 /// Commands and the key in [`LOCATION_KEYS`] that, at the top of their params, names part of the

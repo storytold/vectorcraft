@@ -513,3 +513,28 @@ fn the_annotator_marks_where_the_runs_meet() {
     assert!(lines[0].0.midpoint(lines[0].1).distance(quarter) < 1e-9, "{lines:?} {quarter:?}");
     assert!(ticks(GradientKind::Radial, GradientSpread::Pad).0.is_empty());
 }
+
+/// The annotator uses the selected frame's gradient rather than the character gradient, and
+/// switches back to the characters when the whole type object is selected.
+#[test]
+fn selected_type_paths_annotate_the_frame_paint() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let (mut d, id) = doc_with_rect();
+    let mut frame = GradientPaint::new(Gradient::default());
+    let geom = GradientGeom { start: Point::new(110.0, 120.0), end: Point::new(180.0, 170.0), aspect: 1.0, focal: None };
+    frame.geom = Some(geom);
+    let character = GradientPaint::new(Gradient::new(GradientKind::Radial, two()));
+    let mut text = TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle { fill: Paint::Gradient(Box::new(character)), ..Default::default() });
+    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    text.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(frame.clone())), Paint::None, 0.0)));
+    d.node_mut(id).unwrap().kind = NodeKind::Text(Box::new(text));
+    let mut selection = Selection::default();
+    selection.set_type_paths([id]);
+    let paint = paint();
+    let a = Annotator::of(&cx(&d, &selection, &paint)).unwrap();
+    assert_eq!(a.geom, geom);
+    assert_eq!(a.gradient, frame.gradient);
+    selection.type_paths.clear();
+    assert_eq!(Annotator::of(&cx(&d, &selection, &paint)).unwrap().gradient.kind, GradientKind::Radial);
+}

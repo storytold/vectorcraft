@@ -1478,3 +1478,78 @@ fn width_profile_set_edits_selected_type_paths() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert!(type_path(&s, id).stroke().unwrap().profile.is_some());
 }
+
+/// A Gradient click edits only the hit type path, preserving both objects' character paint and
+/// the clicked frame's existing gradient vector. Undo restores the frame paint.
+#[test]
+fn gradient_click_edits_only_the_hit_type_path() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.execute("object.transform", &json!({"ids": [b.0], "matrix": [1, 0, 0, 1, 200, 0]})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"start": [30, 40], "end": [70, 40], "stroke": false})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [b.0]})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"start": [230, 40], "end": [290, 40], "stroke": false})).unwrap();
+    let (before_a, before_b) = (text(&s, a), text(&s, b));
+    let untouched = type_path(&s, a);
+    let previous = type_path(&s, b);
+    let Paint::Gradient(before_gradient) = previous.fill_paint() else { panic!("a gradient fill") };
+    let before_geom = before_gradient.geom.unwrap();
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    let at = Point::new(300.0, 110.0);
+    click(&mut s, "gradient", at, Mods::default());
+    let Paint::Gradient(after) = type_path(&s, b).fill_paint() else { panic!("a gradient fill") };
+    let after = after.geom.unwrap();
+    assert!(after.start.distance(at) < 1e-6);
+    assert!((after.end - after.start - (before_geom.end - before_geom.start)).hypot() < 1e-6);
+    assert_eq!(type_path(&s, a), untouched);
+    assert_eq!(text(&s, a).runs, before_a.runs);
+    assert_eq!(text(&s, b).runs, before_b.runs);
+    assert!(s.doc().unwrap().selection.is_type_paths());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(type_path(&s, b), previous);
+}
+
+/// A click's explicit type path target must belong to the current type path selection and cannot
+/// accompany an object target. Rejected targets leave the paint and undo history unchanged.
+#[test]
+fn gradient_click_target_requires_a_selected_type_path() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+    let before = text(&s, a);
+    let undo = undo_len(&s);
+    for params in [json!({"typePath": b.0}), json!({"typePath": a.0, "ids": [a.0]}), json!({"typePath": "invalid"})] {
+        assert!(s.execute("paint.setGradientGeom", &params).is_err());
+        assert_eq!(text(&s, a), before);
+        assert_eq!(undo_len(&s), undo);
+    }
+}
+
+/// With `typePath` and `item` but no `stroke`, the row's kind comes from the named type path, not
+/// from the first selected one.
+#[test]
+fn a_named_type_path_decides_the_gradient_rows_kind() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.edit("Prepare rows", |d, _| {
+        for (id, stroke_first) in [(a, false), (b, true)] {
+            let fill = AppearanceItem::Fill(FillLayer::new(solid("#ff0000")));
+            let stroke = AppearanceItem::Stroke(StrokeLayer::new(solid("#0000ff"), 2.0));
+            let items = if stroke_first { vec![stroke, fill] } else { vec![fill, stroke] };
+            let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
+            t.type_path_paint = Some(Box::new(Appearance { items, ..Default::default() }));
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    let before_a = type_path(&s, a);
+    s.execute("paint.setGradientGeom", &json!({"typePath": b.0, "item": 0, "start": [0, 0], "end": [50, 0]})).unwrap();
+    assert!(matches!(type_path(&s, b).stroke_at(Some(0)).unwrap().paint, Paint::Gradient(_)), "row 0 of b is its stroke");
+    assert_eq!(type_path(&s, a), before_a, "the other type path is left alone");
+}

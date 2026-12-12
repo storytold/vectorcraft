@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Gradient Vector",
             [],
             None,
-            "{start?: [x,y], end?: [x,y] (document coordinates; both or neither: omitted, the vector stays), aspect?: % (radial, conic and diamond: the extent's height / width across the vector, a negative one mirroring a conic's sweep and an error for the other kinds; default: kept), focal?: [x,y] (document coordinates) | null (radial: the focal point, where the first stop sits, pulled inside the extent ellipse; null centres it; default: it keeps its place in the ellipse; an error on a conic or diamond gradient), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (alias: index; omitted: the Appearance panel's active item when it is of the edited kind), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\", index?: appearance item index (as item)} set the gradient vector, aspect ratio and focal point (solid paints become the default gradient; type objects set it on their runs, in text space). On a path directly in a graph series, the graph also stores the gradient with its placement relative to the path's box when it is on the topmost visible fill or stroke, and every path of the series takes it at the same place on its own box (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its placement), and on its characters their gradient without the placement this command sets, fitted to each label; without item, a Live Paint group's faces take a fill edit and its edges take a stroke edit",
+            "{start?: [x,y], end?: [x,y] (document coordinates; both or neither: omitted, the vector stays), aspect?: % (radial, conic and diamond: the extent's height / width across the vector, a negative one mirroring a conic's sweep and an error for the other kinds; default: kept), focal?: [x,y] (document coordinates) | null (radial: the focal point, where the first stop sits, pulled inside the extent ellipse; null centres it; default: it keeps its place in the ellipse; an error on a conic or diamond gradient), typePath?: selected type path object id (only with type paths selected and no non-null ids or id; edits that path alone), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (alias: index; omitted: the Appearance panel's active item when it is of the edited kind), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\", index?: appearance item index (as item)} set the gradient vector, aspect ratio and focal point (solid paints become the default gradient; type objects set it on their runs, in text space). On a path directly in a graph series, the graph also stores the gradient with its placement relative to the path's box when it is on the topmost visible fill or stroke, and every path of the series takes it at the same place on its own box (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its placement), and on its characters their gradient without the placement this command sets, fitted to each label; without item, a Live Paint group's faces take a fill edit and its edges take a stroke edit",
             has_doc,
             set_gradient_geom
         ),
@@ -1101,9 +1101,12 @@ fn gradient_item_target(s: &Session, p: &Value, cmd: &str) -> Result<ItemTarget>
 
 /// Whether a gradient edit `cmd` with params `p` changes a stroke ([`edits_stroke`]). With type
 /// paths selected ([`super::typepath::targets`]): the `stroke` param, else the kind of the type
-/// path's row that `item` names, else the stroke when the Stroke proxy is in front.
+/// path's row that `item` names (in the path `typePath` names, else the first one), else the
+/// stroke when the Stroke proxy is in front.
 fn gradient_edits_stroke(s: &Session, p: &Value, item: ItemTarget, cmd: &str) -> Result<bool> {
-    if let Some(id) = super::typepath::targets(s, p)?.first() {
+    let targets = super::typepath::targets(s, p)?;
+    let named = p.get("typePath").and_then(Value::as_u64).map(NodeId).filter(|id| targets.contains(id));
+    if let Some(id) = named.as_ref().or(targets.first()) {
         check_switches(p, &["stroke"], cmd)?;
         if let Some(stroke) = p.get("stroke").and_then(Value::as_bool) {
             return Ok(stroke);
@@ -1426,7 +1429,8 @@ fn vector_paint(cur: &Paint, e: &GeomEdit, to_doc: Affine, bounds: Option<Rect>,
 }
 
 /// Set the targeted gradient's placement, restoring an unpainted type path stroke's weight
-/// before fitting the gradient to its paint bounds.
+/// before fitting the gradient to its paint bounds. `typePath` limits a type path selection to
+/// one selected path without routing the edit to its characters.
 fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.setGradientGeom";
     let edit = GeomEdit::parse(p).map_err(|e| bad(C, e))?;
@@ -1439,7 +1443,14 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
     let item = gradient_item_target(s, p, C)?;
     let stroke = gradient_edits_stroke(s, p, item, C)?;
     let item = item.of_kind(s, !stroke);
-    let type_paths = super::typepath::targets(s, p)?;
+    let mut type_paths = super::typepath::targets(s, p)?;
+    if let Some(v) = p.get("typePath") {
+        let id = v.as_u64().map(NodeId).ok_or_else(|| bad(C, "`typePath` must be a selected type path object id"))?;
+        if !type_paths.contains(&id) {
+            return Err(bad(C, "`typePath` requires a selected type path and no non-null `ids` or `id`"));
+        }
+        type_paths.retain(|target| *target == id);
+    }
     if !type_paths.is_empty() {
         let index = super::typepath::item(s, p, &type_paths, !stroke, C)?;
         let model = super::paint::new_color_model(s, &Value::Null);

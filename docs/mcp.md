@@ -1025,6 +1025,9 @@ are selected instead, their characters receive a black fill and no stroke. Paint
 the Stroke panel use the same row resolution. Null `ids` and `id` count as omitted when the gradient commands infer the
 edited kind from the active type path row. Repainting a type path stroke cleared with `paint.none` restores its 1 pt
 weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
+`paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
+click does. It requires a type path selection and no non-null `ids` or `id`; an invalid or unselected id is refused.
+The Gradient tool's vector annotator reads the selected type path's gradient.
 An opacity-only `paint.setFill` or `paint.setStroke` reports only the paths with a row that takes the opacity as
 `objects`; paths without that row are skipped, and a request with no such path is refused.
 For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient once across the targeted type paths'
