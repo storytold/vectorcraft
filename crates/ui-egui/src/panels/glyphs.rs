@@ -279,8 +279,14 @@ fn can_insert(app: &VectorcraftApp) -> bool {
 
 /// The family and style a character of the panel is inserted in: the ones the panel shows. A style
 /// the family picked in the panel lacks is the family's closest one, whose glyphs the panel shows.
+/// A matching text font keeps its requested style so its version and variable axes survive.
 fn inserted_font(app: &VectorcraftApp) -> (String, String) {
     let (family, style, _) = browsed_face(app);
+    if super::character::text_style(app)
+        .is_some_and(|(own, _)| own.font_family.eq_ignore_ascii_case(&family) && own.font_style.eq_ignore_ascii_case(&style))
+    {
+        return (family, style);
+    }
     match FontDb::global().resolve(&family, &style) {
         Some((face, FontMatch::Style)) if app.ui.glyphs_font.is_some() => (family, face.style.clone()),
         _ => (family, style),

@@ -1403,23 +1403,26 @@ fn type_tool_glyph_insertion_reports_font_substitution() {
 /// A rejected insertion preserves its error and document, and editing resumes after the busy state ends.
 #[test]
 fn type_tool_glyph_insertion_failure_preserves_the_error() {
-    let (mut app, id) = editing("x");
-    app.ui.glyphs_font = Some(("Unavailable Glyph Family 11735".into(), "Regular".into()));
-    app.session.script_frames = true;
-    app.session.execute("script.run", &json!({"source": "1", "name": "glyph-insertion-test.js"})).unwrap();
-    assert!(app.session.script_running());
-    // Starting a script resets the editor; restore its caret to exercise the caret failure path.
-    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
-    assert!(app.session.tool_wants_text());
-    assert!(insert(&mut app, 'B').is_none());
-    assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Busy.to_string());
-    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "x");
-    assert!(app.session.script_abandon());
-    app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
-    let view = app.view_info();
-    app.session.tool_text("B", view).unwrap();
-    assert_eq!(plain_of(&app, id.as_u64().unwrap()), "xB");
-    assert!(runs_of(&app, &id).iter().all(|(_, font, _)| !font.contains("Unavailable Glyph Family 11735")));
+    for family in ["Unavailable Glyph Family 11735", vectorcraft_text::FALLBACK_FAMILY] {
+        let (mut app, id) = editing("x");
+        app.run("text.setRangeStyle", json!({"id": id, "font": vectorcraft_text::FALLBACK_FAMILY, "style": "Regular"})).unwrap();
+        app.ui.glyphs_font = Some((family.into(), "Regular".into()));
+        app.session.script_frames = true;
+        app.session.execute("script.run", &json!({"source": "1", "name": "glyph-insertion-test.js"})).unwrap();
+        assert!(app.session.script_running());
+        // Starting a script resets the editor; restore its caret to exercise the caret failure path.
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+        assert!(app.session.tool_wants_text());
+        assert!(insert(&mut app, 'B').is_none());
+        assert_eq!(app.ui.status, vectorcraft_engine::EngineError::Busy.to_string());
+        assert_eq!(plain_of(&app, id.as_u64().unwrap()), "x");
+        assert!(app.session.script_abandon());
+        app.session.set_tool_option("textSelection", &json!({"editing": id, "anchor": 1, "caret": 1}));
+        let view = app.view_info();
+        app.session.tool_text("B", view).unwrap();
+        assert_eq!(plain_of(&app, id.as_u64().unwrap()), "xB");
+        assert!(runs_of(&app, &id).iter().all(|(_, font, _)| !font.contains("Unavailable Glyph Family 11735")));
+    }
 }
 
 /// A glyph follows pending text in the same undo step with live and deferred drawing.
@@ -1456,4 +1459,55 @@ fn glyph_insertion_replaces_deferred_preedit() {
     assert_eq!(undo_len(&app), before + 1);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(plain_of(&app, id.as_u64().unwrap()), "BB");
+}
+
+/// Explicit and implicit choices of the text's font preserve its instance, even with an unavailable style.
+#[test]
+fn matching_panel_font_preserves_variable_axes_with_an_unavailable_style() {
+    use vectorcraft_text::test_fonts::{ALIASED_JOINING_FAMILY, UNLISTED_VARIABLE_FAMILY, aliased_joining_font, unlisted_variable_font};
+    let db = FontDb::global();
+    db.add_font(unlisted_variable_font().expect("the test font builds"));
+    db.add_font(aliased_joining_font().expect("the test font builds"));
+    for append in [false, true] {
+        for explicit in [false, true] {
+            for style in ["Regular", "Unavailable Style"] {
+                let (mut app, id) = editing("a");
+                app.run("text.setRangeStyle", json!({"id": id, "font": UNLISTED_VARIABLE_FAMILY, "style": style, "fontAxes": {"wght": 650}}))
+                    .unwrap();
+                if explicit {
+                    app.ui.glyphs_font = Some((UNLISTED_VARIABLE_FAMILY.to_uppercase(), style.to_uppercase()));
+                }
+                if append {
+                    app.session.select_tool("select", Default::default()).unwrap();
+                    app.run("select.set", json!({"ids": [id]})).unwrap();
+                } else {
+                    select(&mut app, 1, 1);
+                }
+                let reply = insert(&mut app, 'l').unwrap();
+                crate::panels::character::end_typing(&mut app);
+                let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else {
+                    panic!("text")
+                };
+                assert_eq!(text.plain_text(), "al");
+                assert_eq!(text.runs.len(), 1, "{append} {explicit} {style}: the instance stays unchanged");
+                assert_eq!(text.runs[0].style.font_axes.get("wght"), Some(&650.0));
+                assert_eq!(reply.get("warning").is_some(), style != "Regular", "{reply}");
+
+                // A genuinely different panel font uses its own default instance and closest style.
+                app.ui.glyphs_font = Some((ALIASED_JOINING_FAMILY.into(), style.into()));
+                app.ui.status.clear();
+                let reply = insert(&mut app, 'B').unwrap();
+                crate::panels::character::end_typing(&mut app);
+                let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else {
+                    panic!("text")
+                };
+                let inserted = text.runs.last().unwrap();
+                assert_eq!(inserted.style.font_family, ALIASED_JOINING_FAMILY);
+                assert_eq!(inserted.style.font_style, "Regular");
+                assert!(inserted.style.font_axes.is_empty());
+                assert!(reply.get("warning").is_none(), "the available face shown in the panel is used: {reply}");
+                assert!(app.ui.status.is_empty(), "{}", app.ui.status);
+            }
+        }
+    }
 }
