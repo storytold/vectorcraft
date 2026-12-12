@@ -1629,6 +1629,45 @@ fn texturizer_draws_a_loaded_texture_as_relief() {
     assert_eq!(fx("texture.texturizer", json!({"texture": "LOADED", "textureImage": "not a texture"})), fx("texture.texturizer", json!({})));
 }
 
+/// Malformed saved frames fall back to the same rendering as a missing frame.
+#[test]
+fn invalid_texture_basis_uses_default_axes() {
+    for id in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+        let original = fx(id, json!({}));
+        for value in
+            [json!(null), json!([1, 0, 1]), json!([1, 0, 0, 1, 0]), json!(["1", 0, 0, 1]), json!([1, 2, 2, 4]), json!([1e-320, 0, 0, 1e-320])]
+        {
+            assert_eq!(fx(id, json!({"_textureBasis": value})), original);
+        }
+        assert_ne!(fx(id, json!({"_textureBasis": [0, 1, -1, 0]})), original);
+        assert_ne!(fx(id, json!({"_textureBasis": [-1, 0, 0, 1]})), original);
+    }
+}
+
+/// A hidden or collapsed Transform leaves the frame alone; successive turns compose.
+#[test]
+fn texture_basis_follows_only_visible_invertible_transforms() {
+    for id in ["brushStrokes.angledStrokes", "texture.texturizer"] {
+        let paint = Effect { id: id.into(), params: json!({}), visible: true };
+        let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
+        let hidden = Effect { visible: false, ..turn };
+        assert_eq!(directional_texture(&[paint.clone(), hidden], 64), directional_texture(std::slice::from_ref(&paint), 64));
+        assert!(turned_texture_basis(id, &json!({}), Affine::scale(0.0)).is_none());
+        assert!(turned_texture_basis(id, &json!({}), Affine::IDENTITY).is_none());
+        assert!(turned_texture_basis(id, &json!({}), Affine::scale(f64::INFINITY)).is_none());
+        let extreme = json!({"_textureBasis": [1e160, 0, 0, 1e-160]});
+        assert!(turned_texture_basis(id, &extreme, Affine::scale_non_uniform(1e160, 1e-160)).is_none());
+        let (_, once) = turned_texture_basis(id, &json!({}), Affine::rotate(PI / 2.0)).unwrap();
+        let (_, twice) = turned_texture_basis(id, &json!({"_textureBasis": once}), Affine::rotate(PI / 2.0)).unwrap();
+        let basis = valid_texture_basis(&twice).unwrap();
+        let turned = basis * Point::new(1.0, 0.0);
+        assert!(turned.x < 0.0 && turned.y.abs() < 1e-9, "{turned:?}");
+        let (_, reflected) = turned_texture_basis(id, &json!({}), Affine::scale_non_uniform(-1.0, 1.0)).unwrap();
+        assert!(valid_texture_basis(&reflected).unwrap().determinant() < 0.0);
+    }
+    assert!(turned_texture_basis("blur.gaussian", &json!({}), Affine::rotate(PI / 2.0)).is_none());
+}
+
 /// Paint flat art through the actual appearance stack to measure the direction of the texture,
 /// independently of the edges of the rotated silhouette.
 fn directional_texture(effects: &[Effect], w: usize) -> Vec<u8> {

@@ -463,7 +463,8 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// effect takes (those of its dialog defaults and of its params description), each of the type
 /// the effect reads ([`check_effect_types`]), a `color` the effect can draw ([`check_effect_color`])
 /// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
-/// glow's `mode` that names a blend mode ([`check_effect_blend`]). Numbers out of range
+/// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
+/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse. Numbers out of range
 /// pass: the effect clamps them when it draws. An installed effect plug-in's are checked against its
 /// manifest, and an unknown effect is the command's to report.
 pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()> {
@@ -482,6 +483,12 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
     }
     if let Some(key) = given.keys().find(|k| !keys.contains(&k.as_str())) {
         return Err(unknown(id, key, &keys));
+    }
+    if matches!(effect, "brushStrokes.angledStrokes" | "texture.texturizer")
+        && let Some(basis) = given.get("_textureBasis")
+        && vectorcraft_render::effects::pixel::valid_texture_basis(basis).is_none()
+    {
+        return Err(bad(id, "`_textureBasis` must be four finite coefficients [a, b, c, d] with a finite inverse"));
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;

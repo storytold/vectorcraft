@@ -13186,6 +13186,8 @@ way, as the surface that Scaling, Relief, Light Direction and Invert act on. Wit
 texture they draw Canvas. When a visible Transform effect later in the same appearance stack rotates or reflects
 the art once, the Texturizer surface and both directions of Angled Strokes (`brushStrokes.angledStrokes`) follow it.
 Putting Transform before either filter applies the filter to the already transformed art using its own axes.
+Both filters preserve a baked texture frame in `_textureBasis: [a, b, c, d]`. The coefficients must be finite
+and form a basis with a finite inverse. Keep this key when reapplying parameters returned by `effect.list`.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"artistic.roughPastels","params":{"relief":12,"textureImage":{"path":"/tmp/texture.png"}}}}}

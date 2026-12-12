@@ -176,7 +176,7 @@ pub enum PixelFx {
     AccentedEdges { width: f64, brightness: f64, smoothness: f64 },
     /// Brush Strokes › Angled Strokes: diagonal strokes `length` long, the light areas' and the
     /// dark areas' going opposite ways, split as `balance` (0..100) says, as crisp as `sharpness`
-    /// (0..10).
+    /// (0..10), with its intrinsic axes carried by `basis`.
     AngledStrokes { balance: f64, length: f64, sharpness: f64, basis: Affine },
     /// Brush Strokes › Crosshatch: pencil hatching `length` long along both diagonals, as crisp
     /// as `sharpness` (0..20), in `strength` (1..3) passes.
@@ -284,7 +284,8 @@ pub enum PixelFx {
     /// black, lit at the centre by `light` (0..10).
     StainedGlass { cell: f64, border: f64, light: f64 },
     /// Texture › Texturizer: a `texture` surface scaled by `scaling` (0.5..2), in relief as strong
-    /// as `relief` (0..50), lit from `light`, its heights turned over when `invert`.
+    /// as `relief` (0..50), lit from `light`, its heights turned over when `invert`, with its
+    /// surface axes carried by `basis`.
     Texturizer { texture: Texture, scaling: f64, relief: f64, light: Light, invert: bool, basis: Affine },
     /// Video › De-Interlace: the odd (or `even`) field lines made again from the others, by
     /// duplication or, with `interpolate`, by averaging.
@@ -876,11 +877,17 @@ const TIE: f64 = 1e-9;
 /// The intrinsic texture frame kept when geometry effects are expanded.
 const TEXTURE_BASIS: &str = "_textureBasis";
 
-fn texture_basis(p: &Value) -> Affine {
-    let Some([a, b, c, d]) = p.get(TEXTURE_BASIS).and_then(Value::as_array).map(Vec::as_slice) else { return Affine::IDENTITY };
-    let (Some(a), Some(b), Some(c), Some(d)) = (a.as_f64(), b.as_f64(), c.as_f64(), d.as_f64()) else { return Affine::IDENTITY };
+/// Read a stored texture frame: four finite linear coefficients with a finite inverse.
+/// Rendering and command validation use the same rule for saved effect parameters.
+pub fn valid_texture_basis(value: &Value) -> Option<Affine> {
+    let [a, b, c, d] = value.as_array()?.as_slice() else { return None };
+    let (a, b, c, d) = (a.as_f64()?, b.as_f64()?, c.as_f64()?, d.as_f64()?);
     let basis = Affine::new([a, b, c, d, 0.0, 0.0]);
-    if basis.is_finite() && basis.inverse().is_finite() { basis } else { Affine::IDENTITY }
+    (basis.is_finite() && basis.inverse().is_finite()).then_some(basis)
+}
+
+fn texture_basis(p: &Value) -> Affine {
+    p.get(TEXTURE_BASIS).and_then(valid_texture_basis).unwrap_or(Affine::IDENTITY)
 }
 
 /// Carry texture axes through the Transform. A uniform scale keeps the existing length and
