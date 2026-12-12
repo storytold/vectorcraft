@@ -295,7 +295,7 @@ fn ruler_guides_are_not_exported() {
     use vectorcraft_doc::{NodeId, NodeKind};
     let plain = doc();
     let mut guided = plain.clone();
-    let guide = |id, vertical, pos| Node::new(NodeId(id), NodeKind::RulerGuide { vertical, pos, artboard: None });
+    let guide = |id, vertical, pos| Node::new(NodeId(id), NodeKind::RulerGuide { vertical, pos, artboard: None, span: None });
     let (bottom, inner) = (guided.layers[0].id, guided.layers[1].children().unwrap().last().unwrap().id);
     guided.insert(Some(bottom), usize::MAX, guide(900, true, 20.0)).unwrap();
     guided.insert(Some(bottom), usize::MAX, guide(901, false, 15.0)).unwrap();

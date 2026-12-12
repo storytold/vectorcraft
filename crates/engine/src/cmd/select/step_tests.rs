@@ -60,7 +60,7 @@ fn layer_node(d: &mut Document, children: Vec<Node>) -> Node {
 }
 
 fn ruler_guide(d: &mut Document, pos: f64) -> Node {
-    Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: pos > 300.0, pos, artboard: None })
+    Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: pos > 300.0, pos, artboard: None, span: None })
 }
 
 /// Up to six objects: rectangles on and off the artboard, guides made from paths, ruler guides,

@@ -8,8 +8,9 @@ use std::collections::{BTreeMap, HashSet};
 /// What a transform makes of a ruler guide ([`Document::transformed_guide`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GuideTransform {
-    /// It stays a ruler guide: vertical at x `pos`, or horizontal at y `pos`.
-    Ruler { vertical: bool, pos: f64 },
+    /// It stays a ruler guide: vertical at x `pos`, or horizontal at y `pos`, keeping a finite
+    /// `span` if the guide had one.
+    Ruler { vertical: bool, pos: f64, span: Option<(f64, f64)> },
     /// It becomes a guide path along the line between the two points.
     Path(Point, Point),
 }
@@ -355,7 +356,8 @@ impl Document {
                 },
             };
             let id = id.unwrap_or_else(|| self.alloc_id());
-            let mut n = Node::new(id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard });
+            let mut n =
+                Node::new(id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard, span: Guide::clean_span(g.span) });
             n.name = g.name.clone();
             n.locked = g.locked;
             n.visible = !g.hidden;
@@ -422,13 +424,13 @@ impl Document {
         guide_of(self.node(id)?, layer)
     }
 
-    /// Change ruler guide `id` with `f` (its line, its artboard; the layer, id, name, lock and
-    /// visibility fields are not read back). Returns false when `id` is not a ruler guide.
+    /// Change ruler guide `id` with `f` (its line, its artboard, its span; the layer, id, name,
+    /// lock and visibility fields are not read back). Returns false when `id` is not a ruler guide.
     pub fn edit_ruler_guide(&mut self, id: NodeId, f: impl FnOnce(&mut Guide)) -> bool {
         let Some(mut g) = self.ruler_guide(id) else { return false };
         f(&mut g);
         let Some(n) = self.node_mut(id) else { return false };
-        n.kind = NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard };
+        n.kind = NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard, span: Guide::clean_span(g.span) };
         true
     }
 
@@ -442,7 +444,7 @@ impl Document {
             None => self.default_layer().unwrap_or_else(|| self.add_layer(None)),
         };
         let id = self.alloc_id();
-        let mut n = Node::new(id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard });
+        let mut n = Node::new(id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard, span: Guide::clean_span(g.span) });
         n.name = g.name.clone();
         n.locked = g.locked;
         n.visible = !g.hidden;
@@ -471,17 +473,20 @@ impl Document {
         Ok(layer)
     }
 
-    /// Where ruler guide `g` runs along its line (the y range of a vertical guide): across its
-    /// artboard for an artboard guide, None (the whole canvas) for a canvas guide or one whose
-    /// artboard is gone.
+    /// Where ruler guide `g` runs along its line (the y range of a vertical guide): its finite
+    /// [`Guide::span`] if set, else across its artboard for an artboard guide, else None (the
+    /// whole canvas) for a canvas guide or one whose artboard is gone.
     pub fn guide_span(&self, g: &Guide) -> Option<(f64, f64)> {
+        if let Some(span) = Guide::clean_span(g.span) {
+            return Some(span);
+        }
         let r = self.artboards.iter().find(|a| Some(a.id) == g.artboard)?.rect;
         Some(if g.vertical { (r.y0, r.y1) } else { (r.x0, r.x1) })
     }
 
-    /// The line ruler guide `g` stands for as a path: across its artboard for an artboard guide,
-    /// and across the bounds of all the artboards for a canvas guide. None when there is no
-    /// artboard to measure a canvas guide by.
+    /// The line ruler guide `g` stands for as a path: along its [`Self::guide_span`] when finite,
+    /// and across the bounds of all the artboards for an unbounded canvas guide. None when there
+    /// is no artboard to measure an unbounded canvas guide by.
     pub fn guide_line(&self, g: &Guide) -> Option<(Point, Point)> {
         let artboards = || self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b));
         let (a, b) = self.guide_span(g).or_else(|| artboards().map(|r| if g.vertical { (r.y0, r.y1) } else { (r.x0, r.x1) }))?;
@@ -493,11 +498,19 @@ impl Document {
     pub fn transformed_guide(&self, g: &Guide, xf: Affine) -> Option<GuideTransform> {
         let (a, b) = self.guide_line(g)?;
         let (a, b) = (xf * a, xf * b);
-        let tol = 1e-9 * a.distance(b).max(1.0);
+        let len = a.distance(b);
+        if len == 0.0 {
+            let pos = if g.vertical { a.x } else { a.y };
+            return Some(GuideTransform::Ruler { vertical: g.vertical, pos, span: None });
+        }
+        let tol = 1e-9 * len;
+        let finite = Guide::clean_span(g.span).is_some();
         Some(if (a.x - b.x).abs() <= tol {
-            GuideTransform::Ruler { vertical: true, pos: (a.x + b.x) / 2.0 }
+            let span = finite.then(|| Guide::clean_span(Some((a.y, b.y)))).flatten();
+            GuideTransform::Ruler { vertical: true, pos: (a.x + b.x) / 2.0, span }
         } else if (a.y - b.y).abs() <= tol {
-            GuideTransform::Ruler { vertical: false, pos: (a.y + b.y) / 2.0 }
+            let span = finite.then(|| Guide::clean_span(Some((a.x, b.x)))).flatten();
+            GuideTransform::Ruler { vertical: false, pos: (a.y + b.y) / 2.0, span }
         } else {
             GuideTransform::Path(a, b)
         })
@@ -514,8 +527,12 @@ impl Document {
         for id in sel.guides.clone() {
             let Some(g) = self.ruler_guide(id).filter(|g| self.guide_editable(g)) else { continue };
             let (a, b) = match self.transformed_guide(&g, xf) {
-                Some(GuideTransform::Ruler { vertical, pos }) => {
-                    self.edit_ruler_guide(id, |g| (g.vertical, g.pos) = (vertical, pos));
+                Some(GuideTransform::Ruler { vertical, pos, span }) => {
+                    self.edit_ruler_guide(id, |g| {
+                        g.vertical = vertical;
+                        g.pos = pos;
+                        g.span = span;
+                    });
                     continue;
                 }
                 Some(GuideTransform::Path(a, b)) => (a, b),
@@ -600,9 +617,29 @@ impl Document {
         gone.len()
     }
 
+    /// Normalize finite guide spans on both saved guides and ruler guide nodes: order reversed
+    /// endpoints `(b, a)` as `(a, b)`, and clear non-finite or zero-length (`a == b`) spans to
+    /// `None` (a full guide). Leaves documents with already-clean spans untouched without copying
+    /// layers. Run after [`Document::drop_beyond_canvas`] so guides with out-of-range spans are
+    /// dropped first.
+    pub fn tidy_guide_spans(&mut self) {
+        for g in &mut self.saved_guides {
+            g.span = Guide::clean_span(g.span);
+        }
+        let needs_clean = |n: &Node| match n.kind {
+            NodeKind::RulerGuide { span: Some(s), .. } => Guide::clean_span(Some(s)) != Some(s),
+            _ => false,
+        };
+        for l in &mut self.layers {
+            if let Some(held) = held_guides(l, &needs_clean) {
+                map_held(Arc::make_mut(l), held, &mut |_, _, span| *span = Guide::clean_span(*span));
+            }
+        }
+    }
+
     /// Change the line of every ruler guide on artboard `id` with `f` (whether it is vertical, its
-    /// position).
-    fn edit_artboard_guides(&mut self, id: u32, f: &mut impl FnMut(bool, &mut f64)) {
+    /// position, and its optional finite span).
+    fn edit_artboard_guides(&mut self, id: u32, f: &mut impl FnMut(bool, &mut f64, &mut Option<(f64, f64)>)) {
         let pick = |n: &Node| matches!(n.kind, NodeKind::RulerGuide { artboard: Some(a), .. } if a == id);
         for l in &mut self.layers {
             if let Some(held) = held_guides(l, &pick) {
@@ -613,14 +650,30 @@ impl Document {
 
     /// Move the guides of artboard `id` by `d` (along with their artboard).
     pub fn move_artboard_guides(&mut self, id: u32, d: Vec2) {
-        self.edit_artboard_guides(id, &mut |vertical, pos| *pos += if vertical { d.x } else { d.y });
+        self.edit_artboard_guides(id, &mut |vertical, pos, span| {
+            *pos += if vertical { d.x } else { d.y };
+            if let Some((a, b)) = span {
+                let along = if vertical { d.y } else { d.x };
+                *a += along;
+                *b += along;
+            }
+        });
     }
 
     /// Map the guides of artboard `id` through `xf`, an axis-aligned scale and move (Scale Artwork
     /// with Artboard).
     pub fn map_artboard_guides(&mut self, id: u32, xf: Affine) {
-        self.edit_artboard_guides(id, &mut |vertical, pos| {
-            *pos = if vertical { (xf * Point::new(*pos, 0.0)).x } else { (xf * Point::new(0.0, *pos)).y };
+        self.edit_artboard_guides(id, &mut |vertical, pos, span| {
+            let p = *pos;
+            *pos = if vertical { (xf * Point::new(p, 0.0)).x } else { (xf * Point::new(0.0, p)).y };
+            if let Some((a, b)) = *span {
+                let mapped = if vertical {
+                    ((xf * Point::new(p, a)).y, (xf * Point::new(p, b)).y)
+                } else {
+                    ((xf * Point::new(a, p)).x, (xf * Point::new(b, p)).x)
+                };
+                *span = Guide::clean_span(Some(mapped));
+            }
         });
     }
 
@@ -917,8 +970,8 @@ fn tidy_layer(l: &mut Node, found: Picked) -> usize {
 
 /// Node `n`, on layer `layer`, as a [`Guide`] value, if it is a ruler guide.
 fn guide_of(n: &Node, layer: NodeId) -> Option<Guide> {
-    let NodeKind::RulerGuide { vertical, pos, artboard } = n.kind else { return None };
-    Some(Guide { vertical, pos, artboard, layer: Some(layer), id: Some(n.id), name: n.name.clone(), locked: n.locked, hidden: !n.visible })
+    let NodeKind::RulerGuide { vertical, pos, artboard, span } = n.kind else { return None };
+    Some(Guide { vertical, pos, artboard, layer: Some(layer), id: Some(n.id), name: n.name.clone(), locked: n.locked, hidden: !n.visible, span })
 }
 
 /// The list [`Document::ruler_guides`] last made, with weak pointers to the top-level layers it was
@@ -984,7 +1037,7 @@ mod tests {
     }
 
     fn guide(id: u64, artboard: Option<u32>) -> Arc<Node> {
-        Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: id as f64, artboard }))
+        Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: id as f64, artboard, span: None }))
     }
 
     fn group(id: u64, children: Vec<Arc<Node>>) -> Arc<Node> {
@@ -1127,7 +1180,7 @@ mod tests {
         let held = held_guides(&d.layers[0], &pick).unwrap();
         assert_eq!(looked.get(), NESTED_CHILDREN, "each child of the layers is looked at once");
         let mut seen = vec![];
-        map_held(Arc::make_mut(&mut d.layers[0]), held, &mut |vertical, pos: &mut f64| {
+        map_held(Arc::make_mut(&mut d.layers[0]), held, &mut |vertical, pos: &mut f64, _| {
             seen.push((vertical, *pos));
             *pos += 9.0;
         });
@@ -1248,5 +1301,165 @@ mod tests {
         let kept = whole.clone();
         assert_eq!(whole.tidy_ruler_guides(), 0);
         assert!(Arc::ptr_eq(&whole.layers[0], &kept.layers[0]));
+    }
+
+    #[test]
+    fn finite_guide_span_normalizes_passes_and_round_trips() {
+        let mut d = Document::new(400.0, 300.0);
+
+        // Normalization on insert: reversed orders (min, max), zero-length and non-finite clear to None.
+        let g_rev = d.add_ruler_guide(&Guide { span: Some((200.0, 50.0)), ..Guide::new(true, 100.0) });
+        let g_zero = d.add_ruler_guide(&Guide { span: Some((80.0, 80.0)), ..Guide::new(false, 40.0) });
+        let g_nan = d.add_ruler_guide(&Guide { span: Some((f64::NAN, 100.0)), ..Guide::new(true, 10.0) });
+        assert_eq!(d.ruler_guide(g_rev).unwrap().span, Some((50.0, 200.0)));
+        assert_eq!(d.ruler_guide(g_zero).unwrap().span, None);
+        assert_eq!(d.ruler_guide(g_nan).unwrap().span, None);
+
+        // guide_span, guide_line, and guide_passes honor the finite span (even with no artboards).
+        let finite = d.ruler_guide(g_rev).unwrap();
+        assert_eq!(d.guide_span(&finite), Some((50.0, 200.0)));
+        assert_eq!(d.guide_line(&finite), Some((Point::new(100.0, 50.0), Point::new(100.0, 200.0))));
+        assert!(d.guide_passes(&finite, Point::new(100.0, 120.0), 0.0));
+        assert!(d.guide_passes(&finite, Point::new(100.0, 48.0), 2.0));
+        assert!(!d.guide_passes(&finite, Point::new(100.0, 40.0), 2.0));
+
+        let mut no_boards = Document::new(100.0, 100.0);
+        no_boards.artboards.clear();
+        assert_eq!(no_boards.guide_line(&finite), Some((Point::new(100.0, 50.0), Point::new(100.0, 200.0))));
+
+        // Guide::moved shifts pos across and finite span along.
+        let moved_v = finite.moved(Vec2::new(15.0, -20.0));
+        assert_eq!((moved_v.pos, moved_v.span), (115.0, Some((30.0, 180.0))));
+        let horiz = Guide { span: Some((10.0, 90.0)), ..Guide::new(false, 25.0) };
+        let moved_h = horiz.moved(Vec2::new(15.0, -20.0));
+        assert_eq!((moved_h.pos, moved_h.span), (5.0, Some((25.0, 105.0))));
+
+        // edit_ruler_guide normalizes reversed and zero-length spans.
+        assert!(d.edit_ruler_guide(g_rev, |g| g.span = Some((180.0, 20.0))));
+        assert_eq!(d.ruler_guide(g_rev).unwrap().span, Some((20.0, 180.0)));
+        assert!(d.edit_ruler_guide(g_zero, |g| g.span = Some((12.0, 12.0))));
+        assert_eq!(d.ruler_guide(g_zero).unwrap().span, None);
+
+        // guides_to_saved -> guides_into_nodes preserves finite spans.
+        let mut round = d.clone();
+        round.guides_to_saved();
+        assert!(round.ruler_guides().is_empty());
+        assert_eq!(round.saved_guides.iter().find(|g| g.id == Some(g_rev)).unwrap().span, Some((20.0, 180.0)));
+        assert_eq!(round.guides_into_nodes(), 3);
+        assert_eq!(round.ruler_guide(g_rev).unwrap().span, Some((20.0, 180.0)));
+    }
+
+    #[test]
+    fn finite_guide_span_moves_scales_and_transforms_with_artboards_and_selection() {
+        let mut d = Document::new(400.0, 300.0);
+        let ab = d.artboards[0].id;
+        let g_fin = d.add_ruler_guide(&Guide { span: Some((20.0, 180.0)), ..Guide::new(true, 100.0) });
+        let g_full = d.add_ruler_guide(&Guide::new(false, 40.0));
+
+        // Artboard move, scale (including flip), and copy update finite spans on that artboard.
+        let g_ab = d.add_ruler_guide(&Guide { artboard: Some(ab), span: Some((10.0, 110.0)), ..Guide::new(true, 50.0) });
+        d.move_artboard_guides(ab, Vec2::new(10.0, 25.0));
+        let after_move = d.ruler_guide(g_ab).unwrap();
+        assert_eq!((after_move.pos, after_move.span), (60.0, Some((35.0, 135.0))));
+
+        // Negative Y scale flips endpoints and keeps span ordered.
+        d.map_artboard_guides(ab, Affine::scale_non_uniform(2.0, -2.0));
+        let after_scale = d.ruler_guide(g_ab).unwrap();
+        assert_eq!((after_scale.pos, after_scale.span), (120.0, Some((-270.0, -70.0))));
+
+        let ab2 = d.next_artboard_id();
+        d.copy_artboard_guides(ab, ab2, Vec2::new(500.0, 100.0));
+        let copied = d.ruler_guides().into_iter().find(|g| g.artboard == Some(ab2)).unwrap();
+        assert_eq!((copied.pos, copied.span), (620.0, Some((-170.0, 30.0))));
+
+        // transformed_guide & transform_ruler_guides: translate, 90 deg rotate, 45 deg path.
+        let mut sel = Selection::default();
+        sel.set_guides([g_fin, g_full]);
+        let added = d.transform_ruler_guides(&mut sel, Affine::translate(Vec2::new(5.0, 10.0)));
+        assert!(added.is_empty());
+        assert_eq!(d.ruler_guide(g_fin).unwrap().pos, 105.0);
+        assert_eq!(d.ruler_guide(g_fin).unwrap().span, Some((30.0, 190.0)));
+        assert_eq!(d.ruler_guide(g_full).unwrap().pos, 50.0);
+        assert_eq!(d.ruler_guide(g_full).unwrap().span, None);
+
+        // 90 deg rotation around origin: vertical (x=105, y in 30..190) -> horizontal (y=105, x in -190..-30).
+        let rot90 = Affine::rotate(std::f64::consts::FRAC_PI_2);
+        let added = d.transform_ruler_guides(&mut sel, rot90);
+        assert!(added.is_empty());
+        let g = d.ruler_guide(g_fin).unwrap();
+        assert!(!g.vertical);
+        assert!((g.pos - 105.0).abs() < 1e-9);
+        let (s0, s1) = g.span.unwrap();
+        assert!((s0 - -190.0).abs() < 1e-9 && (s1 - -30.0).abs() < 1e-9);
+        assert_eq!(d.ruler_guide(g_full).unwrap().span, None, "an unbounded guide stays unbounded after 90° rotation");
+
+        // 45 deg rotation turns the finite guide into a guide path matching its exact segment.
+        let g_before = d.ruler_guide(g_fin).unwrap();
+        let (p0, p1) = d.guide_line(&g_before).unwrap();
+        let rot45 = Affine::rotate(std::f64::consts::FRAC_PI_4);
+        match d.transformed_guide(&g_before, rot45) {
+            Some(GuideTransform::Path(a, b)) => {
+                assert!(a.distance(rot45 * p0) < 1e-9);
+                assert!(b.distance(rot45 * p1) < 1e-9);
+            }
+            other => panic!("expected Path for 45° rotation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tidy_guide_spans_cleans_nodes_and_saved_guides_without_copying_clean_layers() {
+        let rev = Arc::new(Node::new(NodeId(200), NodeKind::RulerGuide { vertical: true, pos: 10.0, artboard: None, span: Some((300.0, 100.0)) }));
+        let zero = Arc::new(Node::new(NodeId(201), NodeKind::RulerGuide { vertical: false, pos: 20.0, artboard: None, span: Some((42.0, 42.0)) }));
+        let clean_a = Arc::new(Node::new(NodeId(202), NodeKind::RulerGuide { vertical: true, pos: 30.0, artboard: None, span: Some((10.0, 50.0)) }));
+        let clean_b = Arc::new(Node::new(NodeId(203), NodeKind::RulerGuide { vertical: false, pos: 40.0, artboard: None, span: None }));
+        let dirty_sub = sublayer(100, vec![rev, zero]);
+        let clean_sub = sublayer(101, vec![clean_a, clean_b]);
+        let mut d = doc(vec![dirty_sub, Arc::clone(&clean_sub)]);
+        d.saved_guides = vec![
+            Guide { span: Some((90.0, 10.0)), ..Guide::new(true, 1.0) },
+            Guide { span: Some((5.0, 5.0)), ..Guide::new(false, 2.0) },
+            Guide { span: Some((f64::NAN, 10.0)), ..Guide::new(true, 3.0) },
+        ];
+
+        d.tidy_guide_spans();
+
+        assert_eq!(d.ruler_guide(NodeId(200)).unwrap().span, Some((100.0, 300.0)));
+        assert_eq!(d.ruler_guide(NodeId(201)).unwrap().span, None);
+        assert_eq!(d.ruler_guide(NodeId(202)).unwrap().span, Some((10.0, 50.0)));
+        assert_eq!(d.ruler_guide(NodeId(203)).unwrap().span, None);
+        assert!(d.layers[0].children().is_some_and(|c| Arc::ptr_eq(&c[1], &clean_sub)), "a sublayer with clean spans is not copied");
+        assert_eq!(d.saved_guides.iter().map(|g| g.span).collect::<Vec<_>>(), [Some((10.0, 90.0)), None, None]);
+
+        // A second pass leaves the document alone without copying any layer.
+        let kept = d.clone();
+        d.tidy_guide_spans();
+        assert!(Arc::ptr_eq(&d.layers[0], &kept.layers[0]));
+    }
+
+    #[test]
+    fn short_and_collapsed_finite_guides_keep_expected_axis() {
+        let d = Document::new(400.0, 300.0);
+        let short_h = Guide { span: Some((0.0, 5e-10)), ..Guide::new(false, 40.0) };
+
+        // Translating a very short (< 1e-9) horizontal finite guide keeps it horizontal with its finite span.
+        let moved = d.transformed_guide(&short_h, Affine::translate(Vec2::new(5.0, 10.0)));
+        assert_eq!(moved, Some(GuideTransform::Ruler { vertical: false, pos: 50.0, span: Some((5.0, 5.0 + 5e-10)) }));
+
+        // Quarter-turn rotation still switches a short horizontal guide to vertical with a finite span.
+        let rot90 = Affine::rotate(std::f64::consts::FRAC_PI_2);
+        match d.transformed_guide(&short_h, rot90) {
+            Some(GuideTransform::Ruler { vertical: true, pos, span: Some((s0, s1)) }) => {
+                assert!((pos - -40.0).abs() < 1e-9);
+                assert!((s1 - s0 - 5e-10).abs() < 1e-18);
+            }
+            other => panic!("expected vertical finite Ruler after 90° rotation, got {other:?}"),
+        }
+
+        // Collapsing a guide to zero length keeps its original orientation and clears its span.
+        let collapsed_h = d.transformed_guide(&short_h, Affine::scale(0.0));
+        assert_eq!(collapsed_h, Some(GuideTransform::Ruler { vertical: false, pos: 0.0, span: None }));
+        let short_v = Guide { span: Some((10.0, 20.0)), ..Guide::new(true, 15.0) };
+        let collapsed_v = d.transformed_guide(&short_v, Affine::scale_non_uniform(1.0, 0.0));
+        assert_eq!(collapsed_v, Some(GuideTransform::Ruler { vertical: true, pos: 15.0, span: None }));
     }
 }
