@@ -167,7 +167,7 @@ stage ([ROADMAP.md](../ROADMAP.md)).
 | 7 | [G12 Preferences and panels that don't act yet](#g12-preferences-and-panels-that-dont-act-yet) | 13–20 | yes | [ui-parity.md](ui-parity.md) |
 | 8 | [G2 Photoshop-style raster effects and the Effect Gallery](#g2-photoshop-style-raster-effects-and-the-effect-gallery) | 0 | no | [effects-parity.md](effects-parity.md) |
 | 9 | [G13 Illustrator 2026 (30.x) additions](#g13-illustrator-2026-30x-additions) | 13–23 | no | [target-app-parity.md](target-app-parity.md) |
-| 10 | [G14 Pen hardware beyond Windows pressure](#g14-pen-hardware-beyond-windows-pressure) | 4–10 | Wayland pressure | [hardware-parity.md](hardware-parity.md) |
+| 10 | [G14 Pen hardware beyond Windows pressure](#g14-pen-hardware-beyond-windows-pressure) | 4–10 | no | [hardware-parity.md](hardware-parity.md) |
 | 11 | [G5 Brushes, symbols and libraries](#g5-brushes-symbols-and-libraries) | 2–12 | no | [target-app-parity.md](target-app-parity.md) |
 | 12 | [G3 3D and Materials](#g3-3d-and-materials) | 25–45 | no | [effects-parity.md](effects-parity.md) |
 | 13 | [G7 Views and windows](#g7-views-and-windows) | 15–25 | no | [ui-parity.md](ui-parity.md) |
@@ -181,8 +181,8 @@ stage ([ROADMAP.md](../ROADMAP.md)).
 **Alpha blockers:** none. Every core workflow passes the [alpha gate](roadmap.md#alpha-gate); G9 is the only
 partial one, and it blocks beta, not alpha.
 
-**To beta:** G1, G9, G10, G11, G12, the corpus and QA part of G8, the type-core part of G4, native Wayland pen pressure
-from G14 and the budget run of G15: **~170–270 h** one agent, ~50–80 h wall clock with 4–6 agents.
+**To beta:** G1, G9, G10, G11, G12, the corpus and QA part of G8, the type-core part of G4
+and the budget run of G15: **~170–270 h** one agent, ~50–80 h wall clock with 4–6 agents.
 
 ## G1 Interaction fidelity
 
@@ -751,11 +751,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   pen. On Linux under X11 and XWayland and on macOS, the Paintbrush records a pen's tilt, bearing and barrel
   rotation, and Calligraphic and Scatter brushes vary with them (#764; not yet tried on a Mac with a tablet).
   On Windows with Windows Ink, the pen's tilt and barrel rotation where the pen reports them (#372; not yet
-  tried with a pen).
-- **Missing:** pen pressure on native Wayland (#491, #764) — winit 0.30 reports none there; tilt, bearing and
-  barrel rotation on native Wayland and the web, and for Pattern and Bristle brushes (6D Art Pen, #372);
-  the eraser end on native Wayland.
-- **Estimate:** 4–10 h, partly waiting on winit 0.31; needs pen hardware to verify.
+  tried with a pen). On native Wayland, the pen's pressure, tilt, bearing, barrel rotation, airbrush wheel and
+  eraser end, and its moves and presses, read from the compositor's tablet v2 protocol when a pen is attached
+  as the app starts and the compositor offers the protocol (#491, #764; not yet tried with a pen).
+  Native floating panels become reachable after the first pen motion or button event over the main window.
+- **Missing:** tilt, bearing and barrel rotation on the web.
+- **Estimate:** 4–10 h; needs pen hardware to verify.
 
 ## G5 Brushes, symbols and libraries
 

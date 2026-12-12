@@ -5666,6 +5666,74 @@ fn a_tool_chosen_while_the_eraser_end_stands_in_stays() {
     assert_eq!(app.session.tool_id(), "eraser", "the Eraser chosen again stays too");
 }
 
+/// A sample of the framework's tablet reader (the native Wayland one), with `pressure` and the end `eraser`.
+fn tablet_sample(pressure: f32, eraser: bool) -> Option<craft::tablet::Sample> {
+    Some(craft::tablet::Sample { pressure, eraser, ..Default::default() })
+}
+
+/// Native Wayland: the eraser end the framework's tablet reader reports, written through `stylus::pen_feed`, selects
+/// the Eraser, and the tip brings back the tool before.
+#[test]
+fn a_tablet_readers_eraser_end_selects_the_eraser_and_the_tip_brings_back_the_tool() {
+    let (mut app, stylus, ctx) = pen_app();
+    let feed = crate::stylus::pen_feed(stylus);
+    app.select_tool("paintbrush");
+    feed(tablet_sample(0.0, true));
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "eraser", "the eraser end hovers");
+    feed(tablet_sample(0.0, false));
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "paintbrush", "the tip brings back the tool before");
+    feed(None);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "paintbrush", "the pen leaving changes no tool");
+}
+
+/// Native Wayland: the pressure of the framework's tablet reader, written through `stylus::pen_feed` before each move
+/// as the reader does, reaches the Paintbrush, so a Calligraphic brush with Size on Pressure paints a wider stroke at
+/// full pressure than at 0.2.
+#[test]
+fn a_tablet_readers_pressure_sets_a_calligraphic_strokes_width() {
+    // The host shares the reader's source with the runtime's pointer feed, which pairs each reading with a move.
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let stylus = craft::ui::runtime::pen::PenSource::default();
+    let spec = crate::stylus::share_pen(craft::ui::testing::install_spec(), &mut app.services, Some(stylus.clone()));
+    let ctx = egui::Context::default();
+    craft::ui::shell::embed::install(&ctx, spec, &crate::ui_fonts()).expect("the runtime installs");
+    crate::testing::install(&ctx);
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))]);
+    let feed = crate::stylus::pen_feed(stylus);
+    let params = json!({"size": 10, "roundness": 100, "angle": 0, "variation": [0, 0, 8], "modes": ["fixed", "fixed", "pressure"]});
+    let name = app.run("brush.new", json!({"type": "calligraphic", "name": "Pen", "params": params})).unwrap()["name"].clone();
+    app.run("brush.setCurrent", json!({"name": name})).unwrap();
+    app.select_tool("paintbrush");
+    let xf = app.canvas_view().unwrap();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let mut width = |y: f64, pressure: f32| {
+        let [a, b, c] = [100.0, 200.0, 300.0].map(|x| xf.to_screen(Point::new(x, y)));
+        feed(tablet_sample(pressure, false));
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(a), button(a, true)]);
+        for at in [b, c] {
+            feed(tablet_sample(pressure, false));
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        }
+        // The reader reports the lift as the release's frame begins.
+        feed(tablet_sample(0.0, false));
+        frame(&mut app, &ctx, vec![button(c, false)]);
+        assert_eq!(app.session.journal.last().unwrap().0, "brush.freehand", "a brushed Paintbrush stroke");
+        let stroke = app.session.active().unwrap().doc.layers[0].children().unwrap().last().map(|n| n.id.0);
+        app.run("object.expandBrush", json!({"ids": [stroke]})).unwrap();
+        let st = app.session.active().unwrap();
+        let painted = st.doc.layers[0].children().unwrap().last().and_then(|n| n.geometric_bounds());
+        painted.map_or(0.0, |b| b.height())
+    };
+    let light = width(100.0, 0.2);
+    let heavy = width(300.0, 1.0);
+    assert!(light > 0.0, "the light stroke paints");
+    assert!(heavy > light * 1.5, "full pressure paints wider than 0.2: {heavy} against {light}");
+}
+
 /// #764: a mouse moving while the eraser end stands in does not change the tool, and an Eraser
 /// chosen before the eraser end comes in stays when the tip comes back.
 #[test]
