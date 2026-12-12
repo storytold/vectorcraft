@@ -5,9 +5,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use super::{
-    File, Hit, Rule, WINDOWS_TARGET, angle_end, blank, block_close, block_tail, cfg_spans_of, cfg_value_in_build, cfgs_at, closure_body_end,
-    closure_body_start, closure_params_end, contains, find, guard_arg_count, in_regions, inner_binding, is_assert_macro, is_assignment, is_ident,
-    is_test_file, item_at, macro_calls, matching, norm_words, skip_turbofish, skip_ws, split_args, tuple_elements, unescape, value_bindings, words,
+    BindingFlow, File, Hit, Rule, Target, WINDOWS_TARGET, angle_end, blank, block_close, block_tail, cfg_spans_of, cfg_value_in_build, cfgs_at,
+    closure_body_end, closure_body_start, closure_params_end, conditional_body, contains, find, guard_arg_count, in_regions, inner_binding,
+    is_assert_macro, is_assignment, is_ident, is_test_file, item_at, let_binding_for, macro_calls, matching, norm_words, skip_turbofish, skip_ws,
+    split_args, tuple_elements, unescape, value_bindings_for, words,
 };
 
 /// The engine's and the app's code that reads, writes and grants access to files. The
@@ -119,6 +120,9 @@ struct Source<'a> {
     functions: Vec<(usize, usize, usize)>,
     cfgs: &'a [super::CfgSpan],
     test_build: bool,
+    target: Target,
+    excluded: Vec<(usize, usize)>,
+    known: Vec<usize>,
 }
 
 /// The hits of the rules on paths in `file`, whose module the `module_cfgs` predicates gate.
@@ -136,13 +140,16 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     let in_test = |at: usize| in_regions(&file.regions, at);
     let mut hits = vec![];
     // Keep binding values separate: an assignment can exist in only one Windows build mode.
-    for test_build in [true, false].into_iter().filter(|&test| test || file_access) {
-        let source = Source { file, m: without_shown_text(&file.m), functions: functions.clone(), cfgs: &cfgs, test_build };
-        let branches = branches_off_windows(file, test_build);
+    for (target, test_build) in [WINDOWS_TARGET, Target { arch: "aarch64", ..WINDOWS_TARGET }]
+        .into_iter()
+        .flat_map(|target| [true, false].into_iter().filter(move |&test| test || file_access).map(move |test| (target, test)))
+    {
+        let (excluded, known) = windows_branches(file, test_build, &target);
+        let source = Source { file, m: without_shown_text(&file.m), functions: functions.clone(), cfgs: &cfgs, test_build, target, excluded, known };
         let runs_on_windows = |at: usize| {
-            let off = |p: &str| cfg_value_in_build(p, &WINDOWS_TARGET, test_build) == Some(false);
+            let off = |p: &str| cfg_value_in_build(p, &target, test_build) == Some(false);
             (test_build || !in_test(at))
-                && !in_regions(&branches, at)
+                && !in_regions(&source.excluded, at)
                 && !module_cfgs.iter().any(|p| off(p))
                 && !cfgs_at(&cfgs, at).iter().any(|(p, _, _)| off(p))
         };
@@ -168,34 +175,53 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     merged.into_values().collect()
 }
 
-/// The blocks of each `if cfg!(…) {` and `if !cfg!(…) {` that do not run on Windows: its own when
-/// the condition does not hold there, and those of its `else` when it does. `test` is whether the
-/// build is a test build.
-fn branches_off_windows(file: &File, test: bool) -> Vec<(usize, usize)> {
+/// Excluded branch bodies and bodies known to run, for one target and build mode.
+/// Unknown runtime conditions keep every following branch conditional.
+fn windows_branches(file: &File, test: bool, target: &Target) -> (Vec<(usize, usize)>, Vec<usize>) {
     let m = &file.m;
-    let mut out = vec![];
-    for at in words(m, b"cfg", 0, m.len()).into_iter().filter(|&at| m[at..].starts_with(b"cfg!(")) {
-        let before = m[..at].trim_ascii_end();
-        let negated = before.ends_with(b"!");
-        let head = before.strip_suffix(b"!").unwrap_or(before).trim_ascii_end();
-        let Some(close) = matching(m, at + "cfg!".len()).filter(|_| head.ends_with(b"if")) else { continue };
-        let open = skip_ws(m, close + 1);
-        let predicate = file.src_norm((at + "cfg!(".len(), close));
-        let Some(holds) = cfg_value_in_build(&predicate, &WINDOWS_TARGET, test) else { continue };
-        let Some(mut end) = matching(m, open).filter(|_| m[open] == b'{') else { continue };
-        if holds == negated {
-            out.push((open, end));
+    let (mut excluded, mut known) = (vec![], vec![]);
+    for at in words(m, b"if", 0, m.len()) {
+        if m[..at].trim_ascii_end().ends_with(b"else") {
             continue;
         }
+        let mut branch = at;
+        let mut reachable = Some(true);
         loop {
+            let (body, holds) = if m[branch..].starts_with(b"if") {
+                let Some(body) = conditional_body(m, branch + 2) else { break };
+                let condition = m[branch + 2..body].trim_ascii();
+                let (negated, condition) = condition.strip_prefix(b"!").map_or((false, condition), |rest| (true, rest.trim_ascii_start()));
+                let holds = condition.strip_prefix(b"cfg!(").and_then(|rest| rest.strip_suffix(b")")).and_then(|_| {
+                    let cfg = find(m, b"cfg!(", branch + 2)?;
+                    let end = matching(m, cfg + 4)?;
+                    if skip_ws(m, end + 1) != body {
+                        return None;
+                    }
+                    cfg_value_in_build(&file.src_norm((cfg + 5, end)), target, test).map(|value| value != negated)
+                });
+                (body, holds)
+            } else {
+                (branch, Some(true))
+            };
+            let Some(end) = matching(m, body).filter(|_| m.get(body) == Some(&b'{')) else { break };
+            if reachable == Some(false) || holds == Some(false) {
+                excluded.push((body, end));
+            } else if reachable == Some(true) && holds == Some(true) {
+                known.push(body);
+            }
+            reachable = match (reachable, holds) {
+                (Some(false), _) | (_, Some(true)) => Some(false),
+                (reach, Some(false)) => reach,
+                _ => None,
+            };
             let next = skip_ws(m, end + 1);
-            let block = find(m, b"{", next).filter(|_| m[next..].starts_with(b"else"));
-            let Some((from, to)) = block.and_then(|from| Some((from, matching(m, from)?))) else { break };
-            out.push((from, to));
-            end = to;
+            if !m[next..].starts_with(b"else") {
+                break;
+            }
+            branch = skip_ws(m, next + 4);
         }
     }
-    out
+    (excluded, known)
 }
 
 /// `m` without the failure messages of assertions and the arguments of macros that print or panic.
@@ -299,7 +325,15 @@ impl Source<'_> {
         if !(l.value.path || l.value.slash || l.value.raw || l.value.text || l.value.name) {
             return Value::default();
         }
-        let shadowed = inner_binding(&self.m[l.body.0..=l.body.1], &l.name, at - l.body.0).is_some_and(|inner| l.body.0 + inner > l.from);
+        let body = &self.m[l.body.0..=l.body.1];
+        let active = |offset| {
+            let at = l.body.0 + offset;
+            !in_regions(&self.excluded, at)
+                && !cfgs_at(self.cfgs, at).iter().any(|(p, _, _)| cfg_value_in_build(p, &self.target, self.test_build) == Some(false))
+        };
+        let shadowed = let_binding_for(body, name, at - l.body.0, &active)
+            .max(inner_binding(body, &l.name, at - l.body.0))
+            .is_some_and(|inner| l.body.0 + inner > l.from);
         if shadowed { Value::default() } else { l.value.clone() }
     }
 
@@ -428,8 +462,11 @@ impl Source<'_> {
             return None;
         }
         let local = Local { name: String::from_utf8_lossy(name).into_owned(), body: (open, close), from: end, to: close, value };
-        let chain = self.chain(end + 1, close, &[local]);
-        (skip_ws(&m[..close], chain.end) >= close).then_some(chain)
+        let body = skip_ws(m, end + 1);
+        let locals = if m.get(body) == Some(&b'{') { self.binding_values(body, matching(m, body)?, vec![local]) } else { vec![local] };
+        let (from, to) = block_tail(m, end + 1, close);
+        let chain = self.chain(from, to, &locals);
+        (skip_ws(&m[..to], chain.end) >= to).then_some(chain)
     }
 
     /// The value of the whole expression in `from..to`.
@@ -467,15 +504,32 @@ impl Source<'_> {
 
     /// The parameters and locals of the function, in the order their values complete.
     fn locals(&self, at: usize, open: usize, close: usize) -> Vec<Local> {
+        self.binding_values(open, close, self.path_parameters(at, open, close))
+    }
+
+    /// Extend parameter values with active declarations and assignments in the body.
+    fn binding_values(&self, open: usize, close: usize, mut out: Vec<Local>) -> Vec<Local> {
         let m = &self.m;
         let body = &m[open..=close];
-        let mut out = self.path_parameters(at, open, close);
-        for ((at, names, from, end), decl) in value_bindings(m, open, close, close) {
-            if cfgs_at(self.cfgs, at).iter().any(|(p, _, _)| cfg_value_in_build(p, &WINDOWS_TARGET, self.test_build) == Some(false)) {
-                continue;
+        let active = |at| {
+            !in_regions(&self.excluded, at)
+                && !cfgs_at(self.cfgs, at).iter().any(|(p, _, _)| cfg_value_in_build(p, &self.target, self.test_build) == Some(false))
+        };
+        let flow = BindingFlow { active: &active, known: &self.known };
+        let mut bindings: Vec<_> = value_bindings_for(m, open, close, close, &flow).into_iter().map(|binding| (binding, close)).collect();
+        for &branch in self.known.iter().filter(|&&branch| open < branch && branch < close) {
+            let Some(branch_close) = matching(m, branch) else { continue };
+            // A capture write that cannot leave a closure still affects reads in its branch.
+            for binding in value_bindings_for(m, open, close, branch_close, &flow) {
+                let ((at, ..), decl) = &binding;
+                if branch < *at && at != decl && !bindings.iter().any(|(((other, ..), _), _)| other == at) {
+                    bindings.push((binding, branch_close));
+                }
             }
-            // An assignment lasts as long as the local it is made to.
-            let scope_end = open + block_close(body, decl - open);
+        }
+        bindings.sort_by_key(|(((.., end), _), _)| *end);
+        for (((at, names, from, end), decl), scope) in bindings {
+            let scope_end = (open + block_close(body, decl - open)).min(scope);
             let tuple = if names.iter().any(|(_, pos)| pos.is_some()) { tuple_elements(m, from, end) } else { vec![] };
             for (name, pos) in names {
                 let (from, to) = pos.and_then(|pos| pos.element(tuple.len())).and_then(|i| tuple.get(i).copied()).unwrap_or((from, end));
@@ -675,7 +729,16 @@ impl Source<'_> {
     fn explicit_returns(&self, open: usize, close: usize) -> Vec<(usize, usize)> {
         let m = &self.m[..close];
         let returns = words(m, b"return", open + 1, close);
-        let closures = if returns.is_empty() { vec![] } else { closure_bodies(m, open + 1) };
+        let mut closures = if returns.is_empty() { vec![] } else { closure_bodies(m, open + 1) };
+        for at in words(m, b"async", open + 1, close) {
+            let mut body = skip_ws(m, at + 5);
+            if m[body..].starts_with(b"move") {
+                body = skip_ws(m, body + 4);
+            }
+            if m.get(body) == Some(&b'{') {
+                closures.extend(matching(m, body).map(|end| (body, end)));
+            }
+        }
         let own = |at: usize| self.function(at).is_some_and(|(_, body, _)| body == open) && !in_regions(&closures, at);
         let operand = |at: usize| (skip_ws(m, at + "return".len()), return_operand_end(m, at + "return".len()));
         returns.into_iter().filter(|&at| own(at)).map(operand).filter(|(from, to)| from < to).collect()
@@ -735,7 +798,14 @@ fn path_parameter_type(ty: &[u8]) -> bool {
     let (ty, names) = if let Some(inner) = ty.strip_prefix("impl AsRef<").and_then(|ty| ty.strip_suffix('>')) {
         (inner, &["Path"][..])
     } else if let Some(inner) = ty.strip_prefix('&') {
-        (inner, &["Path", "PathBuf"][..])
+        let inner = inner.trim_start();
+        let inner = if let Some(rest) = inner.strip_prefix('\'') {
+            let end = rest.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(rest.len());
+            rest[end..].trim_start()
+        } else {
+            inner
+        };
+        (inner.strip_prefix("mut ").unwrap_or(inner), &["Path", "PathBuf"][..])
     } else {
         (ty.as_str(), &["PathBuf"][..])
     };
@@ -826,6 +896,9 @@ fn before_separator(template: &str) -> Vec<(usize, &str)> {
         }
         let Some(close) = rest.find('}') else { break };
         let name = rest[..close].split(':').next().unwrap_or_default().trim();
+        if rest[..close].split_once(':').is_some_and(|(_, spec)| spec.contains(".*")) {
+            place += 1;
+        }
         rest = &rest[close + 1..];
         if rest.starts_with('/') {
             out.push((place, name));
@@ -1368,6 +1441,244 @@ mod tests {
         for operand in [r#"{ PathBuf::from("relative") }"#, r#"{ std::fs::canonicalize(".").unwrap(); PathBuf::from("relative") }"#, "()"] {
             let src = format!("fn folder() -> PathBuf {{ return {operand}; }}");
             assert_eq!(hits_in(file, &src), [], "{src}");
+        }
+    }
+    #[test]
+    fn review_condition_blocks_keep_the_whole_cfg_statement() {
+        for condition in ["{ ready() }", "ready({ probe() })", "{ ready() } && other()"] {
+            let src = format!(
+                r#"#[cfg(unix)] if {condition} {{ run(&format!("{{}}/a", dir.display())); }} else {{ run(); }}
+format!("{{}}/b", dir.display());"#
+            );
+            assert_eq!(in_test(&src), [(4, "path-format")]);
+        }
+        assert_eq!(in_test(r#"if { ready() } { run(&format!("{}/a", dir.display())); }"#), [(3, "path-format")]);
+    }
+
+    #[test]
+    fn review_cfg_conditionals_end_before_independent_blocks() {
+        for condition in ["ready()", "{ ready() }", "ready() && { other() }", "!{ ready() }", "let Some(ready) = probe()"] {
+            for tail in ["", " else if other() {}", " else {}"] {
+                let src = format!(
+                    r#"#[cfg(unix)] if {condition} {{}}{tail}
+{{ format!("{{}}/a", dir.display()); }}"#
+                );
+                assert_eq!(in_test(&src), [(4, "path-format")], "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn review_literal_conditions_end_before_independent_blocks() {
+        for literal in [r#""yes""#, "'y'", r##"r#"yes"#"##, r#"b"yes""#, "b'y'", r#"c"yes""#] {
+            for condition in [format!("mode == {literal}"), format!("mode != {literal}")] {
+                for tail in ["", " else if mode == \"no\" {}", " else {}"] {
+                    let src = format!(
+                        r#"#[cfg(unix)] if {condition} {{}}{tail}
+{{ format!("{{}}/a", dir.display()); }}"#
+                    );
+                    assert_eq!(in_test(&src), [(4, "path-format")], "{src}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review_runtime_cfg_branches_end_before_independent_blocks() {
+        for condition in ["cfg!(unix)", "cfg!(windows)"] {
+            let src = format!(
+                r#"if {condition} {{}}
+{{ format!("{{}}/a", dir.display()); }}"#
+            );
+            assert_eq!(in_test(&src), [(4, "path-format")], "{src}");
+        }
+        for condition in ["{ ready() } == true", "ready() && { other() }", "unsafe { ready() }", "let Some(Ready { value }) = probe()"] {
+            let src = format!(
+                r#"#[cfg(unix)] if {condition} {{ format!("{{}}/a", dir.display()); }}
+format!("{{}}/b", dir.display());"#
+            );
+            assert_eq!(in_test(&src), [(4, "path-format")], "{src}");
+        }
+        let src = r#"let mut p = PathBuf::from("relative");
+if cfg!(windows) { p = std::fs::canonicalize(".").unwrap(); }
+{ p.to_string_lossy(); }"#;
+        assert_eq!(in_test(src), [(5, "verbatim-path")]);
+        // Unbalanced condition syntax must not consume the rest of the function.
+        assert_eq!(in_test(r#"#[cfg(unix)] if ready( { }"#), []);
+    }
+
+    #[test]
+    fn review_else_conditions_skip_balanced_groups() {
+        for condition in ["ready({ probe() })", "{ ready() }"] {
+            let src = format!(
+                r#"if cfg!(windows) {{ run(); }} else if {condition} {{ run(&format!("{{}}/a", dir.display())); }} else {{ run(&format!("{{}}/b", dir.display())); }}
+format!("{{}}/c", dir.display());"#
+            );
+            assert_eq!(in_test(&src), [(4, "path-format")]);
+        }
+        assert_eq!(in_test(r#"if cfg!(unix) { run(); } else if ready({ probe() }) { run(&format!("{}/a", dir.display())); }"#), [(3, "path-format")]);
+        assert_eq!(in_test(r#"if cfg!(unix) || ready() { run(&format!("{}/a", dir.display())); }"#), [(3, "path-format")]);
+    }
+
+    #[test]
+    fn review_windows_architectures_have_separate_bindings() {
+        let src = r#"fn app(dir: &Path) {
+#[cfg(target_arch = "aarch64")] let p = dir.canonicalize().unwrap();
+#[cfg(target_arch = "x86_64")] let p = PathBuf::from("relative");
+p.to_string_lossy();
+}"#;
+        assert_eq!(hits_in("crates/engine/src/cmd/fileio.rs", src), [(4, "verbatim-path")]);
+        assert_eq!(in_test(r#"#[cfg(target_arch = "aarch64")] let p = format!("{}/a", dir.display());"#), [(3, "path-format")]);
+        assert_eq!(in_test(r#"#[cfg(target_arch = "riscv64")] let p = format!("{}/a", dir.display());"#), []);
+    }
+
+    #[test]
+    fn review_map_closure_block_tails_keep_the_parameter() {
+        for body in ["p.to_string_lossy().into_owned()", "{ p.to_string_lossy().into_owned() }", "{ run(); p.to_string_lossy().into_owned() }"] {
+            assert_eq!(in_test(&format!("dir.canonicalize().map(|p| {body});")), [(3, "verbatim-path")]);
+        }
+        assert_eq!(in_test(r#"dir.canonicalize().map(|p| { p.file_name().unwrap().to_string_lossy().into_owned() });"#), []);
+        assert_eq!(in_test(r#"dir.canonicalize().map(|p| { run(); });"#), []);
+        assert_eq!(in_test(r#"dir.canonicalize().map(|p| { let p = PathBuf::from("relative"); p.to_string_lossy().into_owned() });"#), []);
+        assert_eq!(in_test(r#"dir.canonicalize().map(|p| { let q = p; q.to_string_lossy().into_owned() });"#), [(3, "verbatim-path")]);
+    }
+
+    #[test]
+    fn review_map_closure_destructuring_respects_active_shadows() {
+        assert_eq!(
+            in_test(r#"dir.canonicalize().map(|p| { let Some(p) = load() else { return fallback(); }; p.to_string_lossy().into_owned() });"#),
+            []
+        );
+        assert_eq!(
+            in_test(
+                r#"dir.canonicalize().map(|p| { #[cfg(unix)] let Some(p) = load() else { return fallback(); }; p.to_string_lossy().into_owned() });"#
+            ),
+            [(3, "verbatim-path")]
+        );
+    }
+
+    #[test]
+    fn review_known_branches_propagate_only_live_assignments() {
+        for branch in
+            ["if cfg!(windows) { p = dir.canonicalize().unwrap(); }", "if !cfg!(windows) { run(); } else { p = dir.canonicalize().unwrap(); }"]
+        {
+            assert_eq!(in_test(&format!(r#"let mut p = PathBuf::from("relative"); {branch} p.to_string_lossy();"#)), [(3, "verbatim-path")]);
+        }
+        for branch in [
+            "if ready() { p = dir.canonicalize().unwrap(); }",
+            "if cfg!(unix) { p = dir.canonicalize().unwrap(); }",
+            "if ready() { run(); } else if cfg!(windows) { p = dir.canonicalize().unwrap(); }",
+            "if cfg!(windows) && ready() { p = dir.canonicalize().unwrap(); }",
+        ] {
+            assert_eq!(in_test(&format!(r#"let mut p = PathBuf::from("relative"); {branch} p.to_string_lossy();"#)), []);
+        }
+    }
+
+    #[test]
+    fn review_known_branches_preserve_expression_closure_boundaries() {
+        for params in ["||", "|_: ()|", "move ||", "async ||", "async move ||"] {
+            for branch in [
+                r#"if cfg!(windows) { p = PathBuf::from("relative"); }"#,
+                r#"if cfg!(unix) {} else { p = PathBuf::from("relative"); }"#,
+                r#"if cfg!(unix) {} else if cfg!(windows) { p = PathBuf::from("relative"); }"#,
+                r#"if cfg!(windows) { { p = PathBuf::from("relative"); } }"#,
+            ] {
+                let src = format!("let mut p = dir.canonicalize().unwrap(); let clear = {params} {branch}; p.to_string_lossy();");
+                assert_eq!(in_test(&src), [(3, "verbatim-path")], "{src}");
+                let src = src
+                    .replace("dir.canonicalize().unwrap()", "INITIAL")
+                    .replace(r#"PathBuf::from("relative")"#, "dir.canonicalize().unwrap()")
+                    .replace("INITIAL", r#"PathBuf::from("relative")"#);
+                assert_eq!(in_test(&src), [], "a deferred assignment cannot introduce provenance: {src}");
+            }
+        }
+        assert_eq!(
+            in_test(
+                r#"let mut p = dir.canonicalize().unwrap(); let clear = || if cfg!(windows) { p = PathBuf::from("relative"); p.to_string_lossy(); };"#
+            ),
+            []
+        );
+        assert_eq!(
+            in_test(
+                r#"let mut p = dir.canonicalize().unwrap(); let clear = || if cfg!(windows) {}; if cfg!(windows) { p = PathBuf::from("relative"); } p.to_string_lossy();"#
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn review_assignment_targets_ignore_inactive_shadows() {
+        for attr in ["#[cfg(unix)]", "#[cfg(any())]"] {
+            let src = format!(
+                r#"let mut p = PathBuf::from("relative"); {{ {attr} let mut p = PathBuf::from("relative"); p = dir.canonicalize().unwrap(); }} p.to_string_lossy();"#
+            );
+            assert_eq!(in_test(&src), [(3, "verbatim-path")]);
+        }
+        assert_eq!(
+            in_test(
+                r#"let mut p = PathBuf::from("relative"); { #[cfg(windows)] let mut p = PathBuf::from("relative"); p = dir.canonicalize().unwrap(); } p.to_string_lossy();"#
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn review_assignment_targets_preserve_destructuring_shadows() {
+        assert_eq!(
+            in_test(
+                r#"let mut p = PathBuf::from("relative"); { let Some(mut p) = load() else { return; }; p = dir.canonicalize().unwrap(); } p.to_string_lossy();"#
+            ),
+            []
+        );
+        assert_eq!(
+            in_test(
+                r#"let mut p = PathBuf::from("relative"); { #[cfg(unix)] let Some(mut p) = load() else { return; }; p = dir.canonicalize().unwrap(); } p.to_string_lossy();"#
+            ),
+            [(3, "verbatim-path")]
+        );
+    }
+
+    #[test]
+    fn review_async_blocks_own_their_returns() {
+        for block in ["async", "async move"] {
+            let src = format!(
+                r#"fn folder() -> PathBuf {{ let _future = {block} {{ return std::fs::canonicalize(".").unwrap(); }}; PathBuf::from("relative") }}"#
+            );
+            assert_eq!(hits_in("crates/x/src/tests.rs", &src), []);
+        }
+        assert_eq!(
+            hits_in("crates/x/src/tests.rs", r#"fn folder() -> PathBuf { return std::fs::canonicalize(".").unwrap(); }"#),
+            [(1, "verbatim-path")]
+        );
+    }
+
+    #[test]
+    fn review_path_reference_lifetimes_and_mutability() {
+        for ty in ["&'a Path", "&'a mut PathBuf", "&Path", "&mut std::path::Path"] {
+            let src = format!("fn same<'a>(a: {ty}, b: {ty}) -> bool {{ a.to_str() == b.to_str() }}");
+            assert_eq!(hits_in("crates/engine/src/cmd/fileio.rs", &src), [(1, "path-text")]);
+        }
+        assert_eq!(hits_in("crates/engine/src/cmd/fileio.rs", "fn same<'a>(a: &'a Other, b: &'a Other) -> bool { a.to_str() == b.to_str() }"), []);
+    }
+
+    #[test]
+    fn review_dynamic_precision_advances_the_implicit_argument() {
+        assert_eq!(in_test(r#"format!("{:.*} {}/a.png", 3, "label", dir.display());"#), [(3, "path-format")]);
+        assert_eq!(in_test(r#"format!("{1:.*} {}/a.png", 3, "label", dir.display());"#), []);
+        assert_eq!(in_test(r#"format!("{:.*}/a.png", 3, dir.display());"#), [(3, "path-format")]);
+        assert_eq!(in_test(r#"format!("{:.*} {}/a.png", 3, dir.display(), "label");"#), []);
+        assert_eq!(in_test(r#"format!("{0:.1$} {2}/a.png", "label", 3, dir.display());"#), [(3, "path-format")]);
+    }
+    #[test]
+    fn review_incomplete_syntax_does_not_invent_path_values() {
+        for src in [
+            "#[test] fn t() { #[cfg(unix)] if ready(",
+            "#[test] fn t() { dir.canonicalize().map(|p| {",
+            "#[test] fn t() { format!(",
+            "#[test] fn t() { if cfg!(windows) {",
+            "fn same(a: &'a Other) { a.to_str() == b.to_str() }",
+        ] {
+            assert_eq!(hits_in("crates/x/src/tests.rs", src), [], "{src}");
         }
     }
 }
