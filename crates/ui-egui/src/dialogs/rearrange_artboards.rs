@@ -22,6 +22,7 @@ use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::display::Text;
 use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
@@ -239,9 +240,12 @@ fn body(ui: &mut egui::Ui, v: &mut RearrangeValues, artboards: usize, selected: 
         }
     });
     Field::new(tl!("Options:")).id_salt("options").show(ui, |ui, _| {
-        if let Some(on) = check(ui, tl!("Move Artwork with Artboard"), v.move_artwork, true) {
-            v.move_artwork = on;
-        }
+        // A check box directly in a field takes the field's name: in a row it keeps its own.
+        Row::new().show(ui, |ui, _| {
+            if let Some(on) = check(ui, tl!("Move Artwork with Artboard"), v.move_artwork, true) {
+                v.move_artwork = on;
+            }
+        });
     });
     let label = if selected { tl!("Selected Artboards: {n}") } else { tl!("Artboards: {n}") };
     Text::new(crate::i18n::fmt(label, &[("n", &artboards.to_string())])).role(TypeRole::Caption).show(ui);
