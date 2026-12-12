@@ -753,13 +753,14 @@ pub fn pattern_source(s: &Session, w: &Swatch) -> Option<Arc<vectorcraft_doc::Do
     patternlib::swatch_source(w).or_else(|| s.swatch_libraries.pattern_source(w))
 }
 
-/// The `limitTo` parameter's palette ([`limit_palette`]); `None` without one (or for "" or null).
+/// The `limitTo` parameter's palette ([`limit_palette`]); `None` without one (or for "").
 /// A `limitTo` that is not a string, such as `5`, names no library.
 pub(crate) fn limit_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<Palette>> {
-    let no_library =
-        |key: &str| bad(cmd, format!("no swatch library `{key}` (see swatch.library.list; \"{DOCUMENT_SWATCHES}\": the document's swatches)"));
-    let key = match p.get("limitTo") {
-        None | Some(Value::Null) => return Ok(None),
+    let no_library = |key: &str| {
+        bad(cmd, format!("limitTo: no swatch library `{key}` (see swatch.library.list; \"{DOCUMENT_SWATCHES}\": the document's swatches)"))
+    };
+    let key = match crate::cmd::given(p, "limitTo") {
+        None => return Ok(None),
         Some(Value::String(k)) if k.is_empty() => return Ok(None),
         Some(Value::String(k)) => k.as_str(),
         Some(v) => return Err(no_library(&v.to_string())),
@@ -771,11 +772,11 @@ pub(crate) fn limit_param(s: &Session, p: &Value, cmd: &str) -> Result<Option<Pa
     Ok(Some(palette))
 }
 
-/// The `names` parameter ([`str_list`]): empty when it is left out or null; anything but a list of
+/// The `names` parameter ([`str_list`]): empty when it is left out; anything but a list of
 /// strings is an error.
 pub(super) fn names_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
-    match p.get("names") {
-        None | Some(Value::Null) => Ok(vec![]),
+    match crate::cmd::given(p, "names") {
+        None => Ok(vec![]),
         Some(Value::Array(a)) if a.iter().all(Value::is_string) => Ok(str_list(p, "names")),
         Some(_) => Err(bad(cmd, "`names` must be a list of names")),
     }

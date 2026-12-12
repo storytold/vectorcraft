@@ -1,0 +1,1 @@
+Command parameters now reject explicit null in the remaining local readers before editing. Saved steps keep their defaults, legacy effect aliases keep separate targets, wrap queries remain read-only, and Reselect stores usable parameters. Transparency validates object properties before changing an appearance row or picked mesh points.

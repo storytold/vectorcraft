@@ -727,6 +727,25 @@ fn a_transform_after_bas_relief_turns_its_light_with_the_art() {
     assert!(diff(&turned, &left) <= 2, "turned top light draws as a left light: {}", diff(&turned, &left));
 }
 
+#[test]
+fn a_transform_after_angled_strokes_turns_the_painted_grain() {
+    let path = Rect::new(20.0, 20.0, 80.0, 80.0);
+    let fill = Color::rgb(0.58, 0.58, 0.58);
+    let grain = ("brushStrokes.angledStrokes", json!({"directionBalance": 0}));
+    let turn = ("distort.transform", json!({"rotate": 45}));
+    let turned = render(&doc_with(path, fill, vec![grain.clone(), turn.clone()]));
+    let after = render(&doc_with(path, fill, vec![turn, grain]));
+
+    // Sample only the center, where the rotated path covers both sample axes.
+    let variation = |image: &Rendered, dx, dy| {
+        (37..61).flat_map(|y| (37..61).map(move |x| lum(image.pixel(x, y)).abs_diff(lum(image.pixel(x + dx, y + dy))))).sum::<u32>()
+    };
+    let (x, y) = (variation(&turned, 2, 0), variation(&turned, 0, 2));
+    assert!(y > 2 * x, "the rotated strokes run horizontally: {x} vs {y}");
+    let (x, y) = (variation(&after, 2, 0), variation(&after, 0, 2));
+    assert!(y < 2 * x && x < 2 * y, "the strokes after the rotation stay diagonal: {x} vs {y}");
+}
+
 /// An object's or a group's Transform effect transforms the raster effects of what it holds with
 /// the art: halving a 40 pt square about its center halves the 10 pt offset of its fill's shadow,
 /// and of a group member's own shadow, with Scale Strokes & Effects off or on.
