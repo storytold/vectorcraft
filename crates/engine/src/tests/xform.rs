@@ -78,6 +78,89 @@ fn rotate_tool_alt_release_copies() {
     assert_eq!(s.doc().unwrap().doc.layers[0].children().unwrap().len(), 2);
 }
 
+/// The angle of `id`'s bounding box, in degrees: 0 for art square to the page.
+fn box_angle(s: &Session, id: NodeId) -> f64 {
+    s.doc().unwrap().doc.oriented_bounds(&[id], false).expect("oriented bounds").angle
+}
+
+/// Turns the selection with the Selection tool from just outside the top-left corner (100, 100) of
+/// its box: the press with no modifier, a drag with `drag` held, and the release with `release`.
+/// Returns the ids on the bottom layer just before the release.
+fn turn_box(s: &mut Session, drag: Mods, release: Mods) -> Vec<NodeId> {
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("selection", v).unwrap();
+    // 8.49 pt outside the corner, past the handle.
+    s.pointer(&PointerEvent::new(PointerKind::Down, 94.0, 94.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 60.0).with_mods(drag), v).unwrap();
+    let during = layer_kids(s, 0);
+    s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 60.0).with_mods(release), v).unwrap();
+    during
+}
+
+/// A turn from the rotate zone just outside a corner of the Selection tool's bounding box, with
+/// Alt down at the release, turns a copy about the box's centre and leaves the original where it
+/// was, in one undo step: whether Alt went down during the drag (the preview shows the copy) or
+/// only once the pointer had stopped. The copy goes above its original, or directly below it in
+/// Draw Behind, as an Alt-drag move's copy does. A turn without Alt, and one with Alt let go before
+/// the release, turn the object itself, with no copy.
+#[test]
+fn an_alt_turn_of_the_bounding_box_turns_a_copy() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    for (alt_during_drag, mode) in [(true, "normal"), (false, "normal"), (true, "behind")] {
+        let mut s = session();
+        let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+        s.execute("view.drawMode", &json!({"mode": mode})).unwrap();
+        let before = bounds(&s, a);
+        let n = undo_len(&s);
+        let during = turn_box(&mut s, if alt_during_drag { alt } else { Mods::default() }, alt);
+        let what = format!("Alt during the drag: {alt_during_drag}, {mode}");
+        assert_eq!(during.len(), if alt_during_drag { 2 } else { 1 }, "{what}: the preview copies only with Alt");
+        let kids = layer_kids(&s, 0);
+        assert_eq!(kids.len(), 2, "{what}: a copy");
+        let copy = *kids.iter().find(|id| **id != a).expect("the copy");
+        let want = if mode == "behind" { vec![copy, a] } else { vec![a, copy] };
+        assert_eq!(kids, want, "{what}: the copy's place in the stack");
+        assert!(close(bounds(&s, a), before), "{what}: the original stays: {:?}", bounds(&s, a));
+        assert_eq!(box_angle(&s, a), 0.0, "{what}: the original is not turned");
+        assert!(box_angle(&s, copy).abs() > 1.0, "{what}: the copy is turned: {}", box_angle(&s, copy));
+        let centre = bounds(&s, copy).center();
+        assert!((centre - before.center()).hypot() < 1e-6, "{what}: about the box's centre: {centre:?}");
+        assert_eq!(undo_len(&s), n + 1, "{what}: one undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(layer_kids(&s, 0), vec![a], "{what}: undo removes the copy");
+        assert!(close(bounds(&s, a), before), "{what}");
+        // The next turn, with no Alt, turns the object itself.
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        turn_box(&mut s, Mods::default(), Mods::default());
+        assert_eq!(layer_kids(&s, 0), vec![a], "{what}: no copy without Alt");
+        assert!(box_angle(&s, a).abs() > 1.0, "{what}: the object turned: {}", box_angle(&s, a));
+    }
+    // Alt held during the drag and let go before the release: the object itself turns.
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    assert_eq!(turn_box(&mut s, alt, Mods::default()).len(), 2, "the preview copies while Alt is down");
+    assert_eq!(layer_kids(&s, 0), vec![a], "no copy");
+    assert!(box_angle(&s, a).abs() > 1.0, "the object turned: {}", box_angle(&s, a));
+    // An Alt turn canceled with Escape, then a press and release in the rotate zone with no drag:
+    // nothing is copied or turned, and no undo step is added.
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    let before = bounds(&s, a);
+    let n = undo_len(&s);
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("selection", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 94.0, 94.0), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 60.0).with_mods(alt), v).unwrap();
+    s.tool_key(ToolKey::Escape, alt, v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 60.0).with_mods(alt), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 94.0, 94.0).with_mods(alt), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 94.0, 94.0).with_mods(alt), v).unwrap();
+    assert_eq!(layer_kids(&s, 0), vec![a], "no copy");
+    assert!(close(bounds(&s, a), before), "not turned: {:?}", bounds(&s, a));
+    assert_eq!(box_angle(&s, a), 0.0);
+    assert_eq!(undo_len(&s), n, "no undo step");
+}
+
 /// Returns a session with a group of two rectangles and a rectangle to its right, both selected.
 fn group_and_rect() -> Session {
     let mut s = session();
@@ -1394,6 +1477,46 @@ fn distort_refuses_type_being_edited_flat() {
     s.execute("object.distort", &p).unwrap();
     assert_ne!(drawn_corners(&s, id), before);
     assert_eq!(undo_len(&s), undo + 1);
+}
+
+/// An unplaced gradient in a fill of its own, added to a type object or a symbol instance that a
+/// distort already put in perspective, is fixed to the object's flat box by the next distort or
+/// turn: its art is drawn flat and then projected, so the gradient is placed where the art is.
+#[test]
+fn distort_and_turn_pin_the_gradient_of_type_and_symbol_instances_in_perspective_to_their_flat_box() {
+    let fill_geom = |s: &Session, id: NodeId| match s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        Paint::Gradient(g) => g.geom,
+        p => panic!("expected a gradient fill, got {p:?}"),
+    };
+    let stops = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    for symbol in [false, true] {
+        for turn in [false, true] {
+            let mut s = session();
+            let id = type_or_instance(&mut s, symbol);
+            let b = bounds(&s, id);
+            let quad = [(0.1, 0.05), (0.9, 0.0), (1.2, 1.1), (0.0, 1.0)].map(|(u, v)| [b.x0 + u * b.width(), b.y0 + v * b.height()]);
+            s.execute("object.distort", &json!({ "corners": quad })).unwrap();
+            s.execute("appearance.addFill", &json!({})).unwrap();
+            s.execute("paint.editGradient", &json!({"item": 0, "stops": stops})).unwrap();
+            assert!(fill_geom(&s, id).is_none(), "the new gradient is unplaced");
+            let mut flat = s.doc().unwrap().doc.node(id).unwrap().clone();
+            flat.extras_mut().perspective = None;
+            let flat = flat.geometric_bounds().unwrap();
+            assert!((bounds(&s, id).width() - flat.width()).abs() > 1.0, "the drawn box is not the flat one");
+            if turn {
+                s.execute("object.rotate", &json!({"angle": 90})).unwrap();
+                let g = fill_geom(&s, id).expect("placed by the turn");
+                assert!((g.length() - flat.width()).abs() < 1e-6, "{g:?} against the flat box {flat:?}");
+            } else {
+                let b = bounds(&s, id);
+                let quad = [(0.0, 0.0), (1.0, 0.1), (0.9, 1.0), (0.1, 0.9)].map(|(u, v)| [b.x0 + u * b.width(), b.y0 + v * b.height()]);
+                s.execute("object.distort", &json!({ "corners": quad })).unwrap();
+                let g = fill_geom(&s, id).expect("placed by the distort");
+                let want = vectorcraft_color::GradientGeom::fit(vectorcraft_color::GradientKind::Linear, flat, 0.0);
+                assert!(g.start.distance(want.start) < 1e-6 && g.end.distance(want.end) < 1e-6, "{g:?} against {want:?}");
+            }
+        }
+    }
 }
 
 /// Image info gives a distorted image's resolution at its middle, not the resolution it had

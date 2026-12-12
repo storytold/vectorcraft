@@ -29,6 +29,22 @@ const NO_TRUE_COLOR: &str = "true colour needs DXF 2004 or later: colours are wr
 const NO_TRANSPARENCY: &str = "transparency needs DXF 2004 or later: transparent objects are written opaque";
 const NO_FILLS: &str = "DXF R12 has no fills: filled areas are written as their outlines";
 const NO_IMAGES: &str = "DXF R12 has no images: placed images are left out";
+const NO_UNITS: &str =
+    "DXF before 2000 records no drawing unit: an app that opens the file reads its numbers in the unit it assumes (VectorCraft assumes millimeters)";
+
+/// The warning for a 1:1 drawing in `unit`, which has no `$INSUNITS` code: the file is unitless,
+/// and VectorCraft reads it in millimeters when it reads as `metric`, else in inches.
+fn no_unit_code(unit: Unit, metric: bool) -> String {
+    let name = match unit {
+        Unit::Q | Unit::Ha => unit.label().to_string(),
+        _ => unit.label().to_lowercase(),
+    };
+    let assumed = if metric { "millimeters" } else { "inches" };
+    format!(
+        "the file has no unit code for {name}: the drawing is written without a unit, and an app that opens it reads its numbers in the unit it assumes (VectorCraft assumes {assumed})"
+    )
+}
+
 const IMAGES_OFF: &str = "placed images are left out (Include Placed Images is off)";
 const HATCHES_OFF: &str = "fill hatches are left out: filled areas are written as their outlines (Include Fill Hatches is off)";
 const WIDE_LINES: &str =
@@ -589,6 +605,14 @@ impl<'a> Scene<'a> {
         let limits = [0.0, 0.0, r.width() * self.k, r.height() * self.k];
         let one = (self.o.scale - 1.0).abs() < 1e-12;
         let insunits = if one { crate::insunits_code(self.o.unit).unwrap_or(0) } else { 0 };
+        if insunits != 0 && !self.o.version.r2000() {
+            self.warn(NO_UNITS);
+        }
+        let metric = matches!(self.o.unit, Unit::Millimeters | Unit::Centimeters | Unit::Meters | Unit::Q | Unit::Ha);
+        if one && crate::insunits_code(self.o.unit).is_none() {
+            // Before 2000 the file has no `$MEASUREMENT` either, and reads back in millimeters.
+            self.warn(&no_unit_code(self.o.unit, metric || !self.o.version.r2000()));
+        }
         let drawing = Drawing {
             version: self.o.version.into(),
             layers: self.layers,
@@ -600,7 +624,7 @@ impl<'a> Scene<'a> {
             extents: self.extents.unwrap_or(limits),
             limits,
             insunits,
-            metric: matches!(self.o.unit, Unit::Millimeters | Unit::Centimeters | Unit::Meters),
+            metric,
             next: self.next,
         };
         DxfOutput { bytes: drawing.write().into_bytes(), images: self.files, warnings: self.warnings, setting_notes: self.setting_notes }
@@ -795,7 +819,7 @@ impl<'a> Scene<'a> {
             self.warn("opacity masks are left out");
         }
         let raster = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| raster(i.effects())) {
+        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
             self.warn("raster effects (shadows, glows, blurs, feathering) are left out");
         }
     }

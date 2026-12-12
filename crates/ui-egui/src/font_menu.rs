@@ -33,6 +33,8 @@ use crate::caches::FontsKey;
 use crate::edits::{self, EditPath};
 use crate::panels::Live;
 
+/// The label of the interaction a font preview or a wheel run over a font field runs in, and of its undo step.
+pub(crate) const PREVIEW_LABEL: &str = "Font";
 /// The sample a row shows when its family lacks the characters of the text.
 const FALLBACK_SAMPLE: &str = "Sample";
 /// What a sample is drawn on with Show samples on white.
@@ -186,7 +188,7 @@ fn show_picker(
 /// The font family picker and the font style select of the selected text (Character and Properties
 /// panels, Control bar, Contextual Task Bar), applying what they pick.
 pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let Some((s, _)) = crate::panels::character::text_style(app) else { return };
+    let Some(s) = crate::panels::character::font_field_style(app) else { return };
     let sample = sample_text(app);
     let out = show_picker(app, ui, tl!("Font Family"), &s.font_family, sample.as_deref());
     // The preview ends before the pick that ends it is applied.
@@ -215,9 +217,14 @@ pub(crate) fn font_fields(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn apply_font(app: &mut VectorcraftApp, family: &str, style: Option<&str>, phase: Live) {
     if phase == Live::Released {
         crate::panels::character::end_typing(app);
+    } else {
+        // The interaction `live_run` previews on begins before the range is read, so the range is clamped
+        // to the text the preview edits, with the typing that beginning it keeps. On an error `live_run`
+        // runs no preview either.
+        app.begin_interaction(PREVIEW_LABEL).ok();
     }
     let (cmd, params) = font_command(app, family, style);
-    crate::panels::live_run(app, "Font", cmd, params, phase);
+    crate::panels::live_run(app, PREVIEW_LABEL, cmd, params, phase);
 }
 
 /// Applies a step of a family edit: a pick or an arrow step is one undo step, a wheel run previews per
@@ -234,7 +241,7 @@ pub(crate) fn apply_preview(app: &mut VectorcraftApp, owner: egui::Id, preview: 
         Preview::Shows(family) => {
             if app.font_preview_owner.is_none() {
                 crate::panels::character::end_typing(app);
-                if let Err(e) = app.begin_interaction("Font") {
+                if let Err(e) = app.begin_interaction(PREVIEW_LABEL) {
                     app.status(e);
                     return;
                 }
@@ -353,7 +360,8 @@ pub(crate) fn recently_added_set(app: &mut VectorcraftApp, now: SystemTime) -> A
 
 /// `text` (or [`FALLBACK_SAMPLE`] when the family lacks some of its characters) set in `family`'s
 /// `style`, filling `rect`'s height: black on white paper with `on_white`, else in the interface's text
-/// colour. Nothing is painted while the face loads or when it cannot be loaded.
+/// colour. Its glyphs are centered in `rect` whatever the face's vertical metrics, and clipped to it. Nothing is
+/// painted while the face loads or when it cannot be loaded.
 pub(crate) fn paint_family_sample(cx: &ContentPainterCx, rect: Rect, family: &str, style: &str, text: Option<&str>, on_white: bool) {
     let db = FontDb::global();
     let catalog = db.catalog();
@@ -391,8 +399,12 @@ pub(crate) fn paint_family_sample(cx: &ContentPainterCx, rect: Rect, family: &st
     let color = DataColor::new(if on_white { Color32::BLACK } else { cx.ink() });
     let runs = [DocRun::new(text, font, area.height() * SAMPLE_SCALE, color)];
     let layout = cx.layout(&DocText { wrap: Some((area.width() - pad).max(0.0)), ..DocText::new(&runs).elide() });
-    let at = egui::pos2(area.left() + pad, area.center().y - layout.galley.size().y / 2.0);
-    cx.painter.galley(at, layout.galley.clone(), color.0);
+    // The glyphs, not the face's line box, are centered: a face with a tall ascent or a deep descent sets its baseline
+    // far from the middle of its line box. Text with no ink is centered by its line box.
+    let ink = layout.galley.mesh_bounds;
+    let middle = if ink.is_positive() { ink.center().y } else { layout.galley.size().y / 2.0 };
+    let at = egui::pos2(area.left() + pad, area.center().y - middle);
+    cx.painter.with_clip_rect(area).galley(at, layout.galley.clone(), color.0);
 }
 
 /// A menu row's sample of `family` in its regular style; two samples of one family and paper are equal.
@@ -416,7 +428,9 @@ fn font_command(app: &VectorcraftApp, family: &str, style: Option<&str>) -> (&'s
         p["story"] = json!(true);
         return ("text.setRangeStyle", p);
     }
-    match crate::panels::character::text_editing(app) {
+    // The range in the text the command edits: a preview runs on the document the interaction began
+    // with, not on the one an earlier preview reflowed.
+    match crate::panels::character::text_editing_for_preview(app) {
         Some((id, a, b)) => {
             p["id"] = json!(id.0);
             if b > a {
@@ -434,10 +448,11 @@ fn font_command(app: &VectorcraftApp, family: &str, style: Option<&str>) -> (&'s
 }
 
 /// The text the menus sample: the Type tool's selected characters, else the first line of the
-/// first selected text object, at most a dozen characters.
+/// first selected text object, at most a dozen characters. While a preview shows, the characters come
+/// from the text it edits, so the sample does not follow the preview's reflow.
 pub(crate) fn sample_text(app: &VectorcraftApp) -> Option<String> {
-    let doc = &app.session.active()?.doc;
-    let text = match crate::panels::character::text_editing(app) {
+    let doc = crate::panels::character::preview_base(app)?;
+    let text = match crate::panels::character::text_editing_for_preview(app) {
         Some((id, a, b)) if b > a => match &doc.node(id)?.kind {
             vectorcraft_doc::NodeKind::Text(t) => t.plain_text().get(a..b).map(str::to_string),
             _ => None,

@@ -73,6 +73,33 @@ fn a_command_during_a_drag_is_a_step_of_its_own_before_the_drag() {
     }
 }
 
+/// A drag that settles typing whose preview left the document as it was still owns the interaction
+/// it begins: a command run during the drag is a step of its own, and the drag's next preview keeps
+/// its edit.
+#[test]
+fn a_command_during_a_drag_that_settled_unchanged_typing_is_a_step_of_its_own() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let (mut s, other) = session(real_time);
+        s.begin_interaction("Typing").unwrap();
+        // A preview that fails when settling applies it, so settling leaves the document as it was.
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().preview = Some(("test.noSuchCommand".into(), json!({})));
+        assert!(crate::cmd::typing_in_progress(&s), "{at}: typing is in progress");
+        let (steps, start) = (s.doc().unwrap().history.undo.len(), s.journal.len());
+        pointer(&mut s, PointerKind::Down, 100.0, 100.0);
+        pointer(&mut s, PointerKind::Drag, 150.0, 150.0);
+        assert!(!crate::cmd::typing_in_progress(&s), "{at}: the drag settles the typing");
+        s.execute("object.hide", &json!({"ids": [other.0]})).unwrap();
+        pointer(&mut s, PointerKind::Drag, 200.0, 180.0);
+        assert!(!visible(&s, other), "{at}: the drag's next preview keeps the command's edit");
+        pointer(&mut s, PointerKind::Up, 200.0, 180.0);
+        assert!(!visible(&s, other), "{at}: the release keeps the command's edit");
+        assert_eq!(objects(&s), 2, "{at}: the release draws the rectangle");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 2, "{at}: the command and the drag are a step each");
+        assert_eq!(journaled(&s, start), ["object.hide", "shape.rectangle"], "{at}");
+    }
+}
+
 #[test]
 fn escape_after_a_command_during_a_drag_keeps_the_command() {
     for real_time in [true, false] {
@@ -589,6 +616,38 @@ fn a_move_drag_of_every_anchor_of_a_path_after_a_selection_command_replays_its_a
         };
         assert_eq!(state(&s).1.get(&target), every.as_ref(), "{at}: the drag leaves every anchor selected as anchors");
         let (mut replayed, _, _) = setup();
+        replay_from(&s, start, &mut replayed);
+        assert_eq!(state(&replayed), state(&s), "{at}: {:?}", journaled(&s, start));
+    }
+}
+
+/// The journal of a move drag of a group selected with some anchors of one of its squares, with a
+/// command during it that selects the other square, replays with the group and those anchors
+/// selected.
+#[test]
+fn a_move_drag_of_a_group_and_a_members_anchors_after_a_selection_command_replays_both() {
+    for real_time in [true, false] {
+        let at = format!("real time {real_time}");
+        let setup = || {
+            let (mut s, target, other) = two_squares(real_time);
+            s.execute("select.set", &json!({"ids": [target.0, other.0]})).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+            s.execute("select.anchors", &json!({"id": target.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+            s.select_tool("selection", view()).unwrap();
+            (s, target, other, group)
+        };
+        let (mut s, target, other, group) = setup();
+        let start = s.journal.len();
+        drag_with(&mut s, &[(120.0, 120.0), (140.0, 130.0), (170.0, 150.0)], |s| {
+            s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+        });
+        let state = |s: &Session| {
+            let d = s.doc().unwrap();
+            (d.selection.objects.clone(), d.selection.anchors.clone(), d.doc.bounds_of(&[group], false))
+        };
+        assert_eq!(state(&s).0, [group, target], "{at}");
+        let (mut replayed, ..) = setup();
         replay_from(&s, start, &mut replayed);
         assert_eq!(state(&replayed), state(&s), "{at}: {:?}", journaled(&s, start));
     }

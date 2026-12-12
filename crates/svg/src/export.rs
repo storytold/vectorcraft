@@ -9,7 +9,7 @@ use craft_geom::shapes::KAPPA;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject,
+    AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject, Unit,
 };
 use vectorcraft_doc::{CharStyle, ImageBlob, Justify};
 use vectorcraft_effects::stroke::{self, Written, WrittenShape};
@@ -75,6 +75,17 @@ fn update_editing_hash(svg: &mut String) {
     let new_h = body_hash(&[head, tail]);
     if new_h != old_h {
         *svg = svg.replacen(&format!("hash=\"{old_h}\""), &format!("hash=\"{new_h}\""), 1);
+    }
+}
+
+/// The unit and suffix an export without `units` writes the root size in: the document's SVG unit
+/// ([`Unit::svg_unit`]), or points when the document is in points and the SVG it was opened from
+/// gave its size in points ([`Document::svg_size_in_points`], #11605). `None`: bare numbers, one
+/// per point.
+fn native_size_unit(doc: &Document) -> Option<(Unit, &'static str)> {
+    match doc.units.svg_unit() {
+        Some(unit) => Some((unit, unit.svg_suffix()?)),
+        None => (doc.units == Unit::Points && doc.svg_size_in_points).then_some((Unit::Points, "pt")),
     }
 }
 
@@ -206,7 +217,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
             let (width, height) =
                 (nonzero(rect.width(), unit.length(rect.width(), opts.decimals)), nonzero(rect.height(), unit.length(rect.height(), opts.decimals)));
             root = root.attr("width", &width).attr("height", &height);
-        } else if let Some((unit, suffix)) = doc.units.svg_unit().and_then(|u| Some((u, u.svg_suffix()?))) {
+        } else if let Some((unit, suffix)) = native_size_unit(doc) {
             let w_val = physical_num(unit.from_pt(rect.width()));
             let h_val = physical_num(unit.from_pt(rect.height()));
             root = root.attr("width", format_args!("{w_val}{suffix}")).attr("height", format_args!("{h_val}{suffix}"));

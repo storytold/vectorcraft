@@ -217,7 +217,7 @@ impl Renderer {
         let stamp = self.stamp;
         let channels = match f.ink.base() {
             Ink::Cmy => effects::pixel::Channels::CmyPlane,
-            Ink::K => effects::pixel::Channels::KPlane,
+            Ink::K | Ink::BlackCoverage => effects::pixel::Channels::KPlane,
             Ink::Display | Ink::RichBlack | Ink::Proofed(_) if f.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk => effects::pixel::Channels::Cmyk,
             _ => effects::pixel::Channels::Rgb,
         };
@@ -922,11 +922,12 @@ impl Renderer {
         }
     }
 
-    /// Run `draw`, which pushes filter layers. Single-threaded contexts draw directly and `draw`
-    /// applies `composite` (blend mode, opacity) on its filter layer. On a multithreaded context
-    /// the layer is drawn into an offscreen single-threaded context covering `reach` (document
-    /// space) plus the blur's spread, then composited back with `composite`.
-    /// While dragging, that context holds at most [`DRAG_PIXEL_BUDGET`] pixels.
+    /// Run `draw`, which pushes source filter layers. Single-threaded contexts draw directly
+    /// when the region fits at full resolution, and `draw` applies `composite` (blend mode,
+    /// opacity). Otherwise the source is drawn into a bounded offscreen single-threaded context
+    /// covering `reach` (document space) plus the blur's spread, then composited back.
+    /// Destination clips and alpha masks belong outside this call so they keep full resolution.
+    /// While dragging, an offscreen context holds at most [`DRAG_PIXEL_BUDGET`] pixels.
     pub(super) fn with_filters(
         &mut self,
         ctx: &mut RenderContext,
@@ -950,10 +951,10 @@ impl Renderer {
                 self.stats.view_sized += 1;
             }
         }
-        if !f.mt {
+        let Some((x0, y0, w, h, k)) = filter_region(f.view.transform_rect_bbox(reach), (ctx.width(), ctx.height()), blur / f.px) else { return };
+        if !f.mt && k == 1.0 {
             return self.inside_layer(|r| draw(r, ctx, f, composite));
         }
-        let Some((x0, y0, w, h, k)) = filter_region(f.view.transform_rect_bbox(reach), (ctx.width(), ctx.height()), blur / f.px) else { return };
         self.stats.view_sized += usize::from(k < 1.0);
         // During a drag, the region holds at most `DRAG_PIXEL_BUDGET` pixels (#2558).
         let drag = || filter_region_within(f.view.transform_rect_bbox(reach), (ctx.width(), ctx.height()), blur / f.px, DRAG_PIXEL_BUDGET);
@@ -1036,7 +1037,12 @@ impl Renderer {
             let item = ran.as_ref().unwrap_or(item);
             let ib = if effects::has_geometry(item_effects(item)) && !ig.elements().is_empty() { ig.bounding_box() } else { bounds };
             let rfx = effects::raster_effects(&item_raster(n, item));
+            // Shadows alone: those of the lowest fill or stroke that paints.
+            let last = f.opts.shadows_only && effects::paints(item);
             if rfx.is_empty() {
+                if last {
+                    break;
+                }
                 self.paint_item(ctx, f, n, item, ig, rule, ib);
                 continue;
             }
@@ -1066,12 +1072,18 @@ impl Renderer {
             };
             self.raster_fx(ctx, f, &content, &rfx, &mut |r, c, fr| r.paint_item(c, fr, n, item, ig, rule, ib));
             ctx.set_transform(Affine::IDENTITY);
+            if last {
+                break;
+            }
         }
     }
 
     /// Paint one fill or stroke of `n` on its geometry `ig` (bounds `ib`).
     #[allow(clippy::too_many_arguments)]
     fn paint_item(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, item: &AppearanceItem, ig: &BezPath, rule: FillRule, ib: Rect) {
+        if f.opts.shadows_only {
+            return;
+        }
         match item {
             AppearanceItem::Fill(fl) => {
                 let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_doc::color::BlendMode::Normal;
