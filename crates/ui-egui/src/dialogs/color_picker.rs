@@ -352,9 +352,8 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if let Some((document, _, index, _)) = artboard {
         dialog = dialog.instance((document, index));
     }
-    // The picker adds no dimming of its own over the canvas, so its live preview shows the true color; another open
-    // dialog's scrim can still dim the canvas. Presses on it stay blocked:
-    // the app does not take the picker's canvas eyedropper request.
+    // The wheel and a middle drag still move the canvas under the picker. Presses on it stay blocked: the app does not
+    // take the picker's canvas eyedropper request.
     if let Some(canvas) = crate::doc_windows::current(app).map(crate::canvas::canvas_id) {
         dialog = dialog.canvas(canvas).canvas_samples(false);
     }
@@ -556,8 +555,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             child = in_own_model(child, color, converter.as_ref());
         }
         let start = child.opening().map_or(Srgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, |picked| picked.color);
-        // As for the picker opened on its own, the canvas stays undimmed, so the parent's live preview shows the true
-        // color; presses on it stay blocked.
+        // As for the picker opened on its own, the wheel still moves the canvas; presses on it stay blocked.
         if let Some(canvas) = crate::doc_windows::current(app).map(crate::canvas::canvas_id) {
             child = child.canvas(canvas).canvas_samples(false);
         }

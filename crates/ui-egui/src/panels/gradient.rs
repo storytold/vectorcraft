@@ -851,7 +851,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         presets_picker(app, ui, is_grad.then_some(&g));
     }
     // How the gradient lies on the stroke behind the Stroke proxy (a linear or radial one).
-    let stroke_mode = (!app.session.fill_active && is_grad && !freeform).then(|| app.session.shown_stroke().map(|st| st.gradient_mode)).flatten();
+    let stroke_mode = (!app.session.fill_active && is_grad && !freeform).then(|| app.session.proxy_stroke_mode()).flatten();
     let modes = icon_entries([
         (StrokeGradientMode::Within, "dc-grad-stroke-within", tl!("Gradient within stroke")),
         (StrokeGradientMode::Along, "dc-grad-stroke-along", tl!("Gradient along stroke")),
