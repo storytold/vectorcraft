@@ -786,6 +786,14 @@ fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
                 }
             }
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
+            let clipping = idx == 0 && par.and_then(|id| d.node(id)).is_some_and(Node::clips);
+            if !clipping
+                && n.extras().area_frame_appearance.is_some()
+                && let Some(mut frame) = n.area_frame_art()
+            {
+                frame.id = d.alloc_id();
+                children.insert(0, Arc::new(frame));
+            }
             d.remove(tid)?;
             if children.is_empty() {
                 continue;

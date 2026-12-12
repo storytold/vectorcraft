@@ -27,6 +27,8 @@ pub struct NodeExtras {
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
     /// the placed gradients in it with the outlines.
     pub type_outlines: bool,
+    /// Independent fill and stroke of an area type frame.
+    pub area_frame_appearance: Option<Box<crate::Appearance>>,
     /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
     /// live type, as generated art can make it: Outline view draws it hollow while the glyph
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
@@ -123,6 +125,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     series_index: None,
     graph_design_art: false,
     type_outlines: false,
+    area_frame_appearance: None,
     converted_type: false,
     pixelated: false,
     shaper: None,

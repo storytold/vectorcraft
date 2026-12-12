@@ -225,6 +225,7 @@ type FrameAnchors = Vec<(NodeId, Vec<AnchorRef>)>;
 /// What [`DirectSelectionTool::notify`] hears after a press or a marquee selected frame anchors:
 /// the selected objects to keep them with.
 const FRAME_PICKED: &str = "frameAnchors";
+const FRAME_EDGE_PICKED: &str = "areaFramePaint";
 
 /// The params of `text.reshapeArea` or `text.reshapePath` moving `items` by `d`.
 fn reshape_params(items: &[(NodeId, Vec<AnchorRef>)], d: Vec2) -> Value {
@@ -304,6 +305,8 @@ pub struct DirectSelectionTool {
     /// picked or the tool last moved them.
     frame: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
     frame_revision: (u64, u64),
+    frame_paint: Option<NodeId>,
+    frame_paint_revision: (u64, u64),
     /// The already selected frame anchor the press landed on without Shift: a click (no drag)
     /// selects it alone, as a drag moves every selected frame anchor with it.
     frame_click: Option<(NodeId, AnchorRef)>,
@@ -356,6 +359,8 @@ impl DirectSelectionTool {
             click_group: None,
             frame: BTreeMap::new(),
             frame_revision: (0, 0),
+            frame_paint: None,
+            frame_paint_revision: (0, 0),
             frame_click: None,
             handles: BTreeMap::new(),
             handles_revision: (0, 0),
@@ -1184,7 +1189,14 @@ impl Tool for DirectSelectionTool {
             || (key == ToolKey::Escape
                 && (cx.selection.key_anchor.is_some() || !matches!(self.state, State::Idle) || !self.picked_handles(cx).is_empty()))
     }
+    fn area_frame_paint_pick(&self) -> Option<(NodeId, (u64, u64))> {
+        self.frame_paint.map(|id| (id, self.frame_paint_revision))
+    }
+
     fn notify(&mut self, cx: &ToolContext, what: &str) {
+        if what == FRAME_EDGE_PICKED {
+            self.frame_paint_revision = cx.revision;
+        }
         if what == FRAME_PICKED {
             self.frame_revision = cx.revision;
         }
@@ -1201,6 +1213,7 @@ impl Tool for DirectSelectionTool {
         // The session takes Cmd/Ctrl off the press it lends the tool for, while the drags after it
         // still carry it.
         self.cmd.note(ev);
+        self.frame_paint = self.frame_paint.filter(|_| ev.kind != PointerKind::Down);
         if let Some(out) = self.guide.pointer(cx, ev) {
             return out;
         }
@@ -1285,8 +1298,7 @@ impl Tool for DirectSelectionTool {
                     return self.press_center(cx, ev, p, id, center);
                 }
                 if let Some((id, anchors)) = hit_frame_edge(cx, p, tol) {
-                    self.frame.clear();
-                    return self.press_type_area(cx, id, vec![(id, anchors)], p, ev.mods.shift);
+                    return self.press_area_frame_edge(cx, id, anchors, p, ev.mods.shift);
                 }
                 // A curved segment of a selected blend's spine reshapes, as a path's does.
                 if let Some((id, seg, t, false)) = hit_spine_segment(cx, p, tol) {
@@ -1654,6 +1666,19 @@ impl DirectSelectionTool {
         self.frame_click = (on && !shift).then_some((id, anchor));
         out.push(Action::Notify(FRAME_PICKED.into()));
         out
+    }
+
+    fn press_area_frame_edge(&mut self, cx: &ToolContext, id: NodeId, anchors: Vec<AnchorRef>, p: Point, shift: bool) -> Vec<Action> {
+        self.frame.clear();
+        self.frame_paint = Some(id);
+        let mut actions = self.press_type_area(cx, id, vec![(id, anchors)], p, shift);
+        if actions.is_empty() {
+            self.frame_paint_revision = cx.revision;
+        } else {
+            // A selection action can change the revision. Capture it after that action.
+            actions.push(Action::Notify(FRAME_EDGE_PICKED.into()));
+        }
+        actions
     }
 
     /// Press on area type's frame anchors (a corner, or an edge's two ends) or an anchor of type

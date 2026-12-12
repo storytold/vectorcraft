@@ -42,7 +42,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fill",
             [],
             None,
-            "{color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray}|{l,a,b} (CIE Lab; #rrggbbaa and #rgba are refused), none?: true, swatch?: name (a global or spot colour stays linked, so swatch edits recolour it; a tint swatch links to its base at its tint; a gradient swatch is recorded as the gradient's swatch and fits each object, keeping its aspect; the built-in \"[Registration]\" prints on every plate), tint?: 0..100 (% of a global or spot `swatch`; default 100, or a tint swatch's own), gradient?: {kind?: linear|radial|conic|diamond|freeform (conic, also accepted as angle or conical: the stops sweep once around the center `start`, clockwise from the vector; diamond: the stops run from the center `start` out to a square with a corner at `end`), method?: classic|perceptual|hue-clockwise|hue-counterclockwise (as paint.editGradient; default classic), spread?: pad|repeat|reflect (as paint.editGradient; default pad), repeats?: 1..100 (as paint.editGradient; default 1), stops?: [{offset 0..1, color, opacity? 0..1 (or 0..100), midpoint? 0.13..0.87, swatch?: global or spot colour (or tint) swatch the stop links to (its colour comes from the swatch), tint?: 0..100}] (at least 2; default white→black), angle?: deg counter-clockwise (0: the gradient runs left to right), start?: [x,y], end?: [x,y] (the vector in document coordinates, both or neither; type objects keep it in text space), aspect?: % (radial, conic and diamond; a negative one mirrors a conic's sweep, counterclockwise, and is an error for the other kinds; without start/end the gradient is placed on each object's bounds), focal?: [x,y] (radial, with start/end: the focal point, where the first stop sits; an error with a conic or diamond), dither?: bool (linear, radial, conic and diamond fills: drawn with fine noise that hides banding, and as pixels in SVG and PDF exports; strokes ignore it), swatch?: linked gradient swatch name}, item?: appearance item index|null (omitted: the Appearance panel's active item if it is a fill, else the top fill), aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), opacity?: 0..100 (a percentage, as transparency.set's; the opacity of that fill item on each target, in the undo step of the paint, or alone without color, none, swatch or gradient, when it changes neither the defaults nor the recent colors (with New Art Has Basic Appearance off, the next shape copies the first selected object's appearance after any command, its opacity included); with no paint or a solid color, the gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso take it themselves, and with another paint the fill item takes it; with no paint, a target without that fill item is left as it is (a paint given with the opacity creates the item, which then takes it, except for the color a grayscale or 1-bit image is drawn in, which creates none), and an opacity that no target takes is an error that also leaves the paint undone; type characters have no opacity of their own, so an opacity that only characters would take is an error, and so are one with nothing selected and no ids and one for an object selected in a symbol instance), ids?|id?, objectOnly?: bool (requires ids or id; keeps new-art paint, the active proxy and remembered colors), defaultsOnly?: bool, focus?: true (false keeps the active proxy), keepModel?: false (in a CMYK document, RGB colours and gradient stops are stored as CMYK unless true; Gray stays Gray), target?: \"object\"|\"contents\", span?: \"object\" (default: each target fits a gradient to its own bounds)|\"selection\" (a linear, radial, conic or diamond `gradient` without start/end is placed once on the union of the targets' bounds, so it runs across them)} sets the selection's fill and the default (new art fits a gradient to itself); a solid color recolors only the gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso (unless an `item` index is given or the Appearance panel's active item is a fill); while the Type tool has characters selected (and no ids, id or item are given), the paint goes to those characters only; without `item`, a Live Paint group among the targets (or inside one) takes the fill on its faces only; without `item`, a grayscale or 1-bit image takes a solid color as the color it is drawn in (white pixels transparent; `none` takes it off; an image with an alpha channel takes only a spot color, black or white; a colorized image whose link is missing takes a solid color as its new colorize color, and refuses a process color while its color is a spot color, black or white); with an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, that object's fill changes for this instance only (solid, none, gradient or pattern). On a path directly in a graph series, the graph also stores the paint of the topmost visible fill when the command wrote that row or changed it, and its opacity when `opacity` wrote that row (exceptions: docs/mcp.md); on a graph label, the graph stores the paint for every label of its kind, as a character fill when the characters took it and with the label's rows when a row did; on a graph's axis line, tick mark or radar ring, its rows for every line of its kind. While the Live Paint Bucket or the Shape Builder is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given, only the default changes (the color the bucket paints with, and the fill the Shape Builder's merges take with Pick Color From Color Swatches) and the selection keeps its paint; `defaultsOnly` with ids, id or item is refused, and the journal records a change either tool made this way with `defaultsOnly: true`, so a replay with another tool active changes the default too → {objects: how many objects took the paint (the objects inside a group, unless an appearance item of the group's own is targeted; 0 when only the default changed), or with an opacity alone how many took the opacity}",
+            "{color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray}|{l,a,b} (CIE Lab; #rrggbbaa and #rgba are refused), none?: true, swatch?: name (a global or spot colour stays linked, so swatch edits recolour it; a tint swatch links to its base at its tint; a gradient swatch is recorded as the gradient's swatch and fits each object, keeping its aspect; the built-in \"[Registration]\" prints on every plate), tint?: 0..100 (% of a global or spot `swatch`; default 100, or a tint swatch's own), gradient?: {kind?: linear|radial|conic|diamond|freeform (conic, also accepted as angle or conical: the stops sweep once around the center `start`, clockwise from the vector; diamond: the stops run from the center `start` out to a square with a corner at `end`), method?: classic|perceptual|hue-clockwise|hue-counterclockwise (as paint.editGradient; default classic), spread?: pad|repeat|reflect (as paint.editGradient; default pad), repeats?: 1..100 (as paint.editGradient; default 1), stops?: [{offset 0..1, color, opacity? 0..1 (or 0..100), midpoint? 0.13..0.87, swatch?: global or spot colour (or tint) swatch the stop links to (its colour comes from the swatch), tint?: 0..100}] (at least 2; default white→black), angle?: deg counter-clockwise (0: the gradient runs left to right), start?: [x,y], end?: [x,y] (the vector in document coordinates, both or neither; type objects keep it in text space), aspect?: % (radial, conic and diamond; a negative one mirrors a conic's sweep, counterclockwise, and is an error for the other kinds; without start/end the gradient is placed on each object's bounds), focal?: [x,y] (radial, with start/end: the focal point, where the first stop sits; an error with a conic or diamond), dither?: bool (linear, radial, conic and diamond fills: drawn with fine noise that hides banding, and as pixels in SVG and PDF exports; strokes ignore it), swatch?: linked gradient swatch name}, item?: appearance item index|null (omitted: the Appearance panel's active item if it is a fill, else the top fill), aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md), opacity?: 0..100 (a percentage, as transparency.set's; the opacity of that fill item on each target, in the undo step of the paint, or alone without color, none, swatch or gradient, when it changes neither the defaults nor the recent colors (with New Art Has Basic Appearance off, the next shape copies the first selected object's appearance after any command, its opacity included); with no paint or a solid color, the gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso take it themselves, and with another paint the fill item takes it; with no paint, a target without that fill item is left as it is (a paint given with the opacity creates the item, which then takes it, except for the color a grayscale or 1-bit image is drawn in, which creates none), and an opacity that no target takes is an error that also leaves the paint undone; type characters have no opacity of their own, so an opacity that only characters would take is an error, and so are one with nothing selected and no ids and one for an object selected in a symbol instance), ids?|id?, objectOnly?: bool (requires ids or id; keeps new-art paint, the active proxy and remembered colors), areaFrame?: bool (true paints the single selected area text frame without naming ids or an item, and is recorded for replay), defaultsOnly?: bool, focus?: true (false keeps the active proxy), keepModel?: false (in a CMYK document, RGB colours and gradient stops are stored as CMYK unless true; Gray stays Gray), target?: \"object\"|\"contents\", span?: \"object\" (default: each target fits a gradient to its own bounds)|\"selection\" (a linear, radial, conic or diamond `gradient` without start/end is placed once on the union of the targets' bounds, so it runs across them)} sets the selection's fill and the default (new art fits a gradient to itself); a solid color recolors only the gradient mesh points picked with the Mesh tool, Direct Selection or the Lasso (unless an `item` index is given or the Appearance panel's active item is a fill); while the Type tool has characters selected (and no ids, id or item are given), the paint goes to those characters only; without `item`, a Live Paint group among the targets (or inside one) takes the fill on its faces only; without `item`, a grayscale or 1-bit image takes a solid color as the color it is drawn in (white pixels transparent; `none` takes it off; an image with an alpha channel takes only a spot color, black or white; a colorized image whose link is missing takes a solid color as its new colorize color, and refuses a process color while its color is a spot color, black or white); with an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, that object's fill changes for this instance only (solid, none, gradient or pattern). On a path directly in a graph series, the graph also stores the paint of the topmost visible fill when the command wrote that row or changed it, and its opacity when `opacity` wrote that row (exceptions: docs/mcp.md); on a graph label, the graph stores the paint for every label of its kind, as a character fill when the characters took it and with the label's rows when a row did; on a graph's axis line, tick mark or radar ring, its rows for every line of its kind. While the Live Paint Bucket or the Shape Builder is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given, only the default changes (the color the bucket paints with, and the fill the Shape Builder's merges take with Pick Color From Color Swatches) and the selection keeps its paint; `defaultsOnly` with ids, id or item is refused, and the journal records a change either tool made this way with `defaultsOnly: true`, so a replay with another tool active changes the default too → {objects: how many objects took the paint (the objects inside a group, unless an appearance item of the group's own is targeted; 0 when only the default changed), or with an opacity alone how many took the opacity}",
             has_doc,
             |s, p| set_paint(s, p, true)
         ),
@@ -90,12 +90,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "None",
             [],
             Some("/"),
-            "{defaultsOnly?: bool} set the active proxy (fill or stroke) to None, as paint.setFill or paint.setStroke with none does (while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool, or with `defaultsOnly: true`, only the default changes) → {objects}",
+            "{defaultsOnly?: bool, areaFrame?: bool} set the active proxy (fill or stroke) to None, as paint.setFill or paint.setStroke with none does (while the Live Paint Bucket, or for a fill the Shape Builder, is the active tool, or with `defaultsOnly: true`, only the default changes) → {objects}",
             has_doc,
             |s, p| {
                 let f = s.fill_active;
                 let only = switch_or(p, "defaultsOnly", false, "paint.none")?;
-                set_paint(s, &with_defaults_only(json!({"none": true}), only), f)
+                let mut params = with_defaults_only(json!({"none": true}), only);
+                if let Some(frame) = p.get("areaFrame") {
+                    params["areaFrame"] = frame.clone();
+                }
+                set_paint(s, &params, f)
             }
         ),
         cmd!(
@@ -232,6 +236,12 @@ impl Session {
         }
         let first = st.doc.node(*st.selection.subjects().first()?)?;
         let item = self.appearance_item();
+        if item.is_none()
+            && self.selected_area_frame_for_paint() == Some(first.id)
+            && let Some(frame) = first.area_frame_art()
+        {
+            return Some((Cow::Owned(frame), None));
+        }
         // Only an active Appearance row is shown here: it is a row of the first selected object.
         if first.appearance.item_of_kind(item, !stroke).is_some() {
             return Some((Cow::Borrowed(first), item));
@@ -287,6 +297,12 @@ impl Session {
             return None;
         }
         let item = self.appearance_item();
+        if item.is_none()
+            && let Some(id) = self.selected_area_frame_for_paint()
+        {
+            let a = st.doc.node(id)?.extras().area_frame_appearance.as_deref()?;
+            return if stroke { a.stroke().map(|s| s.opacity) } else { a.fill().map(|f| f.opacity) };
+        }
         let of = |n: &Node, item: Option<usize>| -> Option<f32> {
             if item.is_none() && matches!(n.kind, NodeKind::Text(_)) {
                 return None;
@@ -1009,7 +1025,8 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
 /// characters, to an object selected in a symbol instance, or to no target at all is an error.
 fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity: Option<f32>, fill: bool) -> Result<Value> {
     let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
-    let for_tool = tool_color_params(s, p, cmd, !fill)?;
+    let forced_frame = explicit_area_frame(s, p, cmd)?;
+    let for_tool = forced_frame.is_none().then(|| tool_color_params(s, p, cmd, !fill)).transpose()?.flatten();
     let p = for_tool.as_ref().unwrap_or(p);
     // A bad `target` or `aligned` is refused for every kind of target: selected characters take
     // the paint before `item_target` reads either.
@@ -1020,7 +1037,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     let span = spans_targets(p, paint.as_ref().unwrap_or(&Paint::None)).map_err(|e| bad(cmd, e))?;
     // Characters selected with the Type tool take the paint, not the whole type object (#1063). A
     // null `ids` or `id` names no object, as `given_nodes` reads it.
-    let on_characters = !names(p, "ids") && !names(p, "id") && p.get("item").is_none();
+    let on_characters = forced_frame.is_none() && names_no_target(p);
     // An opacity for the characters is refused before their typing session ends, so the session
     // and its undo step stay as they are.
     if on_characters && opacity.is_some() && super::textedit::selected_range(s).is_some_and(|(_, a, b)| a != b) {
@@ -1082,7 +1099,8 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     }
     // An object of a dynamic symbol instance's art selected with Direct Selection: that object's
     // fill or stroke changes for this instance only (solid, none, gradient or pattern).
-    if let Some((id, path)) = selected_part_target(s, p, cmd)? {
+    let part = forced_frame.is_none().then(|| selected_part_target(s, p, cmd)).transpose()?.flatten();
+    if let Some((id, path)) = part {
         let Some(paint) = paint.filter(|_| opacity.is_none()) else {
             return Err(bad(cmd, "an object selected in a symbol instance has no fill or stroke opacity of its own"));
         };
@@ -1101,8 +1119,9 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         return Ok(json!({"objects": 1}));
     }
     // Resolve the requested targets before mutating defaults or the active proxy.
-    let item = item_target(s, p, cmd)?.of_kind(s, fill);
+    let item = if forced_frame.is_some() { ItemTarget::Top } else { item_target(s, p, cmd)?.of_kind(s, fill) };
     let selected = item.targets_for(s, p, fill)?;
+    let frame_target = edited_area_frame(s, p, item, forced_frame);
     let ids = super::graph::paint_targets(&s.doc()?.doc, &selected);
     // An opacity has nothing to go to without targets; with a paint, the defaults then stay too.
     if opacity.is_some() && ids.is_empty() {
@@ -1110,7 +1129,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     }
     let of = super::appearance::reference_of(s, p, item, cmd)?;
     let paint = match paint {
-        Some(paint) if span => {
+        Some(paint) if span && frame_target.is_none() => {
             // With a design's art, the gradient spans only the objects with a row equal to the art's, which take it. Each
             // object's box is that of the row it edits.
             let d = &s.doc()?.doc;
@@ -1254,13 +1273,15 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         label,
         fill,
         |n, index| {
-            if let Some(paint) = &paint {
-                paint_one(n, index, paint)?;
-            }
-            if let Some(o) = opacity {
-                opacity_one(n, index, o);
-            }
-            Ok(())
+            on_area_frame(n, frame_target, |target| {
+                if let Some(paint) = &paint {
+                    paint_one(target, index, paint)?;
+                }
+                if let Some(o) = opacity {
+                    opacity_one(target, index, o);
+                }
+                Ok(())
+            })
         },
         |before, d, changed| {
             // An opacity that no target took is an error, which also takes back the paint given with it.
@@ -1300,6 +1321,7 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
     if focus {
         s.fill_active = fill;
     }
+    finish_area_frame_edit(s, frame_target);
     // Rejected edits leave the next shape's appearance and active proxy untouched.
     if let Some(paint) = &paint {
         paint_new_art(s, paint, fill);
@@ -1314,6 +1336,57 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
 fn names_no_target(p: &Value) -> bool {
     // A null `ids` or `id` is no target, as `given_nodes` reads it; `item: null` names the top row.
     ["ids", "id"].iter().all(|k| p.get(k).is_none_or(Value::is_null)) && p.get("item").is_none()
+}
+
+/// A saved action keeps the target kind, not a document-specific ID or a transient edge pick.
+pub(super) fn explicit_area_frame(s: &Session, p: &Value, cmd: &str) -> Result<Option<NodeId>> {
+    if !switch_or(p, "areaFrame", false, cmd)? {
+        return Ok(None);
+    }
+    if !names_no_target(p) || asks_defaults_only(p) || super::appearance::targets_contents(p)? {
+        return Err(bad(cmd, "areaFrame cannot be combined with ids, id, item, contents or defaultsOnly"));
+    }
+    let st = s.doc()?;
+    if let [id] = st.selection.objects.as_slice()
+        && st.selection.symbol_part.is_none()
+        && st.doc.node(*id).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })))
+    {
+        Ok(Some(*id))
+    } else {
+        Err(bad(cmd, "areaFrame requires one selected area text object"))
+    }
+}
+
+/// The selected frame is a proxy target only when the command names no objects or rows.
+pub(super) fn area_frame_target(s: &Session, p: &Value, item: ItemTarget) -> Option<NodeId> {
+    if names_no_target(p) && item == ItemTarget::Top && s.appearance_item().is_none() { s.selected_area_frame_for_paint() } else { None }
+}
+
+/// Recorded commands never acquire an accidental frame pick during playback.
+pub(super) fn edited_area_frame(s: &Session, p: &Value, item: ItemTarget, explicit: Option<NodeId>) -> Option<NodeId> {
+    explicit.or_else(|| (!s.replaying()).then(|| area_frame_target(s, p, item)).flatten())
+}
+
+pub(super) fn finish_area_frame_edit(s: &mut Session, target: Option<NodeId>) {
+    if target.is_some() {
+        s.note_journal("areaFrame", json!(true));
+        s.keep_area_frame_paint_pick();
+    }
+}
+
+/// Reuse path appearance edits without touching the type's character runs or object rows.
+pub(super) fn on_area_frame(n: &mut Node, target: Option<NodeId>, edit: impl FnOnce(&mut Node) -> Result<()>) -> Result<()> {
+    if target == Some(n.id)
+        && let Some(mut frame) = n.area_frame_art()
+    {
+        let before = frame.appearance.clone();
+        edit(&mut frame)?;
+        if frame.appearance != before {
+            n.extras_mut().area_frame_appearance = Some(Box::new((*frame.appearance).clone()));
+        }
+        return Ok(());
+    }
+    edit(n)
 }
 
 /// Does the active tool paint with the chosen fill (or stroke, `stroke`: [`Session::tool_paints`],
@@ -1855,7 +1928,8 @@ fn shared_paint(d: &Document, parts: &[NodeId], fill: bool) -> Option<Paint> {
 
 fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     // The swap changes a fill, so it goes to the defaults only while the active tool paints with the chosen fill.
-    let for_tool = tool_color_params(s, p, "paint.swap", false)?;
+    let explicit = explicit_area_frame(s, p, "paint.swap")?;
+    let for_tool = if explicit.is_none() { tool_color_params(s, p, "paint.swap", false)? } else { None };
     let p = for_tool.as_ref().unwrap_or(p);
     // A tool that paints with the fill only (the Shape Builder): the Stroke proxy shows the
     // selection's stroke, which the current fill takes unless the proxy shows mixed strokes. With
@@ -1867,6 +1941,7 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
         .flatten();
     let targets = paint_targets(s, p)?;
     let given = !targets.is_empty();
+    let frame_target = edited_area_frame(s, p, ItemTarget::Top, explicit).filter(|id| targets.contains(id));
     // A whole Live Paint group: its faces take the stroke its edges share and its edges the fill its faces share.
     let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?);
     let inside = inside_live_paint(&s.doc()?.doc, &groups);
@@ -1904,19 +1979,22 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
             let parts_changed = super::appearance::count_changed(d, &before, &parts);
             for id in &ids {
                 let Some(n) = d.node_mut(*id) else { continue };
-                if let NodeKind::Text(t) = &mut n.kind {
-                    for r in &mut t.runs {
-                        let fill = std::mem::take(&mut r.style.fill);
-                        r.style.fill = std::mem::take(&mut r.style.stroke);
-                        set_run_stroke(&mut r.style, fill);
+                on_area_frame(n, frame_target, |n| {
+                    if let NodeKind::Text(t) = &mut n.kind {
+                        for r in &mut t.runs {
+                            let fill = std::mem::take(&mut r.style.fill);
+                            r.style.fill = std::mem::take(&mut r.style.stroke);
+                            set_run_stroke(&mut r.style, fill);
+                        }
+                        return Ok(());
                     }
-                    continue;
-                }
-                let f = n.appearance.fill_paint();
-                let st = n.appearance.stroke_paint();
-                n.appearance.set_fill(st);
-                restore_unpainted_stroke(&mut n.appearance, None, &f);
-                n.appearance.set_stroke(f);
+                    let f = n.appearance.fill_paint();
+                    let st = n.appearance.stroke_paint();
+                    n.appearance.set_fill(st);
+                    restore_unpainted_stroke(&mut n.appearance, None, &f);
+                    n.appearance.set_stroke(f);
+                    Ok(())
+                })?;
             }
             // The swap writes the paint of the topmost fill and stroke, not their opacity.
             let kept = super::appearance::capture_series_writes(&before, d, &ids, (true, true), (false, false), true, false);
@@ -1931,6 +2009,7 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(stroke) = shown_stroke {
         s.paint.fill = stroke;
     }
+    finish_area_frame_edit(s, frame_target);
     ok()
 }
 
@@ -1939,10 +2018,12 @@ const LIVE_PAINT_DEFAULT_WEIGHT: f64 = 0.5;
 
 fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
     // As with paint.swap, the new fill decides whether only the defaults change.
-    let for_tool = tool_color_params(s, p, "paint.default", false)?;
+    let explicit = explicit_area_frame(s, p, "paint.default")?;
+    let for_tool = if explicit.is_none() { tool_color_params(s, p, "paint.default", false)? } else { None };
     let p = for_tool.as_ref().unwrap_or(p);
     let targets = paint_targets(s, p)?;
     let given = !targets.is_empty();
+    let frame_target = edited_area_frame(s, p, ItemTarget::Top, explicit).filter(|id| targets.contains(id));
     // A whole Live Paint group: its faces lose their fill and its edges take a black 0.5 pt stroke.
     let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?);
     let inside = inside_live_paint(&s.doc()?.doc, &groups);
@@ -1975,20 +2056,23 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
             let parts_changed = super::appearance::count_changed(d, &before, &parts);
             for id in &ids {
                 let Some(n) = d.node_mut(*id) else { continue };
-                match &mut n.kind {
-                    NodeKind::Text(t) => {
-                        for r in &mut t.runs {
-                            r.style.fill = Paint::solid(Color::BLACK);
-                            r.style.stroke = Paint::None;
+                on_area_frame(n, frame_target, |n| {
+                    match &mut n.kind {
+                        NodeKind::Text(t) => {
+                            for r in &mut t.runs {
+                                r.style.fill = Paint::solid(Color::BLACK);
+                                r.style.stroke = Paint::None;
+                            }
+                        }
+                        _ => {
+                            n.appearance = match &style {
+                                Some(g) => g.appearance_on(n).into_owned().into(),
+                                None => Appearance::default_art().into(),
+                            }
                         }
                     }
-                    _ => {
-                        n.appearance = match &style {
-                            Some(g) => g.appearance_on(n).into_owned().into(),
-                            None => Appearance::default_art().into(),
-                        }
-                    }
-                }
+                    Ok(())
+                })?;
             }
             let kept = super::appearance::capture_series_writes(&before, d, &ids, (true, true), (true, true), false, false);
             // The graph keeps the default paint for every label of a kind it reached, and the default fill and stroke rows
@@ -2013,6 +2097,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         super::newart::reset(s);
     }
+    finish_area_frame_edit(s, frame_target);
     ok()
 }
 

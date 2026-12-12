@@ -38,6 +38,7 @@ impl Serialize for Node {
             e.series_index.is_none(),
             is_default(&e.graph_design_art),
             is_default(&e.type_outlines),
+            e.area_frame_appearance.is_none(),
             is_default(&e.pixelated),
             e.shaper.is_none(),
             false,
@@ -90,6 +91,7 @@ impl Serialize for Node {
         field!("series_index", &e.series_index);
         field!("graph_design_art", &e.graph_design_art);
         field!("type_outlines", &e.type_outlines);
+        field!("area_frame_appearance", &e.area_frame_appearance);
         field!("pixelated", &e.pixelated);
         field!("shaper", &e.shaper);
         // A generated art object's art, written while this lives, holds plain art only.
@@ -227,6 +229,8 @@ pub(super) struct NodeWire {
     graph_design_art: bool,
     #[serde(default)]
     type_outlines: bool,
+    #[serde(default)]
+    area_frame_appearance: Option<Box<crate::Appearance>>,
     #[serde(default)]
     pixelated: bool,
     #[serde(default)]
@@ -491,6 +495,7 @@ impl From<NodeWire> for Node {
             series_index: w.series_index,
             graph_design_art: w.graph_design_art,
             type_outlines: w.type_outlines,
+            area_frame_appearance: w.area_frame_appearance,
             converted_type: false,
             pixelated: w.pixelated,
             shaper: w.shaper,

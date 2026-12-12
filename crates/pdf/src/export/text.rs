@@ -18,6 +18,13 @@ impl Exporter<'_> {
         let t = &*resolved;
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let tb = t.xf.transform_rect_bbox(layout.bounds);
+        // Area type's frame paint goes under everything else, as on the canvas.
+        if n.extras().area_frame_appearance.is_some()
+            && let Some(frame) = n.area_frame_art()
+            && let Some(path) = frame.path_data()
+        {
+            self.shape(s, &frame, &path.to_bezpath(), FillRule::NonZero, page);
+        }
         // The object's own fills and strokes paint the whole outline: those below the Characters
         // row under the characters, the others over them.
         let (below, above) = n.appearance.split_contents();

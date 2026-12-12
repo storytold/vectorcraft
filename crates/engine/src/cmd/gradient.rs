@@ -355,6 +355,8 @@ pub struct StopOwner {
     /// The object whose paint the active proxy shows: a Live Paint group without faces (or edges)
     /// first in the selection shows the next object's.
     source: Option<NodeId>,
+    /// A frame and its glyphs share a node ID, but their stops are unrelated.
+    frame: bool,
     part: bool,
     fill: bool,
     item: Option<usize>,
@@ -365,10 +367,14 @@ pub struct StopOwner {
 impl StopOwner {
     pub(crate) fn of(s: &Session) -> Self {
         let st = s.active();
+        let source = s.proxy_source(!s.fill_active);
         Self {
             doc: st.map(|d| d.uid),
             object: st.and_then(|d| d.selection.objects.first().copied()),
-            source: s.proxy_source(!s.fill_active).map(|(n, _)| n.id),
+            frame: source
+                .as_ref()
+                .is_some_and(|(n, row)| row.is_none() && matches!(n.kind, NodeKind::Path { .. }) && s.selected_area_frame_for_paint() == Some(n.id)),
+            source: source.map(|(n, _)| n.id),
             part: st.is_some_and(|d| d.selection.symbol_part.is_some()),
             fill: s.fill_active,
             item: s.appearance_item(),
@@ -440,9 +446,12 @@ impl Session {
         let item = item_target(self, &p, CMD)?.of_kind(self, !stroke);
         let ids = item.targets_for(self, &p, !stroke)?;
         let ids = super::appearance::drop_design_art_rows(self, ids, item, !stroke, CMD)?;
+        let frame_target = super::paint::area_frame_target(self, &p, item);
         let mut out = Vec::with_capacity(ids.len());
         for (id, item) in ids.iter().copied().zip(item.per_target(self, &ids)) {
             let (Some(node), Some(item)) = (doc.node(id), item) else { continue };
+            let frame = if frame_target == Some(id) { node.area_frame_art() } else { None };
+            let node = frame.as_ref().unwrap_or(node);
             let index = item.resolve(&node.appearance, !stroke, CMD)?;
             let (item, paints) = if index.is_none()
                 && let NodeKind::Text(text) = &node.kind
@@ -1063,7 +1072,9 @@ fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
     let Some(mut stop) = params.get("stop").cloned() else { return Ok(params) };
     edit_one_stop(&Paint::None, &stop, None, false)?;
     if params.as_object().is_some_and(|object| {
-        object.keys().any(|key| !["stop", "keepModel", "stroke", "item", "aligned", "ids", "id", "defaultsOnly", "target"].contains(&key.as_str()))
+        object.keys().any(|key| {
+            !["stop", "keepModel", "stroke", "item", "aligned", "ids", "id", "defaultsOnly", "target", "areaFrame"].contains(&key.as_str())
+        })
     }) {
         return Err("`stop` cannot be combined with other gradient edits".into());
     }
@@ -1089,9 +1100,10 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.editGradient";
     // While the active tool paints with the chosen fill or stroke, the gradient it paints with changes; the
     // selection keeps its own.
-    let for_tool = super::paint::tool_gradient_params(s, p, C)?;
+    let explicit = super::paint::explicit_area_frame(s, p, C)?;
+    let for_tool = if explicit.is_none() { super::paint::tool_gradient_params(s, p, C)? } else { None };
     let p = for_tool.as_ref().unwrap_or(p);
-    let item = item_target(s, p, C)?;
+    let item = if explicit.is_some() { ItemTarget::Top } else { item_target(s, p, C)? };
     let stroke = edits_stroke(s, p, item, !s.fill_active, C)?;
     check_switches(p, &["reverse", "dither"], C)?;
     check_numbers(p, &["angle"], C)?;
@@ -1172,43 +1184,51 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let freeform = str_param(p, "kind").and_then(GradientKind::parse) == Some(GradientKind::Freeform);
     let shown_at = super::appearance::first_edited(s, item, of, &ids);
+    let frame_target = super::paint::edited_area_frame(s, p, item, explicit).filter(|id| ids.contains(id));
     let mut stop_changed = false;
     // The objects returned: with a design's art, those with a row equal to the art's.
     let edited = edit_items(s, &ids, item, of, C, "Gradient", !stroke, |n, index| {
-        if index.is_none()
-            && let NodeKind::Text(t) = &mut n.kind
-        {
-            let lb = t.local_bounds();
-            for r in &mut t.runs {
-                let (cur, b) = run_paint_mut(r, stroke, lb);
-                let next = apply_gradient_edit_in_model(cur, &with_stored_stops(p, cur, &stored), Some(b), &|_| true, model.as_ref(), true)
-                    .map_err(|e| bad(C, e))?;
-                stop_changed |= stop_edit && next != *cur;
-                *cur = next;
+        super::paint::on_area_frame(n, frame_target, |n| {
+            if index.is_none()
+                && let NodeKind::Text(t) = &mut n.kind
+            {
+                let lb = t.local_bounds();
+                for r in &mut t.runs {
+                    let (cur, b) = run_paint_mut(r, stroke, lb);
+                    let next = apply_gradient_edit_in_model(cur, &with_stored_stops(p, cur, &stored), Some(b), &|_| true, model.as_ref(), true)
+                        .map_err(|e| bad(C, e))?;
+                    stop_changed |= stop_edit && next != *cur;
+                    *cur = next;
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let b = item_paint_bounds(n, index, !stroke);
-        // Only a gradient turning freeform needs the shape (its first points go inside it).
-        let inside = (freeform && b.is_some()).then(|| n.contains_fn());
-        let inside: &dyn Fn(Point) -> bool = match &inside {
-            Some(f) => f,
-            None => &|_| true,
-        };
-        let old = n.appearance.paint_at(index, !stroke).unwrap_or(&Paint::None);
-        let np = apply_gradient_edit_in_model(old, &with_stored_stops(p, old, &stored), b, inside, model.as_ref(), true).map_err(|e| bad(C, e))?;
-        if stop_edit && np == *old {
-            return Ok(());
-        }
-        n.appearance.set_paint_at(index, !stroke, np);
-        stop_changed |= stop_edit;
-        if let Some(m) = mode
-            && let Some(st) = n.appearance.stroke_at_mut(index)
-        {
-            st.gradient_mode = m;
-        }
-        Ok(())
+            let b = item_paint_bounds(n, index, !stroke);
+            // Only a gradient turning freeform needs the shape (its first points go inside it).
+            let inside = (freeform && b.is_some()).then(|| n.contains_fn());
+            let inside: &dyn Fn(Point) -> bool = match &inside {
+                Some(f) => f,
+                None => &|_| true,
+            };
+            let old = n.appearance.paint_at(index, !stroke).unwrap_or(&Paint::None);
+            let np =
+                apply_gradient_edit_in_model(old, &with_stored_stops(p, old, &stored), b, inside, model.as_ref(), true).map_err(|e| bad(C, e))?;
+            if stop_edit && np == *old {
+                return Ok(());
+            }
+            n.appearance.set_paint_at(index, !stroke, np);
+            stop_changed |= stop_edit;
+            if let Some(m) = mode
+                && let Some(st) = n.appearance.stroke_at_mut(index)
+            {
+                st.gradient_mode = m;
+            }
+            Ok(())
+        })
     })?;
+    if frame_target.is_some() {
+        s.note_journal("stroke", json!(stroke));
+    }
+    super::paint::finish_area_frame_edit(s, frame_target);
     let answer = json!({"ids": edited.iter().map(|i| i.0).collect::<Vec<_>>()});
     if stop_targets_art && !stop_changed {
         return Ok(answer);
@@ -1222,9 +1242,11 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The last gradient is the one the first object now shows (the defaults' without objects).
     let shown = match shown_at {
-        Some((id, item)) => {
-            s.doc()?.doc.node(id).map(|n| super::paint::proxy_paint(n, stroke, item.resolve(&n.appearance, !stroke, C).ok().flatten()))
-        }
+        Some((id, item)) => s.doc()?.doc.node(id).map(|n| {
+            let frame = if frame_target == Some(id) { n.area_frame_art() } else { None };
+            let n = frame.as_ref().unwrap_or(n);
+            super::paint::proxy_paint(n, stroke, item.resolve(&n.appearance, !stroke, C).ok().flatten())
+        }),
         None if ids.is_empty() => Some(new_default.clone()),
         None => None,
     };

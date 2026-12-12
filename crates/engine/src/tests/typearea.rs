@@ -531,3 +531,410 @@ fn unchanged_area_type_options_add_no_undo_step() {
     s.execute("text.areaOptions", &json!({"verticalAlign": "center", "width": 180})).unwrap();
     assert_eq!(undo_len(&s), n + 1);
 }
+
+#[test]
+fn painting_a_direct_selected_area_frame_preserves_character_styles() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, "Frame test");
+    let before = text(&s, id);
+    s.execute("select.none", &json!({})).unwrap();
+
+    // Pick the bottom edge, away from the text and from its frame handles.
+    let edge = Point::new(120.0, 140.0);
+    drag(&mut s, "directSelection", edge, edge);
+    assert_eq!(s.doc().unwrap().selection.objects, vec![id]);
+    s.execute("paint.setFill", &json!({"color":"#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color":"#0000ff"})).unwrap();
+    assert_eq!(text(&s, id).runs, before.runs);
+    s.execute("select.none", &json!({})).unwrap();
+    let preview = vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 240, 180, Affine::IDENTITY, &Default::default());
+    let fill = preview.pixel(120, 100);
+    let stroke = preview.pixel(120, 140);
+    assert!(fill[0] > fill[2], "the frame interior shows its red fill: {fill:?}");
+    assert!(stroke[2] > stroke[0], "the frame edge shows its blue stroke: {stroke:?}");
+}
+
+fn pick_painted_frame(s: &mut Session) -> NodeId {
+    let id = area(s, 40.0, 40.0, 160.0, 100.0, "Frame test");
+    let edge = Point::new(120.0, 140.0);
+    drag(s, "directSelection", edge, edge);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    id
+}
+
+#[test]
+fn area_frame_controls_read_and_edit_the_frame_through_a_preview_and_commit() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let characters = text(&s, id).runs;
+    // Paint commands take percentages, while the proxy reports a fraction.
+    let percent = 50.0;
+    s.begin_interaction("Fill opacity").unwrap();
+    for value in [75.0, percent] {
+        s.preview("paint.setFill", &json!({"opacity": value})).unwrap();
+        assert_eq!(s.proxy_opacity(false), Some(value / 100.0));
+    }
+    s.commit_interaction().unwrap();
+    s.execute("paint.setStroke", &json!({"opacity": percent / 2.0})).unwrap();
+    assert_eq!(s.proxy_opacity(false), Some(0.5));
+    assert_eq!(s.proxy_opacity(true), Some(0.25));
+
+    s.begin_interaction("Stroke Weight").unwrap();
+    for weight in [3.0, 6.0] {
+        s.preview("stroke.set", &json!({"weight": weight})).unwrap();
+        assert_eq!(s.shown_stroke().unwrap().width, weight, "the panel shows the frame stroke during a scrub");
+        assert_eq!(text(&s, id).runs, characters);
+    }
+    s.commit_interaction().unwrap();
+    let stroke = s.shown_stroke().unwrap();
+    let before = s.gradient_edit_paints(false).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": false, "angle": 45})).unwrap();
+    assert!(s.gradient_edit_paints(false).unwrap().all_paints_match(|p| matches!(p, vectorcraft_color::Paint::Gradient(_))));
+    assert!(before != s.gradient_edit_paints(false).unwrap(), "the Gradient panel reads the paint it edited");
+    assert_eq!(s.shown_stroke().unwrap(), stroke, "the fill edit does not change the frame stroke");
+    assert_eq!(text(&s, id).runs, characters);
+
+    s.execute("select.none", &json!({})).unwrap();
+    sel(&mut s, &[id]);
+    assert_eq!(s.proxy_opacity(false), None, "selecting the text again does not select the frame");
+    s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+    assert_ne!(text(&s, id).runs, characters, "ordinary text keeps its character targeting");
+}
+
+#[test]
+fn dragging_an_area_frame_edge_keeps_its_paint_target_but_an_unrelated_edit_does_not() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let characters = text(&s, id).runs;
+    let view = ViewInfo::default();
+    for (kind, y) in [(PointerKind::Down, 140.0), (PointerKind::Drag, 152.0), (PointerKind::Drag, 164.0), (PointerKind::Up, 164.0)] {
+        s.pointer(&PointerEvent::new(kind, 120.0, y), view).unwrap();
+        assert_eq!(s.selected_area_frame_for_paint(), Some(id), "frame target survives {kind:?}");
+    }
+    assert!(frame(&s, id).height() > 100.0);
+    s.execute("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    assert_eq!(text(&s, id).runs, characters);
+    s.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+    assert_eq!(s.selected_area_frame_for_paint(), None, "a separate edit invalidates the edge pick");
+}
+
+#[test]
+fn a_global_swatch_updates_the_area_frame_even_under_a_geometry_effect() {
+    let mut s = session();
+    s.execute("swatch.new", &json!({"name": "Frame ink", "color": "#ff0000", "global": true})).unwrap();
+    let id = pick_painted_frame(&mut s);
+    s.execute("paint.setFill", &json!({"swatch": "Frame ink"})).unwrap();
+    s.execute("swatch.edit", &json!({"name": "Frame ink", "color": "#00ff00"})).unwrap();
+    let pixel = |s: &Session, x| {
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 180, Affine::IDENTITY, &Default::default()).pixel(x, 100)
+    };
+    let green = pixel(&s, 120);
+    assert!(green[1] > green[0] && green[1] > green[2], "the frame takes the updated swatch: {green:?}");
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [id.0], "item": null, "params": {"moveH": 50}})).unwrap();
+    let moved = pixel(&s, 220);
+    assert!(moved[1] > moved[0] && moved[1] > moved[2], "the frame stays painted and moves with the effect: {moved:?}");
+}
+
+#[test]
+fn transforms_move_frame_paint_in_document_space_and_respect_the_stroke_flag() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::Scaling;
+
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    s.execute("paint.editGradient", &json!({"stroke": false, "angle": 25})).unwrap();
+    let mut node = s.doc().unwrap().doc.node(id).unwrap().clone();
+    node.pin_gradients();
+    let a = node.extras_if_any().unwrap().area_frame_appearance.as_mut().unwrap();
+    let Paint::Gradient(g) = &a.fill().unwrap().paint else { panic!("expected a placed frame gradient") };
+    let g = g.geom.unwrap();
+    let initial_tile = Affine::translate((8.0, 13.0));
+    let stroke = a.stroke_mut().unwrap();
+    stroke.paint = Paint::Pattern { pattern: "Tile".into(), xf: initial_tile };
+    let weight = stroke.width;
+    let moved = Affine::translate((12.0, 14.0)) * Affine::scale(2.0);
+    for enabled in [false, true] {
+        let mut node = node.clone();
+        node.transform(moved, Scaling { strokes: enabled, patterns: enabled, ..Default::default() });
+        let a = node.extras().area_frame_appearance.as_ref().unwrap();
+        let Paint::Gradient(fill) = &a.fill().unwrap().paint else { panic!("expected the frame gradient") };
+        let placed = fill.geom.unwrap();
+        assert!(near(placed.start, moved * g.start) && near(placed.end, moved * g.end));
+        let stroke = a.stroke().unwrap();
+        let Paint::Pattern { xf, .. } = stroke.paint else { panic!("expected the frame pattern") };
+        assert_eq!(xf, if enabled { moved * initial_tile } else { initial_tile });
+        assert_eq!(stroke.width, if enabled { weight * 2.0 } else { weight });
+    }
+}
+
+#[test]
+fn replay_keeps_frame_paint_separate_from_character_paint() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let runs = text(&s, id).runs;
+    let start = s.journal.len();
+    s.begin_interaction("Frame color").unwrap();
+    s.preview("paint.setFill", &json!({"color": "#00ff00"})).unwrap();
+    s.commit_interaction().unwrap();
+    let entries = s.journal_for_action(start);
+    let (cmd, params) = entries.iter().find(|(cmd, _)| cmd == "paint.setFill").unwrap();
+    assert_eq!(params["areaFrame"], true);
+
+    // Playback has no edge pick, and the selected frame can be in another document.
+    let mut other = session();
+    let target = area(&mut other, 40.0, 40.0, 160.0, 100.0, "Other area text");
+    let before = text(&other, target).runs;
+    sel(&mut other, &[target]);
+    other.replay(cmd, params).unwrap();
+    assert_eq!(text(&other, target).runs, before);
+    let paint = other.doc().unwrap().doc.node(target).unwrap().area_frame_art().unwrap().appearance.fill_paint();
+    assert_eq!(paint, s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap().appearance.fill_paint());
+
+    // Older, unmarked actions still paint the characters even if an edge is currently picked.
+    s.replay(cmd, &json!({"color": "#0000ff"})).unwrap();
+    assert_ne!(text(&s, id).runs, runs);
+    assert_eq!(s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap().appearance.fill_paint(), paint);
+}
+
+#[test]
+fn freeform_points_change_the_picked_frame_and_keep_the_pick() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let runs = text(&s, id).runs;
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "freeform"})).unwrap();
+    let at = Point::new(80.0, 90.0);
+    s.execute("paint.freeform.setPoint", &json!({"stroke": false, "index": 0, "at": [at.x, at.y]})).unwrap();
+    assert_eq!(s.proxy_freeform(false).unwrap().0.points[0].at, at);
+    assert_eq!(text(&s, id).runs, runs);
+    assert_eq!(s.selected_area_frame_for_paint(), Some(id));
+}
+
+#[test]
+fn frame_swap_and_default_do_not_change_the_characters() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let runs = text(&s, id).runs;
+    let frame_appearance = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap().appearance;
+    let before = frame_appearance(&s);
+    s.execute("paint.swap", &json!({})).unwrap();
+    let swapped = frame_appearance(&s);
+    assert_eq!(swapped.fill_paint(), before.stroke_paint());
+    assert_eq!(swapped.stroke_paint(), before.fill_paint());
+    assert_eq!(text(&s, id).runs, runs);
+    assert_eq!(s.selected_area_frame_for_paint(), Some(id));
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(*frame_appearance(&s), vectorcraft_doc::Appearance::default_art());
+    assert_eq!(text(&s, id).runs, runs);
+}
+
+#[test]
+fn translucent_frame_paint_counts_as_transparent_art() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let transparent = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().shows_transparency();
+    assert!(!transparent(&s));
+    s.execute("paint.setFill", &json!({"opacity": 50})).unwrap();
+    assert!(transparent(&s));
+    s.execute("paint.setFill", &json!({"opacity": 100})).unwrap();
+    assert!(!transparent(&s));
+}
+
+#[test]
+fn action_replay_keeps_stroke_settings_and_gradient_points_on_the_frame() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let runs = text(&s, id).runs;
+    let start = s.journal.len();
+    s.begin_interaction("Frame stroke weight").unwrap();
+    s.preview("stroke.set", &json!({"weight": 7})).unwrap();
+    s.commit_interaction().unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "freeform"})).unwrap();
+    s.execute("paint.freeform.setPoint", &json!({"stroke": false, "index": 0, "at": [80.0, 90.0]})).unwrap();
+
+    let mut other = session();
+    let target = area(&mut other, 40.0, 40.0, 160.0, 100.0, "Other area text");
+    let other_runs = text(&other, target).runs;
+    sel(&mut other, &[target]);
+    other.execute("paint.setFill", &json!({"color": "#ff0000", "areaFrame": true})).unwrap();
+    other.execute("paint.setStroke", &json!({"color": "#0000ff", "areaFrame": true})).unwrap();
+    let entries = s.journal_for_action(start);
+    for command in ["stroke.set", "paint.editGradient", "paint.freeform.setPoint"] {
+        let (cmd, params) = entries.iter().find(|(cmd, _)| cmd == command).unwrap();
+        assert_eq!(params["areaFrame"], true, "{command}");
+        other.replay(cmd, params).unwrap();
+    }
+    let frame_art = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap();
+    let left = frame_art(&s, id);
+    let right = frame_art(&other, target);
+    assert_eq!(right.appearance.stroke().unwrap().width, 7.0);
+    assert_eq!(left.appearance.fill_paint(), right.appearance.fill_paint());
+    assert_eq!(text(&other, target).runs, other_runs);
+    assert_eq!(text(&s, id).runs, runs);
+
+    // Old actions without a frame marker still affect the characters even with an edge picked.
+    s.replay("stroke.set", &json!({"weight": 3})).unwrap();
+    assert_ne!(text(&s, id).runs, runs);
+    let edge = Point::new(120.0, 140.0);
+    drag(&mut s, "directSelection", edge, edge);
+    s.replay("paint.editGradient", &json!({"stroke": false, "kind": "freeform"})).unwrap();
+    drag(&mut s, "directSelection", edge, edge);
+    s.replay("paint.freeform.setPoint", &json!({"stroke": false, "index": 0, "at": [83.0, 90.0]})).unwrap();
+    assert_eq!(frame_art(&s, id).appearance, left.appearance);
+}
+
+#[test]
+fn an_action_replays_a_single_frame_gradient_stop_without_an_edge_pick() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let linear = json!({"stroke": false, "kind": "linear"});
+    s.execute("paint.editGradient", &linear).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.editGradient", &json!({"stroke": false, "stop": {"index": 0, "color": "#00ff00"}})).unwrap();
+    let entries = s.journal_for_action(start);
+    let (cmd, params) = entries.iter().find(|(cmd, _)| cmd == "paint.editGradient").unwrap();
+    assert_eq!(params["areaFrame"], true);
+
+    let mut other = session();
+    let target = area(&mut other, 40.0, 40.0, 160.0, 100.0, "Other area text");
+    let before = text(&other, target).runs;
+    sel(&mut other, &[target]);
+    other.execute("paint.setFill", &json!({"color": "#ff0000", "areaFrame": true})).unwrap();
+    let mut linear = linear;
+    linear["areaFrame"] = json!(true);
+    other.execute("paint.editGradient", &linear).unwrap();
+    assert_eq!(other.selected_area_frame_for_paint(), None);
+    other.replay(cmd, params).unwrap();
+    let fill = |s: &Session, id| s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap().appearance.fill_paint();
+    let final_frame = fill(&other, target);
+    assert_eq!(final_frame, fill(&s, id));
+    assert_eq!(text(&other, target).runs, before);
+
+    let mut bad = params.clone();
+    bad["angle"] = json!(45);
+    assert!(other.replay(cmd, &bad).unwrap_err().to_string().contains("cannot be combined"));
+    assert_eq!(fill(&other, target), final_frame);
+}
+
+#[test]
+fn a_translucent_area_frame_uses_its_default_style_to_blend_with_the_backdrop() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 235, "height": 170})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#00ffff"})).unwrap();
+
+    let style = id_of(&s.execute("shape.rectangle", &json!({"x": 300, "y": 0, "width": 60, "height": 60})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let fill_row = s.doc().unwrap().doc.node(style).unwrap().appearance.items.iter().position(|i| i.is_fill()).unwrap();
+    s.execute("transparency.set", &json!({"item": fill_row, "blend": "multiply"})).unwrap();
+    s.execute("graphicStyle.redefine", &json!({"name": "Default Graphic Style", "id": style.0})).unwrap();
+
+    let id = pick_painted_frame(&mut s);
+    let runs = text(&s, id).runs;
+    s.execute("paint.default", &json!({})).unwrap();
+    assert_eq!(text(&s, id).runs, runs);
+    s.execute("transparency.set", &json!({"item": null, "opacity": 50})).unwrap();
+    let sample = |s: &Session| {
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 240, 180, Affine::IDENTITY, &Default::default()).pixel(120, 100)
+    };
+    let blended = sample(&s);
+    s.execute("transparency.set", &json!({"item": null, "isolate": true})).unwrap();
+    let isolated = sample(&s);
+    assert!(blended[0] < isolated[0], "Multiply should darken against the cyan backdrop only without isolation: {blended:?} vs {isolated:?}");
+}
+
+#[test]
+fn a_frame_gradient_stop_does_not_follow_the_character_gradient() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    s.execute("paint.editGradient", &json!({"id": id.0, "stroke": false, "kind": "linear", "angle": 30})).unwrap();
+    let edge = Point::new(120.0, 140.0);
+    drag(&mut s, "directSelection", edge, edge);
+    s.execute("paint.editGradient", &json!({"stroke": false, "kind": "linear"})).unwrap();
+    s.execute("paint.toggleActive", &json!({"fill": true})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    assert_eq!(s.selected_stop(), Some(0));
+    s.execute("object.move", &json!({"dx": 10})).unwrap();
+    assert_eq!(s.selected_area_frame_for_paint(), None);
+    assert!(matches!(s.proxy_paints().0, vectorcraft_color::Paint::Gradient(_)), "the characters also have a gradient");
+    assert_eq!(s.selected_stop(), None, "a newly shown character gradient has no selected stop");
+}
+
+#[test]
+fn create_outlines_keeps_the_area_frame_as_separate_painted_art() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let frame = s.doc().unwrap().doc.node(id).unwrap().area_frame_art().unwrap();
+    let result = s.execute("type.createOutlines", &json!({})).unwrap();
+    let group = NodeId(result["ids"][0].as_u64().unwrap());
+    let children = s.doc().unwrap().doc.node(group).unwrap().children().unwrap();
+    let first = &children[0];
+    assert!(children.len() > 1, "the group still has glyph artwork");
+    assert_ne!(first.id, id, "the frame path gets its own document ID");
+    assert_eq!(first.path_data(), frame.path_data());
+    assert_eq!(first.appearance, frame.appearance);
+}
+
+#[test]
+fn text_clipping_does_not_keep_the_painted_area_frame() {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 200, "height": 160})).unwrap());
+    let id = pick_painted_frame(&mut s);
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "ids": [id.0], "item": null, "params": {"moveH": 20}})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    let (clip, _) = vectorcraft_render::effects::reshaped_clip_outline(n).unwrap().unwrap();
+    use craft_geom::Shape;
+    assert!(clip.bounding_box().width() < frame(&s, id).width(), "a text clip still follows the glyphs");
+    sel(&mut s, &[art, id]);
+    let group = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    assert!(s.doc().unwrap().doc.node(id).unwrap().extras().area_frame_appearance.is_none());
+    sel(&mut s, &[group]);
+    s.execute("object.clippingMask.release", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).unwrap().extras().area_frame_appearance.is_none(), "releasing the mask does not bring frame color back");
+}
+
+#[test]
+fn exports_draw_the_area_frame_paint_under_live_type() {
+    use vectorcraft_doc::Document;
+
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    s.execute("select.none", &json!({})).unwrap();
+    let doc: Document = (*s.doc().unwrap().doc).clone();
+    let mut bare = doc.clone();
+    bare.node_mut(id).unwrap().extras_mut().area_frame_appearance = None;
+    fn svg(d: &Document) -> Vec<u8> {
+        vectorcraft_svg::export(d, &Default::default()).into_bytes()
+    }
+    fn pdf(d: &Document) -> Vec<u8> {
+        vectorcraft_pdf::export(d, &vectorcraft_pdf::PdfOptions { created: Some(0), ..vectorcraft_pdf::PdfOptions::uncompressed() }).unwrap()
+    }
+    fn eps(d: &Document) -> Vec<u8> {
+        let o = vectorcraft_eps::EpsOptions { region: Rect::new(0.0, 0.0, 240.0, 180.0), created: Some(0), ..Default::default() };
+        vectorcraft_eps::export(d, &o, None, None).unwrap().bytes
+    }
+    fn ai(d: &Document) -> Vec<u8> {
+        vectorcraft_eps::export_ai_editing(d, &vectorcraft_eps::AiEditingOptions { created: Some(0), ..Default::default() }).unwrap().program
+    }
+    type Export = fn(&Document) -> Vec<u8>;
+    let exports: [(&str, Export); 4] = [("SVG", svg), ("PDF", pdf), ("EPS", eps), ("AI", ai)];
+    for (name, export) in exports {
+        assert_eq!(export(&bare), export(&bare), "{name} writes the same bytes each time");
+        assert_ne!(export(&doc), export(&bare), "{name} writes the frame paint");
+    }
+}
+
+#[test]
+fn converting_area_type_to_point_type_drops_the_frame_paint() {
+    let mut s = session();
+    let id = pick_painted_frame(&mut s);
+    let frame_paint = |s: &Session| s.doc().unwrap().doc.node(id).unwrap().extras().area_frame_appearance.is_some();
+    s.execute("select.none", &json!({})).unwrap();
+    sel(&mut s, &[id]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    assert!(!frame_paint(&s), "point type has no frame to paint");
+    s.execute("type.convertToAreaType", &json!({})).unwrap();
+    assert!(!frame_paint(&s), "a new frame starts unpainted");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(frame_paint(&s), "undo brings the painted frame back");
+}

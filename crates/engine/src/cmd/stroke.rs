@@ -259,10 +259,11 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     let change = StrokeChange::parse(p, C)?;
     // The stroke the Live Paint Bucket paints with changes; the selection keeps its own, and its
     // active Appearance row is not a target.
-    let bucket_p = super::paint::tool_color_params(s, p, C, true)?;
+    let explicit = super::paint::explicit_area_frame(s, p, C)?;
+    let bucket_p = if explicit.is_none() { super::paint::tool_color_params(s, p, C, true)? } else { None };
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
-    let item = item_target(s, p, C)?.of_kind(s, false);
+    let item = (if explicit.is_some() { ItemTarget::Top } else { item_target(s, p, C)? }).of_kind(s, false);
     let mut ids = if bucket {
         vec![]
     } else if item == ItemTarget::Top {
@@ -354,28 +355,32 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     // The objects counted: with a design's art, those with a row equal to the art's. A graph line keeps the weight
     // given to it, also when it already showed it.
     let writes = super::graph::RowWrites { weight: change.weight.is_some(), ..super::graph::RowWrites::NONE };
+    let frame_target = super::paint::edited_area_frame(s, p, item, explicit).filter(|id| ids.contains(id));
     let ids = super::appearance::edit_items_writing(s, &ids, item, of, C, "Stroke", false, writes, |n, index| {
-        if index.is_none()
-            && let NodeKind::Text(t) = &mut n.kind
-        {
-            // Character strokes are drawn in text space, scaled by the type's transform.
-            let k = Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
-            t.runs.iter_mut().for_each(|r| change.apply_char_scaled(&mut r.style, k));
-            return Ok(());
-        }
-        if index.is_none() && n.appearance.stroke().is_none() {
-            // Options alone (cap, join, miter limit, dashes, alignment) don't make a stroke
-            // visible: the row made for them has no paint. A weight, an arrowhead or a profile
-            // still gives the object the black stroke the panel draws (#6739).
-            let visible = change.weight.is_some() || sa.is_some() || ea.is_some() || profile.is_some();
-            n.appearance.set_stroke(if visible { Paint::solid(Color::BLACK) } else { Paint::None });
-        }
-        if let Some(st) = n.appearance.stroke_at_mut(index) {
-            set(st);
-        }
-        super::object::snap_if_aligned(n);
-        Ok(())
+        super::paint::on_area_frame(n, frame_target, |n| {
+            if index.is_none()
+                && let NodeKind::Text(t) = &mut n.kind
+            {
+                // Character strokes are drawn in text space, scaled by the type's transform.
+                let k = Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
+                t.runs.iter_mut().for_each(|r| change.apply_char_scaled(&mut r.style, k));
+                return Ok(());
+            }
+            if index.is_none() && n.appearance.stroke().is_none() {
+                // Options alone (cap, join, miter limit, dashes, alignment) don't make a stroke
+                // visible: the row made for them has no paint. A weight, an arrowhead or a profile
+                // still gives the object the black stroke the panel draws (#6739).
+                let visible = change.weight.is_some() || sa.is_some() || ea.is_some() || profile.is_some();
+                n.appearance.set_stroke(if visible { Paint::solid(Color::BLACK) } else { Paint::None });
+            }
+            if let Some(st) = n.appearance.stroke_at_mut(index) {
+                set(st);
+            }
+            super::object::snap_if_aligned(n);
+            Ok(())
+        })
     })?;
+    super::paint::finish_area_frame_edit(s, frame_target);
     // Commit the new-art template only after the complete request is validated
     // and the selected artwork edit has succeeded.
     if let Some(w) = change.weight
@@ -415,10 +420,11 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     let unit = s.stroke_unit();
     // The weight the Live Paint Bucket paints with changes; the selection keeps its own, and its
     // active Appearance row is not a target.
-    let bucket_p = super::paint::tool_color_params(s, p, c, true)?;
+    let explicit = super::paint::explicit_area_frame(s, p, c)?;
+    let bucket_p = if explicit.is_none() { super::paint::tool_color_params(s, p, c, true)? } else { None };
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
-    let item = item_target(s, p, c)?.of_kind(s, false);
+    let item = (if explicit.is_some() { ItemTarget::Top } else { item_target(s, p, c)? }).of_kind(s, false);
     let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
     if bucket || (no_targets(&ids, p) && !skipped) {
         let w = step_weight(s.paint.stroke_width, unit, up);
@@ -430,24 +436,28 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     }
     let ids = super::appearance::drop_design_art_rows(s, ids, item, false, c)?;
     let label = if up { "Stroke Weight Up" } else { "Stroke Weight Down" };
+    let frame_target = super::paint::edited_area_frame(s, p, item, explicit).filter(|id| ids.contains(id));
     edit_items(s, &ids, item, None, c, label, false, |n, index| {
-        if index.is_none()
-            && let NodeKind::Text(t) = &mut n.kind
-        {
-            // Character strokes are drawn in text space, scaled by the type's transform.
-            let k = Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
-            for r in t.runs.iter_mut().filter(|r| !matches!(r.style.stroke, Paint::None)) {
-                let change = StrokeChange { weight: Some(step_weight(r.style.stroke_width * k, unit, up)), ..StrokeChange::default() };
-                change.apply_char_scaled(&mut r.style, k);
+        super::paint::on_area_frame(n, frame_target, |n| {
+            if index.is_none()
+                && let NodeKind::Text(t) = &mut n.kind
+            {
+                // Character strokes are drawn in text space, scaled by the type's transform.
+                let k = Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
+                for r in t.runs.iter_mut().filter(|r| !matches!(r.style.stroke, Paint::None)) {
+                    let change = StrokeChange { weight: Some(step_weight(r.style.stroke_width * k, unit, up)), ..StrokeChange::default() };
+                    change.apply_char_scaled(&mut r.style, k);
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        if let Some(st) = n.appearance.stroke_at_mut(index) {
-            st.width = step_weight(st.width, unit, up);
-        }
-        super::object::snap_if_aligned(n);
-        Ok(())
+            if let Some(st) = n.appearance.stroke_at_mut(index) {
+                st.width = step_weight(st.width, unit, up);
+            }
+            super::object::snap_if_aligned(n);
+            Ok(())
+        })
     })?;
+    super::paint::finish_area_frame_edit(s, frame_target);
     Ok(json!({"objects": ids.iter().collect::<std::collections::BTreeSet<_>>().len()}))
 }
 
@@ -479,6 +489,9 @@ impl Session {
         // Only an active Appearance row is shown here: it is a row of the first selected object.
         if let Some(i) = first.appearance.item_of_kind(self.appearance_item(), false) {
             return first.appearance.stroke_at(Some(i)).cloned();
+        }
+        if self.appearance_item().is_none() && self.selected_area_frame_for_paint() == Some(first.id) {
+            return first.extras().area_frame_appearance.as_deref()?.stroke().cloned();
         }
         // A Live Paint group without edges shows the next selected object's stroke; any other object
         // without a painted object shows none. A face or edge selected with its Live Paint group counts
@@ -553,10 +566,15 @@ impl Session {
         if item == ItemTarget::Top {
             ids.retain(|id| !matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Image(_) | NodeKind::SymbolInstance { .. })));
         }
+        let frame_target = super::paint::area_frame_target(self, &p, item);
         let mut strokes = vec![];
         for (id, each) in ids.iter().zip(item.each_target(self, &ids)) {
             let n = st.doc.node(*id)?;
             let row = each?.resolve(&n.appearance, false, C).ok()?;
+            if frame_target == Some(*id) {
+                strokes.push(n.extras().area_frame_appearance.as_deref().and_then(|a| a.stroke()));
+                continue;
+            }
             if row.is_none() && matches!(n.kind, NodeKind::Text(_)) {
                 if skip_type {
                     continue;
@@ -664,10 +682,11 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
     if brush.is_some() && super::switch_or(p, "defaultsOnly", false, C)? {
         return Err(bad(C, "`defaultsOnly` cannot be combined with `brush`"));
     }
-    let bucket_p = if brush.is_none() { super::paint::tool_color_params(s, p, C, true)? } else { None };
+    let explicit = super::paint::explicit_area_frame(s, p, C)?;
+    let bucket_p = if explicit.is_none() && brush.is_none() { super::paint::tool_color_params(s, p, C, true)? } else { None };
     let bucket = bucket_p.is_some();
     let p = bucket_p.as_ref().unwrap_or(p);
-    let item = item_target(s, p, C)?.of_kind(s, false);
+    let item = (if explicit.is_some() { ItemTarget::Top } else { item_target(s, p, C)? }).of_kind(s, false);
     let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
     let new_art = bucket || (no_targets(&ids, p) && !skipped);
     // The art of a graph design in a series keeps the design's stroke.
@@ -692,18 +711,22 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
         arrows_and_profile(st);
     }
     let of = super::appearance::reference_of(s, p, item, C)?;
+    let frame_target = super::paint::edited_area_frame(s, p, item, explicit).filter(|id| ids.contains(id));
     edit_items(s, &ids, item, of, C, "Stroke", false, |n, index| {
-        let Some(st) = n.appearance.stroke_at_mut(index) else { return Ok(()) };
-        arrows_and_profile(st);
-        if let Some(b) = &brush {
-            // The path's own brush settings (Options of Selected Object) go with the brush they set.
-            if st.brush != *b {
-                st.brush_options.clear();
+        super::paint::on_area_frame(n, frame_target, |n| {
+            let Some(st) = n.appearance.stroke_at_mut(index) else { return Ok(()) };
+            arrows_and_profile(st);
+            if let Some(b) = &brush {
+                // The path's own brush settings (Options of Selected Object) go with the brush they set.
+                if st.brush != *b {
+                    st.brush_options.clear();
+                }
+                st.brush = b.clone();
             }
-            st.brush = b.clone();
-        }
-        Ok(())
+            Ok(())
+        })
     })?;
+    super::paint::finish_area_frame_edit(s, frame_target);
     ok()
 }
 

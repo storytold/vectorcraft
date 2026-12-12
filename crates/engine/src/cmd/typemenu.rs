@@ -804,7 +804,15 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.edit("Convert To Point Type", |d, _| {
         for id in &ids {
-            let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
+            let Some(n) = d.node_mut(*id) else { continue };
+            if !matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })) {
+                continue;
+            }
+            // Point type has no frame, so the frame's own paint goes with it.
+            if let Some(e) = n.extras_if_any() {
+                e.area_frame_appearance = None;
+            }
+            let NodeKind::Text(t) = &mut n.kind else { continue };
             let TextKind::Area { frame } = &t.kind else { continue };
             let fb = frame.bounds().unwrap_or_default();
             // Point type is in no thread: its first paragraph starts in it.

@@ -691,6 +691,7 @@ impl Session {
             active_appearance_item: None,
             revision: st.revision,
             preview: None,
+            area_frame_preview: None,
             tool: false,
             dialog: false,
             tool_joined: false,
@@ -728,6 +729,8 @@ impl Session {
             return Err(EngineError::Busy);
         }
         self.restore_preview_appearance_item();
+        let frame_picked = self.selected_area_frame_for_paint().is_some();
+        let frame_drag = frame_picked && cmd == "text.reshapeArea" && self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool);
         let before_item = self.active_appearance_item.clone();
         // While the active tool paints with the chosen fill or stroke (the Live Paint Bucket, the
         // Shape Builder), paint previews of that kind change only the colors it paints with, so each
@@ -771,6 +774,7 @@ impl Session {
             it.plane_placed = false;
             // The effect the preview below applies or edits marks the step, not an earlier one's.
             it.effect = None;
+            it.area_frame_preview = frame_picked.then_some((st.revision, false));
             if selection_changed {
                 st.selection.clone_from(&it.selection);
             }
@@ -843,6 +847,8 @@ impl Session {
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
             it.preview = r.is_ok().then(|| (cmd.to_string(), params));
+            let owns_frame = frame_drag || it.area_frame_preview.is_some_and(|(_, owns)| owns);
+            it.area_frame_preview = (r.is_ok() && owns_frame).then_some((st.revision, true));
             it.last_preview_paint = after_paint;
             // After a failed preview a cancel still puts back the paints the interaction began with.
             if r.is_err() && !restore_paint && it.inherited_preview_paint.is_none() {
@@ -896,6 +902,9 @@ impl Session {
         self.remember_pending_paint();
         cmd::colormgmt::commit_new_art_colors(self)?;
         let paint = self.paint.clone();
+        let frame = self
+            .selected_area_frame_for_paint()
+            .filter(|_| self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.area_frame_preview).is_some_and(|(_, owns)| owns));
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
         let Some(preview) = it.preview.take() else { return Ok(()) };
@@ -965,6 +974,9 @@ impl Session {
         self.note_shape_drawn(&preview.0, &preview.1);
         self.journal.push(preview);
         self.journal_in_undo_groups(doc, &grouped, journal);
+        if frame.is_some() {
+            self.keep_area_frame_paint_pick();
+        }
         if self.depth == 0 {
             self.trim_histories();
         }
@@ -1022,10 +1034,14 @@ impl Session {
             self.paint = paint;
         }
         let menu = self.menu.clone();
+        let frame = self.area_frame_at_interaction_start();
         let st = self.doc_mut()?;
         st.undo_interaction();
         // Guides locked and slices locked or hidden during the interaction stay deselected.
         deselect_hidden(&menu, &st.doc, &mut st.selection);
+        if frame.is_some() {
+            self.keep_area_frame_paint_pick();
+        }
         // A canceled preview's Assign Profile is undone with it.
         self.sync_front_profiles();
         cmd::compositefonts::sync(self);

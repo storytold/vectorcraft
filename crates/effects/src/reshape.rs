@@ -827,6 +827,19 @@ fn filled_stroke(piece: &Node, ap: &mut Appearance) -> Option<Node> {
 /// bounding box of those bounds in the document. The group is marked as type's outlines
 /// ([`vectorcraft_doc::NodeExtras::type_outlines`]).
 pub fn outline_text(n: &Node) -> Option<Node> {
+    let mut outline = outline_text_glyphs(n)?;
+    // The area frame paints beneath even the rows below Characters.
+    if n.extras().area_frame_appearance.is_some()
+        && let Some(frame) = n.area_frame_art()
+        && let Some(children) = outline.children_mut()
+    {
+        children.insert(0, Arc::new(frame));
+    }
+    Some(outline)
+}
+
+/// Outline the glyph artwork without using the area frame as part of a text clipping path.
+pub(crate) fn outline_text_glyphs(n: &Node) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let (runs, all, bounds, colours) = laid_out(t);
     let path = |bp: &kurbo::BezPath| PathData::from_bezpath(bp).transformed(t.xf);
@@ -1037,7 +1050,7 @@ pub(crate) fn clipping_text_outline(t: &Node) -> Option<Node> {
     if let Some(p) = crate::clip::with_clip_effects_applied(t) {
         return Some(p);
     }
-    let o = outline_text(t)?;
+    let o = outline_text_glyphs(t)?;
     Some(Node { visible: t.visible, ..o })
 }
 

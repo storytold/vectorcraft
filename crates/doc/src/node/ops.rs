@@ -30,6 +30,14 @@ impl Node {
         n
     }
 
+    /// The area frame as a path that carries its own fill and stroke in document space.
+    pub fn area_frame_art(&self) -> Option<Self> {
+        let NodeKind::Text(text) = &self.kind else { return None };
+        let path = text.area_frame()?;
+        let appearance = self.extras().area_frame_appearance.as_deref().cloned().unwrap_or_default();
+        Some(Self::path(self.id, path, appearance))
+    }
+
     pub fn group(id: NodeId, children: Vec<Arc<Node>>) -> Self {
         Self::new(id, NodeKind::Group { children, clip: false })
     }
@@ -597,7 +605,8 @@ impl Node {
             }
             NodeKind::Text(t) => {
                 // The characters' strokes paint around the glyphs.
-                let o = self.appearance.outset().max(t.char_stroke_outset());
+                let frame = self.extras().area_frame_appearance.as_deref().map_or(0.0, Appearance::outset);
+                let o = self.appearance.outset().max(t.char_stroke_outset()).max(frame);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             // An image is measured by its frame, without its own fills and strokes.
@@ -637,6 +646,23 @@ impl Node {
         }
     }
 
+    fn transform_area_frame_appearance(&mut self, a: Affine, k: Option<f64>, sc: &Scaling) {
+        if self.extras().area_frame_appearance.is_some()
+            && let Some(frame) = self.extras_mut().area_frame_appearance.as_deref_mut()
+        {
+            if let Some(k) = k
+                && sc.strokes
+            {
+                frame.scale_strokes(k);
+                if let Some(f) = sc.effects {
+                    frame.scale_effects(k, f);
+                }
+            }
+            frame.transform_gradients(a);
+            frame.transform_svg_filters(a);
+        }
+    }
+
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
         self.transform_extras(a, sc);
         // The path the objects are attached to, before it is transformed.
@@ -670,6 +696,7 @@ impl Node {
         if self.appearance.has_svg_filter() {
             self.appearance.transform_svg_filters(a);
         }
+        self.transform_area_frame_appearance(a, k, sc);
         if sc.patterns {
             crate::pattern::transform_pattern_paints(self, a);
         }
@@ -833,6 +860,13 @@ impl Node {
             && let Some(b) = self.flat_geometric_bounds()
         {
             self.appearance.pin_gradients(b);
+        }
+        if self.extras().area_frame_appearance.as_deref().is_some_and(Appearance::has_unplaced_gradient)
+            && let NodeKind::Text(t) = &self.kind
+            && let Some(b) = t.area_frame().and_then(|p| p.bounds())
+            && let Some(frame) = self.extras_mut().area_frame_appearance.as_deref_mut()
+        {
+            frame.pin_gradients(b);
         }
     }
 
@@ -1053,7 +1087,10 @@ impl Node {
     pub fn blends_through_with(&self, inner: &mut dyn FnMut(&Arc<Node>) -> bool) -> bool {
         match self.children() {
             Some(ch) if !matches!(self.kind, NodeKind::Compound { .. }) => Self::children_blend(ch, inner),
-            _ => self.appearance.items.iter().any(|i| i.visible() && i.blend() != BlendMode::Normal),
+            _ => {
+                let blends = |look: &Appearance| look.items.iter().any(|i| i.visible() && i.blend() != BlendMode::Normal);
+                blends(&self.appearance) || self.extras().area_frame_appearance.as_deref().is_some_and(blends)
+            }
         }
     }
 
@@ -1156,16 +1193,19 @@ impl Node {
         use vectorcraft_color::Paint;
         let see_through = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0));
         let effects = |fx: &[crate::Effect]| fx.iter().any(|e| e.visible);
+        let transparent_appearance = |appearance: &Appearance| {
+            effects(&appearance.effects)
+                || appearance
+                    .items
+                    .iter()
+                    .any(|i| i.visible() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint()) || effects(i.effects())))
+        };
         self.opacity < 1.0
             || self.blend != BlendMode::Normal
             || self.extras().mask.as_ref().is_some_and(|m| !m.disabled)
             || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && colorize(self))
-            || effects(&self.appearance.effects)
-            || self
-                .appearance
-                .items
-                .iter()
-                .any(|i| i.visible() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint()) || effects(i.effects())))
+            || transparent_appearance(&self.appearance)
+            || self.extras().area_frame_appearance.as_deref().is_some_and(transparent_appearance)
             // Characters' own fills and strokes, which draw with the object.
             || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
     }

@@ -507,10 +507,18 @@ pub fn transform_pattern_paints(n: &mut Node, m: Affine) {
         matches!(it, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Pattern { .. }))
             || matches!(it, AppearanceItem::Stroke(s) if matches!(s.paint, Paint::Pattern { .. }))
     };
-    if !n.appearance.items.iter().any(patterned) {
-        return;
+    if n.appearance.items.iter().any(patterned) {
+        transform_pattern_items(&mut n.appearance.items, m);
     }
-    for it in n.appearance.items.iter_mut() {
+    if n.extras().area_frame_appearance.as_deref().is_some_and(|a| a.items.iter().any(patterned))
+        && let Some(frame) = n.extras_mut().area_frame_appearance.as_deref_mut()
+    {
+        transform_pattern_items(&mut frame.items, m);
+    }
+}
+
+fn transform_pattern_items(items: &mut [AppearanceItem], m: Affine) {
+    for it in items {
         let p = match it {
             AppearanceItem::Fill(f) => &mut f.paint,
             AppearanceItem::Stroke(s) => &mut s.paint,

@@ -211,6 +211,9 @@ pub(in super::super) fn as_clipping_path(c: &mut Node) -> Result<()> {
         return Err(EngineError::Other("the top object must be a path, compound path or text object to use as a clipping mask".into()));
     }
     c.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    if let Some(extras) = c.extras_if_any() {
+        extras.area_frame_appearance = None;
+    }
     match &mut c.kind {
         NodeKind::Path { clipping, .. } => *clipping = true,
         NodeKind::Text(t) => {

@@ -842,6 +842,7 @@ pub(crate) struct PaintInputs {
     /// and the selection settle.
     may_hold_mesh: bool,
     mesh_points: Option<Value>,
+    area_frame: Option<NodeId>,
     defaults: (Paint, Paint),
 }
 
@@ -860,6 +861,7 @@ impl PaintInputs {
             tool: (s.tool_paints(false), s.tool_paints(true)),
             may_hold_mesh,
             mesh_points: mesh_picks(app, may_hold_mesh),
+            area_frame: s.selected_area_frame_for_paint(),
             defaults: (s.paint.fill.clone(), s.paint.stroke.clone()),
         })
     }
@@ -872,6 +874,7 @@ impl PaintInputs {
         self.uid == st.uid
             && self.revision == st.revision
             && self.item == s.appearance_item()
+            && self.area_frame == s.selected_area_frame_for_paint()
             && self.tool == (s.tool_paints(false), s.tool_paints(true))
             && self.selection.0 == st.selection.objects
             && self.selection.1 == st.selection.target
@@ -957,7 +960,7 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
     if character::text_editing(app).is_some() {
         return StrokeMixed { can_align: true, ..Default::default() };
     }
-    if app.session.tool_paints(true) {
+    if app.session.tool_paints(true) || (app.session.appearance_item().is_none() && app.session.selected_area_frame_for_paint().is_some()) {
         return StrokeMixed { can_align: true, ..Default::default() };
     }
     let Some(st) = app.session.active() else { return StrokeMixed::default() };
