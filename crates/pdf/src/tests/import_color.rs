@@ -599,7 +599,8 @@ fn ink_spaces_past_the_scan_count_are_not_found() {
 #[test]
 fn one_ink_images_past_the_pixel_cap_are_refused() {
     use std::io::Write;
-    let side = 8193u32;
+    let side = u32::try_from(vectorcraft_doc::cmyk::MAX_CMYK_PIXELS.isqrt() + 1).unwrap();
+    assert!(u64::from(side).pow(2) > vectorcraft_doc::cmyk::MAX_CMYK_PIXELS);
     let row = (side as usize).div_ceil(8);
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
     z.write_all(&vec![0u8; row * side as usize]).unwrap();

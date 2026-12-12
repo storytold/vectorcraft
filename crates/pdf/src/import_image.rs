@@ -39,6 +39,13 @@ pub(crate) const INCOMPLETE_INDEXED: &str = "an Indexed image has an incomplete 
 /// The Decode array of a JPEG kept as it is.
 const INVERTED: [(f32, f32); 4] = [(1.0, 0.0); 4];
 
+/// Do the decoded samples of an image of `n` pixels, `components` a pixel at `bpc` bits, fit in
+/// [`vectorcraft_doc::MAX_RASTER_ALLOC`]? Checked before the samples are decoded.
+fn samples_fit(n: u64, components: usize, bpc: u8) -> bool {
+    let per_pixel = components as u64 * u64::from(bpc).div_ceil(8);
+    n.checked_mul(per_pixel).is_some_and(|bytes| bytes <= vectorcraft_doc::MAX_RASTER_ALLOC)
+}
+
 /// `key`, or its inline-image abbreviation `short` when `d` doesn't have it.
 fn key<'k>(d: &Dict<'_>, key: &'k [u8], short: &'k [u8]) -> &'k [u8] {
     if d.contains_key(key) { key } else { short }
@@ -402,7 +409,7 @@ pub(crate) fn cmyk(
         return Err(UNREAD);
     }
     let n = width as u64 * height as u64;
-    if n == 0 || n > MAX_CMYK_PIXELS {
+    if n == 0 || n > MAX_CMYK_PIXELS || !samples_fit(n, 4, bpc) {
         return Err(UNREAD);
     }
     let size = usize::from(bpc / 8);
@@ -469,10 +476,10 @@ fn process_devicen(st: &Stream<'_>, width: u32, height: u32) -> Result<Option<Im
         return Err(UNREAD);
     }
     let n = u64::from(width) * u64::from(height);
-    if n == 0 || n > MAX_CMYK_PIXELS {
+    let comps = plates.len();
+    if n == 0 || n > MAX_CMYK_PIXELS || !samples_fit(n, comps, bpc) {
         return Err(UNREAD);
     }
-    let comps = plates.len();
     let ranges: Vec<(f32, f32)> = match d.get::<Array<'_>>(key(d, b"Decode", b"D")).map(|a| a.iter::<f32>().collect::<Vec<_>>()) {
         Some(v) if v.len() == 2 * comps && v.iter().all(|x| x.is_finite()) => v.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect(),
         _ => vec![(0.0, 1.0); comps],
@@ -576,7 +583,20 @@ pub(crate) fn has_mask(st: &Stream<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::neutral_levels;
+    use super::{neutral_levels, samples_fit};
+    use vectorcraft_doc::MAX_RASTER_ALLOC;
+    use vectorcraft_doc::cmyk::MAX_CMYK_PIXELS;
+
+    /// Every 8-bit CMYK image within the CMYK pixel limit is decoded; 16-bit samples and DeviceN
+    /// colorants past the allocation allowance are not.
+    #[test]
+    fn samples_past_the_allocation_allowance_are_not_decoded() {
+        assert!(samples_fit(MAX_CMYK_PIXELS, 4, 8));
+        assert!(!samples_fit(MAX_CMYK_PIXELS, 4, 16), "16-bit samples take twice as much");
+        assert!(samples_fit(MAX_RASTER_ALLOC / 64, 32, 16), "32 colorants of 2 bytes");
+        assert!(!samples_fit(MAX_RASTER_ALLOC / 64 + 1, 32, 16));
+        assert!(!samples_fit(u64::MAX, 4, 8), "an overflowing size");
+    }
 
     #[test]
     fn neutral_levels_take_gray_pixels_only() {
