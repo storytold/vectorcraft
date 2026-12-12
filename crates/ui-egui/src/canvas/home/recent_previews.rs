@@ -91,8 +91,8 @@ impl RecentPreviews {
     }
 
     fn retry_waiting_probes(&self, now: Instant) {
-        let counts = self.probes.counts();
-        if counts.queued == 0 || counts.running != 0 {
+        // A cancelled probe may finish without waking Home, even with work still waiting.
+        if self.probes.counts().queued == 0 {
             self.probe_retry_at.set(None);
             return;
         }

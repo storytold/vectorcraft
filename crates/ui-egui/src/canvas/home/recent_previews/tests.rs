@@ -146,13 +146,14 @@ fn home_retries_refused_recent_file_probe_without_duplicating_work() {
     use std::sync::mpsc;
 
     #[derive(Default)]
-    struct RefuseFirstStart {
+    struct RefuseStarts {
         attempts: AtomicUsize,
         accepted: ManualJobs,
     }
-    impl Jobs for RefuseFirstStart {
+    impl Jobs for RefuseStarts {
         fn spawn(&self, name: &str, job: Box<dyn FnOnce() + Send>) {
-            if self.attempts.fetch_add(1, Ordering::Relaxed) != 0 {
+            // Refuse the first request, the second path's lane, and the cancelled lane's continuation.
+            if !matches!(self.attempts.fetch_add(1, Ordering::Relaxed), 0 | 2 | 3) {
                 self.accepted.spawn(name, job);
             }
         }
@@ -161,10 +162,14 @@ fn home_retries_refused_recent_file_probe_without_duplicating_work() {
     let dir = TempDir::new("home-refused-recent-probe");
     let path = dir.join("art.vectorcraft");
     let key = ThumbKey::Recent(path.clone());
-    let recent = [RecentFile::new(path.clone(), "Art")];
+    let other_path = dir.join("other.vectorcraft");
+    let other_key = ThumbKey::Recent(other_path.clone());
+    let recent = [RecentFile::new(path.clone(), "Art"), RecentFile::new(other_path.clone(), "Other")];
+    let only_other = &recent[1..];
     write_document(&path, Some(([220, 30, 20, 255], 2)));
+    write_document(&other_path, Some(([40, 60, 210, 255], 2)));
     let ctx = egui::Context::default();
-    let jobs = Arc::new(RefuseFirstStart::default());
+    let jobs = Arc::new(RefuseStarts::default());
     let mut source = RecentPreviews::with_jobs(&ctx, jobs.clone());
     let repaints = Arc::new(Mutex::new(Vec::new()));
     let observed = repaints.clone();
@@ -216,14 +221,41 @@ fn home_retries_refused_recent_file_probe_without_duplicating_work() {
     assert_eq!(jobs.attempts.load(Ordering::Relaxed), 2, "a running probe needs no second lane");
     assert!(repaints.lock().unwrap().is_empty(), "a running probe will wake Home when it finishes");
 
+    let other_calls = Arc::new(AtomicUsize::new(0));
+    let counter = other_calls.clone();
+    let other_before = source.revision_with(&other_key, in_flight, move |path| {
+        counter.fetch_add(1, Ordering::Relaxed);
+        FileStamp::at(path)
+    });
+    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 3);
+    assert_eq!(jobs.accepted.waiting(), 0);
+    assert_eq!(*repaints.lock().unwrap(), [PROBE_RETRY], "queued work still needs a timer during a running probe");
+
+    // Remove the running path while the second probe waits. A cancelled result cannot wake Home.
+    let cancel_at = in_flight + PROBE_RETRY;
+    source.collect(only_other, cancel_at);
+    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 3, "the running lane still owns the work");
+    assert_eq!(repaints.lock().unwrap().last(), Some(&PROBE_RETRY));
+    repaints.lock().unwrap().clear();
     finish.send(()).unwrap();
     assert_eq!(worker.join().unwrap(), 1);
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 4, "the continuation was refused");
+    assert!(repaints.lock().unwrap().is_empty(), "cancelled work did not wake Home");
+
+    let retry_at = cancel_at + PROBE_RETRY;
+    source.collect(only_other, retry_at);
+    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 5);
+    assert_eq!(jobs.accepted.waiting(), 1);
+    assert_eq!(other_calls.load(Ordering::Relaxed), 0, "retrying must stay off the UI thread");
+    assert_eq!(jobs.accepted.run_all(), 1);
+    assert_eq!(other_calls.load(Ordering::Relaxed), 1);
     repaints.lock().unwrap().clear();
-    source.collect(&recent, in_flight);
-    source.collect(&recent, in_flight + PROBE_RETRY);
+    source.collect(only_other, retry_at);
+    source.collect(only_other, retry_at + PROBE_RETRY);
     assert!(repaints.lock().unwrap().iter().all(Duration::is_zero), "finished work must not keep a retry active");
-    assert_ne!(source.revision_with(&key, in_flight, FileStamp::at), before);
-    assert!(matches!(source.render(&key, &request), ThumbRender::Later(_)));
-    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 2, "collecting the result needs no more starts");
+    assert!(matches!(source.render(&key, &request), ThumbRender::Blank), "cancelled work must not restore the removed entry");
+    assert_ne!(source.revision_with(&other_key, retry_at, FileStamp::at), other_before);
+    assert!(matches!(source.render(&other_key, &request), ThumbRender::Later(_)));
+    assert_eq!(jobs.attempts.load(Ordering::Relaxed), 5, "collecting the result needs no more starts");
 }
