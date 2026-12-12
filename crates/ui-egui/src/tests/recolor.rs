@@ -1541,6 +1541,31 @@ fn pick_from_swatches_shows_the_limit_to_library_library() {
     assert!(has(&r, "Lib Teal") && has(&r, "Lib Plum"), "the swatches are the Limit to Library library's");
 }
 
+/// A library with more swatches than one row of the picker holds wraps them into rows inside the
+/// picker, and its last swatch can be picked.
+#[test]
+fn a_long_library_wraps_inside_the_picker_and_its_last_swatch_picks() {
+    const COUNT: usize = 120;
+    let mut app = app();
+    art(&mut app, &["#ff0000", "#0000ff"]);
+    let swatches: Vec<Value> =
+        (0..COUNT).map(|i| json!({"name": format!("Lib {i}"), "color": format!("#{:02x}{:02x}80", 2 * i, 255 - 2 * i)})).collect();
+    let lib = library_of(&mut app, &swatches);
+    let mut r = assign(app, json!({"library": lib}));
+    let at = rect(&r, "New 1").center();
+    right_click(&mut r, at);
+    tap(&mut r, "Pick from Swatches");
+    let (first, last) = (rect(&r, "Lib 0"), rect(&r, &format!("Lib {}", COUNT - 1)));
+    let dialog = r.dialog_rect("Color Picker").expect("one Color Picker dialog is open");
+    let models = rect(&r, "Color Models");
+    assert!(dialog.expand(0.5).contains_rect(models), "the Color Models button {models:?} lies inside the picker {dialog:?}");
+    assert!(dialog.expand(0.5).contains_rect(last), "the last swatch {last:?} lies inside the picker {dialog:?}");
+    assert!(last.top() > first.bottom(), "the swatches wrap into more than one row");
+    tap(&mut r, &format!("Lib {}", COUNT - 1));
+    let picked = r.host(|host, _| host.get::<ColorPickerDialog>().and_then(|p| p.picked_swatch())).flatten();
+    assert_eq!(picked.map(|s| s.index), Some(COUNT - 1), "a click on the last swatch picks it");
+}
+
 /// Each paint under `v`: where it is (`stop` for a gradient stop, `stroke`, `type` for the
 /// characters of a text object, else `fill`), its color, the swatch it is linked to and its tint.
 fn picked_paints(v: &Value, at: &str, out: &mut Vec<(String, Color, Option<String>, f64)>) {

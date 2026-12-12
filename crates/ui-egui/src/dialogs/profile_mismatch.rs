@@ -52,6 +52,8 @@ pub(crate) struct PendingOpen {
     /// The question the dialog asked ([`question_key`]); `Null` before one was asked. An answer the
     /// file refuses while the question is unchanged is a failure, not a new question.
     asked: Value,
+    /// Runs only after installation succeeds, including after a queued question or remaining read.
+    then: Option<crate::opening::Then>,
 }
 
 /// A paste or drop that waits for the answer to its Paste Profile Mismatch question.
@@ -89,7 +91,19 @@ const PASTE_CHOICES: [(&str, &str); 2] = [("preserveNumbers", "Preserve the colo
 /// goes on the recent files ([`crate::io::opened`]). `background`: the file was read off the UI
 /// thread, and the rest of its read after an answer is done there too.
 pub fn open_or_ask(app: &mut VectorcraftApp, file: ReadFile, path: Option<String>, background: bool) -> Result<Value, String> {
-    ask_or_open(app, PendingOpen { file, path, scope: ScopeHandle::capture(), background, asked: Value::Null })
+    open_or_ask_then(app, file, path, background, None)
+}
+
+/// [`open_or_ask`] with a completion that follows the file through queued questions and remaining
+/// reads, running only after installation succeeds. Cancellation or failure drops the completion.
+pub(crate) fn open_or_ask_then(
+    app: &mut VectorcraftApp,
+    file: ReadFile,
+    path: Option<String>,
+    background: bool,
+    then: Option<crate::opening::Then>,
+) -> Result<Value, String> {
+    ask_or_open(app, PendingOpen { file, path, scope: ScopeHandle::capture(), background, asked: Value::Null, then })
 }
 
 /// [`open_or_ask`] for a file that has its scope already. While another dialog is open (a paste
@@ -158,6 +172,12 @@ pub(crate) fn ask_next(app: &mut VectorcraftApp) {
             crate::io::report_open_error(app, &name, &e);
         }
     }
+}
+
+/// Whether a file read from a path that `same` matches waits for its profile question, the one the
+/// dialog asks or one queued behind it.
+pub(crate) fn waits_for(app: &VectorcraftApp, same: impl Fn(&str) -> bool) -> bool {
+    app.pending_profile_open.iter().chain(&app.queued_profile_opens).any(|p| p.path.as_deref().is_some_and(&same))
 }
 
 /// The `profileChoice` the dialog's answer gives.
@@ -231,15 +251,18 @@ fn open_pending(app: &mut VectorcraftApp, pending: PendingOpen, scope: ScopeHand
 /// of its read left ([`ReadFile::read_left`]) does that part on a job of its own
 /// ([`crate::opening::finish_answered`]) → `{background: true, status}`.
 fn open_now(app: &mut VectorcraftApp, pending: PendingOpen, scope: ScopeHandle) -> Result<Value, String> {
-    let PendingOpen { file, path, background, .. } = pending;
+    let PendingOpen { file, path, background, then, .. } = pending;
     if let Some(p) = path.as_deref().filter(|_| background && file.read_left() && crate::opening::available()) {
-        return Ok(crate::opening::finish_answered(app, p, file, scope));
+        return Ok(crate::opening::finish_answered(app, p, file, scope, then));
     }
     scope.run(|| {
         let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;
         crate::io::opened(app, &r);
         if let Some(p) = &path {
             crate::io::note_recent(app, p);
+        }
+        if let Some(then) = then {
+            then(app);
         }
         Ok(r)
     })
