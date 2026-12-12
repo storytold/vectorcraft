@@ -130,12 +130,131 @@ pub fn graph_cell_text(s: &str) -> String {
     s.chars().map(|c| if matches!(c, '\t' | '\r' | '\n') { ' ' } else { c }).take(SHEET_CELL).collect()
 }
 
-/// Text from a file or the clipboard as graph data sheet cells: tab-separated when any line holds
-/// a tab, else comma-separated (decided once, so a label with a comma in a tab-separated file
-/// stays whole), at most a graph's rows and columns.
+/// Text from a file or the clipboard as graph data sheet cells, at most a graph's rows and columns:
+/// tab-separated when a tab is outside quoted cells in both delimiter readings ([`has_unquoted_tab`]),
+/// else comma-separated (decided once, so a label with a comma in a tab-separated file stays whole). A
+/// cell that starts with a straight quote runs to the quote that closes it, separators and line
+/// breaks included, and `""` in it is one quote; the sheet shows the text inside the quotes, and a
+/// number in quotes, or text that is itself in quotes, keeps a pair of quotes, so it stays that
+/// label. Other cells are trimmed, and quotes inside them are kept.
 pub fn graph_grid_from_text(text: &str) -> Vec<Vec<String>> {
-    let sep = if text.contains('\t') { '\t' } else { ',' };
-    text.lines().take(SHEET_ROWS).map(|l| l.trim_end_matches('\r').split(sep).take(SHEET_COLS).map(|c| graph_cell_text(c.trim())).collect()).collect()
+    let sep = if has_unquoted_tab(text) { '\t' } else { ',' };
+    sheet_records(text, sep)
+        .into_iter()
+        .map(|r| {
+            r.into_iter()
+                .take(SHEET_COLS)
+                .map(|(t, quoted)| {
+                    let text = graph_cell_text(if quoted { &t } else { t.trim() });
+                    let trimmed = text.trim();
+                    // Test the final cell text: truncation can make it numeric or leave a pair of
+                    // quotes that the sheet would otherwise strip from the label.
+                    if quoted && (trimmed.parse::<f64>().is_ok() || (trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"'))) {
+                        let inner: String = text.chars().take(SHEET_CELL - 2).collect();
+                        format!("\"{inner}\"")
+                    } else {
+                        text
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Checks whether `text` contains a tab outside quoted cells ([`sheet_records`]) in both the
+/// tab-separated and comma-separated readings. In the comma-separated reading, a quoted cell
+/// hides a tab only if a straight double quote appears after that tab.
+fn has_unquoted_tab(text: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Cell {
+        Start,
+        Unquoted,
+        Quoted,
+        AfterQuote,
+    }
+
+    impl Cell {
+        fn read(&mut self, byte: u8, sep: u8) {
+            *self = match (*self, byte) {
+                (Self::Quoted, b'"') => Self::AfterQuote,
+                (Self::Quoted, _) | (Self::Start | Self::AfterQuote, b'"') => Self::Quoted,
+                (_, b'\n') => Self::Start,
+                (_, byte) if byte == sep => Self::Start,
+                (Self::Start, b' ') => Self::Start,
+                _ => Self::Unquoted,
+            };
+        }
+    }
+
+    let last_quote = text.rfind('"');
+    let (mut tsv, mut csv) = (Cell::Start, Cell::Start);
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\t' && !matches!(tsv, Cell::Quoted) && !(matches!(csv, Cell::Quoted) && last_quote.is_some_and(|quote| quote > index)) {
+            return true;
+        }
+        tsv.read(byte, b'\t');
+        csv.read(byte, b',');
+    }
+    false
+}
+
+/// The first [`SHEET_ROWS`] records of `text` and their first [`SHEET_COLS`] cells, split at `sep` and at line breaks
+/// outside quoted cells, each cell's text with whether it was quoted. A cell is quoted when its
+/// first character other than spaces is a straight quote: it runs to the quote that closes it
+/// (`""` in it is one quote), and text after that quote up to the next separator is added to it.
+/// Other quotes are ordinary characters. Only the carriage return of an unquoted CRLF record
+/// boundary is left out; interior carriage returns reach cell normalization. A last line break
+/// ends the last record.
+fn sheet_records(text: &str, sep: char) -> Vec<Vec<(String, bool)>> {
+    // A record keeps its first `SHEET_COLS` cells; the text of the others is read past.
+    fn end_cell(row: &mut Vec<(String, bool)>, field: &mut String, quoted: &mut bool, only_spaces: &mut bool) {
+        *only_spaces = true;
+        let cell = (std::mem::take(field), std::mem::take(quoted));
+        if row.len() < SHEET_COLS {
+            row.push(cell);
+        }
+    }
+    let mut records = vec![];
+    let (mut row, mut field, mut quoted, mut inside) = (vec![], String::new(), false, false);
+    let mut only_spaces = true;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if inside {
+            match ch {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
+                }
+                '"' => inside = false,
+                c => field.push(c),
+            }
+            continue;
+        }
+        match ch {
+            '"' if !quoted && only_spaces => {
+                field.clear();
+                (quoted, inside) = (true, true);
+            }
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' => {
+                end_cell(&mut row, &mut field, &mut quoted, &mut only_spaces);
+                records.push(std::mem::take(&mut row));
+                if records.len() == SHEET_ROWS {
+                    return records;
+                }
+            }
+            c if c == sep => end_cell(&mut row, &mut field, &mut quoted, &mut only_spaces),
+            c => {
+                only_spaces &= c == ' ';
+                field.push(c);
+            }
+        }
+    }
+    if !field.is_empty() || quoted || !row.is_empty() {
+        end_cell(&mut row, &mut field, &mut quoted, &mut only_spaces);
+        records.push(row);
+    }
+    records
 }
 
 /// A graph data sheet as `graph.setData` takes it: the first row holds the series labels, the

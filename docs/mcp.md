@@ -6849,7 +6849,12 @@ already walks Image Trace. Short agent entry points:
   graph variable `Sales`, and a cell without a prefix defines a text variable. The cells of a `%` column are paths of
   graph data files, as the set-up page's example shows. Each file is read as the Graph Data window's Import Data reads
   one ([add graph data](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/visualize-data/add-graph-data.html)):
-  at most 1 MB; tab-separated when any line holds a tab, else comma-separated; the first row holds the series labels
+  at most 1 MB; tab-separated when any line holds a tab outside quoted cells, whether its cells are read as tab- or
+  comma-separated, else comma-separated. In the comma reading, a quote hides a tab only when another straight quote
+  follows the tab. A cell whose first character other than spaces is a straight quote runs to its closing quote,
+  commas, tabs and line breaks included, with `""` for a quote in it. A number in quotes stays a label, including
+  after the 256-character cell limit is applied; quote wrappers fit within that limit. Interior carriage returns
+  become spaces; CRLF outside quotes ends a record. The first row holds the series labels
   and the first column the category labels; UTF-16 by the rule below, else UTF-8. The data becomes the data set's
   graph value, which `dataset.select` applies as `graph.setData` applies it, so the graph gets the data that Import
   Data and Apply give it. The files are read at import. A relative path is taken from `dataset.import`'s `base`
