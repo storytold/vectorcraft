@@ -778,6 +778,65 @@ fn a_picked_symbol_object_is_measured_against_the_rest_of_its_instance() {
     assert!(hex.starts_with("#ff") && (gb[1] - 0.5).abs() < 0.01 && (gb[2] - 0.5).abs() < 0.01, "{r}");
 }
 
+/// Black type on white under a 50% white rectangle draws gray: the rectangle is not the background
+/// behind the type, and the type's color alone does not give the contrast it draws with.
+#[test]
+fn art_drawn_over_the_selection_is_an_error_where_the_background_is_read() {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let text = id(s.execute("text.create", &json!({"x": 60, "y": 70, "text": "Label", "size": 24, "color": "#000000"})).unwrap());
+    let select_text = |s: &mut Session| s.active_mut().unwrap().selection.objects = vec![text];
+    // Art above the selection away from the point read leaves the answer.
+    s.execute("shape.rectangle", &json!({"x": 150, "y": 150, "width": 20, "height": 20})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    select_text(&mut s);
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert!((ratio(&r) - 21.0).abs() < 1e-3, "{r}");
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    select_text(&mut s);
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "{e}");
+    // A given background stands for what is behind the type.
+    let given = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!((ratio(&given) - 21.0).abs() < 1e-3, "{given}");
+}
+
+/// A clipping group draws its clipping path's stroke after the art it clips, so the stroke covers
+/// a selected object inside the group where it crosses the point read.
+#[test]
+fn the_stroke_of_a_clipping_path_around_the_selection_is_drawn_over_it() {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let square = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let clip = id(s.execute("shape.rectangle", &json!({"x": 98, "y": 20, "width": 82, "height": 160})).unwrap());
+    s.execute("select.set", &json!({"ids": [square.0, clip.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let select_square = |s: &mut Session| s.active_mut().unwrap().selection.objects = vec![square];
+    // The clipping path's left edge runs through the point read, unstroked.
+    select_square(&mut s);
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert!((ratio(&r) - 21.0).abs() < 1e-3, "{r}");
+    s.execute("select.set", &json!({"ids": [clip.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+    select_square(&mut s);
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "{e}");
+}
+
+/// The object of a symbol's art drawn after the picked object covers it as art in the document
+/// does.
+#[test]
+fn art_of_the_instance_drawn_over_a_picked_object_is_an_error() {
+    let mut s = picked_symbol_part();
+    s.active_mut().unwrap().selection.symbol_part.as_mut().unwrap().path = vec![0];
+    let e = s.execute("color.contrast", &json!({"opacity": 100})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "{e}");
+}
+
 #[test]
 fn a_picked_symbol_object_is_measured_with_its_instances_stain() {
     let mut s = picked_symbol_part();
