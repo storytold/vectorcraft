@@ -539,6 +539,17 @@ impl Writer<'_> {
         }
     }
 
+    /// Note how many CMYK, Lab and spot colors [`Self::note_color`] saw written as sRGB, in one
+    /// warning; nothing when there were none.
+    pub(super) fn warn_converted_colors(&mut self) {
+        let w = match self.converted_colors.len() {
+            0 => return,
+            1 => "SVG has only RGB colors: 1 CMYK, Lab or spot color is written as sRGB".to_string(),
+            n => format!("SVG has only RGB colors: {n} CMYK, Lab or spot colors are written as sRGB"),
+        };
+        self.warn(&w);
+    }
+
     /// Note `w`, once, about an option that wasn't applied or was applied another way while the
     /// art reaches the file as it looks ([`crate::Output::setting_notes`]).
     pub(super) fn note_setting(&mut self, w: &str) {

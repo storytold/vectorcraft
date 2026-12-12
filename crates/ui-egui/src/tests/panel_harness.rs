@@ -489,6 +489,12 @@ impl Panel {
         (shapes, images)
     }
 
+    /// One frame with no input; the shapes it painted, nested shapes flattened, each with the clip it paints under.
+    pub(crate) fn clipped_shapes(&mut self) -> Vec<(Rect, egui::Shape)> {
+        self.take_input();
+        self.fixture.frame_clipped_shapes()
+    }
+
     /// The runs of text the latest frame painted, with their rects.
     pub(crate) fn texts(&self) -> Vec<(String, Rect)> {
         self.fixture.texts().iter().map(|t| (t.text.clone(), t.rect)).collect()
