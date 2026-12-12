@@ -1780,8 +1780,10 @@ fn color_below(
             || full.iter().any(|p| own(Some(p)))
             || own(scope)
             || !stack.art_above.is_empty()
-            || !stack.art_clip_strokes.is_empty());
-    let mut copy = (art_edits || !full.is_empty() || hide == Some(&Part::Rows) || !stack.clip_strokes.is_empty()).then(|| Document::clone(&st.doc));
+            || !stack.art_clip_strokes.is_empty()
+            || !stack.art_rows_above.is_empty());
+    let mut copy = (art_edits || !full.is_empty() || hide == Some(&Part::Rows) || !stack.clip_strokes.is_empty() || !stack.rows_above.is_empty())
+        .then(|| Document::clone(&st.doc));
     let mut hidden = HashSet::new();
     // The art of the picked object's instance in `copy`, as a copy of its symbol that only this
     // instance draws, so other instances of the symbol keep it.
@@ -1791,12 +1793,12 @@ fn color_below(
     };
     let lost = || "the picked object is not found".to_string();
     match (hide, picked) {
-        (None, Some((sp, _))) => art_mut(copy.as_mut(), symbol, &sp.path).ok_or_else(lost)?.visible = false,
+        (None, Some((sp, _))) => hide_art_node(copy.as_mut(), symbol, &sp.path, &mut hidden).ok_or_else(lost)?,
         (None, None) => hidden.extend(ids),
         (Some(Part::Doc(id)), _) => hidden.extend([*id]),
         // The art's root is all the instance draws.
         (Some(Part::Art(path)), Some((sp, _))) if path.is_empty() => hidden.extend([sp.instance]),
-        (Some(Part::Art(path)), _) => art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?.visible = false,
+        (Some(Part::Art(path)), _) => hide_art_node(copy.as_mut(), symbol, path, &mut hidden).ok_or_else(lost)?,
         (Some(Part::Rows), Some((sp, _))) => hide_rows(art_mut(copy.as_mut(), symbol, &sp.path).ok_or_else(lost)?, None, stroke),
         (Some(Part::Rows), None) => {
             for (id, item) in &painted {
@@ -1810,7 +1812,7 @@ fn color_below(
     // The art drawn over the selection is not behind it.
     hidden.extend(stack.above.iter().copied());
     for path in &stack.art_above {
-        art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?.visible = false;
+        hide_art_node(copy.as_mut(), symbol, path, &mut hidden).ok_or_else(lost)?;
     }
     for id in &stack.clip_strokes {
         if let Some(n) = copy.as_mut().and_then(|d| d.node_mut(*id)) {
@@ -1820,6 +1822,14 @@ fn color_below(
     for path in &stack.art_clip_strokes {
         let sp = picked.ok_or_else(lost)?.0;
         hide_art_kind(copy.as_mut().ok_or_else(lost)?, symbol, sp.instance, path, true).ok_or_else(lost)?;
+    }
+    for &(id, row) in &stack.rows_above {
+        if let Some(n) = copy.as_mut().and_then(|d| d.node_mut(id)) {
+            hide_row(n, row);
+        }
+    }
+    for (path, row) in &stack.art_rows_above {
+        hide_row(art_mut(copy.as_mut(), symbol, path).ok_or_else(lost)?, *row);
     }
     // The levels around the one read draw what is inside them as it is. An instance's override of
     // an object of its art's opacity or blend mode is dropped with it.
@@ -1915,8 +1925,7 @@ fn color_below(
 }
 
 /// The point [`color_below`] reads: the center of the selection's bounds, or of the picked object of
-/// a dynamic symbol instance, with that pick. A picked object hides only itself, and the rest of its
-/// instance stays in the sample.
+/// a dynamic symbol instance, with that pick.
 fn read_point<'a>(
     doc: &Document,
     selection: &'a vectorcraft_doc::Selection,
@@ -1938,7 +1947,8 @@ fn read_point<'a>(
 /// groups and layers around the selection, and for a picked object, the objects of its instance's art
 /// before and after it, by their paths in the art. A clipping group draws its clipping path's fill
 /// before the art it clips and the path's stroke after it, so the clipping path of a clipping group
-/// around the selection is below it, and its stroke can be above it.
+/// around the selection is below it, and its stroke can be above it. Container appearance rows
+/// are classified individually on either side of Contents, including inside a picked instance.
 struct Stack {
     below: Vec<NodeId>,
     above: Vec<NodeId>,
@@ -1947,6 +1957,10 @@ struct Stack {
     /// Clipping paths in `below` (`art_below`) whose strokes are drawn after the selection.
     clip_strokes: Vec<NodeId>,
     art_clip_strokes: Vec<Vec<u32>>,
+    rows_below: Vec<(NodeId, usize)>,
+    rows_above: Vec<(NodeId, usize)>,
+    art_rows_below: Vec<(Vec<u32>, usize)>,
+    art_rows_above: Vec<(Vec<u32>, usize)>,
 }
 
 /// Whether `n` is a group or layer that clips the art it holds with its first object.
@@ -1954,12 +1968,13 @@ fn clips(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. })
 }
 
-/// What [`Stack::walk`] lists: an object, or the stroke of a clipping path, drawn after the art its
-/// group clips.
+/// What [`Stack::walk`] lists: an object, a container appearance row, or the stroke of a clipping
+/// path, drawn after the art its group clips.
 #[derive(PartialEq)]
 enum Drawing {
     Object,
     ClipStroke,
+    Row(usize),
 }
 
 impl Stack {
@@ -1972,7 +1987,18 @@ impl Stack {
         let mut order = vec![];
         let mut seen = 0;
         Self::walk(&doc.layers, &targets, &around, &mut seen, &mut order);
-        let mut out = Stack { below: vec![], above: vec![], art_below: vec![], art_above: vec![], clip_strokes: vec![], art_clip_strokes: vec![] };
+        let mut out = Stack {
+            below: vec![],
+            above: vec![],
+            art_below: vec![],
+            art_above: vec![],
+            clip_strokes: vec![],
+            art_clip_strokes: vec![],
+            rows_below: vec![],
+            rows_above: vec![],
+            art_rows_below: vec![],
+            art_rows_above: vec![],
+        };
         for (id, before, drawing) in order {
             let after = before == seen && seen > 0;
             match (drawing, after) {
@@ -1980,6 +2006,8 @@ impl Stack {
                 (Drawing::Object, false) => out.below.push(id),
                 (Drawing::ClipStroke, true) => out.clip_strokes.push(id),
                 (Drawing::ClipStroke, false) => {}
+                (Drawing::Row(row), true) => out.rows_above.push((id, row)),
+                (Drawing::Row(row), false) => out.rows_below.push((id, row)),
             }
         }
         if let Some(sp) = picked
@@ -1988,6 +2016,10 @@ impl Stack {
             let mut n: &Node = art;
             for (k, &at) in sp.path.iter().enumerate() {
                 let Some(children) = n.children() else { break };
+                for row in 0..n.appearance.items.len() {
+                    let target = if row < n.appearance.contents_at() { &mut out.art_rows_below } else { &mut out.art_rows_above };
+                    target.push((sp.path[..k].to_vec(), row));
+                }
                 if clips(n) && at > 0 {
                     let mut path = sp.path[..k].to_vec();
                     path.push(0);
@@ -2012,14 +2044,21 @@ impl Stack {
 
     /// Lists the objects of `nodes` back to front, each with how many of `targets` are drawn before
     /// it (`seen` counts them), going into the groups and layers `around` them, and after the art a
-    /// clipping group around them clips, its clipping path's stroke.
+    /// clipping group around them clips, its clipping path's stroke. Container rows are listed
+    /// before or after the members according to Contents.
     fn walk(nodes: &[Arc<Node>], targets: &HashSet<NodeId>, around: &HashSet<NodeId>, seen: &mut usize, out: &mut Vec<(NodeId, usize, Drawing)>) {
         for n in nodes {
             if targets.contains(&n.id) {
                 *seen += 1;
             } else if around.contains(&n.id) {
                 if let Some(children) = n.children() {
+                    for row in 0..n.appearance.contents_at() {
+                        out.push((n.id, *seen, Drawing::Row(row)));
+                    }
                     Self::walk(children, targets, around, seen, out);
+                    for row in n.appearance.contents_at()..n.appearance.items.len() {
+                        out.push((n.id, *seen, Drawing::Row(row)));
+                    }
                     if clips(n)
                         && let Some(path) = children.first().filter(|c| !targets.contains(&c.id))
                     {
@@ -2102,7 +2141,13 @@ fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black:
     let ids = &st.selection.objects;
     let (center, picked) = read_point(&st.doc, &st.selection)?;
     let stack = Stack::of(&st.doc, ids, picked);
-    if stack.above.is_empty() && stack.art_above.is_empty() && stack.clip_strokes.is_empty() && stack.art_clip_strokes.is_empty() {
+    if stack.above.is_empty()
+        && stack.art_above.is_empty()
+        && stack.clip_strokes.is_empty()
+        && stack.art_clip_strokes.is_empty()
+        && stack.rows_above.is_empty()
+        && stack.art_rows_above.is_empty()
+    {
         return Ok(false);
     }
     let lost = || "the picked object is not found".to_string();
@@ -2115,14 +2160,17 @@ fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black:
         hide_kind(doc.node_mut(*id).ok_or("an object is not found")?, false);
     }
     match picked {
-        Some(sp) if !stack.art_above.is_empty() || !stack.art_clip_strokes.is_empty() => {
+        Some(sp) if !stack.art_above.is_empty() || !stack.art_clip_strokes.is_empty() || !stack.art_rows_above.is_empty() => {
             let doc = copy.get_or_insert_with(|| Document::clone(&st.doc));
             let symbol = Some(own_symbol(doc, sp.instance).ok_or_else(lost)?);
             for path in stack.art_below.iter().filter(|p| !stack.art_clip_strokes.contains(p)).chain([&sp.path]) {
-                art_mut(Some(&mut *doc), symbol, path).ok_or_else(lost)?.visible = false;
+                hide_art_node(Some(doc), symbol, path, &mut hidden).ok_or_else(lost)?;
             }
             for path in &stack.art_clip_strokes {
                 hide_art_kind(doc, symbol, sp.instance, path, false).ok_or_else(lost)?;
+            }
+            for (path, row) in &stack.art_rows_below {
+                hide_row(art_mut(Some(doc), symbol, path).ok_or_else(lost)?, *row);
             }
         }
         Some(sp) => {
@@ -2132,10 +2180,32 @@ fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black:
     }
     let h = BELOW_SIDE / 2.0;
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
+    for &(id, row) in &stack.rows_below {
+        hide_row(copy.get_or_insert_with(|| Document::clone(&st.doc)).node_mut(id).ok_or("an object is not found")?, row);
+    }
     let opts =
         vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
     let img = renderer.render_region_with(copy.as_ref().unwrap_or(&st.doc), region, BELOW_SCALE, &opts);
     Ok(img.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0))
+}
+
+/// Hide rows without changing their indices or the position of Contents.
+fn hide_row(n: &mut Node, row: usize) {
+    match n.appearance.items.get_mut(row) {
+        Some(vectorcraft_doc::AppearanceItem::Fill(f)) => f.visible = false,
+        Some(vectorcraft_doc::AppearanceItem::Stroke(s)) => s.visible = false,
+        None => {}
+    }
+}
+
+/// Exclude copied symbol art from drawing without dropping the geometry its ancestors paint.
+/// A private id keeps the exclusion from affecting other instances of the original symbol.
+fn hide_art_node(doc: Option<&mut Document>, symbol: Option<usize>, path: &[u32], hidden: &mut HashSet<NodeId>) -> Option<()> {
+    let doc = doc?;
+    let id = doc.alloc_id();
+    art_mut(Some(doc), symbol, path)?.id = id;
+    hidden.insert(id);
+    Some(())
 }
 
 /// Hides fill or stroke row `item` of `n` (else its topmost row of the kind) and every row above it.

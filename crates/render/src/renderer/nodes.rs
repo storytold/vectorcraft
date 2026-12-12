@@ -675,6 +675,7 @@ impl Renderer {
                     // a clip layer (envelopes cut distorted images into many such pieces).
                     if let ([image], None, None) = (rest, &fill, &stroke)
                         && let NodeKind::Image(im) = &image.kind
+                        && !crate::node_checks::left_out(f.opts, f.doc, image)
                         && !image.is_distorted_image()
                         && plain_image(image, im, &region.0)
                     {

@@ -803,6 +803,98 @@ fn art_drawn_over_the_selection_is_an_error_where_the_background_is_read() {
     assert!((ratio(&given) - 21.0).abs() < 1e-3, "{given}");
 }
 
+/// Container paint follows Contents even when unrelated later art forces a coverage render.
+#[test]
+fn contrast_ancestor_paint_follows_contents_in_documents() {
+    ancestor_paint_follows_contents(false, false, false);
+    ancestor_paint_follows_contents(false, true, false);
+}
+
+#[test]
+fn contrast_ancestor_paint_follows_contents_in_symbols() {
+    ancestor_paint_follows_contents(true, false, false);
+}
+
+#[test]
+fn contrast_ancestor_strokes_follow_contents() {
+    ancestor_paint_follows_contents(false, false, true);
+    ancestor_paint_follows_contents(false, true, true);
+    ancestor_paint_follows_contents(true, false, true);
+}
+
+fn ancestor_paint_follows_contents(symbol: bool, layer: bool, stroke: bool) {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let square = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let group = id(s.execute("object.group", &json!({})).unwrap());
+    if layer {
+        let node = Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(group).unwrap();
+        let children = node.children().unwrap().to_vec();
+        node.kind = vectorcraft_doc::Node::layer(group, "Painted Layer", vectorcraft_doc::LayerColor::Preset(0)).kind;
+        *node.children_mut().unwrap() = children;
+    }
+    s.execute(if stroke { "appearance.addStroke" } else { "appearance.addFill" }, &json!({"id": group.0})).unwrap();
+    let row = s.active().unwrap().doc.node(group).unwrap().appearance.items.len() - 1;
+    let mut paint = json!({"id": group.0, "index": row, "color": "#ff0000"});
+    if stroke {
+        paint["weight"] = json!(140);
+    }
+    s.execute("appearance.setItem", &paint).unwrap();
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(group).unwrap().appearance.set_contents_at(row + 1);
+    let instance = symbol.then(|| id(s.execute("symbol.new", &json!({"name": "Painted Container", "ids": [group.0], "type": "dynamic"})).unwrap()));
+    let later = id(s.execute("shape.rectangle", &json!({"x": 170, "y": 170, "width": 10, "height": 10})).unwrap());
+    s.active_mut().unwrap().selection.objects = vec![instance.unwrap_or(square)];
+    if let Some(instance) = instance {
+        s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance, path: vec![0] });
+    }
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ff0000", "below Contents stays in the background: {r}");
+    if instance.is_some() {
+        let art = &mut Arc::make_mut(&mut s.active_mut().unwrap().doc).symbols.iter_mut().find(|v| v.name == "Painted Container").unwrap().art;
+        Arc::make_mut(art).appearance.set_contents_at(0);
+    } else {
+        Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(group).unwrap().appearance.set_contents_at(0);
+    }
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "above Contents covers the selection: {e}");
+    assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok());
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).remove(later).unwrap();
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "ancestor paint alone covers the sample: {e}");
+}
+
+/// A selected framed image is absent from coverage and background reads, while a visible image
+/// above another selected object still blocks the measurement.
+#[test]
+fn contrast_clipped_images_respect_sample_exclusions() {
+    let mut s = session();
+    let pixels = craft_image_codecs::Image::from_raw(
+        20,
+        20,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        [255, 0, 0, 255].repeat(400),
+    )
+    .unwrap();
+    let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    let placed =
+        s.execute("file.place", &json!({"name": "square.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [100, 100]})).unwrap();
+    let image = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let clip = s.execute("shape.rectangle", &json!({"x": 90, "y": 90, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [image.0, clip]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.active_mut().unwrap().selection.objects = vec![image];
+    let r = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap();
+    assert_eq!(r["against"], "#ffffff", "the selected image is hidden: {r}");
+    let square = s.execute("shape.rectangle", &json!({"x": 95, "y": 95, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.active_mut().unwrap().selection.objects = vec![vectorcraft_doc::NodeId(square)];
+    let e = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "the visible image still covers the sample: {e}");
+    assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
+}
+
 /// A clipping group draws its clipping path's stroke after the art it clips, so the stroke covers
 /// a selected object inside the group where it crosses the point read.
 #[test]
