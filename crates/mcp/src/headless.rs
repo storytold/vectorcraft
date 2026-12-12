@@ -433,7 +433,7 @@ impl Headless {
                 };
                 self.exec(&id, &params)
             }
-            "engine.commands" => Ok(self.commands()),
+            "engine.commands" => Ok(vectorcraft_engine::cmd::filter_command_catalog(self.commands(), p)),
             "document.inspect" => self.exec("document.inspect", p),
             "document.node" => self.exec("document.node", p),
             "document.json" => self.exec("document.json", &json!({})),
