@@ -471,6 +471,8 @@ fn automated_bevel_null_clears_the_choice_and_companions() {
             h.set("bevel", json!("step"));
             h.set("bevel", Value::Null);
             assert!(h.fields().get("bevel").is_none(), "null removes the choice on {effect}/{page}");
+            // Companion fields belong to the Object page; the choice above is also settable off-page.
+            h.set("__page", json!("object"));
             h.set("bevelName", json!("Draft"));
             h.set("bevelProfile", json!([[0, 0], [1, 1]]));
             assert_eq!(h.json("bevelName"), json!("Draft"));
@@ -492,13 +494,17 @@ fn automated_bevel_null_clears_the_choice_and_companions() {
 #[test]
 fn automated_bevel_objects_reach_engine_validation() {
     let dir = vectorcraft_testkit::TempDir::new("dialog-bevel-objects");
+    let path = dir.join(vectorcraft_engine::cmd::bevels::FILE_NAME);
+    let bevels = vectorcraft_engine::cmd::bevels::starter();
+    std::fs::write(&path, vectorcraft_format::save_file(&bevels)).unwrap();
     for effect in [EXTRUDE, CLASSIC_EXTRUDE] {
         for page in ["object", "rotation"] {
             let mut app = app_with(SQUARE);
-            app.session.attach_bevels_file(dir.join("Bevels.vectorcraft").to_string_lossy().into_owned());
-            app.run("threeD.bevels.edit", json!({})).unwrap();
-            app.run("document.activate", json!({"index": 0})).unwrap();
+            // Load the fixture without opening a second document in the dialog's window.
+            app.session.attach_bevels_file(path.to_string_lossy().into_owned());
+            assert!(app.session.bevels.get("Example Bevel").is_some());
             let mut h = opened(app, json!({"effect": effect, "item": null}));
+            h.set("preview", json!(true));
             let before = source(&h);
             h.set("__page", json!(page));
             for bad in [json!({"custom": 3}), json!({"custom": "Missing"})] {
@@ -509,11 +515,42 @@ fn automated_bevel_objects_reach_engine_validation() {
                 assert_eq!(doc(&h), before, "a refused draft leaves the drawing unchanged");
             }
             h.set("bevel", json!({"custom": "Example Bevel"}));
+            let object = h.app().session.active().unwrap().selection.objects[0];
+            let status = h.app().ui.status.clone();
+            assert!(
+                !doc(&h).node(object).unwrap().appearance.effects.is_empty(),
+                "a valid bevel previews on {effect}/{page}: {status}; draft: {:?}",
+                h.fields(),
+            );
             assert_eq!(stored(&h, effect)["bevel"], json!("custom"));
             assert_eq!(stored(&h, effect)["bevelName"], json!("Example Bevel"));
             h.ok();
             assert!(h.app().three_d_dialog.is_none(), "a valid named bevel applies after refusal");
             assert_eq!(stored(&h, effect)["bevel"], json!("custom"));
+            assert_eq!(stored(&h, effect)["bevelName"], json!("Example Bevel"));
+        }
+    }
+}
+
+#[test]
+fn classic_cap_values_apply_from_every_hidden_page_after_a_refused_edit() {
+    use craft::ui::dialog::StackDialog as _;
+
+    for effect in [CLASSIC_EXTRUDE, CLASSIC_REVOLVE] {
+        for page in ["rotation", "lighting", "mapArt"] {
+            for cap in [true, false] {
+                let mut h = drawn(SQUARE, effect);
+                let before = h.fields();
+                let ctx = h.fixture.ctx().clone();
+                let refused = super::super::three_d::with_fields(&mut h.app(), |d| d.set_json_field(&ctx, "cap", json!("invalid")));
+                assert!(refused.unwrap().is_err(), "an invalid cap choice is refused");
+                assert_eq!(h.fields(), before, "refusal preserves the draft");
+                h.set("cap", json!(cap.to_string()));
+                h.set("__page", json!(page));
+                h.ok();
+                assert!(h.app().three_d_dialog.is_none(), "{effect}/{page} applies cap {cap}");
+                assert_eq!(stored(&h, effect)["cap"], json!(cap));
+            }
         }
     }
 }

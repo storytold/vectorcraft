@@ -163,7 +163,14 @@ impl Session {
 
     /// The command, its params and the effect's params for the dialog's values.
     fn request(&self, fields: &DialogFields) -> (&'static str, Value, Map<String, Value>) {
-        let rows = revolve::params(&read(&self.data), fields, Place::Dialog);
+        // Hidden radio rows still supply their JSON types, such as Classic's boolean Cap.
+        let data = read(&self.data);
+        let mut rows = Vec::new();
+        for (page, _) in revolve::pages(&self.effect, Place::Dialog) {
+            let mut shown = fields.clone();
+            shown.set("__page", page.to_string());
+            rows.extend(revolve::params(&data, &shown, Place::Dialog));
+        }
         let mut params = json_of(&rows, fields);
         for key in super::three_d_classic::MAP_ROWS {
             params.remove(key);
