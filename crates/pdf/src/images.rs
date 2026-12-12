@@ -253,8 +253,8 @@ pub(crate) fn max_embed_pixels() -> u64 {
     max
 }
 
-/// The largest proportional size within the pixel limit, with at least one pixel per side
-/// and no side longer than JPEG can store.
+/// Proportional dimensions within the pixel limit. Images already within it keep their size;
+/// fitted sides have at least one pixel and do not exceed JPEG's side limit.
 pub(crate) fn fit_size((w, h): (u32, u32), max: u64) -> (u32, u32) {
     let pixels = u64::from(w) * u64::from(h);
     if pixels <= max {
@@ -499,14 +499,14 @@ pub(crate) struct Recoded {
     pub image: Option<Image>,
     /// Set when the image isn't compressed as asked.
     pub warning: Option<&'static str>,
-    /// A conversion fallback note when the source profile cannot be read.
+    /// A conversion fallback note when the source profile cannot be read or used.
     pub note: Option<&'static str>,
     /// Set when the colors were to be converted but the image couldn't be decoded within the
     /// budget or written with them: the source image, kept as it is, would be in its own colors.
     /// [`Self::budget_refused`] takes precedence in the export's warnings.
     pub unconverted: bool,
-    /// The source size (pixels) when the memory budget ([`MAX_RECODE_BYTES`]) refused the image
-    /// before it was decoded, or its JPEG data ran out of room in it.
+    /// The source size (pixels) when the memory budget ([`MAX_RECODE_BYTES`]) or a decoder's
+    /// allocation limit refused the image, or its compressed JPEG data ran out of room.
     pub budget_refused: Option<(u32, u32)>,
     /// The source size (pixels) when it is more than are written ([`MAX_EMBED_PIXELS`]).
     pub oversize: Option<(u32, u32)>,
@@ -587,8 +587,8 @@ fn source_profile(icc: Option<&[u8]>, space: [u8; 4]) -> Option<Option<IccProfil
     Some(IccProfile::from_bytes(None, icc).ok())
 }
 
-const UNCONVERTED: &str = "an image's ICC profile couldn't be read: the image is not converted to sRGB";
-const CONVERTED_AS_SRGB: &str = "an image's ICC profile couldn't be read: its colors are converted to the destination as sRGB";
+const UNCONVERTED: &str = "an image's ICC profile couldn't be used: the image is not converted to sRGB";
+const CONVERTED_AS_SRGB: &str = "an image's ICC profile couldn't be used: its colors are converted to the destination as sRGB";
 
 const UNDECODED: &str = "an image couldn't be decoded and is not converted to sRGB";
 
@@ -982,7 +982,9 @@ fn recode_header(bytes: &[u8]) -> Option<RecodeHeader> {
 /// is [`Recoded::budget_refused`]. An image that can't be decoded is kept as it is, with a
 /// warning when its pixels were to be converted to sRGB. When `convert` was to convert its
 /// colors, it is [`Recoded::unconverted`] if its header can't be read (it may be in color) or it
-/// is refused by the budget; a color image whose pixel data can't be read is not.
+/// is refused by the budget; a color image whose pixel data can't be read is not. When an
+/// oversized image's profile parses but its transform fails, the fitted source samples are
+/// written without that profile, with a conversion warning.
 pub(crate) fn recode(
     bytes: &[u8],
     size: (f64, f64),
@@ -1145,6 +1147,12 @@ pub(crate) fn recode(
                 note = Some(CONVERTED_AS_SRGB);
                 None
             }
+            None if oversize => {
+                // The conversion consumed the pixels. Reread and fit them in their own colors,
+                // as for an unreadable profile, and report the failed conversion.
+                note = Some(UNCONVERTED);
+                None
+            }
             None => return Recoded { warning: Some(UNCONVERTED), ..keep },
         };
         img = match srgb {
@@ -1188,8 +1196,8 @@ pub(crate) fn recode(
     }
     drop(codec);
     let convert = if from_profile { convert.or_else(|| then.and_then(crate::output::ColorOut::tagged_pixels)) } else { convert };
-    // Pixels that keep their colours keep the profile they are in; converted ones are in the
-    // destination's.
+    // Keep the source profile only when no profile or destination conversion was attempted.
+    // A failed profile transform also drops it, even though the source samples are retained.
     let want = if kind == Kind::Color { *b"RGB " } else { *b"GRAY" };
     let keeps = profiles == SourceProfiles::Keep && convert.is_none() && source.is_none();
     let icc = source_icc.filter(|_| keeps).filter(|icc| valid_icc(icc, want));

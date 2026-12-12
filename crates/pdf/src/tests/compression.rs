@@ -420,6 +420,56 @@ fn a_grey_image_with_clear_pixels_scaled_down_to_fit_stays_grey() {
 }
 
 #[test]
+fn a_fitted_image_survives_a_profile_transform_failure() {
+    use vectorcraft_color::cms::{DISPLAY_P3, IccProfile, Intent, SRGB, icc_bytes};
+    let gray = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([90])));
+    let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([60, 120, 200])));
+    for (pixels, mut profile) in [(gray, gray_profile(&[0x01CD])), (rgb, icc_bytes(DISPLAY_P3).unwrap().to_vec())] {
+        // A profile with no transform tags can be parsed, but cannot convert samples.
+        profile[128..132].copy_from_slice(&0u32.to_be_bytes());
+        let parsed = IccProfile::from_bytes(None, &profile).unwrap();
+        let source = if pixels.color().has_color() { vec![60.0 / 255.0, 120.0 / 255.0, 200.0 / 255.0] } else { vec![90.0 / 255.0] };
+        assert!(parsed.to_srgb_pixels(&source, &mut [0.0; 3], Intent::RelativeColorimetric).is_none());
+        let d = image_doc(tagged(&pixels, &profile, ImageFormat::Png), "image/png", (8, 8));
+        for profiles in ["none", "all"] {
+            let settings = json!({"output": {"conversion": "destination", "destination": SRGB, "profiles": profiles}});
+            let written = export_with_image_limits(&d, settings.clone(), 16, 1 << 20);
+            assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
+            let spaces = image_spaces(&written.bytes);
+            assert!(spaces.len() == 1 && spaces[0].icc.as_deref() != Some(profile.as_slice()), "{spaces:?}");
+            if profiles == "none" {
+                assert!(spaces[0].icc.is_none(), "{spaces:?}");
+            }
+            let expected: Vec<u8> = source.iter().map(|v| (v * 255.0).round() as u8).cycle().take(16 * source.len()).collect();
+            assert_eq!(image_samples(&written.bytes), [expected]);
+            assert!(written.warnings.iter().any(|w| w.contains("scaled down")));
+            assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+            assert!(written.warnings.iter().all(|w| !w.contains("missing from the picture") && !w.contains("keeps it")));
+            // At the pixel limit the existing fallback keeps the original pixels and profile policy.
+            let kept = export_with_image_limits(&d, settings.clone(), 64, 1 << 20);
+            assert_eq!(image_sizes(&kept.bytes), [(8, 8)]);
+            assert!(kept.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+            assert!(kept.warnings.iter().all(|w| !w.contains("scaled down")));
+            let refused = export_with_image_limits(&d, settings, 16, 600);
+            assert!(image_sizes(&refused.bytes).is_empty());
+            assert!(has_budget_warning(&refused, "8 × 8"));
+        }
+        let mut cut = tagged(&pixels, &profile, ImageFormat::Png);
+        let at = cut.windows(4).position(|w| w == b"IDAT").unwrap();
+        cut.truncate(at + 10);
+        let broken = export_with_image_limits(
+            &image_doc(cut, "image/png", (8, 8)),
+            json!({"output": {"conversion": "destination", "destination": SRGB}}),
+            16,
+            1 << 20,
+        );
+        assert!(image_sizes(&broken.bytes).is_empty());
+        assert!(broken.warnings.iter().any(|w| w.contains("missing from the picture")));
+        assert!(broken.warnings.iter().all(|w| !w.contains("scaled down")));
+    }
+}
+
+#[test]
 fn oversize_png_and_jpeg_are_fitted_and_images_at_the_limit_are_kept() {
     for (format, mime, filter) in [(ImageFormat::Png, "image/png", "FlateDecode"), (ImageFormat::Jpeg, "image/jpeg", "DCTDecode")] {
         let d = image_doc(rgb_image(12, format), mime, (12, 12));
@@ -456,7 +506,9 @@ fn decoded_byte_count_rejects_overflow() {
 fn budget_refusal_releases_the_source_reservation_for_the_next_image() {
     let mut d = image_doc(rgb_image(512, ImageFormat::Png), "image/png", (512, 512));
     place_image(&mut d, "small", ImageBlob::png(rgb_image(10, ImageFormat::Png)), (10, 10));
-    let report = export_with_image_limits(&d, json!({}), 64, 600 << 10);
+    // The raster fits, but its reservation leaves too little room for the PNG decoder.
+    // If that reservation leaks, the following small image cannot reserve its decoder either.
+    let report = export_with_image_limits(&d, json!({}), 64, 900 << 10);
     assert!(has_budget_warning(&report, "512 × 512"), "{:?}", report.warnings);
     assert_eq!(image_sizes(&report.bytes), [(8, 8)]);
     assert!(report.warnings.iter().any(|w| w.contains("10 × 10") && w.contains("scaled down")), "{:?}", report.warnings);
@@ -1328,7 +1380,7 @@ fn convert_to_srgb_converts_tagged_images_from_their_profile() {
     settings.compression.compress_text = false;
     let r = export_with_report(&doc(tagged(&colour(), &unread, ImageFormat::Tiff), "image/tiff"), &PdfOptions { settings, ..Default::default() })
         .unwrap();
-    assert!(r.warnings.iter().any(|w| w.contains("couldn't be read")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == "an image's ICC profile couldn't be used: the image is not converted to sRGB"), "{:?}", r.warnings);
     let spaces = image_spaces(&r.bytes);
     assert!(spaces.len() == 1 && spaces[0].icc.as_deref() == Some(unread.as_slice()), "unread profile: {spaces:?}");
     // A tagged image whose header declares more pixels than the decoding allowance is kept as it
