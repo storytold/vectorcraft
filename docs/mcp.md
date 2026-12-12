@@ -1932,7 +1932,12 @@ and Separation and DeviceN inks become spot swatches the art links to at its tin
 palette is CMYK or a DeviceN of two or more process plates opens as a CMYK TIFF of each pixel's palette entry, and one
 whose palette is a single ink (a Separation, or a DeviceN of one colorant) opens colorized by that ink at each entry's
 tint. An Indexed image that an image codec decodes (JPEG, JPEG 2000, JBIG2, CCITT) opens in RGB, and one whose
-palette or samples can't be read is left to the RGB reader with a warning. In a file with a CMYK
+palette or samples can't be read is left to the RGB reader with a warning. An incomplete Indexed color-space
+definition also gives a warning when the image cannot be drawn. Resource-named palettes are resolved in
+scope. If the same image's name resolves differently between resource scopes on one page, its draws open in RGB
+with a warning. Different pages retain their own resolved palettes.
+Indexed images on a page with image transfer functions, and those interpreted in pattern cells, soft masks, or Type 3 glyph artwork,
+open in RGB so each draw keeps its transfer function. In a file with a CMYK
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.

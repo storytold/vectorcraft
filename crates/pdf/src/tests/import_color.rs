@@ -617,6 +617,6 @@ fn one_ink_images_past_the_pixel_cap_are_refused() {
             _ => None,
         })
         .unwrap();
-    assert_eq!(crate::import_image::tint_gray(&st, side, side).map(|g| g.len()), Err(crate::import_image::UNREAD_TINTS));
-    assert_eq!(crate::import_image::tint_gray(&st, 16, 2), Ok(vec![255; 32]));
+    assert_eq!(crate::import_image::tint_gray(&st, None, side, side).map(|g| g.len()), Err(crate::import_image::UNREAD_TINTS));
+    assert_eq!(crate::import_image::tint_gray(&st, None, 16, 2), Ok(vec![255; 32]));
 }

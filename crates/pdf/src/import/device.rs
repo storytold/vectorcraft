@@ -259,23 +259,44 @@ impl<'a> Device<'a> for Builder<'_> {
                 let inline = if st.dict().obj_id().is_none() { crate::import_scan::hash128(&*st.raw_data()) } else { 0 };
                 let default_space = r.default_color_space().map(|(_, key)| key);
                 let transfer = self.scan.has_transfer_images || self.nested > 0;
-                let key =
-                    craft::pdf::interpret::CacheKey::cache_key(&r) ^ inline ^ if white { WHITE_KEY } else { 0 } ^ if intent { INTENT_KEY } else { 0 };
+                let key = crate::import_scan::image_key(st) ^ inline ^ if white { WHITE_KEY } else { 0 } ^ if intent { INTENT_KEY } else { 0 };
                 let key = default_space.map_or(key, |default| crate::import_scan::hash128(&(key, default)));
+                let original = st
+                    .dict()
+                    .get::<craft::pdf::syntax::object::Object<'_>>(b"ColorSpace")
+                    .or_else(|| st.dict().get::<craft::pdf::syntax::object::Object<'_>>(b"CS"));
+                let resolved = self.scan.image_spaces.get(&crate::import_scan::image_key(st));
+                let resolved_space = resolved.and_then(Option::as_ref).cloned();
+                let cs = resolved_space.as_ref().or(original.as_ref());
+                // Named spaces can differ between resource scopes. Ambiguous scopes are decoded
+                // by the interpreter, which has the current resources. An absent scan entry
+                // (as in nested readings) keeps the dictionary space and normal cache handling.
+                let ambiguous = matches!(resolved, Some(None));
+                let key = resolved_space
+                    .as_ref()
+                    .map_or(key, |space| crate::import_scan::hash128(&(key, craft::pdf::interpret::CacheKey::cache_key(space))));
+                if ambiguous && !white {
+                    self.warn("an image has an unresolved or conflicting resource color space; its inks could not be preserved");
+                }
+                let indexed = crate::import_image::is_indexed(cs);
+                let preserve = !ambiguous && !(transfer && indexed);
                 let (w, h) = (r.width(), r.height());
                 // Drawn before: the image is there already, so its pixels aren't converted again.
-                if !transfer && let Some(sf) = self.raster_scales.get(&key).copied().filter(|_| self.image_keys.contains_key(&key)) {
+                if !transfer
+                    && !ambiguous
+                    && let Some(sf) = self.raster_scales.get(&key).copied().filter(|_| self.image_keys.contains_key(&key))
+                {
                     let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
                     self.add_image(key, || None, xf);
                     return;
                 }
                 // CMYK images keep their samples (read once per image).
-                let known = !white && self.cmyk_keys.contains(&key);
-                let cmyk = if known || white {
+                let known = !white && preserve && self.cmyk_keys.contains(&key);
+                let cmyk = if known || white || !preserve {
                     None
                 } else {
                     let intent = self.intent_cmyk.as_deref().filter(|_| intent);
-                    crate::import_image::cmyk(st, w, h, intent).unwrap_or_else(|why| {
+                    crate::import_image::cmyk(st, cs, w, h, intent).unwrap_or_else(|why| {
                         self.warn(why);
                         None
                     })
@@ -293,11 +314,11 @@ impl<'a> Device<'a> for Builder<'_> {
                 // 100 % colorizes, as a mask painted in the ink comes in. Its mask becomes an
                 // opacity mask, as a CMYK image's does. Read once per image: the decision is kept,
                 // so one that opens in RGB stays RGB, and the gray pixels have their own key.
-                if !white {
+                if !white && preserve {
                     let found = match self.separation_paints.get(&key) {
                         Some(paint) => paint.clone().map(|p| (p, None)),
                         None => {
-                            let read = self.separation_image(st, w, h);
+                            let read = self.separation_image(st, cs, w, h);
                             self.separation_paints.insert(key, read.as_ref().map(|(p, _)| p.clone()));
                             read.map(|(p, gray)| (p, Some(gray)))
                         }
@@ -364,7 +385,8 @@ impl<'a> Device<'a> for Builder<'_> {
                     self.warn("an image could not be decoded and was skipped");
                     return;
                 };
-                let key = if transfer { crate::import_scan::hash128(&(key, &px, w, h, sf.0.to_bits(), sf.1.to_bits(), layout)) } else { key };
+                let key =
+                    if transfer || ambiguous { crate::import_scan::hash128(&(key, &px, w, h, sf.0.to_bits(), sf.1.to_bits(), layout)) } else { key };
                 self.raster_scales.insert(key, sf);
                 let xf = transform * Affine::scale_non_uniform(sf.0 as f64, sf.1 as f64);
                 self.add_image(key, || samples_png(px, w, h, layout).map(|png| (ImageBlob::new("image/png", png), w, h)), xf);

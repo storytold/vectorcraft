@@ -13,8 +13,10 @@
 //! Separation, or a DeviceN of one colorant) keeps it: its tints are read as a grayscale image
 //! ([`tint_gray`]) that the ink colorizes. An Indexed image whose base is one of these spaces
 //! keeps its inks the same way, each pixel taking its palette entry ([`indexed_cmyk`],
-//! [`tint_gray`]). A gray or RGB JPEG is kept as it is ([`plain_jpeg`]), an ICC-based one
-//! carrying its color space's profile, and its mask, if any, becomes its opacity mask. A decoded
+//! [`tint_gray`]). Named palettes are resolved in resource scope; Indexed draws with transfer
+//! functions, nested interpretations or conflicting scopes use the interpreter instead. A gray or
+//! RGB JPEG is kept as it is ([`plain_jpeg`]), an ICC-based one carrying its color space's profile,
+//! and its mask, if any, becomes its opacity mask. A decoded
 //! DeviceGray image ([`device_gray`]) is read by the interpreter and kept as a grayscale image
 //! while its levels stay neutral ([`neutral_levels`]). Every other image is read as RGB by the
 //! interpreter.
@@ -30,6 +32,9 @@ use crate::import_color::ink_names;
 
 /// A CMYK image read as RGB: why.
 pub(crate) const UNREAD: &str = "CMYK images whose samples couldn't be read in CMYK were imported in RGB";
+
+/// An incomplete Indexed color space may be discarded before the image callback is reached.
+pub(crate) const INCOMPLETE_INDEXED: &str = "an Indexed image has an incomplete color space";
 
 /// The Decode array of a JPEG kept as it is.
 const INVERTED: [(f32, f32); 4] = [(1.0, 0.0); 4];
@@ -73,12 +78,23 @@ struct IndexedSpace<'a> {
     lookup: Option<Object<'a>>,
 }
 
+/// An image's resource color-space name, excluding built-in spaces as the interpreter does.
+pub(crate) fn resource_name<'a>(st: &Stream<'a>) -> Option<Name<'a>> {
+    st.dict()
+        .get::<Name<'a>>(key(st.dict(), b"ColorSpace", b"CS"))
+        .filter(|n| !matches!(n.as_ref(), b"DeviceCMYK" | b"CMYK" | b"DeviceRGB" | b"RGB" | b"DeviceGray" | b"G" | b"Pattern" | b"CalCMYK"))
+}
+
+/// Whether the resolved color space is Indexed, including its inline abbreviation.
+pub(crate) fn is_indexed(cs: Option<&Object<'_>>) -> bool {
+    matches!(cs, Some(Object::Array(a)) if a.flex_iter().next::<Name<'_>>().is_some_and(|n| matches!(n.as_ref(), b"Indexed" | b"I")))
+}
+
 /// The image's color space when it is Indexed. `None` for any other space, for an Indexed space
-/// without a base, or with a numeric `hival` and no lookup table, and for an Indexed image that an
+/// without a base or with numeric `hival` and no lookup table, and for an Indexed image that an
 /// image codec decodes (JPEG, JPEG 2000, JBIG2, CCITT): the interpreter reads it.
-fn indexed_space<'a>(st: &Stream<'a>) -> Option<IndexedSpace<'a>> {
-    let d = st.dict();
-    let a = d.get::<Array<'a>>(key(d, b"ColorSpace", b"CS"))?;
+fn indexed_space<'a>(st: &Stream<'_>, cs: Option<&Object<'a>>) -> Option<IndexedSpace<'a>> {
+    let Object::Array(a) = cs? else { return None };
     let mut it = a.flex_iter();
     if !matches!(it.next::<Name<'_>>()?.as_ref(), b"Indexed" | b"I") {
         return None;
@@ -172,8 +188,8 @@ fn sample(line: &[u8], x: usize, bits: usize) -> u32 {
 /// keeps its profile, as a CMYK image does (a DeviceCMYK one takes `intent`). `Ok(None)` for any
 /// other image, an image codec's included ([`indexed_space`]); `Err` (a warning) when its palette
 /// or samples can't be read. Either way the interpreter then reads the image.
-fn indexed_cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8]>) -> Result<Option<ImageBlob>, &'static str> {
-    let Some(space) = indexed_space(st) else { return Ok(None) };
+fn indexed_cmyk(st: &Stream<'_>, cs: Option<&Object<'_>>, width: u32, height: u32, intent: Option<&[u8]>) -> Result<Option<ImageBlob>, &'static str> {
+    let Some(space) = indexed_space(st, cs) else { return Ok(None) };
     let cmyk = cmyk_base(&space.base);
     let plates = match (&cmyk, &space.base) {
         (None, Object::Array(a)) => match process_plates(a) {
@@ -343,11 +359,18 @@ fn decode_ranges(d: &Dict<'_>) -> [(f32, f32); 4] {
 
 /// The image `st` (`width` × `height` pixels) in CMYK: `Ok(None)` when it isn't a CMYK image,
 /// `Err` (a warning) when it is one that is read as RGB. `intent` is the file's PDF/X output intent
-/// profile of CMYK ([`output_intent_cmyk`]), which a DeviceCMYK image is tagged with.
-pub(crate) fn cmyk(st: &Stream<'_>, width: u32, height: u32, intent: Option<&[u8]>) -> Result<Option<ImageBlob>, &'static str> {
+/// profile of CMYK ([`output_intent_cmyk`]), which a DeviceCMYK image is tagged with. `cs` is
+/// the resource-resolved color space used for Indexed palettes.
+pub(crate) fn cmyk(
+    st: &Stream<'_>,
+    cs: Option<&Object<'_>>,
+    width: u32,
+    height: u32,
+    intent: Option<&[u8]>,
+) -> Result<Option<ImageBlob>, &'static str> {
     let d = st.dict();
     if !cmyk_space(d) {
-        if let Some(blob) = indexed_cmyk(st, width, height, intent)? {
+        if let Some(blob) = indexed_cmyk(st, cs, width, height, intent)? {
             return Ok(Some(blob));
         }
         return process_devicen(st, width, height);
@@ -405,9 +428,9 @@ pub(crate) const UNREAD_TINTS: &str = "images in a spot ink whose samples couldn
 /// a DeviceN of one colorant (`[/DeviceN [name] alt tint …]`), or the base of an Indexed space
 /// that is one of these ([`indexed_space`]). `None` for the ink `None`, which paints nothing
 /// (ISO 32000-1 §8.6.6.4): the interpreter draws it.
-pub(crate) fn one_ink_space<'a>(st: &Stream<'a>) -> Option<Array<'a>> {
+pub(crate) fn one_ink_space<'a>(st: &Stream<'a>, cs: Option<&Object<'a>>) -> Option<Array<'a>> {
     let d = st.dict();
-    let a = match indexed_space(st) {
+    let a = match indexed_space(st, cs) {
         Some(IndexedSpace { base: Object::Array(base), .. }) => base,
         Some(_) => return None,
         None => d.get::<Array<'a>>(key(d, b"ColorSpace", b"CS"))?,
@@ -495,8 +518,8 @@ fn plate_inks(tints: impl Iterator<Item = f32>, plates: &[Option<usize>]) -> [u8
 /// as a grayscale image: white where it lays no ink, black at 100 %, its Decode array applied.
 /// An Indexed image's pixels take their palette entry's tint ([`palette_indices`]). `Err` (a
 /// warning) when its palette or samples can't be read.
-pub(crate) fn tint_gray(st: &Stream<'_>, width: u32, height: u32) -> Result<Vec<u8>, &'static str> {
-    if let Some(space) = indexed_space(st) {
+pub(crate) fn tint_gray(st: &Stream<'_>, cs: Option<&Object<'_>>, width: u32, height: u32) -> Result<Vec<u8>, &'static str> {
+    if let Some(space) = indexed_space(st, cs) {
         let (hival, palette) = space.palette(1).ok_or(UNREAD_TINTS)?;
         let indices = palette_indices(st, width, height, hival).ok_or(UNREAD_TINTS)?;
         return indices.iter().map(|i| palette.get(usize::from(*i)).map(|tint| 255 - tint)).collect::<Option<_>>().ok_or(UNREAD_TINTS);
