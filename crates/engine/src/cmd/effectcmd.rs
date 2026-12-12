@@ -85,6 +85,15 @@ fn effect_specs() -> Vec<CommandSpec> {
             set_params
         ),
         cmd!(
+            "effect.rotationPreset",
+            "3D Rotation Preset",
+            [],
+            None,
+            "{index: int, preset: front|back|left|right|top|bottom|offAxisFront|offAxisBack|offAxisLeft|offAxisRight|offAxisTop|offAxisBottom|isometricLeft|isometricRight|isometricTop|isometricBottom, item?: appearance item index|null (omitted: the active item, else the object's), ids?|id?: [..], target?: object|contents, aligned?: bool (as effect.setParams)} set only the X, Y and Z rotation of an applied 3D effect, including Classic. Every target must have a 3D effect at the addressed index. One undo step, none if already at this rotation → {ids}",
+            has_doc,
+            rotation_preset
+        ),
+        cmd!(
             "effect.lightingPreset",
             "3D Lighting Preset",
             [],
@@ -832,31 +841,48 @@ fn three_d_type(p: &Value, cmd: &str) -> Result<Option<&'static str>> {
     }
 }
 
+fn rotation_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "effect.rotationPreset";
+    let [x, y, z] = str_param(p, "preset")
+        .and_then(|name| effects::ROTATION_PRESETS.iter().find(|(id, _)| *id == name))
+        .map(|(_, angles)| *angles)
+        .ok_or_else(|| bad(C, format!("`preset` must be one of {}", effects::ROTATION_PRESETS.map(|(id, _)| id).join(", "))))?;
+    apply_three_d_preset(s, p, C, json!({"rotationX": x, "rotationY": y, "rotationZ": z}))
+}
+
 fn lighting_preset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "effect.lightingPreset";
     let patch = str_param(p, "preset")
         .and_then(effects::lighting_preset_params)
         .ok_or_else(|| bad(C, "preset must be standard, diffuse, topLeft or right"))?;
-    let index = index_param(p, "index", C)?;
-    let item = item_target(s, p, C)?;
-    // Validate the whole selection before changing any object. An unrelated effect or
-    // a missing index must not leave just some objects with a new lighting rig.
-    for (id, slot, index) in effect_targets(s, p, item, index, C)? {
+    apply_three_d_preset(s, p, C, patch)
+}
+
+/// Check every addressed row before applying the preset. A missing or unrelated effect must
+/// leave the entire selection unchanged. Only lighting presets exclude Classic effects.
+fn apply_three_d_preset(s: &mut Session, p: &Value, cmd: &str, patch: Value) -> Result<Value> {
+    let index = index_param(p, "index", cmd)?;
+    let item = item_target(s, p, cmd)?;
+    for (id, slot, index) in effect_targets(s, p, item, index, cmd)? {
         let n = s.doc()?.doc.node(id).ok_or(EngineError::NoNode(id))?;
         let effect = n.appearance.effects_at(slot).and_then(|fx| fx.get(index));
         if !effect.is_some_and(|e| effects::is_three_d(&e.id)) {
-            return Err(bad(C, format!("object {} needs a 3D effect at index {index}", id.0)));
+            return Err(bad(cmd, format!("object {} needs a 3D effect at index {index}", id.0)));
         }
-        // The classic 3D effects have no lighting presets; their lights are set in their own options.
-        if let Some(e) = effect.filter(|e| effects::is_classic_three_d(&e.id)) {
+        if cmd == "effect.lightingPreset"
+            && let Some(e) = effect.filter(|e| effects::is_classic_three_d(&e.id))
+        {
             let name = effects::effect_info(&e.id).map_or("This effect", |info| info.label.trim_end_matches('…'));
-            return Err(bad(C, format!("object {}: {name} at index {index} has no lighting presets; set its lights with effect.setParams", id.0)));
+            return Err(bad(cmd, format!("object {}: {name} at index {index} has no lighting presets; set its lights with effect.setParams", id.0)));
         }
     }
-    let mut options = p.clone();
-    let map = options.as_object_mut().ok_or_else(|| bad(C, "parameters must be an object"))?;
-    map.remove("preset");
-    map.insert("params".into(), patch);
+    // Replay can contain extra keys. Forward only the target, never unrelated setParams options.
+    let mut options = json!({"params": patch});
+    for key in ["index", "item", "ids", "id", "target", "aligned"] {
+        if let Some(value) = p.get(key) {
+            options[key] = value.clone();
+        }
+    }
     set_params(s, &options)
 }
 

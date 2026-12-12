@@ -448,6 +448,10 @@ rotation angles, preserving shape, perspective, material and lighting settings.
 When selected objects have different rotations, the menu shows **Custom**. Choosing a preset applies its
 rotation to all selected 3D effects.
 
+The CLI and MCP apply the same views by name with [`effect.rotationPreset`](mcp.md#3d-rotation-presets).
+For example, `{"index":0,"item":null,"preset":"front"}` returns the first object-level 3D effect
+at index 0 to a straight-on view. The command also works on the Classic effects.
+
 ## Track cube
 
 The Rotation tab of Extrude & Bevel (Classic), Revolve (Classic) and Rotate (Classic) has a track cube below the

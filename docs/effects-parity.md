@@ -176,6 +176,9 @@ VectorCraft choices; an original approximation, never compared with another appl
 
 ## 3D and Materials
 
+All seven live 3D effects also accept the panel's named rotation presets through
+[`effect.rotationPreset`](mcp.md#3d-rotation-presets) in the CLI and MCP.
+
 | Item | Ours |
 |---|---|
 | Revolve | initial: live, editable profile, rotation presets in the dialog and panel, rotation and light gizmos, default-on Cap with continuous curved rims that also closes a partial sweep's cut sides, smooth vector shading and round seam joins, overlapping faces drawn in the order of their depths where they overlap, a ring of them broken at one of its own faces, SVG/PDF output, Expand Appearance ([revolve.md](revolve.md), #846) |
