@@ -157,6 +157,7 @@ fn a_continued_stroke_leaves_the_end_the_way_it_goes() {
     assert_eq!(v["extend"]["id"], id.0);
     let pts = v["points"].as_array().unwrap();
     assert_eq!(pts[0], json!([400.0, 300.0]));
+    assert!(pts.len() > 8, "the stroke past the wobble stays: {v}");
     assert!(pts.windows(2).all(|w| w[0][0].as_f64() < w[1][0].as_f64()), "{v}");
 }
 
@@ -986,6 +987,7 @@ fn pencil_previews_a_redraw_as_the_stroke_drawn_and_redraws_at_the_release() {
     let Some([Action::Preview(_, v)]) = acts.iter().rev().nth(1).map(Vec::as_slice) else { panic!("{acts:?}") };
     let pts = v["points"].as_array().unwrap();
     assert_eq!(pts[0], json!([350.0, 300.0]), "{v}");
+    assert!(pts.len() > 8, "the stroke past the wobble stays: {v}");
     assert!(pts.iter().all(|q| q[0] == 350.0) && pts.windows(2).all(|w| w[0][1].as_f64() < w[1][1].as_f64()), "{v}");
     assert!(matches!(release.as_slice(), [Action::Preview(_, v), Action::Commit] if v["redraw"]["id"] == id.0 && v["fill"] == true), "{release:?}");
     // A switch of tool mid-stroke keeps the redraw too.
@@ -2223,6 +2225,7 @@ fn a_wobble_where_a_continued_stroke_connects_or_closes_does_not_turn_it() {
         assert!(v[key].is_object() || v[key] == true, "{key}: {v}");
         let pts = v["points"].as_array().unwrap();
         assert_eq!(pts.last(), Some(&json!([500.0, 300.0])), "{key}");
+        assert!(pts.len() > 20, "the stroke before the wobble stays: {v}");
         assert!(pts.windows(2).all(|w| w[0][0].as_f64() < w[1][0].as_f64()), "{key}: {v}");
     }
 }

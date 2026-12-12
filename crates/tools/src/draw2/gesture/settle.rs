@@ -162,6 +162,7 @@ mod tests {
             let out = settled(&pts);
             let (first, last) = (out[0].1, out[out.len() - 1].1);
             assert_eq!([(first.x, first.y), (last.x, last.y)], [pts[0], pts[pts.len() - 1]]);
+            assert!(out.len() > 20, "the line before the wobble stays: {out:?}");
             assert!(out.windows(2).all(|w| (w[1].1.x - w[0].1.x) * step > 0.0 && w[1].0 > w[0].0), "{out:?}");
             assert!(out.iter().all(|o| pts[o.0].0 != 87.5), "a step of half a pixel is left out: {out:?}");
         }
