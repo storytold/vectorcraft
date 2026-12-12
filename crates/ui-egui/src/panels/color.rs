@@ -687,8 +687,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .recent_payload(move |i| stored.get(i).copied())
         .gamut(printable)
         .working_rgb(&WorkingRgb)
-        // A double click right of an R, G or B field switches percent and 0 to 255; `ui.colorRgbPercent` is the
-        // keyboard path.
+        // A double click right of an R, G or B field switches percent and 0 to 255. The units buttons also
+        // take Enter, Space and accessibility activation; `ui.colorRgbPercent` remains a shortcut path.
         .rgb_units_cell(true)
         .show(ui);
     apply_with(app, &tgt, active_target, &out, shown_mode);
