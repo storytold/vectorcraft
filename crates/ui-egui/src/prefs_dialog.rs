@@ -309,6 +309,26 @@ pub(crate) fn page(app: &VectorcraftApp) -> Option<&str> {
     app.prefs.as_ref().map(|w| w.state.selected.as_str())
 }
 
+/// Whether Apply is enabled: the window holds a change it has not applied.
+#[cfg(test)]
+pub(crate) fn can_apply(app: &mut VectorcraftApp) -> bool {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let Some(mut w) = app.prefs.take() else { return false };
+    let differs = Live { app: &mut *app, w: &mut w }.differs();
+    app.prefs = Some(w);
+    differs
+}
+
+/// Apply: applies the window's changes and keeps it open.
+#[cfg(test)]
+pub(crate) fn apply(app: &mut VectorcraftApp) -> Result<(), String> {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    let Some(mut w) = app.prefs.take() else { return Err("no dialog open".into()) };
+    let r = Live { app: &mut *app, w: &mut w }.apply();
+    app.prefs = Some(w);
+    r
+}
+
 /// The language the draft chooses, so a change shows before OK; `None` while the window is closed.
 pub(crate) fn draft_language(app: &VectorcraftApp) -> Option<crate::i18n::Lang> {
     let code = app.prefs.as_ref()?.draft.get::<String>("interfaceLanguage")?;
