@@ -49,9 +49,9 @@ pub(crate) fn retain_open(ctx: &egui::Context, uids: &[u64]) {
 
 /// The version of `node`'s picture in `doc`: the node's identity, since an unchanged node keeps its
 /// `Arc` allocation and an edited one gets another, the paper it is drawn on, and whether `doc` is a
-/// CMYK document, whose nodes are drawn through ink planes.
+/// CMYK document, whose nodes are drawn through ink planes, plus the active color settings and profiles.
 fn node_revision(doc: &Document, node: &Arc<Node>, request: &ThumbRequest, paper: Option<[u8; 4]>) -> Revision {
-    Revision::of(&(Arc::as_ptr(node) as usize, request.side, paper, doc.color_mode == ColorMode::Cmyk))
+    Revision::of(&(Arc::as_ptr(node) as usize, request.side, paper, doc.color_mode == ColorMode::Cmyk, crate::panels::color_key()))
 }
 
 /// White paper, which the Layers panel's thumbnails show art on, as the Symbols panel's do.
@@ -134,7 +134,7 @@ impl<F: Fn(NodeId) -> Option<Arc<Node>>> ThumbSource<NodeThumb> for NodeThumbs<'
 
 /// The thumbnail of `node` (of `doc`) for `request`: made here and now when `light`, else as a job
 /// for a lane that stops when cancelled, over solid color `paper` when given. A node that draws
-/// nothing is `Blank`.
+/// nothing is `Blank`. Deferred jobs retain the requesting frame's color settings.
 pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest, light: bool, paper: Option<[u8; 4]>) -> ThumbRender {
     let side = request.side;
     if light {
@@ -146,12 +146,13 @@ pub(crate) fn render(node: Arc<Node>, doc: Arc<Document>, request: &ThumbRequest
             None => ThumbRender::Blank,
         };
     }
+    let cms = vectorcraft_color::cms::active();
     ThumbRender::Later(Box::new(move |cancel| {
         let cancelled = || LoadFailure::Message("cancelled".to_owned());
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        let img = render_thumb(&mut vectorcraft_render::Renderer::new(), &doc, &node, side, paper);
+        let img = vectorcraft_color::cms::with_active(cms, || render_thumb(&mut vectorcraft_render::Renderer::new(), &doc, &node, side, paper));
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
@@ -693,6 +694,50 @@ mod tests {
         let link = |doc: &Arc<Document>| NodeThumbs::new(doc, |id| node_arc(doc, id)).revision(&NodeThumb { uid: 1, node: n.id }, &request);
         assert_ne!(layers(&rgb), layers(&cmyk), "the Layers row");
         assert_ne!(link(&rgb), link(&cmyk), "the Links row");
+        let before = (layers(&cmyk), link(&cmyk));
+        let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
+        let cms = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
+        vectorcraft_color::cms::with_active(cms, || {
+            let after = (layers(&cmyk), link(&cmyk));
+            assert_ne!(after.0, before.0, "Layers refreshes after a profile change");
+            assert_ne!(after.1, before.1, "Links refreshes after a profile change");
+            assert_eq!((layers(&cmyk), link(&cmyk)), after, "unchanged settings reuse revisions");
+            let missing = NodeThumbs::new(&cmyk, |_| None);
+            assert_eq!(missing.revision(&NodeThumb { uid: 1, node: n.id }, &request), Revision::default());
+        });
+    }
+
+    /// A deferred picture retains its requested settings even when another frame changes them.
+    #[test]
+    fn deferred_thumbnails_keep_the_requested_color_settings() {
+        use vectorcraft_color::cms::{Cms, ColorSettings, DEVICE_CMYK, with_active};
+        let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+        let n = Node::path(
+            d.alloc_id(),
+            craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0),
+        );
+        let (n, doc) = (Arc::new(n), Arc::new(d));
+        let request = ThumbRequest::for_cell(24.0, 1.0);
+        let requested = Arc::new(Cms::default());
+        let settings = ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() };
+        let other = Arc::new(Cms::new(&settings).unwrap());
+        let ready = |cms| {
+            with_active(cms, || {
+                let ThumbRender::Ready(img) = render(n.clone(), doc.clone(), &request, true, None) else { panic!("the node draws") };
+                img
+            })
+        };
+        let expected = ready(requested.clone());
+        assert_ne!(expected.pixels, ready(other.clone()).pixels, "the two settings show different inks");
+        let make = || with_active(requested.clone(), || render(n.clone(), doc.clone(), &request, false, None));
+        let ThumbRender::Later(job) = make() else { panic!("a deferred picture") };
+        let Ok(LoadedPicture::Image(actual)) = with_active(other, || job(&Cancel::new())) else { panic!("the job draws") };
+        assert_eq!(actual.pixels, expected.pixels, "the ready picture belongs to its requested revision");
+        let ThumbRender::Later(job) = make() else { panic!("a deferred picture") };
+        let cancel = Cancel::new();
+        cancel.cancel();
+        assert!(job(&cancel).is_err(), "captured settings do not revive a canceled request");
     }
 
     /// The thumbnail `source` makes at once for row `key`.

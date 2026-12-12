@@ -52,6 +52,18 @@ pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;
 
+/// Identity of resolved rendering spaces, conversion options and registered profile contents, for
+/// picture caches in this process. Equal resolved profiles and options share a key across allocations.
+pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let s = cms.settings();
+    let profiles = cms.resolved_profile_ids();
+    let generation = vectorcraft_color::cms::profiles_generation();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&s.rgb, &s.cmyk, s.intent, s.bpc, profiles, generation).hash(&mut h);
+    h.finish()
+}
+
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
 /// what the art read from outside the object (`None`: nothing).
 type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>);

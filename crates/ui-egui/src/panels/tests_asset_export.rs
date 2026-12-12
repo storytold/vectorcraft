@@ -1218,3 +1218,71 @@ fn a_cmyk_assets_tile_shows_translucent_art_as_the_page_does() {
     assert!(off <= Some(1), "{got:?} vs the page's {page:?}");
     assert_eq!(image.pixels[0], egui::Color32::WHITE, "the paper around the art");
 }
+
+/// A CMYK Gray asset, kept unchanged while its rendering inputs vary.
+fn thumbnail_fixture() -> (vectorcraft_doc::Document, vectorcraft_doc::ExportAsset) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, ColorMode, Document, ExportAsset, Node};
+    let mut doc = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let node = Node::path(
+        doc.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0),
+    );
+    let asset = ExportAsset { id: 99, name: "Tile".into(), nodes: vec![node.id], format_3d: None };
+    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+    (doc, asset)
+}
+
+/// Texture uploads for one asset frame, consumed as the drawing host consumes them.
+fn thumbnail_uploads(ctx: &egui::Context, doc: &vectorcraft_doc::Document, asset: &vectorcraft_doc::ExportAsset, revision: u64) -> usize {
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0))), ..Default::default() };
+    let mut out = ctx.run_ui(raw, |ui| {
+        let painter = ui.ctx().layer_painter(egui::LayerId::background());
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 10.0), egui::vec2(40.0, 40.0));
+        super::asset_export::paint_thumb(&painter, (808, revision), doc, asset, rect);
+    });
+    let uploads = out.textures_delta.set.len();
+    out.textures_delta.clear();
+    uploads
+}
+
+/// Profile changes upload a fresh asset texture; idle frames reuse it and missing art stays blank.
+#[test]
+fn asset_thumbnail_cache_follows_color_settings() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, FOGRA51_CMYK, with_active};
+    let (doc, mut asset) = thumbnail_fixture();
+    let ctx = egui::Context::default();
+    let draw = |asset: &vectorcraft_doc::ExportAsset, revision| thumbnail_uploads(&ctx, &doc, asset, revision);
+    assert!(draw(&asset, 1) > 0, "the first frame uploads the asset");
+    assert_eq!(draw(&asset, 1), 0, "idle frames reuse the texture");
+    let settings = ColorSettings { cmyk: FOGRA51_CMYK.into(), ..Default::default() };
+    with_active(std::sync::Arc::new(Cms::new(&settings).unwrap()), || {
+        assert!(draw(&asset, 1) > 0, "changed settings upload a fresh texture without editing the art");
+        assert_eq!(draw(&asset, 2), 0, "unrelated edits reuse the texture");
+    });
+    asset.nodes = vec![vectorcraft_doc::NodeId(u64::MAX)];
+    assert_eq!(draw(&asset, 3), 0, "missing art uploads no stale image");
+}
+
+/// Reloaded profile contents invalidate images even when the active settings stay equal.
+#[test]
+fn asset_thumbnail_cache_follows_profile_generation() {
+    // Registry changes must not invalidate other tests' cached pictures between frames.
+    if !crate::testing::in_own_process("panels::tests_asset_export::asset_thumbnail_cache_follows_profile_generation") {
+        return;
+    }
+    use vectorcraft_color::cms;
+    let (doc, asset) = thumbnail_fixture();
+    let ctx = egui::Context::default();
+    let draw = || thumbnail_uploads(&ctx, &doc, &asset, 1);
+    assert!(draw() > 0, "the asset has an image");
+    assert_eq!(draw(), 0, "unchanged profiles reuse the texture");
+    assert!(cms::register_icc(b"invalid profile", None).is_err());
+    assert_eq!(draw(), 0, "a failed profile load keeps the texture");
+    let bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let profile = cms::register_icc(&bytes, Some("Asset thumbnail test profile".into())).unwrap();
+    assert!(draw() > 0, "registering profile contents refreshes the texture");
+    assert_eq!(draw(), 0, "the new generation reuses its texture");
+    assert!(cms::unregister_icc(&profile.name));
+}

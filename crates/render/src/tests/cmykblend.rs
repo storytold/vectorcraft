@@ -695,3 +695,32 @@ fn thumbnail_margins_preserve_translucent_paper() {
         }
     }
 }
+
+/// Retained contexts keep the profiles they resolved, even after the same registry name is replaced.
+#[test]
+fn retained_profile_contexts_have_distinct_render_keys() {
+    let _serial = super::placed_document::serial();
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    for (rgb, first, second, sample) in [
+        (true, cms::DISPLAY_P3, cms::SRGB, Color::rgb(0.2, 0.7, 0.4)),
+        (false, cms::GENERIC_CMYK, cms::FOGRA51_CMYK, Color::cmyk(0.2, 0.7, 0.1, 0.1)),
+    ] {
+        let name = format!("Retained render profile {rgb}");
+        cms::register_icc(&cms::icc_bytes(first).unwrap(), Some(name.clone())).unwrap();
+        let mut settings = ColorSettings::default();
+        if rgb {
+            settings.rgb = name.clone();
+        } else {
+            settings.cmyk = name.clone();
+        }
+        let old = Cms::new(&settings).unwrap();
+        cms::register_icc(&cms::icc_bytes(second).unwrap(), Some(name.clone())).unwrap();
+        let new = Cms::new(&settings).unwrap();
+        let same = Cms::new(&settings).unwrap();
+        assert_eq!(old.settings(), new.settings(), "the contexts have the same registered names and options");
+        assert_ne!(old.display_rgb(&sample), new.display_rgb(&sample), "the retained profile still converts with its original data");
+        assert_ne!(crate::color_settings_key(&old), crate::color_settings_key(&new), "different resolved profiles cannot share a picture");
+        assert_eq!(crate::color_settings_key(&new), crate::color_settings_key(&same), "equivalent contexts reuse a key");
+        assert!(cms::unregister_icc(&name));
+    }
+}
