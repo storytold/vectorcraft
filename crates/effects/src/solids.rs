@@ -526,7 +526,7 @@ fn check_membrane_graphics(doc: Option<&Document>, n: &Node, id: &str, p: &Value
     let fx = Effect { id: id.into(), params: p.clone(), visible: true };
     let mut dropped = false;
     // Art that can't be built with the graphics draws without them.
-    let built = surfaces_with(Some(doc), n, &fx, shapes, false, true, &mut dropped);
+    let built = surfaces_with(Some(doc), n, &fx, shapes, SurfaceMode { cast: false, membrane: true }, &mut 0, &mut dropped);
     if dropped || built.is_none() {
         return Err("The graphics are too complex: simplify the symbols' art".into());
     }
@@ -561,7 +561,7 @@ fn check_side_graphics(doc: Option<&Document>, n: &Node, id: &str, p: &Value, sh
     let fx = Effect { id: id.into(), params: p.clone(), visible: true };
     let mut dropped = false;
     // Art that can't be built draws the source path, without the side's graphics.
-    let built = surfaces_with(Some(doc), n, &fx, shapes, false, false, &mut dropped);
+    let built = surfaces_with(Some(doc), n, &fx, shapes, SurfaceMode { cast: false, membrane: false }, &mut 0, &mut dropped);
     if dropped || built.is_none() {
         return Err("The graphics are too complex: simplify the symbols' art".into());
     }
@@ -2040,6 +2040,14 @@ pub(crate) fn reshape_members(n: &Node, before: &[Effect], shapes: &mut [Profile
 /// A 3D effect's shadow and its surfaces ([`art_for`]).
 type ShadowAndSurfaces = (Vec<Arc<Node>>, Vec<Arc<Node>>);
 
+/// Build mode and shared output state for [`art_for`].
+struct ArtBuild<'a> {
+    build: Build,
+    apart: bool,
+    warning: &'a mut Option<String>,
+    paint_bytes: &'a mut usize,
+}
+
 /// The 3D art of one effect `fx` on `path` (already through the effects before it).
 /// Rotate turns every fill and stroke, each in its own paint. Extrude & Bevel and Inflate build a
 /// solid from the path for the top visible fill and one from the outline of each visible stroke,
@@ -2058,15 +2066,8 @@ type ShadowAndSurfaces = (Vec<Arc<Node>>, Vec<Arc<Node>>);
 /// off), cast from the faces the solids drawn kept ([`cast_built`]), to be drawn behind every
 /// surface of the object, and the surfaces. Rendered opaque Normal solids keep their shadows in
 /// one image unless `apart` separates an item effect's plane, with the same plan in every build.
-fn art_for(
-    doc: Option<&Document>,
-    n: &Node,
-    effects: &[Effect],
-    shapes: &[Profile],
-    build: Build,
-    apart: bool,
-    warning: &mut Option<String>,
-) -> Option<ShadowAndSurfaces> {
+fn art_for(doc: Option<&Document>, n: &Node, effects: &[Effect], shapes: &[Profile], cx: ArtBuild<'_>) -> Option<ShadowAndSurfaces> {
+    let ArtBuild { build, apart, warning, paint_bytes } = cx;
     let (fx, later) = effects.split_first()?;
     if build == Build::Check && !crate::renders_image(fx) {
         return Some((vec![], vec![]));
@@ -2112,7 +2113,7 @@ fn art_for(
         }
     }
     let cast = casts_shadow(&fx.id, &p);
-    let (art, built) = surfaces_for(doc, n, fx, shapes, cast)?;
+    let (art, built) = surfaces_for(doc, n, fx, shapes, cast, paint_bytes)?;
     // A shadow past the limits draws the source path, as a solid past them does; commands report
     // the error ([`validate_solid_in`]).
     let shadow = if cast { cast_built(&fx.id, &p, shapes, built) } else { Ok(None) };
@@ -2419,15 +2420,24 @@ fn seen_ends(f: &[Facet]) -> impl Iterator<Item = &Facet> {
 /// solids are built ([`cast_built`]); `None` for a stroke's solid left out of the art. Inflate's
 /// graphics are drawn on the pieces of its front and puffed back; when its solids can't be built
 /// with those pieces, or the graphics are past their limits on them, the solids draw without them.
-fn surfaces_for(doc: Option<&Document>, n: &Node, fx: &Effect, shapes: &[Profile], cast: bool) -> Option<SurfacesAndFaces> {
+fn surfaces_for(doc: Option<&Document>, n: &Node, fx: &Effect, shapes: &[Profile], cast: bool, paint_bytes: &mut usize) -> Option<SurfacesAndFaces> {
     let p = crate::merged_params(&fx.id, &fx.params);
     if fx.id == INFLATE && doc.is_some() && !mapped_graphics(&p).is_empty() {
         let mut dropped = false;
-        if let Some(built) = surfaces_with(doc, n, fx, shapes, cast, true, &mut dropped).filter(|_| !dropped) {
+        let mut used = *paint_bytes;
+        if let Some(built) = surfaces_with(doc, n, fx, shapes, SurfaceMode { cast, membrane: true }, &mut used, &mut dropped).filter(|_| !dropped) {
+            *paint_bytes = used;
             return Some(built);
         }
     }
-    surfaces_with(doc, n, fx, shapes, cast, false, &mut false)
+    surfaces_with(doc, n, fx, shapes, SurfaceMode { cast, membrane: false }, paint_bytes, &mut false)
+}
+
+/// Shadow and membrane-graphic flags for [`surfaces_with`].
+#[derive(Clone, Copy)]
+struct SurfaceMode {
+    cast: bool,
+    membrane: bool,
 }
 
 /// [`surfaces_for`], with `membrane` building Inflate's solids with their front and puffed back
@@ -2439,17 +2449,18 @@ fn surfaces_with(
     n: &Node,
     fx: &Effect,
     shapes: &[Profile],
-    cast: bool,
-    membrane: bool,
+    mode: SurfaceMode,
+    paint_bytes: &mut usize,
     dropped: &mut bool,
 ) -> Option<SurfacesAndFaces> {
+    let SurfaceMode { cast, membrane } = mode;
     let b = union_bounds(shapes)?;
     let p = crate::merged_params(&fx.id, &fx.params);
     let classic = fx.id == CLASSIC_EXTRUDE || fx.id == CLASSIC_ROTATE;
     let colored = !classic && (view_options(&p).has_colored_lights() || view_options(&p).shades_material());
     let masks = has_masks(shapes);
-    // The paint copies of every solid together: past the allowance the source path is drawn.
-    let mut paint_bytes = 0usize;
+    // `paint_bytes` counts the paint copies of every solid the caller keeps together: past the
+    // allowance the source path is drawn.
     // The caps are copied only when the effect has graphics to draw on them.
     let graphics_on = !classic && takes_graphics(&fx.id) && !mapped_graphics(&p).is_empty();
     if is_plane(&fx.id) {
@@ -2466,7 +2477,8 @@ fn surfaces_with(
                 SOLIDS_BUILT.with(|n| n.set(n.get() + 1));
                 let (f, faces) = facets_and_faces(ROTATE, &area, rule, b, &p, cast).ok()?;
                 built.push(faces);
-                if !crate::revolve::paint_copies_add(&mut paint_bytes, facet_copies(&f, &paint, colored), &paint) {
+                // A classic surface also keeps one coverage mask copied from a gradient paint.
+                if !crate::revolve::paint_copies_add(paint_bytes, facet_copies(&f, &paint, colored) + usize::from(classic), &paint) {
                     return None;
                 }
                 if graphics_on {
@@ -2509,7 +2521,14 @@ fn surfaces_with(
             SolidLayout { first, surfaces, ends: Some((bounds, options, view_options(&p))) }
         });
         match f {
-            Ok(Some((f, _))) if !crate::revolve::paint_copies_add(&mut paint_bytes, facet_copies(&f, paint_ref(item), colored), paint_ref(item)) => {
+            // A classic surface also keeps one coverage mask copied from a gradient paint.
+            Ok(Some((f, _)))
+                if !crate::revolve::paint_copies_add(
+                    paint_bytes,
+                    facet_copies(&f, paint_ref(item), colored) + usize::from(classic),
+                    paint_ref(item),
+                ) =>
+            {
                 return None;
             }
             Ok(Some((f, faces))) => {
@@ -2569,7 +2588,7 @@ fn surfaces_with(
         // faces pass object_face_limit() or their paint copies pass the allowance, so an effect that
         // draws uncut still draws.
         let counts: Vec<usize> = solids.iter().map(|(.., f, _)| f.len()).collect();
-        let room = cut_room(solids.iter().map(|(item, ..)| *item), counts.iter().sum(), paint_bytes);
+        let room = cut_room(solids.iter().map(|(item, ..)| *item), counts.iter().sum(), *paint_bytes);
         let mut cuts: Vec<(Paints, usize, &mut Vec<Facet>)> = solids
             .iter_mut()
             .filter(|(.., shape)| ordered(*shape))
@@ -2578,7 +2597,7 @@ fn surfaces_with(
         cut_stroke_faces(&mut cuts, room);
         for ((item, _, _, f, _), before) in solids.iter().zip(counts) {
             let added = f.get(before..).unwrap_or_default();
-            if !crate::revolve::paint_copies_add(&mut paint_bytes, facet_copies(added, paint_ref(item), colored), paint_ref(item)) {
+            if !crate::revolve::paint_copies_add(paint_bytes, facet_copies(added, paint_ref(item), colored), paint_ref(item)) {
                 return None;
             }
         }
@@ -2624,9 +2643,14 @@ fn surfaces_with(
             }
             (arts, dropped)
         };
-        let mut used = paint_bytes;
+        let mut used = *paint_bytes;
         let (arts, dropped) = draw(map_art.is_some(), &mut used);
-        if dropped { draw(false, &mut paint_bytes).0 } else { arts }
+        if dropped {
+            draw(false, paint_bytes).0
+        } else {
+            *paint_bytes = used;
+            arts
+        }
     } else {
         vec![]
     }
@@ -2942,6 +2966,8 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
     let ctx = GeomContext::of(n);
     let (sources, paints) = solid_paint_sources(n);
     let mut children = vec![];
+    // One allowance for every item-level effect's solids, which the result keeps together.
+    let mut paint_bytes = 0usize;
     let remaining: Vec<Effect>;
     if let Some((index, _)) = solid(&n.appearance.effects) {
         let path = geometry(&path, n.appearance.effects.get(..index)?, &ctx);
@@ -2950,9 +2976,7 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
             n,
             &n.appearance.effects[index..],
             &[Profile { path, rule, items: paints, opacity: 1.0, scopes: vec![] }],
-            build,
-            false,
-            warning,
+            ArtBuild { build, apart: false, warning, paint_bytes: &mut paint_bytes },
         )?;
         children.extend(shadow.into_iter().chain(surfaces));
         // Later geometry effects act on the projected art as a whole.
@@ -2974,9 +2998,7 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
                     n,
                     &item.effects()[index..],
                     &[Profile { path: p, rule, items: vec![item.clone()], opacity: 1.0, scopes: vec![] }],
-                    build,
-                    true,
-                    warning,
+                    ArtBuild { build, apart: true, warning: &mut *warning, paint_bytes: &mut paint_bytes },
                 )?;
                 let later: Vec<Effect> = item.effects().iter().skip(index + 1).filter(|e| !is_three_d(&e.id)).cloned().collect();
                 let with_later = |mut art: Arc<Node>| {
@@ -3011,7 +3033,9 @@ fn group_solid_art(doc: Option<&Document>, n: &Node, build: Build, warning: &mut
     let (index, _) = solid(&n.appearance.effects)?;
     let mut shapes = members(n, "").ok()?;
     reshape_members(n, n.appearance.effects.get(..index)?, &mut shapes);
-    let (shadow, surfaces) = art_for(doc, n, &n.appearance.effects[index..], &shapes, build, false, warning)?;
+    let mut paint_bytes = 0usize;
+    let (shadow, surfaces) =
+        art_for(doc, n, &n.appearance.effects[index..], &shapes, ArtBuild { build, apart: false, warning, paint_bytes: &mut paint_bytes })?;
     let children = shadow.into_iter().chain(surfaces).collect();
     let remaining = past_effect(&n.appearance.effects, index);
     let mut art = n.clone();
