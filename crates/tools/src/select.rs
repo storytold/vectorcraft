@@ -4,7 +4,8 @@
 //! bounding-box scale (Shift proportional, Alt from center; Snap to Grid, Snap to Pixel, Smart
 //! Guides and Snap to Point snap what the handle moves; a Cmd/Ctrl pressed during a move or a scale
 //! suspends its snapping until it is let go, while one held since the press does not) and rotate
-//! (outside corners, Shift 45°),
+//! (outside corners, Shift 45°; Alt down at the release rotates a copy and leaves the original, as
+//! an Alt-drag move does),
 //! drag a live rectangle's or polygon's corner widget to round its corners (Alt-click cycles their kind,
 //! double-click shows the Transform panel), drag a live ellipse's pie widgets to set its pie angles
 //! (double-click makes it whole again: [`crate::pie`]), double-click a group or an object to enter isolation
@@ -216,6 +217,8 @@ pub struct SelectionTool {
     moved: Option<Vec2>,
     /// Held state used for the most recent bounding-box preview.
     last_backquote: bool,
+    /// Alt state used for the most recent bounding-box rotation preview (a copy when down).
+    last_box_alt: bool,
     /// Pointer position used for the most recent bounding-box preview.
     last_box_pos: Option<Point>,
     /// The move snapped to a point or a guide at its last step: the arrow turns hollow.
@@ -550,6 +553,29 @@ struct Measured {
     part_boxes: Option<std::sync::Arc<[(NodeId, Rect)]>>,
     /// [`selects_behind_at`]'s last answer, with the point and settings it was for.
     behind: Option<(BehindKey, bool)>,
+    /// The last guide point used by Selection's pointer, cursor, or press at the same position.
+    hover_point: Option<MeasuredHoverPoint>,
+}
+
+type HoverPoint = Option<(Point, &'static str)>;
+
+struct MeasuredHoverPoint {
+    key: HoverPointKey,
+    point: HoverPoint,
+}
+
+#[derive(PartialEq)]
+struct HoverPointKey {
+    at: Point,
+    reach: f64,
+    pick_tol: f64,
+    scope: Option<NodeId>,
+    outline: bool,
+    path_only: bool,
+    type_path_only: bool,
+    unfilled_interiors: bool,
+    skip_guides: bool,
+    smart_guides: bool,
 }
 
 /// What [`selects_behind_at`] answers for besides the document and the selection: the point, the
@@ -631,6 +657,7 @@ impl PreviewMemo {
             painted: [None, None],
             part_boxes: None,
             behind: None,
+            hover_point: None,
         };
         if !st.entry.as_ref().is_some_and(|m| m.is_for(cx)) {
             st.entry = Some(fresh());
@@ -989,11 +1016,48 @@ impl SelectionTool {
     /// "anchor" or "center", as Illustrator shows them while hovering with Smart Guides (#812). A
     /// press there grabs the object by that point, so with Smart Guides or View → Snap to Point
     /// that point is the one that snaps (#1274).
-    fn hover_point(cx: &ToolContext, p: Point) -> Option<(Point, &'static str)> {
+    fn hover_point(cx: &ToolContext, p: Point) -> HoverPoint {
         if !cx.smart_guides && !cx.snap_to_point {
             return None;
         }
         let reach = cx.tol(HOVER_REACH);
+        let Some(memo) = cx.preview_memo else {
+            return Self::measure_hover_point(cx, p, reach);
+        };
+        let opt = cx.selection_hit_options();
+        let key = HoverPointKey {
+            at: p,
+            reach,
+            pick_tol: opt.tol,
+            scope: opt.scope,
+            outline: opt.outline,
+            path_only: opt.path_only,
+            type_path_only: opt.type_path_only,
+            unfilled_interiors: opt.unfilled_interiors,
+            skip_guides: opt.skip_guides,
+            smart_guides: cx.smart_guides,
+        };
+        if let Ok(mut state) = memo.0.try_borrow_mut()
+            && let Some(kept) = &PreviewMemo::current(&mut state, cx).hover_point
+            && kept.key == key
+        {
+            return kept.point;
+        }
+        let live = vectorcraft_doc::hit::live_inputs();
+        let point = Self::measure_hover_point(cx, p, reach);
+        if let Ok(mut state) = memo.0.try_borrow_mut() {
+            let entry = PreviewMemo::current(&mut state, cx);
+            if entry.live == live {
+                entry.hover_point = Some(MeasuredHoverPoint { key, point });
+            }
+        }
+        point
+    }
+
+    /// Find the guide point when the pointer, document, selection or relevant settings changed.
+    fn measure_hover_point(cx: &ToolContext, p: Point, reach: f64) -> HoverPoint {
+        #[cfg(test)]
+        tests::HOVER_POINTS_MEASURED.with(|count| count.set(count.get() + 1));
         // The hit and the object that a press at `p` moves, found as the press finds them: a
         // selected Shaper original shape while a mask or a pattern is edited
         // ([`selected_source_hit`]), else the art under `p`.
@@ -1452,9 +1516,14 @@ impl Tool for SelectionTool {
             (PointerKind::Drag, State::Rotating { center, start, .. }) => {
                 self.last_backquote = ev.backquote;
                 self.last_box_pos = Some(p);
+                self.last_box_alt = m.alt;
                 let (a, deg) = rotate_for_drag(center, start, p, m.shift);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
-                let mut params = json!({ "matrix": matrix_json(a), "copy": false });
+                // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.
+                let mut params = json!({ "matrix": matrix_json(a), "copy": m.alt });
+                if m.alt {
+                    params["drawBehind"] = json!(true);
+                }
                 if ev.backquote {
                     params["objects"] = json!(false);
                     params["patterns"] = json!(true);
@@ -1553,12 +1622,17 @@ impl Tool for SelectionTool {
                 self.release_move(cx, ev.backquote, began, deselect, key, exclude)
             }
             (PointerKind::Up, State::Scaling { .. } | State::Rotating { .. }) => {
-                let mut out = if ev.backquote || self.last_backquote {
+                // Backtick, or for a rotation Alt, pressed or let go after the last drag: the
+                // transform is previewed again at that drag's position with the keys as they are
+                // at the release, so Alt pressed while the pointer stays still still leaves a copy.
+                let alt_changed = matches!(self.state, State::Rotating { .. }) && ev.mods.alt != self.last_box_alt;
+                let mut out = if ev.backquote || self.last_backquote || alt_changed {
                     self.last_box_pos.map_or_else(Vec::new, |pos| self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, pos, ..*ev }))
                 } else {
                     vec![]
                 };
                 self.last_backquote = false;
+                self.last_box_alt = false;
                 self.last_box_pos = None;
                 self.state = State::Idle;
                 self.measure = None;
@@ -2146,6 +2220,7 @@ impl SelectionTool {
                 }
                 Some(BoxHit::Rotate) => {
                     self.last_backquote = false;
+                    self.last_box_alt = false;
                     self.last_box_pos = None;
                     self.state = State::Rotating { center: rotate_pivot(cx, &bx), start: p };
                     return Some(vec![Action::Begin("Rotate".into())]);

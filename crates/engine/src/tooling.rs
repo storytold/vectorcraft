@@ -617,6 +617,11 @@ impl Session {
             doc: &st.doc,
             ruler_origin: st.doc.ruler_origin_for(view.artboard),
             revision: (st.uid, st.revision),
+            deferred_text_preview: st.interaction.as_ref().is_some_and(|it| {
+                it.label == "Typing"
+                    && std::sync::Arc::ptr_eq(&it.doc, &st.doc)
+                    && it.preview.as_ref().is_some_and(|(cmd, _)| cmd == "text.editRange")
+            }),
             selection: &st.selection,
             zoom: view.zoom,
             isolation: st.isolation,
