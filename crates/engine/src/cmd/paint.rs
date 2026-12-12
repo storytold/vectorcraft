@@ -788,7 +788,7 @@ impl Session {
     /// Whether the fill proxy (the stroke proxy, with `stroke`) shows the paint of everything that a
     /// fill (stroke) command naming no objects would paint: the selected objects have one paint,
     /// swatch link and tint included, no characters are selected with the Type tool, and each
-    /// selected type object has one paint, since the proxy shows its first run's.
+    /// selected type object or symbol part has one paint, since the proxy shows its first run's.
     pub fn proxy_shows_all(&self, stroke: bool) -> bool {
         if self.tool_paints(stroke) {
             return true;
@@ -796,7 +796,10 @@ impl Session {
         if super::textedit::selected_range(self).is_some_and(|(_, a, b)| a != b) {
             return false;
         }
-        let Some(st) = self.active().filter(|st| st.selection.symbol_part.is_none()) else { return true };
+        let Some(st) = self.active() else { return true };
+        if st.selection.symbol_part.is_some() {
+            return st.selected_symbol_part().is_some_and(|n| runs_share_paint(&n, stroke));
+        }
         let (fills, strokes) = st.paints_differ(self.appearance_item(), &self.fill_mesh_points(), |a, b| a == b);
         if if stroke { strokes } else { fills } {
             return false;
@@ -810,13 +813,18 @@ impl Session {
         for n in st.doc.nodes_in_order(st.selection.objects.iter().copied()) {
             painted(n, true, stroke, &mut leaves);
         }
-        leaves.iter().all(|n| match &n.kind {
-            NodeKind::Text(t) => {
-                let mut paints = t.runs.iter().map(|r| if stroke { &r.style.stroke } else { &r.style.fill });
-                paints.next().is_none_or(|first| paints.all(|p| p == first))
-            }
-            _ => true,
-        })
+        leaves.iter().all(|n| runs_share_paint(n, stroke))
+    }
+}
+
+/// Whether every character takes the complete paint shown by the first run's proxy.
+fn runs_share_paint(n: &Node, stroke: bool) -> bool {
+    match &n.kind {
+        NodeKind::Text(t) => {
+            let mut paints = t.runs.iter().map(|r| if stroke { &r.style.stroke } else { &r.style.fill });
+            paints.next().is_none_or(|first| paints.all(|p| p == first))
+        }
+        _ => true,
     }
 }
 

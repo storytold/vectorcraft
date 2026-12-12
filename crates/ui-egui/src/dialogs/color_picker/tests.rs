@@ -636,6 +636,85 @@ fn unchanged_picker_ok_links_an_object_of_the_same_color_to_the_swatch() {
     }
 }
 
+/// Synthetic two-run type in a dynamic symbol. The runs look alike but may differ in link or tint.
+fn symbol_type_picker(stroke: bool, second_tint: Option<f32>) -> (VectorcraftApp, egui::Context, vectorcraft_doc::NodeId) {
+    use vectorcraft_doc::{NodeId, NodeKind};
+    let (mut app, ctx) = app();
+    let text = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].as_u64().unwrap());
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ffffff", "spot": true})).unwrap();
+    app.run(set_cmd(stroke), json!({"swatch": "Ink", "tint": 40})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let NodeKind::Text(t) = &mut doc.node_mut(text).unwrap().kind else { panic!("expected type") };
+    let mut second = t.runs[0].clone();
+    t.runs[0].text = "A".into();
+    second.text = "B".into();
+    let paint = if stroke { &mut second.style.stroke } else { &mut second.style.fill };
+    *paint = second_tint.map_or_else(|| Paint::solid(Color::WHITE), |tint| Paint::Solid { color: Color::WHITE, swatch: Some("Ink".into()), tint });
+    t.runs.push(second);
+    let instance = NodeId(app.run("symbol.new", json!({"name": "Type", "type": "dynamic"})).unwrap()["id"].as_u64().unwrap());
+    app.run("symbol.instance.selectPart", json!({"id": instance.0, "path": []})).unwrap();
+    (app, ctx, instance)
+}
+
+/// Unchanged OK assigns the complete first paint to every symbol text run, but matching runs add no edit.
+/// Uses six fresh documents and dialog confirmation passes to cover both paint kinds and link/tint differences.
+#[test]
+fn unchanged_picker_ok_compares_all_symbol_text_runs() {
+    use vectorcraft_doc::{NodeKind, symbol_overrides};
+    for stroke in [false, true] {
+        for second_tint in [None, Some(0.8), Some(0.4)] {
+            let (mut app, ctx, instance) = symbol_type_picker(stroke, second_tint);
+            let paint = paint_of(&app, stroke);
+            let matches = second_tint == Some(0.4);
+            assert_eq!(app.session.proxy_shows_all(stroke), matches);
+            let art = app.session.doc().unwrap().doc.symbols[0].art.clone();
+            let NodeKind::Text(original) = &art.kind else { panic!("expected symbol type") };
+            let before = undo_len(&app);
+            app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+            frame(&mut app, &ctx);
+            ok(&mut app, &ctx);
+            let doc = &app.session.doc().unwrap().doc;
+            let resolved = symbol_overrides::dynamic_art(&art, doc.node(instance).unwrap());
+            let NodeKind::Text(t) = &resolved.kind else { panic!("expected resolved type") };
+            assert_eq!(t.runs.len(), original.runs.len(), "all original text runs survive");
+            assert!(t.runs.iter().all(|r| (if stroke { &r.style.stroke } else { &r.style.fill }) == &paint));
+            assert_eq!(doc.symbols[0].art, art, "the definition keeps its original runs");
+            assert_eq!(undo_len(&app), before + usize::from(!matches));
+            assert!(app.session.proxy_shows_all(stroke), "existing overrides count");
+            app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+            frame(&mut app, &ctx);
+            ok(&mut app, &ctx);
+            assert_eq!(undo_len(&app), before + usize::from(!matches), "matching resolved runs add no undo step");
+            if !matches {
+                app.run("edit.undo", json!({})).unwrap();
+                assert!(!app.session.proxy_shows_all(stroke), "Undo restores the differing runs");
+            }
+        }
+    }
+}
+
+/// A stale symbol part cannot establish that all paints match or silently accept an unchanged OK.
+/// Checks both paint kinds through dialog confirmation so a command error cannot update history or the guide.
+#[test]
+fn unchanged_picker_ok_refuses_a_missing_symbol_part() {
+    for stroke in [false, true] {
+        let (mut app, ctx, _) = symbol_type_picker(stroke, None);
+        app.run("ui.colorPicker", json!({"stroke": stroke})).unwrap();
+        frame(&mut app, &ctx);
+        let selection = &mut app.session.doc_mut().unwrap().selection;
+        selection.symbol_part.as_mut().unwrap().instance = vectorcraft_doc::NodeId(u64::MAX);
+        assert!(!app.session.proxy_shows_all(stroke));
+        let doc = app.session.doc().unwrap().doc.clone();
+        let before = undo_len(&app);
+        let base = app.ui.color_guide_base;
+        ok(&mut app, &ctx);
+        assert_eq!(app.session.doc().unwrap().doc, doc);
+        assert_eq!(undo_len(&app), before);
+        assert_eq!(app.ui.color_guide_base, base);
+        assert!(app.ui.status.contains("no such object"), "{}", app.ui.status);
+    }
+}
+
 /// When the swatch is edited while the picker is open, OK with the color unchanged keeps the fill
 /// in the swatch's new color, which becomes the Color Guide's base.
 #[test]
