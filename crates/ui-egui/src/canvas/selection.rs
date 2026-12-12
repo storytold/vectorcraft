@@ -805,7 +805,9 @@ impl KeptMesh {
         let ppp_f32 = key.pixels_per_point;
         let snapped = |edge: f32| f64::from((edge * ppp_f32).round());
         let lands = |from: f32, to: f32, px: f64| snapped(to) - snapped(from) == px;
-        let sides = mark_sides(options, &key.look);
+        let [anchor, handle] = mark_sides(options, &key.look);
+        // The marks' squares, then the halo squares under them.
+        let sides = [anchor, handle, halo_side(anchor, &key.look), halo_side(handle, &key.look)];
         // Below this side the tessellator draws a filled square as a line, which it rounds other ways.
         let feathering = if key.options.feathering { key.options.feathering_size_in_pixels / ppp_f32 } else { 0.0 };
         if sides.iter().any(|side| *side <= 2.0 * feathering) {
@@ -814,14 +816,12 @@ impl KeptMesh {
         // At or below this width or height the tessellator draws a square's edge, `look.thin` wide and inside the
         // square, as a fill of the whole square.
         let covers = |r: &Rect| r.size().min_elem() <= 2.0 * key.look.thin + 0.5 * feathering;
-        // The marks' squares, and the halo squares under them.
-        let squares = [sides[0], sides[1], halo_side(sides[0], &key.look), halo_side(sides[1], &key.look)];
         for p in points {
             let (from, to) = (screen(p), screen(p + by));
             if !(area.contains(from) && area.contains(to) && whole(from.x, to.x, pixels[0]) && whole(from.y, to.y, pixels[1])) {
                 return false;
             }
-            for side in squares {
+            for side in sides {
                 let (a, b) = (Rect::from_center_size(from, egui::Vec2::splat(side)), Rect::from_center_size(to, egui::Vec2::splat(side)));
                 // The tessellator tests the built square's `f32` width and height, which can come out below `side` and
                 // differ before and after the move by their rounding.

@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use vectorcraft_color::blend::{cmyk_planes, planes_cmyk};
 use vectorcraft_color::cms::{self, Cms, CmykLut, ProofLut, lab};
@@ -564,6 +564,155 @@ pub(crate) fn display_lut() -> (Arc<InkLut>, u64) {
     cached(&DISPLAY, InkLut::build)
 }
 
+/// An image's content key and the key of the CMYK profile it embeds
+/// ([`vectorcraft_doc::links::hash_bytes`] and length; none when it embeds none).
+type EmbeddedProfile = (Arc<str>, Option<Arc<str>>);
+
+/// What [`source_profile`] found in images, the newest last.
+static EMBEDDED: Mutex<Vec<EmbeddedProfile>> = Mutex::new(Vec::new());
+
+/// How many images [`EMBEDDED`] remembers.
+const KEPT_EMBEDDED: usize = 256;
+
+/// A source conversion retained by image keys, independently of table residency.
+/// Equality and hashing use its unique generation; the registry shares it for a profile and CMS.
+pub(crate) struct SourceProfile {
+    active: Arc<Cms>,
+    profile: Arc<str>,
+    own: Cms,
+    generation: u64,
+}
+
+impl std::fmt::Debug for SourceProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SourceProfile").field(&self.generation).finish()
+    }
+}
+
+impl PartialEq for SourceProfile {
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation
+    }
+}
+impl Eq for SourceProfile {}
+impl std::hash::Hash for SourceProfile {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.generation, state);
+    }
+}
+
+/// Weak entries do not keep profiles alive after their image keys have gone.
+static SOURCES: Mutex<Vec<Weak<SourceProfile>>> = Mutex::new(Vec::new());
+/// Failed conversions are bounded too, and do not keep inactive color settings alive.
+#[derive(Default)]
+struct FailedSources(Vec<(Weak<Cms>, Arc<str>)>);
+
+impl FailedSources {
+    fn contains(&self, active: &Arc<Cms>, profile: &Arc<str>) -> bool {
+        let active = Arc::downgrade(active);
+        self.0.iter().any(|(c, p)| c.ptr_eq(&active) && p == profile)
+    }
+
+    fn insert(&mut self, active: &Arc<Cms>, profile: Arc<str>) {
+        self.0.retain(|(c, _)| c.strong_count() != 0);
+        if self.contains(active, &profile) {
+            return;
+        }
+        if self.0.len() >= KEPT_EMBEDDED {
+            self.0.remove(0);
+        }
+        self.0.push((Arc::downgrade(active), profile));
+    }
+}
+
+static FAILED_SOURCES: Mutex<FailedSources> = Mutex::new(FailedSources(Vec::new()));
+
+#[cfg(test)]
+thread_local! {
+    static SOURCE_VALIDATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Only the most recent sampled tables are retained; keys retain the conversion, not the table.
+static SOURCE: Mutex<Vec<(u64, Arc<InkLut>)>> = Mutex::new(Vec::new());
+
+impl SourceProfile {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn table(&self) -> Arc<InkLut> {
+        let find = |kept: &[(u64, Arc<InkLut>)]| kept.iter().find(|(g, _)| *g == self.generation).map(|(_, t)| t.clone());
+        if let Some(t) = find(&SOURCE.lock().unwrap_or_else(|e| e.into_inner())) {
+            return t;
+        }
+        let made = Arc::new(InkLut::build(&self.own));
+        let mut kept = SOURCE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = find(&kept) {
+            return t;
+        }
+        if kept.len() >= KEPT_TABLES {
+            kept.remove(0);
+        }
+        kept.push((self.generation, made.clone()));
+        made
+    }
+}
+
+/// Select the embedded conversion once per profile and active CMS. Image keys keep its identity
+/// alive across table evictions. Merely looking up retained pixels does not sample a table.
+/// Missing or unusable profiles use the working conversion instead.
+pub(crate) fn source_profile(blob: &ImageBlob, content: &Arc<str>) -> Option<Arc<SourceProfile>> {
+    let known = EMBEDDED.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(c, _)| c == content).map(|(_, p)| p.clone());
+    let (profile, icc) = match known {
+        Some(profile) => (profile?, None),
+        None => {
+            // Read outside the lock.
+            let icc = blob.cmyk_icc_profile();
+            let profile: Option<Arc<str>> = icc.as_ref().map(|b| format!("{}:{}", vectorcraft_doc::links::hash_bytes(b), b.len()).into());
+            let mut kept = EMBEDDED.lock().unwrap_or_else(|e| e.into_inner());
+            if kept.len() >= KEPT_EMBEDDED {
+                kept.remove(0);
+            }
+            kept.push((content.clone(), profile.clone()));
+            drop(kept);
+            (profile?, icc)
+        }
+    };
+    let active = cms::active();
+    let find = |kept: &[Weak<SourceProfile>]| kept.iter().filter_map(Weak::upgrade).find(|s| Arc::ptr_eq(&s.active, &active) && s.profile == profile);
+    if let Some(s) = find(&SOURCES.lock().unwrap_or_else(|e| e.into_inner())) {
+        return Some(s);
+    }
+    if FAILED_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).contains(&active, &profile) {
+        return None;
+    }
+    // Parse outside the registry lock. Sampling is deferred until pixels need conversion.
+    let icc = icc.or_else(|| blob.cmyk_icc_profile())?;
+    #[cfg(test)]
+    SOURCE_VALIDATIONS.with(|count| count.set(count.get() + 1));
+    let own = match active.with_cmyk_icc(&icc) {
+        Ok(own) => own,
+        Err(_) => {
+            FAILED_SOURCES.lock().unwrap_or_else(|e| e.into_inner()).insert(&active, profile);
+            return None;
+        }
+    };
+    let mut kept = SOURCES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = find(&kept) {
+        return Some(s);
+    }
+    kept.retain(|s| s.strong_count() != 0);
+    let source = Arc::new(SourceProfile { active, profile, own, generation: GENERATION.fetch_add(1, Ordering::Relaxed) + 1 });
+    kept.push(Arc::downgrade(&source));
+    Some(source)
+}
+
+/// Recover the exact conversion retained by the key, even after its table was evicted or the
+/// active CMS changed. Working-profile images continue to use the working display table.
+fn shown_lut(key: &ImageKey) -> Arc<InkLut> {
+    key.source.as_ref().map_or_else(|| display_lut().0, |s| s.table())
+}
+
 /// The pixels of CMYK image `blob`: its inks shown through `lut`. `None` for other images.
 pub(crate) fn cmyk_pixmap(blob: &ImageBlob, lut: &InkLut) -> Option<Pixmap> {
     inks_pixmap(&blob.cmyk()?, lut)
@@ -624,7 +773,8 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
     let display = matches!(base, Ink::Display | Ink::RichBlack | Ink::Proofed(_));
     let raw_cmyk = key_inks(key, blob).filter(|i| (i.width, i.height) == (u32::from(pm.width()), u32::from(pm.height())));
     let sep = (!display).then(separation);
-    let shown = (display && raw_cmyk.is_some()).then(display_lut);
+    // Through the table the pixels were shown with: the image's own profile's, or the working one.
+    let shown = (display && raw_cmyk.is_some()).then(|| shown_lut(key));
     let mut out = Pixmap::new(pm.width(), pm.height());
     for (i, (o, p)) in out.data_mut().iter_mut().zip(pm.data()).enumerate() {
         if p.a == 0 {
@@ -638,7 +788,7 @@ fn darkened_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, amount: f32, blob:
             inks[3] = (inks[3] + amount).min(1.0);
             if base == Ink::RichBlack && is_pure_black(inks) {
                 [0.0; 3]
-            } else if let Some((lut, _)) = &shown {
+            } else if let Some(lut) = &shown {
                 lut.apply(inks)
             } else {
                 base.plane(inks)
@@ -724,6 +874,200 @@ pub(crate) fn ink_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, blob: Option
 mod tests {
     use super::*;
 
+    fn tagged_image(icc: Option<&[u8]>) -> Result<ImageBlob, String> {
+        use crate::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+        let data = [0, 255, 0, 0].repeat(16 * 16);
+        let image = Image { width: 16, height: 16, data: &data, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
+        let bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc })?;
+        Ok(ImageBlob::new("image/tiff", bytes))
+    }
+
+    #[test]
+    fn embedded_profile_eviction_keeps_pixels_and_mips() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        cms::with_active(active, || {
+            let mut icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap().to_vec();
+            let mut retained = Vec::new();
+            // Distinct profile IDs, identical transforms. More profiles than the table cache holds.
+            for id in 0..=KEPT_TABLES {
+                icc[84] = id as u8;
+                let blob = tagged_image(Some(&icc)).unwrap();
+                let (key, pm) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
+                let (mip, half) = crate::blobs::image_mip(key.clone(), pm.clone(), craft_geom::Affine::scale(4.0));
+                assert!(mip.mip > 0);
+                retained.push((blob, key, pm, mip, half));
+            }
+            assert_eq!(retained.len(), KEPT_TABLES + 1);
+            for (blob, key, pm, mip, half) in &retained {
+                SOURCE.lock().unwrap().retain(|(g, _)| *g != key.luts.0);
+                let again = crate::blobs::blob_key_with(blob, true).0;
+                assert_eq!(&again, key, "table eviction must not change pixel identity");
+                assert!(Arc::ptr_eq(&crate::blobs::lookup(&again, false).unwrap(), pm));
+                let again_mip = ImageKey { mip: mip.mip, ..again };
+                assert!(Arc::ptr_eq(&crate::blobs::lookup(&again_mip, false).unwrap(), half));
+                assert_ne!(crate::blobs::blob_key_with(blob, false).0, *key);
+                assert!(!SOURCE.lock().unwrap().iter().any(|(g, _)| *g == key.luts.0), "key lookup must not rebuild an evicted table");
+                let mut doc = Document::new(16.0, 16.0);
+                doc.images.insert("img".into(), blob.clone());
+                let image = vectorcraft_doc::ImageObject {
+                    key: "img".into(),
+                    width: 16,
+                    height: 16,
+                    xf: craft_geom::Affine::IDENTITY,
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                let mut node = vectorcraft_doc::Node::new(doc.alloc_id(), vectorcraft_doc::NodeKind::Image(Box::new(image)));
+                node.extras_mut().embedded_profile = true;
+                doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+                let opts = RenderOptions { image_mips: true, ..Default::default() };
+                let expected = Renderer::new().render(&doc, 4, 4, craft_geom::Affine::scale(0.25), &opts).pixels;
+                let kept = RenderOptions { kept_images_only: true, ..opts };
+                let drawn = Renderer::new().render(&doc, 4, 4, craft_geom::Affine::scale(0.25), &kept).pixels;
+                assert_eq!(drawn, expected, "retained mips must draw instead of pending boxes");
+                assert!(!SOURCE.lock().unwrap().iter().any(|(g, _)| *g == key.luts.0), "retained rendering must not resample the table");
+            }
+            let (blob, key, _, _, _) = &retained[0];
+            let changed = Arc::new(Cms::new(&cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() }).unwrap());
+            cms::with_active(changed, || assert_ne!(crate::blobs::blob_key_with(blob, true).0, *key));
+        });
+    }
+
+    #[test]
+    fn embedded_profile_darkening_recovers_an_evicted_table() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        cms::with_active(active, || {
+            let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+            let blob = tagged_image(Some(&icc)).unwrap();
+            let (key, pm) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
+            // Deterministically evict this conversion between key selection and darkening.
+            SOURCE.lock().unwrap().retain(|(g, _)| *g != key.luts.0);
+            let changed = Arc::new(Cms::new(&cms::ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() }).unwrap());
+            cms::with_active(changed, || {
+                let (_, dark) = ink_image(&key, &pm, Ink::Display.darkened(0.25), Some(&blob), false);
+                let want = cms::active().with_cmyk_icc(&icc).unwrap().cmyk_to_srgb([0.0, 1.0, 0.0, 0.25], false).map(q);
+                let got = dark.data()[0];
+                for (g, w) in [got.r, got.g, got.b].into_iter().zip(want) {
+                    assert!(g.abs_diff(w) <= 3, "embedded conversion lost: {g} vs {w}");
+                }
+                let (_, warm) = ink_image(&key, &pm, Ink::Display.darkened(0.25), Some(&blob), false);
+                assert!(Arc::ptr_eq(&dark, &warm));
+                let (working_key, working) = crate::blobs::blob_pixmap_with(&blob, false, false).unwrap();
+                let (_, working_dark) = ink_image(&working_key, &working, Ink::Display.darkened(0.25), Some(&blob), false);
+                assert_ne!(dark.data(), working_dark.data());
+            });
+        });
+    }
+
+    #[test]
+    fn embedded_profile_registry_shares_live_conversions_without_retaining_them() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        cms::with_active(active, || {
+            let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+            let blob = tagged_image(Some(&icc)).unwrap();
+            let content = images::blob_id(&blob).content;
+            let source = source_profile(&blob, &content).unwrap();
+            let duplicate_blob = tagged_image(Some(&icc)).unwrap();
+            let duplicate = source_profile(&duplicate_blob, &images::blob_id(&duplicate_blob).content).unwrap();
+            assert!(Arc::ptr_eq(&source, &duplicate));
+            let other_icc = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap();
+            let other_blob = tagged_image(Some(&other_icc)).unwrap();
+            let other = source_profile(&other_blob, &images::blob_id(&other_blob).content).unwrap();
+            assert_ne!(source.generation, other.generation, "different profiles must not share conversion identity");
+            let magenta = [0.0, 1.0, 0.0, 0.0];
+            assert_ne!(source.own.cmyk_to_srgb(magenta, false), other.own.cmyk_to_srgb(magenta, false));
+            let generation = source.generation;
+            let weak = Arc::downgrade(&source);
+            let _table = source.table();
+            drop(duplicate);
+            drop(source);
+            assert!(weak.upgrade().is_none(), "neither registry nor sampled tables retain conversions");
+            let recreated = source_profile(&blob, &content).unwrap();
+            assert_ne!(recreated.generation, generation, "an expired conversion cannot reuse unrelated pixel keys");
+        });
+    }
+
+    fn unusable_profile() -> Vec<u8> {
+        let mut broken = vec![0u8; 400];
+        broken[..4].copy_from_slice(&400u32.to_be_bytes());
+        broken[12..16].copy_from_slice(b"prtr");
+        broken[16..20].copy_from_slice(b"CMYK");
+        broken[20..24].copy_from_slice(b"Lab ");
+        broken[36..40].copy_from_slice(b"acsp");
+        broken
+    }
+
+    #[test]
+    fn embedded_profile_failure_skips_revalidation_for_cached_pixels() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        let blob = tagged_image(Some(&unusable_profile())).unwrap();
+        cms::with_active(active, || {
+            SOURCE_VALIDATIONS.with(|count| count.set(0));
+            let (key, pixels) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 1);
+            for image in [&blob, &tagged_image(Some(&unusable_profile())).unwrap()] {
+                let again = crate::blobs::blob_key_with(image, true).0;
+                assert_eq!(again, key);
+                assert!(Arc::ptr_eq(&crate::blobs::lookup(&again, false).unwrap(), &pixels));
+            }
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 1, "cached fallback pixels must not revalidate their failed profile");
+            let other = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+            cms::with_active(other, || {
+                assert!(crate::blobs::blob_key_with(&blob, true).0.source.is_none());
+            });
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 2, "a different CMS must validate independently");
+            crate::blobs::blob_key_with(&blob, true);
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 2, "returning to the original CMS must reuse its failure");
+            let mut different = unusable_profile();
+            different[84] = 1;
+            let different = tagged_image(Some(&different)).unwrap();
+            assert!(crate::blobs::blob_key_with(&different, true).0.source.is_none());
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 3, "a different profile must validate independently");
+            crate::blobs::blob_key_with(&blob, true);
+            assert_eq!(SOURCE_VALIDATIONS.with(std::cell::Cell::get), 3);
+        });
+    }
+
+    #[test]
+    fn embedded_profile_failures_are_bounded_and_release_settings() {
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        let weak = Arc::downgrade(&active);
+        let mut failed = FailedSources::default();
+        let first: Arc<str> = "first".into();
+        failed.insert(&active, first.clone());
+        for _ in 0..KEPT_EMBEDDED {
+            failed.insert(&active, first.clone());
+        }
+        assert_eq!(failed.0.len(), 1, "duplicate failures must not evict other profiles");
+        for i in 0..KEPT_EMBEDDED {
+            failed.insert(&active, i.to_string().into());
+        }
+        assert!(!failed.contains(&active, &first), "the oldest failure must be evicted");
+        assert!(failed.0.len() <= KEPT_EMBEDDED);
+        assert!(failed.contains(&active, &Arc::from((KEPT_EMBEDDED - 1).to_string())));
+        drop(active);
+        assert!(weak.upgrade().is_none(), "negative results must not retain color settings");
+        let active = Arc::new(Cms::new(&cms::ColorSettings::default()).unwrap());
+        failed.insert(&active, first);
+        assert_eq!(failed.0.len(), 1, "expired settings must be pruned");
+    }
+
+    #[test]
+    fn embedded_profile_missing_or_unusable_uses_working_pixels() {
+        let broken = unusable_profile();
+        let malformed = tagged_image(Some(&broken)).unwrap();
+        assert_eq!(malformed.cmyk_icc_profile().as_deref(), Some(broken.as_slice()));
+        for icc in [None, Some(broken.as_slice())] {
+            let blob = tagged_image(icc).unwrap();
+            let (selected, pixels) = crate::blobs::blob_pixmap_with(&blob, true, false).unwrap();
+            let (working, expected) = crate::blobs::blob_pixmap_with(&blob, false, false).unwrap();
+            assert_eq!(selected, working);
+            assert!(selected.source.is_none());
+            assert!(Arc::ptr_eq(&pixels, &expected));
+        }
+    }
+
     /// Equal plane values do not make eligible vector ink part of the screen background.
     #[test]
     fn background_shortcut_keeps_vector_black_coverage() {
@@ -746,6 +1090,7 @@ mod tests {
             grey: false,
             tint: None,
             ink: Ink::Display,
+            source: None,
             luts: (0, 0),
             plates: 0,
             mip: 0,
@@ -781,6 +1126,7 @@ mod tests {
             grey: false,
             tint: None,
             ink: Ink::Display,
+            source: None,
             luts: (0, 0),
             plates: 0,
             mip: 0,
@@ -815,6 +1161,7 @@ mod tests {
             grey: false,
             tint: None,
             ink: Ink::Display,
+            source: None,
             luts: (0, 0),
             plates: 0,
             mip: 0,
