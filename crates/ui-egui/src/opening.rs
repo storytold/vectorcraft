@@ -143,8 +143,8 @@ pub(crate) fn queue(app: &mut VectorcraftApp, files: impl IntoIterator<Item = (S
 /// ([`crate::plugin_runs::checks_started`]), and no dialog asks anything ([`may_switch`]). A
 /// question an open asks (Import PDF, an importer's options, missing fonts, a plug-in's approval)
 /// is answered or canceled before the next file opens, since a second question of the same kind
-/// would replace it. A closed question holds the queue until its answer is consumed. A failure
-/// is reported for its own file, and the rest still open.
+/// would replace it. File picker continuations also hold the queue. A closed question holds it
+/// until its answer is consumed. A failure is reported for its own file, and the rest still open.
 pub(crate) fn open_queued(app: &mut VectorcraftApp) {
     while !app.opening.queued.is_empty()
         && app.opening.pending.is_empty()
@@ -356,7 +356,8 @@ fn track(
 pub(crate) fn may_switch(app: &mut VectorcraftApp) -> bool {
     // Deferred questions and unconsumed answers still belong to the current file, even when
     // no dialog is visibly asking.
-    if app.asking_dialog_open()
+    if app.file_asks.waiting_for_pick()
+        || app.asking_dialog_open()
         || app.plugin_dialog.is_some()
         || app.pending_plugin_install.is_some()
         || app.pending_profile_open.is_some()
@@ -472,9 +473,9 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
     json!({ "cancelled": cancelled.len() + converting.len() + queued })
 }
 
-/// Can a file being read, or a DWG drawing being converted, be cancelled?
+/// Can a pending read, conversion, or file waiting in a picker batch be canceled?
 pub fn can_cancel(app: &VectorcraftApp) -> bool {
-    !app.opening.pending.is_empty() || !app.opening.converting.is_empty()
+    !app.opening.pending.is_empty() || !app.opening.converting.is_empty() || !app.opening.queued.is_empty()
 }
 
 /// The progress window's Continue in Background: the files go on being read, and the drawings
@@ -530,7 +531,7 @@ pub(crate) fn shown(app: &mut VectorcraftApp) -> Option<Shown> {
 
 /// Open a file read off the UI thread, as [`crate::io::open_reporting`] opens one read at once,
 /// after the profile question Edit › Color Settings asks about it, if any
-/// ([`crate::dialogs::profile_mismatch::open_or_ask`]).
+/// ([`crate::dialogs::profile_mismatch::open_or_ask_then`]).
 /// `then` runs once it has opened; when the rest of its read goes on off the UI thread, it waits for that.
 fn finish(app: &mut VectorcraftApp, path: &str, r: Result<ReadFile, String>, hidden: bool, then: Option<Then>) {
     use crate::dialogs::profile_mismatch::{OpenRead, open_or_ask_then};

@@ -95,12 +95,8 @@ const PASTE_CHOICES: [(&str, &str); 2] = [("preserveNumbers", "Preserve the colo
 /// its own question until that one closes (`{dialog, queued: true}`). Opened, the views follow and the file
 /// goes on the recent files ([`crate::io::opened`]). [`OpenRead::Background`]: the file was read off
 /// the UI thread, and the rest of its read after an answer is done there with the same visibility.
-pub(crate) fn open_or_ask(app: &mut VectorcraftApp, file: ReadFile, path: Option<String>, read: OpenRead) -> Result<Value, String> {
-    open_or_ask_then(app, file, path, read, None)
-}
-
-/// [`open_or_ask`] with a completion that follows the file through queued questions and remaining
-/// reads, running only after installation succeeds. Cancellation or failure drops the completion.
+/// The completion follows the file through queued questions and remaining reads, running only
+/// after installation succeeds. Cancellation or failure drops it.
 pub(crate) fn open_or_ask_then(
     app: &mut VectorcraftApp,
     file: ReadFile,
@@ -111,7 +107,7 @@ pub(crate) fn open_or_ask_then(
     ask_or_open(app, PendingOpen { file, path, scope: ScopeHandle::capture(), read, asked: Value::Null, then })
 }
 
-/// [`open_or_ask`] for a file that has its scope already. While another dialog is open (a paste
+/// [`open_or_ask_then`] for a file that has its scope already. While another dialog is open (a paste
 /// waiting for its Swatch Conflict answer, say), the question waits for it to close too. A panel in
 /// an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
 fn ask_or_open(app: &mut VectorcraftApp, mut pending: PendingOpen) -> Result<Value, String> {

@@ -28,7 +28,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.open",
         "Open…",
         "Cmd+O",
-        "{path?, params?} → with a path, document.open's result {index, title, format, warnings, …} (null when a dialog asks first or a library loads); `params` are the parameters of the importer plug-in that opens the file; without a path the picker takes one or more files, each opened in its own tab in the order picked (a file that can't be opened is reported and the others still open) | {pending: \"fileDialog\"} while the picker is open",
+        "{path?, params?} → with a path, document.open's result {index, title, format, warnings, …} (null when a dialog asks first or a library loads); `params` are the parameters of the importer plug-in that opens the file; without a path the picker takes one or more files, documents open in separate tabs in the order picked; other supported files keep their usual behavior (a file that can't be opened is reported and the others still open) | {pending: \"fileDialog\"} while the picker is open",
     ),
     (
         "file.openWith",

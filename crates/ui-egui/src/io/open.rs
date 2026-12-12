@@ -151,7 +151,7 @@ pub fn opens_as(name: &str) -> Option<OpensAs> {
 
 /// Open a document through the engine loader with the `document.open` options in `p` →
 /// `document.open`'s result, or `{dialog}` when Edit › Color Settings asks about its profile first
-/// ([`dialogs::profile_mismatch::open_or_ask`]): the document then opens, and goes on the recent
+/// ([`dialogs::profile_mismatch::open_or_ask_then`]): the document then opens, and goes on the recent
 /// files, once the question is answered. PDF font and Text As preferences supply missing options;
 /// explicit `embeddedFonts` and `textAs` choices keep their precedence.
 pub fn open_document(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value, String> {
@@ -464,7 +464,8 @@ fn open_dialog_folder(app: &VectorcraftApp) -> Option<String> {
 }
 
 /// File → Open…: `{pending: "fileDialog"}` while its picker is open. The picker takes several
-/// files at once (#11373), and each opens in its own tab, in the order picked; a file that can't
+/// files at once (#11373). Documents open in separate tabs in the order picked; other supported
+/// files keep their usual behavior. A file that can't
 /// be opened is reported and the others still open.
 pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
     // The picker lists the extensions of the importer plug-ins the launch is still loading too.

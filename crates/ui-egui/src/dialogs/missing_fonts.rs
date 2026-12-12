@@ -23,7 +23,7 @@
 
 use std::time::Duration;
 
-use craft::host::{PickKind, PickRequest};
+use craft::host::{PickKind, PickRequest, Picked};
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _, clicked};
@@ -451,8 +451,8 @@ fn settle(app: &mut VectorcraftApp, Answer { act, mut state }: Answer) {
         app.status(e);
         true
     });
-    if reopen && let Some(dialogs) = app.dialogs() {
-        dialogs.with(|h| h.open(MissingFontsDialog::new(state)));
+    if reopen {
+        show_for(app, state.uid, MissingFontsDialog::new(state));
     }
 }
 
@@ -528,6 +528,8 @@ fn show_for(app: &mut VectorcraftApp, uid: u64, dialog: MissingFontsDialog) {
     let Some(dialogs) = app.dialogs() else { return };
     if dialogs.with(|h| h.open_unless_open(dialog).is_err()) {
         queue_first(app, uid);
+    } else {
+        app.ui.pending_font_answer = app.ui_ctx.as_ref().map(crate::graphics::context_tag);
     }
 }
 
@@ -546,6 +548,9 @@ fn find_in_folder_for(app: &mut VectorcraftApp, uid: u64, folder: Option<String>
     match folder {
         Some(folder) => open_searching(app, uid, &folder),
         None => Ok(file_asks::ask(app, PickRequest::folder("fonts"), Owner::Document, move |app, picked| {
+            if let Picked::Failed(error) = picked {
+                return Err(error);
+            }
             let folder = picked.first_path().ok_or("cancelled")?.to_string_lossy().into_owned();
             open_searching(app, uid, &folder)
         })),
