@@ -4840,6 +4840,7 @@ mod tests {
         let answer = |rc: &Recolor, was: Value| {
             rc.with_dialog(|_, d| {
                 d.picked = Some((0, green));
+                d.picked_model = Some((0, Color::lab(50.0, 20.0, -30.0)));
                 d.picked_swatch = Some((0, Some((json!({"name": "Ink", "library": "document"}), Color::cmyk(0.0, 1.0, 0.0, 0.0)))));
                 d.picked_row = Some(was);
             })
@@ -4857,6 +4858,9 @@ mod tests {
         assert_eq!(r["to"], changed[0]["to"], "the changed row keeps its color: {r}");
         assert!(r.get(SWATCH).is_none(), "and takes no swatch: {r}");
         assert!(rc.app().ui.status.contains("rows changed"), "{}", rc.app().ui.status);
+        rc.with_dialog(|_, d| d.answer_color("0", green)).unwrap();
+        rc.frame();
+        assert_eq!(to_color(&rc.rows()[0]), Some(Color::rgb(0.0, 1.0, 0.0)), "a later RGB answer takes no stale native values");
         let was = rc.rows()[0].clone();
         answer(&rc, was);
         rc.frame();
@@ -5405,6 +5409,89 @@ mod tests {
             rc.host(|host, ctx| host.confirm_by_id(ctx, id));
             rc.frame().frame();
             assert_eq!(rc.rows()[row], all[row], "OK with nothing changed keeps row {row}");
+        }
+    }
+
+    /// Restoring a linked swatch marks it without replacing the row's native fields. An edit
+    /// clears that link, while Cancel keeps the row and its swatch.
+    #[test]
+    fn linked_row_pickers_keep_native_fields_and_swatch_selection() {
+        use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickedSwatch};
+        for (color, spot) in [("cmyk 0 100 0 0", true), ("lab 50 60 -20", false)] {
+            let mut app = app(100);
+            app.run("swatch.new", json!({"name": "Native Ink", "color": color, "spot": spot, "global": !spot})).unwrap();
+            let doc = &app.session.doc().unwrap().doc;
+            let swatch = doc.swatches.iter().filter(|s| s.paint.color().is_some()).position(|s| s.name == "Native Ink").unwrap();
+            square(&mut app, 10.0, "#808080");
+            app.run("select.all", json!({})).unwrap();
+            let mut rc = opened(app, json!({"colors": 1}));
+            rc.settled();
+            rc.set("rows", json!([{"from": ["rgb 128 128 128"], "to": color, "swatch": {"name": "Native Ink", "library": "document"}}])).unwrap();
+            rc.settled();
+            let was = rc.rows()[0].clone();
+            let native = to_color(&was).unwrap();
+            for (edit, cancel) in [(false, false), (true, true), (true, false)] {
+                rc.with_dialog(|_, d| d.color_request = Some(ColorRequest::new("0", srgba(&native)))).unwrap();
+                rc.frame().frame();
+                let id = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().unwrap();
+                rc.host(|host, _| {
+                    let picker = host.get_by_id::<ColorPickerDialog>(id).unwrap();
+                    assert_eq!(picker.current().and_then(|p| p.model), Some(crate::panels::color::model_values(&native)));
+                    assert_eq!(picker.picked_swatch(), Some(PickedSwatch::new(0, swatch)), "the linked swatch stays marked");
+                });
+                if edit {
+                    rc.host(|host, _| host.get_mut_by_id::<ColorPickerDialog>(id).unwrap().set_color(PickedColor::rgb(Srgba::rgb(0.0, 1.0, 0.0))));
+                }
+                if cancel {
+                    rc.host(|host, ctx| host.cancel_by_id(ctx, id));
+                } else {
+                    rc.host(|host, ctx| host.confirm_by_id(ctx, id));
+                }
+                rc.frame().frame();
+                if !edit || cancel {
+                    assert_eq!(rc.rows()[0], was, "untouched OK and Cancel preserve the linked row");
+                } else {
+                    assert_ne!(rc.rows()[0], was, "an edit reaches the row");
+                    assert!(rc.rows()[0].get(SWATCH).is_none(), "an edit clears the swatch link");
+                }
+            }
+        }
+    }
+
+    /// Accepted Lab values survive untouched OK. Native edits that clip to the same display
+    /// color still reach the row, with range validation for actual edits; Cancel discards them.
+    #[test]
+    fn native_row_pickers_keep_untouched_lab_and_apply_clipped_edits() {
+        use craft::color_ui::ui::{ColorPickerDialog, PickedColor};
+        use craft::theme::ModelValues;
+        for (opening, b, edit, cancel) in
+            [(150.0, 0.0, None, false), (127.0, 127.0, Some(126.0), false), (150.0, 127.0, Some(140.0), false), (127.0, 127.0, Some(126.0), true)]
+        {
+            let mut rc = gray_with_ink(json!([{"from": ["rgb 128 128 128"], "to": format!("lab 50 {opening} {b}")} ]));
+            let was = rc.rows()[0].clone();
+            let native = to_color(&was).unwrap();
+            rc.with_dialog(|_, d| d.color_request = Some(ColorRequest::new("0", srgba(&native)))).unwrap();
+            rc.frame().frame();
+            let id = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().unwrap();
+            if let Some(a) = edit {
+                let display = rc.host(|host, _| host.get_by_id::<ColorPickerDialog>(id).unwrap().current().unwrap().color).unwrap();
+                assert_eq!(srgba(&Color::lab(50.0, a, b)), display, "the native edit clips to the same display color");
+                let mut picked = PickedColor::rgb(display);
+                picked.model = Some(ModelValues::new("lab", &[50.0, a, b]));
+                rc.host(|host, _| host.get_mut_by_id::<ColorPickerDialog>(id).unwrap().set_color(picked));
+            }
+            if cancel {
+                rc.host(|host, ctx| host.cancel_by_id(ctx, id));
+            } else {
+                rc.host(|host, ctx| host.confirm_by_id(ctx, id));
+            }
+            rc.frame().frame();
+            match (edit, cancel) {
+                (Some(a), false) => {
+                    assert_eq!(to_color(&rc.rows()[0]), Some(Color::lab(50.0, a.clamp(-128.0, 127.0), b)), "actual edits are validated and applied")
+                }
+                _ => assert_eq!(rc.rows()[0], was, "untouched OK and Cancel preserve accepted values"),
+            }
         }
     }
 

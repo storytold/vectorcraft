@@ -21,7 +21,7 @@ use std::sync::Arc;
 use craft::cms::Profile;
 use craft::cms::convert::CmykConverter;
 use craft::color_ui::ui::{ColorPickerDialog, PickedColor, PickedSwatch, PickerLibrary, PickerSwatches};
-use craft::theme::Srgba;
+use craft::theme::{ModelValues, Srgba};
 use craft::ui::dialog::{DialogId, DialogResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
@@ -109,6 +109,8 @@ pub(crate) struct Open {
     pub target: Target,
     /// The colour it opened with.
     pub start: Srgba,
+    /// The row's opening model values, so clipped display colors do not hide native edits.
+    pub start_model: Option<ModelValues>,
     /// OK with `start` unchanged leaves the target as it is (an artboard opened without a `color`).
     pub keep: bool,
     /// The live preview of its colour on the target.
@@ -366,7 +368,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     // OK with the artboard's or gradient's color unchanged leaves it as it is.
     let keep = (artboard.is_some() || is_gradient) && p.get("color").is_none();
-    app.color_dialogs.pickers.push(Open { id, target, start, keep, preview: LivePreview::default(), view: Vec::new(), row: None });
+    app.color_dialogs.pickers.push(Open { id, target, start, start_model: None, keep, preview: LivePreview::default(), view: Vec::new(), row: None });
     Ok(Value::Null)
 }
 
@@ -449,7 +451,16 @@ pub(crate) fn open_for_script(app: &mut VectorcraftApp, color: Color, cmyk: bool
     let id = dialogs.with(|h| h.open(dialog));
     app.color_dialogs.pickers.retain(|o| o.id != id);
     let target = Target::Script { color, cmyk, profiles };
-    app.color_dialogs.pickers.push(Open { id, target, start, keep: false, preview: LivePreview::default(), view: Vec::new(), row: None });
+    app.color_dialogs.pickers.push(Open {
+        id,
+        target,
+        start,
+        start_model: None,
+        keep: false,
+        preview: LivePreview::default(),
+        view: Vec::new(),
+        row: None,
+    });
 }
 
 /// The color-management context whose CMYK profile a script's picker shows its CMYK fields in: the
@@ -562,12 +573,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         // swatch of another library than the one Limit to Library limits to is not marked, so the
         // view keeps showing that library.
         if let Some(p) = row_swatch.filter(|p| library.is_none_or(|i| p.library == i)) {
-            let _ = dialogs.with(|h| h.set_json_field(ctx, id, "swatch", json!([p.library, p.index])));
+            let _ = dialogs.with(|h| h.get_mut_by_id::<ColorPickerDialog>(id).and_then(|d| d.restore_swatch(p)));
         }
         app.color_dialogs.pickers.push(Open {
             id,
             target: Target::Answer { parent, key },
             start,
+            start_model: own.as_ref().map(|(color, _)| model_values(color)),
             keep: false,
             preview: LivePreview::default(),
             view,
@@ -643,7 +655,11 @@ fn finish(
                 app.status(rows_changed());
                 return;
             }
-            if r.swatch.is_none() && r.picked.color == open.start && super::recolor::is_recolor(dialogs, *parent) {
+            // Native edits can have identical clipped display colors. RGB Reset has no native values
+            // and still returns to the opening row without rebuilding or clamping its color.
+            let native = r.picked.model.as_ref().filter(|v| matches!(v.model, "cmyk" | "lab"));
+            let unchanged = r.picked.color == open.start && native.is_none_or(|values| Some(*values) == open.start_model);
+            if r.swatch.is_none() && unchanged && super::recolor::is_recolor(dialogs, *parent) {
                 return;
             }
             // Over Recolor Artwork, a colour picked from a swatch carries the swatch to the row.
