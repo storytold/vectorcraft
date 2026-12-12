@@ -201,7 +201,8 @@ fn effect_region(d: &Document, whole: &Node, scale: f64) -> Option<(Rect, f64)> 
     // What it paints (its members' effects included), and how far its fills' and strokes' raster
     // effects reach beyond that.
     let b = vectorcraft_render::painted_bounds(d, whole)?;
-    let reach = whole.appearance.items.iter().map(|i| effects::outset(i.effects(), b)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
+    let rows = whole.appearance.items.iter().filter(|i| effects::draws_effects(whole, i));
+    let reach = rows.map(|i| effects::outset(i.effects(), b)).fold(0.0, f64::max) + 2.0 + d.raster_effects.add_around;
     let b = b.inflate(reach, reach);
     // An area too large for f64 gives a zero scale and an image transform that is not finite.
     let area = b.width() * b.height();
@@ -278,8 +279,9 @@ pub(crate) fn effect_image(out: &mut Document, whole: &Node, holds: Holds, scale
     Some(image)
 }
 
-/// The visible raster effects of `n`: its own and its fills' and strokes' (none on guides and
-/// clipping paths, which paint nothing).
+/// The raster effects `n` draws with: its own visible ones and those of its fills and strokes
+/// ([`effects::draws_effects`]: not a hidden one's). None on guides and clipping paths, which
+/// paint nothing.
 pub(crate) fn raster_fx(n: &Node) -> Vec<RasterFx> {
     raster_fx_below(n, n.appearance.items.len())
 }
@@ -289,7 +291,7 @@ pub(crate) fn raster_fx_below(n: &Node, row: usize) -> Vec<RasterFx> {
     if matches!(n.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. }) {
         return vec![];
     }
-    let rows = n.appearance.items.iter().take(row).map(|i| i.effects());
+    let rows = n.appearance.items.iter().take(row).filter(|i| effects::draws_effects(n, i)).map(AppearanceItem::effects);
     std::iter::once(&n.appearance.effects).chain(rows).flat_map(|e| effects::raster_effects(e)).collect()
 }
 
@@ -557,7 +559,7 @@ fn is_container(n: &Node) -> bool {
 /// nothing painted under them (a stroke's shadow falls on the fills below it, and type's
 /// characters or a group's members paint below its upper fills and strokes).
 fn below_only(n: &Node) -> bool {
-    let over = n.appearance.items.iter().skip(over_art(n));
+    let over = n.appearance.items.iter().skip(over_art(n)).filter(|i| effects::draws_effects(n, i));
     raster_fx(n).iter().all(RasterFx::is_below) && over.flat_map(|i| effects::raster_effects(i.effects())).next().is_none()
 }
 
@@ -575,7 +577,7 @@ fn over_art(n: &Node) -> usize {
 /// paint below what has them.
 pub(crate) fn split_at(n: &Node) -> usize {
     let items = &n.appearance.items;
-    let has_fx = |i: &AppearanceItem| !effects::raster_effects(i.effects()).is_empty();
+    let has_fx = |i: &AppearanceItem| effects::draws_effects(n, i) && !effects::raster_effects(i.effects()).is_empty();
     let three_d = effects::has_solid(n) || effects::has_revolve(n);
     if three_d || !raster_fx(n).iter().all(RasterFx::is_below) {
         return items.len();
@@ -611,7 +613,7 @@ fn split_items(out: &mut Document, n: &Node) -> Option<Node> {
     let items = &n.appearance.items;
     if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
         || items.iter().filter(|i| effects::paints(i)).count() < 2
-        || items.iter().all(|i| effects::raster_effects(i.effects()).is_empty())
+        || items.iter().filter(|i| effects::paints(i)).all(|i| effects::raster_effects(i.effects()).is_empty())
     {
         return None;
     }
@@ -668,7 +670,7 @@ fn simple_rgb_shadow_source(n: &Node, fx: &[RasterFx]) -> bool {
     }
     // Other effects can generate varying source colors even from a single plain paint.
     let only_shadow = std::iter::once(&n.appearance.effects)
-        .chain(n.appearance.items.iter().map(AppearanceItem::effects))
+        .chain(n.appearance.items.iter().filter(|i| effects::draws_effects(n, i)).map(AppearanceItem::effects))
         .flatten()
         .all(|e| !e.visible || e.id == "stylize.dropShadow");
     if !only_shadow || n.extras().mask.is_some() {
