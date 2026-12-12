@@ -322,3 +322,19 @@ fn pdf_resolution_cap_stays_quiet_when_small_effect_meets_requested_ppi() {
     assert!(String::from_utf8_lossy(&r.bytes).contains("/Subtype/Image"));
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
+
+/// Checks that PDF export preserves the shadow on a group fill below its members.
+#[test]
+fn a_groups_fill_below_its_members_keeps_its_shadow_in_pdf() {
+    let mut d = Document::new(100.0, 100.0);
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let a = rect(&mut d, Rect::new(20.0, 20.0, 40.0, 40.0), red);
+    let b = rect(&mut d, Rect::new(50.0, 50.0, 70.0, 70.0), red);
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(a), Arc::new(b)]);
+    g.appearance = Appearance::basic(Paint::solid(Color::rgb(0.2, 0.4, 0.9)), Paint::None, 0.0).into();
+    g.appearance.set_contents_at(1);
+    g.appearance.effects_mut(Some(0)).unwrap().push(shadow());
+    add(&mut d, g);
+
+    assert_written("a group's fill below its members", &d);
+}
