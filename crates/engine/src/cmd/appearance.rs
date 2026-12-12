@@ -177,7 +177,8 @@ pub fn specs() -> Vec<CommandSpec> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ActiveItem {
     doc: u64,
-    objects: Vec<NodeId>,
+    /// Immutable subjects shared by the panel, previews, scopes and history steps.
+    objects: Arc<[NodeId]>,
     index: usize,
 }
 
@@ -211,7 +212,7 @@ impl Session {
     pub fn appearance_item(&self) -> Option<usize> {
         let a = self.active_appearance_item.as_ref()?;
         let st = self.active()?;
-        if st.uid != a.doc || st.selection.subjects() != a.objects.as_slice() {
+        if st.uid != a.doc || st.selection.subjects() != a.objects.as_ref() {
             return None;
         }
         let n = st.doc.node(*a.objects.first()?)?;
@@ -222,7 +223,7 @@ impl Session {
     /// restored gradient mark was selected on. Nothing changes when the object has no such item.
     pub(crate) fn reactivate_appearance_item(&mut self, index: usize) {
         let Some(st) = self.active() else { return };
-        let objects = st.selection.subjects().to_vec();
+        let objects: Arc<[NodeId]> = st.selection.subjects().into();
         if objects.first().and_then(|id| st.doc.node(*id)).is_some_and(|n| index < n.appearance.items.len()) {
             self.active_appearance_item = Some(ActiveItem { doc: st.uid, objects, index });
         }
@@ -244,7 +245,21 @@ impl Session {
     /// Re-point the active item after an edit of `ids` changed its stack (`None` drops it). Edits
     /// of other objects leave it alone.
     fn remap_appearance_item(&mut self, baseline: &std::sync::Arc<Document>, ids: &[NodeId], f: impl FnOnce(usize) -> Option<usize>) {
-        if let Some(a) = &mut self.active_appearance_item
+        // A multi-object command may leave the selected object's stack untouched. Apply the
+        // same guard to remapping and history, including when no row is currently active.
+        let changed = self.active().is_some_and(|st| {
+            !std::sync::Arc::ptr_eq(baseline, &st.doc)
+                && st.selection.subjects().first().is_some_and(|id| {
+                    ids.contains(id)
+                        && baseline
+                            .node_uncached(*id)
+                            .is_some_and(|before| st.doc.node(*id).is_some_and(|after| before.appearance != after.appearance))
+                })
+        });
+        // A wholly unchanged command still performs its existing panel-only reset.
+        let panel_only = self.active().is_some_and(|st| std::sync::Arc::ptr_eq(baseline, &st.doc));
+        if (changed || panel_only)
+            && let Some(a) = &mut self.active_appearance_item
             && a.objects.first().is_some_and(|o| ids.contains(o))
         {
             match f(a.index) {
@@ -252,10 +267,7 @@ impl Session {
                 None => self.active_appearance_item = None,
             }
         }
-        if let Some(st) = self.active_mut()
-            && !std::sync::Arc::ptr_eq(baseline, &st.doc)
-            && st.selection.subjects().first().is_some_and(|id| ids.contains(id))
-        {
+        if changed && let Some(st) = self.active_mut() {
             if let Some(it) = st.interaction.as_mut() {
                 it.appearance_rows_changed = true;
             } else if let Some(e) = st.history.undo.last_mut() {
@@ -997,7 +1009,7 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
         None => return Err(bad(C, "missing `index` (an item index or null)")),
     };
     let st = s.doc()?;
-    let objects = st.selection.subjects().to_vec();
+    let objects: Arc<[NodeId]> = st.selection.subjects().into();
     let first = objects.first().and_then(|id| st.doc.node(*id)).ok_or_else(|| EngineError::Other("nothing selected".into()))?;
     let fill = first.appearance.items.get(index).ok_or_else(|| bad(C, format!("no appearance item {index}")))?.is_fill();
     let doc = st.uid;
@@ -1391,7 +1403,7 @@ fn transfer(s: &mut Session, p: &Value) -> Result<Value> {
         let all: Vec<NodeId> = from.iter().chain(&targets).chain(&group).copied().collect();
         Ok(count_changed(d, &before, &all) + usize::from(kept || painted || object || labels || forgot))
     })?;
-    let ids: Vec<NodeId> = from.iter().chain(&targets).chain(&group).copied().collect();
+    let ids: Vec<NodeId> = cleared.iter().chain(&targets).chain(&group).copied().collect();
     s.remap_appearance_item(&before, &ids, |_| None);
     Ok(json!({ "source": source.0, "target": target.0 }))
 }
@@ -2256,11 +2268,18 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(count_changed(d, &before, &targets) + usize::from(kept || painted || object || rows || text || lines))
     })?;
     let after = &s.doc()?.doc;
+    // History drops the baseline lookup cache. Batch paths read it without rebuilding that cache.
+    let paths = if whole || append { before.index_paths(targets.iter().copied()) } else { Default::default() };
     let changed_stacks: Vec<NodeId> = if whole || append {
         targets
             .iter()
             .copied()
-            .filter(|id| before.node_uncached(*id).is_some_and(|n| after.node(*id).is_some_and(|after| n.appearance != after.appearance)))
+            .filter(|id| {
+                paths
+                    .get(id)
+                    .and_then(|path| before.node_at(path))
+                    .is_some_and(|n| after.node(*id).is_some_and(|after| n.appearance != after.appearance))
+            })
             .collect()
     } else {
         vec![]
@@ -2274,7 +2293,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         let replaced: Vec<NodeId> = changed_stacks
             .into_iter()
             .filter(|id| {
-                before.node_uncached(*id).is_some_and(|n| match &n.kind {
+                paths.get(id).and_then(|path| before.node_at(path)).is_some_and(|n| match &n.kind {
                     NodeKind::Text(_) => {
                         !labels.contains(id) && !n.appearance.items.is_empty() && focal.get(id).copied().unwrap_or_default() == Focal::default()
                     }
@@ -2673,5 +2692,32 @@ fn run_attrs(st: &mut CharStyle, from: &Appearance, a: &AppearanceAttrs) {
     st.set_stroke_layer(&StrokeLayer { width, ..k.clone() });
     if !st.stroke.is_none() {
         super::gradient::run_stroke_weight(st);
+    }
+}
+
+#[cfg(test)]
+mod row_snapshot_tests {
+    use super::*;
+
+    /// Ordinary edits and refused edits retain one immutable subject allocation across row snapshots.
+    #[test]
+    fn row_history_snapshots_share_the_selected_subjects() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        let row = s.active_appearance_item.clone().unwrap();
+        for dx in [1, 2] {
+            s.execute("object.move", &json!({"dx": dx, "dy": 0})).unwrap();
+            let saved = s.doc().unwrap().history.undo.last().unwrap().appearance_item.as_ref().unwrap().as_ref().unwrap();
+            assert!(std::sync::Arc::ptr_eq(&saved.objects, &row.objects));
+        }
+        let undo = s.doc().unwrap().history.undo.len();
+        assert!(s.execute("object.move", &json!({"dx": "invalid"})).is_err());
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        assert!(std::sync::Arc::ptr_eq(&s.active_appearance_item.as_ref().unwrap().objects, &row.objects));
+        s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+        s.execute("object.move", &json!({"dx": 1, "dy": 0})).unwrap();
+        assert!(s.doc().unwrap().history.undo.last().unwrap().appearance_item.as_ref().unwrap().is_none());
     }
 }

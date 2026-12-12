@@ -252,6 +252,7 @@ impl Session {
         doc: u64,
         marks: GradientMarks,
         paints: Option<(&vectorcraft_tools::PaintDefaults, &vectorcraft_tools::PaintDefaults)>,
+        restore_row: bool,
     ) {
         let paint_restored = paints.is_some();
         let kept = match paints {
@@ -259,13 +260,14 @@ impl Session {
             None => self.gradient_marks(),
         };
         self.put_gradient_marks(kept);
-        self.apply_restored_gradient_marks(doc, marks, paint_restored);
+        self.apply_restored_gradient_marks(doc, marks, paint_restored, restore_row);
     }
 
     /// Apply a document's saved marks after invalidating current marks whose default paints changed. When a step
     /// keeps both a mark on art and a default-paint mark of one kind, the one on the gradient behind the active proxy
-    /// is put back, else the one on art.
-    pub(crate) fn apply_restored_gradient_marks(&mut self, doc: u64, marks: GradientMarks, paint_restored: bool) {
+    /// is put back, else the one on art. `restore_row` lets marks select their row only when history
+    /// did not supply an explicit row snapshot.
+    pub(crate) fn apply_restored_gradient_marks(&mut self, doc: u64, marks: GradientMarks, paint_restored: bool, restore_row: bool) {
         let ours = |m: &Option<(usize, StopOwner)>| m.is_some_and(|(_, o)| o.restored_with(doc, paint_restored));
         // Marks selected on an Appearance row other than the top one put that row back as the active item when the step
         // restores the selection they were made with, no row is active, every restored mark was made on that row and
@@ -304,6 +306,7 @@ impl Session {
         let item = restored.first().and_then(|o| o.item).filter(|i| restored.iter().all(|o| on_selection(o) && o.item == Some(*i)));
         let restored_default = item.is_some_and(|i| defaults.iter().any(|d| d.item != Some(i)));
         if let Some(item) = item
+            && restore_row
             && !kept_default
             && !restored_default
             && self.appearance_item().is_none()

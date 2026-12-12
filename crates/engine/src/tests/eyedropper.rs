@@ -1447,7 +1447,7 @@ fn a_sampled_color_goes_to_the_active_fill_row_of_type() {
     let mut s = session();
     let (_, dst) = source_and_type_with_a_fill(&mut s);
     let row = s.appearance_item().unwrap();
-    s.execute("paint.sampleColor", &json!({"color": "#ff0000"})).unwrap();
+    click(&mut s, 325.0, 35.0, Mods { shift: true, ..Default::default() });
     let n = node(&s, dst);
     assert_eq!(fill_hex(&n, Some(row)), "#ff0000");
     assert_eq!(character_fill(&n), "#000000");
@@ -2076,5 +2076,206 @@ fn row_history_outside_commands_keep_manual_rows_during_ordinary_previews() {
         assert_eq!(s.fill_active, !failed);
         s.cancel_interaction().unwrap();
         assert_eq!(s.fill_active, !failed);
+    }
+}
+
+/// A mixed-target edit records row history only when the selected object's own stack changed.
+#[test]
+fn row_history_unchanged_targets_keep_later_panel_choices() {
+    for command in ["appearance.removeItem", "appearance.clear", "appearance.reduceToBasic"] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0);
+        if command == "appearance.clear" {
+            s.execute(command, &json!({})).unwrap();
+        }
+        let b = rect(&mut s, 100.0);
+        s.execute("appearance.addFill", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        let before = node(&s, a);
+        let undo = undo_len(&s);
+        let mut params = json!({"ids": [a.0, b.0]});
+        if command == "appearance.removeItem" {
+            params["index"] = json!(2);
+        }
+        s.execute(command, &params).unwrap();
+        assert_eq!(node(&s, a), before);
+        assert_eq!(undo_len(&s), undo + 1);
+        s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), Some(1), "{command}: A had no stack edit to undo");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), Some(1));
+        assert!(s.execute(command, &json!({"ids": [a.0, b.0], "index": "invalid", "target": "invalid"})).is_err());
+        assert_eq!(s.appearance_item(), Some(1));
+    }
+}
+
+/// Mixed-target edits preserve an unchanged active row through history and scope cancellation.
+#[test]
+fn row_history_mixed_targets_preserve_the_unchanged_row() {
+    for command in ["appearance.removeItem", "appearance.clear", "appearance.reduceToBasic"] {
+        for cancel in [false, true] {
+            let mut s = session();
+            let a = rect(&mut s, 10.0);
+            if command == "appearance.clear" {
+                s.execute(command, &json!({})).unwrap();
+            }
+            let b = rect(&mut s, 100.0);
+            s.execute("appearance.addFill", &json!({})).unwrap();
+            s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+            s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+            let before_a = node(&s, a);
+            let before_b = node(&s, b);
+            let scope = cancel.then(|| s.begin_undo_scope().unwrap());
+            let mut params = json!({"ids": [a.0, b.0]});
+            if command == "appearance.removeItem" {
+                params["index"] = json!(2);
+            }
+            s.execute(command, &params).unwrap();
+            let after_b = node(&s, b);
+            assert_eq!(node(&s, a), before_a);
+            assert_ne!(after_b, before_b);
+            assert_eq!(s.appearance_item(), Some(0), "{command}: unchanged A keeps its row");
+            if let Some(scope) = scope {
+                s.end_undo_scope(scope, true);
+            } else {
+                s.execute("edit.undo", &json!({})).unwrap();
+            }
+            assert_eq!(node(&s, a), before_a);
+            assert_eq!(node(&s, b), before_b);
+            assert_eq!(s.appearance_item(), Some(0));
+            if !cancel {
+                s.execute("edit.redo", &json!({})).unwrap();
+                assert_eq!(node(&s, b), after_b);
+                assert_eq!(s.appearance_item(), Some(0));
+            }
+        }
+    }
+}
+
+/// Canceling a mixed Clear restores the other target without losing the unchanged row.
+#[test]
+fn row_history_mixed_clear_cancellation_keeps_the_unchanged_row() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    s.execute("appearance.clear", &json!({})).unwrap();
+    let b = rect(&mut s, 100.0);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let before = node(&s, b);
+    let scope = s.begin_undo_scope().unwrap();
+    s.execute("appearance.clear", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_ne!(node(&s, b), before);
+    s.end_undo_scope(scope, true);
+    assert_eq!(node(&s, b), before);
+    assert_eq!(s.appearance_item(), Some(0));
+}
+
+/// Copies preserve the source's row; moves clear it and restore it with Undo.
+#[test]
+fn row_history_transfer_only_remaps_the_objects_it_writes() {
+    for copy in [false, true] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0);
+        s.execute("appearance.addFill", &json!({})).unwrap();
+        let b = rect(&mut s, 100.0);
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        let before = node(&s, a);
+        let params = json!({"source": a.0, "target": b.0, "copy": copy});
+        let mut refused = params.clone();
+        refused["target"] = json!(a.0);
+        assert!(s.execute("appearance.transfer", &refused).is_err());
+        assert_eq!(s.appearance_item(), Some(0));
+        s.execute("appearance.transfer", &params).unwrap();
+        assert_eq!(s.appearance_item(), copy.then_some(0));
+        if copy {
+            assert_eq!(node(&s, a), before);
+            s.execute("appearance.setActiveItem", &json!({"index": 2})).unwrap();
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(node(&s, a), before);
+        assert_eq!(s.appearance_item(), Some(if copy { 2 } else { 0 }));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), copy.then_some(2));
+    }
+}
+
+/// Explicit inactive row snapshots take precedence over marks retained on a lower gradient row.
+#[test]
+fn row_history_gradient_marks_do_not_reactivate_an_explicitly_inactive_row() {
+    for grouped in [false, true] {
+        let mut s = session();
+        let source = rect(&mut s, 300.0);
+        s.execute("appearance.addFill", &json!({})).unwrap();
+        s.execute("paint.editGradient", &json!({"item": 0})).unwrap();
+        s.execute("appearance.setItem", &json!({"index": 2, "color": "#ff0000"})).unwrap();
+        let target = rect(&mut s, 10.0);
+        s.execute("appearance.addFill", &json!({})).unwrap();
+        s.execute("paint.editGradient", &json!({"item": 0})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+        let before = node(&s, target);
+        if grouped {
+            s.begin_undo_group();
+        }
+        assert!(s.execute("appearance.copyFrom", &json!({"source": u64::MAX})).is_err());
+        assert_eq!(s.appearance_item(), None);
+        s.execute("appearance.copyFrom", &json!({"source": source.0})).unwrap();
+        if grouped {
+            s.end_undo_group(true);
+        } else {
+            s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+            s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+            s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(node(&s, target), before);
+        assert_eq!(s.appearance_item(), None);
+        if !grouped {
+            // Save an inactive redo snapshot with a still-stored mark on the lower row as well.
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(s.appearance_item(), None);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.appearance_item(), None);
+        }
+        s.execute("paint.setFill", &json!({"color": "#ffff00"})).unwrap();
+        assert_eq!(fill_hex(&node(&s, target), None), "#ffff00");
+        assert_eq!(node(&s, target).appearance.fill_at(Some(0)), before.appearance.fill_at(Some(0)));
+    }
+}
+
+/// Canceling a scope restores its start row once, so an inactive start keeps the current proxy.
+#[test]
+fn row_history_scope_cancellation_restores_only_its_start_row() {
+    for joined in [false, true] {
+        for start in [None, Some(0), Some(1)] {
+            for changed in [false, true] {
+                let mut s = session();
+                let dst = rect(&mut s, 10.0);
+                s.execute("appearance.setActiveItem", &json!({"index": json!(start)})).unwrap();
+                if joined {
+                    s.begin_undo_group();
+                }
+                let scope = s.begin_undo_scope().unwrap();
+                s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+                let before = node(&s, dst);
+                if changed {
+                    s.execute("appearance.removeItem", &json!({"index": 0})).unwrap();
+                } else {
+                    assert!(s.execute("appearance.removeItem", &json!({"index": "invalid"})).is_err());
+                }
+                s.execute("paint.toggleActive", &json!({"fill": false})).unwrap();
+                s.end_undo_scope(scope, true);
+                assert_eq!(node(&s, dst), before);
+                assert_eq!(s.appearance_item(), if changed { start } else { Some(0) });
+                assert_eq!(s.fill_active, changed && start == Some(0), "joined={joined}, start={start:?}, changed={changed}");
+                if joined {
+                    s.end_undo_group(false);
+                }
+            }
+        }
     }
 }

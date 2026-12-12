@@ -866,6 +866,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    let restore_gradient_row = restored_item.is_none();
     if let Some(item) = restored_item {
         s.restore_appearance_item(item);
     }
@@ -875,7 +876,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     }
     if let Some(marks) = restored {
         let after = s.paint.clone();
-        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)));
+        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     Ok(json!({ "undone": label }))
 }
@@ -922,6 +923,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     st.leave_isolation_if_gone();
     super::globaledit::follow_history(st);
     st.drop_stale_variables_highlight();
+    let restore_gradient_row = restored_item.is_none();
     if let Some(item) = restored_item {
         s.restore_appearance_item(item);
     }
@@ -931,7 +933,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     }
     if let Some(marks) = restored {
         let after = s.paint.clone();
-        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)));
+        s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
     Ok(json!({ "redone": label }))
 }

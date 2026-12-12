@@ -42,6 +42,7 @@ pub struct HistoryEntry {
     /// step that keeps them as they are when it is undone or redone.
     pub(crate) gradient_marks: Option<crate::cmd::gradient::GradientMarks>,
     /// Active Appearance row restored with this step; the outer `None` leaves session state alone.
+    /// Subject IDs share their immutable allocation with the panel and neighboring snapshots.
     pub(crate) appearance_item: Option<Option<crate::cmd::appearance::ActiveItem>>,
     /// The step remapped rows; ordinary paint edits leave gradient-mark restoration in charge.
     pub(crate) appearance_item_changed: bool,

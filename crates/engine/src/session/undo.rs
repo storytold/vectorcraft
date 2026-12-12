@@ -91,14 +91,14 @@ impl Session {
     /// documents opened after this open no undo group.
     pub fn end_undo_group(&mut self, cancel: bool) {
         self.explicit_undo_group = None;
-        self.close_undo_groups(cancel, None);
+        self.close_undo_groups(cancel, None, None);
     }
 
     /// [`Session::end_undo_group`] without ending a group begun with `edit.undoGroup.begin`, for the
     /// document with [`DocState::uid`] `only` alone when given. The groups that stay open follow the
     /// journal entries and batch steps of theirs that a cancel renumbers. A cancel restores gradient marks with their
     /// document and keeps other documents' default-paint marks only when their fill or stroke stays unchanged.
-    fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>) {
+    fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>, scope_item: Option<Option<crate::cmd::appearance::ActiveItem>>) {
         let mut journal: Vec<(usize, Option<usize>)> = vec![];
         let mut steps: Vec<BatchSteps> = vec![];
         // The selected gradient stops, midpoints and freeform points and the paints each canceled group began with.
@@ -134,7 +134,7 @@ impl Session {
                     && e.appearance_item_changed
                     && let Some(item) = e.appearance_item
                 {
-                    restored_item = Some(item);
+                    restored_item = Some(scope_item.clone().unwrap_or(item));
                 }
                 kept = kept.without_art_in(st.uid);
                 if let Some(m) = e.gradient_marks {
@@ -159,6 +159,7 @@ impl Session {
                 steps.extend(g.steps);
             }
         }
+        let restore_gradient_row = restored_item.is_none();
         if let Some(item) = restored_item {
             self.restore_appearance_item(item);
         }
@@ -169,7 +170,7 @@ impl Session {
         self.put_gradient_marks(kept);
         for (uid, m, paint, group_paints_restored) in marks {
             let m = if group_paints_restored { m.matching_defaults(&paint, &self.paint) } else { m };
-            self.apply_restored_gradient_marks(uid, m, group_paints_restored);
+            self.apply_restored_gradient_marks(uid, m, group_paints_restored, restore_gradient_row);
         }
         // A batch that edited two of the documents is in both groups.
         journal.sort_unstable();
@@ -250,13 +251,6 @@ impl Session {
         Some(numbers)
     }
 
-    /// [`Session::end_undo_group`] for the open document with [`DocState::uid`] `uid` only (it may
-    /// have closed since): its open undo group closes, and undo groups open in other documents stay
-    /// open.
-    fn end_document_undo_group(&mut self, uid: u64, cancel: bool) {
-        self.close_undo_groups(cancel, Some(uid));
-    }
-
     /// Make the edits that follow in the active document one undo step, until
     /// [`Session::end_undo_scope`]: open an undo group there or, when one is open already, join it,
     /// so that the edits are part of its step. `None` without a document.
@@ -298,19 +292,7 @@ impl Session {
     /// that the scope's first edit recorded goes too. The open undo groups drop the cut entries.
     pub fn end_undo_scope(&mut self, scope: UndoScope, cancel: bool) {
         let Some((doc, selection, first)) = scope.joined else {
-            let restore = cancel
-                && self.active().is_some_and(|st| {
-                    st.uid == scope.uid
-                        && st
-                            .undo_group
-                            .as_ref()
-                            .and_then(|g| g.first.as_ref())
-                            .is_some_and(|f| st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, f) && e.appearance_item_changed))
-                });
-            self.end_document_undo_group(scope.uid, cancel);
-            if restore {
-                self.restore_appearance_item(scope.appearance_item);
-            }
+            self.close_undo_groups(cancel, Some(scope.uid), Some(scope.appearance_item));
             return;
         };
         let menu = self.menu.clone();
