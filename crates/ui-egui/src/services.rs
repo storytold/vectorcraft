@@ -12,6 +12,9 @@ pub type ReadFn = Box<dyn Fn(&str) -> Result<Vec<u8>, String>>;
 /// is not read.
 pub type ReadHeadFn = Box<dyn Fn(&str, usize) -> Result<Vec<u8>, String>>;
 
+/// Creates a whole new file; `Ok(false)` means its name is already taken.
+pub type WriteNewFn = Arc<dyn Fn(&str, &[u8]) -> Result<bool, String> + Send + Sync>;
+
 pub type WriteFn = Box<dyn FnMut(&str, &[u8]) -> Result<(), String>>;
 
 /// A save writer that keeps typed filesystem failures, on either the UI or background thread.
@@ -94,6 +97,8 @@ pub struct Services {
     /// Write a file from any thread (desktop): lets Background Save and Export write off the UI
     /// thread ([`background`]). Without it they run at once.
     pub write_shared: Option<background::SharedWriteFn>,
+    /// Exclusive creation for exports: never replace a destination without consent.
+    pub write_new: Option<WriteNewFn>,
     /// Write a file from any thread with what a filler writes into it (desktop): native saves
     /// stream into the file as they are encoded instead of being held whole in memory first.
     /// Without it they are encoded, then written with `write` / `write_shared`.

@@ -359,7 +359,7 @@ fn on_disk(r: &Value) -> BTreeMap<String, Vec<u8>> {
 /// commands, journaled, and writes nothing; the export it gives writes the files the command
 /// writes, with the same names (`-2` included), sub-folders, bytes and reply, into a folder, as a
 /// zip in it and without a folder, through the writer it is given. Export for Screens remembers
-/// its settings when it is prepared.
+/// its settings only when successful completion is applied.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_prepared_export_writes_what_the_command_writes() {
@@ -392,8 +392,13 @@ fn a_prepared_export_writes_what_the_command_writes() {
     let want = export(&mut s, p.clone());
     let (got, files) = write_prepared(s.prepare_screen_export("document.exportForScreens", &p).unwrap());
     assert_eq!((got, files.len()), (want, 0));
-    // The settings are remembered when the export is prepared.
-    s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "pre-", "formats": rows})).unwrap();
+    // Preparation leaves settings alone; the successful completion applies them.
+    let before = s.doc().unwrap().doc.export_settings.clone();
+    let mut prepared = s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "pre-", "formats": rows})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.export_settings, before);
+    let settings = prepared.take_settings().unwrap();
+    write_prepared(prepared);
+    settings.remember(&mut s);
     assert_eq!(s.doc().unwrap().doc.export_settings.get("prefix"), Some(&json!("pre-")));
     // The Asset Export panel's export.
     s.execute("select.all", &json!({})).unwrap();
@@ -904,6 +909,17 @@ fn a_presets_folder_outside_the_read_root_is_left_out_of_the_reply() {
     assert!(!r.to_string().contains(&folder), "{r}");
     // Inside the read roots, or given by the client: whole.
     assert_eq!(run(&mut s, &both, json!({"exportPreset": "Kept"}))["files"], json!([format!("{folder}/1x/Artboard-1.png")]));
+    s.replace_check = Some(std::sync::Arc::new(|_| true));
+    let r = run(&mut s, &write_only, json!({"exportPreset": "Kept"}));
+    assert_eq!(r["replaces"], json!(["1x/Artboard-1.png"]));
+    assert!(!r.to_string().contains(&folder));
+    assert_eq!(run(&mut s, &both, json!({"exportPreset": "Kept"}))["replaces"], json!([format!("{folder}/1x/Artboard-1.png")]));
+    let r = run(&mut s, &write_only, json!({"exportPreset": "Kept", "zip": true}));
+    assert!(r["replaces"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().ends_with(".zip")));
+    assert!(!r.to_string().contains(&folder), "ZIP replacement names also hide the preset folder");
+    let r = run(&mut s, &write_only, json!({"exportPreset": "Kept", "folder": folder}));
+    assert_eq!(r["replaces"], json!([format!("{folder}/1x/Artboard-1.png")]), "an explicitly supplied folder stays whole");
+    s.replace_check = None;
     let r = run(&mut s, &write_only, json!({"exportPreset": "Kept", "folder": folder, "zip": true}));
     assert!(r["path"].as_str().is_some_and(|p| p.starts_with(&format!("{folder}/")) && p.ends_with(".zip")), "{r}");
 }
@@ -1558,4 +1574,81 @@ fn include_bleed_native_files_hold_the_bleed_once() {
     let [(name, bytes)] = &files(&r)[..] else { panic!("one file: {r}") };
     let (t, _) = reopened(name, bytes);
     assert_eq!(t.doc().unwrap().doc.setup.bleed, [9.0; 4]);
+}
+
+/// Preparing is not a successful export; completion belongs to its source tab and start order.
+#[test]
+fn prepared_exports_remember_only_successful_settings_in_start_order() {
+    let mut s = session(1);
+    let first_uid = s.active().unwrap().uid;
+    let mut older = s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "older-"})).unwrap();
+    let old_settings = older.take_settings().unwrap();
+    let mut newer = s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "newer-"})).unwrap();
+    let new_settings = newer.take_settings().unwrap();
+    newer.write(&mut |_, _| Ok(())).unwrap();
+    s.execute("file.new", &json!({})).unwrap();
+    new_settings.remember(&mut s);
+    assert!(s.active().unwrap().doc.export_settings.is_empty(), "the front tab keeps its settings");
+    assert_eq!(s.document_mut(first_uid).unwrap().doc.export_settings["prefix"], "newer-");
+    older.write(&mut |_, _| Ok(())).unwrap();
+    old_settings.remember(&mut s);
+    assert_eq!(s.document_mut(first_uid).unwrap().doc.export_settings["prefix"], "newer-", "late older completion cannot overwrite newer settings");
+    let mut pending = s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "pending-"})).unwrap();
+    let pending_settings = pending.take_settings().unwrap();
+    s.execute("assets.settings.set", &json!({"prefix": "chosen-"})).unwrap();
+    pending_settings.remember(&mut s);
+    assert_eq!(s.active().unwrap().doc.export_settings["prefix"], "chosen-", "a newer settings change wins too");
+}
+
+#[test]
+fn prepared_exports_do_not_remember_after_revert_or_close() {
+    for close in [false, true] {
+        let mut s = session(1);
+        let uid = s.active().unwrap().uid;
+        let dir = vectorcraft_testkit::TempDir::new("prepared-settings-revert");
+        s.execute("document.save", &json!({"path": dir.join("saved.vectorcraft").to_string_lossy()})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 2, "y": 3, "width": 4, "height": 5})).unwrap();
+        let mut export = s.prepare_screen_export("document.exportForScreens", &json!({"prefix": "pending-"})).unwrap();
+        let settings = export.take_settings().unwrap();
+        if close {
+            s.execute("file.close", &json!({})).unwrap();
+        } else {
+            s.execute("file.revert", &json!({})).unwrap();
+        }
+        settings.remember(&mut s);
+        assert!(s.document_mut(uid).is_none_or(|st| st.doc.export_settings.is_empty()));
+    }
+}
+
+/// A collision at preparation must not discard settings when the file disappears before writing.
+#[test]
+fn collision_bearing_prepared_exports_keep_settings_until_success() {
+    for fail in [false, true] {
+        let mut s = session(1);
+        let dir = vectorcraft_testkit::TempDir::new("prepared-collision-settings");
+        let path = dir.join("proof-Artboard-1.svg");
+        std::fs::write(&path, b"old picture").unwrap();
+        s.replace_check = Some(std::sync::Arc::new(|p| std::path::Path::new(p).exists()));
+        let mut export = s
+            .prepare_screen_export(
+                "document.exportForScreens",
+                &json!({
+                    "folder": dir.to_string_lossy(), "formats": [{"format": "svg"}], "prefix": "proof-"
+                }),
+            )
+            .unwrap();
+        assert!(!export.replaced(s.replace_check.as_ref()).is_empty());
+        let settings = export.take_settings().expect("settings survive the preparation collision");
+        assert!(s.active().unwrap().doc.export_settings.is_empty());
+        std::fs::remove_file(path).unwrap();
+        assert!(export.replaced(s.replace_check.as_ref()).is_empty());
+        let result = export.write(&mut |_, _| if fail { Err(EngineError::Other("disk full".into())) } else { Ok(()) });
+        if result.is_ok() {
+            settings.remember(&mut s);
+        }
+        assert_eq!(s.active().unwrap().doc.export_settings.is_empty(), fail);
+        if !fail {
+            assert_eq!(s.active().unwrap().doc.export_settings["prefix"], "proof-");
+        }
+    }
 }

@@ -126,7 +126,7 @@ pub(crate) use screens::{
 };
 pub use screens::{
     PRESET_FILE_EXTS as SCREEN_EXPORT_PRESET_EXTS, PRESET_FILE_FORMAT as SCREEN_EXPORT_PRESET_FORMAT, PRESET_KEYS as SCREEN_EXPORT_PRESET_KEYS,
-    PRESETS as SCREEN_PRESETS, SHARED_KEYS as SCREEN_SETTINGS_KEYS, ScreenExport, ScreenExportPreset, ScreenSize,
+    PRESETS as SCREEN_PRESETS, SHARED_KEYS as SCREEN_SETTINGS_KEYS, ScreenExport, ScreenExportPreset, ScreenExportSettings, ScreenSize,
     builtin_presets as screen_export_builtin_presets, first_file as screen_first_file, preset_list as screen_export_preset_list,
     preset_rows as screen_preset_rows, validate_naming as validate_screen_naming,
 };
@@ -155,6 +155,8 @@ mod formats;
 pub(crate) use access::FILES_READ;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::list_dir;
+#[cfg(not(target_arch = "wasm32"))]
+pub use access::write_new_file_with;
 pub(crate) use access::{READ_TOO_LARGE, check_images_in, check_scripts_of, with_read_limit, with_readable_settings_folder};
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use access::{SCRIPT_OPEN_MAX_BYTES, SCRIPT_OPEN_TOO_LARGE};
@@ -177,8 +179,18 @@ pub(crate) use access::{drive_share_path, share_path, touched};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{may_read, may_write};
 pub use commands::specs;
-pub use export_names::{artboard_file_names, in_document_portal, portal_grants_only, with_black_output};
-pub(crate) use export_names::{artboard_file_names_keeping_dots, default_name, merge, unique_file_names_keeping_dots, write_or_return};
+
+/// An export failure for a folder obtained from saved settings: hide its path outside the read roots.
+pub fn name_export_error(error: EngineError, folder: &str) -> EngineError {
+    access::naming_in_error(error, folder)
+}
+
+pub use export_names::{
+    ReplaceCheck, artboard_file_names, export_destination_key, in_document_portal, portal_grants_only, replaced, with_black_output,
+};
+pub(crate) use export_names::{
+    artboard_file_names_keeping_dots, default_name, merge, replaces_reply, unique_file_names_keeping_dots, write_or_return,
+};
 use export_names::{distinct_names_by, write_encoded};
 use formats::{ARTBOARD, ARTBOARDS, RANGE, USE_ARTBOARDS, import_name, writable};
 pub use formats::{

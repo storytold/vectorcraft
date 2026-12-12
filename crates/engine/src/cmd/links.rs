@@ -2742,7 +2742,7 @@ fn copy_into_folder(from: &str, bytes: &[u8], dir: &Path) -> Result<(String, boo
             let e = fileio::naming_in_error(EngineError::Other(e), &to_text);
             std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
         })?;
-        vectorcraft_format::write_new_with(to, |f| f.write_all(bytes))
+        fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
     // A file there that automation may not read isn't taken for the same file.
     let same = |to: &Path, m: &std::fs::Metadata| {
@@ -3423,7 +3423,7 @@ fn write_numbered(dir: &str, name: &str, bytes: &[u8]) -> Result<String> {
     use std::io::Write as _;
     let create = |to: &Path| {
         crate::file_access::check_write(&to.to_string_lossy()).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e))?;
-        vectorcraft_format::write_new_with(to, |f| f.write_all(bytes))
+        fileio::write_new_file_with(&to.to_string_lossy(), |f| f.write_all(bytes))
     };
     match fileio::copy_new(Path::new(name), Path::new(dir), create, |_, _| false) {
         Ok(Some(fileio::Placed::Copied(to) | fileio::Placed::Kept(to))) => Ok(to.to_string_lossy().into_owned()),

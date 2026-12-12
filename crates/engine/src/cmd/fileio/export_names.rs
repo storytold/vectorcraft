@@ -191,6 +191,23 @@ pub fn portal_grants_only<'a>(path: &str, paths: impl IntoIterator<Item = &'a st
     )))
 }
 
+/// Whether a file an export is about to write may not be replaced without asking
+/// ([`Session::replace_check`]); callable from any thread.
+pub type ReplaceCheck = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// The files among `paths`, those an export is about to write, that `check` says to ask about. A
+/// path outside the automation roots in force is not one of them: writing it is refused.
+pub fn replaced<'a>(check: Option<&ReplaceCheck>, paths: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let Some(check) = check else { return Vec::new() };
+    let may_write = |p: &str| crate::file_access::check_write_unrecorded(p).is_ok();
+    paths.into_iter().filter(|p| may_write(p) && check(p)).map(str::to_string).collect()
+}
+
+/// The reply of an export that writes nothing because it would replace `files`.
+pub(crate) fn replaces_reply(files: &[String]) -> Value {
+    json!({ "replaces": files })
+}
+
 /// The file a write to `path` creates when `path` is a link (or a chain of at most 40 links) that
 /// leads to a file that does not exist yet.
 #[cfg(not(target_arch = "wasm32"))]
@@ -287,5 +304,59 @@ mod tests {
         let (a, side) = (d.join("a.svg"), d.join("side.svg"));
         assert!(distinct_write_targets([a.to_str().unwrap(), side.to_str().unwrap()]).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A destination compared by its resolved parent, including parents not yet created.
+/// File names follow export case folding; resolved parent identities keep their case.
+pub fn export_destination_key(path: &str) -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    let path = crate::file_access::resolve(path)
+        .ok()
+        .or_else(|| dangling_target(path))
+        .or_else(|| std::path::absolute(path).ok())
+        .unwrap_or_else(|| std::path::PathBuf::from(path));
+    #[cfg(target_arch = "wasm32")]
+    let path = std::path::PathBuf::from(path);
+    match (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+        (Some(dir), Some(name)) => dir.join(super::screens::fold(name)),
+        _ => path,
+    }
+    .to_string_lossy()
+    .into_owned()
+}
+
+#[cfg(all(test, unix))]
+mod destination_tests {
+    use super::export_destination_key;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn destinations_keep_case_sensitive_parent_identity() {
+        let dir = vectorcraft_testkit::TempDir::new("export-parent-case");
+        for parent in ["A", "a"] {
+            std::fs::create_dir(dir.join(parent)).unwrap();
+        }
+        std::os::unix::fs::symlink("A/result", dir.join("picture.png")).unwrap();
+        std::os::unix::fs::symlink("a/result", dir.join("model.obj")).unwrap();
+        let key = |p: &str| export_destination_key(&dir.join(p).to_string_lossy());
+        assert_ne!(key("picture.png"), key("model.obj"));
+        assert_eq!(key("picture.png"), key("A/RESULT"));
+        std::os::unix::fs::symlink("A", dir.join("alias")).unwrap();
+        assert_eq!(key("alias/result"), key("A/result"));
+        assert_ne!(key("missing/result"), key("A/result"));
+    }
+
+    #[test]
+    fn destinations_resolve_aliases_above_missing_parents() {
+        let dir = vectorcraft_testkit::TempDir::new("export-destination");
+        std::os::unix::fs::symlink(".", dir.join("alias")).unwrap();
+        let key = |name: &str| export_destination_key(&dir.join(name).to_string_lossy());
+        assert_eq!(key("alias/new/nested/picture.png"), key("new/nested/picture.png"));
+        assert_ne!(key("alias/new/other.png"), key("new/nested/picture.png"));
+        std::os::unix::fs::symlink("missing", dir.join("dangling")).unwrap();
+        assert_ne!(key("dangling/picture.png"), key("new/nested/picture.png"));
+        std::os::unix::fs::symlink("picture.png", dir.join("linked.png")).unwrap();
+        assert_eq!(key("linked.png"), key("picture.png"), "a file link is compared by the file its write creates");
     }
 }

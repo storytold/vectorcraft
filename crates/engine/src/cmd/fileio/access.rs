@@ -448,16 +448,24 @@ pub(crate) fn create_dir(path: &str) -> Result<()> {
 /// replaced. When the write fails part way, the file it started is removed.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_new_file(path: &str, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    may_write(path)?;
-    let err = |e: std::io::Error| EngineError::Other(format!("{path}: {e}"));
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(err)?;
-    let written = f.write_all(bytes).and_then(|()| vectorcraft_format::sync_file(&f));
-    drop(f);
-    written.map_err(|e| {
-        // Best effort: the partly written file is all there is to clean up.
-        let _ = std::fs::remove_file(path);
-        err(e)
+    write_new_file_with(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
+}
+
+/// Create a complete new file without replacing an existing destination. Uses the same
+/// open-directory confinement checks as the replacing writer and preserves `AlreadyExists`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn write_new_file_with(path: &str, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    crate::file_access::check_write(path).map_err(std::io::Error::other)?;
+    let path = std::path::Path::new(path);
+    if !crate::file_access::writes_checked() {
+        return vectorcraft_format::write_new_with(path, fill);
+    }
+    vectorcraft_format::write_new_checked(path, fill, |opened| {
+        #[cfg(unix)]
+        let checked = crate::file_access::check_write_real(opened);
+        #[cfg(not(unix))]
+        let checked = crate::file_access::check_write_unrecorded(&opened.to_string_lossy());
+        checked.map_err(std::io::Error::other)
     })
 }
 

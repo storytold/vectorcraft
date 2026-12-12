@@ -366,6 +366,9 @@ impl VectorcraftApp {
         if let Some(write) = s.write_shared.take() {
             s.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| file_access::check_write(p).and_then(|()| write(p, b))));
         }
+        if let Some(write) = s.write_new.take() {
+            s.write_new = Some(Arc::new(move |p: &str, b: &[u8]| file_access::check_write(p).and_then(|()| write(p, b))));
+        }
         if let Some(stream) = s.stream_shared.take() {
             s.stream_shared = Some(Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
                 file_access::check_write(p).and_then(|()| stream(p, fill))

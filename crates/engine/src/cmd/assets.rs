@@ -11,7 +11,8 @@ use vectorcraft_doc::{ExportAsset, NodeId};
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
     DEFAULT_FORMAT_3D, FORMATS_3D, SCREEN_SETTINGS_KEYS, TEXTURE_SIZE, TEXTURE_SIZES, check_screen_settings, create_dir, export_crop, export_screens,
-    image_maps, mesh_file_names, mesh_files, safe_file_name, store_screen_settings, textures, with_screen_export_preset, write_file,
+    image_maps, mesh_file_names, mesh_files, replaced, replaces_reply, safe_file_name, store_screen_settings, textures, with_screen_export_preset,
+    write_file,
 };
 use super::{CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, has_doc, ok, str_param, switch_or, text_param};
 
@@ -337,8 +338,12 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
         let name = Some(safe_file_name(&d.title)).filter(|t| !t.is_empty()).map_or_else(|| "3D Assets.zip".into(), |t| format!("{t}-3D.zip"));
         return match folder {
             Some(dir) => {
-                create_dir(dir)?;
                 let path = format!("{dir}/{name}");
+                let replaced = replaced(s.replace_check.as_ref(), [path.as_str()]);
+                if !replaced.is_empty() {
+                    return Ok(replaces_reply(&replaced));
+                }
+                create_dir(dir)?;
                 write_file(&path, &archive)?;
                 Ok(json!({ "path": path, "bytes": archive.len(), "files": names }))
             }
@@ -347,14 +352,16 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
     }
     match folder {
         Some(dir) => {
-            create_dir(dir)?;
-            let mut written = vec![];
-            for (name, bytes) in &files {
-                let path = format!("{dir}/{name}");
-                write_file(&path, bytes)?;
-                written.push(path);
+            let paths: Vec<String> = names.iter().map(|name| format!("{dir}/{name}")).collect();
+            let replaced = replaced(s.replace_check.as_ref(), paths.iter().map(String::as_str));
+            if !replaced.is_empty() {
+                return Ok(replaces_reply(&replaced));
             }
-            Ok(json!({ "files": written }))
+            create_dir(dir)?;
+            for (path, (_, bytes)) in paths.iter().zip(&files) {
+                write_file(path, bytes)?;
+            }
+            Ok(json!({ "files": paths }))
         }
         None => {
             let files: Vec<Value> =

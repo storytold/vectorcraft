@@ -292,6 +292,44 @@ fn package_is_written_in_the_background_as_it_is_at_once() {
     assert_eq!((command.as_str(), later_detail), ("file.showPackage", detail));
 }
 
+/// A package into a folder that holds files of the same names asks before it replaces them, with
+/// Background Export off and on: Cancel writes nothing, and OK writes the package.
+#[test]
+fn package_asks_before_replacing_files_that_are_there() {
+    for in_background in [false, true] {
+        let dir = Folder::new(if in_background { "replace-background" } else { "replace" });
+        let gate = Gate::default();
+        gate.open();
+        let (mut app, files) = saved_with_worker(&dir, &gate);
+        app.services.exists = Some(Arc::new(|p: &str| std::path::Path::new(p).exists()));
+        app.session.execute("prefs.set", &json!({"values": {"backgroundExport": in_background}})).unwrap();
+        let out = dir.path("out");
+        let root = std::path::Path::new(&out).join("card Folder");
+        let links = root.join("Links");
+        std::fs::create_dir_all(&links).unwrap();
+        std::fs::write(links.join("pic.png"), b"other art").unwrap();
+        for proceed in [false, true] {
+            package_dialog(&mut app, &out);
+            assert!(press_ok(&mut app), "closed");
+            background::wait_all(&mut app);
+            // The question asked while the dialog closes opens on the next frame.
+            let ctx = app.ui_ctx.clone().unwrap();
+            crate::tests::picks::draw_dialogs(&mut app, &ctx);
+            let there = confirm::open_replace_files(&app).unwrap_or_default();
+            assert_eq!(there.iter().map(std::path::PathBuf::from).collect::<Vec<_>>(), [links.join("pic.png")], "in the background: {in_background}");
+            crate::tests::picks::answer_replace(&mut app, proceed);
+            crate::tests::picks::draw_dialogs(&mut app, &ctx);
+            background::wait_all(&mut app);
+            let packaged = if in_background { !written(&files).is_empty() } else { root.join("card.vectorcraft").is_file() };
+            assert_eq!(packaged, proceed, "in the background: {in_background}");
+            if !in_background {
+                assert_eq!(std::fs::read(links.join("pic.png")).unwrap() == b"other art", !proceed);
+            }
+        }
+        assert_eq!(confirm::open_question(&app).unwrap().2, "file.showPackage");
+    }
+}
+
 #[test]
 fn edits_after_ok_do_not_reach_the_package() {
     let dir = Folder::new("snapshot");

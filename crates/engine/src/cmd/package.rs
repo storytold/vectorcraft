@@ -12,7 +12,7 @@ use vectorcraft_doc::{Document, LinkInfo};
 
 use serde_json::{Value, json};
 
-use super::fileio::{create_dir, document_path, shown_link, shown_path, write_file};
+use super::fileio::{ReplaceCheck, create_dir, document_path, replaced, replaces_reply, shown_link, shown_path, write_file};
 use super::links::LinkBase;
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or, text_param, unique_name};
 
@@ -65,6 +65,7 @@ fn packaged_name(path: Option<&Path>, family: &str, style: &str, data: &[u8]) ->
 }
 
 /// The options of a package.
+#[derive(Clone)]
 struct Options {
     copy_links: bool,
     links_folder: bool,
@@ -554,6 +555,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
 /// names, the report's Document Info text and the document as it is now
 /// ([`Session::prepare_package`]). [`Package::write`] collects and writes it without the session,
 /// on any thread.
+#[derive(Clone)]
 pub struct Package {
     o: Options,
     doc_path: String,
@@ -567,6 +569,8 @@ pub struct Package {
     /// The read roots in force where the package was prepared: [`Package::write`] collects under
     /// them.
     scope: crate::file_access::ScopeHandle,
+    /// [`Package::asking`]'s check.
+    replace_check: Option<ReplaceCheck>,
 }
 
 impl Session {
@@ -614,10 +618,16 @@ fn prepare(s: &mut Session, p: &Value) -> Result<Package> {
     let doc = if let std::borrow::Cow::Owned(kept) = super::fileio::with_readable_settings_folder(&doc) { std::sync::Arc::new(kept) } else { doc };
     let links_from = s.doc()?.links_from.clone().unwrap_or_else(|| doc_path.clone());
     let scope = crate::file_access::ScopeHandle::capture();
-    Ok(Package { o, doc_path, links_from, stem, name, root, info, doc, scope })
+    Ok(Package { o, doc_path, links_from, stem, name, root, info, doc, scope, replace_check: None })
 }
 
 impl Package {
+    /// The package, whose [`Package::write`] writes nothing into a folder and replies
+    /// `{replaces: [path…]}` when `check` holds for files it would write there.
+    pub fn asking(self, check: Option<ReplaceCheck>) -> Self {
+        Self { replace_check: check, ..self }
+    }
+
     /// Collect the linked files and fonts and write the package's files with `write` into
     /// `folder/name`, making its folders first, or into the zip without a folder → the reply of
     /// `file.package`, with the read roots in force where it was prepared, on any thread.
@@ -628,7 +638,7 @@ impl Package {
 
 /// [`Package::write`].
 fn collect_and_write(package: Package, write: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-    let Package { o, doc_path, links_from, stem, name, root, info, doc: original, scope: _ } = package;
+    let Package { o, doc_path, links_from, stem, name, root, info, doc: original, scope: _, replace_check } = package;
     let mut doc = (*original).clone();
     let doc_name = format!("{stem}.{}", vectorcraft_format::EXTENSION);
     let base = LinkBase { doc: Some(&doc_path), relative: Some(&links_from) };
@@ -676,6 +686,11 @@ fn collect_and_write(package: Package, write: &mut dyn FnMut(&str, &[u8]) -> Res
             // Never replace the open document or a file it links to: the folder may be the document's own.
             let sources: Vec<&str> = std::iter::once(doc_path.as_str()).chain(copied_sources.iter().map(String::as_str)).collect();
             check_no_overwrite(&root, &entries, &sources)?;
+            let paths: Vec<String> = entries.iter().map(|(rel, _)| root.join(rel).to_string_lossy().into_owned()).collect();
+            let replaced = replaced(replace_check.as_ref(), paths.iter().map(String::as_str));
+            if !replaced.is_empty() {
+                return Ok(replaces_reply(&replaced));
+            }
             for (rel, bytes) in &entries {
                 let path = root.join(rel);
                 if let Some(dir) = path.parent() {
