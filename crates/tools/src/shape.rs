@@ -29,7 +29,8 @@
 //! its number of sides, as with the Selection tool; a drag on one of the
 //! box's eight handles scales the selection, a press on the selection's centre point (Show Center)
 //! moves it, and one just outside a corner of its box turns it about that centre, as the Selection
-//! tool's handles, centre point and rotate zone do; a press anywhere else draws a new shape (#5477).
+//! tool's handles, centre point and rotate zone do (Alt at the release of a turn turns a copy); a
+//! press anywhere else draws a new shape (#5477).
 //!
 //! With Smart Guides and Snap to Tangent on, a circle drawn from its center with the Ellipse tool (Alt and Shift)
 //! takes the radius at which it touches a nearby path whenever its radius comes within the
@@ -93,8 +94,9 @@ enum SelectionDrag {
     /// Moving the selection by the centre point `hold`: `start` is where the press was, and the
     /// move has begun once the pointer left the drag threshold.
     Move { start: Point, hold: Point, began: bool, snap: Box<MoveSnap> },
-    /// Turning the selection about `center` from where the press was.
-    Rotate { center: Point, start: Point },
+    /// Turning the selection about `center` from where the press was. `last`: where the last drag
+    /// was, and whether Alt (a copy) was down then.
+    Rotate { center: Point, start: Point, last: Option<(Point, bool)> },
 }
 
 pub struct ShapeTool {
@@ -352,7 +354,7 @@ impl ShapeTool {
         } else {
             match hit_center(cx, ev.pos, cx.point_tol()) {
                 Some((_, hold)) => Some(SelectionDrag::Move { start: ev.pos, hold, began: false, snap: Box::new(MoveSnap::new(cx)) }),
-                None => self.over_rotate(cx, ev.pos).map(|center| SelectionDrag::Rotate { center, start: ev.pos }),
+                None => self.over_rotate(cx, ev.pos).map(|center| SelectionDrag::Rotate { center, start: ev.pos, last: None }),
             }
         };
         self.selection.as_ref()?;
@@ -391,13 +393,24 @@ impl ShapeTool {
                 self.snapped = (delta - unsnapped).hypot() > 1e-9;
                 self.guides = guides;
                 self.measure = cx.measurement_labels.then(|| (ev.pos, cx.offset_label(delta.x, delta.y)));
-                out.push(Action::Preview("object.transform".into(), json!({"matrix": matrix_json(Affine::translate(delta)), "copy": ev.mods.alt})));
+                // An Alt-drag copy follows Draw Behind, as the Selection tool's does.
+                let mut params = json!({"matrix": matrix_json(Affine::translate(delta)), "copy": ev.mods.alt});
+                if ev.mods.alt {
+                    params["drawBehind"] = json!(true);
+                }
+                out.push(Action::Preview("object.transform".into(), params));
                 out
             }
-            (PointerKind::Drag, SelectionDrag::Rotate { center, start }) => {
+            (PointerKind::Drag, SelectionDrag::Rotate { center, start, last }) => {
+                *last = Some((ev.pos, ev.mods.alt));
                 let (a, deg) = rotate_for_drag(*center, *start, ev.pos, ev.mods.shift);
                 self.measure = cx.transform_tools_guides.then(|| (ev.pos, format!("{:.1}°", -deg)));
-                vec![Action::Preview("object.transform".into(), json!({"matrix": matrix_json(a), "copy": false}))]
+                // Alt rotates a copy and leaves the original, as the Selection tool's rotation does.
+                let mut params = json!({"matrix": matrix_json(a), "copy": ev.mods.alt});
+                if ev.mods.alt {
+                    params["drawBehind"] = json!(true);
+                }
+                vec![Action::Preview("object.transform".into(), params)]
             }
             (PointerKind::Drag, SelectionDrag::Scale { handle, bx, areas, snap, last }) => {
                 // As the Selection tool scales: in the box's own frame, the moved handle snapped,
@@ -446,11 +459,17 @@ impl ShapeTool {
                 out.push(Action::Commit);
                 out
             }
-            (PointerKind::Up, SelectionDrag::Rotate { .. }) => {
+            (PointerKind::Up, SelectionDrag::Rotate { last, .. }) => {
+                // Alt pressed or let go after the last drag: the rotation is previewed again at
+                // that drag's position with Alt as it is at the release, as the Selection tool does.
+                let again = last.filter(|(_, alt)| *alt != ev.mods.alt).map(|(pos, _)| pos);
+                let mut out =
+                    again.and_then(|pos| self.selection_pointer(cx, &PointerEvent { kind: PointerKind::Drag, pos, ..*ev })).unwrap_or_default();
                 self.selection = None;
                 self.guides.clear();
                 self.measure = None;
-                vec![Action::Commit]
+                out.push(Action::Commit);
+                out
             }
             _ => vec![],
         };

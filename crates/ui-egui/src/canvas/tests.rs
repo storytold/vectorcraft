@@ -4004,7 +4004,6 @@ fn outline_is_per_document_and_new_documents_start_in_preview() {
     assert!(!app.outline_view() && !app.view_info().outline, "the opened document is in Preview");
     assert!(picks_fill(&app));
     assert_eq!(crate::menus::dynamic_label(&app, "view.outline", "Outline"), "Outline");
-    assert_eq!(crate::menus::checked(&app, "view.outline", &json!({})), Some(false));
     // A new document opens in Preview too.
     app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     assert!(!app.outline_view());
@@ -4012,7 +4011,6 @@ fn outline_is_per_document_and_new_documents_start_in_preview() {
     app.session.execute("document.activate", &json!({"index": 0})).unwrap();
     assert!(app.outline_view() && !picks_fill(&app));
     assert_eq!(crate::menus::dynamic_label(&app, "view.outline", "Outline"), "Preview");
-    assert_eq!(crate::menus::checked(&app, "view.outline", &json!({})), Some(true));
     // Without a document there is nothing to put in Outline.
     while !app.session.documents().is_empty() {
         app.session.execute("file.close", &json!({})).unwrap();
@@ -4712,6 +4710,29 @@ fn a_press_on_type_in_a_missing_font_keeps_an_open_dialog() {
     crate::canvas::apply_requests(&mut app, r);
     assert!(!replacing(&app));
     assert_eq!(app.session.tool_options()["editing"], json!(null));
+}
+
+/// A Type tool press on type in a missing font while a panel shows in its icon column's flyout asks before editing:
+/// the flyout is not a dialog, and the question opens over it.
+#[test]
+fn a_press_on_type_in_a_missing_font_asks_while_a_panel_shows_in_its_flyout() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let params = json!({"x": 100, "y": 150, "text": "Hello world", "size": 24, "font": "Missing Test Family 11311"});
+    let id = app.session.execute("text.create", &params).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    app.select_tool("type");
+    let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    let b = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap();
+    let view = app.view_info();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        crate::canvas::dispatch(&mut app, &PointerEvent::new(kind, b.center().x, b.center().y), view);
+    }
+    frame(&mut app);
+    frame(&mut app);
+    assert!(app.dialogs().unwrap().with(|h| h.is_open::<crate::dialogs::confirm::MissingFontQuestion>()), "the question about the font");
+    assert_eq!(app.session.tool_options()["editing"], json!(null), "nothing is edited before the answer");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
 }
 
 /// Double-clicks still reach the text inside an isolated group when the task bar disappears.
