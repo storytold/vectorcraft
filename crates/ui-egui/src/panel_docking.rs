@@ -1006,7 +1006,8 @@ fn show_actions(ws: &Workspace<String>, space: &FloatSpace<String>, panel: &str,
         (None, true) => vec![Action::open(id, first_dock_panel(layout, panel))],
         (None, false) => {
             let size = space.size_of(&DragUnit::Panel(id.clone()), None);
-            let rect = cascaded_float_rect(layout, space, size).unwrap_or_else(|| space.place(size));
+            let placed = space.place(size);
+            let rect = cascaded_float_rect(layout, space, placed.size()).unwrap_or(placed);
             vec![Action::float(id, rect)]
         }
     }
