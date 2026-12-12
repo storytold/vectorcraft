@@ -2783,6 +2783,11 @@ message, as in `` `steps` must be a number, not "8" ``, and change nothing: `ste
 `object.envelope.makeWithMesh`, `resetWithMesh` and `object.mesh.create`; `fidelity` in `object.envelope.options`;
 `highlight` in `object.mesh.create`; and `opacity` in `object.mesh.setPointColor`. An explicit null is refused; omit the key to keep its default.
 `object.mesh.create` refuses an `at` that is not two numbers with `` `at` must be [x, y] ``.
+`object.mesh.create` leaves a compound path, or a path, of more than one subpath as it is
+([help page](https://web.archive.org/web/20220302121432/https://helpx.adobe.com/illustrator/using/meshes.html), Create
+mesh objects); a compound path of one path still converts. It converts the other objects it is given and lists each such object in `skipped`, with its `id` and
+`` a compound path can't become a gradient mesh: release it first `` (or `` a path of several subpaths can't become a
+gradient mesh: release it first ``) as `reason`; with nothing else to convert, it returns that error.
 
 The graph commands refuse a value of the wrong type, naming the key, and leave the graph and the undo history as they
 were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for `columnWidth` and `clusterWidth`;

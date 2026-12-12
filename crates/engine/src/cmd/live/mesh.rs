@@ -25,19 +25,19 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (rows, cols) = if at.is_some() { (1, 1) } else { (rows, cols) };
     let roots = roots_param(s, p)?;
-    // The distorted images left as they are, each with why.
-    let mut distorted = vec![];
+    // The distorted images and compound paths left as they are, each with why.
+    let mut skipped = vec![];
     let (ids, index) = s.edit("Create Gradient Mesh", |d, sel| {
         let mut out = vec![];
         let mut index = None;
         let mut refused = None;
-        distorted.clear();
+        skipped.clear();
         for id in &roots {
             let Some(n) = d.node(*id).cloned() else { continue };
             let m = if let NodeKind::Image(im) = &n.kind {
                 if n.is_distorted_image() {
                     let e = super::super::xform::distorted_image_error(C, *id);
-                    distorted.push(json!({"id": id.0, "reason": e.to_string()}));
+                    skipped.push(json!({"id": id.0, "reason": e.to_string()}));
                     refused.get_or_insert(e);
                     continue;
                 }
@@ -54,6 +54,21 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             } else {
                 let Some(path) = outline_of(&n) else { continue };
+                // A gradient mesh has one outline and no holes, so an object of more than one
+                // subpath stays as it is instead of losing all but its largest subpath.
+                if path.subpaths.iter().filter(|sp| sp.anchors.len() >= 2).count() > 1 {
+                    let e = bad(
+                        C,
+                        if matches!(n.kind, NodeKind::Compound { .. }) {
+                            "a compound path can't become a gradient mesh: release it first"
+                        } else {
+                            "a path of several subpaths can't become a gradient mesh: release it first"
+                        },
+                    );
+                    skipped.push(json!({"id": id.0, "reason": e.to_string()}));
+                    refused.get_or_insert(e);
+                    continue;
+                }
                 match n.appearance.fill_paint() {
                     // The points take the colours the gradient paints there.
                     Paint::Gradient(g) => {
@@ -92,8 +107,8 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(i) = index {
         r["index"] = json!(i);
     }
-    if !distorted.is_empty() {
-        r["skipped"] = json!(distorted);
+    if !skipped.is_empty() {
+        r["skipped"] = json!(skipped);
     }
     Ok(r)
 }
