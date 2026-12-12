@@ -426,6 +426,35 @@ fn reset_preferences_keeps_an_edit_of_general_units() {
     assert_eq!(c.session.active().unwrap().doc.units.key(), Prefs::default().units_general, "the document's units stay");
 }
 
+/// A General unit chosen in Preferences still sets the document's units, with one undo step, when another page is
+/// reset before Apply or OK.
+#[test]
+fn a_reset_of_another_page_keeps_a_general_units_edit() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    for apply in [true, false] {
+        let mut a = app();
+        a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        a.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        let undo = a.session.active().unwrap().history.undo.len();
+        open(&mut a, Some("Units"));
+        set_field(&mut a, "unitsGeneral", json!("inches")).unwrap();
+        let mut w = a.prefs.take().expect("Preferences is open");
+        let mut m = model::Live { app: &mut a, w: &mut w };
+        m.reset_page("Type");
+        if apply {
+            m.apply().unwrap();
+        }
+        a.prefs = Some(w);
+        if !apply {
+            confirm(&mut a).unwrap();
+        }
+        let st = a.session.active().unwrap();
+        assert_eq!(st.doc.units, vectorcraft_doc::Unit::Inches, "apply: {apply}");
+        assert_eq!(st.history.undo.len(), undo + 1, "one undo step, apply: {apply}");
+        assert_eq!(a.session.prefs.units_general, "inches");
+    }
+}
+
 /// Smart Guides, Snap to Grid and Enable Contextual Task Bar, the UI-only rows.
 fn ui_rows(a: &VectorcraftApp) -> (bool, bool, bool) {
     (a.ui.view.smart_guides, a.ui.view.snap_to_grid, a.ui.task_bar)
