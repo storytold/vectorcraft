@@ -277,11 +277,6 @@ impl Session {
         if self.pointer_held && self.batch_stash.is_none() {
             self.put_back_interaction();
             if self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool) {
-                // Keep the current point selection if a command changed its index during the drag.
-                // If the preview deselected the point, dropping the press restores its selection.
-                if self.freeform_point.is_some() {
-                    self.press_point = None;
-                }
                 self.drop_tool_press(view)?;
             }
         }
@@ -943,7 +938,8 @@ impl Session {
     /// tool lent a selection tool for the press (a Cmd-drag). Setting an option stores all of the
     /// tool's options, the press's changes included, so the dropped press then stores the options
     /// it puts back. A dropped Type press restores the prior selection. The freeform gradient
-    /// point selected once the tool took the press is selected again. A press held while the tool
+    /// point selected once the tool took the press is selected again, keeping any selection or
+    /// deselection an outside command made during the press. A press held while the tool
     /// computes an edit on another thread has not reached the tool: it is removed from the held
     /// input with the pointer events and tool keys held after it, and the tool is left as it is.
     /// A perspective plane key held after it stays held, since the plane it picks outlasts a

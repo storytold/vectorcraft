@@ -120,6 +120,11 @@ impl Session {
 
     fn select_freeform_point(&mut self, i: Option<usize>) {
         self.freeform_point = i.map(|i| (i, StopOwner::of(self)));
+        // Outside commands change the selection a dropped press restores, including an explicit
+        // deselection. Tool actions and previews keep the press's selection for cancellation.
+        if !self.in_tool_actions && !self.previewing && self.press_point.is_some() {
+            self.press_point = Some(self.freeform_point);
+        }
     }
 }
 

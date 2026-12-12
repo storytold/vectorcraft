@@ -323,6 +323,105 @@ fn a_tool_switch_during_a_drag_out_restores_the_selected_freeform_point() {
     assert_eq!(s.selected_freeform_point(), Some(0));
 }
 
+/// A canceled move keeps explicit point selection changes, including clearing and deleting the
+/// selected point. A rejected command leaves the press's original point selected.
+fn canceled_move_point_selection(cases: &[&str]) {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for real_time in [true, false] {
+        for switch in [true, false] {
+            for &case in cases {
+                let (mut s, id) = freeform_rect();
+                s.prefs.real_time_drawing = real_time;
+                let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+                s.select_tool("selection", v).unwrap();
+                let index = run(&mut s, "paint.freeform.addPoint", json!({"at": [150, 150]}))["index"].as_u64().unwrap() as usize;
+                let before = points(&s, id);
+                s.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 120.0), v).unwrap();
+                s.pointer(&PointerEvent::new(PointerKind::Drag, 170.0, 150.0), v).unwrap();
+                assert!(s.in_interaction());
+                let expected = match case {
+                    "clear" => {
+                        run(&mut s, "paint.freeform.selectPoint", json!({"index": null}));
+                        None
+                    }
+                    "delete" => {
+                        run(&mut s, "paint.freeform.deletePoint", json!({}));
+                        None
+                    }
+                    "select" => {
+                        run(&mut s, "paint.freeform.selectPoint", json!({"index": 0}));
+                        Some(0)
+                    }
+                    _ => {
+                        let cmd = if case == "reject selection" { "paint.freeform.selectPoint" } else { "paint.freeform.deletePoint" };
+                        let e = s.execute(cmd, &json!({"index": index + 1})).unwrap_err().to_string();
+                        assert!(e.contains("no point"), "{e}");
+                        Some(index)
+                    }
+                };
+                if switch {
+                    s.select_tool("directSelection", v).unwrap();
+                } else {
+                    s.drop_tool_press(v).unwrap();
+                }
+                assert!(!s.in_interaction(), "{case}");
+                assert_eq!(s.selected_freeform_point(), expected, "{case}, real time {real_time}, switch {switch}");
+                let mut wanted = before.clone();
+                if case == "delete" {
+                    wanted.remove_point(index);
+                }
+                assert_eq!(points(&s, id), wanted, "{case}: only the command's edit stays");
+                if expected.is_none() {
+                    let e = s.execute("paint.freeform.setPoint", &json!({"spread": 0.4})).unwrap_err().to_string();
+                    assert!(e.contains("select"), "{e}");
+                } else {
+                    run(&mut s, "paint.freeform.setPoint", json!({"spread": 0.4}));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_canceled_move_keeps_explicit_freeform_deselection() {
+    canceled_move_point_selection(&["clear"]);
+}
+
+#[test]
+fn a_canceled_move_keeps_selected_freeform_point_deletion() {
+    canceled_move_point_selection(&["delete"]);
+}
+
+#[test]
+fn a_canceled_move_keeps_valid_freeform_selection_and_rejects_invalid_changes() {
+    canceled_move_point_selection(&["select", "reject selection", "reject deletion"]);
+}
+
+/// Reapplying a preview outside tool actions must not turn its deselection into a command edit.
+#[test]
+fn a_canceled_move_restores_preview_only_freeform_deselection() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    for valid in [true, false] {
+        let (mut s, id) = freeform_rect();
+        let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+        s.select_tool("selection", v).unwrap();
+        let index = run(&mut s, "paint.freeform.addPoint", json!({"at": [150, 150]}))["index"].as_u64().unwrap() as usize;
+        let before = points(&s, id);
+        s.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 120.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 170.0, 150.0), v).unwrap();
+        let result = s.preview("paint.freeform.deletePoint", &json!({"index": if valid { index } else { index + 1 }}));
+        if valid {
+            assert_eq!(result.unwrap()["index"], json!(index));
+            assert_eq!(s.selected_freeform_point(), None);
+        } else {
+            assert!(result.unwrap_err().to_string().contains("no point"));
+        }
+        s.select_tool("directSelection", v).unwrap();
+        assert_eq!(points(&s, id), before, "preview accepted: {valid}");
+        assert_eq!(s.selected_freeform_point(), Some(index), "preview accepted: {valid}");
+    }
+}
+
 #[test]
 fn lines_join_split_and_follow_the_selection() {
     let (mut s, id) = freeform_rect();
