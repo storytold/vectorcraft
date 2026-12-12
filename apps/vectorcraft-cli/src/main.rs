@@ -750,7 +750,9 @@ fn write_whole(out: &Path, bytes: &[u8], rename: impl FnOnce(&Path, &Path) -> st
     let written = written.and_then(|()| rename(&tmp, out));
     if written.is_err() {
         // Best effort: the temporary file is all there is to clean up.
-        let _ = std::fs::remove_file(&tmp);
+        if let Err(e) = std::fs::remove_file(&tmp) {
+            eprintln!("vectorcraft-cli: can't remove {}: {e}", tmp.display());
+        }
     }
     written
 }
