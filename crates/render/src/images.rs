@@ -215,6 +215,8 @@ pub(crate) struct ImageKey {
     /// Generations of the colour tables the pixels were made with (0 = none): a CMYK image's
     /// display table, and the separation table of ink planes (see `ink`).
     pub luts: (u64, u64),
+    /// Embedded conversion kept alive while any derived pixels are cached.
+    pub source: Option<Arc<crate::ink::SourceProfile>>,
     /// Generation of the Separations Preview table the pixels show the visible plates through
     /// (`proof::PlateLut`; 0 = none).
     pub plates: u64,
@@ -721,6 +723,7 @@ mod tests {
             grey: false,
             tint: None,
             ink: Ink::Display,
+            source: None,
             luts: (0, 0),
             plates: 0,
             mip: 0,

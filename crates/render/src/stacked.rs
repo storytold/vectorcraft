@@ -192,7 +192,7 @@ impl Renderer {
             let NodeKind::Image(im) = &n.kind else { return None };
             let shown = doc.shown_image(n, im);
             kept &= shown.pixels.is_some() || doc.images.contains_key(&shown.key);
-            let (mut key, size) = self.stack_member_key(doc, &shown)?;
+            let (mut key, size) = self.stack_member_key(doc, n, &shown)?;
             // Occlusion depends on source alpha for an opaque member, darkness otherwise.
             key.tint = n.colorize_opaque().then_some(crate::images::Tint { rgb: [0; 3], paper: Some([0; 3]) });
             own.push((key, size));

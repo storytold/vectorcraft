@@ -483,7 +483,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         "svg" | "svgz" => {
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
-            let editing = vectorcraft_svg::editing(&text).map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
+            let editing = vectorcraft_svg::editing(&text);
+            let size_in_points = editing.as_ref().is_some_and(|e| e.size_in_points);
+            let editing = editing.map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
             // Relative links are found in the SVG's folder (when it has a path, or `name` is one).
             let file = opts.path.as_deref().map(absolute_path);
             let folder = std::path::Path::new(file.as_deref().unwrap_or(name))
@@ -491,7 +493,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|f| f.to_string_lossy())
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
-            restore_or_import(editing, || open_svg(&text, folder.as_deref()))?
+            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref()))?;
+            // A point-sized root also establishes provenance for older embedded documents.
+            // Responsive roots have no size, so retain the provenance the document carries.
+            doc.svg_size_in_points |= size_in_points;
+            (doc, warnings, restored)
         }
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the
@@ -830,6 +836,9 @@ struct Rest {
 fn apply_policies(loaded: &mut Loaded) -> bool {
     let (notes, changed) = crate::cmd::colormgmt::apply_open_policies(&mut loaded.doc);
     loaded.warnings.extend(notes);
+    let policy = vectorcraft_color::cms::working_settings().cmyk_policy;
+    let notes = show_embedded_cmyk_profiles(loaded.format.id, policy, &mut loaded.doc);
+    loaded.warnings.extend(notes);
     changed
 }
 
@@ -1014,6 +1023,8 @@ impl ReadFile {
         self.answered = answered;
         self.loaded.warnings.extend(notes);
         self.policy_changed = changed;
+        let notes = show_embedded_cmyk_profiles(self.loaded.format.id, working.cmyk_policy, &mut self.loaded.doc);
+        self.loaded.warnings.extend(notes);
         if let Some(mode) = rest.color_mode.filter(|m| *m != self.loaded.doc.color_mode) {
             let doc = &mut self.loaded.doc;
             let grays = self.opts.grays;
@@ -1024,6 +1035,35 @@ impl ReadFile {
         self.links_left = Some((rest.update_links, rest.low_res_proxy_eps));
         Ok(())
     }
+}
+
+/// When `d` was read from a file of format `format` that is a TIFF and Color Settings' CMYK policy
+/// is `policy` Preserve Embedded Profiles (File › Open and File › New from Template): its CMYK
+/// images set to show their inks through the CMYK profile their file embeds
+/// ([`vectorcraft_doc::NodeExtras::embedded_profile`]); their inks and profile stay as the file
+/// has them, and the document is not assigned the profile. An image whose embedded profile can't
+/// convert keeps showing its inks through the working CMYK profile, with a note saying so → the
+/// notes. Other formats and policies are left as they are.
+fn show_embedded_cmyk_profiles(format: &str, policy: vectorcraft_color::cms::Policy, d: &mut Document) -> Vec<String> {
+    if format != "tiff" || policy != vectorcraft_color::cms::Policy::PreserveEmbedded {
+        return Vec::new();
+    }
+    let working = vectorcraft_color::cms::working();
+    let mut notes = Vec::new();
+    let mut keys = std::collections::HashSet::new();
+    for (key, blob) in &d.images {
+        let Some(icc) = blob.cmyk_icc_profile() else { continue };
+        match working.with_cmyk_icc(&icc) {
+            Ok(_) => {
+                keys.insert(key.clone());
+            }
+            Err(e) => notes.push(format!("the CMYK profile the image embeds can't be used ({e}), so its inks show through the working CMYK profile")),
+        }
+    }
+    if !keys.is_empty() {
+        d.edit_nodes_where(|n| matches!(&n.kind, NodeKind::Image(im) if keys.contains(&im.key)), |n| n.extras_mut().embedded_profile = true);
+    }
+    notes
 }
 
 /// The PDF `name` (`bytes`, read from `path`) opened with `linkPages`: its pages as placed documents
