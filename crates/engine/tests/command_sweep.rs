@@ -214,12 +214,14 @@ fn sends_alone(p: &Value, k: &str) -> bool {
 /// The junk params the sweeps send `c`: all of them, or for a [`heavy`] command the first 12 and,
 /// for each key the command catalog names as a file or folder that no case among those sends alone
 /// ([`sends_alone`]), the first case that sends a string under it alone (or any value when none
-/// does).
+/// does). For commands without location params or implicit file work, send each distinct
+/// payload once, in its original order.
 fn junk_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Value> {
     let mut cases = junk_params_for_command(c, path);
+    let locations = vectorcraft_engine::cmd::location_keys(c);
     if heavy(c.id) {
         let rest = cases.split_off(cases.len().min(12));
-        for (k, _) in vectorcraft_engine::cmd::location_keys(c) {
+        for &(k, _) in &locations {
             if cases.iter().any(|p| sends_alone(p, k)) {
                 continue;
             }
@@ -229,6 +231,16 @@ fn junk_cases(c: &vectorcraft_engine::CommandSpec, path: &str) -> Vec<Value> {
                 cases.push(p.clone());
             }
         }
+    }
+    if locations.is_empty()
+        && !c.id.starts_with("file.")
+        && !c.id.starts_with("document.")
+        && !c.id.starts_with("addon.document.")
+        && c.id != "command.batch"
+    {
+        // The generator repeats its all-key payloads once for each key.
+        let mut seen = std::collections::HashSet::new();
+        cases.retain(|p| seen.insert(p.to_string()));
     }
     cases
 }
