@@ -853,6 +853,27 @@ fn a_drop_shadow_with_color_draws_as_before() {
 }
 
 #[test]
+fn separations_preview_does_not_reuse_a_shadow_from_another_plate_during_interaction() {
+    let doc = doc_with(
+        Rect::new(20.0, 20.0, 45.0, 45.0),
+        Color::WHITE,
+        vec![("stylize.dropShadow", json!({"x": 35, "y": 0, "blur": 2, "opacity": 100, "mode": "normal", "color": "#00ffff"}))],
+    );
+    let options = |plate: &str, interacting| RenderOptions {
+        background: Some([255; 4]),
+        proof: Some(crate::proof::ProofSetup { separations: Some(vec![plate.into()]), ..Default::default() }),
+        interacting,
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new();
+    let cyan = renderer.render(&doc, 100, 100, Affine::IDENTITY, &options("Cyan", false));
+    let magenta = renderer.render(&doc, 100, 100, Affine::IDENTITY, &options("Magenta", true));
+    let fresh = Renderer::new().render(&doc, 100, 100, Affine::IDENTITY, &options("Magenta", true));
+    assert_ne!(cyan.pixel(65, 32), fresh.pixel(65, 32), "the two plates show different shadow coverage");
+    assert_eq!(magenta.pixels, fresh.pixels, "the new plate matches a fresh render while interacting");
+}
+
+#[test]
 fn shadow_of_offscreen_object_is_not_culled() {
     let d =
         doc_with(Rect::new(-60.0, 20.0, -5.0, 60.0), Color::WHITE, vec![("stylize.dropShadow", json!({"x": 30, "y": 0, "blur": 0, "opacity": 100}))]);
@@ -2811,7 +2832,7 @@ fn cmyk_pans_keep_planes_in_phase_after_one_whole_raster_is_trimmed() {
         for image in &images {
             assert!(r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image)), "a stationary frame keeps both source rasters");
         }
-        let e = r.pixel_fx.iter_mut().find(|((_, _, ink), _)| *ink == plane).unwrap().1;
+        let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == plane).unwrap().1;
         let (crop, copy, rel) = e.shown.take().unwrap();
         e.image = copy;
         e.k = 1.0;
@@ -3680,6 +3701,33 @@ fn outline_images_filters_the_whole_object_raster_again_after_a_pan() {
     assert!(!r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, &image)), "Show Images in Outline Mode filters the content again");
     assert!(pixels != unchanged, "Show Images in Outline Mode changes the image through the effect");
     assert!(pixels == Renderer::new().render(&d, 1280, 800, view(40.0), &opts).pixels, "Show Images in Outline Mode draws as a new renderer does");
+}
+
+#[test]
+fn separations_preview_reuses_effects_beside_editing_guides() {
+    use vectorcraft_doc::NodeKind;
+
+    let mut d =
+        doc_with(Rect::new(15.0, 15.0, 50.0, 50.0), Color::cmyk(1.0, 0.0, 0.0, 0.0), vec![("blur.radial", json!({"amount": 1, "quality": "draft"}))]);
+    let mut guide = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(6.5, 5.5, 60.5, 55.5)), Appearance::default());
+    if let NodeKind::Path { guide: flag, .. } = &mut guide.kind {
+        *flag = true;
+    }
+    d.insert(Some(d.layers[0].id), 1, guide).unwrap();
+    let proof = crate::proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let opts = RenderOptions {
+        background: Some([255; 4]),
+        guide: ([235, 0, 35], false),
+        proof: Some(proof),
+        color_single_plate: true,
+        ..Default::default()
+    };
+    let mut renderer = Renderer::new();
+    let first = renderer.render(&d, 80, 70, Affine::IDENTITY, &opts);
+    let effect = renderer.pixel_fx.values().next().unwrap().image.clone();
+    let second = renderer.render(&d, 80, 70, Affine::IDENTITY, &opts);
+    assert_eq!(second.pixels, first.pixels);
+    assert!(renderer.pixel_fx.values().any(|entry| Arc::ptr_eq(&entry.image, &effect)));
 }
 
 /// A new guide color or style, or turning the Layer Options' screen look on or off, filters the
@@ -4941,7 +4989,7 @@ fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
     let view = Affine::translate((320.0, 200.0)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     let mut r = Renderer::new();
     r.render(&d, 640, 400, view, &opts);
-    let e = r.pixel_fx.iter_mut().find(|((_, _, ink), _)| *ink == Ink::K).unwrap().1;
+    let e = r.pixel_fx.iter_mut().find(|((_, _, ink, _), _)| *ink == Ink::K).unwrap().1;
     let (crop, copy, rel) = e.shown.take().unwrap();
     e.image = copy;
     e.k = 1.0;
@@ -4959,4 +5007,26 @@ fn rich_black_retry_keeps_source_coverage_and_symbol_budgets() {
     let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0).to_rgba8(1.0);
     assert!(got.pixel(300, 190).iter().zip(cyan).all(|(a, b)| a.abs_diff(b) <= 1), "the fitting symbol draws on every pass");
     assert!(got.pixel(500, 190)[0] > 0, "native image black stays profile-colored");
+}
+
+#[test]
+fn separation_shadow_cache_follows_black_simulation() {
+    let doc =
+        doc_with(Rect::new(15.0, 15.0, 50.0, 50.0), Color::WHITE, vec![("stylize.dropShadow", json!({"x": 10, "y": 0, "blur": 0, "opacity": 100}))]);
+    let proof = crate::proof::ProofSetup {
+        separations: Some(vec!["Cyan".into(), "Black".into()]),
+        target: crate::proof::ProofTarget::Cmyk(vectorcraft_color::cms::GENERIC_CMYK.into()),
+        ..Default::default()
+    };
+    let plain = RenderOptions { background: Some([255; 4]), proof: Some(proof), ..Default::default() };
+    let mut simulated = plain.clone();
+    simulated.interacting = true;
+    simulated.proof.as_mut().unwrap().simulate_black = true;
+    let mut renderer = Renderer::new();
+    let before = renderer.render(&doc, 80, 70, Affine::IDENTITY, &plain);
+    let fresh = Renderer::new().render(&doc, 80, 70, Affine::IDENTITY, &simulated);
+    assert!(lum(fresh.pixel(55, 30)) > lum(before.pixel(55, 30)), "press black simulation lightens the shadow");
+    let cached = renderer.render(&doc, 80, 70, Affine::IDENTITY, &simulated);
+    assert_eq!(cached.pixels, fresh.pixels, "interaction invalidates a shadow made for another black simulation");
+    assert_eq!(renderer.render(&doc, 80, 70, Affine::IDENTITY, &plain).pixels, before.pixels, "turning simulation off restores the original shadow");
 }

@@ -663,7 +663,7 @@ pub(crate) fn decoded_pixmap(img: image::DynamicImage) -> Option<vello_cpu::Pixm
 
 /// The substitution highlights' pink: Preferences › Highlight Substituted Fonts and Highlight
 /// Alternate Glyphs, and Document Setup's Highlight Substituted Glyphs (screen only).
-pub(crate) const SUBSTITUTED: peniko::Color = peniko::Color::from_rgba8(255, 120, 190, 110);
+pub(crate) const SUBSTITUTED: [u8; 4] = [255, 120, 190, 110];
 
 pub(crate) fn fill_rule(r: FillRule) -> peniko::Fill {
     match r {
