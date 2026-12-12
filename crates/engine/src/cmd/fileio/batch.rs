@@ -200,7 +200,9 @@ fn run_steps(
         let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
         let (no_files, step_require_save_path) = execution_options(c)?;
         let (v, noted) = crate::file_access::confine(no_files.as_ref(), || s.execute_step(&id, &params)).map_err(|e| step_error(&e.to_string()))?;
-        if (require_save_path || step_require_save_path) && let Some(reason) = save_without_file(&id, &v) {
+        if (require_save_path || step_require_save_path)
+            && let Some(reason) = save_without_file(&id, &v)
+        {
             return Err(step_error(reason));
         }
         if s.previewing && s.active().map(|d| d.uid) != start {

@@ -2184,13 +2184,8 @@ impl Session {
             if !std::sync::Arc::ptr_eq(&it.doc, &st.doc) {
                 return None;
             }
-            let interaction_fields = (
-                it.preview.clone(),
-                it.copies.clone(),
-                it.perspective_again.clone(),
-                it.plane_placed,
-                it.preview_commands.clone(),
-            );
+            let interaction_fields =
+                (it.preview.clone(), it.copies.clone(), it.perspective_again.clone(), it.plane_placed, it.preview_commands.clone());
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
         let preview_count = self.preview_count;

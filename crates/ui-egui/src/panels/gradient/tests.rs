@@ -1031,6 +1031,14 @@ fn a_removed_ramp_gesture_settles_its_reordered_stop_only_when_committed() {
         assert_eq!(app.session.selected_stop(), Some(1), "the selection waits for the ramp preview to commit");
         let id = app.ui.gradient_panel.ramp.as_ref().expect("the ramp gesture tracks its pending selection").id;
         assert!(app.ui.gradient_panel.previewed.is_some(), "the ramp drag records the editor's previewed stops");
+        for command in ["gradient.selectStop", "gradient.selectMidpoint"] {
+            assert!(app.run(command, json!({"index": before.len()})).is_err(), "an out-of-range selection is refused");
+        }
+        drop(app);
+        rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.6, 0.0))]);
+        let mut app = rig.app();
+        let shown = fill(&app).gradient.stops;
+        assert_eq!(app.session.selected_stop(), Some(1), "a later pass defers selection and refused commands leave the gesture eligible");
         if later_preview {
             app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": stops_json(&shown)})).unwrap();
         }
@@ -1185,7 +1193,7 @@ fn a_removed_ramp_gesture_keeps_selection_on_the_gradient_it_began_on() {
     assert_eq!(app.session.selected_stop(), Some(1), "the fill keeps its previous selection");
 }
 
-/// Removing a ramp commits its moved stops while preserving an explicit selection made after its last frame.
+/// Removing a ramp preserves an explicit stop selection across another pointer update.
 #[test]
 fn a_removed_ramp_gesture_preserves_a_newer_stop_selection() {
     let button =
@@ -1205,10 +1213,12 @@ fn a_removed_ramp_gesture_preserves_a_newer_stop_selection() {
     assert_eq!(shown[2].color, before[1].color, "the dragged stop moves past its neighbor");
     let id = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection").id;
     app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let before_update = fill(&app).gradient.stops;
     drop(app);
     rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.6, 0.0))]);
     let mut app = rig.app();
     let shown = fill(&app).gradient.stops;
+    assert_ne!(shown, before_update, "the later pointer update writes another stop preview");
 
     crate::edits::end_removed(&mut app, &[id]);
 
@@ -1217,7 +1227,7 @@ fn a_removed_ramp_gesture_preserves_a_newer_stop_selection() {
     assert_eq!(app.session.selected_stop(), Some(0), "the explicit selection stays");
 }
 
-/// Selecting the stored index again during a ramp drag keeps the neighbor now at that index selected on removal.
+/// Reselecting the stored index during a ramp drag keeps its neighbor selected across another update and removal.
 #[test]
 fn a_removed_ramp_gesture_preserves_a_newer_selection_of_the_same_index() {
     let button =
@@ -1239,6 +1249,10 @@ fn a_removed_ramp_gesture_preserves_a_newer_selection_of_the_same_index() {
     let id = app.ui.gradient_panel.ramp.as_ref().expect("the ramp tracks its pending selection").id;
     assert!(app.session.in_interaction(), "the ramp preview is open before selecting the neighbor");
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    drop(app);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.6, 0.0))]);
+    let mut app = rig.app();
+    let shown = fill(&app).gradient.stops;
 
     crate::edits::end_removed(&mut app, &[id]);
 
@@ -1248,7 +1262,7 @@ fn a_removed_ramp_gesture_preserves_a_newer_selection_of_the_same_index() {
 }
 
 /// A midpoint selection command run during a ramp drag counts as a newer selection, even one that leaves the selected
-/// stop as it is: removal keeps the stop index selected then.
+/// stop as it is: another pointer update and removal keep that selection.
 #[test]
 fn a_removed_ramp_gesture_preserves_the_selection_after_a_midpoint_command() {
     let button =
@@ -1272,6 +1286,10 @@ fn a_removed_ramp_gesture_preserves_the_selection_after_a_midpoint_command() {
     assert_eq!(app.session.selected_stop(), Some(1), "the stored selection waits for the ramp to end");
     app.run("gradient.selectMidpoint", json!({"index": null})).unwrap();
     assert_eq!(app.session.selected_stop(), Some(1), "clearing the midpoint leaves the selected stop");
+    drop(app);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(span * 1.6, 0.0))]);
+    let mut app = rig.app();
+    let shown = fill(&app).gradient.stops;
 
     crate::edits::end_removed(&mut app, &[id]);
 
@@ -1324,7 +1342,7 @@ fn a_removed_ramp_gesture_after_selection_commands_on_another_gradient() {
     }
 }
 
-/// Removing a fill midpoint drag preserves a newer midpoint selection on the stroke.
+/// Another pointer update and removal of a fill midpoint drag preserve a newer stroke midpoint selection.
 #[test]
 fn a_removed_ramp_gesture_preserves_a_newer_midpoint_on_another_gradient() {
     let button =
@@ -1347,6 +1365,9 @@ fn a_removed_ramp_gesture_preserves_a_newer_midpoint_on_another_gradient() {
     app.session.fill_active = false;
     app.run("gradient.selectMidpoint", json!({"index": 0})).unwrap();
     app.session.fill_active = true;
+    drop(app);
+    rig.fixture.frame(vec![egui::Event::PointerMoved(from + vec2(15.0, 0.0))]);
+    let mut app = rig.app();
 
     crate::edits::end_removed(&mut app, &[id]);
 

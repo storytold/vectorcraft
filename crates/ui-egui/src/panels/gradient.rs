@@ -1774,8 +1774,9 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         app.ui.gradient_panel.previewed = None;
         app.ui.gradient_panel.ramp = None;
     }
-    // A selection made mid-gesture lands with the gesture's commit, as the stops do.
-    if out.selected != selected && (events.is_empty() || events.committed().is_some()) {
+    // A selection made mid-gesture lands with the gesture's commit, as the stops do. A pass
+    // without an edit event can still report the held marker; defer it while the ramp is open.
+    if out.selected != selected && ((events.is_empty() && app.ui.gradient_panel.ramp.is_none()) || events.committed().is_some()) {
         select_ramp_stop(app, out.selected);
     }
     if app
