@@ -917,8 +917,10 @@ fn corner_items_take_their_documented_keys() {
     assert_eq!(drawn(&s, id, 2), 6.0);
     let r = s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i, "anchors": [0]}]})).unwrap();
     assert_eq!((r["corners"].clone(), drawn(&s, id, 0), drawn(&s, id, 2)), (json!(1), 0.0, 6.0));
-    // A null `ids` beside `items` counts as not given.
-    s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}], "ids": null})).unwrap();
+    // A null `ids` beside `items` is refused and changes nothing.
+    assert!(s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}], "ids": null})).is_err());
+    assert_eq!(drawn(&s, id, 2), 6.0);
+    s.execute("addon.pathtools.cornerRemove", &json!({"items": [{"id": i}]})).unwrap();
     assert_eq!(drawn(&s, id, 2), 0.0);
 }
 

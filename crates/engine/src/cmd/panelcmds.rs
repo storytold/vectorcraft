@@ -219,14 +219,14 @@ fn artboard_switch_orientation(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "switched": switched }))
 }
 
-/// The one artboard `cmd` acts on: `index`, an artboard of `d`. Left out or null, it is
+/// The one artboard `cmd` acts on: `index`, an artboard of `d`. Left out, it is
 /// `missing index`; a value that is not a whole number is "`index` must be a whole number"; a
 /// whole number past the last artboard is `no such artboard`.
 pub(crate) fn artboard_index(d: &vectorcraft_doc::Document, p: &Value, cmd: &str) -> Result<usize> {
     artboard_at(d, p, "index", cmd)?.ok_or_else(|| bad(cmd, "missing index"))
 }
 
-/// The artboard of `d` that `key` of `p` names, or `None` when `p` leaves it out or gives null. A
+/// The artboard of `d` that `key` of `p` names, or `None` when `p` leaves it out. A
 /// value that is not a whole number is "`{key}` must be a whole number", and a whole number past the
 /// last artboard is `no such artboard`.
 pub(crate) fn artboard_at(d: &vectorcraft_doc::Document, p: &Value, key: &str, cmd: &str) -> Result<Option<usize>> {
@@ -515,8 +515,8 @@ const NUMBERS: [(&str, vectorcraft_doc::text::NumberStyle); 7] = [
 fn spacing_param(p: &Value, key: &str, c: &str) -> Result<Option<[Option<f64>; 3]>> {
     let number = |v: &Value| v.as_f64().filter(|v| v.is_finite());
     let err = || bad(c, format!("`{key}` must be [min, desired, max] or {{min?, desired?, max?}}, in percent"));
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, key) {
+        None => Ok(None),
         Some(Value::Array(a)) if a.len() == 3 => {
             let mut out = [None; 3];
             for (o, v) in out.iter_mut().zip(a) {
@@ -542,7 +542,7 @@ fn spacing_param(p: &Value, key: &str, c: &str) -> Result<Option<[Option<f64>; 3
 /// [`vectorcraft_doc::text::LIST_LEVELS`], written `2` or `2.0`.
 fn list_level_param(p: &Value, cmd: &str) -> Result<Option<u8>> {
     let key = "listLevel";
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, key) else { return Ok(None) };
     let (min, max) = (1, vectorcraft_doc::text::LIST_LEVELS);
     match v.as_f64() {
         Some(x) if x.fract() == 0.0 && (min as f64..=max as f64).contains(&x) => Ok(Some(x as u8)),
@@ -557,8 +557,8 @@ fn list_level_param(p: &Value, cmd: &str) -> Result<Option<u8>> {
 /// None without either; giving both is an error.
 fn list_start_param(p: &Value, cmd: &str) -> Result<Option<Option<u32>>> {
     let (key, other) = ("startNumber", "restartNumbering");
-    let start = p.get(key).filter(|v| !v.is_null());
-    let restart = p.get(other).filter(|v| !v.is_null());
+    let start = crate::cmd::given(p, key);
+    let restart = crate::cmd::given(p, other);
     if start.is_some() && restart.is_some() {
         return Err(bad(cmd, format!("give `{key}` or `{other}`, not both")));
     }
@@ -656,7 +656,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
         ],
         C,
     )?;
-    // Each value that `num` reads below must be a number or null.
+    // Each value that `num` reads below must be a number.
     super::check_numbers(
         p,
         &[
@@ -679,8 +679,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
     )?;
     let num = |k: &str| p.get(k).and_then(Value::as_f64);
     let flag = |k: &str| p.get(k).and_then(Value::as_bool);
-    let kerning = match p.get("kerning") {
-        None | Some(Value::Null) => None,
+    let kerning = match crate::cmd::given(p, "kerning") {
+        None => None,
         // Auto and Optical both clear manual pair values.
         Some(Value::String(a)) if a.eq_ignore_ascii_case("auto") || a.eq_ignore_ascii_case("optical") => Some(None),
         Some(v) => Some(Some(v.as_f64().ok_or_else(|| bad(C, "kerning must be a number, \"auto\", or \"optical\""))?.clamp(-1000.0, 10000.0))),
@@ -763,21 +763,21 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
         "kashida",
         "composer",
     ];
-    // A null value leaves its attribute as it is, as an omitted one does.
-    if !keys.iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    // Only omitted attributes stay unchanged; live null values reach their typed readers.
+    if !keys.iter().any(|k| super::given(p, k).is_some()) {
         return Err(bad(C, "nothing to change"));
     }
     // The anti-aliasing method belongs to the whole type object; each frame keeps its own method.
-    let anti_alias = match p.get("antiAlias") {
-        None | Some(Value::Null) => None,
+    let anti_alias = match crate::cmd::given(p, "antiAlias") {
+        None => None,
         Some(v) => Some(
             v.as_str()
                 .and_then(vectorcraft_doc::text::TypeAntiAlias::from_id)
                 .ok_or_else(|| bad(C, "`antiAlias` must be \"none\", \"sharp\", \"crisp\" or \"strong\""))?,
         ),
     };
-    let composer = match p.get("composer") {
-        None | Some(Value::Null) => None,
+    let composer = match crate::cmd::given(p, "composer") {
+        None => None,
         Some(v) => Some(match v.as_str() {
             Some("singleLine") => Composer::SingleLine,
             Some("everyLine") => Composer::EveryLine,
@@ -805,8 +805,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
     let warichu_gap = super::textedit::warichu_number_param(p, "warichuGap", C)?;
     let warichu_scale = super::textedit::warichu_number_param(p, "warichuScale", C)?;
     let warichu_align = super::textedit::warichu_align_param(p, C)?;
-    let mojikumi = match p.get("mojikumi") {
-        None | Some(Value::Null) => None,
+    let mojikumi = match crate::cmd::given(p, "mojikumi") {
+        None => None,
         Some(v) => Some(match v.as_str() {
             Some("none") => vectorcraft_doc::Mojikumi::None,
             Some("lineEndHalf") => vectorcraft_doc::Mojikumi::LineEndHalf,
@@ -822,8 +822,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }),
     };
-    let kinsoku = match p.get("kinsoku") {
-        None | Some(Value::Null) => None,
+    let kinsoku = match crate::cmd::given(p, "kinsoku") {
+        None => None,
         // A custom set (Type › Kinsoku Shori Settings…) by name: the paragraph holds a copy of it
         // and keeps Hard, which builds without custom sets read.
         Some(v) => Some(match v.as_str() {
@@ -841,8 +841,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             },
         }),
     };
-    let kinsoku_type = match p.get("kinsokuType") {
-        None | Some(Value::Null) => None,
+    let kinsoku_type = match crate::cmd::given(p, "kinsokuType") {
+        None => None,
         Some(v) => Some(match v.as_str() {
             Some("pushInFirst") => vectorcraft_doc::KinsokuShoriType::PushInFirst,
             Some("pushOutFirst") => vectorcraft_doc::KinsokuShoriType::PushOutFirst,
@@ -850,8 +850,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad(C, "`kinsokuType` must be \"pushInFirst\", \"pushOutFirst\" or \"pushOutOnly\"")),
         }),
     };
-    let direction = match p.get("direction") {
-        None | Some(Value::Null) => None,
+    let direction = match crate::cmd::given(p, "direction") {
+        None => None,
         Some(v) => Some(match v.as_str() {
             Some("auto") => None,
             Some("leftToRight") => Some(vectorcraft_doc::ParaDirection::LeftToRight),
@@ -859,16 +859,16 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad(C, "`direction` must be \"auto\", \"leftToRight\" or \"rightToLeft\"")),
         }),
     };
-    let leading_model = match p.get("leadingModel") {
-        None | Some(Value::Null) => None,
+    let leading_model = match crate::cmd::given(p, "leadingModel") {
+        None => None,
         Some(v) => Some(match v.as_str() {
             Some("romanBaseline") => vectorcraft_doc::LeadingModel::RomanBaseline,
             Some("emBoxTop") => vectorcraft_doc::LeadingModel::EmBoxTop,
             _ => return Err(bad(C, "`leadingModel` must be \"romanBaseline\" or \"emBoxTop\"")),
         }),
     };
-    let burasagari = match p.get("burasagari") {
-        None | Some(Value::Null) => None,
+    let burasagari = match crate::cmd::given(p, "burasagari") {
+        None => None,
         Some(v) => Some(match v.as_str() {
             Some("none") => vectorcraft_doc::Burasagari::None,
             Some("standard") => vectorcraft_doc::Burasagari::Standard,
@@ -876,8 +876,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad(C, "`burasagari` must be \"none\", \"standard\" or \"forced\"")),
         }),
     };
-    let kashida = match p.get("kashida") {
-        None | Some(Value::Null) => None,
+    let kashida = match crate::cmd::given(p, "kashida") {
+        None => None,
         Some(v) => Some(match v.as_str() {
             Some("none") => vectorcraft_doc::text::Kashida::None,
             Some("short") => vectorcraft_doc::text::Kashida::Short,
@@ -909,8 +909,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
     let indents_given = num("leftIndent").is_some() || num("firstLineIndent").is_some();
     let spacing = |k: &str| spacing_param(p, k, C);
     let (word_spacing, letter_spacing, glyph_scaling) = (spacing("wordSpacing")?, spacing("letterSpacing")?, spacing("glyphScaling")?);
-    let single_word = match p.get("singleWordJustification") {
-        None | Some(Value::Null) => None,
+    let single_word = match crate::cmd::given(p, "singleWordJustification") {
+        None => None,
         Some(v) => Some(match v.as_str() {
             Some("fullJustify") => SingleWordJustify::FullJustify,
             Some("alignLeft") => SingleWordJustify::AlignLeft,
@@ -919,8 +919,8 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad(C, "`singleWordJustification` must be \"fullJustify\", \"alignLeft\", \"alignCenter\" or \"alignRight\"")),
         }),
     };
-    let auto_leading = match p.get("autoLeading") {
-        None | Some(Value::Null) => None,
+    let auto_leading = match crate::cmd::given(p, "autoLeading") {
+        None => None,
         Some(v) => Some(v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(C, "`autoLeading` must be a number"))?),
     };
     // A paragraph whose Minimum, Desired and Maximum would no longer be in order.
@@ -1147,7 +1147,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(v) = flag("bunriKinshi") {
                     para.bunri_kinshi = v;
                 }
-                // An omitted or null value keeps the paragraph's own.
+                // An omitted value keeps the paragraph's own.
                 para.kurikaeshi_moji_shori = flag("kurikaeshiMojiShori").unwrap_or(para.kurikaeshi_moji_shori);
                 if let Some(v) = direction {
                     para.direction = v;
@@ -1537,7 +1537,7 @@ fn convert_list_to_text(s: &mut Session, p: &Value) -> Result<Value> {
     // every paragraph of every frame of the story, its locked and hidden frames included: the story
     // is one text.
     let story = super::textedit::editing_story(s);
-    let named = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let named = ["ids", "id"].iter().any(|k| super::given(p, k).is_some());
     let ids = if !story.is_empty() && !named && range.is_none() { story.clone() } else { super::typecmd::text_targets(s, p, C)? };
     // Converting the whole story leaves it selected.
     let whole_story = !story.is_empty() && range.is_none() && story.iter().all(|f| ids.contains(f));

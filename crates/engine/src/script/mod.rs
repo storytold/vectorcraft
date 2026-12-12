@@ -1492,6 +1492,8 @@ fn vc_run(host: &Rc<Host>, args: Vec<Data>) -> std::result::Result<Data, HostErr
     let id = id.clone();
     let params = match args.get(1) {
         None | Some(Data::Undefined) => json!({}),
+        // The interpreter leaves out a property set to `undefined` at every depth (`read_plain` in
+        // vectorcraft-js), so the command takes its default; an explicit `null` stays null.
         Some(d @ Data::Object(_)) => to_json(d),
         Some(_) => return Err(HostError::Type(PARAMS_NOT_OBJECT.to_string())),
     };

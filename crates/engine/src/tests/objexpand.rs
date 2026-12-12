@@ -2229,13 +2229,15 @@ fn expand_refuses_an_option_of_the_wrong_type() {
         (json!({"gradient": true}), "`gradient` must be a string".to_string()),
         (json!({"steps": "16"}), "`steps` must be a number, not \"16\"".to_string()),
         (json!({"steps": [16]}), "`steps` must be a number, not [16]".to_string()),
+        (json!({"object": null}), "`object` must be true or false".to_string()),
+        (json!({"steps": null}), "`steps` must be a number, not null".to_string()),
     ] {
         let r = s.execute("object.expand", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{p}: {r:?}");
         assert_eq!((state(&s), node(&s, id)), before, "{p}");
     }
-    // Null options take their defaults: Object, Fill and Stroke on, 255 solid strips.
-    run(&mut s, "object.expand", json!({"object": null, "fill": null, "stroke": null, "gradient": null, "steps": null}));
+    // Options left out take their defaults: Object, Fill and Stroke on, 255 solid strips.
+    run(&mut s, "object.expand", json!({}));
     let g = selected(&s);
     let NodeKind::Group { children, .. } = &g.kind else { panic!("{:?}", g.kind) };
     let (clip, strips) = clip_parts(&children[0]);

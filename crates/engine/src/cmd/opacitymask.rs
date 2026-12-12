@@ -344,8 +344,8 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
 /// Set the mask flags given in `p` on the masked objects among `target`'s targets.
 fn set_flags(s: &mut Session, target: &Value, label: &str, p: &Value) -> Result<Value> {
     let get = |k: &str| -> Result<Option<bool>> {
-        match p.get(k) {
-            None | Some(Value::Null) => Ok(None),
+        match super::given(p, k) {
+            None => Ok(None),
             Some(_) => switch_or(p, k, false, "transparency.setOpacityMask").map(Some),
         }
     };

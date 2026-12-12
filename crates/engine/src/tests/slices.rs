@@ -612,8 +612,10 @@ fn invalid_slice_toggle_flags_do_not_change_state_or_selection() {
         assert_eq!(s.doc().unwrap().selection.slices, vec![NodeId(id)], "{command} cleared the selection");
         assert_eq!(s.doc().unwrap().history.undo.len(), before_undo, "{command} recorded an undo step");
     }
-    // Left out, or null as for every command, the flag toggles.
+    // Left out, the flag toggles; a null is refused.
     let mut s = session();
     assert_eq!(run(&mut s, "view.slices.hide", Value::Null)["hidden"], true);
-    assert_eq!(run(&mut s, "view.slices.hide", json!({"hidden": null}))["hidden"], false);
+    assert_eq!(run(&mut s, "view.slices.hide", json!({}))["hidden"], false);
+    assert!(s.execute("view.slices.hide", &json!({"hidden": null})).is_err());
+    assert!(!s.slices_hidden());
 }

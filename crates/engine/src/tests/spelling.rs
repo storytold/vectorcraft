@@ -246,10 +246,9 @@ fn check_goes_through_visible_unlocked_type_in_paint_order_or_the_ids_given() {
     let ids: Vec<u64> = unknown(&mut s, json!({})).iter().map(|w| w.0).collect();
     assert_eq!(ids, [a.0, b.0], "hidden and locked type are left out");
     assert_eq!(unknown(&mut s, json!({"ids": [b.0]})), [(b.0, 7, 12, "wvxzq".to_string())]);
-    assert_eq!(unknown(&mut s, json!({"ids": null})).len(), 2, "null ids is the default");
     let both = [(a.0, 6, 11, "qzxvw".to_string()), (b.0, 7, 12, "wvxzq".to_string())];
     assert_eq!(unknown(&mut s, json!({"ids": [b.0, a.0]})), both, "given ids are listed in paint order too");
-    for ids in [json!(b.0), json!("all"), json!({"id": b.0}), json!([-1]), json!(["x"]), json!([999_999])] {
+    for ids in [json!(b.0), json!("all"), json!({"id": b.0}), json!([-1]), json!(["x"]), json!([999_999]), json!(null)] {
         assert!(s.execute("text.spelling.check", &json!({"ids": ids})).is_err(), "malformed ids {ids} is refused");
     }
 }

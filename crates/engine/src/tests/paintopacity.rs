@@ -285,30 +285,38 @@ fn with_characters_selected_an_id_takes_the_opacity() {
     assert_eq!(node(&s, t), before, "the characters keep their paint");
 }
 
-/// While the Type tool has characters selected, a null `id` or `ids` names no object: the paint goes
-/// to the selected characters only, as without the key.
+/// While the Type tool has characters selected and `id` and `ids` are left out, the paint goes to
+/// the selected characters only. A null `id` or `ids` is refused, and the type keeps its paint.
 #[test]
-fn with_characters_selected_a_null_id_paints_the_characters() {
+fn with_characters_selected_the_paint_goes_to_the_characters() {
     let runs = |key: Option<&str>| {
         let mut s = session();
         let r = s.execute("text.create", &json!({"x": 10, "y": 150, "text": "Hello"})).unwrap();
         let t = NodeId(r["id"].as_u64().unwrap());
         select(&mut s, &[t]);
         select_characters(&mut s, t);
+        let before = match &node(&s, t).kind {
+            NodeKind::Text(t) => t.runs.clone(),
+            _ => panic!("not type"),
+        };
         let mut p = json!({"color": "#ff0000"});
         if let Some(key) = key {
             p[key] = Value::Null;
+            assert!(s.execute("paint.setFill", &p).is_err(), "{key}: null");
+        } else {
+            s.execute("paint.setFill", &p).unwrap();
         }
-        s.execute("paint.setFill", &p).unwrap();
-        match &node(&s, t).kind {
+        let after = match &node(&s, t).kind {
             NodeKind::Text(t) => t.runs.clone(),
             _ => panic!("not type"),
-        }
+        };
+        (before, after)
     };
-    let characters = runs(None);
+    let (_, characters) = runs(None);
     assert!(characters.len() > 1, "only the selected characters take the paint");
     for key in ["id", "ids"] {
-        assert_eq!(runs(Some(key)), characters, "{key}: null");
+        let (before, after) = runs(Some(key));
+        assert_eq!(after, before, "{key}: null changes nothing");
     }
 }
 
@@ -456,9 +464,9 @@ fn an_object_in_a_symbol_instance_refuses_an_opacity() {
     assert_eq!(proxies(&mut s)["fillOpacity"], Value::Null);
 }
 
-/// With an object selected in a dynamic symbol instance, a bad `target` is refused whether `id` and
-/// `ids` are left out or given as null, and leaves the document alone; a good one with a null `id`
-/// still paints the object.
+/// With an object selected in a dynamic symbol instance, a bad `target` is refused with `id` and
+/// `ids` left out, and so are a null `id` and `ids`; each leaves the document alone. A good
+/// `target` still paints the object.
 #[test]
 fn an_object_in_a_symbol_instance_refuses_a_bad_target() {
     let mut s = session();
@@ -467,16 +475,14 @@ fn an_object_in_a_symbol_instance_refuses_a_bad_target() {
     let inst = s.execute("symbol.new", &json!({"name": "One", "ids": [id.0], "type": "dynamic"})).unwrap()["id"].clone();
     s.execute("symbol.instance.selectPart", &json!({"id": inst, "path": []})).unwrap();
     let doc = s.doc().unwrap().doc.clone();
-    for p in [
-        json!({"color": "#ff0000", "target": "content"}),
-        json!({"color": "#ff0000", "target": "content", "id": null}),
-        json!({"color": "#ff0000", "target": "content", "ids": null}),
-    ] {
-        let e = s.execute("paint.setFill", &p).unwrap_err();
-        assert!(e.to_string().contains("`target` must be"), "{p}: {e}");
+    let e = s.execute("paint.setFill", &json!({"color": "#ff0000", "target": "content"})).unwrap_err();
+    assert!(e.to_string().contains("`target` must be"), "{e}");
+    for p in [json!({"color": "#ff0000", "target": "object", "id": null}), json!({"color": "#ff0000", "target": "object", "ids": null})] {
+        assert!(s.execute("paint.setFill", &p).is_err(), "{p}");
         assert_eq!(*s.doc().unwrap().doc, *doc, "{p}");
     }
-    assert_eq!(s.execute("paint.setFill", &json!({"color": "#ff0000", "target": "object", "id": null})).unwrap()["objects"], 1);
+    assert_eq!(*s.doc().unwrap().doc, *doc);
+    assert_eq!(s.execute("paint.setFill", &json!({"color": "#ff0000", "target": "object"})).unwrap()["objects"], 1);
     assert_ne!(*s.doc().unwrap().doc, *doc);
 }
 
@@ -554,24 +560,26 @@ fn a_picked_mesh_point_takes_the_fill_opacity() {
     assert_eq!(proxies(&mut s)["fillOpacity"], 30.0);
 }
 
-/// A null `id` or `ids` names no object, so while the Type tool has characters selected the paint
-/// goes to those characters only, and the rest of the type keeps its paint.
+/// While the Type tool has characters selected, the paint goes to those characters only when `id`
+/// and `ids` are left out, and the rest of the type keeps its paint. A null `id` or `ids` is
+/// refused.
 #[test]
-fn a_null_id_leaves_the_paint_to_the_selected_characters() {
+fn without_an_id_the_paint_goes_to_the_selected_characters() {
+    let mut s = session();
+    let t = text(&mut s);
+    select(&mut s, &[t]);
+    s.select_tool("type", ViewInfo::default()).unwrap();
+    s.set_tool_option("textSelection", &json!({"editing": t.0, "anchor": 0, "caret": 1}));
     for key in ["id", "ids"] {
-        let mut s = session();
-        let t = text(&mut s);
-        select(&mut s, &[t]);
-        s.select_tool("type", ViewInfo::default()).unwrap();
-        s.set_tool_option("textSelection", &json!({"editing": t.0, "anchor": 0, "caret": 1}));
-        s.execute("paint.setFill", &json!({"color": "#ff0000", key: null})).unwrap();
-        let NodeKind::Text(tx) = &node(&s, t).kind else { panic!("not type") };
-        let fills: Vec<Paint> = tx.runs.iter().map(|r| r.style.fill.clone()).collect();
-        assert_eq!(fills.first(), Some(&Paint::solid(Color::rgb8(255, 0, 0))), "{key}: {fills:?}");
-        assert!(fills.len() > 1 && fills[1..].iter().all(|f| *f != Paint::solid(Color::rgb8(255, 0, 0))), "{key}: {fills:?}");
-        let e = s.execute("paint.setFill", &json!({"opacity": 40, key: null})).unwrap_err();
-        assert!(e.to_string().contains("type characters have no opacity of their own"), "{key}: {e}");
+        assert!(s.execute("paint.setFill", &json!({"color": "#ff0000", key: null})).is_err(), "{key}");
     }
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let NodeKind::Text(tx) = &node(&s, t).kind else { panic!("not type") };
+    let fills: Vec<Paint> = tx.runs.iter().map(|r| r.style.fill.clone()).collect();
+    assert_eq!(fills.first(), Some(&Paint::solid(Color::rgb8(255, 0, 0))), "{fills:?}");
+    assert!(fills.len() > 1 && fills[1..].iter().all(|f| *f != Paint::solid(Color::rgb8(255, 0, 0))), "{fills:?}");
+    let e = s.execute("paint.setFill", &json!({"opacity": 40})).unwrap_err();
+    assert!(e.to_string().contains("type characters have no opacity of their own"), "{e}");
 }
 
 /// A selected Live Paint group stands for its faces in a fill opacity and for its edges in a stroke
@@ -639,4 +647,36 @@ fn a_swatch_that_is_no_name_is_refused_with_an_opacity() {
         s.execute("edit.undo", &json!({})).unwrap();
     }
     assert_eq!(*s.doc().unwrap().doc, *doc);
+}
+
+#[test]
+fn transparency_rejects_bad_object_properties_before_rows_or_mesh_points_change() {
+    for mesh in [false, true] {
+        let mut s = session();
+        let id = rect(&mut s, 10.0);
+        select(&mut s, &[id]);
+        if mesh {
+            s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap();
+            let NodeKind::Mesh(g) = &node(&s, id).kind else { panic!("mesh") };
+            let q = g.points[4].p;
+            let view = ViewInfo::default();
+            s.select_tool("mesh", view).unwrap();
+            for kind in [PointerKind::Down, PointerKind::Up] {
+                s.pointer(&PointerEvent::new(kind, q.x, q.y), view).unwrap();
+            }
+        } else {
+            s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        }
+        for params in
+            [json!({"opacity": 50, "isolate": null}), json!({"opacity": 50, "knockoutShape": null}), json!({"opacity": 50, "knockout": "invalid"})]
+        {
+            let before = s.doc().unwrap().doc.clone();
+            let undo = s.doc().unwrap().history.undo.len();
+            assert!(s.execute("transparency.set", &params).is_err(), "mesh {mesh}: {params}");
+            assert!(s.doc().unwrap().doc == before, "mesh {mesh}: no partial edit");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        }
+        s.execute("transparency.set", &json!({"opacity": 50, "isolate": true})).unwrap();
+        assert!(node(&s, id).isolate);
+    }
 }

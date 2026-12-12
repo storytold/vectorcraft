@@ -62,7 +62,7 @@ fn serialize_and_reopen() {
 }
 
 #[test]
-fn export_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
+fn export_params_of_the_wrong_type_are_refused() {
     let mut s = session();
     s.execute("text.create", &json!({"x": 10, "y": 40, "text": "Hello"})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 200, "y": 100, "width": 80, "height": 40})).unwrap();
@@ -77,6 +77,8 @@ fn export_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
         ("document.exportForOffice", json!({"ppi": "300"}), "`ppi` must be a number"),
         ("document.exportForOffice", json!({"transparent": "true"}), "`transparent` must be true or false"),
         ("document.exportForOffice", json!({"path": 5}), "`path` must be a string"),
+        ("document.serialize", json!({"format": null}), "`format` must be a string"),
+        ("document.exportForOffice", json!({"transparent": null}), "`transparent` must be true or false"),
     ] {
         let e = match s.execute(cmd, &p) {
             Ok(r) => panic!("{cmd} {p} gave {r}"),
@@ -84,10 +86,6 @@ fn export_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
         };
         assert!(e.contains(msg), "{cmd} {p}: {e}");
     }
-    let r = s.execute("document.serialize", &json!({"format": null, "selectedOnly": null})).unwrap();
-    assert_eq!(r, s.execute("document.serialize", &json!({})).unwrap());
-    let r = s.execute("document.exportForOffice", &json!({"ppi": null, "transparent": null, "path": null})).unwrap();
-    assert_eq!(r, s.execute("document.exportForOffice", &json!({})).unwrap());
 }
 
 #[test]

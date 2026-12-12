@@ -521,7 +521,7 @@ pub(super) fn set_type(s: &mut Session, p: &Value) -> Result<Value> {
     spec.first_row_in_front = switch_or(p, "firstRowInFront", spec.first_row_in_front, C)?;
     spec.first_column_in_front = switch_or(p, "firstColumnInFront", spec.first_column_in_front, C)?;
     spec.filled_lines = switch_or(p, "filledLines", spec.filled_lines, C)?;
-    if let Some(w) = p.get("lineWidth").filter(|v| !v.is_null()) {
+    if let Some(w) = crate::cmd::given(p, "lineWidth") {
         let w = w.as_f64().ok_or_else(|| bad(C, format!("`lineWidth` must be a number, not {w}")))?;
         let (min, max) = (vectorcraft_doc::MIN_FILLED_LINE_WIDTH, vectorcraft_doc::MAX_FILLED_LINE_WIDTH);
         if !(min..=max).contains(&w) {

@@ -2034,12 +2034,11 @@ fn shape_builder_gradient_edits_follow_the_proxy_in_front() {
     assert_eq!(node(&s, a).appearance, before.appearance, "the selection keeps its paint");
     s.execute("appearance.setActiveItem", &json!({"index": row(&s, true)})).unwrap();
     s.fill_active = false;
-    for (kind, ids) in [("diamond", None), ("linear", Some(Value::Null))] {
+    assert!(s.execute("paint.editGradient", &json!({"kind": "linear", "ids": null})).is_err());
+    assert_eq!(node(&s, a).appearance, before.appearance, "a null `ids` is refused");
+    for kind in ["diamond", "linear"] {
         let tool_fill = s.paint.fill.clone();
-        let mut p = json!({ "kind": kind });
-        if let Some(ids) = ids {
-            p["ids"] = ids;
-        }
+        let p = json!({ "kind": kind });
         s.execute("paint.editGradient", &p).unwrap();
         assert_ne!(s.paint.fill, tool_fill, "{p}: the tool's fill takes the edit");
         assert_eq!(node(&s, a).appearance, before.appearance, "{p}: the selection keeps its paint");
@@ -3609,8 +3608,8 @@ fn live_paint_bucket_paint_and_stroke_commands_leave_the_selection_unpainted() {
                 move |s: &Session| s.paint.fill == cyan
             }),
         ),
-        // A null `ids` or `id` names no object, as it does for every other command.
-        ("paint.setFill", json!({"color": "#00ffff", "ids": null, "id": null}), Box::new(move |s: &Session| s.paint.fill == cyan)),
+        // Without `ids` or `id`, no object is named.
+        ("paint.setFill", json!({"color": "#00ffff"}), Box::new(move |s: &Session| s.paint.fill == cyan)),
         ("paint.editGradient", json!({"stroke": false, "angle": 45}), Box::new(move |s: &Session| is_gradient(&s.paint.fill))),
         (
             "paint.editGradient",
@@ -3622,8 +3621,6 @@ fn live_paint_bucket_paint_and_stroke_commands_leave_the_selection_unpainted() {
         ("stroke.set", json!({"weight": 5}), Box::new(|s: &Session| s.paint.stroke_width == 5.0 && s.shown_stroke().map(|st| st.width) == Some(5.0))),
         ("stroke.weightUp", json!({}), Box::new(|s: &Session| s.paint.stroke_width == 3.0)),
         ("stroke.weightDown", json!({}), Box::new(|s: &Session| s.paint.stroke_width == 1.0)),
-        ("stroke.set", json!({"weight": 6, "ids": null}), Box::new(|s: &Session| s.paint.stroke_width == 6.0)),
-        ("stroke.weightUp", json!({"id": null}), Box::new(|s: &Session| s.paint.stroke_width == 3.0)),
         (
             "stroke.setAdvanced",
             json!({"arrowScale": [150, 200]}),
@@ -4364,7 +4361,7 @@ fn live_paint_merge_single_group_is_no_op() {
 
 /// Shape Builder refuses an on/off option that is not true or false and a tolerance or gap that is
 /// not a number, given as text or as another value of the wrong kind, naming the key; the document
-/// and the undo history stay as they were. True, false and null still work.
+/// and the undo history stay as they were; so does a null. True and false still work.
 #[test]
 fn shape_builder_refuses_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -4383,15 +4380,16 @@ fn shape_builder_refuses_a_number_or_boolean_given_as_text() {
         not_a_number("shapeBuilder.merge", merge(json!({"gap": "5"})), "gap"),
         not_a_switch("shapeBuilder.regions", json!({"openFilledAsClosed": 1}), "openFilledAsClosed"),
         not_a_number("shapeBuilder.regions", json!({"gap": [5]}), "gap"),
+        not_a_switch("shapeBuilder.merge", merge(json!({"erase": false, "openFilledAsClosed": null})), "openFilledAsClosed"),
     ];
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("shapeBuilder.merge", &merge(json!({"erase": false, "openFilledAsClosed": null}))).unwrap();
+    s.execute("shapeBuilder.merge", &merge(json!({"erase": false}))).unwrap();
 }
 
 /// Live Paint and Image Trace refuse an on/off option that is not true or false and a width or
 /// tolerance that is not a number, given as text or as another value of the wrong kind, naming the
-/// key; the document and the undo history stay as they were. Numbers and null still work.
+/// key; the document and the undo history stay as they were; so does a null. Numbers still work.
 #[test]
 fn live_paint_and_image_trace_refuse_a_number_or_boolean_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -4401,11 +4399,12 @@ fn live_paint_and_image_trace_refuse_a_number_or_boolean_given_as_text() {
         not_a_switch("livePaint.gapOptions", json!({"closeGaps": "true"}), "closeGaps"),
         not_a_number("livePaint.strokeEdge", json!({"group": g.0, "point": [100, 50], "width": "3"}), "width"),
         not_a_number("livePaint.strokeEdge", json!({"group": g.0, "point": [100, 50], "tolerance": [4]}), "tolerance"),
+        not_a_number("livePaint.strokeEdge", json!({"group": g.0, "point": [100, 50], "width": 3, "tolerance": null}), "tolerance"),
         not_a_switch("imageTrace.make", json!({"enhanced": "true"}), "enhanced"),
     ];
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    let r = s.execute("livePaint.strokeEdge", &json!({"group": g.0, "point": [100, 50], "width": 3, "tolerance": null})).unwrap();
+    let r = s.execute("livePaint.strokeEdge", &json!({"group": g.0, "point": [100, 50], "width": 3})).unwrap();
     assert_eq!(node(&s, NodeId(r["edge"].as_u64().unwrap())).appearance.stroke_width(), 3.0);
 }
 

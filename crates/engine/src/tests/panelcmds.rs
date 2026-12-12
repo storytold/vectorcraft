@@ -139,7 +139,8 @@ fn artboards_are_added_and_duplicated_on_a_side() {
     assert_eq!(board(&s, 2), src + craft_geom::Vec2::new(-(src.width() + 20.0), 0.0));
     s.execute("artboard.new", &json!({"side": "top"})).unwrap();
     assert_eq!(board(&s, 3), board(&s, 2) + craft_geom::Vec2::new(0.0, -(src.height() + 20.0)), "by default beside the last");
-    s.execute("artboard.new", &json!({"side": "top", "beside": null, "x": null})).unwrap();
+    assert!(s.execute("artboard.new", &json!({"side": "top", "x": null})).is_err());
+    s.execute("artboard.new", &json!({"side": "top"})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
 
     let before = undo(&s);
@@ -590,7 +591,7 @@ fn artboard_copies_refuse_an_index_that_names_no_artboard() {
         (json!("1"), not_whole),
         (json!(true), not_whole),
         (json!([1]), not_whole),
-        (serde_json::Value::Null, Some("missing index")),
+        (serde_json::Value::Null, not_whole),
     ];
     for (index, error) in cases {
         for cmd in ["artboard.duplicate", "artboard.copy", "artboard.cut", "artboard.reorder"] {
@@ -657,8 +658,8 @@ fn artboard_lists_name_the_fault_and_the_key() {
 }
 
 /// Align, Distribute and Distribute Spacing for artboards name the key that holds a malformed
-/// artboard to align to (`artboard` or `activeArtboard`), not `index`; a null one is left out, and
-/// a whole number past the last artboard is `no such artboard`.
+/// artboard to align to (`artboard` or `activeArtboard`), not `index`, null included; a whole
+/// number past the last artboard is `no such artboard`.
 #[test]
 fn artboard_align_names_the_key_of_a_malformed_reference() {
     let mut s = session();
@@ -683,6 +684,9 @@ fn artboard_align_names_the_key_of_a_malformed_reference() {
             assert_eq!(s.execute(cmd, &p).unwrap_err().to_string(), "no such artboard", "{cmd} {p}");
             assert_eq!((boards(&s), s.doc().unwrap().history.undo.len()), (was, n), "{cmd} {key}: nothing moved");
             p[key] = json!(null);
+            let want = format!("invalid parameters for `{cmd}`: `{key}` must be a whole number");
+            assert_eq!(s.execute(cmd, &p).unwrap_err().to_string(), want, "{cmd} {p}");
+            p.as_object_mut().unwrap().remove(key);
             s.execute(cmd, &p).unwrap();
         }
     }
@@ -691,8 +695,7 @@ fn artboard_align_names_the_key_of_a_malformed_reference() {
 /// Artboard Options, Move Artboard, Duplicate Artboards, Copy Artboard and Cut Artboard refuse an
 /// option given as text or as another value that is not true or false, such as "true", and
 /// Artboard Options and Move Artboard a position, size or move given as text, such as "10". The
-/// artboards, the art, the undo history and the clipboard stay as they were; a null reads as the
-/// option left out.
+/// artboards, the art, the undo history and the clipboard stay as they were; so does a null.
 #[test]
 fn artboard_commands_refuse_a_boolean_or_number_given_as_text() {
     use crate::tests::{not_a_number, not_a_switch, not_refused};
@@ -728,20 +731,22 @@ fn artboard_commands_refuse_a_boolean_or_number_given_as_text() {
         ("artboard.setProps", "height", json!({"index": 1, "height": [300]})),
         ("artboard.move", "dx", json!({"index": 0, "dx": "10"})),
         ("artboard.move", "dy", json!({"index": 0, "dx": 10, "dy": "5"})),
+        ("artboard.move", "dy", json!({"index": 0, "dx": 10, "dy": null})),
     ] {
         calls.push(not_a_number(cmd, p, key));
     }
+    calls.push(not_a_switch("artboard.move", json!({"index": 0, "dx": 10, "copy": null}), "copy"));
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
     assert!(s.clipboard.nodes.is_empty() && s.clipboard.artboards.is_empty(), "nothing copied");
-    let p = json!({"index": 0, "dx": 10, "dy": null, "moveArt": true, "copy": null, "patterns": false});
+    let p = json!({"index": 0, "dx": 10, "moveArt": true, "patterns": false});
     s.execute("artboard.move", &p).unwrap();
     assert_eq!(node(&s, r).geometric_bounds().map(|b| b.x0), Some(20.0));
 }
 
 /// New Artboard refuses a position or size given as text or as another value that is not a number,
 /// such as "10", and New Artboard and Artboard Options refuse a name that is not text, such as 5.
-/// The artboards and the undo history stay as they were; a null reads as the key left out.
+/// The artboards and the undo history stay as they were; so does a null.
 #[test]
 fn artboard_commands_refuse_a_number_or_name_of_the_wrong_type() {
     use crate::tests::{not_a_number, not_refused};
@@ -752,6 +757,7 @@ fn artboard_commands_refuse_a_number_or_name_of_the_wrong_type() {
         ("artboard.new", "y", json!({"x": 2000, "y": [0]})),
         ("artboard.new", "width", json!({"width": "200"})),
         ("artboard.new", "height", json!({"height": true})),
+        ("artboard.new", "x", json!({"x": null})),
     ]
     .into_iter()
     .map(|(cmd, key, p)| not_a_number(cmd, p, key))
@@ -759,15 +765,15 @@ fn artboard_commands_refuse_a_number_or_name_of_the_wrong_type() {
     let not_text = |cmd: &str, p: serde_json::Value| (cmd.to_string(), p, "`name` must be a string".to_string());
     calls.extend([
         not_text("artboard.new", json!({"name": 5})),
+        not_text("artboard.new", json!({"name": null})),
         not_text("artboard.setProps", json!({"index": 0, "name": 5})),
         not_text("artboard.setProps", json!({"index": 0, "x": 50, "name": true})),
         not_text("artboard.setProps", json!({"artboards": [{"index": 0, "name": "Front"}, {"index": 1, "name": ["Back"]}]})),
     ]);
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("artboard.new", &json!({"x": null, "y": null, "width": null, "height": null, "name": null})).unwrap();
+    s.execute("artboard.new", &json!({})).unwrap();
     s.execute("artboard.setProps", &json!({"index": 0, "name": "Front"})).unwrap();
-    s.execute("artboard.setProps", &json!({"index": 0, "name": null})).unwrap();
     let names: Vec<String> = boards(&s).into_iter().map(|(_, n)| n).collect();
     assert_eq!(names, ["Front", "Artboard 2", "Artboard 3"]);
 }
@@ -1282,10 +1288,6 @@ fn artboard_commands_journal_the_locked_art_preference() {
         ("artboard.rearrange", json!({"layout": "row", "spacing": 100})),
         ("edit.copy", json!({})),
         ("edit.cut", json!({})),
-        // A null reads as a key left out.
-        ("artboard.duplicate", json!({"index": 1, "art": true, "lockedAndHidden": null})),
-        ("artboard.rearrange", json!({"layout": "row", "spacing": 100, "lockedAndHidden": null})),
-        ("edit.cut", json!({"lockedAndHidden": null})),
     ] {
         let (with, (id_with, p_with)) = run(true, cmd, &p);
         let (without, (id_without, p_without)) = run(false, cmd, &p);

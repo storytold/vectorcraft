@@ -193,8 +193,8 @@ fn add_brings_a_library_color_group_holding_a_gradient_whole() {
 
 /// The swatch library commands, and the graphic style library save and load that share their file
 /// handling, refuse a parameter of the wrong form, such as `user: "true"` or `names: "Grays"`, with
-/// an error that names it; the document keeps its swatches and no undo step is recorded. A null
-/// counts as a value left out.
+/// an error that names it; the document keeps its swatches and no undo step is recorded. A null is
+/// refused too.
 #[test]
 fn library_commands_refuse_params_of_the_wrong_form() {
     let mut s = session();
@@ -227,20 +227,22 @@ fn library_commands_refuse_params_of_the_wrong_form() {
         ("graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "apply": true, "add": "true"}), "`add` must be true or false"),
         ("graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "apply": true, "ids": "x"}), "ids must be an array"),
         ("graphicStyle.loadLibrary", json!({"path": 5, "data": "{}"}), "`path` must be a string"),
+        ("swatch.library.save", json!({"path": null}), "`path` must be a string"),
+        ("swatch.resetDefaults", json!({"replace": null}), "`replace` must be true or false"),
     ] {
         let e = s.execute(cmd, &p).unwrap_err().to_string();
         assert!(e.contains(msg), "{cmd} {p}: {e}");
     }
     assert_eq!((swatches(&s), undo_len(&s)), (names.clone(), before), "nothing changed");
-    let r = run(&mut s, "swatch.library.save", json!({"path": null, "format": null, "name": null, "names": null, "user": null}));
+    let r = run(&mut s, "swatch.library.save", json!({}));
     assert_eq!(r["format"], "vcswatches");
-    let r = run(&mut s, "swatch.library.load", json!({"path": null, "data": data, "dataBase64": null, "name": null}));
+    let r = run(&mut s, "swatch.library.load", json!({"data": data}));
     assert_eq!(r["count"], 9);
-    run(&mut s, "swatch.resetDefaults", json!({"replace": null}));
-    let r = run(&mut s, "swatch.library.add", json!({"library": "earth-tones", "names": null, "apply": null, "focus": null}));
+    run(&mut s, "swatch.resetDefaults", json!({}));
+    let r = run(&mut s, "swatch.library.add", json!({"library": "earth-tones"}));
     assert!(r["added"].as_array().is_some_and(|a| !a.is_empty()) && r.get("applied").is_none(), "{r}");
-    run(&mut s, "graphicStyle.saveLibrary", json!({"name": null, "names": null}));
-    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows", "name": null, "names": null}));
+    run(&mut s, "graphicStyle.saveLibrary", json!({}));
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": "shadows-glows"}));
     assert!(r["added"].as_array().is_some_and(|a| !a.is_empty()), "{r}");
 }
 
@@ -2387,7 +2389,8 @@ fn save_counts_the_swatches_the_file_holds() {
         let held = if format == "css" {
             r["data"].as_str().unwrap().lines().filter(|l| l.starts_with("  --")).count() as u64
         } else {
-            let load = json!({"data": r["data"], "dataBase64": r["dataBase64"], "name": format!("Saved.{format}")});
+            let key = if r["data"].is_null() { "dataBase64" } else { "data" };
+            let load = json!({key: r[key], "name": format!("Saved.{format}")});
             run(&mut s, "swatch.library.load", load)["count"].as_u64().unwrap()
         };
         counts.push((format, r["count"].as_u64().unwrap(), held));

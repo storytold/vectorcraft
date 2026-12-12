@@ -804,7 +804,10 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
         }
         crate::place::run_for_user(app, &p).map(|_| ())
     } else {
-        let mut p = json!({"password": s.password(), "textAs": s.text_as.id()});
+        let mut p = json!({"textAs": s.text_as.id()});
+        if let Some(pw) = s.password() {
+            p["password"] = json!(pw);
+        }
         // A box left as it starts ([`opening_crop`]) is not named: a file with editing data then
         // opens on its trim boxes, from its editing layers where it can, as without the dialog.
         if s.crop != s.start_crop {

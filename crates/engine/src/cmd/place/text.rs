@@ -100,7 +100,7 @@ impl TextOptions {
         if !t.is_object() {
             return Err(bad(cmd, "text must be {characterSet?, platform?, removeLineReturns?, removeParagraphReturns?, replaceSpaces?}"));
         }
-        // The index of `text[key]` in `values`; 0 when it is omitted or null.
+        // The index of `text[key]` in `values`; 0 when it is omitted.
         let choice = |key: &str, values: &[&str]| -> Result<usize> {
             let Some(v) = text_param(t, key, cmd)? else { return Ok(0) };
             values.iter().position(|x| *x == v).ok_or_else(|| {
@@ -108,8 +108,8 @@ impl TextOptions {
                 bad(cmd, format!("text.{key} `{v}`: use \"{}\" or \"{}\"", rest.join("\", \""), last))
             })
         };
-        let spaces_to_tab = match t.get("replaceSpaces") {
-            None | Some(Value::Null) => None,
+        let spaces_to_tab = match crate::cmd::given(t, "replaceSpaces") {
+            None => None,
             Some(v) => Some(
                 v.as_u64().filter(|n| (2..=100).contains(n)).ok_or_else(|| bad(cmd, "text.replaceSpaces must be a whole number from 2 to 100"))?
                     as usize,
@@ -394,10 +394,9 @@ mod tests {
             serde_json::json!({"text": {"platform": true}}),
             serde_json::json!({"text": {"removeLineReturns": "yes"}}),
             serde_json::json!({"text": {"removeParagraphReturns": 1}}),
+            serde_json::json!({"text": {"characterSet": null}}),
         ] {
             assert!(TextOptions::parse(&bad, "file.place").is_err(), "{bad}");
         }
-        let null = serde_json::json!({"text": {"characterSet": null, "platform": null, "removeLineReturns": null}});
-        assert_eq!(TextOptions::parse(&null, "file.place").unwrap(), TextOptions::default(), "null leaves the default");
     }
 }

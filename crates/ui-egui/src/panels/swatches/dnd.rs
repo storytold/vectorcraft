@@ -450,7 +450,17 @@ fn move_params(d: &Document, names: &[String], target: Option<&str>, after: bool
     };
     let movable: Vec<&String> =
         names.iter().filter(|n| d.swatch(n).is_some_and(|w| !w.paint.is_none() && (group.is_none() || w.paint.color().is_some()))).collect();
-    (!movable.is_empty()).then(|| json!({"names": movable, "to": to, "group": group}))
+    (!movable.is_empty()).then(|| {
+        // Left out, `to` is the end of the list and `group` the swatches outside any group.
+        let mut p = json!({"names": movable});
+        if let Some(to) = to {
+            p["to"] = json!(to);
+        }
+        if let Some(group) = group {
+            p["group"] = json!(group);
+        }
+        p
+    })
 }
 
 /// Are both paints colours, gradients or patterns?

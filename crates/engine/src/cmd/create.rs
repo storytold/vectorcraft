@@ -13,10 +13,12 @@ use super::{
 use crate::EngineError;
 
 pub(crate) fn on_layer(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnce(&mut Session) -> Result<Value>) -> Result<Value> {
-    if p.get("onLayer").is_none() {
-        return run(s);
-    }
-    let parent = object_param(p, "onLayer", cmd)?;
+    // A null `onLayer` draws normally on the active layer, as the params text says.
+    let parent = match p.get("onLayer") {
+        None => return run(s),
+        Some(Value::Null) => None,
+        Some(_) => object_param(p, "onLayer", cmd)?,
+    };
     let d = &s.doc()?.doc;
     if let Some(id) = parent
         && !d.node(id).is_some_and(|n| n.is_layer() && d.is_editable(id))
@@ -488,7 +490,7 @@ fn circle_through_points(s: &mut Session, p: &Value) -> Result<Value> {
             (c, r, vec![q])
         }
         None => {
-            let points = match p.get("points").filter(|v| !v.is_null()) {
+            let points = match crate::cmd::given(p, "points") {
                 Some(v) => two_or_three_points(v).ok_or_else(|| bad(C, "`points` must be two or three [x, y] pairs of numbers"))?,
                 None => selected_anchor_points(s)?.ok_or_else(|| bad(C, "direct-select two or three anchor points, or give `points`"))?,
             };
@@ -638,10 +640,10 @@ fn count_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
 }
 
 fn edge_length(p: &Value, command: &str) -> Result<Option<f64>> {
-    if p.get("edgeLength").is_none_or(Value::is_null) {
+    if super::given(p, "edgeLength").is_none() {
         return Ok(None);
     }
-    let edge = f64_req(p, "edgeLength", command)?;
+    let edge = super::number_or(p, "edgeLength", 0.0, command)?;
     if edge <= 0.0 {
         return Err(bad(command, "edgeLength must be greater than zero"));
     }
@@ -904,24 +906,21 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
     Ok(json!({ "id": id.0 }))
 }
 
-/// A grid's divider count `count` (5 when absent or null; a whole number of 0 or more, so 4.0 gives
-/// 4, and anything else, such as 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
-/// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]).
+/// A grid's divider count `count` (5 when absent; a whole number of 0 or more, so 4.0 gives 4, and
+/// anything else, such as null, 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
+/// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]; null is an error).
 fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> {
     let n = count_or(p, count, 5, cmd)?.min(999) as u32;
-    let skew = match p.get(key) {
-        None | Some(Value::Null) => 0.0,
+    let skew = match super::given(p, key) {
+        None => 0.0,
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?,
     };
     Ok((n, skew.clamp(-shapes::GRID_SKEW_MAX, shapes::GRID_SKEW_MAX)))
 }
 
-/// A grid's on/off option `key` (`default` when absent).
+/// A grid's on/off option `key` (`default` when absent), read by [`switch_or`](super::switch_or).
 fn switch(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, format!("`{key}` must be true or false"))),
-    }
+    super::switch_or(p, key, default, cmd)
 }
 
 fn rect_grid(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1158,7 +1157,7 @@ pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut 
         t.para.justify = super::typecmd::justify_param(j).ok_or_else(|| bad(cmd, "justify must be auto|left|center|right|justifyAll"))?;
     }
     let japanese = s.japanese_interface();
-    let leading = match p.get("leadingModel").filter(|v| !v.is_null()) {
+    let leading = match crate::cmd::given(p, "leadingModel") {
         Some(v) => match v.as_str() {
             Some("romanBaseline") => LeadingModel::RomanBaseline,
             Some("emBoxTop") => LeadingModel::EmBoxTop,

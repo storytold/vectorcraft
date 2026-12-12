@@ -2740,10 +2740,10 @@ fn every_predefined_mojikumi_set_is_set_saved_and_carried_by_styles() {
         let p = para(&s);
         assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 0.0), "{bad}");
     }
-    // A null value leaves the set as it is.
-    s.execute("text.setFormat", &json!({"mojikumi": null, "leftIndent": 12})).unwrap();
+    // A null value is rejected before the indent changes.
+    assert!(s.execute("text.setFormat", &json!({"mojikumi": null, "leftIndent": 12})).is_err());
     let p = para(&s);
-    assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 12.0));
+    assert_eq!((p.mojikumi, p.left_indent), (Mojikumi::GyomatsuYakumonoZenkaku, 0.0));
 }
 
 #[test]
@@ -2989,14 +2989,16 @@ fn set_format_refuses_a_param_of_the_wrong_type() {
     }
     let err = s.execute("text.setFormat", &json!({"leftIndent": 30, "firstLineIndent": "12"})).unwrap_err().to_string();
     assert!(err.contains("`firstLineIndent` must be a number"), "{err}");
+    let err = s.execute("text.setFormat", &json!({"leftIndent": 30, "firstLineIndent": null})).unwrap_err().to_string();
+    assert!(err.contains("`firstLineIndent` must be a number, not null"), "{err}");
     assert!(state(&s) == before, "a refused call changes nothing and records no undo step");
-    s.execute("text.setFormat", &json!({"leftIndent": 30, "firstLineIndent": null})).unwrap();
+    s.execute("text.setFormat", &json!({"leftIndent": 30})).unwrap();
     let NodeKind::Text(t) = &s.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text") };
     assert_eq!((t.para_at(0).left_indent, t.para_at(0).first_line_indent), (30.0, 0.0));
 }
 
-/// `text.setFormat` reads a null value as one left out: a call whose attributes are all null has
-/// nothing to change, and records no edit, no undo step and no new revision.
+/// `text.setFormat` given null values is refused, and records no edit, no undo step and no new
+/// revision.
 #[test]
 fn set_format_with_only_null_values_changes_nothing() {
     let mut s = Session::new();
@@ -3013,23 +3015,15 @@ fn set_format_with_only_null_values_changes_nothing() {
         json!({"leftIndent": null, "firstLineIndent": null, "underline": null}),
         json!({"kerning": null, "antiAlias": null, "list": null, "wordSpacing": null}),
         json!({"mojikumi": null}),
+        json!({"leftIndent": 30, "mojikumi": null}),
         json!({"kinsoku": null, "kinsokuType": null, "direction": null, "leadingModel": null}),
         json!({"burasagari": null, "kashida": null, "singleWordJustification": null, "autoLeading": null}),
         json!({"ids": [id], "start": 0, "end": 3, "spaceBefore": null}),
     ] {
-        let err = s.execute("text.setFormat", &params).unwrap_err().to_string();
-        assert!(err.contains("nothing to change"), "{params}: {err}");
+        let error = s.execute("text.setFormat", &params).unwrap_err().to_string();
+        assert!(params.as_object().unwrap().iter().any(|(key, value)| value.is_null() && error.contains(key)), "{params}: {error}");
         assert!(state(&s) == before, "{params}: no edit, no undo step and no new revision");
     }
-    // A null beside a value leaves only its own attribute.
-    let para = |d: &vectorcraft_doc::Document| {
-        let NodeKind::Text(t) = &d.node(NodeId(id)).unwrap().kind else { panic!("text") };
-        (t.para_at(0).mojikumi, t.para_at(0).kinsoku)
-    };
-    let mojikumi = para(&before.0).0;
-    s.execute("text.setFormat", &json!({"mojikumi": null, "kinsoku": "soft"})).unwrap();
-    assert_eq!(para(&s.doc().unwrap().doc), (mojikumi, vectorcraft_doc::Kinsoku::Soft));
-    assert_eq!(s.doc().unwrap().history.undo.len(), before.1 + 1, "one undo step");
 }
 
 /// `text.setFormat` with the values the text already has succeeds and names its objects, but
@@ -3051,7 +3045,7 @@ fn set_format_with_the_current_values_records_nothing() {
         json!({"leftIndent": 0, "firstLineIndent": 0}),
         json!({"underline": false, "strikethrough": false, "hyphenate": hyphenate}),
         json!({"ids": [id], "start": 0, "end": 3, "spaceBefore": 0, "spaceAfter": 0}),
-        json!({"ids": [id], "start": 4, "end": 7, "leftIndent": null, "rightIndent": 0}),
+        json!({"ids": [id], "start": 4, "end": 7, "rightIndent": 0}),
     ] {
         let out = s.execute("text.setFormat", &params).unwrap();
         assert_eq!(out["ids"], json!([id]), "{params}");

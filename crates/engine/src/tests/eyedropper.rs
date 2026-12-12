@@ -903,7 +903,8 @@ fn the_paint_commands_refuse_a_keep_model_given_as_text() {
         refuses_keep_model(&mut s, cmd, p);
         assert_eq!(state(&s), before, "{cmd} {p}");
     }
-    s.execute("paint.setFill", &json!({"ids": [a.0], "color": "#ff0000", "keepModel": null})).unwrap();
+    assert!(s.execute("paint.setFill", &json!({"ids": [a.0], "color": "#ff0000", "keepModel": null})).is_err());
+    s.execute("paint.setFill", &json!({"ids": [a.0], "color": "#ff0000"})).unwrap();
     assert_eq!(node(&s, a).appearance.fill_paint().color(), Some(managed_cmyk(Color::rgb8(255, 0, 0))));
     let r = s.execute("livePaint.fill", &json!({"ids": [a.0, b.0], "point": [20, 30], "color": "#ff0000"})).unwrap();
     let g = NodeId(r["group"].as_u64().unwrap());
@@ -954,7 +955,7 @@ fn the_type_commands_refuse_a_keep_model_given_as_text() {
         refuses_keep_model(&mut s, cmd, p);
         assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before, "{cmd} {p}");
     }
-    s.execute("text.setRangeStyle", &json!({"id": t.0, "start": 0, "end": 2, "fill": "#ff0000", "keepModel": null})).unwrap();
+    s.execute("text.setRangeStyle", &json!({"id": t.0, "start": 0, "end": 2, "fill": "#ff0000"})).unwrap();
     let NodeKind::Text(o) = node(&s, t).kind else { panic!("not type") };
     assert_eq!(o.runs[0].style.fill.color(), Some(managed_cmyk(Color::rgb8(255, 0, 0))));
 }
@@ -1081,7 +1082,7 @@ fn the_gradient_and_mesh_commands_refuse_a_keep_model_given_as_text() {
         refuses_keep_model(&mut s, cmd, p);
         assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before, "{cmd} {p}");
     }
-    s.execute("object.mesh.setPointColor", &json!({"id": m.0, "index": 1, "color": "#ff0000", "keepModel": null})).unwrap();
+    s.execute("object.mesh.setPointColor", &json!({"id": m.0, "index": 1, "color": "#ff0000"})).unwrap();
     let NodeKind::Mesh(g) = node(&s, m).kind else { panic!("not a mesh") };
     assert_eq!(g.points[1].color, managed_cmyk(Color::rgb8(255, 0, 0)));
 }

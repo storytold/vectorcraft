@@ -158,8 +158,8 @@ fn a_bad_preset_or_preset_category_is_an_error() {
     }
     let e = Session::new().execute("file.new", &json!({"preset": "A4", "presetCategory": "Napkins"})).unwrap_err().to_string();
     assert!(e.contains("unknown category `Napkins`"), "{e}");
-    // Null leaves a param out.
-    Session::new().execute("file.new", &json!({"preset": null, "presetCategory": null})).unwrap();
+    // A null is refused too.
+    assert!(Session::new().execute("file.new", &json!({"preset": null})).is_err());
     // A step this version took replays, and one an earlier version took still plays as it did then.
     let recorded = new_doc(json!({"preset": "A4", "presetCategory": "print"}));
     let mut s = Session::new();

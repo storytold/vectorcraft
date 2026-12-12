@@ -1218,14 +1218,15 @@ fn transform_each_refuses_a_number_given_as_text() {
         refuses_non_number(&mut s, "object.transformEach", &p, key);
         assert_eq!((undo_len(&s), bounds(&s, a)), before, "{p}");
     }
-    s.execute("object.transformEach", &json!({"scaleH": 50, "scaleV": 50, "moveH": 10, "moveV": null})).unwrap();
+    refuses_non_number(&mut s, "object.transformEach", &json!({"moveH": 10, "moveV": null}), "moveV");
+    s.execute("object.transformEach", &json!({"scaleH": 50, "scaleV": 50, "moveH": 10})).unwrap();
     assert_eq!(bounds(&s, a), Rect::new(35.0, 25.0, 85.0, 75.0));
 }
 
 /// Transform Each refuses Reflect X, Reflect Y, Random, Copy, Relative, Scale Strokes & Effects,
 /// Scale Corners, Transform Objects or Transform Patterns given as text or as another value that is
-/// not true or false, and the object stays as it was and is not copied; true, false and null still
-/// work.
+/// not true or false, null included, and the object stays as it was and is not copied; true and
+/// false still work.
 #[test]
 fn transform_each_refuses_a_boolean_given_as_text() {
     let mut s = session();
@@ -1245,11 +1246,12 @@ fn transform_each_refuses_a_boolean_given_as_text() {
         ("corners", json!({"scaleH": 50, "corners": 1})),
         ("objects", json!({"moveH": 10, "objects": "false"})),
         ("patterns", json!({"moveH": 10, "patterns": [true]})),
+        ("copy", json!({"moveH": 10, "copy": null})),
     ] {
         refuses_non_boolean(&mut s, "object.transformEach", &p, key);
         assert_eq!((undo_len(&s), bounds(&s, a), count(&s)), before, "{p}");
     }
-    let p = json!({"moveH": 10, "reflectX": true, "random": false, "copy": null, "objects": null, "patterns": false});
+    let p = json!({"moveH": 10, "reflectX": true, "random": false, "patterns": false});
     s.execute("object.transformEach", &p).unwrap();
     assert_eq!((bounds(&s, a), count(&s)), (Rect::new(10.0, 0.0, 110.0, 100.0), before.2));
 }
@@ -1258,7 +1260,7 @@ fn transform_each_refuses_a_boolean_given_as_text() {
 /// `strokes` given as text, such as "false", fails: the saved document, the undo history and what
 /// Transform Again repeats stay as they were, and Transform Again still repeats the Transform Each
 /// before it. `strokes: false` scales the rectangle and keeps its stroke weight; `strokes: true`
-/// and a null (the preference) scale both.
+/// and `strokes` left out (the preference) scale both.
 #[test]
 fn transform_each_refuses_strokes_given_as_text_and_keeps_transform_again() {
     let mut s = session();
@@ -1278,8 +1280,11 @@ fn transform_each_refuses_strokes_given_as_text_and_keeps_transform_again() {
     let weight = |s: &Session| node(s, a).appearance.stroke_width();
     s.execute("object.transformAgain", &json!({})).unwrap();
     assert_eq!((bounds(&s, a), weight(&s)), (Rect::new(20.0, 0.0, 120.0, 100.0), 4.0), "the move before it repeats");
-    for (strokes, w) in [(json!(false), 4.0), (json!(true), 8.0), (Value::Null, 8.0)] {
-        let p = json!({"scaleH": 200, "scaleV": 200, "strokes": strokes});
+    for (strokes, w) in [(Some(json!(false)), 4.0), (Some(json!(true)), 8.0), (None, 8.0)] {
+        let mut p = json!({"scaleH": 200, "scaleV": 200});
+        if let Some(strokes) = strokes {
+            p["strokes"] = strokes;
+        }
         s.execute("object.transformEach", &p).unwrap();
         assert_eq!((bounds(&s, a), weight(&s)), (Rect::new(-30.0, -50.0, 170.0, 150.0), w), "{p}");
         s.execute("edit.undo", &json!({})).unwrap();
@@ -1910,7 +1915,7 @@ fn crop_image_refuses_a_rect_given_as_text() {
 }
 
 /// Crop Image refuses a `trim` given as text or as another value that is not true or false, and the
-/// image stays as it was; a null `trim` crops to `rect` as a missing one does.
+/// image stays as it was; so does a null `trim`. Left out, it crops to `rect`.
 #[test]
 fn crop_image_refuses_a_trim_given_as_text() {
     let mut s = session();
@@ -1918,11 +1923,16 @@ fn crop_image_refuses_a_trim_given_as_text() {
     sel(&mut s, &[a]);
     let img = id_of(&s.execute("object.rasterize", &json!({"ppi": 72})).unwrap());
     let before = (undo_len(&s), node(&s, img));
-    for p in [json!({"trim": "true"}), json!({"trim": "false", "rect": [10, 10, 50, 40]}), json!({"trim": 1})] {
+    for p in [
+        json!({"trim": "true"}),
+        json!({"trim": "false", "rect": [10, 10, 50, 40]}),
+        json!({"trim": 1}),
+        json!({"trim": null, "rect": [10, 10, 50, 40]}),
+    ] {
         refuses_non_boolean(&mut s, "object.cropImage", &p, "trim");
         assert_eq!((undo_len(&s), node(&s, img)), before, "{p}");
     }
-    s.execute("object.cropImage", &json!({"trim": null, "rect": [10, 10, 50, 40]})).unwrap();
+    s.execute("object.cropImage", &json!({"rect": [10, 10, 50, 40]})).unwrap();
     let b = bounds(&s, img);
     assert!(close(b.x0, 10.0) && close(b.y0, 10.0) && close(b.width(), 50.0) && close(b.height(), 40.0), "{b:?}");
 }
@@ -1987,6 +1997,7 @@ fn trim_marks_refuse_a_number_given_as_text() {
         ("bleed", json!({"style": "japanese", "bleed": "3"})),
         ("weight", json!({"weight": true})),
         ("offset", json!({"allArtboards": true, "offset": {"value": 10}})),
+        ("bleed", json!({"offset": 10, "length": 20, "bleed": null})),
     ];
     for ids in [vec![a], vec![]] {
         sel(&mut s, &ids);
@@ -1996,11 +2007,12 @@ fn trim_marks_refuse_a_number_given_as_text() {
             assert_eq!((undo_len(&s), s.doc().unwrap().doc.layers[0].children().unwrap().len()), before, "{p}");
         }
     }
-    s.execute("object.createTrimMarks", &json!({"offset": 10, "length": 20, "bleed": null})).unwrap();
+    s.execute("object.createTrimMarks", &json!({"offset": 10, "length": 20})).unwrap();
 }
 
 /// Create Trim Marks refuses an `allArtboards` that is not true or false and a `style` that is not
-/// text, around the selection and around the artboards, and makes no marks; null takes the default.
+/// text, around the selection and around the artboards, and makes no marks; a key left out takes the
+/// default.
 #[test]
 fn trim_marks_refuse_a_boolean_or_style_of_the_wrong_kind() {
     let mut s = session();
@@ -2012,6 +2024,7 @@ fn trim_marks_refuse_a_boolean_or_style_of_the_wrong_kind() {
         (json!({"style": 5}), style),
         (json!({"allArtboards": true, "style": true}), style),
         (json!({"style": ["roman"]}), style),
+        (json!({"allArtboards": null}), "`allArtboards` must be true or false"),
     ];
     for ids in [vec![a], vec![]] {
         sel(&mut s, &ids);
@@ -2022,7 +2035,7 @@ fn trim_marks_refuse_a_boolean_or_style_of_the_wrong_kind() {
             assert_eq!((undo_len(&s), s.doc().unwrap().doc.layers[0].children().unwrap().len()), before, "{p}");
         }
     }
-    s.execute("object.createTrimMarks", &json!({"allArtboards": null, "style": null})).unwrap();
+    s.execute("object.createTrimMarks", &json!({})).unwrap();
 }
 
 // ---------- Convert to Shape ----------
@@ -2257,11 +2270,12 @@ fn rearrange_refuses_a_boolean_given_as_text() {
         ("moveArtwork", json!({"moveArtwork": "false"})),
         ("moveArtwork", json!({"columns": 1, "moveArtwork": 0})),
         ("patterns", json!({"patterns": "true"})),
+        ("byColumn", json!({"byColumn": null})),
     ] {
         refuses_non_boolean(&mut s, "artboard.rearrange", &p, key);
         assert_eq!((boards(&s), undo_len(&s), bounds(&s, b)), before, "{p}");
     }
-    s.execute("artboard.rearrange", &json!({"columns": 1, "spacing": 50, "byColumn": null, "moveArtwork": false})).unwrap();
+    s.execute("artboard.rearrange", &json!({"columns": 1, "spacing": 50, "moveArtwork": false})).unwrap();
     assert_eq!((boards(&s)[1], bounds(&s, b)), (Rect::new(0.0, 650.0, 400.0, 950.0), before.2));
 }
 
@@ -2315,7 +2329,7 @@ fn artboard_options_and_fit_to_selected_art_refuse_an_index_that_names_no_artboa
         (json!(-1), Some("`index` must be a whole number")),
         (json!(1.5), Some("`index` must be a whole number")),
         (json!("1"), Some("`index` must be a whole number")),
-        (Value::Null, Some("missing index")),
+        (Value::Null, Some("`index` must be a whole number")),
     ] {
         for (cmd, p) in [("artboard.setProps", json!({"index": index, "width": 300})), ("artboard.fitToSelection", json!({"index": index}))] {
             let want = error.map_or_else(|| "no such artboard".to_string(), |e| format!("invalid parameters for `{cmd}`: {e}"));
@@ -2700,7 +2714,7 @@ fn find_and_replace_moves_the_ruby_after_a_match() {
 /// The Type menu's commands and Find and Replace and Find Next refuse a param of the wrong type, or
 /// `ids` that name no object, with an error naming the param, and leave the text, the selection and
 /// the undo history as they were, even when Insert Character is also given a source it would use
-/// first. Null counts as a param left out, which keeps its default.
+/// first. Only omitted params keep their defaults.
 #[test]
 fn type_menu_and_find_commands_refuse_a_param_of_the_wrong_type() {
     let mut s = session();
@@ -2741,6 +2755,7 @@ fn type_menu_and_find_commands_refuse_a_param_of_the_wrong_type() {
         ("type.insert", json!({"text": 5}), string("text")),
         ("type.insert", json!({"unicode": 176}), string("unicode")),
         ("type.insert", json!({"char": "bullet", "unicode": 176}), string("unicode")),
+        ("type.insert", json!({"code": null, "unicode": "00B0"}), "`code` must be a whole number".to_string()),
         ("type.insert", json!({"text": "x", "code": "a"}), "`code` must be a whole number".to_string()),
         ("type.insert", json!({"text": "x", "code": 1.5}), "`code` must be a whole number".to_string()),
         ("type.pathOptions", json!({"flip": "true"}), switch("flip")),
@@ -2752,10 +2767,10 @@ fn type_menu_and_find_commands_refuse_a_param_of_the_wrong_type() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{cmd} {p}: {r:?}");
         assert_eq!((history(&s), plain(&s, t), plain(&s, on_path), selected(&s)), before, "{cmd} {p}");
     }
-    // `code: null` gives way to `unicode`, and null switches and ids take their defaults.
-    s.execute("type.insert", &json!({"code": null, "unicode": "00B0", "ids": [on_path.0]})).unwrap();
+    // Omitted sources, switches and ids take their defaults.
+    s.execute("type.insert", &json!({"unicode": "00B0", "ids": [on_path.0]})).unwrap();
     assert_eq!(plain(&s, on_path), "cat°");
-    let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog", "matchCase": null, "wholeWord": null, "ids": null})).unwrap();
+    let r = s.execute("edit.findReplace", &json!({"find": "cat", "replace": "dog"})).unwrap();
     assert_eq!((r["count"].as_u64(), plain(&s, t), plain(&s, on_path)), (Some(4), "\"dog\" -- dog dogalog...".to_string(), "dog°".to_string()));
 }
 
@@ -3824,7 +3839,7 @@ fn select_all_on_artboard_refuses_an_artboard_that_is_not_a_whole_number() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2, "artboardLayout": {"layout": "row", "spacing": 0}})).unwrap();
     let (first, second) = (rect(&mut s, 10.0, 10.0, 20.0, 20.0), rect(&mut s, 110.0, 10.0, 20.0, 20.0));
-    for bad in [json!("1"), json!(-1), json!(1.5), json!(true), json!([1]), json!({})] {
+    for bad in [json!("1"), json!(-1), json!(1.5), json!(true), json!([1]), json!({}), json!(null)] {
         s.execute("select.none", &json!({})).unwrap();
         let err = s.execute("select.allOnArtboard", &json!({"artboard": bad})).unwrap_err().to_string();
         assert_eq!(err, "invalid parameters for `select.allOnArtboard`: `artboard` must be a whole number", "{bad}");
@@ -3833,7 +3848,7 @@ fn select_all_on_artboard_refuses_an_artboard_that_is_not_a_whole_number() {
     s.execute("select.none", &json!({})).unwrap();
     assert_eq!(s.execute("select.allOnArtboard", &json!({"artboard": 9})).unwrap_err().to_string(), "no such artboard");
     assert!(selected(&s).is_empty());
-    for p in [json!({}), json!({"artboard": null}), json!({"artboard": 0})] {
+    for p in [json!({}), json!({"artboard": 0})] {
         s.execute("select.none", &json!({})).unwrap();
         s.execute("select.allOnArtboard", &p).unwrap();
         assert_eq!(selected(&s), vec![first], "{p}");
@@ -5073,9 +5088,10 @@ fn invalid_guide_lock_parameters_keep_guides_selected() {
         assert_eq!(selected_guides(&s), vec![0], "cleared selection for {params}");
         assert_eq!(s.doc().unwrap().history.undo.len(), before_undo, "recorded undo for {params}");
     }
-    // Left out, or null as for every command, it toggles.
+    // Left out, it toggles; a null is refused.
+    assert!(s.execute("view.guides.lock", &json!({"locked": null})).is_err());
     assert_eq!(s.execute("view.guides.lock", &json!(null)).unwrap(), json!({"locked": true}));
-    assert_eq!(s.execute("view.guides.lock", &json!({"locked": null})).unwrap(), json!({"locked": false}));
+    assert_eq!(s.execute("view.guides.lock", &json!({})).unwrap(), json!({"locked": false}));
 }
 
 /// #1534: Lock Guides locks the paths made into guides too: they can't be selected (so neither
@@ -5464,8 +5480,10 @@ fn invalid_clear_guides_parameters_delete_nothing() {
     assert!(s.execute("edit.clear", &json!({"guides": "false"})).is_err());
     assert!(!s.doc().unwrap().selection.anchors.is_empty());
     assert_eq!(undo_len(&s), n);
-    // Null, as for every command, is the same as leaving `guides` out: with ids, the guides stay.
-    s.execute("edit.clear", &json!({"ids": [a.0], "guides": null})).unwrap();
+    // A null `guides` is refused; with ids and `guides` left out, the guides stay.
+    assert!(s.execute("edit.clear", &json!({"ids": [a.0], "guides": null})).is_err());
+    assert!(s.doc().unwrap().doc.node(a).is_some());
+    s.execute("edit.clear", &json!({"ids": [a.0]})).unwrap();
     assert!(s.doc().unwrap().doc.node(a).is_none());
     assert_eq!(guides(&s).len(), 1);
 }
@@ -5517,10 +5535,11 @@ fn edit_guide_and_slice_commands_refuse_params_of_the_wrong_type() {
     refuses_wrong_type(&mut s, "object.slice.select", json!({"slices": [slice], "toggle": "no"}), "`toggle` must be true or false");
     s.execute("edit.undoGroup.begin", &json!({})).unwrap();
     refuses_wrong_type(&mut s, "edit.undoGroup.end", json!({"cancel": "yes"}), "`cancel` must be true or false");
-    // Null is read as a key left out.
-    s.execute("edit.undoGroup.end", &json!({"cancel": null})).unwrap();
+    refuses_wrong_type(&mut s, "edit.undoGroup.end", json!({"cancel": null}), "`cancel` must be true or false");
+    // A key left out takes its default.
+    s.execute("edit.undoGroup.end", &json!({})).unwrap();
     s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
-    s.execute("guide.move", &json!({"dx": 10, "dy": null, "copy": null})).unwrap();
+    s.execute("guide.move", &json!({"dx": 10})).unwrap();
     assert_eq!(guides(&s), vec![(true, 210.0)]);
 }
 
@@ -5714,20 +5733,20 @@ fn artboard_guides_go_with_their_artboard() {
 }
 
 /// `guide.add` refuses an `artboard` that is not a whole number, naming the parameter, and adds no
-/// guide; a whole number past the last artboard is `no such artboard`. Null makes a canvas guide,
-/// and a whole number an artboard guide.
+/// guide, null included; a whole number past the last artboard is `no such artboard`. Left out, it
+/// makes a canvas guide, and a whole number an artboard guide.
 #[test]
 fn guide_add_refuses_an_artboard_that_is_not_a_whole_number() {
     let mut s = session();
     s.execute("artboard.new", &json!({"x": 900, "y": 0, "width": 400, "height": 300})).unwrap();
     let add = |s: &mut Session, artboard: Value| s.execute("guide.add", &json!({"vertical": true, "pos": 10, "artboard": artboard}));
-    for bad in [json!("1"), json!(-1), json!(1.5), json!(true), json!([1]), json!({})] {
+    for bad in [json!("1"), json!(-1), json!(1.5), json!(true), json!([1]), json!({}), json!(null)] {
         let err = add(&mut s, bad.clone()).unwrap_err().to_string();
         assert_eq!(err, "invalid parameters for `guide.add`: `artboard` must be a whole number", "{bad}");
     }
     assert_eq!(add(&mut s, json!(9)).unwrap_err().to_string(), "no such artboard");
     assert!(s.doc().unwrap().doc.ruler_guides().is_empty());
-    add(&mut s, Value::Null).unwrap();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 10})).unwrap();
     add(&mut s, json!(1)).unwrap();
     let d = &s.doc().unwrap().doc;
     let boards: Vec<_> = d.ruler_guides().iter().map(|g| g.artboard).collect();

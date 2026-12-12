@@ -1885,8 +1885,12 @@ fn artboard_set_props_scales_the_art_and_guides_with_the_artboard() {
     s.execute("stroke.set", &json!({"weight": 4})).unwrap();
     let partly = rect(&mut s, 700.0, 500.0, 200.0, 200.0);
     let outside = rect(&mut s, 900.0, 100.0, 50.0, 50.0);
-    for (vertical, pos, artboard) in [(true, 400.0, json!(0)), (false, 300.0, json!(0)), (true, 400.0, json!(null))] {
-        s.execute("guide.add", &json!({"vertical": vertical, "pos": pos, "artboard": artboard})).unwrap();
+    for (vertical, pos, artboard) in [(true, 400.0, Some(0)), (false, 300.0, Some(0)), (true, 400.0, None)] {
+        let mut p = json!({"vertical": vertical, "pos": pos});
+        if let Some(artboard) = artboard {
+            p["artboard"] = json!(artboard);
+        }
+        s.execute("guide.add", &p).unwrap();
     }
     let before = s.doc().unwrap().doc.clone();
     // Half the size: half the art, half the stroke (Scale Strokes & Effects).
@@ -2016,9 +2020,10 @@ fn coordinate_moves_journal_the_locked_art_preference() {
     s.execute(&id, &p).unwrap();
     assert_eq!(bounds(&s, locked), Rect::new(130.0, 100.0, 330.0, 200.0));
     s.execute("edit.undo", &json!({})).unwrap();
-    // A null reads as a key left out, and journals the value it resolved to.
+    // A null is refused; the key left out journals the value it resolved to.
     s.prefs.move_locked_with_artboard = true;
-    s.execute("artboard.setProps", &json!({"index": 0, "x": 30, "moveArt": true, "lockedAndHidden": null})).unwrap();
+    assert!(s.execute("artboard.setProps", &json!({"index": 0, "x": 30, "moveArt": true, "lockedAndHidden": null})).is_err());
+    s.execute("artboard.setProps", &json!({"index": 0, "x": 30, "moveArt": true})).unwrap();
     assert_eq!(s.journal.last().unwrap().1["lockedAndHidden"], true);
 }
 

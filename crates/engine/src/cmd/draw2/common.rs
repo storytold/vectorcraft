@@ -245,7 +245,7 @@ impl PenRecord {
 pub(super) fn size_profile(p: &Value, samples: &[Sample], cmd: &str) -> Result<Option<(PressureProfile, f64)>> {
     const MODES: &str = "\"fixed\", \"pressure\" or \"stylusWheel\"";
     let variation = ranged(p, "sizeVariation", 0.0, SIZE_VARIATIONS, cmd)?;
-    let read = match p.get("sizeMode").filter(|v| !v.is_null()).map(|v| v.as_str().ok_or(v)) {
+    let read = match crate::cmd::given(p, "sizeMode").map(|v| v.as_str().ok_or(v)) {
         None | Some(Ok("fixed")) => return Ok(None),
         Some(Ok("pressure")) => stroke_pressure(samples),
         Some(Ok("stylusWheel")) => stroke_wheel(samples),
@@ -288,13 +288,11 @@ pub(super) fn usize_req(p: &Value, key: &str, cmd: &str) -> Result<usize> {
     crate::cmd::u64_req(p, key, cmd).map(index)
 }
 
-/// The whole number of 0 or more that `key` holds, or `None` when `key` is absent or null. Any other
-/// value is [`usize_req`]'s error.
+/// The whole number of 0 or more that `key` holds, or `None` when `key` is absent, as
+/// [`index_opt`](crate::cmd::index_opt) reads it. Any other value, null included, is an error:
+/// "`{key}` must be a whole number".
 pub(in super::super) fn usize_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<usize>> {
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(_) => usize_req(p, key, cmd).map(Some),
-    }
+    crate::cmd::index_opt(p, key, cmd)
 }
 
 pub(super) fn path_mut(d: &mut Document, id: NodeId) -> Result<&mut PathData> {

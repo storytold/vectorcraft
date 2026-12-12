@@ -204,10 +204,15 @@ fn pdf_options_of_the_wrong_type_are_refused() {
         assert!(e.contains(&format!("`{key}` must be a string")), "{key}: {e}");
         assert_eq!((s.doc().unwrap().history.undo.len(), s.doc().unwrap().doc.node_count()), (undo, nodes), "{key}: nothing placed");
     }
-    // Null is left out; valid strings read as before.
-    let nulls = json!({"cropTo": null, "crop": null, "password": null, "colorMode": null, "textAs": null});
-    assert_eq!(LoadOptions::from_params("x", &nulls).unwrap(), LoadOptions::default());
-    let o = LoadOptions::from_params("x", &json!({"cropTo": null, "crop": "Bleed", "colorMode": "CMYK", "textAs": "outlines"})).unwrap();
+    // Null is refused; keys left out take their defaults, and valid strings read as before.
+    for key in ["cropTo", "crop", "password", "colorMode", "textAs"] {
+        let mut p = json!({});
+        p[key] = serde_json::Value::Null;
+        let e = LoadOptions::from_params("x", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}` must be a string")), "{key}: {e}");
+    }
+    assert_eq!(LoadOptions::from_params("x", &json!({})).unwrap(), LoadOptions::default());
+    let o = LoadOptions::from_params("x", &json!({"crop": "Bleed", "colorMode": "CMYK", "textAs": "outlines"})).unwrap();
     assert_eq!(
         (o.crop, o.color_mode, o.text_as),
         (vectorcraft_pdf::CropTo::Bleed, Some(vectorcraft_doc::ColorMode::Cmyk), vectorcraft_pdf::TextAs::Outlines)
@@ -215,12 +220,12 @@ fn pdf_options_of_the_wrong_type_are_refused() {
 }
 
 /// `document.pdfInfo`'s `thumbnailSize` given as anything but a number is an error, with or without
-/// a `thumbnail`; null is 160 px.
+/// a `thumbnail`, null included; left out, it is 160 px.
 #[test]
 fn pdf_info_refuses_a_thumbnail_size_that_is_not_a_number() {
     let bytes = three_pages();
     let mut s = Session::new();
-    for v in [json!("100"), json!(true)] {
+    for v in [json!("100"), json!(true), json!(null)] {
         for p in [json!({"dataBase64": b64(&bytes), "thumbnail": 1, "thumbnailSize": v}), json!({"dataBase64": b64(&bytes), "thumbnailSize": v})] {
             let e = s.execute("document.pdfInfo", &p).unwrap_err().to_string();
             assert!(e.contains("`thumbnailSize` must be a number"), "{v}: {e}");
@@ -228,7 +233,7 @@ fn pdf_info_refuses_a_thumbnail_size_that_is_not_a_number() {
     }
     let e = s.execute("document.pdfInfo", &json!({"dataBase64": b64(&bytes), "colorMode": 1})).unwrap_err().to_string();
     assert!(e.contains("`colorMode` must be a string"), "{e}");
-    let v = s.execute("document.pdfInfo", &json!({"dataBase64": b64(&bytes), "thumbnail": 1, "thumbnailSize": null})).unwrap();
+    let v = s.execute("document.pdfInfo", &json!({"dataBase64": b64(&bytes), "thumbnail": 1})).unwrap();
     let png = vectorcraft_format::base64_decode(v["thumbnail"].as_str().unwrap()).unwrap();
     assert_eq!(
         craft_image_codecs::decode(&png)

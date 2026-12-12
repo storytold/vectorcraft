@@ -665,8 +665,8 @@ fn warp_options_non_warp_target_rejection_is_atomic() {
 }
 
 /// `effect.setParams` refuses a `visible` that is not true or false, when called and when a step
-/// plays, and the effect, the document and the undo history stay as they were. `null` leaves the
-/// visibility as it is.
+/// plays, and the effect, the document and the undo history stay as they were. `null` is refused
+/// too when called; a step recorded with it leaves the visibility as it is.
 #[test]
 fn set_params_refuses_a_visible_that_is_not_true_or_false() {
     let (mut s, id) = session_with_rect();
@@ -686,7 +686,11 @@ fn set_params_refuses_a_visible_that_is_not_true_or_false() {
             assert!(!state.is_dirty());
         }
     }
-    s.execute("effect.setParams", &json!({"index": 0, "item": null, "visible": null, "params": {"size": 9}})).unwrap();
+    let null = json!({"index": 0, "item": null, "visible": null, "params": {"size": 9}});
+    let err = s.execute("effect.setParams", &null).unwrap_err().to_string();
+    assert!(err.contains("`visible` must be true or false"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.replay("effect.setParams", &null).unwrap();
     let n = node(&s, id);
     assert!(n.appearance.effects[0].visible);
     assert_eq!(n.appearance.effects[0].params["size"], 9);

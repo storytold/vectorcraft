@@ -13,7 +13,7 @@ use super::{Document, EngineError, Node, NodeId, NodeKind, Result, Session, Valu
 
 /// The `type` param, Symbol Options › Symbol Type: `Some(true)` for dynamic.
 pub(super) fn type_param(p: &Value, cmd: &str) -> Result<Option<bool>> {
-    let Some(v) = p.get("type").filter(|v| !v.is_null()) else { return Ok(None) };
+    let Some(v) = crate::cmd::given(p, "type") else { return Ok(None) };
     match v.as_str() {
         Some("static") => Ok(Some(false)),
         Some("dynamic") => Ok(Some(true)),
@@ -234,8 +234,11 @@ fn changed(s: &Session, p: &Value, old: SymbolOverride, cmd: &str) -> Result<Sym
     if let Some(stroke) = paint_change(s, p, "stroke", cmd)? {
         o.stroke = stroke;
     }
-    check_numbers(p, &["opacity"], cmd)?;
+    // A null `opacity` takes the override back.
     if let Some(v) = p.get("opacity") {
+        if !v.is_null() {
+            check_numbers(p, &["opacity"], cmd)?;
+        }
         o.opacity = v.as_f64().map(crate::cmd::opacitymask::percent);
     }
     if let Some(v) = p.get("blend") {

@@ -89,8 +89,8 @@ fn object_filter_recolours_the_selection_as_one_undo_step() {
 }
 
 /// `plugin.run` refuses an `ids` list with an entry that is not an object id, with an error naming
-/// the key, the entry and its value, and changes nothing. With `ids` left out or null the filter
-/// runs on the selection, as it does on the list of the selection.
+/// the key, the entry and its value, and changes nothing; so does a null `ids`. With `ids` left out
+/// the filter runs on the selection, as it does on the list of the selection.
 #[test]
 fn object_filter_ids_entries_must_be_ids_and_ids_left_out_take_the_selection() {
     // A session with the plug-in, a red and a blue rectangle, and the red one selected. The
@@ -115,12 +115,19 @@ fn object_filter_ids_entries_must_be_ids_and_ids_left_out_take_the_selection() {
         let st = s.doc().unwrap();
         assert!((st.doc.clone(), st.selection.clone(), st.history.undo.len()) == before, "{bad}: something changed");
     }
+    {
+        let (mut s, ..) = fresh();
+        let before = s.doc().unwrap().doc.clone();
+        let r = s.execute("plugin.run", &json!({"id": DESATURATE_ID, "amount": 100, "ids": null}));
+        assert!(matches!(&r, Err(EngineError::BadParams { cmd, .. }) if cmd == "plugin.run"), "{r:?}");
+        assert!(s.doc().unwrap().doc == before, "a null `ids` changes nothing");
+    }
     let gray = |s: &Session, id: NodeId| {
         let [r, g, b] = node(s, id).appearance.fill_paint().color().unwrap().to_rgb_uncalibrated();
         (r - g).abs() < 1e-6 && (g - b).abs() < 1e-6
     };
     let mut docs = vec![];
-    for ids in [None, Some(Value::Null), Some(json!([a.0]))] {
+    for ids in [None, Some(json!([a.0]))] {
         let (mut s, ..) = fresh();
         let mut p = json!({"id": DESATURATE_ID, "amount": 100});
         if let Some(ids) = &ids {
@@ -131,7 +138,7 @@ fn object_filter_ids_entries_must_be_ids_and_ids_left_out_take_the_selection() {
         assert!(gray(&s, a) && !gray(&s, b), "{ids:?}: only the selected rectangle turns gray");
         docs.push(s.doc().unwrap().doc.clone());
     }
-    assert!(docs.windows(2).all(|w| w[0] == w[1]), "left out, null and the selection's list give the same document");
+    assert!(docs.windows(2).all(|w| w[0] == w[1]), "left out and the selection's list give the same document");
 }
 
 #[test]
@@ -3280,20 +3287,20 @@ fn invalid_install_flags_are_refused() {
     let mut s = session();
     let id = "test.engine.heavy.flags";
     let data = vectorcraft_format::base64_encode(&heavy(id, 1));
-    for allow in [json!("true"), json!(1)] {
+    for allow in [json!("true"), json!(1), json!(null)] {
         let e = s.execute("plugin.install", &json!({"dataBase64": data, "allowHeavy": allow})).unwrap_err().to_string();
         assert!(e.contains("`allowHeavy` must be true or false"), "allowHeavy {allow}: {e}");
         assert!(vectorcraft_plugins::registry::get(id).is_none(), "installed with allowHeavy {allow}");
     }
-    // Null, as for every command, is the same as leaving the flag out.
-    let e = s.execute("plugin.install", &json!({"dataBase64": data, "allowHeavy": null})).unwrap_err().to_string();
+    // Left out, the flag asks for the user's agreement.
+    let e = s.execute("plugin.install", &json!({"dataBase64": data})).unwrap_err().to_string();
     assert!(e.contains("heavy budget"), "{e}");
     run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true}));
-    for replace in [json!("false"), json!(0)] {
+    for replace in [json!("false"), json!(0), json!(null)] {
         let e = s.execute("plugin.install", &json!({"dataBase64": data, "allowHeavy": true, "replace": replace})).unwrap_err().to_string();
         assert!(e.contains("`replace` must be true or false"), "replace {replace}: {e}");
     }
-    run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true, "replace": null}));
+    run(&mut s, "plugin.install", json!({"dataBase64": data, "allowHeavy": true}));
     assert!(vectorcraft_plugins::registry::get(id).is_some());
     // A plug-in with the usual budget is refused too.
     let light = "test.engine.light.flags";
@@ -4455,7 +4462,11 @@ fn a_plug_in_installed_while_installing_needs_replace() {
 
     for (replace, why) in [(Value::Null, "is another module than"), (json!(false), "is already installed")] {
         crate::cmd::plugin::BEFORE_INSTALL.set(meanwhile(theirs.clone()));
-        let e = s.execute("plugin.install", &json!({"dataBase64": data, "replace": replace})).unwrap_err().to_string();
+        let mut params = json!({"dataBase64": data});
+        if !replace.is_null() {
+            params["replace"] = replace.clone();
+        }
+        let e = s.execute("plugin.install", &params).unwrap_err().to_string();
         assert!(e.contains(why), "{replace}: {e}");
         assert!(!module.exists(), "{replace}: no module is stored");
         assert_eq!(installed(), Some(sha256_hex(&theirs)), "{replace}: the other plug-in stays installed");
@@ -7414,8 +7425,8 @@ fn a_plugin_command_out_of_budget_changes_nothing_and_names_itself() {
 }
 
 /// An `ids` that is not a list, or that holds an entry that is not an object id, is an error naming
-/// `ids` for a plug-in command and for `plugin.run`, and is never read as the selection; left out
-/// or null, `ids` is the selection.
+/// `ids` for a plug-in command and for `plugin.run`, and is never read as the selection; so is a
+/// null. Left out, `ids` is the selection.
 #[test]
 fn a_malformed_ids_is_refused_not_read_as_the_selection() {
     let mut s = session();
@@ -7431,6 +7442,8 @@ fn a_malformed_ids_is_refused_not_read_as_the_selection() {
         (grow.as_str(), json!([-1])),
         ("plugin.run", json!("all")),
         ("plugin.run", json!([1.5])),
+        (grow.as_str(), json!(null)),
+        ("plugin.run", json!(null)),
     ];
     for (cmd, ids) in cases {
         let mut p = json!({"ids": ids});
@@ -7447,14 +7460,12 @@ fn a_malformed_ids_is_refused_not_read_as_the_selection() {
         assert_eq!(s.doc().unwrap().doc, before, "{cmd} {ids}");
         assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{cmd} {ids}");
     }
-    // Left out or null, the command runs on the selection.
-    for p in [json!({}), json!({"ids": null})] {
-        let r = run(&mut s, &grow, p.clone());
-        assert_eq!(r["command"], "grow", "{p}");
-        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{p}");
-        run(&mut s, "edit.undo", json!({}));
-        assert_eq!(s.doc().unwrap().doc, before, "{p}");
-    }
+    // Left out, the command runs on the selection.
+    let r = run(&mut s, &grow, json!({}));
+    assert_eq!(r["command"], "grow");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc().unwrap().doc, before);
     run(&mut s, "plugin.remove", json!({"id": id}));
 }
 

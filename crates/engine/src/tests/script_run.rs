@@ -241,6 +241,35 @@ fn an_error_without_a_place_names_the_script_and_kind() {
 }
 
 #[test]
+fn a_batch_omits_nested_undefined_command_parameters() {
+    let mut s = two_docs();
+    let before = state(&s);
+    let source = "vc.run('command.batch', {commands: [{command: 'object.move', params: {dx: 5, copy: undefined}}]});";
+    assert_eq!(run(&mut s, source).unwrap()["ok"], true);
+    assert_ne!(state(&s)["docs"][1]["art"], before["docs"][1]["art"], "the selected object moved");
+    assert_eq!(objects(&s, 1), 1, "the omitted copy switch does not duplicate it");
+}
+
+#[test]
+fn an_undefined_command_parameter_takes_its_default() {
+    let mut s = two_docs();
+    let before = state(&s);
+    run(&mut s, "vc.run('object.move', {dx: 5, copy: undefined});").unwrap();
+    assert_ne!(state(&s)["docs"][1]["art"], before["docs"][1]["art"], "the selected object moved");
+    assert_eq!(objects(&s, 1), 1, "the omitted copy switch does not duplicate it");
+}
+
+#[test]
+fn a_batch_refuses_nested_explicit_null_command_parameters() {
+    let mut s = two_docs();
+    let before = state(&s);
+    let source = "vc.run('command.batch', {commands: [{command: 'object.move', params: {dx: 5, copy: null}}]});";
+    let error = run(&mut s, source).unwrap_err().to_string();
+    assert!(error.contains("`copy` must be true or false"), "{error}");
+    assert_eq!(state(&s), before, "the refused batch changes nothing");
+}
+
+#[test]
 fn bad_parameters_are_refused_before_anything_runs() {
     let mut s = two_docs();
     let before = state(&s);

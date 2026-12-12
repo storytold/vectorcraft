@@ -40,9 +40,10 @@ fn invalid_new_art_basic_parameters_keep_the_preference_unchanged() {
         assert!(s.prefs.new_art_basic, "changed the preference for {params}");
         assert_eq!(undo_len(&s), undo, "recorded undo for {params}");
     }
-    // Left out, or null as for every command, it toggles.
+    // Left out, it toggles; a null is refused.
     assert_eq!(s.execute("appearance.setNewArtBasic", &json!(null)).unwrap(), json!({"on": false}));
-    assert_eq!(s.execute("appearance.setNewArtBasic", &json!({"on": null})).unwrap(), json!({"on": true}));
+    assert!(s.execute("appearance.setNewArtBasic", &json!({"on": null})).is_err());
+    assert_eq!(s.execute("appearance.setNewArtBasic", &json!({})).unwrap(), json!({"on": true}));
 }
 
 #[test]

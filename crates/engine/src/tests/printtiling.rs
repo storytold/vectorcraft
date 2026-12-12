@@ -193,7 +193,8 @@ fn invalid_print_tiling_parameters_leave_the_view_unchanged() {
         assert!(!st.print_tiling, "showed the tiling for {params}");
         assert_eq!(st.history.undo.len(), undo, "recorded undo for {params}");
     }
-    // Left out, or null as for every command, it toggles.
+    // Left out, it toggles; a null is refused.
+    assert!(s.execute("view.printTiling", &json!({"on": null})).is_err());
     assert_eq!(s.execute("view.printTiling", &json!(null)).unwrap(), json!({"on": true}));
-    assert_eq!(s.execute("view.printTiling", &json!({"on": null})).unwrap(), json!({"on": false}));
+    assert_eq!(s.execute("view.printTiling", &json!({})).unwrap(), json!({"on": false}));
 }

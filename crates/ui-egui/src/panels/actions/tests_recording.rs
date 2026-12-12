@@ -915,31 +915,28 @@ fn a_pdf_export_overwrite_warning_keeps_its_recording_snapshot() {
     assert!(recorded_steps_now(&app).is_empty());
 }
 
-/// Both Export Selection routes record and replay the format written when the request gives null.
+/// Both Export Selection routes refuse a null format without writing or recording anything.
 #[test]
-fn a_selection_export_with_a_null_format_records_the_written_format() {
+fn a_selection_export_with_a_null_format_is_refused_without_writing_or_recording() {
     let dir = scratch_folder("selection-null-format");
     let mut app = with_disk(app_with_sets());
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    for (id, name, format) in [("file.exportAs", "Selection.svg", "svg"), ("document.exportSelection", "SelectionBytes.svg", "png")] {
+    for (id, name) in [("file.exportAs", "Selection.svg"), ("document.exportSelection", "SelectionBytes.svg")] {
         let path = dir.join(name).to_string_lossy().into_owned();
         let mut params = json!({"path": path, "format": null});
         if id == "file.exportAs" {
             params["exportSelection"] = json!(true);
         }
         app.run(START_RECORDING, json!({})).unwrap();
-        app.run(id, params).unwrap();
+        let journal = app.session.journal.len();
+        let error = app.run(id, params).unwrap_err();
+        assert!(error.contains("`format` must be a string"), "{id}: {error}");
+        assert!(!std::path::Path::new(&path).exists(), "{id} writes no file");
+        assert_eq!(app.session.journal.len(), journal, "{id} journals no step");
+        assert!(recorded_steps_now(&app).is_empty(), "{id} records no step");
         app.run(STOP_RECORDING, json!({})).unwrap();
-        let steps = recorded_steps(&app);
-        assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].params["format"], json!(format));
-        let written = std::fs::read(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        let last = set_actions(&app, 0).len() - 1;
-        play(&mut app, 0, last).unwrap();
-        let played = std::fs::read(&path).unwrap();
-        assert_eq!(played.get(..4), written.get(..4), "playback writes the same format for {id}");
+        assert!(recorded_steps(&app).is_empty(), "{id} leaves no recorded step");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
