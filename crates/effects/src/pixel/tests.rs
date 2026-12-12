@@ -1644,6 +1644,59 @@ fn invalid_texture_basis_uses_default_axes() {
     }
 }
 
+/// Stroke directions depend on the frame's orientation, even at very small or large scales.
+#[test]
+fn angled_strokes_preserves_small_texture_frame_directions() {
+    let w = 64;
+    for balance in [0, 100] {
+        for sign in [-1.0, 1.0] {
+            let render = |scale: f64| {
+                let paint = Effect {
+                    id: "brushStrokes.angledStrokes".into(),
+                    params: json!({"directionBalance": balance, "_textureBasis": [0, scale, sign * scale, 0]}),
+                    visible: true,
+                };
+                directional_texture(&[paint], w)
+            };
+            let turned = render(1.0);
+            let original = Effect { id: "brushStrokes.angledStrokes".into(), params: json!({"directionBalance": balance}), visible: true };
+            if sign < 0.0 {
+                assert_ne!(turned, directional_texture(&[original], w));
+            }
+            for scale in [1e-12, 1e-150, 1e150] {
+                assert_eq!(render(scale), turned, "balance {balance}, sign {sign}, scale {scale}");
+            }
+        }
+    }
+}
+
+/// Large finite coefficients must not overflow while mapping or normalizing a direction.
+#[test]
+fn texture_axis_normalizes_extreme_frames_and_falls_back_for_invalid_axes() {
+    let huge = Affine::new([1.4e308, -1e-308, 1.4e308, 1e-308, 0.0, 0.0]);
+    assert!(valid_texture_basis(&json!([1.4e308, -1e-308, 1.4e308, 1e-308])).is_some());
+    for direction in [brushstrokes::RIGHT, brushstrokes::LEFT] {
+        let mapped = texture_axis(huge, direction);
+        assert!(mapped.is_finite());
+        assert!((mapped.hypot() - 1.0).abs() < 1e-12);
+        if direction.y > 0.0 {
+            assert!(mapped.x > 0.0 && mapped.y.abs() < 1e-12);
+        } else {
+            assert!(mapped.x.abs() < 1e-12 && mapped.y < 0.0);
+        }
+        for basis in [Affine::scale(0.0), Affine::scale(f64::INFINITY), Affine::scale(f64::NAN)] {
+            assert_eq!(texture_axis(basis, direction), direction);
+        }
+    }
+    let narrow = Affine::new([1e308, 0.0, 1e308, 1e-308, 0.0, 0.0]);
+    assert!(valid_texture_basis(&json!([1e308, 0, 1e308, 1e-308])).is_some());
+    let mapped = texture_axis(narrow, brushstrokes::RIGHT);
+    assert!(mapped.x.abs() < 1e-12 && mapped.y < 0.0);
+    assert!((mapped.hypot() - 1.0).abs() < 1e-12);
+    let collapsed = Affine::new([1.0, 0.0, -1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(texture_axis(collapsed, brushstrokes::LEFT), brushstrokes::LEFT);
+}
+
 /// A hidden or collapsed Transform leaves the frame alone; successive turns compose.
 #[test]
 fn texture_basis_follows_only_visible_invertible_transforms() {

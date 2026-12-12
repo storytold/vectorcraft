@@ -809,7 +809,7 @@ impl PixelFx {
             PixelFx::AccentedEdges { width, brightness, smoothness } => brushstrokes::accented_edges(px, w, h, space, width, brightness, smoothness),
             PixelFx::AngledStrokes { balance, length, sharpness, basis } => {
                 let axes = [brushstrokes::RIGHT, brushstrokes::LEFT];
-                let axes = if basis == Affine::IDENTITY { axes } else { axes.map(|v| mapped(basis, v).map_or(v, |u| u / u.hypot())) };
+                let axes = if basis == Affine::IDENTITY { axes } else { axes.map(|v| texture_axis(basis, v)) };
                 brushstrokes::angled_strokes(px, w, h, space, (balance, length, sharpness), axes);
             }
             PixelFx::Crosshatch { length, sharpness, strength } => brushstrokes::crosshatch(px, w, h, space, length, sharpness, strength),
@@ -956,6 +956,22 @@ pub(crate) fn turned_directions(id: &str, p: &Value, a: Affine, later: Affine) -
     };
     turned.extend(basis);
     turned
+}
+
+/// Normalize a stored texture direction without an absolute length cutoff. Normalize finite
+/// mapped vectors by their largest component, preserving tiny axes after cancellation. If mapping
+/// overflows, rescale the coefficients first. A malformed or collapsed axis keeps its direction.
+fn texture_axis(basis: Affine, v: Vec2) -> Vec2 {
+    let [a, b, c, d, _, _] = basis.as_coeffs();
+    let u = Vec2::new(a * v.x + c * v.y, b * v.x + d * v.y);
+    let u = if u.is_finite() {
+        u / u.x.abs().max(u.y.abs())
+    } else {
+        let scale = a.abs().max(b.abs()).max(c.abs()).max(d.abs());
+        Vec2::new((a / scale) * v.x + (c / scale) * v.y, (b / scale) * v.x + (d / scale) * v.y)
+    };
+    let length = u.hypot();
+    if u.is_finite() && length > 0.0 { u / length } else { v }
 }
 
 /// Where the linear part of `a` takes direction `v`; `None` when it takes it to no direction.
