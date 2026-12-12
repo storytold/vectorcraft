@@ -332,19 +332,25 @@ fn ruby(s: &mut Session, p: &Value) -> Result<Value> {
 /// (`dynamic_text` on area type, [`block::block_fit`]) sizes each line to the frame: part of the
 /// same undo step as the edit.
 pub(crate) fn refresh_bounds(t: &mut TextObject) {
+    refresh_bounds_with_layout(t);
+}
+
+/// Refresh a text object's caches and let callers reuse the layout that produced them.
+pub(super) fn refresh_bounds_with_layout(t: &mut TextObject) -> vectorcraft_text::TextLayout {
     // Edits that changed the paragraph count keep one paragraph style per paragraph.
     t.normalize_paras();
     block::block_fit(t);
-    refresh_fitted(t);
+    refresh_fitted(t)
 }
 
-/// The part of [`refresh_bounds`] after Block has fitted the lines.
-fn refresh_fitted(t: &mut TextObject) {
+/// The part of [`refresh_bounds_with_layout`] after Block has fitted the lines.
+fn refresh_fitted(t: &mut TextObject) -> vectorcraft_text::TextLayout {
     auto_height(t);
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     t.cached_bounds = Some(lay.bounds);
     t.cached_baselines = lay.baselines();
     t.cached_ink = Some((lay.bounds, vectorcraft_render::effects::preview::laid_out_ink(&lay, t)));
+    lay
 }
 
 /// [`refresh_bounds`] after a change that set the leading of the character at `at` to `leading`

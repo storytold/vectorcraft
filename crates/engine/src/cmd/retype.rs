@@ -26,11 +26,11 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use craft_geom::FillRule;
-use kurbo::{BezPath, Point, Vec2};
+use kurbo::{Affine, BezPath, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextObject};
-use vectorcraft_text::FontDb;
 use vectorcraft_text::retype::{GlyphMatch, RetypeIndex};
+use vectorcraft_text::{FontDb, TextLayout};
 
 use super::edit::selected_roots;
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selected_path};
@@ -461,7 +461,9 @@ impl Line {
     /// The point type that sets this line, laid out and measured.
     fn text_object(&self, system_layout: bool) -> TextObject {
         let mut t = self.probe(system_layout);
-        super::typecmd::refresh_bounds(&mut t);
+        let layout = super::typecmd::refresh_bounds_with_layout(&mut t);
+        // The cached layout geometry is in text space. Only the object's placement changes.
+        t.xf = align_rtl_point(t.xf, &layout, &self.matches);
         t
     }
 
@@ -469,7 +471,9 @@ impl Line {
     /// (a substitution the font makes) or the same glyph elsewhere (tracking, manual spacing,
     /// more space than whole spaces make); `None` when the type draws every glyph in its place.
     fn first_mismatch(&self, t: &TextObject) -> Option<usize> {
-        first_mismatch(t, &self.matches, self.size(), self.slack)
+        let layout = lay_out(t);
+        let xf = align_rtl_point(t.xf, &layout, &self.matches);
+        first_mismatch_in(xf, &layout, &self.matches, self.size(), self.slack)
     }
 
     /// Along the line, where its first glyph starts and its last glyph's advance ends, from
@@ -723,15 +727,18 @@ fn round_tracking(t: f64) -> f64 {
 /// glyph (a substitution the font makes) or the same glyph elsewhere (tracking, manual spacing,
 /// more space than whole spaces make); `None` when the type draws every glyph in its place.
 fn first_mismatch(t: &TextObject, matches: &[GlyphMatch], size: f64, slack: f64) -> Option<usize> {
-    let lay = lay_out(t);
-    let mut drawn = lay.glyphs.iter().filter(|g| !g.outline.elements().is_empty());
+    first_mismatch_in(t.xf, &lay_out(t), matches, size, slack)
+}
+
+fn first_mismatch_in(xf: Affine, layout: &TextLayout, matches: &[GlyphMatch], size: f64, slack: f64) -> Option<usize> {
+    let mut drawn = layout.glyphs.iter().filter(|g| !g.outline.elements().is_empty());
     // With a tolerance, a near-matched glyph, or any glyph of a line whose first glyph is one,
     // may sit that much further (as a fraction of the size) from where the type draws it.
     let first_exact = matches.first().is_none_or(|f| f.exact);
     for (k, m) in matches.iter().enumerate() {
         let Some(g) = drawn.next() else { return Some(k) };
         let tol = (size * (0.01 + if m.exact && first_exact { 0.0 } else { slack })).max(0.01);
-        let at = t.xf * (g.xf * Point::ORIGIN);
+        let at = xf * (g.xf * Point::ORIGIN);
         if g.font_id != m.face.id() || g.gid != m.gid || at.distance(m.origin) > tol {
             return Some(k);
         }
@@ -739,7 +746,7 @@ fn first_mismatch(t: &TextObject, matches: &[GlyphMatch], size: f64, slack: f64)
         // own: the glyph drawn so must still lie within the tolerance of the shape (its center
         // within the same distance as its origin).
         if !(m.exact && first_exact) {
-            let (shape, moved) = set_apart(t, g, m);
+            let (shape, moved) = set_apart(xf, g, m);
             // An exact match's own leftover is within the exact matcher's reach, not the tolerance.
             let own = if m.exact { 0.0 } else { m.pose_residual };
             if own.hypot(shape) > slack + 1e-9 || moved > tol {
@@ -759,14 +766,14 @@ fn first_mismatch(t: &TextObject, matches: &[GlyphMatch], size: f64, slack: f64)
 /// one, which for a change of size and turn alone is that distance exactly. The second is how far
 /// apart the two draw the center of the glyph's bounding box. Both are infinite when they cannot
 /// be measured.
-fn set_apart(t: &TextObject, g: &vectorcraft_text::PositionedGlyph, m: &GlyphMatch) -> (f64, f64) {
+fn set_apart(xf: Affine, g: &vectorcraft_text::PositionedGlyph, m: &GlyphMatch) -> (f64, f64) {
     let (sin, cos) = m.angle.sin_cos();
     let matched = kurbo::Affine::new([m.scale * cos, m.scale * sin, -m.scale * sin, m.scale * cos, m.origin.x, m.origin.y]);
     let (gd, md) = (g.xf.determinant(), matched.determinant());
     if !gd.is_finite() || gd.abs() < 1e-12 || !md.is_finite() || md.abs() < 1e-12 {
         return (f64::INFINITY, f64::INFINITY);
     }
-    let drawn = t.xf * g.xf;
+    let drawn = xf * g.xf;
     // The change from the matched glyph to the drawn one, less the identity, without the move.
     let [a, b, c, d, _, _] = (drawn * matched.inverse()).as_coeffs();
     let (a, d) = (a - 1.0, d - 1.0);
@@ -1012,6 +1019,22 @@ fn lay_out(t: &TextObject) -> vectorcraft_text::TextLayout {
     lay
 }
 
+/// Auto-aligned right-to-left point text anchors its right edge, away from the first drawn glyph.
+fn align_rtl_point(xf: Affine, layout: &TextLayout, matches: &[GlyphMatch]) -> Affine {
+    if layout.lines.first().is_some_and(|line| line.rtl) {
+        return align_first_glyph(xf, layout, matches);
+    }
+    xf
+}
+
+fn align_first_glyph(xf: Affine, layout: &TextLayout, matches: &[GlyphMatch]) -> Affine {
+    if let (Some(glyph), Some(matched)) = (layout.glyphs.iter().find(|g| !g.outline.elements().is_empty()), matches.first()) {
+        let drawn = xf * (glyph.xf * Point::ORIGIN);
+        return Affine::translate(matched.origin - drawn) * xf;
+    }
+    xf
+}
+
 /// Lines farther apart than this many times their size do not join into one object.
 const MAX_LEADING: f64 = 3.0;
 
@@ -1174,10 +1197,7 @@ impl Block {
         // Aligned at its end or center, point type starts its first line elsewhere: the type moves
         // so its first glyph is where the first outline is.
         let lay = lay_out(&t);
-        if let (Some(g), Some(m)) = (lay.glyphs.iter().find(|g| !g.outline.elements().is_empty()), matches.first()) {
-            let at = t.xf * (g.xf * Point::ORIGIN);
-            t.xf = kurbo::Affine::translate(m.origin - at) * t.xf;
-        }
+        t.xf = align_first_glyph(t.xf, &lay, &matches);
         super::typecmd::refresh_bounds(&mut t);
         if let Some(k) = first_mismatch(&t, &matches, size, first.slack) {
             // The line that holds glyph `k`.
