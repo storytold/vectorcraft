@@ -235,7 +235,6 @@ shown_when = [
     "The Pen over a segment of a selected path with Auto Add/Delete on (Shift off), or over a selected blend's spine.",
     "The Add Anchor Point tool everywhere (and the Delete Anchor Point tool and the Scissors tool with Alt).",
     "The Curvature tool over a segment.",
-    "Stands in for MeshAdd and PuppetPin until they're drawn.",
 ]
 hotspot = "The nib's tip."
 look = "The Pen nib with a plus badge."
@@ -313,7 +312,6 @@ id = "Text"
 group = "Type"
 shown_when = [
     "Every horizontal type tool: Type, Area Type and Type on a Path, away from a path a click would set type in or along (TypeArea, TypeOnPath).",
-    "Stands in for TypeVertical until it's drawn.",
 ]
 hotspot = "The I-beam's centre."
 look = "An I-beam with a short crossbar marking the baseline."
@@ -362,8 +360,7 @@ shown_when = [
     "The generic drawing cursor: all shape, line, grid, flare, cut, graph and liquify tools, and Place.",
     "The Rotate, Reflect, Scale and Shear tools with a selection (Reflect, Scale and Shear even mid-drag).",
     "The Artboard tool outside every artboard; the Gradient tool away from the annotator; Free Transform corners in Distort or Perspective mode.",
-    "With Use Precise Cursors on, it replaces the Pen, Eyedropper, Slice, Blend and Shape Builder cursors.",
-    "Stands in for every drawing tool cursor not drawn yet.",
+    "With Use Precise Cursors on, it replaces the drawing tools' cursors: the Pen's, the Pencil's, the brushes', the Eyedropper's, the Slice, Blend and Shape Builder tools' and the rest of `Cursor::precise`.",
 ]
 hotspot = "The centre of the open gap."
 look = "Four arms around an open centre, no dot, so the art under the hotspot stays visible."
@@ -544,6 +541,7 @@ shown_when = [
     "Elsewhere the Mesh tool shows PenDelete (Alt over a mesh point) and Move (over a point or handle).",
 ]
 hotspot = "Where the mesh point goes."
+look = "Crosshair with the tool's mesh icon and a plus."
 
 [[cursor]]
 id = "LivePaintBucket"
@@ -624,7 +622,7 @@ look = "Crosshair with a target badge (a ring with a centre dot)."
 [[cursor]]
 id = "ObjectsOnPath"
 group = "Width, blend, slice and shape builder"
-shown_when = ["The Objects on Path tool over a path the selected objects can attach to: a click attaches them."]
+shown_when = ["The Objects on Path tool over a path the selected objects can attach to: a click attaches them. With Use Precise Cursors on, the plain crosshair shows instead."]
 hotspot = "The crosshair's center."
 look = "Crosshair with a badge of small squares along a curve, as on the tool's icon."
 
@@ -663,6 +661,7 @@ id = "Pencil"
 group = "Drawing and editing tools"
 shown_when = ["The Pencil tool: draws a freeform path; starting near the end of a selected open path continues it; Shift held at the press, or Alt held at the press when Alt key toggles to Smooth Tool is off, draws a straight line; Alt pressed after the drag starts, when that option is off, closes the path; when it is on, Alt held at the press gives the Smooth tool."]
 hotspot = "The lead tip."
+look = "A pencil with its lead down-left. The other Pencil cursors, Smooth and Shaper add a badge below right of it."
 
 [[cursor]]
 id = "PencilNew"
@@ -708,6 +707,7 @@ id = "Paintbrush"
 group = "Drawing and editing tools"
 shown_when = ["The Paintbrush tool: draws a brushed freeform path (with pen pressure), continuing a selected path from its end; Alt closes it, except that Alt held at the press with a path selected that the Smooth tool can act on smooths that path (see Smooth)."]
 hotspot = "The bristle tip."
+look = "An artist's round brush with its bristles down-left, a white ferrule and a dark handle."
 
 [[cursor]]
 id = "PaintbrushClose"
@@ -742,19 +742,22 @@ shown_when = [
     "The Paintbrush tool with Alt held before a press while such a path is selected, and through a drag that smooths.",
     "The Blob Brush tool with such a path selected: with Alt held before a press, or before the drag has moved from the press point, and through a drag that smooths.",
 ]
-hotspot = "The tip."
+hotspot = "The lead tip."
+look = "The Pencil cursor with a small smooth wave badge."
 
 [[cursor]]
 id = "PathEraser"
 group = "Drawing and editing tools"
 shown_when = ["The Path Eraser tool: a drag along a selected path erases that part of it."]
-hotspot = "The tip."
+hotspot = "The middle of the eraser's working end."
+look = "A block eraser with a dark working end down-left and a broken line beside it."
 
 [[cursor]]
 id = "Join"
 group = "Drawing and editing tools"
 shown_when = ["The Join tool: scrubbing across the gap or overlap between open path ends joins them."]
-hotspot = "The tip."
+hotspot = "The crosshair's center."
+look = "Crosshair with the tool's icon: two path ends meeting."
 
 [[cursor]]
 id = "Knife"
@@ -784,19 +787,22 @@ look = "The Scissors with a small not-allowed badge, so the cursor keeps its siz
 id = "Shaper"
 group = "Drawing and editing tools"
 shown_when = ["The Shaper tool: a rough drawn shape becomes a clean live shape (rectangle, ellipse, polygon, line); scribbling over art deletes it."]
-hotspot = "The tip."
+hotspot = "The lead tip."
+look = "The Pencil cursor with a small triangle badge."
 
 [[cursor]]
 id = "Lasso"
 group = "Drawing and editing tools"
 shown_when = ["The Lasso tool: drag a loop round anchor points and segments to select them; Shift adds to the selection, Alt takes from it.", "The Enclosing Lasso tool: draw a loop to select fully enclosed objects; Shift adds, Alt subtracts.", "The Polygonal Lasso tool: click the corners of a loop around anchor points to select them; Shift or Alt at the first click adds or subtracts."]
-hotspot = "Where the loop is drawn from."
+hotspot = "Where the loop is drawn from: the end of the rope."
+look = "A rope loop with its end down-left, as on the tool's icon."
 
 [[cursor]]
 id = "MagicWand"
 group = "Drawing and editing tools"
 shown_when = ["The Magic Wand tool: a click selects objects like the one clicked (per the Magic Wand options); Shift adds, Alt subtracts."]
 hotspot = "The wand's tip."
+look = "A dark wand with a white tip up-left and two sparkles beside it."
 
 [[cursor]]
 id = "PuppetPin"
@@ -805,19 +811,22 @@ shown_when = [
     "Puppet Warp over the selection's mesh where a pin can go: a click adds a pin.",
     "Elsewhere Puppet Warp shows NotAllowed (off the mesh), Move (over a pin) and Rotate (Alt near a selected pin).",
 ]
-hotspot = "Where the pin goes."
+hotspot = "Where the pin goes: the pin's point."
+look = "A pushpin with its point down-left and a plus badge."
 
 [[cursor]]
 id = "Measure"
 group = "Drawing and editing tools"
 shown_when = ["The Measure tool: drag to measure distance and angle."]
 hotspot = "Exact, because precision matters here (an open centre suits it)."
+look = "Crosshair with the tool's ruler icon. PrintTiling, AnchorEraser, ExtendPath, MeasureInspect, ParametricShape, CornerTool, SlideAnchor and SharedEdge are a crosshair with their tool's icon too."
 
 [[cursor]]
 id = "SmartPen"
 group = "Drawing and editing tools"
 shown_when = ["The Smart Pen Tool (Smart Pen add-on) away from paths, where a click starts a new path. Over a path, or while a path is drawn, the tool shows the Pen's and Direct Selection's cursors for what a click there does."]
 hotspot = "The nib's tip."
+look = "The Pen nib with a four-pointed sparkle badge."
 
 [[cursor]]
 id = "PrintTiling"
@@ -868,7 +877,7 @@ shown_when = ["The Shared Edge Merge Tool (Path Precision Tools add-on): a click
 hotspot = "Exact: the centre of the brush, drawn by the app as a circle around the cursor."
 
 # ── Symbolism tools ───────────────────────────────────────────────────────────────────────────────
-# The brush size is drawn by the app as a circle around the cursor.
+# Each is a crosshair with its tool's icon. The brush size is drawn by the app as a circle around the cursor.
 
 [[cursor]]
 id = "SymbolSprayer"
