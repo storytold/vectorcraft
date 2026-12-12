@@ -15,6 +15,10 @@ pub const MAX_RASTER_ALLOC: u64 = if cfg!(target_arch = "wasm32") { 512 << 20 } 
 /// pixels to sample from it at most, and the pixel centres to take ([`ImageBlob::sample_pixels`]).
 pub type PixelPick<'a> = (Option<[f64; 4]>, usize, &'a dyn Fn(f64, f64) -> bool);
 
+/// An image's width, height, darkness and alpha, one byte a pixel each; the alpha is `None` when
+/// every pixel is opaque ([`ImageBlob::darkness_and_alpha`]).
+pub type DarknessAndAlpha = (u32, u32, Vec<u8>, Option<Vec<u8>>);
+
 /// The pixels of encoded image `bytes` as RGBA; `None` when they can't be decoded, would take
 /// more than `max` bytes as RGBA, or need more than `max` bytes to decode. The size is read from
 /// the header first: the decoder's limit is on the file's samples, and a gray image is a quarter
@@ -219,6 +223,26 @@ impl ImageBlob {
             })
             .collect();
         Some((w, h, cover))
+    }
+
+    /// [`Self::coverage`] with the alpha kept apart, for an opaque colorized image
+    /// ([`crate::NodeExtras::colorize_opaque`]): how dark each pixel is (255 less its Rec. 709
+    /// luma), and its alpha, row by row from the top. Returns the width, the height, the darkness
+    /// and the alpha, one byte a pixel each; the alpha is `None` when every pixel is opaque. `None`
+    /// when the image can't be decoded within [`MAX_RASTER_ALLOC`].
+    pub fn darkness_and_alpha(&self) -> Option<DarknessAndAlpha> {
+        let img = rgba_within(&self.bytes, MAX_RASTER_ALLOC)?;
+        let (w, h) = img.dimensions();
+        let dark = img
+            .pixels()
+            .map(|p| {
+                let [r, g, b, _] = p.0;
+                let luma = 0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32;
+                (255.0 - luma).clamp(0.0, 255.0).round() as u8
+            })
+            .collect();
+        let alpha = img.pixels().any(|p| p.0[3] < 255).then(|| img.pixels().map(|p| p.0[3]).collect());
+        Some((w, h, dark, alpha))
     }
 
     /// The pixels as straight RGBA, row by row from the top, with the width and the height;

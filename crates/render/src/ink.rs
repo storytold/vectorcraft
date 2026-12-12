@@ -374,6 +374,22 @@ const KEPT_TABLES: usize = 4;
 /// generation (see [`crate::images`]), and none is ever reused.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// A conversion keeps its identity while its CMS is alive, even if a bounded LUT cache
+/// evicts its tables. Derived pixels must remain addressable after such an eviction.
+pub(crate) fn conversion_identity() -> u64 {
+    static OWNERS: Mutex<Vec<(Weak<Cms>, u64)>> = Mutex::new(Vec::new());
+    let cms = cms::active();
+    let owner = Arc::downgrade(&cms);
+    let mut owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+    owners.retain(|(c, _)| c.strong_count() > 0);
+    if let Some((_, id)) = owners.iter().find(|(c, _)| c.ptr_eq(&owner)) {
+        return *id;
+    }
+    let id = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    owners.push((owner, id));
+    id
+}
+
 static DISPLAY: Cached<InkLut> = Mutex::new(Vec::new());
 /// Screen colours → [`Ink::Cmy`] and [`Ink::K`] values (placed images).
 static SEPARATE: Cached<[ProofLut; 2]> = Mutex::new(Vec::new());

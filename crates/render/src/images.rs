@@ -208,8 +208,9 @@ pub(crate) struct ImageKey {
     pub adjust: Option<u64>,
     /// Greyscale (outline mode).
     pub grey: bool,
-    /// Colorized with this display color ([`colorized`]).
-    pub tint: Option<[u8; 3]>,
+    /// Colorized with this tint, including its source conversion and visible plates when opaque
+    /// ([`colorized`]).
+    pub tint: Option<Tint>,
     /// The ink plane painted ([`Ink::Display`]: the colours themselves).
     pub ink: Ink,
     /// Generations of the colour tables the pixels were made with (0 = none): a CMYK image's
@@ -542,6 +543,8 @@ pub(crate) fn crop(pm: &Pixmap, x: u32, y: u32, w: u32, h: u32) -> Option<Pixmap
     if w == 0 || h == 0 || x.checked_add(w)? > pw || y.checked_add(h)? > ph {
         return None;
     }
+    #[cfg(test)]
+    CROP_PIXELS.with(|n| n.set(n.get() + w as usize * h as usize));
     let (stride, x, w) = (pw as usize, x as usize, w as usize);
     let rows = pm.data().chunks_exact(stride).skip(y as usize).take(h as usize);
     let data: Vec<PremulRgba8> = rows.flat_map(|row| row.get(x..x + w).unwrap_or_default().iter().copied()).collect();
@@ -561,16 +564,142 @@ pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
     }
 }
 
-/// Pixels `pm` colorized with `rgb`: each pixel takes the color, as opaque as the pixel is dark
-/// (255 less its Rec. 709 luma) times its alpha, so white pixels are transparent.
-pub(crate) fn colorized(pm: &Pixmap, [r, g, b]: [u8; 3]) -> Pixmap {
+#[cfg(test)]
+thread_local! {
+    /// Pixels allocated when assembling a complete retained tile window on this thread.
+    pub(crate) static KEPT_WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static CROP_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TINT_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Pixels `pm` colorized with `tint`: coverage masks use darkness times source alpha;
+/// opaque images tint in the source color model, then convert and keep source alpha.
+pub(crate) fn colorized(pm: &Pixmap, tint: Tint) -> Pixmap {
+    let table = tint.table();
     let mut out = pm.clone();
     for px in out.data_mut() {
-        let a = coverage(*px);
-        let mul = |c: u8| (c as f32 * a / 255.0).round() as u8;
-        *px = PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 };
+        let [r, g, b, a] = tint.rgba(*px, table.as_ref()).map(|v| v.round() as u8);
+        *px = PremulRgba8 { r, g, b, a };
     }
     out
+}
+
+/// Source color components as bits, so image cache keys retain the authoring model exactly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TintColor {
+    Rgb([u32; 3]),
+    Cmyk([u32; 4]),
+    Gray(u32),
+    Lab([u32; 3]),
+}
+
+impl From<vectorcraft_color::Color> for TintColor {
+    fn from(color: vectorcraft_color::Color) -> Self {
+        use vectorcraft_color::Color;
+        match color {
+            Color::Rgb { r, g, b } => Self::Rgb([r, g, b].map(f32::to_bits)),
+            Color::Cmyk { c, m, y, k } => Self::Cmyk([c, m, y, k].map(f32::to_bits)),
+            Color::Gray { k } => Self::Gray(k.to_bits()),
+            Color::Lab { l, a, b } => Self::Lab([l, a, b].map(f32::to_bits)),
+        }
+    }
+}
+
+impl TintColor {
+    fn color(self) -> vectorcraft_color::Color {
+        use vectorcraft_color::Color;
+        match self {
+            Self::Rgb(v) => {
+                let [r, g, b] = v.map(f32::from_bits);
+                Color::rgb(r, g, b)
+            }
+            Self::Cmyk(v) => {
+                let [c, m, y, k] = v.map(f32::from_bits);
+                Color::cmyk(c, m, y, k)
+            }
+            Self::Gray(k) => Color::gray(f32::from_bits(k)),
+            Self::Lab(v) => {
+                let [l, a, b] = v.map(f32::from_bits);
+                Color::Lab { l, a, b }
+            }
+        }
+    }
+}
+
+/// A retained conversion compares by its stable identity, not its profile contents.
+#[derive(Clone, Debug)]
+pub(crate) struct TintConversion(pub Arc<vectorcraft_color::cms::Cms>, pub u64);
+
+impl PartialEq for TintConversion {
+    fn eq(&self, other: &Self) -> bool {
+        self.1 == other.1
+    }
+}
+impl Eq for TintConversion {}
+impl std::hash::Hash for TintConversion {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.1.hash(state);
+    }
+}
+
+/// A colorized image's endpoint, with its source color and conversion identity for opaque tints.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Tint {
+    pub rgb: [u8; 3],
+    /// Keep the captured settings alive until lazy sample conversion finishes.
+    pub conversion: Option<TintConversion>,
+    /// Sampling mode for reduced pixels that already carry this tint. Cleared in cache keys.
+    pub direct: bool,
+    /// Visible-plate colors for each source darkness, in float bits for exact cache identity.
+    pub plates: Option<Arc<[[u32; 3]; 256]>>,
+    /// Opaque tints keep the source model, frame ink, settings and loaded-profile generations.
+    /// `None` retains coverage-mask behavior, with clear white pixels.
+    pub paper: Option<(TintColor, Ink, u64, u64)>,
+}
+
+impl Tint {
+    /// Coverage-only marker in stack keys, independent of the image's displayed color.
+    pub(crate) const OPAQUE: Self =
+        Self { rgb: [0; 3], conversion: None, direct: false, plates: None, paper: Some((TintColor::Gray(0), Ink::Display, 0, 0)) };
+
+    /// Built only when derived pixels are missing from the image cache, then shared by every
+    /// pixel of that image. Each darkness is applied before the frame's color conversion.
+    pub(crate) fn table(&self) -> Option<[[f32; 3]; 256]> {
+        if self.direct {
+            return None;
+        }
+        if let Some(table) = &self.plates {
+            return Some(table.map(|rgb| rgb.map(f32::from_bits)));
+        }
+        let (color, ink, _, _) = self.paper?;
+        let color = color.color();
+        let build = || std::array::from_fn(|dark| ink.rgb(&color.tinted(dark as f32 / 255.0)));
+        Some(match &self.conversion {
+            Some(c) => vectorcraft_color::cms::with_active(c.0.clone(), build),
+            None => build(),
+        })
+    }
+
+    /// Premultiplied channels in byte units. Transparent samples never divide by zero.
+    pub(crate) fn rgba(&self, px: PremulRgba8, table: Option<&[[f32; 3]; 256]>) -> [f64; 4] {
+        #[cfg(test)]
+        TINT_SAMPLES.with(|n| n.set(n.get() + 1));
+        if self.direct {
+            return [px.r, px.g, px.b, px.a].map(f64::from);
+        }
+        let dark = coverage(px);
+        if let Some(table) = table {
+            if px.a == 0 {
+                return [0.0; 4];
+            }
+            let at = (dark * 255.0 / f32::from(px.a)).round().clamp(0.0, 255.0) as usize;
+            let [r, g, b] = table[at].map(|v| f64::from(v.clamp(0.0, 1.0)) * f64::from(px.a));
+            [r, g, b, f64::from(px.a)]
+        } else {
+            let [r, g, b] = self.rgb.map(|v| f64::from(v) * f64::from(dark) / 255.0);
+            [r, g, b, f64::from(dark)]
+        }
+    }
 }
 
 /// How much of pixel `px` colorizing paints ([`colorized`]), from 0 to 255: its darkness (255 less
@@ -583,9 +712,10 @@ fn coverage(px: PremulRgba8) -> f32 {
 }
 
 /// Whether every pixel of `pm` is either covered by colorizing or not ([`coverage`]: black or
-/// white, within rounding of the luma).
-pub(crate) fn bilevel(pm: &Pixmap) -> bool {
-    pm.data().iter().all(|px| !(0.5..=254.5).contains(&coverage(*px)))
+/// white, within rounding of the luma). With `opaque`, source alpha must also be binary:
+/// a partly transparent white pixel paints paper, even though its darkness is zero.
+pub(crate) fn bilevel(pm: &Pixmap, opaque: bool) -> bool {
+    pm.data().iter().all(|px| !(0.5..=254.5).contains(&coverage(*px)) && (!opaque || px.a == 0 || px.a == 255))
 }
 
 #[cfg(test)]
@@ -595,7 +725,7 @@ thread_local! {
 }
 
 /// The pixels of each image of a stack (colorized images on one pixel grid, bottom first, see
-/// [`crate::stacked`]), colorized with its color of `rgbs`, as it is drawn under the images above
+/// [`crate::stacked`]), colorized with its entry of `tints`, as it is drawn under the images above
 /// it, at mip `level` (halved that many times, sized as [`half`] sizes it). `None` when the images
 /// are not all one size or there is not one color for each.
 ///
@@ -603,57 +733,76 @@ thread_local! {
 /// through wherever the images share a pixel: two images covering alternate pixels each cover half
 /// of a pixel of the level, and drawn one over the other they leave a quarter of it uncovered. So
 /// each pixel of the level is as opaque as an image is where the images above leave it showing,
-/// sum(c × t) / sum(t) over its pixels, `c` the coverage of the image and `t` the share of a pixel
+/// sum(c × t) / sum(t) over its pixels, `c` the alpha of the colorized image and `t` the share of a pixel
 /// the images above leave uncovered: drawn in order, each over the art below it, the images then
-/// paint each pixel of the level as their pixels composited one by one and averaged would, and the
+/// paint each pixel of the level as their pixels composited one by one and averaged would. The
+/// premultiplied color channels are weighted by the same open area, including paper colors. The
 /// art below shows only through what none of them covers. Where the images above cover all of a
 /// pixel of the level, what the image paints there doesn't show: it takes its plain mean coverage,
 /// so that smoothing next to it mixes in no more transparency than before.
 ///
 /// One pass over the stack from the top, a source row at a time, with `t` carried down from image to
 /// image: the work grows with the pixels times the images, not their square, and the scratch with
-/// a row of the source and a row of the level for each image, however coarse the level.
-pub(crate) fn stacked(images: &[Arc<Pixmap>], rgbs: &[[u8; 3]], level: u8) -> Option<Vec<Pixmap>> {
+/// a row of the source and a row of the level for each image, plus a fixed tint table per opaque
+/// image, however coarse the level.
+pub(crate) fn stacked(images: &[Arc<Pixmap>], tints: &[Tint], level: u8) -> Option<Vec<Pixmap>> {
     let first = images.first()?;
-    if rgbs.len() != images.len() || images.iter().any(|a| a.width() != first.width() || a.height() != first.height()) {
+    stacked_region(images, tints, level, (0, 0, u32::from(first.width()), u32::from(first.height())))
+}
+
+/// Average a borrowed source rectangle; no source-sized crop is allocated.
+pub(crate) fn stacked_region(images: &[Arc<Pixmap>], tints: &[Tint], level: u8, region: (u32, u32, u32, u32)) -> Option<Vec<Pixmap>> {
+    let first = images.first()?;
+    if tints.len() != images.len() || images.iter().any(|a| a.width() != first.width() || a.height() != first.height()) {
         return None;
     }
-    let (w, h) = (usize::from(first.width()), usize::from(first.height()));
+    let (x0, y0, w, h) = region;
+    if w == 0 || h == 0 || x0.checked_add(w)? > u32::from(first.width()) || y0.checked_add(h)? > u32::from(first.height()) {
+        return None;
+    }
+    let (x0, y0, w, h) = (x0 as usize, y0 as usize, w as usize, h as usize);
+    let stride = usize::from(first.width());
     let (mut ow, mut oh) = (w, h);
     for _ in 0..level {
         (ow, oh) = (ow.div_ceil(2).max(1), oh.div_ceil(2).max(1));
     }
     let side = 1usize << level.min(16);
     let mut out: Vec<Vec<PremulRgba8>> = images.iter().map(|_| Vec::with_capacity(ow * oh)).collect();
-    // For the source row being read: the share of each pixel the images above leave uncovered.
+    let tables: Vec<_> = tints.iter().map(|t| t.table().map(Box::new)).collect();
     let mut open = vec![1.0f64; w];
-    // For each image, for each pixel of the row of the level being made: the sums of c × t, of t,
-    // of c, and how many pixels. With `open`, all the scratch there is: it grows with the
-    // widths and the images, not with how many source rows a pixel of the level spans.
-    let mut sums = vec![[0.0f64; 4]; ow * images.len()];
+    // Weighted premultiplied RGBA, unweighted RGBA for fully hidden cells, open area and count.
+    // One source row and one output row per image, plus an opaque image's fixed tint table.
+    let mut sums = vec![[0.0f64; 10]; ow * images.len()];
     #[cfg(test)]
-    STACKED_SCRATCH.with(|s| s.set(open.len() + 4 * sums.len()));
+    STACKED_SCRATCH.with(|s| s.set(open.len() + 10 * sums.len() + tables.iter().flatten().count() * 256 * 3));
     for oy in 0..oh {
-        sums.fill([0.0; 4]);
+        sums.fill([0.0; 10]);
         for y in oy * side..((oy + 1) * side).min(h) {
             open.fill(1.0);
-            for (im, row_sums) in images.iter().zip(sums.chunks_mut(ow.max(1))).rev() {
-                let row = im.data().get(y * w..(y + 1) * w).unwrap_or_default();
+            for (((im, tint), table), row_sums) in images.iter().zip(tints).zip(&tables).zip(sums.chunks_mut(ow.max(1))).rev() {
+                let row = im.data().get((y0 + y) * stride + x0..(y0 + y) * stride + x0 + w).unwrap_or_default();
                 for (x, (px, t)) in row.iter().zip(open.iter_mut()).enumerate() {
-                    let c = f64::from(coverage(*px)) / 255.0;
+                    let rgba = tint.rgba(*px, table.as_deref());
+                    let alpha = rgba[3] / 255.0;
                     if let Some(s) = row_sums.get_mut(x >> level) {
-                        *s = [s[0] + c * *t, s[1] + *t, s[2] + c, s[3] + 1.0];
+                        for (i, v) in rgba.into_iter().enumerate() {
+                            s[i] += v * *t;
+                            s[4 + i] += v;
+                        }
+                        s[8] += *t;
+                        s[9] += 1.0;
                     }
-                    *t *= 1.0 - c;
+                    *t *= 1.0 - alpha;
                 }
             }
         }
-        for ((&[r, g, b], pixels), row_sums) in rgbs.iter().zip(out.iter_mut()).zip(sums.chunks(ow.max(1))) {
-            pixels.extend(row_sums.iter().map(|&[shown, open, cover, n]| {
-                let a = if open > 1e-9 { shown / open } else { cover / n.max(1.0) };
-                let a = (a * 255.0).clamp(0.0, 255.0) as f32;
-                let mul = |v: u8| (f32::from(v) * a / 255.0).round() as u8;
-                PremulRgba8 { r: mul(r), g: mul(g), b: mul(b), a: a.round() as u8 }
+        for (pixels, row_sums) in out.iter_mut().zip(sums.chunks(ow.max(1))) {
+            pixels.extend(row_sums.iter().map(|s| {
+                let channel = |i: usize| {
+                    let v = if s[8] > 1e-9 { s[i] / s[8] } else { s[4 + i] / s[9].max(1.0) };
+                    v.clamp(0.0, 255.0).round() as u8
+                };
+                PremulRgba8 { r: channel(0), g: channel(1), b: channel(2), a: channel(3) }
             }));
         }
     }
@@ -898,6 +1047,20 @@ mod tests {
         assert_eq!(h.data()[1].r, 140, "the last column repeats");
     }
 
+    /// Clear white and translucent paper need different filtering even with identical darkness.
+    #[test]
+    fn bilevel_classification_distinguishes_paper_from_clear_white() {
+        // GUARDS: white pixels with partial source alpha incorrectly took binary stack filtering.
+        for (gray, alpha, mask, opaque) in
+            [(255u8, 96u8, true, false), (255, 255, true, true), (0, 255, true, true), (0, 0, true, true), (127, 255, false, false)]
+        {
+            let v = ((u16::from(gray) * u16::from(alpha) + 127) / 255) as u8;
+            let pm = Pixmap::from_parts(vec![PremulRgba8 { r: v, g: v, b: v, a: alpha }], 1, 1);
+            assert_eq!(bilevel(&pm, false), mask, "mask {gray} at alpha {alpha}");
+            assert_eq!(bilevel(&pm, true), opaque, "paper {gray} at alpha {alpha}");
+        }
+    }
+
     /// Each image of a stack drawn from its [`stacked`] level over the ones below it paints each
     /// pixel of the level as the images' own pixels composited one by one and averaged do, at odd
     /// sizes and with coverages that overlap.
@@ -922,7 +1085,8 @@ mod tests {
         for level in 1..=3u8 {
             let side = 1usize << level;
             let (ow, oh) = (usize::from(w).div_ceil(side), usize::from(h).div_ceil(side));
-            let levels = stacked(&images, &colors, level).unwrap();
+            let levels =
+                stacked(&images, &colors.map(|rgb| Tint { rgb, conversion: None, direct: false, paper: None, plates: None }), level).unwrap();
             for (oy, ox) in (0..oh).flat_map(|y| (0..ow).map(move |x| (y, x))) {
                 // The pixels composited one by one, then averaged.
                 let mut want = [0.0f64; 3];
@@ -979,7 +1143,7 @@ mod tests {
             .collect();
         let colors = [[255u8, 0, 0], [0, 0, 255], [0, 160, 0]];
         let scratch = |level: u8| {
-            stacked(&images, &colors, level).unwrap();
+            stacked(&images, &colors.map(|rgb| Tint { rgb, conversion: None, direct: false, paper: None, plates: None }), level).unwrap();
             STACKED_SCRATCH.with(std::cell::Cell::get)
         };
         let (fine, coarse) = (scratch(1), scratch(12));
