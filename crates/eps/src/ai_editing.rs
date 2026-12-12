@@ -218,7 +218,8 @@
 //! reader counts them, is left out.
 //!
 //! The data streams hold the program compressed with Zstandard after `%AI24_ZStandard_Data`, with
-//! the version numbers of the newest files users sent ([`private_data`]).
+//! the version numbers of the newest files users sent ([`private_data`]). An image written
+//! several times, its copies at most 64 MB apart, mostly takes the space of its samples once.
 
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -231,6 +232,7 @@ use vectorcraft_pdf::PrivateData;
 use crate::ps;
 
 mod writer;
+mod zstd;
 pub(crate) use writer::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 
 use writer::Writer;
@@ -593,7 +595,7 @@ fn with_baked_masks(n: &Arc<Node>, done: &HashSet<vectorcraft_doc::NodeId>, bake
 pub fn private_data(doc: &Document, o: &AiEditingOptions) -> Result<(PrivateData, Vec<String>), String> {
     let out = export_ai_editing(doc, o)?;
     let mut data = ZSTD_MARKER.to_vec();
-    data.extend(ruzstd::encoding::compress_to_vec(out.program.as_slice(), ruzstd::encoding::CompressionLevel::Fastest));
+    data.extend(zstd::compress(&out.program));
     let p = PrivateData {
         data,
         metadata: out.header,
