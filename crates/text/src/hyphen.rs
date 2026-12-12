@@ -359,6 +359,8 @@ mod tests {
     /// embeds them, and not at all otherwise (two letters on each side, as TeX's defaults keep).
     #[test]
     fn pattern_languages_break_at_their_own_patterns() {
+        // The packed smoke run must not pass by taking the no-data branch.
+        let expect_patterns = std::env::var_os("VECTORCRAFT_EXPECT_PROOF_PATTERNS").is_some();
         let open = || HyphenationOptions { after_first: 2, before_last: 2, ..open() };
         for (tags, patterns, word, points) in [
             (["de", "de-CH"], Patterns::de(), "Silbentrennung", vec![3, 6, 10]),
@@ -369,6 +371,7 @@ mod tests {
             for tag in tags {
                 let got = hyphen_points_for_language(word, &open(), Some(tag));
                 if patterns.is_empty() {
+                    assert!(!expect_patterns, "{tag}: patterns were not embedded for the packed test");
                     assert!(got.is_empty(), "{tag}: {word}: no patterns embedded, no English fallback: {got:?}");
                 } else {
                     assert_eq!(got, points, "{tag}: {word}");

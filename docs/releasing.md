@@ -292,3 +292,30 @@ as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `re
 the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
 set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
 so publish before then, or push to `release` again to rebuild the draft.
+
+## Language-data cutover checks
+
+[VectorCraft #9387](https://github.com/storytold/vectorcraft/issues/9387) tracks
+the remaining language-data cutover. The current text engine uses local English
+rules and local patterns for eleven Indic language tags: as, bn, gu, hi, kn,
+ml, mr, or, pa, ta and te. It already uses shared rules for bg, ru and tr,
+and shared embedded patterns for de, it, pl and pt when present. Keep the
+local paths until the corresponding shared rules and data preserve current
+language coverage and document layout. Do not enable another language as part
+of the cleanup unless that change is explicit.
+
+For a packed test run, set CRAFT_I18N_DIR to the pinned craft-i18n checkout,
+set CRAFT_I18N_REQUIRED=1, set VECTORCRAFT_EXPECT_PROOF_PATTERNS=1, and run
+cargo test -p vectorcraft-text pattern_languages_break_at_their_own_patterns.
+The explicit expectation makes the test fail if any of the four expected
+patterns are missing. Also run the vectorcraft-text hyphenation tests in the
+normal no-data build (with those variables unset) to check the fallback.
+
+The packed workflow also checks the PDF round-trip for Swiss German (de-CH):
+canvas hyphen positions and the text recovered from the PDF must agree.
+The explicit packed-only test is ignored in ordinary no-data test runs.
+
+Before a release cutover, confirm native and web builds use the intended data,
+compare their compressed artifacts to builds without it, and record any
+intentional break-point changes as parity exceptions. Existing release jobs
+are not changed by this test.
