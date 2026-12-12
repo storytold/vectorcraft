@@ -1,5 +1,5 @@
 //! Grayscale and 1-bit images colorized by a fill color draw in that color, white pixels
-//! transparent; and how Separations Preview shows images.
+//! transparent unless colorize_opaque is set; and how Separations Preview shows images.
 
 use crate::*;
 use craft_geom::shapes;
@@ -740,13 +740,13 @@ fn opaque_tints_convert_the_source_color_before_display_and_stack_sampling() {
             let id = d.layers[0].children().unwrap()[1].id;
             d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
             for ink in [Ink::Display, Ink::Cmy, Ink::K, Ink::Display.darkened(0.1)] {
-                let tint = crate::renderer::image_tint(&d, d.node(id).unwrap(), ink).unwrap();
+                let tint = crate::renderer::image_tint(&d, d.node(id).unwrap(), ink, None).unwrap();
                 for alpha in [0, 96, 255] {
                     let gray = (128.0 * f32::from(alpha) / 255.0).round() as u8;
                     let px = PremulRgba8 { r: gray, g: gray, b: gray, a: alpha };
                     let pm = Arc::new(vello_cpu::Pixmap::from_parts(vec![px; 4], 2, 2));
-                    let converted = crate::images::colorized(&pm, tint);
-                    let levels = crate::images::stacked(&[pm], &[tint], 1).unwrap();
+                    let converted = crate::images::colorized(&pm, tint.clone());
+                    let levels = crate::images::stacked(&[pm], std::slice::from_ref(&tint), 1).unwrap();
                     assert_eq!(levels.len(), 1);
                     let dark = if alpha == 0 { 0.0 } else { ((1.0 - f32::from(gray) / f32::from(alpha)) * 255.0).round() / 255.0 };
                     let want = ink.rgb(&color.tinted(dark)).map(|v| (v.clamp(0.0, 1.0) * f32::from(alpha)).round() as u8);
@@ -764,6 +764,9 @@ fn opaque_tints_convert_the_source_color_before_display_and_stack_sampling() {
             let mut renderer = Renderer::new();
             let want = color.tinted(127.0 / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
             for kept_images_only in [false, true] {
+                if kept_images_only {
+                    evict_display_tint_luts();
+                }
                 let shown = renderer.render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { kept_images_only, ..opts.clone() });
                 assert!(near(shown.pixel(10, 10), [want[0], want[1], want[2], 255], 1));
             }
@@ -783,6 +786,17 @@ fn opaque_tints_convert_the_source_color_before_display_and_stack_sampling() {
             assert_ne!(failed.pixel(10, 10), recovered, "unreadable pixels must not reuse a cached tint");
         }
     });
+}
+
+/// Simulate other documents exhausting the bounded display LUT store between frames.
+fn evict_display_tint_luts() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    for _ in 0..5 {
+        let other = Arc::new(Cms::new(&ColorSettings::default()).unwrap());
+        cms::with_active(other, || {
+            crate::ink::display_lut();
+        });
+    }
 }
 
 /// Identical converted endpoints can have different tint curves; cached pixels must retain
@@ -806,12 +820,400 @@ fn opaque_tint_cache_distinguishes_source_models_and_color_settings() {
             for color in [source, endpoint, source] {
                 d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(Paint::solid(color)));
                 let shown = renderer.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
-                let fresh = Renderer::new().render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
-                assert_eq!(shown, fresh, "source or conversion changes invalidate cached tints");
+                let want = color.tinted(127.0 / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                assert!(near(shown, [want[0], want[1], want[2], 255], 1), "source or conversion changes invalidate cached tints");
                 seen.push(shown);
             }
             assert_ne!(seen[0], seen[1], "equal endpoints do not imply equal midtones");
             assert_eq!(seen[0], seen[2], "the source model's cached pixels remain reusable");
         });
     }
+    // Black endpoints coincide across RGB profiles, while their midtone curves differ.
+    d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(Paint::solid(Color::BLACK)));
+    let mut endpoints = vec![];
+    let mut midtones = vec![];
+    let conversions = [cms::SRGB, cms::PROPHOTO_RGB].map(|rgb| Arc::new(Cms::new(&ColorSettings { rgb: rgb.into(), ..Default::default() }).unwrap()));
+    for (rgb, conversion) in [(cms::SRGB, &conversions[0]), (cms::PROPHOTO_RGB, &conversions[1]), (cms::SRGB, &conversions[0])] {
+        cms::with_active(conversion.clone(), || {
+            endpoints.push(Color::BLACK.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+            let want = Color::BLACK.tinted(127.0 / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let shown = renderer.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+            assert!(near(shown, [want[0], want[1], want[2], 255], 1), "{rgb}: {shown:?} vs {want:?}");
+            midtones.push(shown);
+        });
+    }
+    assert_eq!(endpoints[0], endpoints[1], "the rounded endpoints collide");
+    assert_ne!(midtones[0], midtones[1], "the active settings change the expected midtone");
+    assert_eq!(midtones[0], midtones[2], "returning to a setting reuses its own pixels");
+}
+
+/// Opaque image samples match source-tinted vector fills on one or several visible plates.
+#[test]
+fn opaque_tints_in_separations_match_source_tinted_fills() {
+    // GUARDS: plate-mapped endpoints lost the source tint curve and spot link.
+    let color = Color::lab(50.0, 80.0, 70.0);
+    let mut renderer = Renderer::new();
+    for swatch in [None, Some("Ink"), Some("Black"), Some(vectorcraft_color::swatch::REGISTRATION)] {
+        let mut d = doc(ImageBlob::new("image/tiff", gray_pixel_tiff(128)), None);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot: true });
+        d.swatches.push(vectorcraft_color::Swatch { name: "Black".into(), paint: Paint::solid(Color::gray(1.0)), global: true, spot: true });
+        let id = d.layers[0].children().unwrap()[1].id;
+        let paint = Paint::Solid { color, swatch: swatch.map(str::to_string), tint: 0.7 };
+        d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(paint));
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let dark = 127.0 / 255.0;
+        let fill = Paint::Solid { color: color.tinted(dark), swatch: swatch.map(str::to_string), tint: 0.7 * dark };
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 0.0, 40.0, 20.0)), Appearance::basic(fill, Paint::None, 0.0));
+        d.insert(Some(d.layers[0].id), 2, n).unwrap();
+        for plates in [&["Black"][..], &["Cyan", "Magenta", "Yellow", "Black", "Ink"], &["Ink"], &["Cyan", "Yellow"]] {
+            let opts = separations(plates);
+            let shown = renderer.render(&d, 40, 20, Affine::IDENTITY, &opts);
+            assert!(
+                near(shown.pixel(10, 10), shown.pixel(30, 10), 1),
+                "{swatch:?} {plates:?}: {:?} vs {:?}",
+                shown.pixel(10, 10),
+                shown.pixel(30, 10)
+            );
+            let kept = renderer.render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { kept_images_only: true, ..opts.clone() });
+            assert_eq!(shown.pixel(10, 10), kept.pixel(10, 10));
+            let good = d.images.insert("pic".into(), ImageBlob::png(vec![1, 2, 3])).unwrap();
+            let failed = renderer.render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { mark_undecoded_images: true, ..opts.clone() }).pixel(10, 10);
+            d.images.insert("pic".into(), good);
+            let recovered = renderer.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+            assert_eq!(recovered, shown.pixel(10, 10), "recovery keeps the source plates");
+            assert_ne!(failed, recovered, "unreadable samples cannot reuse old pixels");
+        }
+    }
+}
+
+/// A synthetic gray/alpha pattern spanning several mip tiles at odd dimensions.
+fn tiled_opaque_image() -> (Document, NodeId, (u32, u32)) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_IMAGE: AtomicU64 = AtomicU64::new(0);
+    let (w, h) = (6147u32, 1027u32);
+    let mut samples: Vec<u8> = (0..w * h).flat_map(|i| [if (i % w + i / w) % 3 == 0 { 0 } else { 255 }, if i % 5 == 0 { 96 } else { 255 }]).collect();
+    // Content, rather than the document or renderer, identifies every derived image tile.
+    // Keep each invocation independent without clearing caches other tests may be using.
+    for (pixel, byte) in samples.rchunks_exact_mut(2).zip(NEXT_IMAGE.fetch_add(1, Ordering::Relaxed).to_le_bytes()) {
+        pixel[0] = byte;
+    }
+    let mut png = Vec::new();
+    image::GrayAlphaImage::from_raw(w, h, samples).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let mut d = doc_of(ImageBlob::png(png), Some(Paint::solid(Color::lab(43.0, 65.0, 53.0))), (w, h), 0.5);
+    let id = d.layers[0].children().unwrap()[1].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    (d, id, (w, h))
+}
+
+/// Cold opaque mips convert visible aligned blocks only, and reuse their derived tiles.
+#[test]
+fn opaque_tint_mips_convert_only_visible_source_tiles() {
+    // GUARDS: cold opaque mips converted every source sample before checking the view.
+    use crate::images::TINT_SAMPLES;
+    let opts = RenderOptions { image_mips: true, smooth_images: false, ..Default::default() };
+    // Another fixture may already have warmed the process-wide store in this test process.
+    let (other, _, _) = tiled_opaque_image();
+    Renderer::new().render(&other, 64, 64, Affine::IDENTITY, &opts);
+    let (mut d, id, (w, h)) = tiled_opaque_image();
+    let mut r = Renderer::new();
+    let mut views = vec![];
+    for x in [0, 3008] {
+        let view = Affine::translate((-(x as f64), 0.0));
+        TINT_SAMPLES.with(|n| n.set(0));
+        let pending = r.render(&d, 64, 64, view, &RenderOptions { kept_images_only: true, ..opts.clone() });
+        assert_eq!(TINT_SAMPLES.with(std::cell::Cell::get), 0, "missing retained tiles never trigger conversion");
+        let cold = r.render(&d, 64, 64, view, &opts);
+        let converted = TINT_SAMPLES.with(std::cell::Cell::get);
+        assert!(converted > 0 && converted < (w * h) as usize / 2, "only visible source blocks are converted: {converted}");
+        TINT_SAMPLES.with(|n| n.set(0));
+        let warm = r.render(&d, 64, 64, view, &opts);
+        assert_eq!(TINT_SAMPLES.with(std::cell::Cell::get), 0, "a warm tile needs no sample conversion");
+        assert_eq!(cold.pixel(32, 32), warm.pixel(32, 32));
+        assert_ne!(pending.pixel(32, 32), warm.pixel(32, 32), "missing retained tiles show pending art");
+        let retained = r.render(&d, 64, 64, view, &RenderOptions { kept_images_only: true, ..opts.clone() });
+        assert_eq!(retained.pixel(32, 32), cold.pixel(32, 32), "retained drawing assembles cached tiles");
+        views.push(cold);
+    }
+    r.render(&d, 3074, 514, Affine::IDENTITY, &opts);
+    let source_key = crate::blobs::blob_key(d.images.get("pic").unwrap()).0;
+    let tint = crate::renderer::image_tint(&d, d.node(id).unwrap(), crate::ink::Ink::Display, None).unwrap();
+    let key = crate::images::ImageKey { tint: Some(tint), mip: 1, ..source_key };
+    let (full_pixels, tile_pixels) = {
+        let cache = crate::images::store();
+        (cache.peek(&key).unwrap(), cache.peek(&crate::images::ImageKey { tile: Some((2, 0)), ..key }).unwrap())
+    };
+    for y in 0..usize::from(tile_pixels.height()) {
+        for x in 0..usize::from(tile_pixels.width()) {
+            assert_eq!(
+                tile_pixels.data()[y * usize::from(tile_pixels.width()) + x],
+                full_pixels.data()[y * usize::from(full_pixels.width()) + 2048 + x],
+                "derived sample at {x},{y}"
+            );
+        }
+    }
+    let good = d.images.insert("pic".into(), ImageBlob::png(vec![1, 2, 3])).unwrap();
+    let failed = r.render(&d, 64, 64, Affine::IDENTITY, &opts).pixel(32, 32);
+    d.images.insert("pic".into(), good);
+    let repaired = r.render(&d, 64, 64, Affine::IDENTITY, &opts).pixel(32, 32);
+    assert_ne!(failed, repaired, "failed decoding cannot draw a stale tile");
+    assert_eq!(repaired, views[0].pixel(32, 32));
+}
+
+/// Missing retained tiles must not allocate windows while probing finer fallback levels.
+#[test]
+fn missing_retained_tiles_do_not_allocate_windows() {
+    // GUARDS: each unsuccessful retained level allocated its visible pixels before lookup.
+    use crate::images::KEPT_WINDOW_PIXELS;
+    let (mut d, id, _) = tiled_opaque_image();
+    for mode in [0, 1, 2] {
+        {
+            let mut extras = d.node_mut(id).unwrap().extras_mut();
+            extras.colorize_opaque = mode == 0;
+            if mode == 2 {
+                extras.colorize = None;
+            }
+        }
+        let opts = RenderOptions {
+            image_mips: true,
+            smooth_images: false,
+            proof: if mode == 2 { separations(&["Cyan"]).proof } else { None },
+            ..Default::default()
+        };
+        let retained = RenderOptions { kept_images_only: true, ..opts.clone() };
+        let mut r = Renderer::new();
+        KEPT_WINDOW_PIXELS.with(|n| n.set(0));
+        r.render(&d, 1100, 64, Affine::IDENTITY, &retained);
+        assert_eq!(KEPT_WINDOW_PIXELS.with(std::cell::Cell::get), 0, "uncached view, mode {mode}");
+        // Warm only the first tile, then request a view spanning it and a missing tile.
+        r.render(&d, 64, 64, Affine::IDENTITY, &opts);
+        KEPT_WINDOW_PIXELS.with(|n| n.set(0));
+        r.render(&d, 1100, 64, Affine::IDENTITY, &retained);
+        assert_eq!(KEPT_WINDOW_PIXELS.with(std::cell::Cell::get), 0, "partly cached view, mode {mode}");
+        let complete = r.render(&d, 1100, 64, Affine::IDENTITY, &opts);
+        KEPT_WINDOW_PIXELS.with(|n| n.set(0));
+        let kept = r.render(&d, 1100, 64, Affine::IDENTITY, &retained);
+        assert!(KEPT_WINDOW_PIXELS.with(std::cell::Cell::get) > 0, "complete windows are assembled");
+        for x in [32, 1000, 1090] {
+            assert_eq!(kept.pixel(x, 32), complete.pixel(x, 32), "complete tile output, mode {mode}, x {x}");
+        }
+    }
+}
+
+/// Panning can retain every tile without ever converting a whole image level.
+#[test]
+fn retained_tiles_draw_when_the_whole_image_enters_view() {
+    // GUARDS: retained lookup rejected all-visible tile bounds as a conversion optimization.
+    use crate::images::{KEPT_WINDOW_PIXELS, TINT_SAMPLES};
+    let (mut d, id, _) = tiled_opaque_image();
+    for mode in [0, 1, 2] {
+        {
+            let mut extras = d.node_mut(id).unwrap().extras_mut();
+            extras.colorize_opaque = mode == 0;
+            if mode == 2 {
+                extras.colorize = None;
+            }
+        }
+        let opts = RenderOptions {
+            image_mips: true,
+            smooth_images: false,
+            proof: if mode == 2 { separations(&["Cyan"]).proof } else { None },
+            ..Default::default()
+        };
+        let retained = RenderOptions { kept_images_only: true, ..opts.clone() };
+        let mut r = Renderer::new();
+        let pending = r.render(&d, 3074, 514, Affine::IDENTITY, &retained);
+        let mut parts = vec![];
+        for x in [0, 1024, 2048, 3008] {
+            let part = r.render(&d, 64, 514, Affine::translate((-(x as f64), 0.0)), &opts);
+            parts.push((x, part));
+            if x == 0 {
+                let incomplete = r.render(&d, 3074, 514, Affine::IDENTITY, &retained);
+                assert_eq!(incomplete.pixel(32, 32), pending.pixel(32, 32), "missing tiles still show pending art, mode {mode}");
+            }
+        }
+        TINT_SAMPLES.with(|n| n.set(0));
+        let kept = r.render(&d, 3074, 514, Affine::IDENTITY, &retained);
+        assert_ne!(kept.pixel(32, 32), pending.pixel(32, 32), "complete retained level draws, mode {mode}");
+        for (x, part) in parts {
+            for y in [32, 500] {
+                assert_eq!(kept.pixel(x + 32, y), part.pixel(32, y), "retained tile output, mode {mode}, {x}, {y}");
+            }
+        }
+        KEPT_WINDOW_PIXELS.with(|n| n.set(0));
+        let warm = r.render(&d, 3074, 514, Affine::IDENTITY, &opts);
+        assert!(KEPT_WINDOW_PIXELS.with(std::cell::Cell::get) > 0, "normal rendering also reuses the tiles, mode {mode}");
+        assert_eq!(TINT_SAMPLES.with(std::cell::Cell::get), 0, "retained and warm views need no source conversion");
+        assert_eq!(warm.pixel(32, 32), kept.pixel(32, 32));
+        let good = d.images.insert("pic".into(), ImageBlob::png(vec![1, 2, 3])).unwrap();
+        let failed = r.render(&d, 3074, 514, Affine::IDENTITY, &retained);
+        assert_ne!(failed.pixel(32, 32), kept.pixel(32, 32), "changed unreadable sources cannot reuse tiles, mode {mode}");
+        d.images.insert("pic".into(), good);
+        let recovered = r.render(&d, 3074, 514, Affine::IDENTITY, &retained);
+        assert_eq!(recovered.pixel(32, 32), kept.pixel(32, 32), "restored sources reuse their tiles, mode {mode}");
+    }
+}
+
+/// Odd source dimensions keep averaging cells fixed when whole and tiled mips are panned.
+#[test]
+fn opaque_tint_mips_keep_the_source_grid_when_panned() {
+    // GUARDS: fitting rounded mip dimensions stretched the original averaging grid.
+    let (mut d, id, _) = tiled_opaque_image();
+    let opts = RenderOptions { image_mips: true, smooth_images: false, ..Default::default() };
+    let mut r = Renderer::new();
+    let views = [0, 3008].map(|x| r.render(&d, 64, 64, Affine::translate((-(x as f64), 0.0)), &opts));
+    let whole = r.render(&d, 3074, 514, Affine::IDENTITY, &opts);
+    let key = crate::blobs::blob_key(d.images.get("pic").unwrap()).0;
+    let tint = crate::renderer::image_tint(&d, d.node(id).unwrap(), crate::ink::Ink::Display, None).unwrap();
+    let pixels = crate::images::store().peek(&crate::images::ImageKey { tint: Some(tint), mip: 1, ..key }).unwrap();
+    let sample = pixels.data()[2 * usize::from(pixels.width()) + 3010];
+    let straight = |v: u8| ((u32::from(v) * 255 + u32::from(sample.a) / 2) / u32::from(sample.a)) as u8;
+    let expected = [straight(sample.r), straight(sample.g), straight(sample.b), sample.a];
+    assert!(near(whole.pixel(3010, 2), expected, 1), "a displayed pixel matches its original averaging cell");
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = false;
+    let control_part = r.render(&d, 64, 64, Affine::translate((-3008.0, 0.0)), &opts);
+    let control_full = r.render(&d, 3074, 514, Affine::IDENTITY, &opts);
+    assert!(near(control_part.pixel(2, 2), control_full.pixel(3010, 2), 1), "coverage masks keep the same averaging grid when panned");
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    for (part, x) in views.iter().zip([0, 3008]) {
+        for (sx, sy) in [(2, 2), (32, 32), (60, 60)] {
+            assert!(
+                near(part.pixel(sx, sy), whole.pixel(x + sx, sy), 1),
+                "tiles align with whole-image averaging blocks at {x}+{sx},{sy}: {:?} vs {:?}",
+                part.pixel(sx, sy),
+                whole.pixel(x + sx, sy)
+            );
+        }
+    }
+}
+
+/// Generated vector black is mapped to plates while opaque images keep their source gray.
+#[test]
+fn generated_black_keeps_opaque_image_source_paints() {
+    // GUARDS: effect art remapped retained grayscale image paints before their tint tables.
+    let source = Paint::solid(Color::gray(0.7));
+    let mut d = doc(ImageBlob::new("image/tiff", gray_pixel_tiff(128)), Some(source.clone()));
+    let id = d.layers[0].children().unwrap()[1].id;
+    d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    for plates in [&["Black"][..], &["Cyan"], &["Cyan", "Magenta", "Yellow", "Black"]] {
+        let opts = separations(plates);
+        let proof = opts.proof.as_ref().unwrap();
+        let mut prepared = None;
+        let prepared = proof::prepare(&d, &opts, &mut prepared);
+        let art = proof::generated_black(&prepared, proof, &prepared.layers[0]);
+        let image = art.children().unwrap().iter().find(|n| n.id == id).unwrap();
+        assert_eq!(image.extras().colorize.as_deref(), Some(&source), "opaque source gray survives effect preparation");
+        // Coverage masks retain the existing generated-gray mapping.
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = false;
+        let art = proof::generated_black(&d, proof, &d.layers[0]);
+        let image = art.children().unwrap().iter().find(|n| n.id == id).unwrap();
+        assert_ne!(image.extras().colorize.as_deref(), Some(&source));
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+    }
+}
+
+/// Mask luminance stays in display colors when the object's inks are separated.
+#[test]
+fn separation_plates_do_not_change_image_mask_luminance() {
+    // GUARDS: image tint tables and ordinary raster plate mapping inherited mask proof settings.
+    for gray in [0, 128, 255] {
+        for colorize in [Some(true), None, Some(false)] {
+            let mut d = doc(ImageBlob::new("image/tiff", gray_pixel_tiff(gray)), Some(Paint::solid(Color::gray(1.0))));
+            let children = d.layers[0].children().unwrap();
+            let owner = children[0].id;
+            let mut art = Node::clone(&children[1]);
+            if let Some(opaque) = colorize {
+                art.extras_mut().colorize_opaque = opaque;
+            } else {
+                art.extras_mut().colorize = None;
+            }
+            d.node_mut(owner).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
+            for invert in [false, true] {
+                d.node_mut(owner).unwrap().extras_mut().mask.as_mut().unwrap().invert = invert;
+                let opts = RenderOptions { mask_view: Some(owner), smooth_images: false, ..Default::default() };
+                let mut r = Renderer::new();
+                let expected = r.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+                for plates in [&["Cyan"][..], &["Black"], &["Cyan", "Magenta", "Yellow", "Black"]] {
+                    let opts = RenderOptions { proof: separations(plates).proof, ..opts.clone() };
+                    let shown = r.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+                    assert_eq!(shown, expected, "mask {gray}, colorize {colorize:?}, invert {invert}, plates {plates:?}");
+                    let kept = r.render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { kept_images_only: true, ..opts.clone() });
+                    assert_eq!(kept.pixel(10, 10), expected, "retained mask coverage stays the same");
+                    if gray == 128 && colorize != Some(false) && !invert {
+                        let good = d.images.insert("pic".into(), ImageBlob::png(vec![1, 2, 3])).unwrap();
+                        let failed = r.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+                        d.images.insert("pic".into(), good);
+                        let repaired = r.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+                        assert_ne!(failed, repaired, "failed mask images do not reuse complete coverage");
+                        assert_eq!(repaired, expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Warm and retained frames reuse plate tint conversions; each color input invalidates them.
+#[test]
+fn opaque_separation_tint_tables_are_reused_and_follow_their_inputs() {
+    // GUARDS: image_tint rebuilt all plate colors before every derived-pixel lookup.
+    use crate::proof::OPAQUE_TABLE_BUILDS;
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+    let conversion = Arc::new(Cms::new(&ColorSettings::default()).unwrap());
+    cms::with_active(conversion, || {
+        let mut d = doc(ImageBlob::new("image/tiff", gray_pixel_tiff(128)), None);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(Color::rgb(0.2, 0.7, 0.3)), global: true, spot: true });
+        let id = d.layers[0].children().unwrap()[1].id;
+        let paint = Paint::Solid { color: Color::lab(43.0, 65.0, 53.0), swatch: Some("Ink".into()), tint: 0.7 };
+        d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(paint.clone()));
+        d.node_mut(id).unwrap().extras_mut().colorize_opaque = true;
+        let mut r = Renderer::new();
+        for step in 0..4 {
+            let opts = separations(if step == 3 { &["Black"] } else { &["Ink"] });
+            if step == 1 {
+                d.swatches.iter_mut().find(|s| s.name == "Ink").unwrap().paint = Paint::solid(Color::rgb(0.8, 0.1, 0.5));
+            } else if step == 2 {
+                d.node_mut(id).unwrap().extras_mut().colorize =
+                    Some(Box::new(Paint::Solid { color: Color::lab(43.0, 65.0, 53.0), swatch: Some("Ink".into()), tint: 0.3 }));
+            }
+            OPAQUE_TABLE_BUILDS.with(|n| n.set(0));
+            let cold = r.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+            assert!(OPAQUE_TABLE_BUILDS.with(std::cell::Cell::get) > 0, "changed plate input builds its table");
+            for kept_images_only in [false, true] {
+                OPAQUE_TABLE_BUILDS.with(|n| n.set(0));
+                let warm = r.render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { kept_images_only, ..opts.clone() }).pixel(10, 10);
+                assert_eq!(OPAQUE_TABLE_BUILDS.with(std::cell::Cell::get), 0, "warm and retained frames reuse plate conversions");
+                assert_eq!(warm, cold);
+            }
+            let good = d.images.insert("pic".into(), ImageBlob::png(vec![1, 2, 3])).unwrap();
+            let failed = r.render(&d, 40, 20, Affine::IDENTITY, &RenderOptions { mark_undecoded_images: true, ..opts.clone() }).pixel(10, 10);
+            d.images.insert("pic".into(), good);
+            let repaired = r.render(&d, 40, 20, Affine::IDENTITY, &opts).pixel(10, 10);
+            assert_ne!(failed, repaired, "a cached table does not hide a failed source decode");
+            assert_eq!(repaired, cold);
+        }
+        let proof = separations(&["Ink"]).proof.unwrap();
+        let original = proof::opaque_tint_table(&d, &paint, &proof, crate::ink::Ink::Display).unwrap();
+        let changed = Arc::new(Cms::new(&ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..Default::default() }).unwrap());
+        cms::with_active(changed, || {
+            OPAQUE_TABLE_BUILDS.with(|n| n.set(0));
+            let table = proof::opaque_tint_table(&d, &paint, &proof, crate::ink::Ink::Display).unwrap();
+            assert!(OPAQUE_TABLE_BUILDS.with(std::cell::Cell::get) > 0, "new conversion settings build their own table");
+            assert!(!Arc::ptr_eq(&table, &original));
+        });
+        evict_display_tint_luts();
+        // A second document's many paints must not displace this CMS's warm tables.
+        let other = Arc::new(Cms::new(&ColorSettings::default()).unwrap());
+        cms::with_active(other, || {
+            for i in 0..65 {
+                let paint = Paint::solid(Color::gray(i as f32 / 64.0));
+                proof::opaque_tint_table(&d, &paint, &proof, crate::ink::Ink::Display).unwrap();
+            }
+        });
+        OPAQUE_TABLE_BUILDS.with(|n| n.set(0));
+        let returned = proof::opaque_tint_table(&d, &paint, &proof, crate::ink::Ink::Display).unwrap();
+        assert!(Arc::ptr_eq(&returned, &original), "returning to settings reuses their table");
+        assert_eq!(OPAQUE_TABLE_BUILDS.with(std::cell::Cell::get), 0);
+        assert!(proof::opaque_tint_table(&d, &Paint::None, separations(&["Ink"]).proof.as_ref().unwrap(), crate::ink::Ink::Display).is_none());
+        assert!(proof::opaque_tint_table(&d, &paint, &proof::ProofSetup::default(), crate::ink::Ink::Display).is_none());
+    });
 }

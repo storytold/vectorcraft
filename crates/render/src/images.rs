@@ -208,7 +208,8 @@ pub(crate) struct ImageKey {
     pub adjust: Option<u64>,
     /// Greyscale (outline mode).
     pub grey: bool,
-    /// Colorized with this display color, over paper when the image is opaque ([`colorized`]).
+    /// Colorized with this tint, including its source conversion and visible plates when opaque
+    /// ([`colorized`]).
     pub tint: Option<Tint>,
     /// The ink plane painted ([`Ink::Display`]: the colours themselves).
     pub ink: Ink,
@@ -561,6 +562,13 @@ pub(crate) fn paste(dst: &mut Pixmap, src: &Pixmap, x: usize, y: usize) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Pixels allocated when assembling a complete retained tile window on this thread.
+    pub(crate) static KEPT_WINDOW_PIXELS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static TINT_SAMPLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Pixels `pm` colorized with `tint`: coverage masks use darkness times source alpha;
 /// opaque images tint in the source color model, then convert and keep source alpha.
 pub(crate) fn colorized(pm: &Pixmap, tint: Tint) -> Pixmap {
@@ -616,9 +624,11 @@ impl TintColor {
 }
 
 /// A colorized image's endpoint, with its source color and conversion identity for opaque tints.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Tint {
     pub rgb: [u8; 3],
+    /// Visible-plate colors for each source darkness, in float bits for exact cache identity.
+    pub plates: Option<Arc<[[u32; 3]; 256]>>,
     /// Opaque tints keep the source model, frame ink, settings and loaded-profile generations.
     /// `None` retains coverage-mask behavior, with clear white pixels.
     pub paper: Option<(TintColor, Ink, u64, u64)>,
@@ -626,18 +636,23 @@ pub(crate) struct Tint {
 
 impl Tint {
     /// Coverage-only marker in stack keys, independent of the image's displayed color.
-    pub(crate) const OPAQUE: Self = Self { rgb: [0; 3], paper: Some((TintColor::Gray(0), Ink::Display, 0, 0)) };
+    pub(crate) const OPAQUE: Self = Self { rgb: [0; 3], plates: None, paper: Some((TintColor::Gray(0), Ink::Display, 0, 0)) };
 
     /// Built only when derived pixels are missing from the image cache, then shared by every
     /// pixel of that image. Each darkness is applied before the frame's color conversion.
-    fn table(self) -> Option<[[f32; 3]; 256]> {
+    fn table(&self) -> Option<[[f32; 3]; 256]> {
+        if let Some(table) = &self.plates {
+            return Some(table.map(|rgb| rgb.map(f32::from_bits)));
+        }
         let (color, ink, _, _) = self.paper?;
         let color = color.color();
         Some(std::array::from_fn(|dark| ink.rgb(&color.tinted(dark as f32 / 255.0))))
     }
 
     /// Premultiplied channels in byte units. Transparent samples never divide by zero.
-    fn rgba(self, px: PremulRgba8, table: Option<&[[f32; 3]; 256]>) -> [f64; 4] {
+    fn rgba(&self, px: PremulRgba8, table: Option<&[[f32; 3]; 256]>) -> [f64; 4] {
+        #[cfg(test)]
+        TINT_SAMPLES.with(|n| n.set(n.get() + 1));
         let dark = coverage(px);
         if let Some(table) = table {
             if px.a == 0 {
@@ -1025,7 +1040,7 @@ mod tests {
         for level in 1..=3u8 {
             let side = 1usize << level;
             let (ow, oh) = (usize::from(w).div_ceil(side), usize::from(h).div_ceil(side));
-            let levels = stacked(&images, &colors.map(|rgb| Tint { rgb, paper: None }), level).unwrap();
+            let levels = stacked(&images, &colors.map(|rgb| Tint { rgb, paper: None, plates: None }), level).unwrap();
             for (oy, ox) in (0..oh).flat_map(|y| (0..ow).map(move |x| (y, x))) {
                 // The pixels composited one by one, then averaged.
                 let mut want = [0.0f64; 3];
@@ -1082,7 +1097,7 @@ mod tests {
             .collect();
         let colors = [[255u8, 0, 0], [0, 0, 255], [0, 160, 0]];
         let scratch = |level: u8| {
-            stacked(&images, &colors.map(|rgb| Tint { rgb, paper: None }), level).unwrap();
+            stacked(&images, &colors.map(|rgb| Tint { rgb, paper: None, plates: None }), level).unwrap();
             STACKED_SCRATCH.with(std::cell::Cell::get)
         };
         let (fine, coarse) = (scratch(1), scratch(12));

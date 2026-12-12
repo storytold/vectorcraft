@@ -332,7 +332,14 @@ impl Renderer {
             && let Some(region) = self.clip_of(&m.art)
             && shape_masked_image(a, im, &region.0)
         {
-            self.draw_image_in(ctx, f, &f.doc.shown_image(a, im), Some(&region), images::image_tint(f.doc, a, f.ink), a.extras());
+            self.draw_image_in(
+                ctx,
+                f,
+                &f.doc.shown_image(a, im),
+                Some(&region),
+                images::image_tint(f.doc, a, f.ink, f.opts.proof.as_ref()),
+                a.extras(),
+            );
             self.stats.drawn += 1;
             return;
         }
@@ -394,8 +401,12 @@ impl Renderer {
         // A proof that preserves the colors' numbers leaves the mask's images as they are, as it
         // leaves its colors: the frame's, or the ink's in a pattern's tile drawn for that proof.
         let preserving = crate::proof::preserving(f.opts).is_some() || crate::ink::proof_of(f.ink).is_some_and(|p| crate::proof::preserves(&p));
-        let plates = if preserving { None } else { f.plates };
-        self.draw_kept_node(&mut mctx, &Frame { mt: false, exact_pans: true, ink: Ink::Display, plates, ..*f }, &m.art);
+        let separating = f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some());
+        let plates = if preserving || separating { None } else { f.plates };
+        // Separation settings describe the object's inks, never the mask's luminance. This
+        // applies to colorized images, ordinary images and generated art inside the mask.
+        let opts = crate::RenderOptions { proof: f.opts.proof.clone().filter(|p| p.separations.is_none()), ..f.opts.clone() };
+        self.draw_kept_node(&mut mctx, &Frame { mt: false, exact_pans: true, ink: Ink::Display, plates, opts: &opts, ..*f }, &m.art);
         let incomplete = self.image_left_out.unwrap_or(false)
             || crate::pattern::images_left_out() > pattern_images_left_out
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
@@ -654,7 +665,14 @@ impl Renderer {
                     {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);
-                        self.draw_image_in(ctx, f, &im, Some(&region), images::image_tint(f.doc, image, f.ink), image.extras());
+                        self.draw_image_in(
+                            ctx,
+                            f,
+                            &im,
+                            Some(&region),
+                            images::image_tint(f.doc, image, f.ink, f.opts.proof.as_ref()),
+                            image.extras(),
+                        );
                         self.stats.drawn += 1;
                         return;
                     }
@@ -706,7 +724,7 @@ impl Renderer {
             NodeKind::Text(t) => self.draw_text(ctx, f, n, t),
             NodeKind::Image(im) if !n.is_distorted_image() => {
                 self.stacked = self.stack_of(f, n);
-                self.draw_image_in(ctx, f, &f.doc.shown_image(n, im), None, images::image_tint(f.doc, n, f.ink), n.extras());
+                self.draw_image_in(ctx, f, &f.doc.shown_image(n, im), None, images::image_tint(f.doc, n, f.ink, f.opts.proof.as_ref()), n.extras());
                 // Crossed by the node's own link: a color mask's copy of the image has none.
                 self.cross_linked_image(ctx, f, n);
             }

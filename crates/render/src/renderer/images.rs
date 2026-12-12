@@ -12,7 +12,7 @@ use crate::images;
 /// paints it: the display color, or on an ink plane the color's own inks, as a fill of that color
 /// paints them. An opaque colorized image ([`Node::colorize_opaque`]) also has paper white as `ink`
 /// paints it.
-pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink) -> Option<images::Tint> {
+pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink, proof: Option<&proof::ProofSetup>) -> Option<images::Tint> {
     let c = n.extras().colorize.as_deref()?.color()?;
     if let NodeKind::Image(im) = &n.kind
         && doc.image_blob(&doc.shown_image(n, im)).is_some_and(|b| !b.takes_colorize())
@@ -22,7 +22,8 @@ pub(crate) fn image_tint(doc: &Document, n: &Node, ink: Ink) -> Option<images::T
     let rgb = |c: &vectorcraft_color::Color| ink.rgb(c).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
     Some(images::Tint {
         rgb: rgb(&c),
-        paper: n.colorize_opaque().then(|| (c.into(), ink, ink::display_lut().1, vectorcraft_color::cms::profiles_generation())),
+        plates: if n.colorize_opaque() { proof.and_then(|p| proof::opaque_tint_table(doc, n.extras().colorize.as_deref()?, p, ink)) } else { None },
+        paper: n.colorize_opaque().then(|| (c.into(), ink, ink::conversion_identity(), vectorcraft_color::cms::profiles_generation())),
     })
 }
 
@@ -148,7 +149,7 @@ impl Renderer {
         // every image of the stack is black and white, so no pixel edge shows what is below.
         let stack = self.stacked.take().filter(|_| tint.is_some());
         let side = |v: u32| u16::try_from(v).unwrap_or(u16::MAX);
-        let (stacked, hard) = match (stack, tint) {
+        let (stacked, hard) = match (stack, tint.clone()) {
             (Some(stack), Some(_)) if mip_level(unit, side(im.width), side(im.height)) == 0 => (None, self.stack_bilevel(f, &stack)),
             (Some(stack), Some(t)) => (self.stacked_pixmap(f, &stack, t, unit), false),
             _ => (None, false),
@@ -157,11 +158,11 @@ impl Renderer {
         // an undecoded image.
         let mut pending = false;
         let shown = if let Some(pm) = stacked {
-            Some(Shown::whole(pm))
+            Some(pm)
         } else if outline && !self.shows_outline_images(f) {
             None
         } else if f.opts.kept_images_only {
-            let kept = self.nearest_kept(f, im, embedded, outline, tint, unit);
+            let kept = self.nearest_kept(f, im, embedded, outline, tint.clone(), unit);
             pending = kept.is_none() && !self.noted_undecodable(f.doc, &im.key, im.pixels.as_deref());
             if pending {
                 // Not decoded: a light box where the image will be, as a placed document's
@@ -179,37 +180,36 @@ impl Renderer {
                     }
                 }
             }
-            kept.map(Shown::whole)
-        } else if let Some(pm) = mips.then(|| self.kept_mip(f, im, embedded, outline, tint, unit)).flatten() {
-            Some(Shown::whole(pm))
+            kept
+        } else if let Some(pm) = mips.then(|| self.kept_mip(f, im, embedded, outline, tint.clone(), unit)).flatten() {
+            Some(pm)
         } else {
             self.image_pixmap(f.doc, &im.key, im.pixels.as_deref(), embedded, outline, !mips).and_then(|(key, pm)| {
                 let level = mip_level(unit, pm.width(), pm.height());
-                if let Some(tint) = tint.filter(|t| mips && level > 0 && t.paper.is_some()) {
+                if let Some(tint) = tint.clone().filter(|t| mips && level > 0 && t.paper.is_some()) {
                     // Opaque tint curves can be nonlinear: convert source samples before
                     // averaging, exactly as in a stack, without a full-size converted copy.
-                    let key = images::ImageKey { tint: Some(tint), mip: level, ..key };
-                    let pm = lookup(&key, true).or_else(|| {
-                        let pm = images::stacked(&[pm], &[tint], level)?.pop()?;
-                        Some(images::store().insert(key, Arc::new(pm)))
-                    })?;
-                    return Some(Shown::whole(pm));
+                    let grid = ImageLevel::new((pm.width(), pm.height()), level);
+                    let window = in_view(f, im, &key, grid, outline, Some(tint.clone()));
+                    return opaque_mip(key, pm, tint, level, window);
                 }
                 // Shrunk first, so what is made of the pixels below is made of the ones drawn: a
                 // 141-megapixel photo is separated at the size it shows, not at its own (#4155).
+                let source = (pm.width(), pm.height());
                 let (key, pm) = if mips { image_mip(key, pm, unit) } else { (key, pm) };
+                let level = ImageLevel::new(source, key.mip);
                 let blob = f.doc.image_blob(im);
                 // Zoomed in on it, only the tiles in view.
-                if let Some(window) = in_view(f, im, &key, &pm, outline, tint) {
-                    return Some(window_pixmap(f, &key, &pm, window, outline, tint, blob));
+                if let Some(window) = in_view(f, im, &key, level, outline, tint.clone()) {
+                    return Some(window_pixmap(f, &key, &pm, window, outline, tint.clone(), blob));
                 }
-                Some(Shown::whole(shown_pixmap(f, key, pm, outline, tint, blob)))
+                Some(Shown { pm: shown_pixmap(f, key, pm, outline, tint, blob), level, at: (0, 0) })
             })
         };
-        if let Some(Shown { pm, level: (lw, lh), at: (ax, ay) }) = shown {
-            // The pixels drawn are `pm`, from (`ax`, `ay`) of the `lw`×`lh` pixels of the level.
-            let sx = im.width as f64 / f64::from(lw.max(1));
-            let sy = im.height as f64 / f64::from(lh.max(1));
+        if let Some(Shown { pm, level, at: (ax, ay) }) = shown {
+            // The pixels drawn are `pm`, from (`ax`, `ay`) on the original averaging grid.
+            let sx = im.width as f64 * level.pixel.0;
+            let sy = im.height as f64 * level.pixel.1;
             let drawn = Affine::scale_non_uniform(sx, sy) * Affine::translate((f64::from(ax), f64::from(ay)));
             let part = Rect::new(
                 f64::from(ax) * sx,
@@ -301,7 +301,7 @@ impl Renderer {
     ///
     /// A level kept is found by the stack's keys ([`Self::stack_keys`]), worked out once for all
     /// its images. One missing is made for every image of the stack at once, in one pass.
-    fn stacked_pixmap(&mut self, f: &Frame, stack: &crate::stacked::Stack, tint: images::Tint, m: Affine) -> Option<Arc<Pixmap>> {
+    fn stacked_pixmap(&mut self, f: &Frame, stack: &crate::stacked::Stack, tint: images::Tint, m: Affine) -> Option<Shown> {
         let key = |keys: &crate::stacked::StackKeys, at: usize, tint: images::Tint, level: u8| {
             let ((own, _), above) = (keys.own.get(at)?, keys.above.get(at)?);
             Some(images::ImageKey { tint: Some(tint), mip: level, stack: *above, ..own.clone() })
@@ -313,10 +313,13 @@ impl Renderer {
             let level = mip_level(m, w, h).max(1);
             if f.opts.kept_images_only {
                 let s = images::store();
-                return (1..=level).rev().chain(level + 1..=16).find_map(|l| s.peek(&key(&keys, stack.at, tint, l)?));
+                return (1..=level)
+                    .rev()
+                    .chain(level + 1..=16)
+                    .find_map(|l| s.peek(&key(&keys, stack.at, tint.clone(), l)?).map(|pm| Shown::mip(pm, (w, h), l)));
             }
-            if let Some(pm) = lookup(&key(&keys, stack.at, tint, level)?, true) {
-                return Some(pm);
+            if let Some(pm) = lookup(&key(&keys, stack.at, tint.clone(), level)?, true) {
+                return Some(Shown::mip(pm, (w, h), level));
             }
             // Past the budget, nothing is decoded either.
             if !self.charge_stack_work(u64::from(w) * u64::from(h) * keys.own.len() as u64) {
@@ -336,15 +339,15 @@ impl Renderer {
             k.tint = n.colorize_opaque().then_some(images::Tint::OPAQUE);
             own.push((k, (pm.width(), pm.height())));
             pixels.push(pm);
-            let tint = image_tint(doc, n, f.ink)?;
+            let tint = image_tint(doc, n, f.ink, f.opts.proof.as_ref())?;
             tints.push(tint);
         }
         let keys = crate::stacked::StackKeys::new(own);
         let &(_, (w, h)) = keys.own.get(stack.at)?;
         let level = mip_level(m, w, h).max(1);
-        let wanted = key(&keys, stack.at, tint, level)?;
+        let wanted = key(&keys, stack.at, tint.clone(), level)?;
         if let Some(pm) = lookup(&wanted, true) {
-            return Some(pm);
+            return Some(Shown::mip(pm, (w, h), level));
         }
         let work = u64::from(w) * u64::from(h) * pixels.len() as u64;
         if !charged && !self.charge_stack_work(work) {
@@ -353,11 +356,11 @@ impl Renderer {
         }
         let mut made = None;
         for (at, pm) in images::stacked(&pixels, &tints, level)?.into_iter().enumerate() {
-            let Some(&tint) = tints.get(at) else { continue };
+            let Some(tint) = tints.get(at).cloned() else { continue };
             let Some(k) = key(&keys, at, tint, level) else { continue };
             let pm = images::store().insert(k.clone(), Arc::new(pm));
             if k == wanted {
-                made = Some(pm);
+                made = Some(Shown::mip(pm, (w, h), level));
             }
         }
         made
@@ -567,8 +570,8 @@ impl Renderer {
 
     /// The mip [`image_mip`] draws image `im` with through `m` (its inks shown as `embedded` says,
     /// [`Self::image_pixmap`]), in greyscale with `grey` (the outline view's) or colorized with
-    /// `tint`, when the store holds it, marked used there; `None` when it draws the full pixels or
-    /// the mip is yet to be made.
+    /// `tint`, when the store holds the whole level or its visible tiles, marked used there;
+    /// `None` when it draws the full pixels or the visible mip pixels are yet to be made.
     fn kept_mip(
         &self,
         f: &Frame,
@@ -577,14 +580,14 @@ impl Renderer {
         grey: bool,
         tint: Option<images::Tint>,
         m: Affine,
-    ) -> Option<Arc<Pixmap>> {
+    ) -> Option<Shown> {
         let (key, (w, h)) = self.image_key(f.doc, &im.key, im.pixels.as_deref(), embedded, grey)?;
         let key = shown_key(f, key, grey, tint);
         let level = mip_level(m, w, h);
         if level == 0 {
             return None;
         }
-        images::store().get(&images::ImageKey { mip: level, ..key })
+        kept_level(f, im, &key, (w, h), level, true)
     }
 
     /// The pixels of image `im` (its inks shown as `embedded` says, [`Self::image_pixmap`]) that
@@ -600,12 +603,11 @@ impl Renderer {
         grey: bool,
         tint: Option<images::Tint>,
         m: Affine,
-    ) -> Option<Arc<Pixmap>> {
+    ) -> Option<Shown> {
         let (key, (w, h)) = self.image_key(f.doc, &im.key, im.pixels.as_deref(), embedded, grey)?;
         let key = shown_key(f, key, grey, tint);
         let level = mip_level(m, w, h);
-        let s = images::store();
-        let at = |l: u8| s.peek(&images::ImageKey { mip: l, ..key.clone() });
+        let at = |l: u8| kept_level(f, im, &key, (w, h), l, false);
         (0..=level).rev().find_map(at).or_else(|| (level + 1..=16).find_map(at))
     }
 
@@ -622,20 +624,71 @@ impl Renderer {
     }
 }
 
-/// Image pixels [`Renderer::draw_image_in`] draws: `pm`, from (`at`) of the `level` pixels of the
-/// mip drawn (all of them, or the tiles in view).
+/// A mip's size and pixel spacing on the original unit image. Rounding the size up must
+/// not stretch its averaging blocks; the image frame clips the last partial block.
+#[derive(Clone, Copy)]
+struct ImageLevel {
+    size: (u32, u32),
+    pixel: (f64, f64),
+}
+
+impl ImageLevel {
+    fn new((w, h): (u16, u16), mip: u8) -> Self {
+        let side = 1u32 << mip;
+        Self {
+            size: (u32::from(w).div_ceil(side), u32::from(h).div_ceil(side)),
+            pixel: (f64::from(side) / f64::from(w.max(1)), f64::from(side) / f64::from(h.max(1))),
+        }
+    }
+}
+
+/// Image pixels drawn from `at` of `level`, with the original averaging grid's spacing.
 struct Shown {
     pm: Arc<Pixmap>,
-    level: (u32, u32),
+    level: ImageLevel,
     at: (u32, u32),
 }
 
 impl Shown {
-    /// All of the pixels of a level.
-    fn whole(pm: Arc<Pixmap>) -> Self {
-        let level = (u32::from(pm.width()), u32::from(pm.height()));
-        Self { pm, level, at: (0, 0) }
+    fn mip(pm: Arc<Pixmap>, source: (u16, u16), mip: u8) -> Self {
+        Self { pm, level: ImageLevel::new(source, mip), at: (0, 0) }
     }
+}
+
+/// Visible tile bounds on one mip's grid.
+struct Window {
+    cols: [u32; 2],
+    rows: [u32; 2],
+    level: ImageLevel,
+}
+
+/// A retained whole level or all its visible derived tiles, without decoding or conversion.
+fn kept_level(f: &Frame, im: &vectorcraft_doc::ImageObject, key: &images::ImageKey, (w, h): (u16, u16), level: u8, touch: bool) -> Option<Shown> {
+    let key = images::ImageKey { mip: level, ..key.clone() };
+    if let Some(pm) = lookup(&key, touch) {
+        return Some(Shown::mip(pm, (w, h), level));
+    }
+    let level = ImageLevel::new((w, h), level);
+    let Window { cols, rows, .. } = visible_tiles(f, im, level)?;
+    let size = level.size;
+    let t = images::TILE;
+    let at = (cols[0] * t, rows[0] * t);
+    // Retain every tile before allocating: nearest_kept probes finer levels on a miss,
+    // whose windows can approach the source size. The Arcs also prevent eviction
+    // between this availability check and assembly.
+    let tiles = (rows[0]..=rows[1])
+        .flat_map(|r| (cols[0]..=cols[1]).map(move |c| (c, r)))
+        .map(|(col, row)| lookup(&images::ImageKey { tile: Some((col as u16, row as u16)), ..key.clone() }, touch).map(|tile| ((col, row), tile)))
+        .collect::<Option<Vec<_>>>()?;
+    let width = (((cols[1] + 1) * t).min(size.0) - at.0) as u16;
+    let height = (((rows[1] + 1) * t).min(size.1) - at.1) as u16;
+    #[cfg(test)]
+    images::KEPT_WINDOW_PIXELS.with(|n| n.set(n.get() + usize::from(width) * usize::from(height)));
+    let mut out = Pixmap::new(width, height);
+    for ((col, row), tile) in tiles {
+        images::paste(&mut out, &tile, (col * t - at.0) as usize, (row * t - at.1) as usize);
+    }
+    Some(Shown { pm: Arc::new(out), level, at })
 }
 
 /// Image pixels `pm` (kept as `key`) as [`Renderer::draw_image_in`] draws them: in greyscale with
@@ -650,12 +703,12 @@ fn shown_pixmap(
     tint: Option<images::Tint>,
     blob: Option<&vectorcraft_doc::ImageBlob>,
 ) -> Arc<Pixmap> {
-    let (key, pm) = match tint {
+    let (key, pm) = match tint.clone() {
         Some(tint) => colorized_pixmap(key, &pm, tint),
         None => (key, pm),
     };
     // A colorized image is already in the frame's ink ([`image_tint`]), and with Separations
-    // Preview its color is already the visible plates' (`proof::prepare`).
+    // Preview each opaque sample has already been mapped to the visible plates.
     if grey || tint.is_some() {
         return pm;
     }
@@ -666,8 +719,8 @@ fn shown_pixmap(
     }
 }
 
-/// The tiles of image pixels `pm` (kept as `key`, the level of image `im` drawn) in the frame's
-/// view, as a range of columns and rows, when the pixels' colours are made again
+/// The tiles of the `w` × `h` image level (kept as `key`) in the frame's view, as a range
+/// of columns and rows, when the pixels' colours are made again
 /// ([`shown_pixmap`]: colorized, separated or proofed), more than one tile of them is made, and
 /// some are out of view. `None` otherwise: all the pixels are made, as they are for a CMYK image's
 /// own inks (made from the whole image's).
@@ -675,17 +728,28 @@ fn in_view(
     f: &Frame,
     im: &vectorcraft_doc::ImageObject,
     key: &images::ImageKey,
-    pm: &Pixmap,
+    level: ImageLevel,
     grey: bool,
     tint: Option<images::Tint>,
-) -> Option<([u32; 2], [u32; 2])> {
+) -> Option<Window> {
+    let (w, h) = level.size;
     let made = !grey && (tint.is_some() || ink::ink_key(key, f.ink) != *key || f.plates.is_some());
-    let (w, h) = (u32::from(pm.width()), u32::from(pm.height()));
     if !made || (w <= images::TILE && h <= images::TILE) || ink::shows_own_inks(key) {
         return None;
     }
+    let window = visible_tiles(f, im, level)?;
+    let last_col = w.saturating_sub(1) / images::TILE;
+    let last_row = h.saturating_sub(1) / images::TILE;
+    // All of them in view: made whole, as without tiles.
+    (window.cols != [0, last_col] || window.rows != [0, last_row]).then_some(window)
+}
+
+/// Visible tile bounds, including a whole level when every tile is in view.
+/// Retained lookup uses these even when conversion would make the level whole.
+fn visible_tiles(f: &Frame, im: &vectorcraft_doc::ImageObject, level: ImageLevel) -> Option<Window> {
+    let (w, h) = level.size;
     // The view in the level's pixels, a couple wider for smoothing at its edge.
-    let to_level = (im.xf * Affine::scale_non_uniform(im.width as f64 / f64::from(w), im.height as f64 / f64::from(h))).inverse();
+    let to_level = (im.xf * Affine::scale_non_uniform(im.width as f64 * level.pixel.0, im.height as f64 * level.pixel.1)).inverse();
     let v = f.visible;
     let corners = [(v.x0, v.y0), (v.x1, v.y0), (v.x1, v.y1), (v.x0, v.y1)].map(|c| to_level * craft_geom::Point::from(c));
     let (x0, x1) = corners.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.x), b.max(p.x)));
@@ -696,11 +760,40 @@ fn in_view(
     let tiles = |lo: f64, hi: f64, n: u32| {
         let last = n.saturating_sub(1) / images::TILE;
         let at = |v: f64| ((v.clamp(0.0, f64::from(n.saturating_sub(1))) as u32) / images::TILE).min(last);
-        ([at(lo - 2.0), at(hi + 2.0)], last)
+        [at(lo - 2.0), at(hi + 2.0)]
     };
-    let ((cols, last_col), (rows, last_row)) = (tiles(x0, x1, w), tiles(y0, y1, h));
-    // All of them in view: made whole, as without tiles.
-    (cols != [0, last_col] || rows != [0, last_row]).then_some((cols, rows))
+    Some(Window { cols: tiles(x0, x1, w), rows: tiles(y0, y1, h), level })
+}
+
+/// Convert opaque samples before averaging, only under the visible mip tiles. Tile boundaries
+/// in mip coordinates align with source averaging blocks, including the last partial block.
+fn opaque_mip(key: images::ImageKey, pm: Arc<Pixmap>, tint: images::Tint, level: u8, window: Option<Window>) -> Option<Shown> {
+    let source = (pm.width(), pm.height());
+    let key = images::ImageKey { tint: Some(tint.clone()), mip: level, ..key };
+    if let Some(whole) = lookup(&key, true) {
+        return Some(Shown::mip(whole, source, level));
+    }
+    let Some(Window { cols, rows, level: grid }) = window else {
+        let made = images::stacked(&[pm], &[tint], level)?.pop()?;
+        return Some(Shown::mip(images::store().insert(key, Arc::new(made)), source, level));
+    };
+    let side = 1u32 << level;
+    let (w, h) = (u32::from(pm.width()), u32::from(pm.height()));
+    let size = (w.div_ceil(side), h.div_ceil(side));
+    let t = images::TILE;
+    let at = (cols[0] * t, rows[0] * t);
+    let mut out = Pixmap::new((((cols[1] + 1) * t).min(size.0) - at.0) as u16, (((rows[1] + 1) * t).min(size.1) - at.1) as u16);
+    for (col, row) in (rows[0]..=rows[1]).flat_map(|r| (cols[0]..=cols[1]).map(move |c| (c, r))) {
+        let tile_key = images::ImageKey { tile: Some((col as u16, row as u16)), ..key.clone() };
+        let tile = lookup(&tile_key, true).or_else(|| {
+            let (x, y) = (col * t * side, row * t * side);
+            let part = images::crop(&pm, x, y, (t * side).min(w - x), (t * side).min(h - y))?;
+            let made = images::stacked(&[Arc::new(part)], std::slice::from_ref(&tint), level)?.pop()?;
+            Some(images::store().insert(tile_key, Arc::new(made)))
+        })?;
+        images::paste(&mut out, &tile, (col * t - at.0) as usize, (row * t - at.1) as usize);
+    }
+    Some(Shown { pm: Arc::new(out), level: grid, at })
 }
 
 /// The tiles `cols` × `rows` of image pixels `pm` (kept as `key`) as [`shown_pixmap`] makes them,
@@ -709,7 +802,7 @@ fn window_pixmap(
     f: &Frame,
     key: &images::ImageKey,
     pm: &Pixmap,
-    (cols, rows): ([u32; 2], [u32; 2]),
+    Window { cols, rows, level }: Window,
     grey: bool,
     tint: Option<images::Tint>,
     blob: Option<&vectorcraft_doc::ImageBlob>,
@@ -722,22 +815,22 @@ fn window_pixmap(
     for (col, row) in (rows[0]..=rows[1]).flat_map(|r| (cols[0]..=cols[1]).map(move |c| (c, r))) {
         let tile_key = images::ImageKey { tile: Some((col as u16, row as u16)), ..key.clone() };
         let (x, y) = (col * t, row * t);
-        let made = lookup(&shown_key(f, tile_key.clone(), grey, tint), true).or_else(|| {
+        let made = lookup(&shown_key(f, tile_key.clone(), grey, tint.clone()), true).or_else(|| {
             let part = images::crop(pm, x, y, t.min(w - x), t.min(h - y))?;
-            Some(shown_pixmap(f, tile_key, Arc::new(part), grey, tint, blob))
+            Some(shown_pixmap(f, tile_key, Arc::new(part), grey, tint.clone(), blob))
         });
         if let Some(made) = made {
             images::paste(&mut window, &made, (x - at.0) as usize, (y - at.1) as usize);
         }
     }
-    Shown { pm: Arc::new(window), level: (w, h), at }
+    Shown { pm: Arc::new(window), level, at }
 }
 
 /// The key [`Renderer::draw_image_in`] gives the pixels it draws of image pixels `key`: in
 /// greyscale with `grey` (the outline view's) or colorized with `tint` as they are, else painted
 /// with the frame's ink and shown through its Separations Preview plates.
 fn shown_key(f: &Frame, key: images::ImageKey, grey: bool, tint: Option<images::Tint>) -> images::ImageKey {
-    let key = images::ImageKey { tint, ..key };
+    let key = images::ImageKey { tint: tint.clone(), ..key };
     if grey || tint.is_some() {
         return key;
     }
@@ -751,7 +844,7 @@ fn shown_key(f: &Frame, key: images::ImageKey, grey: bool, tint: Option<images::
 /// Image pixels `pm` (kept as `key`) colorized with `tint` ([`images::colorized`]), kept with the
 /// images and marked used there, and their key.
 fn colorized_pixmap(key: images::ImageKey, pm: &Pixmap, tint: images::Tint) -> (images::ImageKey, Arc<Pixmap>) {
-    let key = images::ImageKey { tint: Some(tint), ..key };
+    let key = images::ImageKey { tint: Some(tint.clone()), ..key };
     if let Some(p) = lookup(&key, true) {
         return (key, p);
     }
