@@ -816,11 +816,15 @@ impl DocState {
         if self.same_content(&it.doc) {
             return;
         }
+        let before = it.doc.clone();
         if !it.grid_view.is_empty() {
             crate::cmd::distortcmds::carry_grid_view(&self.doc, &mut it.doc, it.grid_view);
-            if Arc::ptr_eq(&it.doc, &self.doc) || *it.doc == *self.doc {
-                return;
-            }
+        }
+        if Arc::ptr_eq(&it.doc, &self.doc) || *it.doc == *self.doc {
+            // Keep saved and background-save snapshots equivalent too, including those from
+            // before the view fields were carried into the interaction's starting document.
+            self.unsaved_changes.replaced(Arc::downgrade(&before), &self.doc);
+            return;
         }
         if !Arc::ptr_eq(&it.doc, &self.doc) {
             let selection = match self.history.undo.last() {

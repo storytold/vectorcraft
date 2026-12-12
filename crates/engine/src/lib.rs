@@ -473,6 +473,10 @@ pub struct Session {
     pub(crate) interactions_begun: u64,
     /// While a marked batch runs a preview step, its grid view changes belong to the preview.
     pub(crate) batch_previewing: bool,
+    /// The current batch step replays a direct preview, whose color conversion waits for acceptance.
+    pub(crate) batch_direct_preview: bool,
+    /// A discard batch's original document, receiving only retained grid view writes.
+    pub(crate) discard_grid_baseline: Option<(u64, Arc<Document>)>,
     /// While [`Session::preview`] runs its command: its edits are the interaction's own.
     previewing: bool,
     /// The images Remove Background decoded during the interaction's preview steps, emptied when

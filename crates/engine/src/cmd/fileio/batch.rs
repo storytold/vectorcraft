@@ -15,6 +15,15 @@ struct PreviewState {
     item_kept: bool,
 }
 
+/// The paint handoff between the preview steps and the commands that ran inside it.
+struct PreviewBoundary<'a> {
+    first_inside: Option<u64>,
+    paint_step: Option<u64>,
+    state: &'a mut Option<PreviewState>,
+    original_paint: &'a vectorcraft_tools::PaintDefaults,
+    direct: bool,
+}
+
 impl PreviewState {
     fn capture(s: &Session) -> Self {
         Self { paint: s.paint.clone(), item: s.active_appearance_item.clone(), defaults_only: s.defaults_only_ran.is_some(), item_kept: false }
@@ -126,16 +135,42 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let opens = s.plugin_events_mark();
     s.batch_stash = Some(vec![]);
     let mut grouped = Vec::with_capacity(cmds.len());
+    let mut shapes = Vec::new();
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
     let confined_steps = if no_files.is_some() { cmds.len() as u64 } else { preview_confined_steps.unwrap_or(0) };
     let no_files = no_files.or_else(|| preview_confined_steps.map(|_| crate::file_access::AutomationRoots::none()));
     let mut preview_state = None;
     let confined = no_files.as_ref().map(|roots| (roots, confined_steps));
-    // The first step begins the interaction the steps run inside.
-    let first_interaction = s.interactions_begun;
-    let r = run_steps(s, &label, artboard, require_save_path, (inside, kept_paint_step, &mut preview_state), confined, &mut cmds, &mut grouped);
+    if discard {
+        s.discard_grid_baseline = s.active().map(|st| (st.uid, st.doc.clone()));
+    }
+    let r = run_steps(
+        s,
+        &label,
+        artboard,
+        require_save_path,
+        PreviewBoundary {
+            first_inside: inside,
+            paint_step: kept_paint_step,
+            state: &mut preview_state,
+            original_paint: &saved.0,
+            direct: p.get("inside") == Some(&Value::Bool(true)),
+        },
+        confined,
+        &mut cmds,
+        &mut grouped,
+        &mut shapes,
+    );
+    let grid_baseline = s.discard_grid_baseline.take();
     let stash = s.batch_stash.take().unwrap_or_default();
+    // Acceptance uses normal commit snapshot rules, after the batch steps have ended.
+    let r = r.and_then(|results| {
+        if !s.previewing && !discard {
+            finish_preview_paints(s)?;
+        }
+        Ok(results)
+    });
     let results = match r {
         Ok(results) if discard => {
             s.swatch_renames = swatch_renames;
@@ -143,13 +178,13 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             // Its save metadata stays as the steps left it. If the content was not replaced,
             // the Variables panel's order, Reselect, the recalled selection, the Layers panel
             // row to show and Global Edit also stay as the steps left them.
-            // An inside step's grid view change stays in the interaction's snapshot, as when an
-            // outside command changes the view during a live preview that is canceled.
+            // Inside grid view writes go to the independent discard baseline, even when Undo
+            // ends the first interaction. Artwork and history still come from the original tab.
             if let Some(mut before) = start.into_iter().find(|st| Some(st.uid) == preview_uid)
                 && let Some(after) = s.docs.iter_mut().find(|st| st.uid == before.uid)
             {
-                if let Some(it) = after.interaction.as_ref().filter(|it| it.serial == first_interaction) {
-                    before.doc = it.doc.clone();
+                if let Some((_, doc)) = grid_baseline {
+                    before.doc = doc;
                 }
                 before.path.clone_from(&after.path);
                 before.format = after.format;
@@ -169,11 +204,6 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                 before.revision = after.revision.saturating_add(1);
                 crate::deselect_hidden(&s.menu, &before.doc, &mut before.selection);
                 *after = before;
-            }
-            for st in &mut s.docs {
-                if let Some(it) = st.interaction.take() {
-                    st.keep_interaction(it);
-                }
             }
             if let Some(mut trail) = style_trail {
                 trail.resources_scanned = s.script_style_trail.resources_scanned;
@@ -200,6 +230,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                 s.note_defaults_only();
             }
             s.pending_paint = None;
+            // Retained tabs commit after paint reconciliation, as an ordinary batch does.
+            finish_interactions(s, inside.is_some(), None, None);
             s.batch_steps = Some(grouped);
             results
         }
@@ -233,32 +265,8 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // Each document the steps edited keeps them as one undo step.
     if !s.previewing && !discard {
         s.remember_pending_paint();
-        let empty_params = json!({});
-        for st in &mut s.docs {
-            if let Some(mut it) = st.interaction.take() {
-                let plane_placed = it.plane_placed;
-                let changed = !st.same_content(&it.doc);
-                if inside.is_some() {
-                    let preview = (preview_uid == Some(st.uid) && p.get("inside") == Some(&Value::Bool(true)))
-                        .then(|| cmds.first())
-                        .flatten()
-                        .and_then(|step| {
-                            let command = step.get("command")?.as_str()?;
-                            let params = step.get("params").filter(|v| !v.is_null()).unwrap_or(&empty_params);
-                            Some((command, params))
-                        });
-                    st.record_preview_repeat(preview, changed, it.perspective_again.take());
-                }
-                // Redo restores the new-art colors the whole batch left, not the ones right after a
-                // color-mode step.
-                if let Some((_, after)) = &mut it.color_mode_paints {
-                    after.clone_from(&s.paint);
-                    s.batch_paint_docs.push(st.uid);
-                }
-                st.keep_interaction(it);
-                crate::session::release_placed_plane(st, plane_placed);
-            }
-        }
+        let preview = (p.get("inside") == Some(&Value::Bool(true))).then(|| cmds.first()).flatten();
+        finish_interactions(s, inside.is_some(), preview_uid, preview);
     }
     // A preview keeps the steps as the batch would journal them ([`Session::preview`]).
     if s.previewing {
@@ -272,10 +280,57 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     if !s.previewing {
         if !discard {
             s.note_shape_drawn("command.batch", &entry);
+        } else if shapes.iter().any(|(uid, id)| Some(*uid) != preview_uid && s.docs.iter().any(|st| st.uid == *uid && st.doc.node(*id).is_some())) {
+            s.note_drawn_shape();
         }
         s.journal.push(("command.batch".into(), entry));
     }
     Ok(json!({ "results": results }))
+}
+
+/// Accept paint handoffs before finalization, while the batch can still roll back on an error.
+fn finish_preview_paints(s: &mut Session) -> Result<()> {
+    let active = s.active;
+    // Deferred direct conversions and parked batch paints belong to the tab that previewed them.
+    for index in 0..s.docs.len() {
+        s.active = Some(index);
+        s.sync_front_profiles();
+        if let Some(it) = s.active().and_then(|st| st.interaction.as_ref())
+            && let Some(mut paint) = it.preview_paint.clone()
+        {
+            if let Some(before) = it.preview_inside_paint.as_ref().or(it.inside_paint.as_ref()) {
+                crate::session::take_changed_paints(&mut paint, before, &s.paint);
+            }
+            s.paint = paint;
+        }
+        let result = super::super::colormgmt::commit_new_art_colors(s);
+        s.active = active;
+        s.sync_front_profiles();
+        result?;
+    }
+    Ok(())
+}
+
+/// Finalize each surviving tab with the repeat, paints and placement state of a normal commit.
+fn finish_interactions(s: &mut Session, marked: bool, preview_uid: Option<u64>, preview: Option<&Value>) {
+    let empty = json!({});
+    for st in &mut s.docs {
+        if let Some(mut it) = st.interaction.take() {
+            let plane_placed = it.plane_placed;
+            if marked {
+                let preview = preview
+                    .filter(|_| preview_uid == Some(st.uid))
+                    .and_then(|step| Some((step.get("command")?.as_str()?, step.get("params").filter(|v| !v.is_null()).unwrap_or(&empty))));
+                st.record_preview_repeat(preview, !st.same_content(&it.doc), it.perspective_again.take());
+            }
+            if let Some((_, after)) = &mut it.color_mode_paints {
+                after.clone_from(&s.paint);
+                s.batch_paint_docs.push(st.uid);
+            }
+            st.keep_interaction(it);
+            crate::session::release_placed_plane(st, plane_placed);
+        }
+    }
 }
 
 /// Run the steps → their results. Each runs inside an interaction of the document active when it
@@ -292,24 +347,31 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
 /// `index` 0, the command's default. A Fit to Artwork Bounds step's journal entry records the
 /// `indices` or `index` it got.
 /// With `require_save_path`, a save step must write a file ([`save_without_file`]).
-/// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them. `inside` is the
-/// first step with separate-command paint handling, and the step before which the new-art paints go
-/// into the slot it gives.
+/// `grouped` gets each step's undo groups, as [`Session::batch_steps`] keeps them. The boundary
+/// controls separate-command paint handling and the preview's paint handoff.
 #[allow(clippy::too_many_arguments)]
 fn run_steps(
     s: &mut Session,
     label: &str,
     artboard: Option<u64>,
     require_save_path: bool,
-    inside: (Option<u64>, Option<u64>, &mut Option<PreviewState>),
+    boundary: PreviewBoundary<'_>,
     no_files: Option<(&Arc<crate::file_access::AutomationRoots>, u64)>,
     cmds: &mut [Value],
     grouped: &mut Vec<(Vec<u64>, Option<usize>)>,
+    shapes: &mut Vec<(u64, crate::NodeId)>,
 ) -> Result<Vec<Value>> {
-    let (inside, kept_paint_step, preview_state) = inside;
+    let PreviewBoundary { first_inside: inside, paint_step: kept_paint_step, state: preview_state, original_paint, direct: direct_preview } =
+        boundary;
     let mut results = Vec::with_capacity(cmds.len());
     for (index, c) in cmds.iter_mut().enumerate() {
         if kept_paint_step == Some(index as u64) {
+            let preview_paint = s.paint.clone();
+            if !direct_preview && let Some(it) = s.active_mut().and_then(|st| st.interaction.as_mut()).filter(|it| it.color_mode_paints.is_some()) {
+                it.preview_paint = Some(preview_paint);
+                it.inside_paint = Some(original_paint.clone());
+                s.paint.clone_from(original_paint);
+            }
             *preview_state = Some(PreviewState::capture(s));
         }
         let per_step = inside.is_some_and(|first| index as u64 >= first);
@@ -372,10 +434,13 @@ fn run_steps(
         let roots = no_files.filter(|(_, end)| (index as u64) < *end).map(|(roots, _)| roots);
         // The preview steps precede the integer inside index; with `inside: true`, step 0 is the preview.
         let batch_previewing = s.batch_previewing;
+        let batch_direct_preview = s.batch_direct_preview;
+        s.batch_direct_preview = direct_preview && index == 0;
         s.batch_previewing = kept_paint_step.is_some_and(|first| (index as u64) < first);
         // Restore the enclosing preview mode before a step's panic reaches command recovery.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::file_access::confine(roots, || s.execute_step(&id, &params))));
         s.batch_previewing = batch_previewing;
+        s.batch_direct_preview = batch_direct_preview;
         let result = result.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
         let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
         let (v, noted) = result.map_err(|e| step_error(&e.to_string()))?;
@@ -410,6 +475,12 @@ fn run_steps(
             && let Some(c) = c.as_object_mut()
         {
             c.insert("params".into(), noted);
+        }
+        let draws = crate::command_sets::DRAWS_SHAPE.contains(&id.as_str())
+            || (id == "perspective.draw"
+                && params.get("command").and_then(Value::as_str).is_some_and(|c| crate::command_sets::DRAWS_SHAPE.contains(&c)));
+        if draws && let Some(st) = s.active() {
+            shapes.extend(st.selection.objects.iter().map(|id| (st.uid, *id)));
         }
         results.push(v);
     }

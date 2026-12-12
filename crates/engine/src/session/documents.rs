@@ -168,6 +168,8 @@ impl Session {
             held_interaction: None,
             interactions_begun: 0,
             batch_previewing: false,
+            batch_direct_preview: false,
+            discard_grid_baseline: None,
             previewing: false,
             decoded_images: Default::default(),
             envelope_defaults: None,

@@ -87,9 +87,28 @@ impl Session {
     }
 
     /// Close the open undo groups: their edits stay one undo step or, `cancel`led (Escape), are
-    /// undone and dropped from the journal. A group begun with `edit.undoGroup.begin` ends too, so
-    /// documents opened after this open no undo group.
+    /// undone. Reverted journal entries are dropped unless replay needs their transcript to reproduce
+    /// retained session effects. A group begun with `edit.undoGroup.begin` ends too, so documents
+    /// opened after this open no undo group.
     pub fn end_undo_group(&mut self, cancel: bool) {
+        // Discarded commands can read edits this group will undo, for example Copy after a move.
+        // Keep the explicit Begin/End sequence and those producing edits so replay reads the same
+        // state before End cancels it. Live cancellation still restores the document and history.
+        let replay_cancel = cancel
+            && self.explicit_undo_group.is_some()
+            && (self
+                .docs
+                .iter()
+                .filter_map(|st| st.undo_group.as_ref())
+                .flat_map(|g| &g.journal)
+                .any(|(n, _)| self.journal.get(*n).is_some_and(|(id, p)| id == "command.batch" && p.get("discard") == Some(&Value::Bool(true))))
+                || self.held_interaction.as_ref().is_some_and(|held| held.interaction.inside_steps.is_some()));
+        if replay_cancel {
+            for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
+                g.journal.clear();
+                g.steps.clear();
+            }
+        }
         self.explicit_undo_group = None;
         self.close_undo_groups(cancel, None);
     }
@@ -182,6 +201,9 @@ impl Session {
         let gone: Vec<usize> = journal.into_iter().filter(|(_, index)| index.is_none()).map(|(n, _)| n).collect();
         self.journal.remove(&gone);
         let below = |n: usize| gone.partition_point(|&m| m < n);
+        if let Some(held) = &mut self.held_interaction {
+            held.journal_start -= below(held.journal_start);
+        }
         for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
             g.journal.retain(|(n, _)| gone.binary_search(n).is_err());
             for (n, _) in &mut g.journal {
@@ -333,6 +355,9 @@ impl Session {
             self.paint = scope.paint;
         }
         self.journal.truncate(scope.journal);
+        if let Some(held) = &mut self.held_interaction {
+            held.journal_start = held.journal_start.min(self.journal.len());
+        }
         // The next commands take the cut entries' numbers, so no open undo group keeps them.
         for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
             g.journal.retain(|&(n, _)| n < scope.journal);

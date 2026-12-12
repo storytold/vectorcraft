@@ -1057,6 +1057,8 @@ fn assert_grid_view_preview_adds_no_undo_step(batch: bool) {
     assert_ne!(moved, before, "batch {batch}: the artwork edit moves the square");
     let steps = s.doc().unwrap().history.undo.len();
     assert_eq!(steps, 1, "batch {batch}: the artwork edit records one undo step");
+    s.doc_mut().unwrap().mark_saved();
+    let saved = s.doc().unwrap().doc.clone();
     if batch {
         s.execute("command.batch", &json!({"inside": 1, "commands": [{"command": "perspective.grid.show", "params": {"visible": true}}]})).unwrap();
     } else {
@@ -1067,6 +1069,8 @@ fn assert_grid_view_preview_adds_no_undo_step(batch: bool) {
     assert_eq!(s.doc().unwrap().history.undo.len(), steps, "batch {batch}: keeping the preview adds no undo step");
     assert_eq!(s.doc().unwrap().doc.bounds_of(&[target], false), moved, "batch {batch}: keeping the preview preserves the moved square");
     assert!(grid_of(&s.doc().unwrap().doc).visible, "batch {batch}: keeping the preview shows the grid");
+    assert!(!s.doc().unwrap().is_dirty(), "batch {batch}: the view change keeps the document saved");
+    assert!(s.doc().unwrap().same_content(&saved), "batch {batch}: a background save still names the content");
     for undone in [false, true] {
         if undone {
             s.execute("edit.undo", &json!({})).unwrap();
@@ -3022,6 +3026,7 @@ fn a_batch_preview_with_a_selection_inside_replays_on_its_artboard() {
     s.preview("command.batch", &fit).unwrap();
     s.execute("select.set", &json!({"ids": drawn})).unwrap();
     s.commit_interaction().unwrap();
+    assert_eq!(boards(&s)[1], s.doc().unwrap().doc.bounds_of(&s.doc().unwrap().selection.objects, true).unwrap());
     assert_eq!((boards(&s)[0], boards(&s)[2]), (was[0], was[2]), "the batch fits the second artboard");
     let mut replayed = Session::new();
     replay_from(&s, 0, &mut replayed);
@@ -4099,4 +4104,373 @@ fn select_all_refuses_a_bad_editing_parameter() {
     assert_eq!(s.doc().unwrap().selection.objects, [target], "no text is being edited: the selection stays");
     s.execute("select.all", &json!({"editing": null})).unwrap();
     assert_eq!(s.doc().unwrap().selection.len(), 2);
+}
+
+/// Direct and batch color-mode previews hand the original paints to inside drawing commands.
+fn color_mode_preview_paint_handoff(batch: bool) {
+    for convert in [true, false] {
+        for cancel in [false, true] {
+            for fail in [false, true] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+                s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true})).unwrap();
+                let original = s.paint.clone();
+                s.begin_interaction("Color Mode").unwrap();
+                let mode = json!({"mode": "cmyk", "convert": convert});
+                if batch {
+                    s.preview("command.batch", &json!({"commands": [{"command": "file.documentColorMode", "params": mode}]})).unwrap();
+                } else {
+                    s.preview("file.documentColorMode", &mode).unwrap();
+                }
+                assert_eq!(s.paint.fill, original.fill, "inside drawing starts with the original fill");
+                if !convert {
+                    s.execute("paint.setFill", &json!({"color": "#3366cc", "keepModel": true})).unwrap();
+                }
+                s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 40, "height": 50})).unwrap();
+                if fail {
+                    assert!(s.execute("paint.setFill", &json!({"color": "invalid"})).is_err());
+                }
+                if cancel {
+                    s.cancel_interaction().unwrap();
+                } else {
+                    s.commit_interaction().unwrap();
+                }
+                let mut replayed = Session::new();
+                replay_from(&s, 0, &mut replayed);
+                assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "batch {batch}, cancel {cancel}, fail {fail}");
+                assert_eq!(replayed.paint.fill, s.paint.fill, "final fill: batch {batch}, cancel {cancel}");
+                if !cancel {
+                    s.execute("edit.undo", &json!({})).unwrap();
+                    replayed.execute("edit.undo", &json!({})).unwrap();
+                    assert_eq!(replayed.paint.fill, s.paint.fill, "Undo restores the same fill");
+                    s.execute("edit.redo", &json!({})).unwrap();
+                    replayed.execute("edit.redo", &json!({})).unwrap();
+                    assert_eq!(replayed.paint.fill, s.paint.fill, "Redo restores the same fill");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn review_direct_color_mode_preview_paint_handoff_replays() {
+    color_mode_preview_paint_handoff(false);
+}
+
+#[test]
+fn review_batch_color_mode_preview_paint_handoff_replays() {
+    color_mode_preview_paint_handoff(true);
+}
+
+/// Retained view writes target the original discard baseline even when Undo ended its interaction.
+#[test]
+fn review_discard_grid_view_survives_undo_and_failure_rolls_back() {
+    use crate::cmd::distortcmds::grid_of;
+    for undo in [false, true] {
+        for fail in [false, true] {
+            let (mut s, _, _) = two_squares(true);
+            s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+            let before = s.doc().unwrap().doc.clone();
+            let history = s.doc().unwrap().history.undo.len();
+            let mut commands = Vec::new();
+            if undo {
+                commands.push(json!({"command": "edit.undo"}));
+            }
+            commands.push(json!({"command": "perspective.grid.show", "params": {"visible": true}}));
+            commands.push(json!({"command": "perspective.plane.set", "params": {"plane": "ground"}}));
+            if fail {
+                commands.push(json!({"command": "unknown.review"}));
+            }
+            let result = s.execute("command.batch", &json!({"inside": 0, "discard": true, "commands": commands}));
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(s.doc().unwrap().history.undo.len(), history, "discard keeps the original history");
+            let grid = grid_of(&s.doc().unwrap().doc);
+            assert_eq!(grid.visible, !fail, "undo {undo}, fail {fail}");
+            assert_eq!(s.doc().unwrap().doc.layers, before.layers, "discard restores the original artwork");
+            if fail {
+                assert_eq!(s.doc().unwrap().doc, before, "a failed batch restores the whole document");
+            } else {
+                let mut replayed = Session::new();
+                replay_from(&s, 0, &mut replayed);
+                assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc);
+            }
+        }
+    }
+}
+
+/// Content that returns to its starting state adds no history, but a surviving edit does.
+#[test]
+fn review_marked_batch_content_equality_controls_history() {
+    for restore in [false, true] {
+        for fail in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            let layer = s.doc().unwrap().doc.layers[0].id;
+            let name = s.doc().unwrap().doc.layers[0].name.clone();
+            let history = s.doc().unwrap().history.undo.len();
+            let mut commands = vec![json!({"command": "layer.setProps", "params": {"id": layer.0, "name": "Renamed"}})];
+            if restore {
+                commands.push(json!({"command": "layer.setProps", "params": {"id": layer.0, "name": name}}));
+            }
+            if fail {
+                commands.push(json!({"command": "unknown.review"}));
+            }
+            let result = s.execute("command.batch", &json!({"inside": 0, "commands": commands}));
+            assert_eq!(result.is_err(), fail);
+            assert_eq!(s.doc().unwrap().history.undo.len(), history + usize::from(!restore && !fail));
+        }
+    }
+}
+
+/// Suppressing an equal-content commit keeps saved snapshots valid without hiding real edits.
+#[test]
+fn equal_content_interactions_preserve_saved_state() {
+    for batch in [false, true] {
+        for dirty in [false, true] {
+            for outcome in ["restore", "edit", "fail"] {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+                let layer = s.doc().unwrap().doc.layers[0].id;
+                s.doc_mut().unwrap().mark_saved();
+                let saved = s.doc().unwrap().doc.clone();
+                // A save or recovery copy may still hold the snapshot preceding a non-edit.
+                s.doc_mut().unwrap().change_unsaved(|d| *d = std::sync::Arc::new((**d).clone()));
+                if dirty {
+                    s.execute("layer.setProps", &json!({"id": layer.0, "name": "Earlier edit"})).unwrap();
+                }
+                let before = s.doc().unwrap().doc.clone();
+                let name = before.layers[0].name.clone();
+                let history = s.doc().unwrap().history.undo.len();
+                let mut commands = vec![json!({"command": "layer.setProps", "params": {"id": layer.0, "name": "Renamed"}})];
+                if outcome != "edit" {
+                    commands.push(json!({"command": "layer.setProps", "params": {"id": layer.0, "name": name}}));
+                }
+                if outcome == "fail" {
+                    commands.push(json!({"command": "unknown.review"}));
+                }
+                if batch {
+                    let result = s.execute("command.batch", &json!({"inside": 0, "commands": commands}));
+                    assert_eq!(result.is_err(), outcome == "fail");
+                } else {
+                    s.begin_interaction("Rename").unwrap();
+                    for step in commands {
+                        let result = s.execute(step["command"].as_str().unwrap(), &step["params"]);
+                        assert_eq!(result.is_err(), step["command"] == "unknown.review");
+                    }
+                    if outcome == "fail" {
+                        s.cancel_interaction().unwrap();
+                    } else {
+                        let revision = s.doc().unwrap().revision;
+                        s.commit_interaction().unwrap();
+                        if outcome == "restore" {
+                            assert_eq!(s.doc().unwrap().revision, revision, "no edit remains for the commit to record");
+                        }
+                    }
+                }
+                let st = s.doc().unwrap();
+                assert_eq!(st.is_dirty(), dirty || outcome == "edit", "batch {batch}, dirty {dirty}, {outcome}");
+                assert_eq!(st.same_content(&saved), !dirty && outcome != "edit");
+                assert_eq!(st.same_content(&before), outcome != "edit");
+                assert_eq!(st.history.undo.len(), history + usize::from(outcome == "edit"));
+                if outcome == "edit" {
+                    s.execute("edit.undo", &json!({})).unwrap();
+                    assert_eq!(s.doc().unwrap().is_dirty(), dirty);
+                    s.execute("edit.redo", &json!({})).unwrap();
+                    assert!(s.doc().unwrap().is_dirty());
+                }
+            }
+        }
+    }
+}
+
+/// A discarded preview's Copy reads the edits that an explicit undo-group cancel later restores.
+#[test]
+fn review_group_cancel_preserves_discarded_copy_and_its_producing_edits() {
+    for cancel_preview_first in [false, true] {
+        let (mut s, _, _) = two_squares(true);
+        s.execute("edit.undoGroup.begin", &json!({})).unwrap();
+        s.execute("object.move", &json!({"dx": 35, "dy": 10})).unwrap();
+        s.begin_interaction("Rotate").unwrap();
+        s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+        s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+        s.execute("edit.copy", &json!({})).unwrap();
+        if cancel_preview_first {
+            s.cancel_interaction().unwrap();
+            s.execute("object.move", &json!({"dx": 15, "dy": 0})).unwrap();
+        }
+        s.execute("edit.undoGroup.end", &json!({"cancel": true})).unwrap();
+        if !cancel_preview_first {
+            s.cancel_interaction().unwrap();
+        }
+        s.execute("edit.paste", &json!({})).unwrap();
+        let mut replayed = Session::new();
+        replay_from(&s, 0, &mut replayed);
+        assert_eq!(replayed.clipboard.nodes, s.clipboard.nodes, "Copy retains the geometry it read");
+        assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "preview canceled first {cancel_preview_first}");
+        assert_eq!(replayed.doc().unwrap().history.undo.len(), s.doc().unwrap().history.undo.len());
+    }
+}
+
+/// A discard commits the placement and repeat in other tabs while restoring its starting tab.
+#[test]
+fn review_discard_finalizes_retained_perspective_tabs() {
+    use crate::cmd::distortcmds::grid_of;
+    for later_hold in [false, true] {
+        let (mut s, target, _) = a_square_with_a_held_plane();
+        let b = s.doc().unwrap().uid;
+        let grid = grid_of(&s.doc().unwrap().doc);
+        let plane = vectorcraft_tools::distort::perspective::Plane::Ground;
+        let from = grid.to_page(plane, craft_geom::Point::new(2.0 * grid.cell, 2.0 * grid.cell)).unwrap();
+        let to = grid.to_page(plane, craft_geom::Point::new(3.0 * grid.cell, 2.0 * grid.cell)).unwrap();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let original = s.doc().unwrap().doc.clone();
+        let repeat = s.doc().unwrap().last_perspective.clone();
+        let mut commands = vec![
+            json!({"command": "document.activate", "params": {"index": 0}}),
+            json!({"command": "perspective.attach", "params": {"ids": [target.0], "plane": "ground"}}),
+            json!({"command": "perspective.move", "params": {"from": [from.x, from.y], "to": [to.x, to.y], "snap": false}}),
+        ];
+        if later_hold {
+            let grid = grid_of(&s.docs[0].doc);
+            let at = grid
+                .to_page(vectorcraft_tools::distort::perspective::Plane::Ground, craft_geom::Point::new(4.0 * grid.cell, 3.0 * grid.cell))
+                .unwrap();
+            commands.push(json!({"command": "perspective.plane.infer", "params": {"at": [at.x, at.y], "tolerance": 1}}));
+        }
+        s.execute("command.batch", &json!({"inside": 0, "discard": true, "commands": commands})).unwrap();
+        assert_eq!(s.docs[1].doc, original);
+        assert_eq!(s.docs[1].last_perspective, repeat);
+        let st = s.docs.iter().find(|st| st.uid == b).unwrap();
+        assert!(st.last_perspective.is_some(), "the surviving move supplies Transform Again");
+        assert_eq!(grid_of(&st.doc).inferred.is_some(), later_hold, "only the point the attachment used is released");
+    }
+}
+
+/// Redo restores the reconciled final paints of a tab whose edits survive a discard batch.
+#[test]
+fn review_discard_retained_tab_redo_and_shape_notification() {
+    for fail in [false, true] {
+        let mut s = Session::new();
+        for _ in 0..2 {
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        }
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        s.take_shape_drawn();
+        let mut commands = vec![
+            json!({"command": "document.activate", "params": {"index": 1}}),
+            json!({"command": "file.documentColorMode", "params": {"mode": "cmyk"}}),
+            json!({"command": "paint.setFill", "params": {"color": "#3366cc", "keepModel": true}}),
+            json!({"command": "shape.rectangle", "params": {"x": 10, "y": 20, "width": 30, "height": 40}}),
+        ];
+        if fail {
+            commands.push(json!({"command": "unknown.review"}));
+        }
+        let result = s.execute("command.batch", &json!({"inside": 0, "discard": true, "commands": commands}));
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(s.take_shape_drawn(), !fail, "only retained shapes notify the frontend");
+        if !fail {
+            let paint = s.paint.clone();
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(s.paint.fill, paint.fill, "Redo keeps the final RGB fill");
+            assert!(s.docs[0].history.undo.is_empty(), "the restored tab gets no history step");
+        }
+    }
+}
+
+/// An attachment surviving in another tab consumes its hold, without consuming a later hold.
+#[test]
+fn review_discard_attachment_releases_only_its_used_plane() {
+    use crate::cmd::distortcmds::grid_of;
+    for later_hold in [false, true] {
+        let (mut s, target, _) = a_square_with_a_held_plane();
+        let held = grid_of(&s.doc().unwrap().doc).inferred;
+        let grid = grid_of(&s.doc().unwrap().doc);
+        let at =
+            grid.to_page(vectorcraft_tools::distort::perspective::Plane::Ground, craft_geom::Point::new(4.0 * grid.cell, 3.0 * grid.cell)).unwrap();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let mut commands = vec![
+            json!({"command": "document.activate", "params": {"index": 0}}),
+            json!({"command": "perspective.attach", "params": {"ids": [target.0], "plane": "ground"}}),
+        ];
+        if later_hold {
+            commands.push(json!({"command": "perspective.plane.infer", "params": {"at": [at.x, at.y], "tolerance": 1}}));
+        }
+        s.execute("command.batch", &json!({"inside": 0, "discard": true, "commands": commands})).unwrap();
+        let after = grid_of(&s.docs[0].doc).inferred;
+        assert_eq!(after.is_some(), later_hold);
+        assert_ne!(after, held, "the used hold is released or replaced");
+    }
+}
+
+/// A failed direct preview step restores its conversion context before the next ordinary command.
+#[test]
+fn review_failed_preview_batch_restores_conversion_context() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true})).unwrap();
+    let before = s.paint.fill.clone();
+    assert!(
+        s.execute(
+            "command.batch",
+            &json!({"inside": true, "commands": [
+                {"command": "file.documentColorMode", "params": {"mode": "invalid"}}
+            ]})
+        )
+        .is_err()
+    );
+    assert_eq!(s.paint.fill, before, "the failed batch restores the starting paint");
+    s.execute("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    assert_ne!(s.paint.fill, before, "an ordinary conversion after the failure is immediate");
+}
+
+/// A nested scope cancellation keeps a held Copy before the outside Paste that consumes it.
+#[test]
+fn review_scope_truncation_keeps_copy_before_the_outside_paste() {
+    let (mut s, target, other) = two_squares(true);
+    let outer = s.begin_undo_scope().unwrap();
+    let nested = s.begin_undo_scope().unwrap();
+    // This producing edit is independent of the copied object; only journal ordering matters here.
+    s.execute("object.move", &json!({"ids": [other.0], "dx": 35, "dy": 10})).unwrap();
+    s.execute("select.set", &json!({"ids": [target.0]})).unwrap();
+    s.begin_interaction("Rotate").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let params = json!({});
+    s.outside_interaction("edit.pasteInPlace", &params, |s| {
+        s.end_undo_scope(nested, true);
+        s.execute("edit.pasteInPlace", &params)
+    })
+    .unwrap();
+    s.cancel_interaction().unwrap();
+    s.end_undo_scope(outer, false);
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    assert_eq!(replayed.doc().unwrap().doc, s.doc().unwrap().doc, "Paste reads the held Copy on replay");
+}
+
+/// An unchanged deferred conversion must not give replay an extra paint-restoring Undo step.
+#[test]
+fn review_unchanged_direct_conversion_keeps_live_undo_inheritance() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 30, "width": 40, "height": 50})).unwrap();
+    s.execute("paint.setFill", &json!({"none": true, "defaultsOnly": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "defaultsOnly": true})).unwrap();
+    s.begin_interaction("Color Mode").unwrap();
+    s.preview("file.documentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    s.commit_interaction().unwrap();
+    assert!(s.paint.fill.is_none() && s.paint.stroke.is_none(), "the deferred conversion leaves empty paints unchanged");
+    let mut replayed = Session::new();
+    replay_from(&s, 0, &mut replayed);
+    // Apply the same current inheritance preference before Undo in both sessions.
+    s.prefs.new_art_basic = false;
+    replayed.prefs.new_art_basic = false;
+    s.execute("edit.undo", &json!({})).unwrap();
+    replayed.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.paint.fill.is_none(), "live Undo inherits the restored selected artwork");
+    assert_eq!(replayed.paint.fill, s.paint.fill, "replay must inherit the same restored artwork");
 }

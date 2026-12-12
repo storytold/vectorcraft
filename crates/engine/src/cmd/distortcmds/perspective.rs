@@ -131,6 +131,43 @@ pub(crate) fn only_grid_view_changed(now: &Document, before: &Document) -> bool 
     rest == normalized_before
 }
 
+/// Apply the view fields targeted by `f` to an independent snapshot, keeping its grid definition.
+fn change_view_snapshot(was: &PerspectiveGrid, g: &PerspectiveGrid, snapshot: &mut Arc<Document>, f: &impl Fn(&mut PerspectiveGrid)) {
+    let b0 = grid_of(snapshot);
+    let mut b1 = b0.clone();
+    f(&mut b1);
+    let mut before = b0.clone();
+    if was.visible != g.visible || b1.visible != b0.visible {
+        before.visible = g.visible;
+    }
+    if was.plane != g.plane || b1.plane != b0.plane {
+        before.plane = g.plane;
+    }
+    if was.locked != g.locked || b1.locked != b0.locked {
+        before.locked = g.locked;
+    }
+    if was.lock_station != g.lock_station || b1.lock_station != b0.lock_station {
+        before.lock_station = g.lock_station;
+    }
+    if was.snap != g.snap || b1.snap != b0.snap {
+        before.snap = g.snap;
+    }
+    if was.rulers != g.rulers || b1.rulers != b0.rulers {
+        before.rulers = g.rulers;
+    }
+    let same_view = b1.visible == before.visible
+        && b1.plane == before.plane
+        && b1.locked == before.locked
+        && b1.lock_station == before.lock_station
+        && b1.snap == before.snap
+        && b1.rulers == before.rulers;
+    if (was.inferred != g.inferred || (same_view && b1.inferred != b0.inferred)) && (g.inferred.is_none() || same_grid_frame(&before, g)) {
+        before.inferred = g.inferred;
+    }
+    before.keep_positioning_valid();
+    store_grid(Arc::make_mut(snapshot), &before);
+}
+
 /// Change view state of the grid without an undo step. An outside command targets view fields it
 /// changes on either the shown grid or the snapshot, and copies their shown values to the snapshot
 /// while keeping its grid definition. A snapshot hold change targets the held point only when the
@@ -138,6 +175,7 @@ pub(crate) fn only_grid_view_changed(now: &Document, before: &Document) -> bool 
 /// matching frames, and the snapshot drops invalid holds. A preview changes only the shown document.
 pub(crate) fn silent(s: &mut Session, f: impl Fn(&mut PerspectiveGrid)) -> Result<PerspectiveGrid> {
     let keep_view = !s.previewing && !s.batch_previewing;
+    let mut baseline = s.discard_grid_baseline.take();
     let st = s.doc_mut()?;
     let shared = st.interaction.as_ref().is_some_and(|it| Arc::ptr_eq(&st.doc, &it.doc));
     let mut g = grid_of(&st.doc);
@@ -153,39 +191,7 @@ pub(crate) fn silent(s: &mut Session, f: impl Fn(&mut PerspectiveGrid)) -> Resul
         if keep_view && shared {
             it.doc = st.doc.clone();
         } else if keep_view {
-            let b0 = grid_of(&it.doc);
-            let mut b1 = b0.clone();
-            f(&mut b1);
-            let mut before = b0.clone();
-            if was.visible != g.visible || b1.visible != b0.visible {
-                before.visible = g.visible;
-            }
-            if was.plane != g.plane || b1.plane != b0.plane {
-                before.plane = g.plane;
-            }
-            if was.locked != g.locked || b1.locked != b0.locked {
-                before.locked = g.locked;
-            }
-            if was.lock_station != g.lock_station || b1.lock_station != b0.lock_station {
-                before.lock_station = g.lock_station;
-            }
-            if was.snap != g.snap || b1.snap != b0.snap {
-                before.snap = g.snap;
-            }
-            if was.rulers != g.rulers || b1.rulers != b0.rulers {
-                before.rulers = g.rulers;
-            }
-            let same_view = b1.visible == before.visible
-                && b1.plane == before.plane
-                && b1.locked == before.locked
-                && b1.lock_station == before.lock_station
-                && b1.snap == before.snap
-                && b1.rulers == before.rulers;
-            if (was.inferred != g.inferred || (same_view && b1.inferred != b0.inferred)) && (g.inferred.is_none() || same_grid_frame(&before, &g)) {
-                before.inferred = g.inferred;
-            }
-            before.keep_positioning_valid();
-            store_grid(Arc::make_mut(&mut it.doc), &before);
+            change_view_snapshot(&was, &g, &mut it.doc, &f);
         } else {
             if was.visible != g.visible {
                 it.grid_view.visible = Some(g.visible);
@@ -211,7 +217,14 @@ pub(crate) fn silent(s: &mut Session, f: impl Fn(&mut PerspectiveGrid)) -> Resul
         }
         it.revision = st.revision + 1;
     }
+    if keep_view
+        && let Some((uid, snapshot)) = &mut baseline
+        && *uid == st.uid
+    {
+        change_view_snapshot(&was, &g, snapshot, &f);
+    }
     st.revision += 1;
+    s.discard_grid_baseline = baseline;
     Ok(g)
 }
 

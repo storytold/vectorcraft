@@ -452,7 +452,7 @@ pub(crate) fn convert_mode(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     if convert {
-        if s.previewing && s.batch_stash.is_none() {
+        if (s.previewing && s.batch_stash.is_none()) || s.batch_direct_preview {
             if let Some(it) = &mut s.doc_mut()?.interaction {
                 it.deferred_color_mode = Some(DeferredColorMode { mode, intent, grays });
             }
@@ -488,7 +488,7 @@ pub(crate) fn convert_mode(s: &mut Session, p: &Value) -> Result<Value> {
             let keep_snapshot = s.doc()?.interaction.is_some();
             record_new_art_colors_with_snapshot(s, before, keep_snapshot)?;
         }
-    } else if s.batch_stash.is_some() || s.doc()?.undo_group.is_some() {
+    } else if (s.batch_stash.is_some() && !s.batch_direct_preview) || s.doc()?.undo_group.is_some() {
         let before = new_art_colors_before(s)?;
         record_new_art_colors(s, before)?;
     }
@@ -505,8 +505,7 @@ pub(crate) struct DeferredColorMode {
 
 /// Complete the deferred new-art conversion before the interaction becomes an Undo step.
 pub(crate) fn commit_new_art_colors(s: &mut Session) -> Result<()> {
-    let pending =
-        s.doc()?.interaction.as_ref().filter(|it| it.preview.is_some() && it.color_mode_paints.is_none()).and_then(|it| it.deferred_color_mode);
+    let pending = s.doc()?.interaction.as_ref().filter(|it| it.color_mode_paints.is_none()).and_then(|it| it.deferred_color_mode);
     if let Some(DeferredColorMode { mode, intent, grays }) = pending {
         let before = new_art_colors_before(s)?;
         convert_new_art_colors(s, mode, intent, grays)?;

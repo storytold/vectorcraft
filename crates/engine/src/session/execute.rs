@@ -465,7 +465,14 @@ impl Session {
                 steps.iter().any(|step| step.get("command").and_then(Value::as_str).is_some_and(|c| draws(c, step.get("params"))))
             })
         };
-        if !self.replaying && !self.script_in_run && (draws(id, Some(params)) || (id == "command.batch" && in_batch())) {
+        if draws(id, Some(params)) || (id == "command.batch" && in_batch()) {
+            self.note_drawn_shape();
+        }
+    }
+
+    /// Report retained drawing through the same notification channel as a single drawing command.
+    pub(crate) fn note_drawn_shape(&mut self) {
+        if !self.replaying && !self.script_in_run {
             self.shape_drawn = true;
         }
     }
@@ -480,7 +487,8 @@ impl Session {
 
     /// The journal from entry `start` on, as an action records it: without the params that only
     /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now.
-    /// Discarded batches leave no document change and are omitted.
+    /// Discarded batches are omitted because flattened playback cannot preserve their semantics.
+    /// A frontend recording these entries must report that they could not be recorded.
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
         self.journal
             .since(start)
