@@ -318,6 +318,45 @@ impl ImageBlob {
         plates > 0
     }
 
+    /// Process and spot plate counts, inspected without decoding samples. Invalid marked
+    /// metadata, duplicate names, incompatible grids and excessive directories reject the set.
+    pub fn separated_plate_counts(&self) -> Option<(usize, usize)> {
+        let (_, mut d) = crate::cmyk::tiff(&self.bytes)?;
+        let (w, h) = d.dimensions().ok()?;
+        let mut names = std::collections::HashSet::new();
+        let (mut process, mut spots, mut directories) = (0, 0, 1);
+        while d.more_images() {
+            directories += 1;
+            if directories > MAX_DIRECTORIES {
+                return None;
+            }
+            d.next_image().ok()?;
+            if d.find_tag(tiff::tags::Tag::ImageDescription).ok()?.is_none() {
+                continue;
+            }
+            let text = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok()?;
+            if !text.starts_with(MARK) {
+                continue;
+            }
+            let (name, cmyk) = parse_description(&text)?;
+            if name.is_empty()
+                || !cmyk.iter().all(|v| (0.0..=1.0).contains(v))
+                || !names.insert(name.clone())
+                || d.dimensions().ok()? != (w, h)
+                || !matches!(d.colortype().ok()?, tiff::ColorType::Gray(8))
+                || !Separated::fits(w, h, names.len())
+            {
+                return None;
+            }
+            if PROCESS_PLATES.contains(&name.as_str()) {
+                process += 1;
+            } else {
+                spots += 1;
+            }
+        }
+        (!names.is_empty()).then_some((process, spots))
+    }
+
     /// The plate files of their own a separated image was read from, as they were then; none for
     /// other images. Reads only the TIFF's first directory.
     pub fn plate_files(&self) -> Vec<PlateFile> {
@@ -554,6 +593,7 @@ mod tests {
         assert!(replacement.is_separated());
         assert!(old.upgrade().is_some(), "LAST owns the warmed planes before replacement");
         assert!(replacement.separated().is_none(), "a named plate must be Gray8");
+        assert!(replacement.separated_plate_counts().is_none());
         assert!(old.upgrade().is_none(), "the failed replacement released LAST's old reference");
     }
 
@@ -590,6 +630,8 @@ mod tests {
         assert!(over.separated().is_none(), "not cut short to the first {MAX_PLATES}");
         assert!(!over.is_separated() && over.spot_plates().is_empty(), "the CMYK image of its composite only");
         assert!(tiff(MAX_PLATES).is_separated());
+        assert_eq!(tiff(MAX_PLATES).separated_plate_counts(), Some((0, MAX_PLATES)));
+        assert!(over.separated_plate_counts().is_none());
     }
 
     #[test]
@@ -610,8 +652,10 @@ mod tests {
         };
         let most = tiff(MAX_PLATES - 1);
         assert!(most.is_separated() && most.separated().is_some());
+        assert_eq!(most.separated_plate_counts(), Some((0, 1)));
         let over = tiff(MAX_PLATES);
         assert!(!over.is_separated() && over.separated().is_none() && over.spot_plates().is_empty());
+        assert!(over.separated_plate_counts().is_none());
         assert!(read_plates(&over.bytes, false).is_none(), "read_plates stops at the limit too");
     }
 
@@ -626,17 +670,22 @@ mod tests {
     fn marked_metadata_is_all_or_nothing_and_unmarked_directories_are_skipped() {
         use tiff::encoder::{TiffEncoder, colortype};
         use tiff::tags::Tag;
-        for kind in ["valid", "unmarked", "missing", "bad amount", "bad name", "unreadable"] {
+        for kind in ["valid", "unmarked", "missing", "bad amount", "bad name", "unreadable", "duplicate", "wrong grid", "empty name", "out of range"]
+        {
             let mut out = Cursor::new(Vec::new());
             let mut enc = TiffEncoder::new(&mut out).unwrap();
             enc.write_image::<colortype::CMYK8>(1, 1, &[0, 255, 255, 255]).unwrap();
             let mut black = enc.new_image::<colortype::Gray8>(1, 1).unwrap();
             black.encoder().write_tag(Tag::ImageDescription, description(&plate("Black", [0.0; 4], &[255])).as_str()).unwrap();
             black.write_data(&[0]).unwrap();
-            let mut next = enc.new_image::<colortype::Gray8>(1, 1).unwrap();
+            let width = if kind == "wrong grid" { 2 } else { 1 };
+            let mut next = enc.new_image::<colortype::Gray8>(width, 1).unwrap();
             let valid = description(&plate("Spot", [0.0, 1.0, 1.0, 0.0], &[255]));
             match kind {
-                "valid" => next.encoder().write_tag(Tag::ImageDescription, valid.as_str()).unwrap(),
+                "valid" | "wrong grid" => next.encoder().write_tag(Tag::ImageDescription, valid.as_str()).unwrap(),
+                "duplicate" => next.encoder().write_tag(Tag::ImageDescription, description(&plate("Black", [0.0; 4], &[255])).as_str()).unwrap(),
+                "empty name" => next.encoder().write_tag(Tag::ImageDescription, format!("{MARK}0 1 1 0 ").as_str()).unwrap(),
+                "out of range" => next.encoder().write_tag(Tag::ImageDescription, valid.replacen("0 1", "0 2", 1).as_str()).unwrap(),
                 "unmarked" => next.encoder().write_tag(Tag::ImageDescription, "Thumbnail").unwrap(),
                 "missing" => {}
                 "bad amount" => next.encoder().write_tag(Tag::ImageDescription, valid.replacen("0 1", "0 x", 1).as_str()).unwrap(),
@@ -644,7 +693,7 @@ mod tests {
                 "unreadable" => next.encoder().write_tag(Tag::ImageDescription, 12u32).unwrap(),
                 _ => panic!("unknown fixture {kind}"),
             }
-            next.write_data(&[0]).unwrap();
+            next.write_data(&vec![0; width as usize]).unwrap();
             let blob = ImageBlob::new("image/tiff", out.into_inner());
             assert!(blob.is_separated());
             let count = blob.separated().map(|s| s.plates.len());
@@ -653,6 +702,15 @@ mod tests {
                 match kind {
                     "valid" => Some(2),
                     "unmarked" | "missing" => Some(1),
+                    _ => None,
+                },
+                "{kind}"
+            );
+            assert_eq!(
+                blob.separated_plate_counts(),
+                match kind {
+                    "valid" => Some((1, 1)),
+                    "unmarked" | "missing" => Some((1, 0)),
                     _ => None,
                 },
                 "{kind}"

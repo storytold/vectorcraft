@@ -300,8 +300,19 @@ impl<'a> Separator<'a> {
     /// The document as plate `plate`: art, symbols, pattern tiles and images in the grey of the
     /// ink's coverage. Overprinting fills and strokes darken, so where they have none of this
     /// ink the plate below shows through instead of being knocked out.
-    pub fn plate(&self, plate: &str) -> Result<Document, cancel::Cancelled> {
+    pub fn plate(&self, plate: &str) -> Document {
+        self.plate_inner(plate, false)
+    }
+
+    /// Print planning stops between native plane reads and returns no partial document.
+    pub fn plate_cancellable(&self, plate: &str) -> Result<Document, cancel::Cancelled> {
         cancel::check()?;
+        let document = self.plate_inner(plate, true);
+        cancel::check()?;
+        Ok(document)
+    }
+
+    fn plate_inner(&self, plate: &str, cancellable: bool) -> Document {
         let mut d = self.doc.clone();
         let discard_white = DiscardWhite::printing(&d, |n| !self.converts(n));
         let mut colorized = BTreeSet::new();
@@ -334,7 +345,16 @@ impl<'a> Separator<'a> {
             None => p.cmyk,
         };
         for blob in d.images.values_mut() {
-            if let Some(s) = blob.separated_cancellable()? {
+            let separated = if cancellable {
+                match blob.separated_cancellable() {
+                    Ok(planes) => planes,
+                    // The wrapper checks cancellation and discards this unfinished document.
+                    Err(_) => return d,
+                }
+            } else {
+                blob.separated()
+            };
+            if let Some(s) = separated {
                 if let Some(gray) = s.plate_png(plate, &own, &equivalent) {
                     *blob = gray;
                 }
@@ -352,8 +372,7 @@ impl<'a> Separator<'a> {
         d.images.extend(kept);
         // Every colour is a grey now: nothing to separate on the way out.
         d.color_mode = ColorMode::Rgb;
-        cancel::check()?;
-        Ok(d)
+        d
     }
 }
 

@@ -649,7 +649,7 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
     let sep = Separator::new(&job.doc, set, opts.postscript);
     let plates: Vec<Document> = (0..job.plates.len())
         .filter_map(|p| job.ink(Some(p)))
-        .map(|i| sep.plate(&i.name))
+        .map(|i| sep.plate_cancellable(&i.name))
         .collect::<Result<_, _>>()
         .map_err(|_| PdfError::Cancelled)?;
     let marks = crate::printer_marks(&set.marks);

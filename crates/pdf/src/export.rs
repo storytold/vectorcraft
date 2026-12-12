@@ -58,6 +58,7 @@ pub(crate) struct Exporter<'a> {
     symbols: SymbolBoxes<'a>,
     warnings: Vec<String>,
     images: HashMap<String, Option<Image>>,
+    inline_images: HashMap<usize, std::sync::Weak<Vec<u8>>>,
     separated_images: images::SeparatedCache,
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,

@@ -542,6 +542,18 @@ fn native_separated_print_plans_stop_when_plate_decoding_is_canceled() {
 }
 
 #[test]
+fn a_plate_preview_remains_available_inside_a_canceled_scope() {
+    let d = native_separated_doc();
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let preview = vectorcraft_doc::cancel::scope(&token, None, || crate::plate_document(&d, &Default::default(), "SpotRed"));
+    assert_eq!(preview.color_mode, ColorMode::Rgb);
+    let (width, height, rgba) = preview.images["img"].rgba().unwrap();
+    assert_eq!((width, height), (4, 1));
+    assert_eq!(rgba.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).collect::<Vec<_>>(), [255, 255, 0, 0]);
+}
+
+#[test]
 fn native_separated_nested_intertwine_keeps_the_warp_blend_decision() {
     for blend in [BlendMode::Normal, BlendMode::Multiply] {
         let mut d = native_separated_doc();
@@ -638,23 +650,31 @@ fn native_separated_export_reports_only_page_progress_and_still_cancels() {
 
 #[test]
 fn raster_walker_resets_explicit_soft_masks_and_inherits_only_missing_keys() {
-    let resources = b"<< /XObject << /Im 5 0 R >> /ExtGState << /Lum << /SMask << /S /Luminosity /G 6 0 R >> >> /None << /SMask /None >> /Alpha << /SMask << /S /Alpha /G 6 0 R >> >> /Keep << /ca 1 >> >> >>";
+    let resources = b"<< /XObject << /Im 5 0 R >> /ExtGState << /Lum << /SMask << /S /Luminosity /G 6 0 R >> >> /None << /SMask /None >> /Alpha << /SMask << /S /Alpha /G 6 0 R >> >> /HalfAlpha << /SMask << /S /Alpha /G 7 0 R >> >> /UnknownAlpha << /SMask << /S /Alpha /G 8 0 R >> >> /Keep << /ca 1 >> >> >>";
     let objects = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         [b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources ".as_slice(), resources, b" >>"].concat(),
-        stream("", b"/Lum gs /Im Do /Keep gs /Im Do q /None gs /Im Do Q /Im Do /Alpha gs /Im Do"),
+        stream("", b"/Lum gs /Im Do /Keep gs /Im Do q /None gs /Im Do Q /Im Do /Alpha gs /Im Do /HalfAlpha gs /Im Do /UnknownAlpha gs /Im Do"),
         stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[0]),
-        stream("/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Resources << >>", b"1 g 0 0 1 1 re f"),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>", b"1 g 0 0 100 100 re f"),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>",
+            b"/Half gs 1 g 0 0 100 100 re f",
+        ),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Im 5 0 R >> >>", b"/Im Do"),
     ];
     let (draws, masks) = drawn_rasters(&pdf_of(&objects));
-    assert_eq!(masks, 1);
-    assert_eq!(draws.len(), 5);
+    assert_eq!(masks, 4);
+    assert_eq!(draws.len(), 7);
     assert!(draws[0].mask.is_some());
     assert_eq!(draws[1].mask, draws[0].mask);
     assert_eq!(draws[2].mask, None);
     assert_eq!(draws[3].mask, draws[0].mask);
-    assert_eq!(draws[4].mask, None);
+    assert!(matches!(draws[0].mask, Some((_, _, MaskKind::Luminosity))));
+    assert!(matches!(draws[4].mask, Some((_, _, MaskKind::Alpha { opaque_page: true }))));
+    assert!(matches!(draws[5].mask, Some((_, _, MaskKind::Alpha { opaque_page: false }))));
+    assert!(matches!(draws[6].mask, Some((_, _, MaskKind::Alpha { opaque_page: false }))));
 }
 
 fn mask_native_separated(d: &mut Document, id: vectorcraft_doc::NodeId) {
@@ -694,7 +714,7 @@ fn a_native_separated_image_exports_its_independent_ink_samples() {
         assert!(!base.overprint && spot.overprint && spot.depth > base.depth, "only the spot draws through an overprint form");
         assert_eq!(masks, usize::from(masked));
         if masked {
-            let Some((1, mask_depth)) = base.mask else { panic!("process base should be under the outer mask") };
+            let Some((1, mask_depth, MaskKind::Luminosity)) = base.mask else { panic!("process base should be under the outer mask") };
             assert!(mask_depth < base.depth && spot.mask == base.mask, "one masked form contains both draws");
         } else {
             assert_eq!((base.mask, spot.mask), (None, None));
@@ -765,8 +785,16 @@ fn native_separated_composite_fallback_keeps_its_grid_mask_on_the_drawn_image() 
             assert_eq!(composite.alpha.as_deref(), Some(GRID_ALPHA.as_slice()), "{case}");
             assert_eq!(composite.multiply, matches!(case, "blend" | "warp blend"), "{case}");
             assert!(!composite.overprint, "{case}");
+            if matches!(case, "blend" | "warp blend") {
+                assert!(
+                    matches!(composite.mask, Some((_, _, MaskKind::Alpha { opaque_page: true }))),
+                    "{case}: the page wrapper must cover the page at full opacity"
+                );
+            } else {
+                assert_eq!(composite.mask, None, "{case}: no outer mask");
+            }
         }
-        assert_eq!(masks, 0, "{case}: the composite uses the embedded mask");
+        assert_eq!(masks, usize::from(matches!(case, "blend" | "warp blend")), "{case}: only the pass-through page wrapper adds an alpha mask");
     }
 }
 
@@ -806,6 +834,12 @@ fn a_native_separated_image_exports_all_sixty_four_spot_planes() {
     assert!(out.warnings.iter().any(|w| w.contains("cannot retain their ink amounts")), "{:?}", out.warnings);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskKind {
+    Luminosity,
+    Alpha { opaque_page: bool },
+}
+
 #[derive(Debug)]
 struct DrawnRaster {
     space: String,
@@ -814,8 +848,73 @@ struct DrawnRaster {
     alpha: Option<Vec<u8>>,
     overprint: bool,
     multiply: bool,
-    mask: Option<(usize, usize)>,
+    mask: Option<(usize, usize, MaskKind)>,
     depth: usize,
+}
+
+/// Recognize a single opaque rectangle covering the page. Unsupported mask art is not
+/// accepted as the constant alpha mask used for pass-through page blending.
+fn opaque_page_mask(source: &Stream<'_>, parent: &Resources<'_>, page: Rect) -> bool {
+    let Ok(data) = source.decoded() else { return false };
+    let dict = source.dict();
+    let Some(bounds) = dict.get::<craft::pdf::syntax::object::Rect>(b"BBox") else { return false };
+    if dict.contains_key(b"Matrix") || bounds.x0 > page.x0 || bounds.y0 > page.y0 || bounds.x1 < page.x1 || bounds.y1 < page.y1 {
+        return false;
+    }
+    let resources = Resources::for_form(dict.get::<Dict<'_>>(b"Resources"), parent.clone());
+    let mut xf = Affine::IDENTITY;
+    let mut opacity = 1.0f32;
+    let mut saved = Vec::new();
+    let mut points = Vec::new();
+    let (mut closed, mut filled) = (false, false);
+    let mut ops = TypedIter::new(&data);
+    while let Some(op) = ops.next() {
+        match op {
+            TypedInstruction::SaveState(_) => saved.push((xf, opacity)),
+            TypedInstruction::RestoreState(_) => {
+                let Some(state) = saved.pop() else { return false };
+                (xf, opacity) = state;
+            }
+            TypedInstruction::Transform(m) => xf *= Affine::new([m.0, m.1, m.2, m.3, m.4, m.5].map(|n| f64::from(n.as_f32()))),
+            TypedInstruction::SetGraphicsState(gs) => {
+                let Some(state) = resources.get_ext_g_state(gs.0) else { return false };
+                if state.contains_key(b"SMask") {
+                    return false;
+                }
+                opacity = state.get::<f32>(b"ca").unwrap_or(opacity);
+            }
+            TypedInstruction::MoveTo(p) if points.is_empty() => points.push(xf * Point::new(f64::from(p.0.as_f32()), f64::from(p.1.as_f32()))),
+            TypedInstruction::LineTo(p) => points.push(xf * Point::new(f64::from(p.0.as_f32()), f64::from(p.1.as_f32()))),
+            TypedInstruction::RectPath(r) if points.is_empty() => {
+                let [x, y, w, h] = [r.0, r.1, r.2, r.3].map(|n| f64::from(n.as_f32()));
+                points.extend([(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(x, y)| xf * Point::new(x, y)));
+                closed = true;
+            }
+            TypedInstruction::ClosePath(_) => closed = true,
+            TypedInstruction::FillPathNonZero(_) => {
+                if filled || !closed || points.len() != 4 || (opacity - 1.0).abs() > 1e-6 {
+                    return false;
+                }
+                let bounds = points.iter().fold(Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), |r, p| {
+                    Rect::new(r.x0.min(p.x), r.y0.min(p.y), r.x1.max(p.x), r.y1.max(p.y))
+                });
+                let corners = [(bounds.x0, bounds.y0), (bounds.x1, bounds.y0), (bounds.x1, bounds.y1), (bounds.x0, bounds.y1)];
+                if !corners.iter().all(|&(x, y)| points.iter().any(|p| p.distance_squared(Point::new(x, y)) < 1e-6))
+                    || !points.iter().zip(points.iter().cycle().skip(1)).take(4).all(|(a, b)| (a.x - b.x).abs() < 1e-6 || (a.y - b.y).abs() < 1e-6)
+                    || bounds.x0 > page.x0
+                    || bounds.y0 > page.y0
+                    || bounds.x1 < page.x1
+                    || bounds.y1 < page.y1
+                {
+                    return false;
+                }
+                filled = true;
+            }
+            TypedInstruction::NonStrokeColorDeviceRgb(_) | TypedInstruction::NonStrokeColorDeviceGray(_) => {}
+            _ => return false,
+        }
+    }
+    filled && saved.is_empty()
 }
 
 /// Follow the page's draws through forms and their active states. Mask source streams are
@@ -826,7 +925,8 @@ fn drawn_rasters(bytes: &[u8]) -> (Vec<DrawnRaster>, usize) {
         op: bool,
         stroke_op: bool,
         multiply: bool,
-        mask: Option<(usize, usize)>,
+        mask: Option<(usize, usize, MaskKind)>,
+        page: Rect,
     }
     fn walk(mut ops: TypedIter<'_>, resources: &Resources<'_>, mut state: State, depth: usize, draws: &mut Vec<DrawnRaster>, masks: &mut usize) {
         assert!(depth < 32);
@@ -851,11 +951,16 @@ fn drawn_rasters(bytes: &[u8]) -> (Vec<DrawnRaster>, usize) {
                         state.mask = None;
                     }
                     if let Some(mask) = dict.get::<Dict<'_>>(b"SMask")
-                        && mask.get::<Name<'_>>(b"S").is_some_and(|s| s.as_ref() == b"Luminosity")
+                        && let Some(kind) = mask.get::<Name<'_>>(b"S")
                     {
                         *masks += 1;
-                        assert!(mask.get::<Stream<'_>>(b"G").is_some());
-                        state.mask = Some((*masks, depth));
+                        let source = mask.get::<Stream<'_>>(b"G").expect("a mask source form");
+                        let kind = match kind.as_ref() {
+                            b"Luminosity" => MaskKind::Luminosity,
+                            b"Alpha" => MaskKind::Alpha { opaque_page: opaque_page_mask(&source, resources, state.page) },
+                            other => panic!("unknown mask subtype: {other:?}"),
+                        };
+                        state.mask = Some((*masks, depth, kind));
                     }
                 }
                 TypedInstruction::XObject(op) => {
@@ -903,7 +1008,9 @@ fn drawn_rasters(bytes: &[u8]) -> (Vec<DrawnRaster>, usize) {
     let page = &pdf.pages()[0];
     let mut draws = Vec::new();
     let mut masks = 0;
-    walk(page.typed_operations(), page.resources(), State::default(), 0, &mut draws, &mut masks);
+    let area = page.media_box();
+    let state = State { page: Rect::new(area.x0, area.y0, area.x1, area.y1), ..Default::default() };
+    walk(page.typed_operations(), page.resources(), state, 0, &mut draws, &mut masks);
     (draws, masks)
 }
 
