@@ -821,7 +821,7 @@ Artboard Options also refuses to save a draft after its opening color context ch
 the previous mode selected, and
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does.
-While the picker is open, it adds no dimming of its own over the canvas of the current window, so the live preview shows the picked color. Another open dialog, such as New Swatch, can still dim the canvas with its own scrim.
+An open dialog does not dim the window behind it, so the picker's live preview shows the picked color on the canvas.
 The wheel scrolls and zooms the view, and a middle-button drag or a drag with Space held pans it; other presses on the
 canvas do not reach the tools or sample a color.
 `ui.colorPanel {"recentColors": false}` unchecks the panel menu's Show Recent Colors, which hides the Color panel's
@@ -8485,10 +8485,10 @@ become the `weights` field, which moves the rows' current colors and previews th
 beside the link button runs `swatch.newGroup` right away, as its own undo step: Save All Colors saves the new colors
 of the rows that are not excluded, hold current colors or were added on the Edit tab, and still have one, in row order, and Save Prominent Colors saves the bar's colors in the bar's order.
 
-While the Recolor Artwork dialog is open, the canvas of the window it opened in is not dimmed, so the preview shows the
-art's true colors; the wheel scrolls and zooms the view. While the Color Theme Picker is on, its clicks and
-Shift-drags on the art reach the canvas; other presses on the canvas stay blocked. A Color Picker opened from a row
-leaves the canvas undimmed too.
+While the Recolor Artwork dialog is open, the window behind it is not dimmed, so the preview shows the art's true
+colors; the wheel scrolls and zooms the view. While the Color Theme Picker is on, its clicks and Shift-drags on the art
+reach the canvas; other presses on the canvas stay blocked. A Color Picker opened from a row does not dim the window
+either.
 
 The Recolor Artwork dialog lists the document's color groups on its right, or under the tabs in a window too narrow
 for both ([Advanced recolor options overview](https://helpx.adobe.com/illustrator/desktop/manage-colors/learn-color-basics/edit-colors-dialog-overview.html)).

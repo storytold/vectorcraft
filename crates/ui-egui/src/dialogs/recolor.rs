@@ -144,7 +144,7 @@ use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{FormDialog, ResetFooter, ResetPick};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
-use craft::ui::runtime::overlay::{Backdrop, CloseReason};
+use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::sections::{FooterAction, FooterBar};
 use craft::ui::table::Table;
@@ -2031,8 +2031,8 @@ pub(crate) struct RecolorDialog {
     picked_row: Option<Value>,
     /// The Color Theme Picker's canvas tool, which the canvas runs while the picker is on.
     theme_tool: edit_tab::ThemePickTool,
-    /// The canvas of the window the dialog opened in, which its modal layer leaves undimmed so the preview shows
-    /// the true colors.
+    /// The canvas of the window the dialog opened in, where the dialog previews: the wheel still moves its view under
+    /// the modal layer.
     canvas: Option<egui::Id>,
 }
 
@@ -2129,18 +2129,13 @@ impl RecolorDialog {
         if art {
             form = form.preview(Some(Bind::bound(&mut preview)));
         }
-        // The dialog opened over this one dims the window around the canvas; a scrim of this one under it would dim
-        // the canvas again.
-        if covered {
-            form = form.shaped(|dialog| dialog.backdrop(Backdrop::None));
-        }
         let mut running = false;
         let out = form.show(ui, |ui, cx, d| {
             // A measuring run closes nothing: the real run of the same pass makes the close.
             if finish && !measuring {
                 cx.request_close_as(CloseReason::Activated);
             }
-            // The canvas stays undimmed under the modal layer, and the wheel and a middle drag still scroll it.
+            // The wheel and a middle drag still scroll the canvas under the modal layer.
             if let Some(canvas) = canvas {
                 cx.keep_view_open(canvas);
                 // The Color Theme Picker's clicks and Shift-drags on the art reach its canvas tool.
