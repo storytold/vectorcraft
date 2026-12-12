@@ -21,6 +21,22 @@ fn lightness(c: &Color) -> f32 {
     }
 }
 
+/// Whether a solid tile's mapped color depends on the stroke key. Endpoint tints and
+/// shades, and hue shifts of neutral colors, can be independent of that key.
+pub(crate) fn uses_stroke(c: &Color, mode: Colorization) -> bool {
+    let light = lightness(c);
+    match mode {
+        Colorization::None => true, // Calligraphic and bristle pieces already use the stroke paint.
+        Colorization::Tints => light < 1.0,
+        Colorization::TintsAndShades => light > 0.0 && light < 1.0,
+        Colorization::HueShift { key } => {
+            let near_key = c.to_rgb().iter().zip(key.to_rgb()).map(|(a, b)| (a - b).abs()).sum::<f32>() < 0.02;
+            let [_, saturation, value] = c.to_hsb();
+            near_key || (saturation > 0.0 && value > 0.0)
+        }
+    }
+}
+
 fn map_color(c: &Color, mode: Colorization, key: &Color) -> Color {
     let light = lightness(c);
     // A process or gray stroke color's tints and shades stay in its model.
