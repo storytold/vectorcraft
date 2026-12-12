@@ -624,12 +624,11 @@ mod tests {
         panel.advance(craft::ui::contract::tooltip::DELAY);
         panel.frame();
         panel.frame();
-        let shown = panel.painted(&name);
-        let clips = panel.painted_clips(&name);
+        let shown = panel.painted_runs(&name);
         assert_eq!(shown.len(), before + 1, "a rest on the cut CMYK menu shows {name:?} whole: {shown:?}");
         assert!(
-            shown.iter().zip(&clips).any(|(rect, clip)| clip.contains_rect(*rect) && !at.contains_rect(*rect)),
-            "the whole name is visible outside the menu: {shown:?} {clips:?} {at:?}"
+            shown.iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect) && !at.contains_rect(*rect)),
+            "the whole name is visible outside the menu: {shown:?} {at:?}"
         );
         panel.frame_with(vec![egui::Event::PointerMoved(egui::pos2(239.0, 599.0))]);
         panel.advance(craft::ui::contract::tooltip::DELAY);
