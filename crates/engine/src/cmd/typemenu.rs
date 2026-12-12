@@ -2,6 +2,7 @@
 //! Options, Dynamic Text, Fill with Placeholder Text, Insert Special/Whitespace/Break characters)
 //! and the text commands of the Edit menu (Find and Replace, Find Next, Paste without Formatting).
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 
 use craft_geom::{Affine, Rect, shapes};
@@ -9,6 +10,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun};
 
 use super::object::choice;
+use super::textedit::CharChange;
 use super::threads::ThreadIndex;
 use super::typecmd::{area_text, block_gaps, needed_room, refresh_bounds};
 use super::{
@@ -113,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Insert Character",
             ["Type"],
             None,
-            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph",
+            "{char: \"bullet\"|\"copyright\"|\"ellipsis\"|\"paragraph\"|\"registered\"|\"section\"|\"trademark\"|\"emDash\"|\"enDash\"|\"discretionaryHyphen\"|\"nonBreakingHyphen\"|\"doubleLeftQuote\"|\"doubleRightQuote\"|\"singleLeftQuote\"|\"singleRightQuote\"|\"emSpace\"|\"enSpace\"|\"hairSpace\"|\"sixthSpace\"|\"thinSpace\"|\"nonBreakingSpace\"|\"figureSpace\"|\"punctuationSpace\"|\"thirdSpace\"|\"quarterSpace\"|\"tab\"|\"forcedLineBreak\"|\"paragraphReturn\" | text: string | code: Windows Alt+0 code (0–255 in Windows-1252, a Unicode code point above: 176 → °, 151 → —) | unicode: hex code point (\"00B0\" or \"U+00B0\"), font?: font family of the inserted text (default: the font of the text it goes into; without `style`, its closest style to that text's), style?: font style of the inserted text, ids?|id?: object ids (default: the selection)} insert at the Type tool's caret, replacing its selection, while it edits text and no ids are given; otherwise append to the selected text objects. The inserted text takes the size, color and other formatting of the text it goes into, whatever `font` is. forcedLineBreak is U+2028, a new line in the same paragraph; paragraphReturn is a line feed, which starts a new paragraph → {ids, warning?: text (the font or style isn't available: the inserted text is drawn in the fallback font or the family's closest style)}",
             has_selection,
             insert_char
         ),
@@ -1607,8 +1609,9 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None, None, Some(u)) => unicode_char(u).ok_or_else(|| bad(C, format!("`{u}` is no Unicode character")))?.to_string(),
         (None, None, None, None) => return Err(bad(C, "give `char`, `text`, `code` or `unicode`")),
     };
+    let font = insert_font(s, p, C)?;
     if named_ids(p)?.is_none()
-        && let Some(r) = insert_at_type_caret(s, &text)?
+        && let Some(r) = insert_at_type_caret(s, &text, font.as_ref())?
     {
         return Ok(r);
     }
@@ -1623,30 +1626,70 @@ fn insert_char(s: &mut Session, p: &Value) -> Result<Value> {
     if text.is_empty() && ids.iter().all(ends_with_text) {
         return Ok(ids_json(&ids));
     }
+    let mut fonts = BTreeSet::new();
     s.edit("Typing", |d, _| {
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
-            match t.runs.last_mut() {
-                Some(r) if r.inline.is_none() => r.text.push_str(&text),
-                // After an inline graphic: a run of its own, in its style.
-                Some(r) => {
-                    let style = r.style.clone();
-                    t.runs.push(TextRun::new(text.clone(), style));
+            let own = t.runs.last().map_or_else(CharStyle::default, |r| r.style.clone());
+            if let Some(font) = &font {
+                let run = TextRun::new(text.clone(), in_font(font, own));
+                fonts.extend(super::fonts::run_fonts(&run));
+                t.runs.push(run);
+                vectorcraft_text::edit::normalize(&mut t.runs);
+            } else {
+                match t.runs.last_mut() {
+                    Some(r) if r.inline.is_none() => r.text.push_str(&text),
+                    // After an inline graphic: a run of its own, in its style.
+                    _ => t.runs.push(TextRun::new(text.clone(), own)),
                 }
-                None => t.runs.push(TextRun { text: text.clone(), style: CharStyle::default(), inline: None }),
             }
             refresh_bounds(t);
         }
         Ok(())
     })?;
-    Ok(ids_json(&ids))
+    Ok(inserted(&ids, fonts))
 }
 
-/// `type.insert` while the Type tool edits text: `text` replaces the tool's selection (inserts at
-/// its caret) as one undo step, and the caret goes after it. `None` when no text is being edited.
-fn insert_at_type_caret(s: &mut Session, text: &str) -> Result<Option<Value>> {
+/// The font change of `type.insert {font?, style?}`; `None` without either.
+fn insert_font(s: &Session, p: &Value, c: &str) -> Result<Option<CharChange>> {
+    let change = CharChange::parse(&json!({"font": p.get("font"), "style": p.get("style")}), c, &s.doc()?.doc.setup)?;
+    Ok((!change.is_empty()).then_some(change))
+}
+
+/// `st` in the font of `change` ([`vectorcraft_text::edit::with_insert_font`]).
+fn in_font(change: &CharChange, st: CharStyle) -> CharStyle {
+    let mut fitted = st.clone();
+    change.apply(&mut fitted);
+    vectorcraft_text::edit::with_insert_font(st, fitted.font_family, fitted.font_style)
+}
+
+/// What `type.insert` returns: the objects it changed, and a warning when a font of `fonts`, which
+/// it set the text in, isn't available.
+fn inserted(ids: &[NodeId], fonts: BTreeSet<super::fonts::UsedFont>) -> Value {
+    let mut out = ids_json(ids);
+    if let Some(w) = super::fonts::set_font_warning(fonts) {
+        out["warning"] = json!(w);
+    }
+    out
+}
+
+/// `type.insert` while the Type tool edits text: `text` (in `font`, when given) replaces the
+/// tool's selection (inserts at its caret) as one undo step, and the caret goes after it. `None`
+/// when no text is being edited.
+fn insert_at_type_caret(s: &mut Session, text: &str, font: Option<&CharChange>) -> Result<Option<Value>> {
     let tool = s.tool_options();
     let Some(id) = tool.get("editing").and_then(Value::as_u64).map(NodeId) else { return Ok(None) };
+    if !matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+        return Ok(None);
+    }
+    // A typing session ends first: the insertion is a step of its own. Typing that Real-time
+    // Drawing off left unapplied is applied first, and the caret is read in the typed text.
+    let story_selected = tool.get("story").and_then(Value::as_array).is_some_and(|story| !story.is_empty());
+    let inserts = !text.is_empty() || tool.get("start") != tool.get("end") || story_selected;
+    if inserts && tool.get("typing").and_then(Value::as_bool) == Some(true) {
+        s.set_tool_option("commitTyping", &Value::Bool(true));
+        super::settle_interaction(s)?;
+    }
     let d = &s.doc()?.doc;
     let Some(NodeKind::Text(t)) = d.node(id).map(|n| &n.kind) else { return Ok(None) };
     let len = vectorcraft_text::edit::runs_len(&t.runs);
@@ -1665,19 +1708,16 @@ fn insert_at_type_caret(s: &mut Session, text: &str) -> Result<Option<Value>> {
     if text.is_empty() && a == b && clear.is_empty() {
         return Ok(Some(ids_json(&[id])));
     }
-    // A typing session ends first: the insertion is a step of its own.
-    if tool.get("typing").and_then(Value::as_bool) == Some(true) {
-        s.set_tool_option("commitTyping", &Value::Bool(true));
-        s.commit_interaction()?;
-    }
+    let run = font.filter(|_| !text.is_empty()).map(|font| TextRun::new(text, in_font(font, vectorcraft_text::edit::insertion_style(&t.runs, a, b))));
     // The frame's place in the story once the edit has cleared the frames in `clear`.
     let start: usize =
         super::panelcmds::story_frames(s, id).iter().take_while(|(f, _)| *f != id).filter(|(f, _)| !clear.contains(&f.0)).map(|(_, n)| n).sum();
-    let r = super::textedit::edit_range(s, &json!({"id": id.0, "start": a, "end": b, "insert": text, "clear": clear}))?;
+    let runs = run.as_ref().map(|run| [run]);
+    let r = super::textedit::edit_range(s, &json!({"id": id.0, "start": a, "end": b, "insert": text, "runs": runs, "clear": clear}))?;
     let caret = r.get("caret").and_then(Value::as_u64).map_or(a + text.len(), |c| c as usize);
     // Threaded text re-flows in the edit: the caret goes to the frame its place moved to.
     super::panelcmds::select_story_range(s, id, start + caret, start + caret)?;
-    Ok(Some(ids_json(&[id])))
+    Ok(Some(inserted(&[id], run.iter().flat_map(super::fonts::run_fonts).collect())))
 }
 
 // ---------- Find and Replace ----------

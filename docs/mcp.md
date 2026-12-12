@@ -1314,7 +1314,11 @@ own, `type.createOutlines` on labels and `object.path.outlineStroke` on the grap
 plot. Outlined labels are no longer type: moving one of them on its own, like moving a swatch, an axis or a tick mark on
 its own, can move or scale the plot at the next redraw. When all of a graph's art other than type has been deleted, or
 the art measured has no width or no height, a redraw leaves the plot where it is and does not follow a move or scale of
-the graph. A graph opened from a `.ai` file
+the graph. A rotated graph stays rotated when it is drawn again: the graph saves the angle of the axes its art is drawn
+along as `angle` (left out when it is 0), which turns when the graph is rotated, and not when only its bounding box is
+turned or reset. Its plot, `placed` and `placedArt` are measured along those axes, and a scale along them scales the
+plot along them. A graph opened from a `.ai` file, or saved without `angle`, is drawn square to the page. A graph opened
+from a `.ai` file
 saves `placedArt` too. A graph saved without `placedArt`, or with a `placedArt` that has no width or height, is
 measured on `placed`. `placed` includes the labels, so in such a graph moving an outermost label on its own can move or
 scale the plot at the next redraw.
@@ -1448,7 +1452,13 @@ fill or stroke row's, the object's and those of its groups and layer, innermost 
 the art below it inside the object, groups and layer around it, the object's rows below its row included, or with
 the background when `against` or `opacity` is given;
 inside an object, group or layer that isolates its blending, the modes blend only with the art it holds);
-`opacity` (0 to 100) replaces that opacity. A given `color` is drawn in Normal mode, at `opacity` or fully opaque.
+`opacity` (0 to 100) replaces that opacity. The live color adjustments (Effect › Color Adjustments and the Color
+Effects) of the fill or stroke row, the object, and its groups and layer recolor the color first, innermost first, as
+the canvas draws it, using each paint's own swatch link. A symbol stain replaces a solid paint with an unlinked
+color. `fix` answers a color that meets the level once the adjustments recolor it. With nothing selected, the
+proxy shows the paint new art takes, and the color is drawn as a new path drawn now would draw it: with new art's
+appearance (its row's opacity, blend mode and adjustments), opacity and blend mode, inside the group or layer it would
+go into. A given `color` is drawn in Normal mode, at `opacity` or fully opaque, without adjustments.
 While the active tool paints with the proxy's color (the Live Paint Bucket, the Shape Builder's fill), that color is
 drawn the same way, and the selected objects' opacities and blend modes do not apply.
 `against` takes a color, or `"below"` (the default, also for `null`): the color VectorCraft draws at the center of the
@@ -1456,8 +1466,8 @@ selection's bounds with the selected objects hidden, as the canvas shows it (loc
 images included; template layers and guides left out, as exports leave them out; the artboard's white where nothing
 is drawn); a picked object of a dynamic symbol instance hides only itself, and the color is read at its own center.
 These are errors: `"below"` with nothing selected; a "?" proxy (hidden objects count there, as in the Color panel);
-selected objects that draw one color with different blend modes, or at different opacities without `opacity` (with
-`"below"`, also in different groups or layers that are translucent, have a blend mode or isolate their blending, or
+selected objects that draw one color with different blend modes or live color adjustments, or at different opacities
+without `opacity` (with `"below"`, also in different groups or layers that are translucent, have a blend mode or isolate their blending, or
 with a translucent or blending row over different shown rows below it, or over a shown row that blends in objects
 that differ in isolating their blending), where hidden objects do not count, and the
 error names `opacity` when giving it settles the difference; a proxy of None, a pattern or a hidden row without `color`; and without `color`, a
@@ -1499,7 +1509,13 @@ a script does the same with those commands.
 SVG Options: `export` to SVG takes them in `options`, flat or as `{"svg": {…}}`: `styling` (`presentation`,
 `style`, `entities`, `css`), `outlineText`, `images` (`embed`, or `link`: embedded images are written next to the
 SVG, or returned as `linked`), `objectIds` (`layerNames`, `minimal`, `unique`), `decimals` (1–7), `minify`,
-`responsive`, `units` (`px`, `pt`, `mm`, `cm` or `in`: overrides the document unit for `width` and `height`; omit to retain the document unit, where a document in points writes bare numbers unless it was opened from an SVG whose root `width` is in `pt` (native saves keep this; with Preserve Editing, a point-sized root also sets this default, and a responsive root retains the stored default); explicit null is rejected; `px` means bare numbers, the `viewBox` stays in points; ignored with `responsive`), `useArtboards`, `range: "all"` (one SVG per artboard, listed in `files`, each holding only the art over its artboard), `preserveEditing` (the SVG
+`responsive`, `units` (`document`, `px`, `pt`, `mm`, `cm` or `in`: overrides the document unit for `width` and
+`height`; `document` follows the document unit, where a document in points writes bare numbers unless it was opened
+from an SVG whose root `width` is in `pt` (native saves keep this; with Preserve Editing, a point-sized root
+also sets this default, and a responsive root retains the stored default); omission follows the document
+for exports and uses the save default for saves, explicit null is rejected; `px` means bare numbers, the `viewBox` stays in points; ignored
+with `responsive`), `useArtboards`, `range: "all"` (one SVG per artboard, listed in `files`, each holding only the
+art over its artboard), `preserveEditing` (the SVG
 reopens as the full document), `metadata` and `fewerTspans` (one `<tspan>` per line of type). Unknown keys inside `svg` are rejected; `run_command document.formats`
 lists every option with its default. If `decimals` would round a positive dimension to zero, root `width`/`height` values in unitless or px form and `viewBox` sizes use enough digits to stay positive, with scientific notation when more than 14 decimal places are needed. `encoding` is `utf8`, `utf16` (big-endian after a byte order mark) or `latin1`
 (ISO 8859-1, other characters as `&#x…;` references); `document.serialize` still answers `text`, plus `dataBase64`
@@ -2370,7 +2386,14 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   drag between documents, and offers only Preserve Numbers for a model that can't convert. A question about both
   models has a choice for each, each starting on its model's policy. When the profiles a paste brings or the swatch
   conflicts it raises change while the paste question or Swatch Conflict is open, OK asks again about them. New from
-  Template and File › Revert follow the policies without asking.
+  Template and File › Revert follow the policies without asking. Pasted, dropped or placed into a document in CMYK
+  mode (the paste commands, `edit.dropSelection`, a library graphic through `library.use` and a vector file embedded
+  through `file.place`), RGB colors become CMYK through that document's color settings, as Document Color Mode
+  converts them: fills, strokes, gradient stops and the swatches, symbols, patterns, styles and brushes they bring, a
+  tint of a global swatch at its tint. This step follows the profile step, so it also applies after Preserve Numbers
+  and when a profile is not available. Gray, Lab and spot colors defined in Lab keep their models, and
+  `clipboard.conflicts` compares the converted swatches. Objects pasted back into the document they were copied from
+  keep RGB colors in RGB, and a linked placed document or page keeps its file's colors.
 
 Not remembered: the document, anything else. Nothing is read or written when
 `VECTORCRAFT_NO_PREFS` is set, and a server confined with `--automation-read-root` or
@@ -6344,6 +6367,21 @@ the transformed objects. Locked or hidden guides do not
 transform, nor do guides when `ids` is given or `objects` is false. `object.rotate` with `absolute` and only ruler
 guides selected is an error, as guides have no bounding box angle.
 
+A guide path made this way gets its bounding box turned by the transform as any object's box is, starting from 0°
+for the guide as it stood. After a rotation the box lies along the line at the angle turned, so the Rotate field
+shows that angle and `object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the
+box angle, unchanged. `guideBox: false` on the transform leaves the path's box square to the page instead, and
+Transform Again repeats the value. `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
+`object.transform`, `object.setBounds`, and `object.transformAgain` when it repeats a transform kept as a matrix, note the
+`guideBox` value used in their journal entries, whatever is selected. A saved step without `guideBox`, recorded
+before guide paths' boxes turned, leaves the box square to the page, so a later absolute rotation in the same
+recording turns as it did when recorded.
+
+With only ruler guides selected, the Transform panel and the Properties panel's Transform section show a Rotate
+field at 0°. A committed angle turns the selected guides by that angle about the center of their lines, as
+`object.rotate` does, in one undo step; a whole turn changes nothing, and while another edit is in progress the
+status bar shows "Finish the active edit first." instead.
+
 The Selection, Direct Selection and Group Selection tools pick a guide within the selection tolerance, over the art
 (an anchor on it comes first with Direct Selection), and drag the selected guides: `mods.alt` copies them,
 `mods.shift` snaps the dragged guide to the ruler's ticks, and otherwise it snaps to whole pixels, the grid or, with
@@ -9736,6 +9774,24 @@ value are within the limit, giving a new id to a tag whose id is missing, out of
 {"name":"run_command","arguments":{"command":"path.setFillRule","params":{"rule":"evenOdd"}}}
 {"name":"invoke_menu","arguments":{"command":"ui.attributesPanelOptions","params":{"count":20}}}
 ```
+
+## SVG import sizing
+
+`document.open` accepts `svgSizing: "legacy"` or `"standard"` for SVG and SVGZ.
+The File Handling preference `svgImportStandardSizing` supplies the omitted choice and defaults to false.
+New from Template also uses this preference for SVG and SVGZ templates.
+Standard uses 96 CSS pixels per inch. Pixel and unitless artwork opens at 75% of its Legacy size
+when neither root dimension is physical. A physical root dimension uses CSS-pixel sizing in both modes.
+Native editing data restores its saved document size.
+
+Save, Save As, and Save a Copy retain physical dimensions for plain Standard imports when Preserve Editing
+is enabled. SVGs reopened from editing data retain physical root sizing separately from native ruler units.
+Bare roots keep their document units unless output units are selected or Preserve Editing is disabled.
+Explicit output units and Responsive override the defaults. Use `units: "document"` to select the document's
+unit values instead of the physical save default. Pixel rulers write bare dimensions; point rulers write
+`pt` when the document retains point-sized SVG provenance, otherwise bare dimensions.
+
+For SVG saves, Show Code and Show in Browser use the output units resolved by the save command.
 
 ## SVG interactivity
 
@@ -13450,6 +13506,11 @@ Starting or queuing a canvas worker paste sets
 the status bar to "Pasting…". Finishing an earlier paste can clear that message while a later paste remains queued
 or running. If an offer queued for a system read changes outside VectorCraft's reads, the status bar asks you to paste again. This
 includes changes caused by another app requesting a delayed format.
+A decoded bitmap waits while a dialog is open or a
+drag is held, and the status bar shows "Pasting when the dialog closes or the drag ends…". A press the canvas
+gave a tool whose release never arrived (no gesture on the canvas and no pointer button down) is dropped after the
+canvas's next pass, so the paste goes in. `file.cancelPlace` drops every queued paste with no undo step; a paste that
+asks its own Swatch Conflict or Paste Profile Mismatch question waits for that answer.
 `edit.paste*` over MCP and scripts reads the bitmap at once.
 When another app's copy is on the clipboard but can't be read (a bitmap over the size limit or one that can't be
 decoded, an app that never sends its data, a clipboard reader still busy with an earlier paste's read), Paste inserts
@@ -14727,7 +14788,10 @@ table) used instead of the reduction's own, at most `colors` entries with the tr
 lacks is not made again. Its colors in `transparent` all become the transparent entry and take one of the `colors`
 slots together (with transparent pixels they share those pixels' slot; when no pixel is transparent and no pixel takes
 one of them, that slot goes to its next color), and the preview's `mappedToTransparent` lists each of them a pixel
-took; its other colors fill the remaining slots, its shifted colors first, then its locked ones, then the rest in order. The dialog's Delete Color sets it to the table's colors on the first deletion. Both lists hold
+took; its other colors fill the remaining slots, its shifted colors first, then its locked ones, then the rest in order.
+With `dither` on, a pixel whose nearest table color (measured without dither) is one in `transparent` becomes
+transparent without taking or passing on dither error, so the opaque pixels around it keep the colors they would have
+without it. This applies to a fixed palette and to the reduction's own table. The dialog's Delete Color sets it to the table's colors on the first deletion. Both lists hold
 at most 256 colors, and `#rrggbbaa` is refused. A `reduction` change without `colorTable` in the same params clears
 both lists. JPEG and PNG-24 have no color table and do not read them. Presets and `webExport.settings` keep them. In
 the dialog a click selects one color, Shift-click selects the colors between it and the last one clicked, and
@@ -15267,9 +15331,13 @@ and, with copies per sheet, each copy's artboard on the page (`copies`), plus `t
 sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
 prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
 `{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
-its raster effects are rendered. In the app, `file.print` with no params opens the Print
-dialog, and with params it prints through the system (`printer`: a name from `print.printers`, default the system's
-default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
+its raster effects are rendered. With `spoolerCopies`, for a PDF that goes to a print queue, the PDF holds one copy and
+the reply adds the `copies` and `collate` the queue is to make, while `pages` still counts every copy; it is an error
+with a `path` or PostScript. On macOS and Linux, the desktop app prints to an installed printer this way: the print
+queue receives one copy with the number of copies, so the printer counts them. A saved file, a `directPdf` job and
+the browser's print dialog get every copy in the PDF. On Windows, the desktop app puts every copy in the PDF and the print queue receives one copy.
+In the app, `file.print` with no params opens the Print dialog, and with params it prints through the system
+(`printer`: a name from `print.printers`, default the system's default printer) or, with `toFile`, a `path` or no printing available, saves the PDF. `paper` names the printer
 driver's keyword for the paper (`Letter`, `CR80`, `iso_a4_210x297mm`), which the job asks the print queue for as its
 `media` on macOS and Linux. `paper` is an error on Windows, with file output, with `directPdf`, or when the value is
 not such a keyword. The Print dialog sends the keyword of the Size chosen when the printer's driver lists that paper. A printer whose PPD is not on this machine (a driverless or
@@ -15871,10 +15939,11 @@ on again.
 
 ## Insert Special, Whitespace and Break Characters
 
-`type.insert {char?, text?, code?, unicode?, ids?|id?}` inserts one character (`char` names it, `code` and `unicode` give
+`type.insert {char?, text?, code?, unicode?, font?, style?, ids?|id?}` inserts one character (`char` names it, `code` and `unicode` give
 its code) or the string `text`. While the Type tool edits text and neither `ids` nor `id` is given, it replaces the
 tool's selection, or inserts at its caret, and the caret goes after the insertion; otherwise it appends to the end of each
 selected text object. Each call is one undo step; an empty `text` at the Type tool's caret changes nothing and records no undo step.
+The inserted text takes the formatting of the text it goes into; `font` and `style` set its font family and style alone.
 `char: "forcedLineBreak"` (Type › Insert Break Character › Forced Line Break) inserts U+2028, which starts a new line in
 the same paragraph, as Shift+Enter does; `char: "paragraphReturn"` inserts a line feed, which starts a new paragraph. A
 `text` that holds U+2028 inserts the same break.
