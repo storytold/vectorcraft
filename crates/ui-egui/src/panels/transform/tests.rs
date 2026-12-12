@@ -263,12 +263,12 @@ fn star_corner_app() -> VectorcraftApp {
     app
 }
 
-/// A Corner select in a column of number fields is one number cell wide, as the Corner Radius field of its column
-/// is: a live rectangle's linked Corner and a live polygon's Corner, in the Transform panel and the Properties panel's
-/// Transform section, and the Corner of a path's Direct-Selected corners in the Properties panel. Each still opens,
-/// and Enter sets the kind highlighted in its list on the corner it reads.
+/// A Corner select in a column of number fields is at least as wide as the Corner Radius field of its column: a live
+/// rectangle's linked Corner and a live polygon's Corner, in the Transform panel and the Properties panel's Transform
+/// section, and the Corner of a path's Direct-Selected corners in the Properties panel. Each still opens, and Enter
+/// sets the kind highlighted in its list on the corner it reads.
 #[test]
-fn corner_selects_are_as_wide_as_the_corner_radius_field() {
+fn corner_selects_are_at_least_as_wide_as_the_corner_radius_field() {
     use craft::ui::contract::Role;
     use craft_geom::shapes::CornerKind;
     use egui::{Key, Modifiers};
@@ -290,7 +290,7 @@ fn corner_selects_are_as_wide_as_the_corner_radius_field() {
         let select = p.rect_role("Corner", Role::COMBO_BOX);
         let field = p.rect_role("Corner Radius", Role::SPIN_BUTTON);
         assert!(
-            (select.width() - field.width()).abs() < 0.5,
+            select.width() >= field.width() - 0.5,
             "{case}: the Corner select is {} wide, the Corner Radius field {}",
             select.width(),
             field.width()
@@ -304,6 +304,54 @@ fn corner_selects_are_as_wide_as_the_corner_radius_field() {
         assert_eq!(kind(&p), CornerKind::ALL[1], "{case}: Enter sets the highlighted kind");
         assert_eq!(undo_depth(&p.app()), undo + 1, "{case}: the kind is one undo step");
     }
+}
+
+/// Each Corner select paints the name of every corner kind whole, in English and in German: a live rectangle's linked
+/// Corner and a live polygon's Corner, in the Transform panel and the Properties panel's Transform section, and the
+/// Corner of a path's Direct-Selected corners in the Properties panel.
+#[test]
+fn corner_selects_paint_every_kind_whole() {
+    use crate::i18n::LangExt as _;
+    use craft::ui::contract::Role;
+    use craft_geom::shapes::CornerKind;
+    use egui::{Key, Modifiers};
+    use vectorcraft_doc::LiveCorners;
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    /// A case's name, the app it starts from, the panel it draws and the corner whose kind it reads.
+    type Case = (&'static str, fn() -> VectorcraftApp, Draw, usize);
+    let transform = show as Draw;
+    let properties = crate::panels::properties::transform_section as Draw;
+    let cases: [Case; 5] = [
+        ("Transform panel, linked rectangle", linked_rectangle_app, transform, 0),
+        ("Properties panel, linked rectangle", linked_rectangle_app, properties, 0),
+        ("Transform panel, polygon", || polygon_app(6), transform, 0),
+        ("Properties panel, polygon", || polygon_app(6), properties, 0),
+        ("Properties panel, Direct-Selected corner", star_corner_app, crate::panels::properties::show, 2),
+    ];
+    let mut cut = Vec::new();
+    for code in ["en", "de"] {
+        let Some(lang) = crate::i18n::Lang::from_code(code) else { panic!("no {code} catalog") };
+        crate::i18n::set_current(lang);
+        let name = crate::i18n::t("Corner");
+        for (case, app, draw, corner) in cases {
+            let mut p = Panel::new(app(), draw);
+            let kind = |p: &Panel| LiveCorners::of(&first_selected(&p.app()).unwrap()).unwrap().kind(corner);
+            for (at, want) in CornerKind::ALL.iter().enumerate() {
+                if at > 0 {
+                    p.click_role(name, Role::COMBO_BOX);
+                    p.key(Key::ArrowDown, Modifiers::NONE);
+                    p.key(Key::Enter, Modifiers::NONE);
+                }
+                assert_eq!(kind(&p), *want, "{case}, {code}");
+                let label = crate::i18n::t(crate::dialogs::corners::kind_label(*want));
+                if p.elided(label) {
+                    cut.push(format!("{case}, {code}: {label:?} in a select {} wide", p.rect_role(name, Role::COMBO_BOX).width()));
+                }
+            }
+        }
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    assert!(cut.is_empty(), "cut short: {cut:#?}");
 }
 
 /// A corner kind set with no live rectangle selected leaves the selected polygon, the document and
@@ -1762,4 +1810,27 @@ fn length_fields_show_the_document_units_decimals() {
     app.run("tool.select", json!({"tool": "artboard"})).unwrap();
     let p = panel(app);
     assert_eq!(p.value("Width"), Some("105.8333 mm".to_owned()), "the Artboard tool's fields");
+}
+
+/// #11696: in a document measured in pixels, a W or H typed with a fraction of a pixel sizes a rectangle exactly, in the
+/// panel and the Control bar, with View › Snap to Pixel off and on: Snap to Pixel moves only what the pointer draws or
+/// drags.
+#[test]
+fn a_typed_fraction_of_a_pixel_sizes_a_rectangle_with_snap_to_pixel_off_or_on() {
+    for snap in [false, true] {
+        for in_bar in [false, true] {
+            let mut app = new_app();
+            app.run("document.setUnits", json!({"units": "Pixels"})).unwrap();
+            app.ui.view.snap_to_pixel = snap;
+            app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 10, "height": 10})).unwrap();
+            let mut p = if in_bar { Panel::new(app, bar) } else { panel(app) };
+            p.room(egui::vec2(1600.0, 400.0));
+            p.type_into("Width", "0.5");
+            p.type_into("Height", "0.6 px");
+            let size = p.app().selection_box().unwrap().rect.size();
+            let at = format!("Snap to Pixel {snap}, Control bar {in_bar}");
+            assert!((size.width - 0.5).abs() < 1e-9 && (size.height - 0.6).abs() < 1e-9, "{at}: {size:?}");
+            assert_eq!((p.value("Width"), p.value("Height")), (Some("0.5 px".to_owned()), Some("0.6 px".to_owned())), "{at}");
+        }
+    }
 }
