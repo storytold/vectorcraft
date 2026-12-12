@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.100"
 
 [workspace.dependencies]
+craft-gpu-device = { git = "https://github.com/storytold/craft-libs", rev = "6eb5aad6c738b32cec51b7442c4ed77cb46049c1", default-features = false, features = ["serde"] }
 craft-cms = { git = "https://github.com/storytold/craft-libs", rev = "6eb5aad6c738b32cec51b7442c4ed77cb46049c1" }
 craft-pdf = { git = "https://github.com/storytold/craft-libs", rev = "6eb5aad6c738b32cec51b7442c4ed77cb46049c1", default-features = false, features = ["interpret", "write"] }
 craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "6eb5aad6c738b32cec51b7442c4ed77cb46049c1" }

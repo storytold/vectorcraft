@@ -20,6 +20,7 @@ bundled-fonts = ["vectorcraft-engine/bundled-fonts"]
 interface-fonts = []
 
 [dependencies]
+craft-gpu-device = { workspace = true }
 craft = { workspace = true, features = [
     "ui",
     "automation",
@@ -107,6 +108,8 @@ web-time = "1"
 rustix = { workspace = true, features = ["std", "process"] }
 
 [dev-dependencies]
+# Synthetic adapter choices use the same wgpu data types as the shared selector.
+wgpu = { version = "30", default-features = false }
 # DWG files for the DXF Import Options tests, written from DXF by craft-dwg.
 craft-dwg = { workspace = true }
 # The path operation errors the untranslated-message report lists.

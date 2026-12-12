@@ -14,7 +14,7 @@ fn is_bad_params(r: Result<Value>) -> bool {
 /// Folder preferences, which a preferences file leaves out.
 const FOLDERS: [&str; 6] = ["fontsFolder", "pluginsFolder", "scratchPrimary", "scratchSecondary", "recoveryFolder", "templatesFolder"];
 
-/// A preferences file holding `prefs`, as `prefs.export` writes one.
+/// A version-1 preferences file holding `prefs`, retained as a backward-compatibility fixture.
 fn file(prefs: Value) -> String {
     json!({"format": PREFS_FORMAT, "version": 1, "prefs": prefs}).to_string()
 }
@@ -51,7 +51,7 @@ fn exported_preferences_import_unchanged() {
     assert!(!r["data"].as_str().unwrap().contains("/scratch/here"), "a scratch disk folder is not written");
     let text = r["data"].as_str().unwrap().to_string();
     let written: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!((written["format"].as_str(), written["version"].as_u64()), (Some(PREFS_FORMAT), Some(1)));
+    assert_eq!((written["format"].as_str(), written["version"].as_u64()), (Some(PREFS_FORMAT), Some(2)));
     let prefs = written["prefs"].as_object().unwrap();
     assert_eq!(r["count"], json!(prefs.len()));
     assert_eq!(prefs.len(), PREF_SPECS.len() - FOLDERS.len() + PREF_GROUPS.len());
@@ -118,7 +118,7 @@ fn a_bad_preferences_file_is_refused_and_nothing_changes() {
         (json!({"data": "{\"format\": \"vcprintpresets\", \"version\": 1, \"prefs\": {}}"}), "(format `vcprintpresets`)"),
         (json!({"data": "{\"format\": \"vectorcraft-preferences\", \"prefs\": {\"uiAccent\": \"blue\"}}"}), "no `version`"),
         (json!({"data": "{\"format\": \"vectorcraft-preferences\", \"version\": 0, \"prefs\": {\"uiAccent\": \"blue\"}}"}), "no `version`"),
-        (json!({"data": file(json!({"uiAccent": "blue"})).replace("\"version\":1", "\"version\":2")}), "newer version of VectorCraft (version 2)"),
+        (json!({"data": file(json!({"uiAccent": "blue"})).replace("\"version\":1", "\"version\":3")}), "newer version of VectorCraft (version 3)"),
         (json!({"data": "{\"format\": \"vectorcraft-preferences\", \"version\": 1}"}), "no `prefs`"),
         (json!({"data": file(json!({}))}), "holds no preferences"),
         (json!({"data": file(json!({"uiAccent": "blue", "noSuchPreference": 1}))}), "unknown preference `noSuchPreference`"),

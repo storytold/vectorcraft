@@ -24,6 +24,7 @@ mod ellipse_drag_anchors;
 mod eraser_open_fill;
 mod eyedropper_sources;
 mod find_replace_paras;
+mod gpu_backend;
 mod group3_reference;
 mod inline_text;
 mod js_lexer_vs_scriptcheck;
