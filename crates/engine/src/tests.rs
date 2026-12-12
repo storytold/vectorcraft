@@ -261,6 +261,7 @@ mod typearea;
 mod typeglyphbounds;
 mod typescale;
 mod typeundo;
+mod undo_during_drag;
 mod units;
 mod variables;
 mod warp_images;

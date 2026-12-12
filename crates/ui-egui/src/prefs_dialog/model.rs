@@ -23,6 +23,22 @@ use crate::i18n::{Lang, LangExt as _};
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::ui::dialog::{DialogResult, PromptChoice, StandardPrompt};
 
+/// Preserve an explicit selection while its font is unavailable, without labeling it Auto or
+/// offering its unreadable native name. The placeholder is not another selectable language.
+pub(super) fn language_choice(pref: &str, languages: Vec<Lang>) -> RowKind<'_> {
+    let mut options: Vec<_> =
+        std::iter::once(Entry::new("auto", tl!("Auto"))).chain(languages.iter().map(|l| Entry::new(l.code(), l.name()))).collect();
+    let value = if pref.eq_ignore_ascii_case("auto") {
+        "auto"
+    } else {
+        languages.iter().map(|l| l.code()).find(|c| c.eq_ignore_ascii_case(pref)).unwrap_or(pref)
+    };
+    if !options.iter().any(|entry| entry.value() == Some(&value)) {
+        options.push(Entry::new(value, tl!("Language unavailable")).enabled(false));
+    }
+    RowKind::choice(value, options)
+}
+
 /// The pixel size every point-stored length field of this port uses.
 const PIXELS_PER_INCH: f64 = 72.0;
 
@@ -291,14 +307,7 @@ impl Live<'_> {
                 let hex = self.w.draft.get::<String>(key).unwrap_or_default();
                 RowKind::Color(Rgba::from_hex(&hex).unwrap_or(Rgba::BLACK))
             }
-            PrefKind::Text if key == "interfaceLanguage" => {
-                // `auto` plus every registered language, by its own name.
-                let options: Vec<Entry<&str>> = std::iter::once(Entry::new("auto", tl!("Auto")))
-                    .chain(Lang::for_picker().into_iter().map(|l| Entry::new(l.code(), l.name())))
-                    .collect();
-                let value = Lang::for_picker().into_iter().map(Lang::code).find(|c| c.eq_ignore_ascii_case(self.text_of(key))).unwrap_or("auto");
-                RowKind::choice(value, options)
-            }
+            PrefKind::Text if key == "interfaceLanguage" => language_choice(self.text_of(key), Lang::for_picker()),
             // File Handling › Data Recovery › Folder and Plug-ins & Scratch Disks › Additional Plug-ins Folder:
             // typed, or picked where the host has a folder picker (not on the web).
             PrefKind::Text if folder_check(key).is_some() && crate::file_asks::can(self.app, PickKind::Folder) => {

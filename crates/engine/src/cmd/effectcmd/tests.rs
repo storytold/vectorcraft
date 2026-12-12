@@ -1208,6 +1208,33 @@ fn a_group_fills_shadow_past_the_budget_leaves_the_group() {
     assert_eq!(out, [(g, 0)]);
 }
 
+/// An object whose images keep its spot inks takes every image and its pixels from the raster
+/// budget: the process colors', each ink's and the opacity mask's, or only the ink's of art in one
+/// solid ink.
+#[test]
+fn the_images_of_spot_inks_count_toward_the_raster_budget() {
+    let (mut s, id) = session_with_rect();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "blur.gaussian", "params": {"radius": 3}})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [id.0]})).unwrap();
+    for (tint, made) in [(40, 3), (100, 1)] {
+        s.execute("paint.setFill", &json!({"swatch": "Ink", "tint": tint, "ids": [id.0]})).unwrap();
+        let mut d = s.doc().unwrap().doc.as_ref().clone();
+        let n = d.node(id).cloned().unwrap();
+        let pixels = super::rasterfx::raster_pixels(&d, &n, false, true);
+
+        let mut budget = super::RasterBudget { images: 2, pixels: pixels * 10, left: 0 };
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: three images may be needed");
+        let mut budget = super::RasterBudget { images: 10, pixels: pixels * 3 - 1, left: 0 };
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: and their pixels");
+
+        let mut budget = super::RasterBudget { images: 10, pixels: pixels * 10, left: 0 };
+        let before = d.images.len();
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).unwrap().is_some());
+        assert_eq!((d.images.len() - before, budget.images, budget.pixels), (made, 10 - made as u32, pixels * (10 - made as u64)), "{tint}%");
+    }
+}
+
 /// A group whose Transform effect's copies each carry the drop shadow listed before it, with a
 /// symbol instance whose random Transform effect takes its seed from the instance's id, stays as it
 /// is when the raster budget has no image left for a copy's shadow, with none left or with one for
