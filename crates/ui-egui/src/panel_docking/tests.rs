@@ -20,6 +20,8 @@ struct Harness {
     /// The node with key focus in the last frame's accessibility update.
     focus: Option<egui::accesskit::NodeId>,
     shapes: Vec<egui::epaint::ClippedShape>,
+    /// The window each frame is drawn in.
+    screen: Rect,
 }
 
 impl Harness {
@@ -29,14 +31,14 @@ impl Harness {
         app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
         let ctx = crate::testing::ui_context();
         ctx.enable_accesskit();
-        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new() };
+        let mut h = Self { app, ctx, time: 0.0, nodes: Vec::new(), focus: None, shapes: Vec::new(), screen: SCREEN };
         h.frames(3);
         h
     }
 
     fn frame(&mut self, events: Vec<Event>) {
         self.time += 0.05;
-        let input = egui::RawInput { time: Some(self.time), events, screen_rect: Some(SCREEN), ..Default::default() };
+        let input = egui::RawInput { time: Some(self.time), events, screen_rect: Some(self.screen), ..Default::default() };
         self.run(input);
     }
 
@@ -255,6 +257,38 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
     let before = count(&h);
     h.drag(canvas.center(), canvas.center() + vec2(60.0, 40.0));
     assert_eq!(count(&h), before + 1);
+}
+
+/// In a window too short for every icon, the icon column scrolls: the Variables icon at its foot comes into the
+/// window and opens its panel.
+#[test]
+fn the_icon_column_scrolls_its_last_icon_into_a_short_window() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(960.0, 600.0));
+    h.frames(3);
+    // An icon clipped away keeps an accessibility node with an empty rectangle.
+    let hidden = h.icon("variables");
+    assert!(hidden.is_none_or(|icon| icon.height() <= 0.0), "the Variables icon starts out of sight: {hidden:?}");
+    let first = h.icon("color").expect("the icon column is drawn");
+    let wheel = Event::MouseWheel {
+        unit: craft::egui::MouseWheelUnit::Point,
+        delta: vec2(0.0, -200.0),
+        phase: craft::egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::NONE,
+        source: craft::egui::MouseWheelSource::Unknown,
+    };
+    h.frame(vec![Event::PointerMoved(first.center())]);
+    for _ in 0..12 {
+        h.frame(vec![wheel.clone()]);
+    }
+    h.frames(3);
+    let variables = h.icon("variables").expect("the Variables icon is drawn after scrolling");
+    assert!(
+        variables.height() >= first.height() - 1.0 && h.screen.contains_rect(variables),
+        "scrolling brings the whole Variables icon into the window: {variables:?}"
+    );
+    h.click(variables.center());
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("variables"), "the scrolled icon opens its panel");
 }
 
 /// The floating window holding `panel`, by its panels.

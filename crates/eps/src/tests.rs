@@ -38,6 +38,91 @@ fn text(out: &EpsOutput) -> String {
     String::from_utf8(sections(&out.bytes).unwrap().0.to_vec()).unwrap()
 }
 
+#[test]
+fn editable_eps_marker_requires_adjacent_complete_lines() {
+    for newline in ["\n", "\r\n"] {
+        let eps = |body: &str| format!("%!PS-Adobe-3.0 EPSF-3.0{newline}{body}{newline}"); // brand-ok: DSC EPS header
+        let markers = format!("%AI9_PrintingDataEnd{newline}%AI9_PrivateDataBegin");
+        assert!(has_editable_eps_data(eps(&markers).as_bytes()));
+        for body in [
+            format!("prefix{markers}"),
+            format!("{markers}suffix"),
+            format!("%AI9_PrintingDataEnd{newline}other{newline}%AI9_PrivateDataBegin"),
+            "%AI9_PrivateDataBegin".into(),
+        ] {
+            assert!(!has_editable_eps_data(eps(&body).as_bytes()), "{body:?}");
+        }
+    }
+    assert!(!has_editable_eps_data(b"not an EPS"));
+}
+
+#[test]
+fn editable_eps_keeps_live_area_type_without_a_native_attachment() {
+    let board = Rect::new(0.0, 0.0, 200.0, 200.0);
+    editable_area_roundtrip(board, board, Point::new(0.0, 200.0));
+}
+
+#[test]
+fn editable_eps_aligns_a_fractional_print_page_with_large_canvas_art() {
+    let board = Rect::new(-25.25, -15.75, 17_000.0, 220.0);
+    let page = Rect::new(-2.25, 5.5, 198.125, 155.75);
+    editable_area_roundtrip(board, page, Point::new(-40.25, 190.75));
+}
+
+fn editable_area_roundtrip(board: Rect, page: Rect, origin: Point) {
+    use craft_geom::SubPath;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+
+    let points = [Point::new(40.0, 40.0), Point::new(165.0, 40.0), Point::new(148.0, 98.0), Point::new(25.0, 98.0)];
+    let mut d = doc_with(|d| {
+        let mut text = TextObject::point(Point::ZERO, "Editable area", CharStyle::default());
+        text.kind = TextKind::Area { frame: PathData::single(SubPath::polyline(&points, true)) };
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))]
+    });
+    d.artboards[0].rect = board;
+    Arc::make_mut(&mut d.layers[0]).name = Some("Type layer".into());
+    d.swatches = vec![Swatch { name: "Test ink".into(), paint: Paint::solid(Color::rgb(0.25, 0.5, 0.75)), global: true, spot: false }].into();
+
+    let options = EpsOptions { region: page, origin, ..opts(&d) };
+    let ordinary = export(&d, &options, None, None).unwrap();
+    let (editing, write_warnings) = eps_editing_data(&d, &AiEditingOptions::default(), options.region).unwrap();
+    let editable = export(&d, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    assert!(native(&editable.bytes).is_none());
+
+    let read = import_trusting(&editable.bytes, true, true).unwrap();
+    let imported = read.document;
+    let layer = imported.layers.iter().find(|l| l.name.as_deref() == Some("Type layer")).expect("recovers the named layer from the editing copy");
+    let children = layer.children().expect("the imported layer holds artwork");
+    let [node] = children.as_slice() else {
+        panic!("expected one live text object in the named layer; EPS write warnings: {write_warnings:?}; read warnings: {:?}", read.warnings);
+    };
+    let NodeKind::Text(value) = &node.kind else { panic!("expected editable text") };
+    let TextKind::Area { frame } = &value.kind else { panic!("expected a live Area Type frame") };
+    assert_eq!(value.plain_text(), "Editable area");
+    let [path] = frame.subpaths.as_slice() else { panic!("expected one frame contour") };
+    assert!(path.closed);
+    assert_eq!(path.anchors.len(), points.len());
+    // The reader can move the document origin. Match every corner relative to its bounds.
+    let relative_corners = |mut points: Vec<Point>| {
+        let x = points.iter().map(|p| p.x).reduce(f64::min).unwrap();
+        let y = points.iter().map(|p| p.y).reduce(f64::min).unwrap();
+        let mut relative: Vec<_> = points.drain(..).map(|p| p - Point::new(x, y)).collect();
+        relative.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        relative
+    };
+    let actual = relative_corners(path.anchors.iter().map(|anchor| anchor.p).collect());
+    let expected = relative_corners(points.to_vec());
+    for (actual, expected) in actual.into_iter().zip(expected) {
+        assert!((actual - expected).hypot() < 0.001);
+    }
+    assert!(imported.swatches.iter().any(|swatch| swatch.name == "Test ink"));
+
+    let output = text(&editable);
+    let (drawing, _) = output.split_once("%AI9_PrintingDataEnd\n").expect("editable EPS keeps a separate printing program");
+    let metadata = format!("%%AI8_CreatorVersion: {CREATOR_VERSION}\n%AI9_PrintingDataBegin\n");
+    assert_eq!(drawing.replace(&metadata, ""), text(&ordinary), "editability leaves the printing program unchanged");
+}
+
 fn page_of(d: &Document, o: &EpsOptions) -> String {
     checked_page(&text(&export(d, o, None, None).unwrap()))
 }
