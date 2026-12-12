@@ -3665,8 +3665,9 @@ fn ccitt_images_eps() -> String {
         .to_string()
 }
 
-/// [`ccitt_images_eps`] as it is: both images draw their rows (`B` black, `w` white, `.` left
-/// clear by the mask), without a warning.
+/// [`ccitt_images_eps`] as it is: both images draw their rows (`B` black, `w` white), without a
+/// warning. The image comes in as it is; the image mask as a grayscale image of what it paints
+/// (black, the rest white) that its fill color colorizes (`colorized:`).
 #[test]
 fn the_ccitt_images_fixture_reads_both_images() {
     let r = vectorcraft_eps::import(ccitt_images_eps().as_bytes()).unwrap();
@@ -3698,10 +3699,11 @@ fn the_ccitt_images_fixture_reads_both_images() {
                 })
                 .unwrap()
                 .to_rgba8();
-            found.push(px.pixels().map(shade).collect::<String>());
+            let rows = px.pixels().map(shade).collect::<String>();
+            found.push(if n.extras().colorize.is_some() { format!("colorized:{rows}") } else { rows });
         }
     });
-    assert_eq!(found, ["wwBBBBwwwwBBBBwwBBBBBBBB", "..BBBB....BBBB..BBBBBBBB"]);
+    assert_eq!(found, ["wwBBBBwwwwBBBBwwBBBBBBBB", "colorized:wwBBBBwwwwBBBBwwBBBBBBBB"]);
 }
 
 /// An EPS with CMYK images that the PostScript interpreter reads: a CMYK JPEG through `DCTDecode`

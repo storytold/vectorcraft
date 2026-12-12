@@ -81,9 +81,13 @@ pub(super) fn by_samples(raw: &[u8], w: usize, h: usize, n: usize, bpc: u8) -> (
 pub(super) struct Pixels {
     pub(super) w: u32,
     pub(super) h: u32,
+    /// Straight RGBA, or for an image mask that `colorize` colorizes a gray byte a pixel: 0 where
+    /// it paints, 255 elsewhere.
     pub(super) rgba: Vec<u8>,
     /// A CMYK image's ink amounts: C, M, Y and K bytes a pixel, 0 is no ink.
     pub(super) inks: Option<Vec<u8>>,
+    /// An image mask's solid paint, which colorizes its gray pixels.
+    pub(super) colorize: Option<vectorcraft_color::Paint>,
     pub(super) matrix: Affine,
 }
 

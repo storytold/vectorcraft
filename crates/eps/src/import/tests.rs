@@ -658,9 +658,11 @@ fn images_and_image_masks() {
         .unwrap()
         .to_rgba8();
     assert_eq!((png.get_pixel(0, 0).0, png.get_pixel(1, 0).0), ([255, 255, 255, 255], [0, 0, 0, 255]));
-    // An image mask paints the current colour where its bits say.
+    // An image mask paints the current colour where its bits say: black there and white elsewhere
+    // in a grayscale image that the colour colorizes.
     let r = read("1 0 0 setrgbcolor 8 1 true [8 0 0 1 0 0] <f0> imagemask");
     let NodeKind::Image(im) = &objects(&r.document)[0].kind else { panic!() };
+    assert_eq!(objects(&r.document)[0].extras().colorize.as_deref(), Some(&Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
     let png = craft_image_codecs::decode(&r.document.images[&im.key].bytes)
         .map(|__cimg| {
             let (__w, __h) = __cimg.dimensions();
@@ -679,7 +681,7 @@ fn images_and_image_masks() {
         })
         .unwrap()
         .to_rgba8();
-    assert_eq!((png.get_pixel(0, 0).0, png.get_pixel(7, 0).0), ([255, 0, 0, 255], [255, 0, 0, 0]));
+    assert_eq!((png.get_pixel(0, 0).0, png.get_pixel(7, 0).0), ([0, 0, 0, 255], [255, 255, 255, 255]));
 }
 
 #[test]

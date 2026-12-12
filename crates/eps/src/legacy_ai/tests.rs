@@ -2958,3 +2958,76 @@ fn graphs_the_records_cant_keep_are_written_as_their_art() {
         assert_eq!(paths(&read.document), paths(&doc), "{what}: the graph's art is kept");
     }
 }
+
+/// A colorized image mask run as the program that prints it (as a PostScript printer, or a file
+/// placed in another, reads it) comes in colorized as it went out: the program paints it with
+/// `imagemask` in its color, and the PostScript reader brings that in as a grayscale image
+/// colorized by the color, with the overprint, not as an RGBA image in the color's display RGB.
+/// The program paints a spot color in its CMYK equivalent (`x`), as it fills a path in one, so
+/// that is the color that comes in.
+#[test]
+fn a_colorized_image_mask_run_as_its_program_keeps_its_color() {
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 0.5, 1.0, 0.0), swatch: Some("Spot Test".into()), tint: 1.0 };
+    for (paint, overprint) in [(Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)), false), (spot.clone(), true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.layers.clear();
+        doc.swatches.push(vectorcraft_color::Swatch {
+            name: "Spot Test".into(),
+            paint: Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)),
+            global: true,
+            spot: true,
+        });
+        let layer = doc.add_layer(Some("Art"));
+        let mask: Vec<u8> = "1001011001101001".bytes().map(|b| if b == b'1' { 0 } else { 255 }).collect();
+        let mut bitmap = colorized_image(&mut doc, (8, 2), mask.clone(), &paint, (10.0, 10.0));
+        bitmap.extras_mut().colorize_overprint = overprint;
+        doc.insert(Some(layer), usize::MAX, bitmap).unwrap();
+        let out = write(&doc);
+        let page = crate::import_with(&out.bytes, false).unwrap();
+        assert!(!page.preview && page.warnings.is_empty(), "{:?}", page.warnings);
+        let mut found = vec![];
+        page.document.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                found.push((
+                    page.document.image_blob(im).and_then(ImageBlob::gray_source).is_some(),
+                    n.extras().colorize.as_deref().cloned(),
+                    n.colorize_overprints(),
+                ));
+            }
+        });
+        assert_eq!(found, [(true, Some(Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0))), overprint)]);
+    }
+}
+
+/// A legacy file with an image mask in a spot ink that another app wrote (its program isn't
+/// VectorCraft's, so its layers are checked against the page it prints) comes in from its layers,
+/// with no notes: the page brings the mask in colorized by the ink, as the layers do.
+#[test]
+fn a_spot_image_mask_from_another_app_comes_in_from_its_layers() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.layers.clear();
+    doc.swatches.push(vectorcraft_color::Swatch {
+        name: "Spot Test".into(),
+        paint: Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)),
+        global: true,
+        spot: true,
+    });
+    let layer = doc.add_layer(Some("Art"));
+    let paint = Paint::Solid { color: Color::cmyk(0.0, 0.5, 1.0, 0.0), swatch: Some("Spot Test".into()), tint: 1.0 };
+    let mask: Vec<u8> = "1001011001101001".bytes().map(|b| if b == b'1' { 0 } else { 255 }).collect();
+    let bitmap = colorized_image(&mut doc, (8, 2), mask, &paint, (10.0, 10.0));
+    doc.insert(Some(layer), usize::MAX, bitmap).unwrap();
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    let own = format!("%%DocumentSuppliedResources: procset {PROCSET}\n");
+    assert!(text.contains(&own), "{text}");
+    let read = crate::import(text.replace(&own, "").as_bytes()).unwrap();
+    assert!(read.warnings.is_empty(), "{:?}", read.warnings);
+    assert_eq!(read.document.layers.iter().map(|l| l.name.clone().unwrap_or_default()).collect::<Vec<_>>(), ["Art"]);
+    let mut found = vec![];
+    read.document.walk(|n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            found.push(n.extras().colorize.as_deref().cloned());
+        }
+    });
+    assert_eq!(found, [Some(paint)]);
+}
