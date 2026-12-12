@@ -2117,6 +2117,26 @@ fn selection_tools_toggle_propagates_a_failed_valid_choice() {
     assert_eq!(failures, vec![Err(failure.to_string()), Err(failure.to_string())], "both failed valid choices must reach the command caller");
 }
 
+#[test]
+fn join_menu_follows_the_paths_the_action_can_join() {
+    let mut app = app_with_a_rectangle();
+    let context_has_join = |app: &VectorcraftApp| context_entries(app).iter().any(|entry| entry.command.as_deref() == Some("path.join"));
+    assert!(!enabled(&app, "path.join"), "Object › Path dims Join for a closed shape");
+    assert!(!context_has_join(&app), "the canvas menu omits Join for a closed shape");
+    let rectangle = app.session.active().unwrap().selection.objects[0];
+    let line = app.run("path.create", json!({"d": "M100 20 L160 45 L120 90"})).unwrap();
+    assert!(enabled(&app, "path.join"));
+    assert!(context_has_join(&app));
+
+    app.run("select.set", json!({"ids": [rectangle.0, line["id"]]})).unwrap();
+    app.run("object.compoundPath.make", json!({})).unwrap();
+    assert!(enabled(&app, "path.join"), "the compound has an open member path");
+    assert!(context_has_join(&app), "the canvas also offers Join on the compound");
+    invoke(&mut app, "path.join", json!({}));
+    assert!(!enabled(&app, "path.join"), "the open member path is now closed");
+    assert!(!context_has_join(&app));
+}
+
 /// #8363: while Trim View is on, View › Guides › Show/Hide Guides and View › Show/Hide Grid are
 /// greyed out (in the menu bar, on their keys and in the canvas context menu, where they stay
 /// listed), refuse to run and leave the choices they keep alone; turning it off brings them back.
@@ -2147,7 +2167,10 @@ fn trim_view_greys_out_show_guides_and_show_grid() {
         assert!(app.run(id, json!({})).is_err(), "{id} does not run while Trim View is on");
     }
     assert!(app.ui.view.guides && app.ui.view.grid, "the choices stay as they were");
-    assert_eq!((checked(&app, "view.grid", &Value::Null), dynamic_label(&app, "view.guides", "Show Guides").as_str()), (Some(true), "Hide Guides"));
+    assert_eq!(
+        (dynamic_label(&app, "view.grid", "Show Grid").as_str(), dynamic_label(&app, "view.guides", "Show Guides").as_str()),
+        ("Hide Grid", "Hide Guides")
+    );
 
     app.run("view.trimView", json!({})).unwrap();
     for id in ["view.guides", "view.grid"] {
@@ -2155,6 +2178,51 @@ fn trim_view_greys_out_show_guides_and_show_grid() {
     }
     app.run("view.guides", json!({})).unwrap();
     assert!(!app.ui.view.guides);
+}
+
+/// The View menu rows whose label names what they do (Hide Rulers and Show Rulers, Hide Grid and Show Grid, Preview and
+/// Outline) draw no check mark in either state, while Smart Guides, which keeps one label, shows a check that is on or
+/// off.
+#[test]
+fn show_and_hide_rows_draw_no_check_mark() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.ui.view.rulers = true;
+    app.ui.view.grid = true;
+    app.ui.view.smart_guides = true;
+    app.run("view.outline", json!({})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    menu.click("View");
+    for label in ["Hide Grid", "Preview"] {
+        assert!(menu.shows(label), "{label} in {:?}", menu.texts());
+        assert_eq!(menu.toggled(label), None, "{label} draws no check mark");
+    }
+    assert_eq!(menu.toggled("Smart Guides"), Some(Mixed::Same(true)), "a row with one label keeps its check");
+    menu.click("Rulers");
+    assert!(menu.shows("Hide Rulers"), "{:?}", menu.texts());
+    assert_eq!(menu.toggled("Hide Rulers"), None, "Hide Rulers draws no check mark");
+    menu.click_menu_item("Hide Rulers");
+    assert!(!menu.app().ui.view.rulers, "the row hides the rulers");
+    menu.app().ui.view.grid = false;
+    menu.app().ui.view.smart_guides = false;
+    menu.app().run("view.outline", json!({})).unwrap();
+    menu.click("View");
+    for label in ["Show Grid", "Outline"] {
+        assert!(menu.shows(label), "{label} in {:?}", menu.texts());
+        assert_eq!(menu.toggled(label), None, "{label} draws no check mark");
+    }
+    assert_eq!(menu.toggled("Smart Guides"), Some(Mixed::Same(false)), "a row with one label shows it is off");
+    menu.click("Rulers");
+    assert!(menu.shows("Show Rulers"), "{:?}", menu.texts());
+    assert_eq!(menu.toggled("Show Rulers"), None, "Show Rulers draws no check mark");
 }
 
 /// File › Use Profile Defaults lists every New Document profile, in New Document's order, and is grayed out without a

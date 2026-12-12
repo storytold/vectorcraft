@@ -8,61 +8,65 @@ use vectorcraft_engine::cmd::prefscmds::PREF_CATEGORIES;
 
 /// Label for toggles whose text flips (Outline/Preview, Hide/Show …).
 pub fn dynamic_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
-    view_toggle_label(app, id)
-        .or_else(|| window_toggle_label(app, id))
-        .or_else(|| slot_label(app, id))
-        .or_else(|| command_label(app, id, label))
-        .unwrap_or_else(|| label.into())
+    if id == "window.workspace.reset" {
+        return format!("Reset {}", crate::workspaces::current_name(&app.ui));
+    }
+    flip_label(app, id).or_else(|| slot_label(app, id)).or_else(|| command_label(app, id, label)).unwrap_or_else(|| label.into())
 }
 
-/// The View menu items that flip between Hide and Show (edges, template, threads, …).
-fn view_toggle_label(app: &VectorcraftApp, id: &str) -> Option<String> {
-    let v = &app.ui.view;
-    let text: String = match id {
-        "view.outline" => if app.outline_view() { "Preview" } else { "Outline" }.into(),
-        "window.workspace.reset" => format!("Reset {}", crate::workspaces::current_name(&app.ui)),
-        "view.edges" => if v.edges { "Hide Edges" } else { "Show Edges" }.into(),
-        "view.template" => if v.templates { "Hide Template" } else { "Show Template" }.into(),
-        "view.cornerWidget" => if v.corner_widgets { "Hide Corner Widget" } else { "Show Corner Widget" }.into(),
-        "view.shapeWidgets" => if v.shape_widgets { "Hide Shape Widgets" } else { "Show Shape Widgets" }.into(),
-        "view.textThreads" => if v.text_threads { "Hide Text Threads" } else { "Show Text Threads" }.into(),
-        "type.hiddenCharacters" => if v.hidden_chars { "Hide Hidden Characters" } else { "Show Hidden Characters" }.into(),
-        "view.gradientAnnotator" => if v.gradient_annotator { "Hide Gradient Annotator" } else { "Show Gradient Annotator" }.into(),
-        "view.livePaintGaps" => if v.live_paint_gaps { "Hide Live Paint Gaps" } else { "Show Live Paint Gaps" }.into(),
-        "view.curvatureComb" => if v.curvature_comb { "Hide Curvature Comb" } else { "Show Curvature Comb" }.into(),
-        _ => return None,
-    };
-    Some(text)
+/// An item whose label names what choosing it does: its command id, its label while the state is on, its label while
+/// the state is off, and the state.
+type Flip = (&'static str, &'static str, &'static str, fn(&VectorcraftApp) -> bool);
+
+/// The View and Type menu items whose label flips between Hide and Show (Outline and Preview, Lock and Unlock
+/// Guides, …). Their label shows the state, so their menu rows carry no check mark.
+const FLIPS: &[Flip] = &[
+    ("view.outline", "Preview", "Outline", |app| app.outline_view()),
+    ("view.edges", "Hide Edges", "Show Edges", |app| app.ui.view.edges),
+    ("view.template", "Hide Template", "Show Template", |app| app.ui.view.templates),
+    ("view.cornerWidget", "Hide Corner Widget", "Show Corner Widget", |app| app.ui.view.corner_widgets),
+    ("view.shapeWidgets", "Hide Shape Widgets", "Show Shape Widgets", |app| app.ui.view.shape_widgets),
+    ("view.textThreads", "Hide Text Threads", "Show Text Threads", |app| app.ui.view.text_threads),
+    ("type.hiddenCharacters", "Hide Hidden Characters", "Show Hidden Characters", |app| app.ui.view.hidden_chars),
+    ("view.gradientAnnotator", "Hide Gradient Annotator", "Show Gradient Annotator", |app| app.ui.view.gradient_annotator),
+    ("view.livePaintGaps", "Hide Live Paint Gaps", "Show Live Paint Gaps", |app| app.ui.view.live_paint_gaps),
+    ("view.curvatureComb", "Hide Curvature Comb", "Show Curvature Comb", |app| app.ui.view.curvature_comb),
+    ("view.artboards", "Hide Artboards", "Show Artboards", |app| app.ui.view.artboards),
+    ("view.rulers", "Hide Rulers", "Show Rulers", |app| app.ui.view.rulers),
+    ("view.videoRulers", "Hide Video Rulers", "Show Video Rulers", |app| app.ui.view.video_rulers && app.ui.view.rulers),
+    ("view.globalRulers", "Change to Artboard Rulers", "Change to Global Rulers", |app| {
+        app.session.active().is_some_and(|d| d.doc.rulers == vectorcraft_doc::RulerMode::Global)
+    }),
+    ("view.boundingBox", "Hide Bounding Box", "Show Bounding Box", |app| app.ui.view.bounding_box),
+    ("view.transparencyGrid", "Hide Transparency Grid", "Show Transparency Grid", |app| app.session.active().is_some_and(|d| d.transparency_grid)),
+    ("view.showMissingLinks", "Hide Missing Links", "Show Missing Links", |app| app.session.active().is_some_and(|d| d.show_missing_links)),
+    ("view.guides", "Hide Guides", "Show Guides", |app| app.ui.view.guides),
+    ("view.grid", "Hide Grid", "Show Grid", |app| app.ui.view.grid),
+    ("view.guides.lock", "Unlock Guides", "Lock Guides", |app| app.session.guides_locked()),
+    ("view.slices.hide", "Show Slices", "Hide Slices", |app| app.session.slices_hidden()),
+    ("view.printTiling", "Hide Print Tiling", "Show Print Tiling", |app| app.session.active().is_some_and(|d| d.print_tiling)),
+];
+
+/// The [`FLIPS`] entry of item `id`.
+fn flip(id: &str) -> Option<&'static Flip> {
+    FLIPS.iter().find(|f| f.0 == id)
 }
 
-/// The rulers, guides, grid and print tiling items that flip between Hide and Show.
-fn window_toggle_label(app: &VectorcraftApp, id: &str) -> Option<String> {
-    let v = &app.ui.view;
-    let text: String = match id {
-        "view.artboards" => if v.artboards { "Hide Artboards" } else { "Show Artboards" }.into(),
-        "view.rulers" => if v.rulers { "Hide Rulers" } else { "Show Rulers" }.into(),
-        "view.videoRulers" => if v.video_rulers && v.rulers { "Hide Video Rulers" } else { "Show Video Rulers" }.into(),
-        "view.globalRulers" => if app.session.active().is_some_and(|d| d.doc.rulers == vectorcraft_doc::RulerMode::Global) {
-            "Change to Artboard Rulers"
-        } else {
-            "Change to Global Rulers"
-        }
-        .into(),
-        "view.boundingBox" => if v.bounding_box { "Hide Bounding Box" } else { "Show Bounding Box" }.into(),
-        "view.transparencyGrid" => {
-            if app.session.active().is_some_and(|d| d.transparency_grid) { "Hide Transparency Grid" } else { "Show Transparency Grid" }.into()
-        }
-        "view.showMissingLinks" => {
-            if app.session.active().is_some_and(|d| d.show_missing_links) { "Hide Missing Links" } else { "Show Missing Links" }.into()
-        }
-        "view.guides" => if v.guides { "Hide Guides" } else { "Show Guides" }.into(),
-        "view.grid" => if v.grid { "Hide Grid" } else { "Show Grid" }.into(),
-        "view.guides.lock" => if app.session.guides_locked() { "Unlock Guides" } else { "Lock Guides" }.into(),
-        "view.slices.hide" => if app.session.slices_hidden() { "Show Slices" } else { "Hide Slices" }.into(),
-        "view.printTiling" => if app.session.active().is_some_and(|d| d.print_tiling) { "Hide Print Tiling" } else { "Show Print Tiling" }.into(),
-        _ => return None,
-    };
-    Some(text)
+/// Whether item `id`'s label names what choosing it does ([`FLIPS`]): it shows its state in its label alone, so it
+/// carries no check mark.
+pub(super) fn flips_label(id: &str) -> bool {
+    flip(id).is_some()
+}
+
+/// The state the label of item `id` follows (the rulers show, the document is in Outline), for a [`FLIPS`] item;
+/// `None` for any other item.
+pub(crate) fn flip_state(app: &VectorcraftApp, id: &str) -> Option<bool> {
+    flip(id).map(|f| (f.3)(app))
+}
+
+/// The label item `id` of [`FLIPS`] shows now.
+fn flip_label(app: &VectorcraftApp, id: &str) -> Option<String> {
+    flip(id).map(|&(_, on, off, state)| if state(app) { on } else { off }.to_string())
 }
 
 /// The menu slots that show a name: recent fonts, saved views and selections, recent files, libraries and presets.
