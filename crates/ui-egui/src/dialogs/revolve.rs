@@ -472,6 +472,7 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
         rows.length("offset", tl!("Offset"), (0.0, 100000.0)),
         cap,
         Param::section(tl!("View")),
+        presets_row(),
         rows.degrees("rotationX", tl!("Rotation X"), (-360.0, 360.0), 1),
         rows.degrees("rotationY", tl!("Rotation Y"), (-360.0, 360.0), 1),
         rows.degrees("rotationZ", tl!("Rotation Z"), (-360.0, 360.0), 1),
@@ -500,6 +501,7 @@ fn view_rows(rows: &Rows, effect: &str, classic: bool) -> Vec<Param> {
 
 /// The rotation presets by name, then Custom for angles none of them has.
 fn presets_row() -> Param {
+    const ROTATION_KEYS: [&str; 3] = ["rotationX", "rotationY", "rotationZ"];
     let names = [
         tl!("Front"),
         tl!("Back"),
@@ -519,19 +521,23 @@ fn presets_row() -> Param {
         tl!("Isometric Bottom"),
     ];
     Param::custom("__rotationPreset", tl!("Presets"), move |ui, fields, _| {
-        let angles = ["rotationX", "rotationY", "rotationZ"].map(|k| fields.number(k).unwrap_or(0.0));
-        let current = ROTATION_PRESETS.iter().position(|(_, a)| a.iter().zip(angles).all(|(a, b)| (a - b).abs() < 0.005));
+        let current = if ROTATION_KEYS.iter().any(|key| fields.is_mixed(key)) {
+            None
+        } else {
+            let angles = ROTATION_KEYS.map(|key| fields.number(key).unwrap_or(0.0));
+            ROTATION_PRESETS.iter().position(|(_, preset)| preset.iter().zip(angles).all(|(a, b)| (a - b).abs() < 0.005))
+        };
         let mut titles: Vec<String> = names.iter().map(|n| (*n).to_string()).collect();
         titles.push(tl!("Custom").to_string());
         let at = current.unwrap_or(names.len());
         if let Some((_, angles)) = pick(ui, tl!("Presets"), &titles, Some(at), None).and_then(|i| ROTATION_PRESETS.get(i)) {
-            for (key, angle) in ["rotationX", "rotationY", "rotationZ"].into_iter().zip(angles) {
+            for (key, angle) in ROTATION_KEYS.into_iter().zip(angles) {
                 fields.set(key, *angle);
             }
         }
         ui.response()
     })
-    .companions(["rotationX", "rotationY", "rotationZ"])
+    .companions(ROTATION_KEYS)
 }
 
 /// The Lighting page of the effects that shade (the classic ones have `three_d_classic::surface_params`).

@@ -1230,6 +1230,10 @@ impl Tool for SelectionTool {
         !matches!(self.state, State::Idle) || self.guide.busy()
     }
 
+    fn edits_on_release(&self) -> bool {
+        !matches!(self.state, State::Marquee { .. })
+    }
+
     /// The session sets `lentByCmd` on the tool Cmd/Ctrl lends for one gesture ([`PressCmd`]).
     fn set_option(&mut self, key: &str, value: &Value) {
         if key == "lentByCmd" {
