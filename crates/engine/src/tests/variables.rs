@@ -2244,6 +2244,39 @@ fn graph_data_files_keep_quoted_labels_whole() {
     assert_eq!(graph_data(&mut s, g), want, "Data Sets");
 }
 
+/// Normalization and the cell limit cannot turn a quoted label into a graph value or
+/// strip a label's own quotes. Quote wrappers must fit inside the cell limit too.
+#[test]
+fn graph_quoted_cells_keep_their_type_after_truncation() {
+    let numeric_prefix = format!("{}5x", "0".repeat(255));
+    let own_quotes = format!("\"{}\"tail", "a".repeat(254));
+    let cases = [numeric_prefix, "5\n".to_string(), "5".repeat(300), own_quotes, "a".repeat(300)];
+    for label in cases {
+        let escaped = label.replace('"', "\"\"");
+        let grid = crate::cmd::graph_grid_from_text(&format!(",Value,Control\nRow,\"{escaped}\",7"));
+        assert!(grid[1][1].chars().count() <= 256);
+        let data = crate::cmd::graph_data_from_grid(&grid);
+        assert_eq!(data["rows"], json!([[null, 7.0]]), "{label:?}");
+    }
+    let grid = crate::cmd::graph_grid_from_text(&format!(",Value\nRow,\"{}\"", "5".repeat(300)));
+    assert!(grid[1][1].starts_with('"') && grid[1][1].ends_with('"'));
+    let label = format!("\"{}\"tail", "a".repeat(254));
+    let grid = crate::cmd::graph_grid_from_text(&format!(",Value\n\"{}\",3", label.replace('"', "\"\"")));
+    assert!(crate::cmd::graph_data_from_grid(&grid)["categories"][0].as_str().unwrap().starts_with('"'));
+}
+
+/// Quote detection stays bounded for a cell with a long space prefix and many literal quotes.
+/// Cell and record separators reset quote detection; an unfinished quoted cell keeps its text.
+#[test]
+fn graph_quoted_cells_track_leading_spaces_once() {
+    let prefix = format!("{}x{}", " ".repeat(400_000), "\"".repeat(400_000));
+    let grid = crate::cmd::graph_grid_from_text(&format!("{prefix},  \"a,b\"\r\n  \"c,d\",5\" disks\n  \"unfinished"));
+    assert!(grid[0][0].starts_with("x\""));
+    assert_eq!(grid[0][1], "a,b");
+    assert_eq!(grid[1], vec!["c,d", "5\" disks"]);
+    assert_eq!(grid[2], vec!["unfinished"]);
+}
+
 /// An unclosed quote after a comma stays literal in a headerless tab-separated graph data file.
 #[test]
 fn a_tab_separated_graph_data_file_with_an_unclosed_quote_after_a_comma_stays_tab_separated() {
