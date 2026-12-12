@@ -3532,6 +3532,44 @@ fn a_wheel_run_on_the_control_bar_opacity_stays_in_its_document() {
     assert_eq!(opacities(&bar, ids).0, [52, 80]);
 }
 
+/// An Opacity edit ends when the Control bar stops showing the field or nothing stays selected: the art keeps the value
+/// it showed, as one undo step, and no preview stays open.
+#[test]
+fn a_control_bar_opacity_edit_ends_when_its_field_or_its_objects_go() {
+    use egui::{Key, Modifiers};
+    for (typed, hides) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (mut bar, ids) = opacity_bar();
+        if !hides {
+            // With the other groups off, the field stays the same control when nothing is selected.
+            let others = crate::chrome::CONTROL_BAR_GROUPS.iter().filter(|g| **g != "opacity").map(|g| g.to_string()).collect();
+            bar.app().ui.control_bar_hidden_groups = others;
+            bar.frame();
+        }
+        let depth = opacities(&bar, ids).1;
+        if typed {
+            bar.click_role("Opacity:", Role::SPIN_BUTTON);
+            bar.key(Key::A, Modifiers::COMMAND);
+            bar.type_text("52");
+        } else {
+            bar.wheel_field("Opacity:", 2);
+        }
+        let case = format!("typed {typed}, hides {hides}");
+        assert_eq!(opacities(&bar, ids), ([52, 80], depth), "{case}: the value shows");
+        if hides {
+            bar.app().ui.control_bar_hidden_groups.insert("opacity".into());
+        } else {
+            bar.app().run("select.none", json!({})).unwrap();
+        }
+        bar.frame();
+        bar.end_wheel();
+        assert!(!bar.app().session.in_interaction(), "{case}: no preview is open");
+        assert_eq!(opacities(&bar, ids), ([52, 80], depth + 1), "{case}: the value stays as one undo step");
+        assert_eq!(bar.app().session.active().unwrap().selection.objects.is_empty(), !hides, "{case}: the selection stays as it was set");
+        bar.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(opacities(&bar, ids).0, [50, 80], "{case}");
+    }
+}
+
 /// The art follows a wheel run over the Control bar's Corner Radius before the run ends, and the run is one undo step
 /// that rounds the Direct-Selected corner alone.
 #[test]

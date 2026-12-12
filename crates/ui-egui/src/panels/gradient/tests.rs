@@ -452,6 +452,43 @@ fn a_wheel_run_on_a_point_shows_in_the_gradient_as_it_turns() {
     }
 }
 
+/// Clearing the selected freeform point during a wheel run or typing in its Opacity or Spread ends the edit: the point
+/// keeps the value it showed, as one undo step, and no preview stays open.
+#[test]
+fn clearing_the_point_ends_an_edit_of_its_opacity_or_spread() {
+    use craft::ui::testing::pointer::{moved, wheel_lines};
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5, "spread": 0.5})).unwrap();
+    let mut rig = Rig::new(app);
+    let point = |rig: &Rig| fill(&rig.app()).freeform.map(|f| (f.points[0].opacity, f.points[0].spread)).unwrap();
+    let steps = |rig: &Rig| rig.app().session.active().unwrap().history.undo.len();
+    let depth = steps(&rig);
+    for (label, typed, want) in
+        [("Opacity", false, (0.52, 0.5)), ("Opacity", true, (0.2, 0.5)), ("Spread", false, (0.5, 0.52)), ("Spread", true, (0.5, 0.2))]
+    {
+        rig.app().run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        rig.fixture.settle();
+        if typed {
+            rig.type_unfinished(label, "20");
+        } else {
+            rig.click(label);
+            let at = rig.at(label);
+            for _ in 0..2 {
+                rig.fixture.frame(vec![moved(at), wheel_lines(1.0)]);
+            }
+        }
+        assert_eq!((point(&rig), steps(&rig)), (want, depth), "{label}, typed {typed}: the value shows");
+        rig.app().run("paint.freeform.selectPoint", json!({"index": null})).unwrap();
+        rig.fixture.frame(vec![]);
+        rig.fixture.advance(craft::behavior::GESTURE_GAP * 2.0).idle(3);
+        assert!(!rig.app().session.in_interaction(), "{label}, typed {typed}: no preview is open");
+        assert_eq!((point(&rig), steps(&rig)), (want, depth + 1), "{label}, typed {typed}: the value stays as one undo step");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(point(&rig), (0.5, 0.5), "{label}, typed {typed}");
+    }
+}
+
 /// An unfinished value in a freeform point's Opacity or Spread field does not reach the next point selected, and one
 /// in Angle does not reach another object's gradient.
 #[test]

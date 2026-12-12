@@ -193,6 +193,11 @@ fn location_scrub_may_select(app: &VectorcraftApp) -> bool {
     app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| !s.retired && (s.interaction.is_none() || owns_location_interaction(s, app)))
 }
 
+/// The Location field's tracked gesture.
+pub(crate) fn location_gesture(app: &VectorcraftApp) -> Option<GestureId> {
+    app.ui.gradient_panel.location_scrub.as_ref().map(|s| s.id)
+}
+
 /// Selects the moved stop, or clears the selection if it cannot be identified, and drops the Location gesture's
 /// tracking when its gesture is among `removed`. When its recorded interaction is no longer open, only a uniquely
 /// identified moved stop replaces its starting selection. A retired gesture leaves selection unchanged. A preview the
@@ -1145,13 +1150,13 @@ fn freeform_rows(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint) {
             // Blank while no point is selected.
             let shown = value.map(|v| (f64::from(v) * 1000.0).round() / 10.0);
             let field = NumberField::new(label, Bind::given(shown)).range(0.0..=100.0).unit("%").enabled(sel.is_some()).edit_target(target).show(ui);
-            if let Some(i) = sel {
-                apply_number(app, &field.edit, |app, v, phase| {
-                    let params = json!({ "index": i, key: v.clamp(0.0, 100.0) / 100.0, "stroke": !app.session.fill_active });
-                    // A refusal shows in the status bar.
-                    let _ = try_edit_point(app, "Gradient", params, phase);
-                });
-            }
+            // An edit that clearing the point canceled still ends its preview.
+            apply_number(app, &field.edit, |app, v, phase| {
+                let Some(i) = sel else { return };
+                let params = json!({ "index": i, key: v.clamp(0.0, 100.0) / 100.0, "stroke": !app.session.fill_active });
+                // A refusal shows in the status bar.
+                let _ = try_edit_point(app, "Gradient", params, phase);
+            });
         }
         let can_del = sel.is_some() && f.points.len() > 1;
         let delete = IconButton::new(IconId::new("trash-2")).label(tl!("Delete Point")).tooltip(tl!("Delete Point")).enabled(can_del).show(ui);

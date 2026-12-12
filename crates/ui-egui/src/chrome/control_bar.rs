@@ -317,8 +317,8 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
         });
         ui.data_mut(|d| d.insert_temp(open_id, open));
     });
-    if let Some(edit) = edit.filter(|_| selected) {
-        crate::panels::transparency::apply_opacity(app, &edit);
+    if let Some(edit) = edit {
+        crate::panels::transparency::apply_opacity(app, &edit, selected);
     }
 }
 

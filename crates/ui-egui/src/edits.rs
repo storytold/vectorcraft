@@ -1,6 +1,6 @@
 //! Applying the edits a framework component reports to the document, one undo step per gesture.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId};
 use craft::ui::contract::EditResponse;
@@ -114,6 +114,18 @@ pub(crate) enum EditPath {
     Preview,
 }
 
+/// The preview an [`EditPath::Preview`] gesture opened: the gesture and the selection snapshot of its interaction,
+/// which tells that interaction from a later one.
+pub(crate) struct OpenPreview {
+    id: GestureId,
+    interaction: Weak<Selection>,
+}
+
+/// The selection snapshot of the interaction in progress, which identifies it.
+fn interaction_mark(app: &VectorcraftApp) -> Option<Weak<Selection>> {
+    app.session.active()?.interaction.as_ref().map(|it| Arc::downgrade(&it.selection))
+}
+
 /// Keeps `response` in `slot` when it reports events. A body that is laid out more than once in a pass gives its events
 /// in one of the runs, and an empty response of another run does not replace them.
 pub(crate) fn keep_events<V: Clone>(slot: &mut Option<EditResponse<V>>, response: EditResponse<V>) {
@@ -169,16 +181,23 @@ pub(crate) fn apply_event<V: Clone>(
                 apply(app, value, Live::Released);
                 note_own_edit(app, id);
             } else {
+                let before = interaction_mark(app);
                 apply(app, value, Live::Dragging);
+                // A gesture that joins another edit's preview does not own it.
+                if let Some(interaction) = interaction_mark(app).filter(|now| before.is_none_or(|before| !before.ptr_eq(now))) {
+                    app.open_preview = Some(OpenPreview { id: *id, interaction });
+                }
             }
         }
         EditEvent::Commit { id, after, .. } => {
+            app.open_preview.take_if(|open| open.id == *id);
             apply(app, after, Live::Released);
             if scoped && let Some(open) = app.edit_scopes.remove(id) {
                 app.session.end_undo_scope(open.scope, false);
             }
         }
         EditEvent::Cancel { id, reason, .. } => {
+            app.open_preview.take_if(|open| open.id == *id);
             if scoped {
                 note_other_edits(app, id);
                 if let Some(open) = app.edit_scopes.remove(id) {
@@ -233,13 +252,20 @@ fn cancel_scope(app: &mut VectorcraftApp, open: OpenScope, reason: CancelReason)
     }
 }
 
-/// Ends the undo scopes of the gestures whose component went away while they ran
-/// (`FrameOutput::removed_gestures`), whose `Cancel` never comes: what they applied stays, as one
-/// step, as a removed preview keeps what it showed. The Gradient panel's Location field stops tracking the stop of a
-/// removed gesture.
+/// Ends the undo scopes and the previews of the gestures whose component went away while they ran
+/// (`FrameOutput::removed_gestures`), whose `Cancel` never comes: what they applied or showed stays, as one
+/// step. A preview that the gesture joined stays open. The Gradient panel's Location field stops tracking the stop of a
+/// removed gesture, and its own tracking settles that gesture's preview.
 pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
+    let location = crate::panels::gradient::location_gesture(app);
     crate::panels::gradient::end_removed_location_scrub(app, removed);
     crate::panels::layers::end_removed_sweep(app, removed);
+    if let Some(open) = app.open_preview.take_if(|open| removed.contains(&open.id))
+        && location != Some(open.id)
+        && interaction_mark(app).is_some_and(|now| now.ptr_eq(&open.interaction))
+    {
+        end_preview(app, CancelReason::Removed);
+    }
     for id in removed {
         if let Some(open) = app.edit_scopes.remove(id) {
             app.session.end_undo_scope(open.scope, false);
@@ -248,9 +274,10 @@ pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
 }
 
 /// Ends a preview that did not commit: rolled back, except where the document moved or the
-/// component went away, which keep what was previewed.
+/// component went away, which keep what was previewed. The Type tool's typing stays open: a field's preview keeps the
+/// typing before it begins, so an open Typing interaction holds no field's preview.
 pub(crate) fn end_preview(app: &mut VectorcraftApp, reason: CancelReason) {
-    if !app.session.in_interaction() {
+    if app.session.active().and_then(|st| st.interaction.as_ref()).is_none_or(|it| it.label == "Typing") {
         return;
     }
     let keep = reason.document_moved() || reason == CancelReason::Removed;
@@ -354,6 +381,33 @@ mod tests {
             phases.set(seen);
         });
         assert_eq!(phases.take(), [Live::Released]);
+    }
+
+    /// A removed gesture keeps the preview it opened as one step. It leaves alone a preview it joined, one that began
+    /// after its own ended, and the preview of a gesture that was not removed.
+    #[test]
+    fn a_removed_gesture_keeps_only_the_preview_it_opened() {
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0), update(1, 2.0)]);
+        end_removed(&mut a, &[GestureId::new(2)]);
+        assert!(a.session.in_interaction(), "another gesture was removed");
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(!a.session.in_interaction(), "no preview is left open");
+        assert_eq!(steps(&a), base + 1, "what it showed is one step");
+
+        a.begin_interaction("Other edit").unwrap();
+        feed(&mut a, EditPath::Preview, &[begin(3), update(3, 1.0)]);
+        end_removed(&mut a, &[GestureId::new(3)]);
+        assert!(a.session.in_interaction(), "the preview it joined stays open");
+        a.session.cancel_interaction().unwrap();
+
+        feed(&mut a, EditPath::Preview, &[begin(4), update(4, 1.0)]);
+        a.session.cancel_interaction().unwrap();
+        a.begin_interaction("Other edit").unwrap();
+        end_removed(&mut a, &[GestureId::new(4)]);
+        assert!(a.session.in_interaction(), "a later preview is not the gesture's");
+        assert_eq!(steps(&a), base + 1);
     }
 
     /// Object `id`'s stroke and fill, in the document with [`vectorcraft_engine::DocState::uid`] `uid`.

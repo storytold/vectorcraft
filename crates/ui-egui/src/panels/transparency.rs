@@ -228,10 +228,15 @@ fn mask_row(
 }
 
 /// Applies the edits of an Opacity field in percent to what [`super::transparency_target`] names: the art shows each
-/// value of a scrub or a wheel run as it comes, and the gesture is one undo step. The panel's field and the Control
-/// bar's share it.
-pub(crate) fn apply_opacity(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>) {
-    apply_number(app, edit, |app, percent, phase| live_run(app, "Opacity", "transparency.set", json!({ "opacity": percent }), phase));
+/// value of a scrub or a wheel run as it comes, and the gesture is one undo step. With nothing selected (`selected` is
+/// false) a value sets nothing, and an edit that a deselection canceled still ends its preview. The panel's field and the
+/// Control bar's share it.
+pub(crate) fn apply_opacity(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, selected: bool) {
+    apply_number(app, edit, |app, percent, phase| {
+        if selected {
+            live_run(app, "Opacity", "transparency.set", json!({ "opacity": percent }), phase);
+        }
+    });
 }
 
 /// The Transparency panel: blend mode and opacity of the selection, or of the Appearance panel's active fill/stroke (whose object-only controls are greyed out), the opacity mask and the knockout options.
@@ -277,7 +282,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.run("transparency.set", json!({"blend": b.label()})).ok();
     }
     if let Some(opacity) = opacity {
-        apply_opacity(app, &opacity);
+        apply_opacity(app, &opacity, has);
     }
     Divider::horizontal().show(ui);
 
