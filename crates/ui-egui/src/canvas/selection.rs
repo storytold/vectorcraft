@@ -668,6 +668,7 @@ impl Component for SelectionDots<'_> {
 // `BezierOverlay::display(...).revision(marks.key)`. `AnchorMarks` sizes the direction handles' ends with the anchors
 // and fills Solid and Large ends with the path's color ([`handle_end_side`], [`handle_end_fill`]), which the overlay at
 // the pinned craft-libs does not; check that the overlay does the same (craft-libs#3870) before going back to it.
+// Square halos also measure from the inside stroke's outer edge, without the overlay's extra half-stroke width.
 
 /// The marks' look, resolved from the theme: the colors and widths `BezierOverlay` paints anchors, handles and
 /// outlines with.
@@ -804,7 +805,7 @@ impl KeptMesh {
         let lands = |from: f32, to: f32, px: f64| snapped(to) - snapped(from) == px;
         let [anchor, handle] = mark_sides(options, &key.look);
         // The marks' squares, then the halo squares under them.
-        let sides = [anchor, handle, halo_side(anchor, &key.look), halo_side(handle, &key.look)];
+        let sides = [anchor, handle, halo_side(anchor, false, &key.look), halo_side(handle, false, &key.look)];
         // Below this side the tessellator draws a filled square as a line, which it rounds other ways.
         let feathering = if key.options.feathering { key.options.feathering_size_in_pixels / ppp_f32 } else { 0.0 };
         if sides.iter().any(|side| *side <= 2.0 * feathering) {
@@ -1038,9 +1039,10 @@ fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
     [anchor, handle_end_side(options.handles, anchor, look.anchor, look.large)]
 }
 
-/// The side of the halo ring under a mark `side` across: the mark, its edge and the ring on each side.
-fn halo_side(side: f32, look: &MarkLook) -> f32 {
-    side + look.thin + 2.0 * look.halo_width
+/// The halo's diameter or side: the mark's outer painted edge plus the ring on each side.
+/// A circle's stroke is centered; a square's stroke stays inside its bounds.
+fn halo_side(side: f32, circle: bool, look: &MarkLook) -> f32 {
+    side + if circle { look.thin } else { 0.0 } + 2.0 * look.halo_width
 }
 
 /// The side of a direction handle's end beside anchors `anchor` wide, so that Selection & Anchor Display › Size sizes
@@ -1121,7 +1123,7 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             }
         };
         // The halo ring under the mark, just outside its edge.
-        out.push(shape(halo_side(side, look), look.halo, Stroke::NONE));
+        out.push(shape(halo_side(side, circle, look), look.halo, Stroke::NONE));
         let shape = |fill: Color32, stroke: Stroke| shape(side, fill, stroke);
         if Joins::join(joins, edge) {
             out.push(shape(fill, edge));

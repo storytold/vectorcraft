@@ -870,7 +870,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
     let mut view = response.view.or(pass.view).or_else(|| pass.space.map(|s| s.view));
     let mut scrolled = false;
     if let (Some(v), Some(step)) = (view.as_mut(), response.scroll)
-        && Autoscroll::scroll(v, step, super::document_size(app.content_bounds())).is_some()
+        && Autoscroll::scroll_in(v, step, super::document_bounds(app.content_bounds())).is_some()
     {
         ui.ctx().request_repaint();
         // The body takes the reply's view as the one the canvas showed.

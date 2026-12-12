@@ -1580,6 +1580,31 @@ fn fit_all_zooms_a_lone_artboard_as_far_as_fit_artboard() {
     }
 }
 
+/// Fit All in Window shows the art above and left of the first artboard, and a document whose artboards do not start
+/// at zero.
+#[test]
+fn fit_all_shows_content_that_does_not_start_at_zero() {
+    use craft::ui::canvas::ViewCommands;
+    for moved in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let mut owed = craft_geom::Rect::new(0.0, 0.0, 400.0, 300.0);
+        if moved {
+            owed = owed + craft_geom::Vec2::new(-2000.0, 5000.0);
+            std::sync::Arc::make_mut(&mut app.session.active_mut().unwrap().doc).artboards[0].rect = owed;
+        } else {
+            app.run("shape.rectangle", json!({"x": -700, "y": -400, "width": 100, "height": 80})).unwrap();
+            owed = owed.union(craft_geom::Rect::new(-700.0, -400.0, -600.0, -320.0));
+        }
+        let win = crate::doc_windows::current(&app).unwrap();
+        run_view(&mut app, win, ViewCommands::FitOnScreen);
+        let v = *crate::doc_windows::view(&app, win).unwrap();
+        assert!((v.center - owed.center()).hypot() < 2.0, "centered on the content (artboard moved: {moved}): {:?} for {owed:?}", v.center);
+        let shown = v.canvas(app.ui_scaling(), egui::Rect::from_min_size(Pos2::ZERO, vec2(500.0, 400.0))).visible();
+        assert!(shown.union(owed) == shown, "all of it shows (artboard moved: {moved}): {owed:?} in {shown:?}");
+    }
+}
+
 /// #9051: an OS window's display is the one at the window's scale factor that covers most of it. A
 /// 1× display to the right of a 2× one on macOS starts, in pixels, inside the 2× display's pixels.
 #[test]
