@@ -576,6 +576,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 Sep,
                 c("Next Object Above", "select.nextAbove"),
                 c("Next Object Below", "select.nextBelow"),
+                c("Select Inside Group", "select.insideGroup"),
+                c("Select Parent Group", "select.parentGroup"),
                 Sep,
                 sub(
                     "Same",

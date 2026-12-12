@@ -5779,6 +5779,13 @@ records no undo step.
 among the objects beside it in its group or layer, passing over hidden and locked objects and sublayers. When there
 is no such object, the selection stays as it is.
 
+`select.insideGroup {}` selects the frontmost selectable immediate child of a single selected ordinary group.
+`select.parentGroup {}` selects the single selected object's immediate parent when that parent is a selectable
+ordinary group. Both commands move one level, leave the isolation scope in place and keep the selection when no
+target is available. They pass over hidden and locked art and guides, and do not navigate inside clipping groups,
+compound paths or live containers. These selection changes do not make undo steps. The Select menu exposes both
+commands, and Keyboard Shortcuts can assign a key to either.
+
 `select.magicWand` compares fill and stroke colors by the active document's color mode. In an RGB document
 `fillTolerance` and `strokeTolerance` run from 0 to 255 and measure the Euclidean distance between the display RGB
 values. In a CMYK document they run from 0 to 100 and measure the Euclidean distance between the C, M, Y and K

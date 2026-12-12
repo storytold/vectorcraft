@@ -189,6 +189,74 @@ fn selected(s: &Session) -> Vec<NodeId> {
     s.doc().unwrap().selection.objects.to_vec()
 }
 
+#[test]
+fn group_navigation_steps_one_level_without_changing_isolation_or_art() {
+    let mut d = Document::new(800.0, 600.0);
+    let back = rect_node(&mut d, 10.0, 10.0);
+    let leaf = rect_node(&mut d, 70.0, 10.0);
+    let mut hidden = rect_node(&mut d, 130.0, 10.0);
+    hidden.visible = false;
+    let mut locked = rect_node(&mut d, 190.0, 10.0);
+    locked.locked = true;
+    let (back_id, leaf_id) = (back.id, leaf.id);
+    let nested = Node::group(d.alloc_id(), vec![Arc::new(leaf)]);
+    let nested_id = nested.id;
+    let group = Node::group(d.alloc_id(), vec![back, nested, hidden, locked].into_iter().map(Arc::new).collect());
+    let group_id = group.id;
+    let isolated = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+    let isolated_id = isolated.id;
+    let outside = rect_node(&mut d, 400.0, 10.0);
+    let layer = layer_node(&mut d, vec![isolated, outside]);
+    d.layers = vec![Arc::new(layer)];
+    let mut locked_artboard = d.clone();
+    let mut s = session(d, Some(isolated_id), group_id);
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+
+    for (command, expected) in [
+        ("select.insideGroup", nested_id),
+        ("select.nextBelow", back_id),
+        ("select.nextAbove", nested_id),
+        ("select.insideGroup", leaf_id),
+        ("select.parentGroup", nested_id),
+        ("select.parentGroup", group_id),
+        ("select.parentGroup", group_id),
+    ] {
+        s.execute(command, &json!({})).unwrap();
+        assert_eq!(selected(&s), [expected], "{command}");
+        let st = s.doc().unwrap();
+        assert_eq!(st.isolation, Some(isolated_id));
+        assert_eq!(st.doc, before);
+        assert_eq!(st.history.undo.len(), undo);
+    }
+
+    locked_artboard.artboards[0].locked = true;
+    let mut s = session(locked_artboard, Some(isolated_id), group_id);
+    s.execute("select.insideGroup", &json!({})).unwrap();
+    assert_eq!(selected(&s), [group_id]);
+}
+
+#[test]
+fn group_navigation_leaves_protected_container_members_alone() {
+    let mut d = Document::new(800.0, 600.0);
+    let masked = rect_node(&mut d, 10.0, 10.0);
+    let part = rect_node(&mut d, 70.0, 10.0);
+    let (masked_id, part_id) = (masked.id, part.id);
+    let clip = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(masked)], clip: true });
+    let compound = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(part)], rule: Default::default() });
+    let (clip_id, compound_id) = (clip.id, compound.id);
+    let layer = layer_node(&mut d, vec![clip, compound]);
+    d.layers = vec![Arc::new(layer)];
+
+    for (command, id) in
+        [("select.insideGroup", clip_id), ("select.insideGroup", compound_id), ("select.parentGroup", masked_id), ("select.parentGroup", part_id)]
+    {
+        let mut s = session(d.clone(), None, id);
+        s.execute(command, &json!({})).unwrap();
+        assert_eq!(selected(&s), [id], "{command}");
+    }
+}
+
 /// In an isolated layer, Next Object Above and Below pass over a sublayer beside the selected object,
 /// as the walk looks through it.
 #[test]

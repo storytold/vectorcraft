@@ -952,6 +952,26 @@ fn a_shortcut_runs_what_its_menu_item_runs() {
     }
 }
 
+#[test]
+fn assigned_shortcuts_move_selection_into_and_out_of_a_group() {
+    let mut app = app_with_a_selected_rectangle();
+    let back = app.session.active().unwrap().selection.objects[0];
+    let front = app.run("shape.rectangle", json!({"x": 80, "y": 10, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [back.0, front]})).unwrap();
+    let group = app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap();
+    let ctx = ready(&mut app);
+    assert_eq!(item_shortcut(&app, "select.insideGroup", json!({})), None);
+    assert_eq!(item_shortcut(&app, "select.parentGroup", json!({})), None);
+    bind(&mut app, "select.insideGroup", "Cmd+Alt+Shift+F9");
+    bind(&mut app, "select.parentGroup", "Cmd+Alt+Shift+F10");
+    focus_canvas(&mut app, &ctx);
+    let chord = cmd() | Modifiers::ALT | Modifiers::SHIFT;
+    key_frame(&mut app, &ctx, tap(Key::F9, chord));
+    assert_eq!(app.session.active().unwrap().selection.objects, [NodeId(front)]);
+    key_frame(&mut app, &ctx, tap(Key::F10, chord));
+    assert_eq!(app.session.active().unwrap().selection.objects, [NodeId(group)]);
+}
+
 /// A saved plain paint override is restored by the stored form of the user's shortcuts.
 #[test]
 fn saved_plain_paint_override_runs_its_new_command() {

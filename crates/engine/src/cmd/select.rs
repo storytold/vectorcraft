@@ -44,6 +44,24 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("select.nextAbove", "Next Object Above", ["Select"], Some("Cmd+Alt+]"), "{}", has_selection, |s, _| step(s, 1)),
         cmd!("select.nextBelow", "Next Object Below", ["Select"], Some("Cmd+Alt+["), "{}", has_selection, |s, _| step(s, -1)),
         cmd!(
+            "select.insideGroup",
+            "Select Inside Group",
+            ["Select"],
+            None,
+            "{} select the frontmost selectable direct child of the single selected ordinary group, without changing isolation or recording an undo step; keep the selection when there is no eligible child",
+            has_selection,
+            |s, _| step_group(s, true)
+        ),
+        cmd!(
+            "select.parentGroup",
+            "Select Parent Group",
+            ["Select"],
+            None,
+            "{} select the single selected object's immediate ordinary group, without changing isolation or recording an undo step; keep the selection when there is no eligible parent",
+            has_selection,
+            |s, _| step_group(s, false)
+        ),
+        cmd!(
             "select.set",
             "Select Objects",
             [],
@@ -550,6 +568,54 @@ fn step(s: &mut Session, dir: i64) -> Result<Value> {
     let Some(cur) = st.selection.objects.first().copied() else { return ok() };
     let Some(id) = step_target(&st.doc, st.isolation, cur, dir) else { return ok() };
     s.select(|_, sel| sel.set([id]))?;
+    ok()
+}
+
+/// Only groups with independently selectable members can be opened by keyboard navigation.
+fn is_navigation_group(n: &Node) -> bool {
+    let extras = n.extras();
+    matches!(n.kind, NodeKind::Group { clip: false, .. })
+        && !n.is_compound_shape()
+        && !is_live_paint(n)
+        && !extras.clip_pieces
+        && extras.graph.is_none()
+        && extras.shaper.is_none()
+        && extras.dimension.is_none()
+        && extras.flare.is_none()
+        && extras.objects_on_path.is_none()
+        && extras.trace.is_none()
+        && extras.generated.is_none()
+}
+
+fn group_step_target(st: &DocState, inside: bool) -> Option<NodeId> {
+    let [cur] = st.selection.objects.as_slice() else { return None };
+    if st.selection.symbol_part.is_some() || st.selection.on_path_member.is_some() {
+        return None;
+    }
+    let d = &st.doc;
+    let ancestry = d.ancestry(*cur)?;
+    let (_, ancestors) = ancestry.split_last()?;
+    // A directly selected member of a special container is outside this navigation's scope.
+    if !ancestors.iter().all(|id| d.node(*id).is_some_and(|n| (n.is_layer() && !n.clips()) || is_navigation_group(n))) {
+        return None;
+    }
+    let locks = d.locked_artboards();
+    let eligible = |n: &Node| !n.is_layer() && !n.is_guide() && is_selectable_on_any_artboard(d, st.isolation, n.id) && !locks.holds_id(n.id);
+    let node = d.node(*cur).filter(|n| eligible(n))?;
+    if inside {
+        is_navigation_group(node).then_some(())?;
+        // Children are in paint order, back to front.
+        node.children()?.iter().rev().find(|n| eligible(n)).map(|n| n.id)
+    } else {
+        let parent = d.node(*ancestors.last()?)?;
+        (is_navigation_group(parent) && eligible(parent)).then_some(parent.id)
+    }
+}
+
+fn step_group(s: &mut Session, inside: bool) -> Result<Value> {
+    if let Some(id) = group_step_target(s.doc()?, inside) {
+        s.select(|_, sel| sel.set([id]))?;
+    }
     ok()
 }
 
