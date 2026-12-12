@@ -729,7 +729,7 @@ pub fn shown_centers(cx: &ToolContext) -> Vec<(NodeId, Point)> {
             if !crate::direct::in_scope(cx.doc, cx.isolation, id) || !editable(id) {
                 return None;
             }
-            Some((id, n.geometric_bounds_with(&symbols)?.center()))
+            Some((id, n.center_point_with(&symbols)?))
         })
         .collect()
 }
@@ -785,11 +785,29 @@ enum BoxHit {
 pub(crate) const ROTATE_ZONE: f64 = 18.0;
 
 /// Where a press at `p` just outside a corner of box `b` turns the selection about its centre, as
-/// the Selection tool's rotate zone does: the box's centre. None on a handle, on the corner itself
+/// the Selection tool's rotate zone does: [`rotate_pivot`]. None on a handle, on the corner itself
 /// or away from every corner.
 pub(crate) fn rotate_zone(cx: &ToolContext, b: &OrientedBox, p: Point) -> Option<Point> {
     let (tol, lp) = (cx.tol(5.0), b.to_local(p));
-    (hit_handle(b.rect, lp, tol).is_none() && in_rotate_zone(b.rect, lp, tol, cx.tol(ROTATE_ZONE)).is_some()).then(|| b.center())
+    (hit_handle(b.rect, lp, tol).is_none() && in_rotate_zone(b.rect, lp, tol, cx.tol(ROTATE_ZONE)).is_some()).then(|| rotate_pivot(cx, b))
+}
+
+/// The point a drag in the rotate zone of the selection's box `b` turns the selection about: the
+/// center a single selected live shape was drawn about ([`vectorcraft_doc::LiveShape::center`],
+/// where its center point is drawn), else the centre of `b`.
+pub(crate) fn rotate_pivot(cx: &ToolContext, b: &OrientedBox) -> Point {
+    single_shape_center(cx.doc, cx.selection).unwrap_or_else(|| b.center())
+}
+
+/// The center a live rectangle, ellipse, polygon or star was drawn about
+/// ([`vectorcraft_doc::LiveShape::center`]) when it is the only selected object, with no anchors
+/// or ruler guides selected: the default point the rotate tools turn it about.
+pub fn single_shape_center(doc: &vectorcraft_doc::Document, selection: &vectorcraft_doc::Selection) -> Option<Point> {
+    let [id] = selection.objects.as_slice() else { return None };
+    if !selection.anchors.is_empty() || !selection.guides.is_empty() {
+        return None;
+    }
+    doc.node(*id)?.live_shape()?.center().filter(|c| c.x.is_finite() && c.y.is_finite())
 }
 
 /// The bounding-box handle or rotate zone under `p`.
@@ -1621,7 +1639,7 @@ impl Tool for SelectionTool {
         if let Some(bx) = shown_box(cx) {
             match box_hit(cx, &bx, p) {
                 Some(BoxHit::Handle(h)) => return handle_cursor(h, bx.angle - cx.view_angle()),
-                Some(BoxHit::Rotate) => return Cursor::rotate_about_in_view(bx.center(), p, cx.view_angle()),
+                Some(BoxHit::Rotate) => return Cursor::rotate_about_in_view(rotate_pivot(cx, &bx), p, cx.view_angle()),
                 None => {}
             }
         }
@@ -2075,7 +2093,7 @@ impl SelectionTool {
                 Some(BoxHit::Rotate) => {
                     self.last_backquote = false;
                     self.last_box_pos = None;
-                    self.state = State::Rotating { center: bx.center(), start: p };
+                    self.state = State::Rotating { center: rotate_pivot(cx, &bx), start: p };
                     return Some(vec![Action::Begin("Rotate".into())]);
                 }
                 None => {}

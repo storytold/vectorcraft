@@ -7787,6 +7787,155 @@ fn a_first_frame_finished_within_the_wait() {
     assert_eq!(app.canvas.key.as_ref(), Some(&key));
 }
 
+/// A document with a group of two squares and a third square away from it, drawn on this thread,
+/// and the group's id.
+fn isolation_canvas(ctx: &egui::Context) -> (VectorcraftApp, serde_json::Value) {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let a = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let b = app.run("shape.rectangle", json!({"x": 160, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone();
+    app.run("shape.rectangle", json!({"x": 400, "y": 300, "width": 40, "height": 40})).unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let g = app.run("object.group", json!({})).unwrap()["id"].clone();
+    shapes(&mut app, ctx); // the first frame fits the view to the artboard
+    shapes(&mut app, ctx);
+    (app, g)
+}
+
+/// Leaving isolation mode shows the frame from before it was entered again, and entering it again
+/// shows the dimmed frame again, without rendering the canvas when nothing changed meanwhile: the
+/// dimming changes every pixel of the frame (#11360).
+#[test]
+fn leaving_isolation_shows_the_frame_from_before_it_again() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, g) = isolation_canvas(&ctx);
+    let tex = |app: &VectorcraftApp| app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    let before = tex(&app);
+    app.run("object.isolate", json!({"id": g.clone()})).unwrap();
+    shapes(&mut app, &ctx);
+    let dimmed = tex(&app);
+    assert!(app.canvas.key.as_ref().is_some_and(|k| k.isolated.is_some()), "the dimmed frame is shown");
+    assert_ne!(dimmed, before, "the dimmed frame is drawn into a texture of its own");
+    for (run, params, shown) in [("object.exitIsolation", json!({}), before), ("object.isolate", json!({"id": g}), dimmed)] {
+        app.run(run, params).unwrap();
+        app.canvas.renderer.stats.drawn = usize::MAX;
+        shapes(&mut app, &ctx);
+        let st = app.session.active().unwrap();
+        let key = app.canvas.key.clone().unwrap();
+        assert_eq!((key.isolated, key.revision), (st.isolation.map(|id| id.0), st.revision), "{run}: the frame is shown for the document now");
+        assert_eq!(tex(&app), shown, "{run}: the frame kept from before is shown again");
+        assert_eq!(app.canvas.renderer.stats.drawn, usize::MAX, "{run}: nothing was rendered");
+    }
+}
+
+/// An edit in isolation mode is drawn into the frame from before isolation mode when leaving it,
+/// as an edit is drawn into the frame shown: only the art near the edit is drawn, not the square
+/// away from it. An edit that changes more than half of the frame renders the whole frame instead
+/// (#11360).
+#[test]
+fn leaving_isolation_draws_the_edits_made_in_it() {
+    let ctx = crate::testing::ui_context();
+    for (big, edit) in
+        [(false, json!({"x": 108, "y": 100, "width": 40, "height": 40})), (true, json!({"x": -50, "y": -50, "width": 900, "height": 700}))]
+    {
+        let (mut app, g) = isolation_canvas(&ctx);
+        let tex = |app: &VectorcraftApp| app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+        let before = tex(&app);
+        app.run("object.isolate", json!({"id": g})).unwrap();
+        shapes(&mut app, &ctx);
+        // Drawn in isolation mode, the rectangle goes into the group.
+        app.run("shape.rectangle", edit).unwrap();
+        shapes(&mut app, &ctx);
+        app.run("object.exitIsolation", json!({})).unwrap();
+        app.canvas.renderer.stats.drawn = usize::MAX;
+        let (_, mut delta) = frame_output(&mut app, &ctx);
+        let partial = before.and_then(|t| delta.set.iter().find(|(id, _)| **id == t)).and_then(|(_, d)| d.last()).map(|d| d.pos.is_some());
+        delta.clear();
+        let key = app.canvas.key.clone().unwrap();
+        assert_eq!(
+            (key.isolated, key.revision),
+            (None, app.session.active().unwrap().revision),
+            "big {big}: the frame is shown for the document now"
+        );
+        if !big {
+            assert_eq!(partial, Some(true), "big {big}: the part near the edit is uploaded into the frame from before isolation mode");
+        }
+        let drawn = app.canvas.renderer.stats.drawn;
+        assert_ne!(drawn, usize::MAX, "big {big}: the edit was drawn");
+        assert_eq!(tex(&app) == before, !big, "big {big}: the frame from before isolation mode shows again only for a small edit");
+        // The same frame rendered whole.
+        app.canvas.key = None;
+        app.canvas.isolation_frame = None;
+        shapes(&mut app, &ctx);
+        let whole = app.canvas.renderer.stats.drawn;
+        if big {
+            assert_eq!(drawn, whole, "big {big}: the whole frame was rendered");
+        } else {
+            assert!(drawn < whole, "big {big}: only the part near the edit was drawn ({drawn} of {whole})");
+        }
+    }
+}
+
+/// A change of interface brightness in isolation mode drops the frame kept from before it, so
+/// leaving isolation mode renders the whole frame instead of showing the kept one.
+#[test]
+fn a_brightness_change_in_isolation_drops_the_frame_from_before_it() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, g) = isolation_canvas(&ctx);
+    let before = app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    shapes(&mut app, &ctx);
+    assert!(app.canvas.isolation_frame.is_some(), "entering isolation mode keeps the frame from before it");
+    let other = if app.ui.brightness.id() == "light" { "dark" } else { "light" };
+    app.run("window.brightness", json!({"brightness": other})).unwrap();
+    assert!(app.canvas.isolation_frame.is_none(), "the brightness change drops the kept frame");
+    app.run("object.exitIsolation", json!({})).unwrap();
+    app.canvas.renderer.stats.drawn = usize::MAX;
+    shapes(&mut app, &ctx);
+    assert_ne!(app.canvas.renderer.stats.drawn, usize::MAX, "leaving isolation mode rendered the frame");
+    assert_ne!(app.canvas.texture.as_ref().map(egui::TextureHandle::id), before, "the frame from before isolation mode is not shown");
+}
+
+/// After a zoom in isolation mode, leaving it renders the frame for the new view instead of showing
+/// the frame kept from before isolation mode, which was drawn at the old zoom.
+#[test]
+fn leaving_isolation_after_a_zoom_renders_the_new_view() {
+    let ctx = crate::testing::ui_context();
+    let (mut app, g) = isolation_canvas(&ctx);
+    let before = app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    shapes(&mut app, &ctx);
+    app.view_mut().unwrap().zoom *= 2.0;
+    shapes(&mut app, &ctx);
+    app.run("object.exitIsolation", json!({})).unwrap();
+    app.canvas.renderer.stats.drawn = usize::MAX;
+    shapes(&mut app, &ctx);
+    assert_ne!(app.canvas.renderer.stats.drawn, usize::MAX, "leaving isolation mode rendered the frame");
+    assert_ne!(app.canvas.texture.as_ref().map(egui::TextureHandle::id), before, "the frame drawn at the old zoom is not shown");
+}
+
+/// The frame kept from before isolation mode is dropped when the canvas shows another document,
+/// and when the UI moves to a new graphics context, whose textures the kept frame does not belong to.
+#[test]
+fn the_frame_from_before_isolation_is_dropped_with_its_document_and_context() {
+    let ctx = crate::testing::ui_context();
+    for new_context in [false, true] {
+        let (mut app, g) = isolation_canvas(&ctx);
+        app.adopt_context(&ctx);
+        app.run("object.isolate", json!({"id": g})).unwrap();
+        shapes(&mut app, &ctx);
+        assert!(app.canvas.isolation_frame.is_some(), "context {new_context}: entering isolation mode keeps the frame from before it");
+        if new_context {
+            app.adopt_context(&crate::testing::ui_context());
+        } else {
+            app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+            shapes(&mut app, &ctx);
+        }
+        assert!(app.canvas.isolation_frame.is_none(), "context {new_context}: the kept frame is dropped");
+    }
+}
+
 /// An edit to a 3D effect renders the part it changed on this thread, measured by the renderer
 /// that drew the frame shown ([`vectorcraft_render::Renderer::changed`]): it draws the part with
 /// the 3D art it made to measure it.

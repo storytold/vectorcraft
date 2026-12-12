@@ -32,9 +32,10 @@ const LOCKED_X: f64 = 2000.0;
 /// text).
 type Site = (&'static str, bool, &'static str, fn(&Document, &Selection, Point) -> String);
 
-/// The center of the first object of `ids`: where the center widget is looked for.
+/// The center point of the first object of `ids` ([`Node::center_point_with`]): where the center
+/// widget is looked for. A pie's is the middle of its whole ellipse, not of its bounding box.
 fn pointer(doc: &Document, ids: &[NodeId]) -> Point {
-    ids.first().and_then(|id| doc.node(*id)?.geometric_bounds_with(&doc.symbol_boxes())).map_or(Point::ZERO, |b| b.center())
+    ids.first().and_then(|id| doc.node(*id)?.center_point_with(&doc.symbol_boxes())).unwrap_or(Point::ZERO)
 }
 
 fn center_at(doc: &Document, sel: &Selection, p: Point) -> String {

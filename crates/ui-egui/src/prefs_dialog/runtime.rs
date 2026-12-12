@@ -74,6 +74,7 @@ pub fn apply_runtime(app: &mut VectorcraftApp, ctx: &egui::Context) {
         app.canvas.worker = None;
         app.canvas.worker_started = false;
         app.canvas.key = None;
+        app.canvas.isolation_frame = None;
     }
     let touch = ctx.input(|i| i.has_touch_screen());
     if touch != app.touch_screen {

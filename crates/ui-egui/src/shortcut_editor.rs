@@ -1032,6 +1032,7 @@ pub fn import_json(v: &Value) -> Result<(String, Overrides), String> {
         }
     }
     let mut out = stored::from_value(Value::Object(o.clone()));
+    // A hold on Zoom In expands its old defaults, without the shifted alias the set never had.
     stored::add_holds(&mut out, &v["holds"]);
     Ok((v.get("set").and_then(Value::as_str).map_or(CUSTOM, set_name).to_string(), out))
 }
@@ -1286,6 +1287,31 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     };
     let options = options();
     let sets = &mut app.ui.shortcut_sets;
+    // A set selected here is used directly (`Profiles::active_overrides`), not through `use_active_set`: pin its
+    // Zoom In once when the set is shown or selected, and say when the set is too full to take the entry.
+    let active = sets.active_name(&BUILTINS).to_string();
+    if app.shortcuts_pinned.as_deref() != Some(active.as_str()) {
+        let mut pinned = sets.active_overrides(&BUILTINS).clone();
+        match pin_zoom(&mut pinned, &snapshot()) {
+            stored::ZoomPin::Added => {
+                let live = pinned.clone();
+                match sets.store(pinned, &BUILTINS, CUSTOM) {
+                    // The picker loaded the unpinned set into the dialog's keymap: both it and the key stage take the
+                    // migrated bindings now, so OK cannot store the old ones back.
+                    Ok(_) => {
+                        keymap.set_overrides(live.clone());
+                        app.shortcut_overrides = Arc::new(live);
+                    }
+                    Err(e) => state.show_error(e.to_string()),
+                }
+            }
+            stored::ZoomPin::Full => state.show_error(crate::i18n::msg(
+                "the shortcut set is full: Zoom In's Cmd+= could not be added, so it still shares Cmd+Shift+= with the saved command",
+            )),
+            stored::ZoomPin::Nothing => {}
+        }
+        app.shortcuts_pinned = Some(active);
+    }
     if let Some((set, import)) = pending_review.take() {
         *reviewed = Some(set.clone());
         dialog(keymap, sets, hold, &options).review_import(ui, state, set, import);
@@ -1457,11 +1483,35 @@ fn keep(app: &mut VectorcraftApp, keymap: &Keymap) -> Result<(), String> {
     Ok(())
 }
 
+/// Pins Zoom In's primary shortcut in `overrides` with the app's command scopes: a command competes only at
+/// application scope, or as a dynamic menu row (a script, a workspace, a proof setup) that carries params. A panel,
+/// context or dialog command (Keyboard Shortcuts' Rename) does not.
+fn pin_zoom(overrides: &mut Overrides, snapshot: &Snapshot) -> stored::ZoomPin {
+    let p = crate::keymap::platform();
+    let defs = crate::keymap::catalog_defs(p, snapshot);
+    let is_app = |key: &str| {
+        let Some(command) = craft::keymap::CommandRef::parse_key(key) else { return false };
+        if matches!(command.id.split('.').next(), Some("typeEditor" | "canvasView" | "shortcutSets")) {
+            return false;
+        }
+        command.key() != command.id || defs.iter().find(|d| d.command.key() == command.key()).is_some_and(|d| d.scope.is_app())
+    };
+    stored::pin_zoom_primary(overrides, p, &is_app)
+}
+
 /// Hands the set in use to the key stage, each Effect menu item's shortcut under the command its
-/// item runs now.
-pub(crate) fn use_active_set(app: &mut VectorcraftApp) {
+/// item runs now. A set saved before Zoom In gained Cmd+Shift+= is migrated here, with the app's
+/// command scopes: this runs for the active set at startup and for each set selected later.
+pub(crate) fn use_active_set(app: &mut VectorcraftApp) -> stored::ZoomPin {
     let active = app.ui.shortcut_sets.active_overrides(&BUILTINS);
-    app.shortcut_overrides = Arc::new(crate::keymap::effect_keys_in(active, &snapshot().effects));
+    let mut overrides = active.clone();
+    let snapshot = snapshot();
+    let pin = pin_zoom(&mut overrides, &snapshot);
+    if pin == stored::ZoomPin::Full {
+        app.status("the shortcut set is full: Zoom In's Cmd+= could not be added, so it still shares Cmd+Shift+= with the saved command");
+    }
+    app.shortcut_overrides = Arc::new(crate::keymap::effect_keys_in(&overrides, &snapshot.effects));
+    pin
 }
 
 /// A chord in VectorCraft's spelling.
@@ -1641,7 +1691,15 @@ fn conflicts(app: &VectorcraftApp) -> Result<Value, String> {
     let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
     // The framework's Select All and Delete run the app's own (`shortcuts::engine_id`): one command, no clash.
     let same = |a: &str, b: &str| crate::shortcuts::engine_id(a) == Some(b) || crate::shortcuts::engine_id(b) == Some(a);
-    for c in keymap.conflicts().into_iter().filter(|c| c.kind == ConflictKind::Clash && !same(&c.a.0.id, &c.b.0.id)) {
+    // Cmd+Shift+= is deliberately shared: Superscript runs it with type selected, Zoom In otherwise. Only that one
+    // chord is exempt, and only when both commands have it among their defaults.
+    let shifted = stored::parse_vc("Cmd+Shift+=").map(|chord| Trigger::single(chord).effective(keymap.platform()));
+    let shared_zoom = |c: &craft::keymap::Conflict| {
+        Some(c.chord) == shifted
+            && matches!((c.a.0.id.as_str(), c.b.0.id.as_str()), ("type.superscript", "view.zoomIn") | ("view.zoomIn", "type.superscript"))
+            && keymap.twins_in(c)
+    };
+    for c in keymap.conflicts().into_iter().filter(|c| c.kind == ConflictKind::Clash && !same(&c.a.0.id, &c.b.0.id) && !shared_zoom(c)) {
         let ids = by.entry(c.chord.to_string()).or_default();
         for k in [entry_key(&c.a.0), entry_key(&c.b.0)] {
             if !ids.contains(&k) {
@@ -1800,8 +1858,12 @@ fn import_bytes(app: &mut VectorcraftApp, name: &str, bytes: &[u8]) -> Result<Va
 /// [`import`] of the set `v`.
 fn import_set(app: &mut VectorcraftApp, v: &Value) -> Result<Value, String> {
     let name = app.ui.shortcut_sets.import(&keymap_json(v)?, &BUILTINS).map_err(|e| e.to_string())?;
-    use_active_set(app);
-    Ok(json!({"set": name, "overrides": app.shortcut_overrides.len()}))
+    let pin = use_active_set(app);
+    let mut out = json!({"set": name, "overrides": app.shortcut_overrides.len()});
+    if pin == stored::ZoomPin::Full {
+        out["warning"] = json!("the shortcut set is full: Zoom In's Cmd+= could not be added, so it still shares Cmd+Shift+= with the saved command");
+    }
+    Ok(out)
 }
 
 /// `shortcuts.*` UI commands. `None` = not ours.
@@ -2257,6 +2319,20 @@ mod tests {
         assert_eq!(row(&mut app, "edit.cut").unwrap()["shortcut"], spelled("Cmd+X"));
         assert_eq!(row(&mut app, "tool:pen").unwrap()["shortcut"], spelled("F2"));
         assert_eq!(app.run("shortcuts.conflicts", json!({})).unwrap(), json!([]));
+    }
+
+    /// A native profile saved before Zoom In gained Cmd+Shift+= keeps its saved assignments: Fit All keeps the
+    /// shifted chord, Superscript stays without a shortcut, and Zoom In takes Cmd+=.
+    #[test]
+    fn a_saved_profile_that_gave_the_shifted_chord_to_fit_all_keeps_zoom_in_on_equals() {
+        let (mut app, _ctx) = app();
+        let mut sets = Profiles::default();
+        sets.save_as("Saved on main", overrides(json!({"type.superscript": "", "view.fitAll": "Cmd+Shift+="})), &BUILTINS).unwrap();
+        app.ui.shortcut_sets = sets;
+        use_active_set(&mut app);
+        assert_eq!(app.shortcut_overrides.get("view.zoomIn"), Some(&["Cmd+=".to_string()][..]));
+        assert_eq!(app.shortcut_overrides.get("view.fitAll"), Some(&["Cmd+Shift+=".to_string()][..]));
+        assert_eq!(app.shortcut_overrides.get("type.superscript").map(<[String]>::len), Some(0), "Superscript stays without a shortcut");
     }
 
     /// Cut, Copy and Paste take F2, F3 and F4 back, with their defaults, once the command that had

@@ -250,6 +250,42 @@ fn gamut_follows_a_profile_change() {
     assert_eq!(g.nearest(blue), fix);
 }
 
+/// The printable test reads the panel's display colors as display colors: a wide working RGB space gives the same
+/// verdict and the same nearest printable color as sRGB. Colour settings are process-wide, so it runs alone.
+#[test]
+fn gamut_reads_display_colors_in_a_wide_working_space() {
+    const CHILD: &str = "VECTORCRAFT_TEST_GAMUT_WIDE_WORKING_SPACE";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "panels::color::tests::gamut_reads_display_colors_in_a_wide_working_space", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated gamut test failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    let app = app();
+    let g = gamut(&app);
+    let colors = [Srgba::rgb(0.0, 0.6, 0.3), Srgba::rgb(0.8, 0.3, 0.1), Srgba::rgb(0.2, 0.4, 0.8), Srgba::rgb(0.0, 0.0, 1.0)];
+    let in_srgb: Vec<_> = colors.iter().map(|&c| g.nearest(c)).collect();
+    for profile in [cms::DISPLAY_P3, cms::PROPHOTO_RGB] {
+        cms::set_active(&cms::ColorSettings { rgb: profile.into(), ..Default::default() }).unwrap();
+        for (&c, srgb) in colors.iter().zip(&in_srgb) {
+            let wide = g.nearest(c);
+            assert_eq!(wide.is_some(), srgb.is_some(), "{profile}: {c:?} gives {wide:?}, sRGB {srgb:?}");
+            if let (Some(wide), Some(srgb)) = (wide, srgb) {
+                let off = [wide.r - srgb.r, wide.g - srgb.g, wide.b - srgb.b].map(f32::abs).into_iter().fold(0.0_f32, f32::max);
+                assert!(off < 2.0 / 255.0, "{profile}: {c:?} suggests {wide:?}, sRGB {srgb:?}");
+            }
+        }
+    }
+}
+
 /// After Undo of a step that moved the selected gradient stop past its neighbor, a picked color
 /// recolors that stop, not the neighbor at the index the step left selected.
 #[test]
