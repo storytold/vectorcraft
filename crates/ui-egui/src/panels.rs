@@ -949,7 +949,7 @@ pub(crate) fn current_stroke(app: &VectorcraftApp) -> Option<StrokeLayer> {
 }
 
 /// Which Stroke panel values the selection doesn't share and whether Align Stroke applies
-/// ([`vectorcraft_engine::DocState::stroke_mixed`]), cached per document revision. While the Type
+/// ([`vectorcraft_engine::Session::stroke_mixed`]), cached per document revision and active Appearance row. While the Type
 /// tool edits text, the selected characters' stroke shows as it is, and aligns to their glyphs.
 /// While the Live Paint Bucket is active, the panel shows the one stroke it paints with, as it does
 /// with nothing selected.
@@ -961,11 +961,11 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
         return StrokeMixed { can_align: true, ..Default::default() };
     }
     let Some(st) = app.session.active() else { return StrokeMixed::default() };
-    let key = (st.uid, st.revision);
-    match pstate::<Option<((u64, u64), StrokeMixed)>>(ctx, "stroke-mixed") {
+    let key = (st.uid, st.revision, app.session.appearance_item());
+    match pstate::<Option<((u64, u64, Option<usize>), StrokeMixed)>>(ctx, "stroke-mixed") {
         Some((k, mixed)) if k == key => mixed,
         _ => {
-            let mixed = st.stroke_mixed();
+            let mixed = app.session.stroke_mixed();
             set_pstate(ctx, "stroke-mixed", Some((key, mixed)));
             mixed
         }
@@ -973,13 +973,13 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
 }
 
 /// Opacity and blend mode as the Transparency panel and Control bar show them: the Appearance
-/// panel's active item's, else the first picked gradient mesh point's opacity (which
+/// panel's active item's (including a selected type path's own row), else the first picked gradient mesh point's opacity (which
 /// `transparency.set` changes then) with its object's blend mode, else the first selected object's.
 pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMode)> {
-    let n = first_node(app)?;
-    if let Some(it) = app.session.appearance_item().and_then(|i| n.appearance.items.get(i)) {
-        return Some((it.opacity(), it.blend()));
+    if let Some(values) = app.session.appearance_item_transparency() {
+        return Some(values);
     }
+    let n = first_node(app)?;
     let picked = app.session.mesh_points_picked().and_then(|points| {
         let (id, v) = points.first()?;
         let d = &app.session.active()?.doc;

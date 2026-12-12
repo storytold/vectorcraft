@@ -1855,6 +1855,19 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
             hit_painted(n, p, opt, symbols)
         }
         NodeKind::Text(_) | NodeKind::PlacedDocument(_) => {
+            if !opt.outline
+                && let Some(shape) = n.type_path_shape()
+                && (shape.appearance.has_visible_fill() || shape.appearance.painted_strokes().next().is_some())
+                && let Some(bp) = shape.stroke_path()
+            {
+                // The type path's own fill and stroke take a click as a path's do.
+                if let Some(hit) = hit_stroke(&shape, &bp, FillRule::NonZero, p, opt) {
+                    return Some(hit);
+                }
+                if !opt.path_only && shape.appearance.has_visible_fill() && fill_contains(&bp, FillRule::NonZero, p) {
+                    return Some(HitKind::Fill);
+                }
+            }
             n.geometric_bounds_with(symbols).filter(|b| b.inflate(opt.tol, opt.tol).contains(p))?;
             match &n.kind {
                 NodeKind::Text(t) if !opt.area_type_interior => in_area_type_art(n, t, p, opt.tol).unwrap_or(true).then_some(HitKind::Bounds),
@@ -2951,6 +2964,26 @@ fn path_touches_bezpath(bp: &BezPath, fill: Option<FillRule>, stroke: StrokeTest
     false
 }
 
+/// Does a marquee touch the visible fill or stroke of a type path, using the path paint tests?
+fn type_path_touches(n: &Node, probe: &Probe, ignore_fills: bool) -> bool {
+    let Some(shape) = n.type_path_shape() else { return false };
+    let Some(bp) = shape.stroke_path() else { return false };
+    let ap = &shape.appearance;
+    let fill = (!ignore_fills && ap.has_visible_fill()).then_some(FillRule::NonZero);
+    if fill.is_none() && ap.painted_strokes().next().is_none() {
+        return false;
+    }
+    let stroke = StrokeTest::Appearance(ap, FillRule::NonZero);
+    match probe {
+        Probe::Path { segs, bounds } => path_touches_bezpath(&bp, fill, stroke, segs, *bounds),
+        Probe::Rect(r) => {
+            let corners = [r.origin(), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1), r.origin()];
+            let segs: Vec<_> = corners.windows(2).map(|w| (w[0], w[1])).collect();
+            bp.segments().any(|seg| r.contains(seg.start())) || path_touches_bezpath(&bp, fill, stroke, &segs, *r)
+        }
+    }
+}
+
 /// Does a path probe touch text object `t` (in `n`), following [`hit_leaf`] (`type_path_only`
 /// picks baselines/frame/type-path; otherwise area type skips the empty part of its frame)?
 fn path_touches_text(n: &Node, t: &crate::TextObject, s: &SymbolBoxes, segs: &[(Point, Point)], bounds: Rect, rules: Rules) -> bool {
@@ -3613,10 +3646,13 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                 };
                 frame_hit || !outline && painted_touches(n, s, probe, rules.ignore_fills)
             }
-            NodeKind::Text(t) => match probe {
-                Probe::Rect(_) => box_touches(n, s, probe),
-                Probe::Path { segs, bounds } => path_touches_text(n, t, s, segs, *bounds, rules),
-            },
+            NodeKind::Text(t) => {
+                !outline && !rules.type_path_only && type_path_touches(n, probe, rules.ignore_fills)
+                    || match probe {
+                        Probe::Rect(_) => box_touches(n, s, probe),
+                        Probe::Path { segs, bounds } => path_touches_text(n, t, s, segs, *bounds, rules),
+                    }
+            }
             NodeKind::Mesh(m) => match probe {
                 Probe::Path { segs, bounds } => {
                     let bp = m.outline().to_bezpath();

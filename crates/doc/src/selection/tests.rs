@@ -16,6 +16,51 @@ fn basic_ops() {
     assert!(s.is_empty());
 }
 
+/// Selected type paths are all the selected objects: adding another object ends them, removing
+/// them with either removal method keeps the rest, and a new selection clears them.
+#[test]
+fn type_paths_end_when_the_selection_holds_anything_else() {
+    let mut s = Selection::default();
+    s.set_type_paths([NodeId(1), NodeId(2)]);
+    assert!(s.is_type_paths());
+    s.remove(NodeId(1));
+    assert!(s.is_type_paths() && s.objects == [NodeId(2)]);
+    s.add(NodeId(3));
+    assert!(!s.is_type_paths() && s.type_paths.is_empty());
+    s.set_type_paths([NodeId(1), NodeId(2), NodeId(3)]);
+    s.remove_all([NodeId(1), NodeId(3)]);
+    assert!(s.is_type_paths() && s.objects == [NodeId(2)]);
+    assert_eq!(s.type_paths, BTreeSet::from([NodeId(2)]));
+    s.remove_all([NodeId(2)]);
+    assert!(!s.is_type_paths() && s.type_paths.is_empty());
+    s.set_type_paths([NodeId(2)]);
+    s.set([NodeId(2)]);
+    assert!(!s.is_type_paths());
+}
+
+/// Pruning keeps valid type paths, then ends the mode for the whole selection when one selected
+/// type object enters perspective, preserving the selected objects for ordinary paint commands.
+#[test]
+fn prune_ends_type_path_selection_when_type_enters_perspective() {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let ids = [d.alloc_id(), d.alloc_id()];
+    for id in ids {
+        let mut t = crate::TextObject::point(craft_geom::Point::ZERO, "Hi", Default::default());
+        t.kind = crate::TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0)) };
+        d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+    }
+    let mut s = Selection::default();
+    s.set_type_paths(ids);
+    s.prune(&d);
+    assert!(s.is_type_paths());
+    d.node_mut(ids[0]).unwrap().extras_mut().perspective = Some(Box::new(crate::PerspectiveAttachment::new("left", 0.0)));
+    s.prune(&d);
+    assert_eq!(s.objects, ids);
+    assert!(s.type_paths.is_empty());
+    assert!(!s.is_type_paths());
+}
+
 #[test]
 fn remove_all_does_what_removing_each_does() {
     let mut s = Selection::default();

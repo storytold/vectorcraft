@@ -30,6 +30,19 @@ impl Node {
         n
     }
 
+    /// The type path of type `self` as the path object it draws as, behind the characters: its
+    /// frame or path in document space, with the type path's own fills and strokes
+    /// ([`crate::TextObject::type_path_appearance`]) and this node's id. None for anything else,
+    /// for type in perspective, and for a type path without fills or strokes.
+    pub fn type_path_shape(&self) -> Option<Node> {
+        let NodeKind::Text(t) = &self.kind else { return None };
+        if self.extras().perspective.is_some() {
+            return None;
+        }
+        let ap = t.type_path_appearance()?;
+        Some(Node::path(self.id, t.type_path_outline()?, ap.clone()))
+    }
+
     pub fn group(id: NodeId, children: Vec<Arc<Node>>) -> Self {
         Self::new(id, NodeKind::Group { children, clip: false })
     }
@@ -545,7 +558,7 @@ impl Node {
     }
 
     /// The box of [`Node::visual_bounds`], or of [`Node::visual_bounds_with`] when `symbols` is
-    /// given.
+    /// given. Type path strokes contribute only outside perspective, where the type path draws.
     pub(crate) fn visual(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         match &self.kind {
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
@@ -596,8 +609,9 @@ impl Node {
                 self.projected(Some(b)).map(|b| b.inflate(o, o))
             }
             NodeKind::Text(t) => {
-                // The characters' strokes paint around the glyphs.
-                let o = self.appearance.outset().max(t.char_stroke_outset());
+                // The characters' strokes paint around the glyphs, and the type path's around it.
+                let path_outset = if self.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
+                let o = self.appearance.outset().max(t.char_stroke_outset()).max(path_outset);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             // An image is measured by its frame, without its own fills and strokes.
@@ -637,6 +651,7 @@ impl Node {
         }
     }
 
+    /// Transform geometry and paint, including type path paint, with the requested scaling policy.
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
         self.transform_extras(a, sc);
         // The path the objects are attached to, before it is transformed.
@@ -694,6 +709,7 @@ impl Node {
                 }
             }
             NodeKind::Text(t) => {
+                t.transform_type_path_paint(a, sc);
                 t.transform(a);
                 // Character strokes scale with the type: undo that when strokes keep their weight.
                 if sc.keep_type_strokes
@@ -1168,6 +1184,43 @@ impl Node {
                 .any(|i| i.visible() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint()) || effects(i.effects())))
             // Characters' own fills and strokes, which draw with the object.
             || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
+    }
+}
+
+/// Transform support shared by whole-object transforms and area-frame resizing.
+impl crate::TextObject {
+    /// Transform this type's type path paint by `a` before changing its geometry. What `sc` scales
+    /// scales as on a path, and gradients move with the type path,
+    /// pinned to the original geometry and stroke bounds before scaling the appearance when refitting
+    /// would not follow `a`. SVG filter origins move with the type path.
+    pub fn transform_type_path_paint(&mut self, a: Affine, sc: &Scaling) {
+        if self.type_path_paint.is_none() {
+            return;
+        }
+        let k = Scaling::factor(a);
+        // The frame's bounds are measured only when a gradient is pinned to them.
+        let pin = !keeps_gradient_fit(a)
+            && !(sc.keep_fit_when_flat && flattens(a))
+            && self.type_path_paint.as_deref().is_some_and(|ap| ap.gradients().next().is_some());
+        let frame = if pin { self.type_path_outline().and_then(|p| p.bounds()) } else { None };
+        let Some(ap) = self.type_path_paint.as_deref_mut() else { return };
+        if let Some(b) = frame {
+            ap.pin_gradients(b);
+        }
+        if let Some(k) = k
+            && sc.strokes
+        {
+            ap.scale_strokes(k);
+            if let Some(f) = sc.effects {
+                ap.scale_effects(k, f);
+            }
+        }
+        if ap.gradients().next().is_some() {
+            ap.transform_gradients(a);
+        }
+        if ap.has_svg_filter() {
+            ap.transform_svg_filters(a);
+        }
     }
 }
 

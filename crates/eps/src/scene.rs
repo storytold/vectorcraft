@@ -973,6 +973,12 @@ impl<'a> Scene<'a> {
         if !invertible(t.xf) {
             return;
         }
+        // The type path's own fills and strokes paint behind the characters.
+        if let Some(shape) = n.type_path_shape()
+            && let NodeKind::Path { path, rule, .. } = &shape.kind
+        {
+            self.shape(&shape, &path.to_bezpath(), *rule);
+        }
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
         let tb = t.xf.transform_rect_bbox(layout.bounds);
         let (below, above) = n.appearance.split_contents();

@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Width Profile",
             [],
             None,
-            "{ids?|id?, points: [[t, left, right]…] (width factors, 1 = the stroke weight) | null = uniform}",
+            "{ids?|id?, points: [[t, left, right]…] (width factors, 1 = the stroke weight) | null = uniform} Selected type paths without non-null ids or id edit their active or top stroke row (item?: stroke item index|null, aligned?: bool, target?: \"object\"|\"contents\", as stroke.set).",
             has_doc,
             width_profile_set
         ),
@@ -485,6 +485,8 @@ fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// Set or clear variable width on selected strokes, using the active or top stroke of selected
+/// type paths unless non-null object targets are given. Unchanged strokes record no undo step.
 fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.widthProfile.set";
     let profile = match p.get("points") {
@@ -505,6 +507,18 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(C, "points must be an array or null")),
     };
+    let type_paths = super::typepath::targets(s, p)?;
+    if !type_paths.is_empty() {
+        let _ = super::appearance::item_target(s, p, C)?;
+        let index = super::typepath::item(s, p, &type_paths, false, C)?;
+        super::typepath::edit(s, &type_paths, "Width Profile", |ap, _, _| {
+            if let Some(st) = ap.stroke_at_mut(index) {
+                st.profile = profile.clone();
+            }
+            Ok(())
+        })?;
+        return ok();
+    }
     let doc = &s.doc()?.doc;
     let mut ids: Vec<NodeId> = targets(s, p)?.into_iter().map(|id| stroke_owner(doc, id)).collect();
     ids.sort_unstable();

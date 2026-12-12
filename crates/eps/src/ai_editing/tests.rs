@@ -5667,6 +5667,30 @@ fn type_written_as_outlines_leaves_no_style_for_its_colors() {
     assert!(!text.contains("/SimpleStyle"), "{text}");
 }
 
+/// The text document holds no type path paint: area type whose type path has a fill is written
+/// as type with the warning that some of its attributes are left out; without one, nothing is
+/// reported.
+#[test]
+fn a_type_paths_fill_is_warned_as_left_out() {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut doc = Document::new(300.0, 200.0);
+    let mut area = TextObject::point(Point::ZERO, "Framed", CharStyle { size: 12.0, ..CharStyle::default() });
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 60.0)) };
+    area.xf = Affine::IDENTITY;
+    let node = text_node(&mut doc, area);
+    let id = node.id;
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, node).unwrap();
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(solid(Color::gray(0.5)), Paint::None, 0.0)));
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert_eq!(out.warnings, [writer::TYPE_ATTRIBUTES]);
+    assert!(String::from_utf8_lossy(&out.program).contains("%AI11_BeginTextDocument"), "still written as type");
+}
+
 #[test]
 fn type_is_written_again_as_the_same_bytes() {
     let doc = typed();

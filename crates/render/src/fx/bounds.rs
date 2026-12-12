@@ -670,7 +670,8 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 /// ([`reshaped_art_effects_reach`]). With `after_reshape` false, they are measured on the art
 /// before those effects run ([`art_effects_reach`]), which `symbols` keeps for each symbol and
 /// linear part. With `brush` true, the members of a group or layer are measured with the room
-/// their brushed strokes leave for brush art ([`member_cull_bounds`]).
+/// their brushed strokes leave for brush art ([`member_cull_bounds`]). Text also includes its
+/// synthesized type path, measured like an ordinary path with its effects and brush art.
 fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: bool) -> Option<Rect> {
     // A layer is measured in the mode its Layer Options draw it in, as the renderer measures the
     // members of a group or layer without effects ([`crate::Renderer::bounds_of`]).
@@ -768,7 +769,11 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
         _ => {
             let b = n.visual_bounds_with(symbols)?;
             let b = match &n.kind {
-                NodeKind::Text(t) => craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset())).unwrap_or(b),
+                NodeKind::Text(t) => {
+                    let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+                    let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
+                    craft_geom::union_opt(text, path).unwrap_or(b)
+                }
                 _ => with_clip_region(symbols, n, b),
             };
             let a = live_content_reach(symbols, n);

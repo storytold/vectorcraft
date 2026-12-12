@@ -5,7 +5,7 @@ use super::{
     shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::kept_paths::{self, KeptPath};
-use crate::node_checks::{holds_measured_three_d, measures_three_d};
+use crate::node_checks::{holds_measured_three_d, holds_type_path_three_d, measures_three_d};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
 
 /// The key of `a`'s cull bounds in [`Renderer::geom`]: its address, and in its lowest bits what the
@@ -24,10 +24,13 @@ fn geom_key(a: &Node) -> usize {
 
 const _: () = assert!(std::mem::align_of::<Node>() >= 8, "geom_key keeps three bits below a node's address");
 
+/// Whether `node`'s cull bounds come from 3D art: its own 3D effect, the 3D effect of the type
+/// path that type draws, or such art in a symbol an instance shows.
 fn needs_three_d_bounds(symbols: &SymbolBoxes, node: &Node) -> bool {
     measures_three_d(node)
+        || matches!(node.kind, NodeKind::Text(_)) && holds_type_path_three_d(node)
         || matches!(&node.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.symbol(symbol).is_some_and(
-            |s| holds_measured_three_d(&s.art) || holds_instance(&s.art) && symbols.has_effects(symbol)
+            |s| holds_measured_three_d(&s.art) || holds_type_path_three_d(&s.art) || holds_instance(&s.art) && symbols.has_effects(symbol)
         ))
 }
 
@@ -469,6 +472,7 @@ impl Renderer {
             && a.blend == vectorcraft_color::BlendMode::Normal
             && !fx::has_fx(a)
         {
+            self.draw_type_path(ctx, f, a);
             let t = &*f.doc.inline_resolved(t);
             let (g, kept) = match f.text_snap(t) {
                 Some(xf) => (Arc::new(text_geom_snapped(t, Some(xf))), false),

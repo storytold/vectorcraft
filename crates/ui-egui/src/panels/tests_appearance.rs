@@ -329,6 +329,117 @@ fn object_row_names_the_selection_like_the_control_bar() {
     assert!(shows(&mut panel, "Type"));
 }
 
+/// A selected type path is "Path", and the panel lists its own fill and stroke, not the type's
+/// Characters row. Clicking its stroke row makes that row active for stroke edits.
+#[test]
+fn a_selected_type_path_lists_as_a_path_with_its_fill_and_stroke() {
+    let app = app_with_rect();
+    let mut panel = Panel::new(app, appearance::show);
+    let t = run(&mut panel.app(), "text.create", json!({"x": 10, "y": 150, "size": 12, "area": {"width": 100, "height": 40}, "text": "Hi"}))["id"]
+        .clone();
+    run(&mut panel.app(), "select.set", json!({ "ids": [t] }));
+    assert!(shows(&mut panel, "Characters"));
+    run(&mut panel.app(), "select.typePath", json!({ "ids": [t] }));
+    run(&mut panel.app(), "paint.setFill", json!({ "color": "#ff0000" }));
+    run(&mut panel.app(), "paint.setStroke", json!({ "color": "#0000ff" }));
+    assert_eq!(appearance::object_label(&panel.app()), "Path");
+    assert!(shows(&mut panel, "Path") && shows(&mut panel, "Fill:") && shows(&mut panel, "Stroke:"));
+    assert!(!shows(&mut panel, "Characters"));
+    click_row(&mut panel, "Stroke:", egui::Modifiers::NONE);
+    assert_eq!(panel.app().session.appearance_item(), Some(1));
+    run(&mut panel.app(), "stroke.set", json!({"weight": 6}));
+    assert_eq!(panel.app().session.shown_stroke().unwrap().width, 6.0);
+}
+
+/// An Appearance panel with an area type path selected and both of its paint rows visible.
+fn selected_type_path_panel() -> Panel {
+    let mut app = app_with_rect();
+    let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "area": {"width": 100, "height": 40}, "text": "Hi"}))["id"].clone();
+    run(&mut app, "select.typePath", json!({"ids": [id]}));
+    run(&mut app, "paint.setFill", json!({"color": "#ff0000"}));
+    run(&mut app, "paint.setStroke", json!({"color": "#0000ff"}));
+    appearance_panel(app, &[])
+}
+
+/// The document, undo and redo depths, and status before an unsupported stack gesture.
+fn stack_gesture_state(panel: &Panel) -> (std::sync::Arc<vectorcraft_doc::Document>, usize, usize, String) {
+    let app = panel.app();
+    let st = app.session.active().expect("a document");
+    (st.doc.clone(), st.history.undo.len(), st.history.redo.len(), app.ui.status.clone())
+}
+
+/// Both type path paint menus expose Duplicate and Delete as disabled menu items.
+#[test]
+fn type_path_row_menus_disable_duplicate_and_delete() {
+    for (row, duplicate, delete) in [("Fill:", "Duplicate Fill", "Delete Fill"), ("Stroke:", "Duplicate Stroke", "Delete Stroke")] {
+        let mut panel = selected_type_path_panel();
+        panel.secondary_click(row);
+        assert!(!panel.menu_item_enabled(duplicate), "{duplicate} is disabled");
+        assert!(!panel.menu_item_enabled(delete), "{delete} is disabled");
+    }
+}
+
+/// Delete on a selected type path paint row leaves the document, history and status unchanged.
+#[test]
+fn delete_on_a_type_path_row_does_not_attempt_a_stack_edit() {
+    let mut panel = selected_type_path_panel();
+    click_row(&mut panel, "Stroke:", egui::Modifiers::NONE);
+    let before = stack_gesture_state(&panel);
+    panel.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert_eq!(stack_gesture_state(&panel), before);
+}
+
+/// A type path paint row cannot start a list drag; release leaves the document, history and status unchanged.
+#[test]
+fn dragging_a_type_path_row_does_not_offer_reordering() {
+    let mut panel = selected_type_path_panel();
+    let from = row_spot(&mut panel, "Fill:");
+    let to = row_spot(&mut panel, "Stroke:");
+    let before = stack_gesture_state(&panel);
+    panel.drag_hold_between(from, to);
+    assert!(craft::ui::runtime::drag::active::<craft::ui::contract::ListDrag<appearance::RowKey>>(panel.ctx()).is_none());
+    panel.release();
+    assert_eq!(stack_gesture_state(&panel), before);
+}
+
+/// Ordinary path paint menus enable Duplicate and Delete, each changing the stack in one undo step.
+#[test]
+fn ordinary_path_row_menus_allow_duplicate_and_delete() {
+    for (action, duplicates) in [("Duplicate Stroke", true), ("Delete Stroke", false)] {
+        let mut panel = appearance_panel(app_with_rect(), &[]);
+        let before = stack_items(&panel.app());
+        let undo = panel.app().session.active().expect("a document").history.undo.len();
+        panel.secondary_click("Stroke:");
+        assert!(panel.menu_item_enabled("Duplicate Stroke"));
+        assert!(panel.menu_item_enabled("Delete Stroke"));
+        panel.click_menu_item(action);
+        let after = stack_items(&panel.app());
+        assert_eq!(after.len(), if duplicates { before.len() + 1 } else { before.len() - 1 });
+        assert_eq!(panel.app().session.active().expect("a document").history.undo.len(), undo + 1);
+        run(&mut panel.app(), "edit.undo", json!({}));
+        assert_eq!(stack_items(&panel.app()), before);
+    }
+}
+
+/// Ordinary path rows still delete by keyboard and reorder by dragging, with each edit undoable in one step.
+#[test]
+fn ordinary_path_rows_allow_delete_and_reorder() {
+    let mut panel = appearance_panel(app_with_rect(), &[]);
+    click_row(&mut panel, "Stroke:", egui::Modifiers::NONE);
+    let before = stack_items(&panel.app());
+    let undo = panel.app().session.active().expect("a document").history.undo.len();
+    panel.key(egui::Key::Delete, egui::Modifiers::NONE);
+    assert_eq!(stack_items(&panel.app()), before[..before.len() - 1]);
+    assert_eq!(panel.app().session.active().expect("a document").history.undo.len(), undo + 1);
+    run(&mut panel.app(), "edit.undo", json!({}));
+    assert_eq!(stack_items(&panel.app()), before);
+    drag_row(&mut panel, "Fill:", "Stroke:", egui::Modifiers::NONE);
+    assert_eq!(stack_items(&panel.app()), before.iter().copied().rev().collect::<Vec<_>>());
+    assert_eq!(panel.app().session.active().expect("a document").history.undo.len(), undo + 1);
+    run(&mut panel.app(), "edit.undo", json!({}));
+    assert_eq!(stack_items(&panel.app()), before);
+}
+
 /// The selected object's fills/strokes as (is fill, stroke weight).
 fn stack_items(app: &VectorcraftApp) -> Vec<(bool, Option<f32>)> {
     first_selected(app)

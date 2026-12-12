@@ -75,6 +75,13 @@ pub struct Selection {
     /// ([`crate::objects_on_path::ObjectsOnPath::members`]). Any other selection change clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_path_member: Option<NodeId>,
+    /// Area type and type on a path whose type path is selected with Direct Selection or Group
+    /// Selection ([`Self::set_type_paths`]): they are all the selected objects, and the fill and
+    /// stroke commands paint their type paths ([`crate::TextObject::type_path_paint`]) instead of
+    /// their characters. Removing selected type paths keeps the remaining type paths selected in
+    /// this mode; selecting ordinary objects ends it.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub type_paths: BTreeSet<NodeId>,
 }
 
 /// See [`Selection::symbol_part`].
@@ -112,6 +119,19 @@ impl Selection {
         self.key_anchor = None;
         self.symbol_part = None;
         self.on_path_member = None;
+        self.type_paths.clear();
+    }
+    /// Select only the type paths of `ids` (see [`Selection::type_paths`]): area type and type on a
+    /// path, each selected as its type path.
+    pub fn set_type_paths(&mut self, ids: impl IntoIterator<Item = NodeId>) {
+        let ids: Vec<NodeId> = ids.into_iter().collect();
+        self.set(ids.iter().copied());
+        self.type_paths.extend(ids);
+    }
+    /// Is [`Selection::type_paths`] nonempty, with every selected object id in it?
+    /// Other selection kinds, such as guides, are not checked.
+    pub fn is_type_paths(&self) -> bool {
+        !self.type_paths.is_empty() && self.objects.iter().all(|id| self.type_paths.contains(id))
     }
     /// Select only the Objects on Path group `group`, with its object `member` (see
     /// [`Selection::on_path_member`]).
@@ -146,6 +166,7 @@ impl Selection {
         self.slices.clear();
         self.symbol_part = None;
         self.on_path_member = None;
+        self.type_paths.clear();
         if !self.objects.contains(&id) {
             self.objects.push(id);
         }
@@ -155,6 +176,7 @@ impl Selection {
         self.slices.clear();
         self.symbol_part = None;
         self.on_path_member = None;
+        self.type_paths.remove(&id);
         self.objects.retain(|x| *x != id);
         self.anchors.remove(&id);
         self.segments.remove(&id);
@@ -175,6 +197,7 @@ impl Selection {
         self.slices.clear();
         self.symbol_part = None;
         self.on_path_member = None;
+        self.type_paths.retain(|x| !ids.contains(x));
         self.objects.retain(|x| !ids.contains(x));
         for id in &ids {
             self.anchors.remove(id);
@@ -275,13 +298,15 @@ impl Selection {
         self.each(ids, false);
     }
     /// [`Self::toggle`] for each of `ids` in order, going through the selected objects once. An id
-    /// listed twice is removed and then added again at the end.
+    /// listed twice is removed and then added again at the end. Removing objects keeps the remaining
+    /// type paths selected as type paths; adding an object ends that mode.
     pub fn toggle_all(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         self.each(ids, true);
     }
     /// [`Self::add_all`], or [`Self::toggle_all`] when `toggle` is set. Each selected object slot
     /// carries the number of the activation that made it; an id's slots are kept only when they
-    /// carry its current activation, so a removal drops every slot of the id at once.
+    /// carry its current activation, so a removal drops every slot of the id at once. A toggle
+    /// that only removes objects preserves the remaining type path selection.
     fn each(&mut self, ids: impl IntoIterator<Item = NodeId>, toggle: bool) {
         use std::collections::hash_map::{Entry, HashMap};
         let ids: Vec<NodeId> = ids.into_iter().collect();
@@ -292,6 +317,9 @@ impl Selection {
         self.slices.clear();
         self.symbol_part = None;
         self.on_path_member = None;
+        if !toggle {
+            self.type_paths.clear();
+        }
         // Up to [`FEW_TO_ADD`] objects to add are each looked for in the selected objects; more go
         // through a table of the selected objects.
         if !toggle && ids.len() <= FEW_TO_ADD {
@@ -308,12 +336,14 @@ impl Selection {
         for id in ids {
             match live.entry(id) {
                 Entry::Vacant(e) => {
+                    self.type_paths.clear();
                     let activation = added.len() + 1;
                     e.insert(activation);
                     added.push((id, activation));
                 }
                 Entry::Occupied(e) if toggle => {
                     e.remove();
+                    self.type_paths.remove(&id);
                     removed = true;
                     self.anchors.remove(&id);
                     self.segments.remove(&id);
@@ -394,7 +424,8 @@ impl Selection {
         let previous = ai.checked_sub(1).or_else(|| sp.closed.then_some(sp.segment_count()).and_then(|n| n.checked_sub(1)));
         (previous.is_some_and(|i| segments.contains(&(si, i))), segments.contains(&(si, ai)))
     }
-    /// Drop ids that no longer exist or are no longer editable.
+    /// Drop ids that no longer exist or are no longer editable, and end type path selection
+    /// when a selected object no longer has a type path outside perspective.
     pub fn prune(&mut self, doc: &Document) {
         // Every id this looks up, found in one walk of the tree.
         let ids = self.objects.iter().chain(self.anchors.keys()).chain(self.segments.keys()).copied().chain(self.key).chain(self.target);
@@ -402,6 +433,19 @@ impl Selection {
         // A ruler guide is selected in `guides` only, never as an object, an anchor or the key.
         found.retain(|_, p| !doc.node_at(p).is_some_and(|n| n.is_ruler_guide()));
         self.objects.retain(|id| found.contains_key(id));
+        // A type path stays selected while its type is and still has a type path outside
+        // perspective, and while the selected objects are all type paths.
+        let objects: std::collections::HashSet<NodeId> =
+            if self.type_paths.is_empty() { Default::default() } else { self.objects.iter().copied().collect() };
+        self.type_paths.retain(|id| {
+            objects.contains(id)
+                && found.get(id).and_then(|p| doc.node_at(p)).is_some_and(|n| {
+                    n.extras().perspective.is_none() && matches!(&n.kind, crate::NodeKind::Text(t) if t.type_path_outline().is_some())
+                })
+        });
+        if !self.objects.iter().all(|id| self.type_paths.contains(id)) {
+            self.type_paths.clear();
+        }
         self.anchors.retain(|id, _| found.contains_key(id));
         self.segments.retain(|id, refs| {
             let Some(path) = found.get(id).and_then(|p| doc.node_at(p)).and_then(|n| n.path_data()) else { return false };
@@ -540,6 +584,7 @@ impl Selection {
             self.symbol_part = None;
         }
         self.objects.retain(|o| !gone.contains(o));
+        self.type_paths.retain(|o| !gone.contains(o));
         self.anchors.retain(|id, _| !gone.contains(id));
         self.segments.retain(|id, _| !gone.contains(id));
         if self.key.is_some_and(|k| gone.contains(&k)) {

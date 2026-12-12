@@ -1,7 +1,7 @@
 //! Gradient tool (G) and the gradient annotator.
 //!
 //! Drag across selected objects to set the gradient vector of the paint behind the active proxy
-//! (fill or stroke; type objects' runs), a solid paint becoming the default gradient. With nothing
+//! (fill or stroke; type objects' runs or selected type paths), a solid paint becoming the default gradient. With nothing
 //! selected, the press targets the object under the
 //! pointer; a click inside selected art applies the gradient from that point.
 //!
@@ -39,12 +39,14 @@
 //!
 //! On a freeform gradient the tool edits its points instead (see `freeform`).
 
+use std::borrow::Cow;
+
 use craft_geom::{Affine, Point, Shape, Vec2, constrain_angle_from};
 use serde_json::{Value, json};
 use vectorcraft_color::gradient::{duplicate_stop, insert_stop, midpoint_from_pos, midpoint_pos, move_stop, remove_stop, set_midpoint};
 use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientStop};
-use vectorcraft_doc::NodeId;
 use vectorcraft_doc::hit::hit_test;
+use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use super::freeform::{self, Annotator as FreeformAnnotator};
 use super::paint_owner;
@@ -111,9 +113,11 @@ pub enum Part {
 }
 
 impl Annotator {
+    /// The first selected gradient, reading the frame paint when only type paths are selected.
     pub fn of(cx: &ToolContext) -> Option<Self> {
         cx.selection.objects.iter().find_map(|id| {
-            let (g, geom) = cx.doc.node(*id)?.proxy_gradient(!cx.fill_active, cx.appearance_item)?;
+            let n = paint_node(cx, *id)?;
+            let (g, geom) = n.proxy_gradient(!cx.fill_active, cx.appearance_item)?;
             (g.gradient.kind != GradientKind::Freeform).then(|| Self { geom, gradient: g.gradient.clone() })
         })
     }
@@ -354,10 +358,22 @@ fn along_bar(geom: &GradientGeom, p: Point, min: f64) -> Option<Point> {
     Some(geom.start + u * (p - geom.start).dot(u).max(min.min(len)))
 }
 
-/// The vector a click applies to `id`: its current gradient's, else the default fit on its box.
+/// The selected paint owner, using a type path's own appearance and document-space geometry
+/// while only type paths are selected, including frames that have no paint yet.
+fn paint_node<'a>(cx: &ToolContext<'a>, id: NodeId) -> Option<Cow<'a, Node>> {
+    let n = cx.doc.node(id)?;
+    if cx.selection.is_type_paths() {
+        let NodeKind::Text(t) = &n.kind else { return None };
+        return Some(Cow::Owned(Node::path(id, t.type_path_outline()?, t.type_path_paint.as_deref().cloned().unwrap_or_default())));
+    }
+    Some(Cow::Borrowed(n))
+}
+
+/// The vector a click applies to `id`: the targeted object's or type path's current gradient,
+/// else the default fit on its box.
 fn click_vector(cx: &ToolContext, id: NodeId) -> Option<Vec2> {
     let stroke = !cx.fill_active;
-    let n = cx.doc.node(id)?;
+    let n = paint_node(cx, id)?;
     if let Some((_, g)) = n.proxy_gradient(stroke, cx.appearance_item) {
         return Some(g.end - g.start);
     }
@@ -529,6 +545,7 @@ impl GradientTool {
         out
     }
 
+    /// Commit a drag or apply a click to the hit object, keeping type path clicks on that path alone.
     fn release(&mut self, cx: &ToolContext, p: Point) -> Vec<Action> {
         self.snap.clear();
         let Some(g) = self.gesture.take() else { return vec![] };
@@ -558,6 +575,10 @@ impl GradientTool {
                 // Without `ids`, the engine refuses the gradient while an object of a dynamic symbol
                 // instance's art is selected.
                 if cx.selection.symbol_part.is_some() {
+                    return vec![Action::Exec("paint.setGradientGeom".into(), params)];
+                }
+                if cx.selection.is_type_paths() {
+                    params["typePath"] = json!(id.0);
                     return vec![Action::Exec("paint.setGradientGeom".into(), params)];
                 }
                 params["ids"] = json!([id.0]);

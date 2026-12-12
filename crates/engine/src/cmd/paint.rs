@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Default Fill and Stroke",
             [],
             Some("D"),
-            "{ids?|id?, defaultsOnly?: bool} white fill and 1 pt black stroke for the selection and the defaults (in a document whose Default Graphic Style differs from the shipped one, as a New Document profile can redefine it: that style's fills, strokes and effects, without its opacity or a link to it); type gets black fill and no stroke. A Live Paint group's faces get no fill and its edges get a 0.5 pt black stroke, in place of their whole appearance and also when the Default Graphic Style is redefined, and with only Live Paint groups selected (or in ids) the defaults become no fill and a 0.5 pt black stroke (with New Art Has Basic Appearance off, new art then takes the selection's appearance, as after any command). On a path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke, and on a graph label the black fill and no stroke of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (a null one counts as none), or `defaultsOnly: true` is given, only the defaults change",
+            "{ids?|id?, defaultsOnly?: bool} white fill and 1 pt black stroke for the selection and the defaults (in a document whose Default Graphic Style differs from the shipped one, as a New Document profile can redefine it: that style's fills, strokes and effects, without its opacity or a link to it); type characters get black fill and no stroke. With only type paths selected and no non-null ids or id, the type paths instead get the default art appearance (white fill and 1 pt black stroke, or the redefined Default Graphic Style), and the characters keep their appearance. A Live Paint group's faces get no fill and its edges get a 0.5 pt black stroke, in place of their whole appearance and also when the Default Graphic Style is redefined, and with only Live Paint groups selected (or in ids) the defaults become no fill and a 0.5 pt black stroke (with New Art Has Basic Appearance off, new art then takes the selection's appearance, as after any command). On a path directly in a graph series, the graph also stores the paint, weight, opacity and blend mode of the topmost visible fill and stroke, and on a graph label the black fill and no stroke of its characters for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (exceptions: docs/mcp.md). While the Live Paint Bucket or the Shape Builder is the active tool and no ids or id are given (a null one counts as none), or `defaultsOnly: true` is given, only the defaults change",
             has_doc,
             default_paint
         ),
@@ -103,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transparency",
             ["Window", "Transparency"],
             None,
-            "{ids?|id?, opacity?: 0..100, blend?: name, isolate?, knockout?: \"on\"|\"off\"|\"neutral\"|bool (true = on, false = neutral), knockoutShape?: bool, item?: appearance item index|null, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} for `ids`, the selection, or the object whose opacity mask is being edited; opacity and blend go to the targeted fill/stroke item (omitted: the Appearance panel's active item, else the objects; when every target is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso, those points take the opacity themselves). With an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, opacity and blend change that object for this instance only (isolate, knockout, knockoutShape, aligned and target are refused). On a path directly in a graph series (for a fill or stroke item, a series group's id stands for those paths), the graph also stores the opacity and blend mode of the object and of the topmost visible fill and stroke, and on a series group without an item, the group's own opacity, blend mode, isolate, knockout and knockoutShape (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (for a fill or stroke item, a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `item` needs `aligned` and is a row of the backmost one), the graph stores that object's opacity and blend mode for every label or line of its kind, and with `item` its topmost visible fill and stroke rows too",
+            "{ids?|id?, opacity?: 0..100, blend?: name, isolate?, knockout?: \"on\"|\"off\"|\"neutral\"|bool (true = on, false = neutral), knockoutShape?: bool, item?: appearance item index|null, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} for `ids`, the selection, or the object whose opacity mask is being edited; opacity and blend go to the targeted fill/stroke item (omitted: the Appearance panel's active item, else the objects; when every target is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso, those points take the opacity themselves). With only type paths selected and no non-null ids or id (null counts as omitted), an explicit or active item is required: only opacity and blend of that row are supported, matched by kind and rank in paint order from the first listed type path, skipping paths without that row; a missing first row, invalid blend names or non-string blends, requests with neither non-null opacity nor non-null blend (null counts as omitted), object transparency, object-only keys and target contents are refused. With an object of a dynamic symbol instance selected by Direct Selection and no ids, id or item, opacity and blend change that object for this instance only (isolate, knockout, knockoutShape, aligned and target are refused). On a path directly in a graph series (for a fill or stroke item, a series group's id stands for those paths), the graph also stores the opacity and blend mode of the object and of the topmost visible fill and stroke, and on a series group without an item, the group's own opacity, blend mode, isolate, knockout and knockoutShape (exceptions: docs/mcp.md); on a graph label, or a graph's axis line, tick mark or radar ring (for a fill or stroke item, a graph's Axes group stands for the lines and labels directly in it, its Legend group for the labels; when their rows differ, `item` needs `aligned` and is a row of the backmost one), the graph stores that object's opacity and blend mode for every label or line of its kind, and with `item` its topmost visible fill and stroke rows too",
             has_doc,
             transparency
         ),
@@ -222,6 +222,7 @@ impl Session {
     /// object as the instance draws it. None while the active tool paints with the chosen fill (or
     /// stroke), or another tool works for it ([`Session::tool_paints`]): the proxy shows the color
     /// it paints with.
+    /// Selected type paths read their active row of the requested kind when it applies to every target.
     pub(crate) fn proxy_source(&self, stroke: bool) -> Option<(Cow<'_, Node>, Option<usize>)> {
         if self.tool_paints(stroke) {
             return None;
@@ -229,6 +230,12 @@ impl Session {
         let st = self.active()?;
         if let Some(part) = st.selected_symbol_part() {
             return Some((Cow::Owned(part), None));
+        }
+        // Type paths selected with Direct Selection: the first one's own fill and stroke.
+        if st.selection.is_type_paths() {
+            let n = st.doc.node(*st.selection.objects.first()?)?;
+            let item = super::typepath::item(self, &json!({}), &st.selection.objects, !stroke, "paint").ok()?;
+            return super::typepath::shape_of(n).map(|n| (Cow::Owned(n), item));
         }
         let first = st.doc.node(*st.selection.subjects().first()?)?;
         let item = self.appearance_item();
@@ -275,6 +282,7 @@ impl Session {
     /// the Type tool has characters selected, and when only type
     /// characters, objects without that item or the art of graph designs in a graph series are
     /// selected.
+    /// Selected type paths use the active row when every target has that kind there, else the topmost row of that kind.
     pub fn proxy_opacity(&self, stroke: bool) -> Option<f32> {
         let st = self.active()?;
         // Such a tool takes a fill or stroke chosen as the color it paints with, and the selection
@@ -285,6 +293,16 @@ impl Session {
         // The command would give the opacity to the characters, which have none of their own.
         if super::textedit::selected_range(self).is_some_and(|(_, a, b)| a != b) {
             return None;
+        }
+        // Selected type paths: the first one that has that fill or stroke.
+        if st.selection.is_type_paths() {
+            let item = super::typepath::item(self, &json!({}), &st.selection.objects, !stroke, "paint.proxies").ok()?;
+            return st
+                .selection
+                .objects
+                .iter()
+                .filter_map(|id| super::typepath::shape_of(st.doc.node(*id)?))
+                .find_map(|n| if stroke { n.appearance.stroke_at(item).map(|l| l.opacity) } else { n.appearance.fill_at(item).map(|l| l.opacity) });
         }
         let item = self.appearance_item();
         let of = |n: &Node, item: Option<usize>| -> Option<f32> {
@@ -668,13 +686,22 @@ impl DocState {
 
     /// [`DocState::proxy_mixed`] with the gradient mesh points a solid fill color recolors
     /// (`points`, see [`Session::fill_mesh_points`]): a mesh among them counts with the colors of
-    /// its picked points instead of its fill.
+    /// its picked points instead of its fill. Type paths compare their active row of each kind when every target has it.
     fn proxy_mixed_with(&self, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -> (bool, bool) {
         if self.selection.is_empty() {
             return (false, false);
         }
         if self.selection.symbol_part.is_some() {
             return (false, false);
+        }
+        // Selected type paths compare their own fills and strokes.
+        if self.selection.is_type_paths() {
+            let shapes: Vec<Node> = self.selection.objects.iter().filter_map(|id| super::typepath::shape_of(self.doc.node(*id)?)).collect();
+            let differ = |stroke: bool| {
+                let item = item.filter(|i| shapes.iter().all(|n| n.appearance.item_of_kind(Some(*i), !stroke).is_some()));
+                shapes.windows(2).any(|w| !same_in_proxy(&proxy_paint(&w[0], stroke, item), &proxy_paint(&w[1], stroke, item)))
+            };
+            return (differ(false), differ(true));
         }
         // Looking the first object up builds the id cache when there is none.
         let first = self.selection.objects.first().and_then(|id| self.doc.node(*id));
@@ -1007,6 +1034,8 @@ pub(crate) fn object_only(s: &mut Session, p: &Value, cmd: &str, run: impl FnOnc
 /// Art Has Basic Appearance off, new art copies the first selected object's appearance after any
 /// command, its opacity included. An opacity that would go only to type
 /// characters, to an object selected in a symbol instance, or to no target at all is an error.
+/// A selection span places a gradient once on the targeted object or type path paint bounds.
+/// An opacity-only type path edit counts only paths with a row that takes the opacity.
 fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity: Option<f32>, fill: bool) -> Result<Value> {
     let cmd = if fill { "paint.setFill" } else { "paint.setStroke" };
     let for_tool = tool_color_params(s, p, cmd, !fill)?;
@@ -1100,6 +1129,75 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
         s.remember_paint(&paint);
         return Ok(json!({"objects": 1}));
     }
+    // The type paths selected with Direct Selection or Group Selection take the paint and the
+    // opacity as a path's own fill or stroke does, and their characters keep theirs.
+    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    if !type_paths.is_empty() {
+        let index = super::typepath::item(s, p, &type_paths, fill, cmd)?;
+        let has_item = |n: &Node| super::typepath::shape_of(n).is_some_and(|n| n.appearance.paint_at(index, fill).is_some());
+        if opacity.is_some() && paint.is_none() && !type_paths.iter().any(|id| s.doc().ok().and_then(|st| st.doc.node(*id)).is_some_and(has_item)) {
+            return Err(bad(cmd, "no target has that fill or stroke to take the opacity"));
+        }
+        let paint = match paint {
+            Some(paint) if span => {
+                let d = &s.doc()?.doc;
+                let bounds = type_paths.iter().filter_map(|id| {
+                    let mut n = super::typepath::shape_of(d.node(*id)?)?;
+                    if n.appearance.paint_at(index, fill).is_none() {
+                        n.appearance.set_paint_at(index, fill, Paint::None);
+                    }
+                    if !fill {
+                        restore_unpainted_stroke(&mut n.appearance, index, &paint);
+                    }
+                    item_paint_bounds(&n, index, fill)
+                });
+                Some(placed_across(bounds, paint.clone(), p))
+            }
+            paint => paint,
+        };
+        let label = match &paint {
+            None => "Opacity",
+            Some(_) if fill => "Fill Color",
+            Some(_) => "Stroke Color",
+        };
+        let mut took_opacity = 0;
+        super::typepath::edit(s, &type_paths, label, |ap, _, b| {
+            if let Some(paint) = &paint {
+                if ap.paint_at(index, fill).is_none() {
+                    ap.set_paint_at(index, fill, Paint::None);
+                }
+                if !fill {
+                    restore_unpainted_stroke(ap, index, paint);
+                }
+                let new_paint = keep_pattern_xf(paint, p, ap.paint_at(index, fill));
+                let bounds = if fill { Some(b) } else { ap.stroke_at(index).map(|st| st.paint_bounds(b)) };
+                ap.set_paint_at(index, fill, place_paint(&new_paint, p, bounds));
+                if !fill
+                    && paint.is_none()
+                    && let Some(stroke) = ap.stroke_at_mut(index)
+                {
+                    // As on a path: a stroke without paint has no weight, and its other options stay.
+                    stroke.width = 0.0;
+                }
+            }
+            if let Some(o) = opacity {
+                let item = if fill { ap.fill_at_mut(index).map(|f| &mut f.opacity) } else { ap.stroke_at_mut(index).map(|s| &mut s.opacity) };
+                if let Some(item) = item {
+                    *item = o;
+                    took_opacity += 1;
+                }
+            }
+            Ok(())
+        })?;
+        if focus {
+            s.fill_active = fill;
+        }
+        if let Some(paint) = &paint {
+            paint_new_art(s, paint, fill);
+            s.remember_paint(paint);
+        }
+        return Ok(json!({"objects": if paint.is_some() { type_paths.len() } else { took_opacity }}));
+    }
     // Resolve the requested targets before mutating defaults or the active proxy.
     let item = item_target(s, p, cmd)?.of_kind(s, fill);
     let selected = item.targets_for(s, p, fill)?;
@@ -1119,7 +1217,11 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
                 let (Some(it), Some(n)) = (it, d.node(*id)) else { continue };
                 spanned.push((*id, it.resolve(&n.appearance, fill, cmd)?));
             }
-            Some(placed_across(d, &spanned, paint, p, fill))
+            let bounds = spanned.iter().filter_map(|(id, index)| {
+                let n = d.node(*id)?;
+                item_paint_bounds(n, *index, fill).or_else(|| n.geometric_bounds())
+            });
+            Some(placed_across(bounds, paint, p))
         }
         paint => paint,
     };
@@ -1591,17 +1693,11 @@ fn spans_targets(p: &Value, paint: &Paint) -> std::result::Result<bool, String> 
     Ok(true)
 }
 
-/// `paint` placed once on the union of the bounds of `ids` (each one's fill box, or the box the
-/// stroke it edits paints: the row given with it, `None` for the topmost), at the gradient's angle
-/// and aspect: every target gets the same vector in document coordinates, so the ramp runs on
-/// across them (#2127).
-fn placed_across(d: &Document, ids: &[(NodeId, Option<usize>)], paint: Paint, p: &Value, fill: bool) -> Paint {
-    let union = ids
-        .iter()
-        .filter_map(|(id, index)| Some((d.node(*id)?, *index)))
-        .filter_map(|(n, index)| item_paint_bounds(n, index, fill).or_else(|| n.geometric_bounds()))
-        .filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()))
-        .reduce(|a, b| a.union(b));
+/// `paint` placed once on the union of finite `bounds`, at the gradient's angle and aspect.
+/// Callers supply each targeted object's or type path's fill box or edited stroke's paint box,
+/// so every target gets the same vector in document coordinates (#2127).
+fn placed_across(bounds: impl Iterator<Item = craft_geom::Rect>, paint: Paint, p: &Value) -> Paint {
+    let union = bounds.filter(|b| [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite())).reduce(|a, b| a.union(b));
     let (Some(union), Paint::Gradient(g)) = (union, &paint) else { return paint };
     // An `aspect` places a radial gradient on the box already; otherwise fit it there.
     match place_paint(&paint, p, Some(union)) {
@@ -1865,7 +1961,18 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     let shown_stroke = (for_tool.is_some() && fill_only && !s.proxy_mixed().1)
         .then(|| s.proxy_source(true).map(|(n, item)| super::gradient::unplaced(&proxy_paint(&n, true, item))))
         .flatten();
-    let targets = paint_targets(s, p)?;
+    // Selected type paths swap their own fill and stroke; the defaults swap as below.
+    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    if !type_paths.is_empty() {
+        super::typepath::edit(s, &type_paths, "Swap Fill and Stroke", |ap, _, _| {
+            let (f, st) = (ap.fill_paint(), ap.stroke_paint());
+            ap.set_fill(st);
+            restore_unpainted_stroke(ap, None, &f);
+            ap.set_stroke(f);
+            Ok(())
+        })?;
+    }
+    let targets = if type_paths.is_empty() { paint_targets(s, p)? } else { vec![] };
     let given = !targets.is_empty();
     // A whole Live Paint group: its faces take the stroke its edges share and its edges the fill its faces share.
     let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?);
@@ -1941,7 +2048,22 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
     // As with paint.swap, the new fill decides whether only the defaults change.
     let for_tool = tool_color_params(s, p, "paint.default", false)?;
     let p = for_tool.as_ref().unwrap_or(p);
-    let targets = paint_targets(s, p)?;
+    // Selected type paths take the default fill and stroke of other art (a redefined Default
+    // Graphic Style's, placed on each type path); the defaults reset as below.
+    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    if !type_paths.is_empty() {
+        let style = super::newart::redefined_default_style(&s.doc()?.doc).cloned();
+        let shapes: std::collections::HashMap<NodeId, Node> =
+            type_paths.iter().filter_map(|id| Some((*id, super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?))).collect();
+        super::typepath::edit(s, &type_paths, "Default Fill and Stroke", |ap, id, _| {
+            *ap = match (&style, shapes.get(&id)) {
+                (Some(g), Some(n)) => g.appearance_on(n).into_owned(),
+                _ => Appearance::default_art(),
+            };
+            Ok(())
+        })?;
+    }
+    let targets = if type_paths.is_empty() { paint_targets(s, p)? } else { vec![] };
     let given = !targets.is_empty();
     // A whole Live Paint group: its faces lose their fill and its edges take a black 0.5 pt stroke.
     let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?);
@@ -2018,7 +2140,8 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Invert / Complement (`cmd`, undone as `label`): recolour the active proxy of the targets (or the
 /// default when there are none) and remember the first target's new paint. The Appearance panel's
-/// active item of the proxy's kind is recoloured in each selected object's own stack instead.
+/// active item of the proxy's kind is recolored in each selected object's or selected type path's own stack instead.
+/// Type path edits validate `target` and `aligned` before changing paint.
 fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(Color) -> Color) -> Result<Value> {
     let stroke = stroke_param(s, p, cmd)?;
     let for_tool = tool_color_params(s, p, cmd, stroke)?;
@@ -2048,6 +2171,26 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
             s.remember_paint(&paint);
         }
         return Ok(json!({ "changed": changed as usize }));
+    }
+    // Selected type paths recolor their active or topmost fill or stroke.
+    let type_paths = if for_tool.is_none() { super::typepath::targets(s, p)? } else { vec![] };
+    if !type_paths.is_empty() {
+        super::appearance::aligned(p, cmd)?;
+        super::appearance::targets_contents(p)?;
+        let index = super::typepath::item(s, p, &type_paths, !stroke, cmd)?;
+        let changed = super::typepath::edit(s, &type_paths, label, |ap, _, _| {
+            let paint = if stroke { ap.stroke_at_mut(index).map(|l| &mut l.paint) } else { ap.fill_at_mut(index).map(|l| &mut l.paint) };
+            if let Some(paint) = paint {
+                super::colorcmds::map_paint(paint, f);
+            }
+            Ok(())
+        })?;
+        if changed > 0
+            && let Some(shown) = super::typepath::first_paint(s, &type_paths, stroke, index)
+        {
+            s.remember_paint(&shown);
+        }
+        return Ok(json!({ "changed": changed }));
     }
     let ids = match super::given_objects(s, p, cmd)? {
         Some(ids) => ids,
@@ -2167,8 +2310,47 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
     Ok(r)
 }
 
+/// Set object or row transparency. With selected type paths and no non-null ids or id, only opacity and blend
+/// on an explicit or active row are supported; matching rows change together in one undo step.
+/// Invalid non-null blend values and requests without non-null opacity or blend are refused before editing;
+/// omitted and null properties remain omitted when forwarding a type path row edit. Null target keys count as omitted
+/// when resolving the active type path row.
 fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "transparency.set";
+    if !super::typepath::targets(s, p)?.is_empty() {
+        for key in p.as_object().into_iter().flat_map(|p| p.keys()) {
+            if !matches!(key.as_str(), "item" | "opacity" | "blend" | "aligned" | "target" | "ids" | "id") {
+                return Err(bad(C, format!("`{key}` is not supported on a selected type path row; give ids to edit the type object")));
+            }
+        }
+        if super::appearance::targets_contents(p)? {
+            return Err(bad(C, "`target: contents` is not supported on selected type paths; give ids to edit the type object"));
+        }
+        let mut row_params = p.clone();
+        if let Some(params) = row_params.as_object_mut() {
+            params.remove("ids");
+            params.remove("id");
+        }
+        let ItemTarget::Item { index, .. } = item_target(s, &row_params, C)? else {
+            return Err(bad(C, "select a type path fill or stroke row or give `item`; give ids to edit the type object's own transparency"));
+        };
+        check_numbers(p, &["opacity"], C)?;
+        if let Some(b) = p.get("blend").filter(|v| !v.is_null())
+            && b.as_str().and_then(BlendMode::parse).is_none()
+        {
+            return Err(bad(C, format!("unknown blend mode {b}")));
+        }
+        if !["opacity", "blend"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null())) {
+            return Err(bad(C, "give opacity or blend"));
+        }
+        let mut row = json!({"index": index});
+        for key in ["opacity", "blend"] {
+            if let Some(value) = p.get(key).filter(|v| !v.is_null()) {
+                row[key] = value.clone();
+            }
+        }
+        return super::appearance::set_item(s, &row);
+    }
     // An object of a dynamic symbol instance's art selected with Direct Selection: opacity and
     // blend change that object for this instance only. Isolate, knockout and Appearance `item` /
     // `target` stay refused here (they act on the instance or a stack row).

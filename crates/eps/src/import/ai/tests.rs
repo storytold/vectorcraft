@@ -573,6 +573,42 @@ fn a_line_width_of_zero_is_a_hairline() {
     assert_eq!((style.stroke_width, style.stroke.color(), style.fill.clone()), (0.25, red, Paint::None));
 }
 
+/// After an open gradient fill, `2 BB` closes only the last subpath before stroking; `1 BB` leaves it open.
+/// Coincident endpoints merge with their incoming handle and anchor kind, just as for a closed fill.
+#[test]
+fn gradient_stroke_closes_only_when_requested() {
+    for (end, closed) in [("1 BB", false), ("2 BB", true)] {
+        let body = format!(
+            "0 0 1 XA\n3 w\n10 10 m\n30 10 L\n30 30 L\n50 10 m\n90 10 L\n90 90 L\n\
+             Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n50 0 0 -50 60 60 Bm\nF\n{end}\n"
+        );
+        let nodes = art(&read_ok(&format!("{G_DEFS}{}", layer(&body))).doc);
+        assert_eq!(nodes.len(), 1);
+        let NodeKind::Path { path, .. } = &nodes[0].kind else { panic!("the filled path: {:?}", nodes[0].kind) };
+        assert_eq!(path.subpaths.len(), 2);
+        assert!(!path.subpaths[0].closed, "{end}: the first subpath stays open");
+        assert_eq!(path.subpaths[1].closed, closed, "{end}: closure of the stroked subpath");
+        assert!(matches!(fill(&nodes[0]), Paint::Gradient(_)), "{end}: the gradient fill stays");
+        assert!(nodes[0].appearance.stroke().is_some(), "{end}: the path keeps its stroke");
+    }
+    let closed = [("F", "2 BB"), ("f", "1 BB")].map(|(paint, end)| {
+        let body = format!(
+            "0 0 1 XA\n3 w\n10 10 m\n90 10 L\n90 90 L\n30 90 10 30 10 10 c\n\
+             Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n50 0 0 -50 60 60 Bm\n{paint}\n{end}\n"
+        );
+        let nodes = art(&read_ok(&format!("{G_DEFS}{}", layer(&body))).doc);
+        assert_eq!(nodes.len(), 1);
+        let NodeKind::Path { path, .. } = &nodes[0].kind else { panic!("the filled path: {:?}", nodes[0].kind) };
+        assert_eq!(path.subpaths.len(), 1);
+        assert!(path.subpaths[0].closed, "{paint} then {end}: the path is closed");
+        path.subpaths[0].clone()
+    });
+    assert_eq!(closed[0].anchors.len(), closed[1].anchors.len(), "both encodings merge the coincident endpoints");
+    for (actual, expected) in closed[0].anchors.iter().zip(closed[1].anchors.iter()) {
+        assert_eq!(actual, expected, "both encodings keep the same anchors and handles");
+    }
+}
+
 /// An art style's stroke of width 0 comes in as a hairline too.
 #[test]
 fn an_art_style_s_line_width_of_zero_is_a_hairline() {
@@ -4588,6 +4624,144 @@ fn art_texts(doc: &Document) -> Vec<vectorcraft_doc::TextObject> {
 /// Point type at (10, 50): `attrs`, then the characters `text`.
 fn point_type(attrs: &str, text: &str) -> String {
     format!("0 To\n1 0 0 1 10 50 0 Tp\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n{attrs}\n({text}) Tx\nTO\n")
+}
+
+/// A synthetic area frame painted with `s` closes its last segment and keeps its stroke.
+#[test]
+fn legacy_area_type_closes_its_stroked_frame() {
+    let texts = legacy_texts(
+        "1 To\n1 0 0 1 10 110 0 Tp\n0 0 1 XA\n3 w\n10 10 m\n110 10 L\n110 110 L\n10 110 L\ns\nTP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n",
+    );
+    assert_eq!(texts.len(), 1);
+    let t = &texts[0];
+    let vectorcraft_doc::TextKind::Area { frame } = &t.kind else { panic!("area type: {:?}", t.kind) };
+    assert!(frame.is_closed(), "the stroke includes the closing segment");
+    let paint = t.type_path_appearance().unwrap_or_else(|| panic!("the frame lost its stroke"));
+    assert!(paint.fill().is_none(), "{paint:?}");
+    let Paint::Solid { color, .. } = paint.stroke_paint() else { panic!("the frame lost its solid stroke: {paint:?}") };
+    let [red, green, blue] = color.to_rgb();
+    assert!(blue > red && blue > green, "{paint:?}");
+    assert!(paint.stroke_width() > 0.0, "{paint:?}");
+}
+
+/// An unresolved pattern on a frame's fill or stroke leaves that fill or stroke out with a
+/// warning, and the type is kept rather than queued for replacement by page art. A gradient that
+/// replaces the missing pattern, or a color that resets it, reads as it does on an ordinary path.
+#[test]
+fn legacy_type_path_reports_unresolved_paint_and_keeps_the_type() {
+    let path = rect_path(10.0, 10.0, 110.0, 90.0);
+    for (operator, draw, reset, flag) in [("p", "f", "0 0 0 1 k", ""), ("P", "s", "0 0 0 1 K", "1 ")] {
+        let missing = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] {operator}\n");
+        let gradient = format!("{flag}Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n50 0 0 -50 60 60 Bm\n");
+        for replacement in ["", reset, gradient.as_str()] {
+            let paint_path = format!("{missing}{replacement}\n{path}{draw}\n0 BB\n");
+            let frame = format!("1 To\n1 0 0 1 10 90 0 Tp\n{paint_path}TP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
+            for grouped in [false, true] {
+                let wrap = |art: &str| if grouped { format!("u\n{art}U\n") } else { art.to_string() };
+                let source = |art: &str| type_stream7(&wrap(art)).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{G_DEFS}%%EndSetup"));
+                let ordinary = read(source(&paint_path).as_bytes()).unwrap();
+                let text = read(source(&frame).as_bytes()).unwrap();
+                let case = format!("{operator}, grouped={grouped}, replacement={replacement}");
+                assert!(text.unread.is_empty(), "{case}: the type is never replaced by page art");
+                assert!(text.hidden_unread.is_empty(), "{case}");
+                let mut types = vec![];
+                text.doc.walk(|n| {
+                    if let NodeKind::Text(t) = &n.kind {
+                        types.push(t.clone());
+                    }
+                });
+                assert_eq!(types.len(), 1, "{case}: the type is kept");
+                if replacement.is_empty() {
+                    assert!(text.warnings.iter().any(|w| w.contains("pattern fills")), "{case}: {:?}", text.warnings);
+                    let paint = types[0].type_path_appearance().cloned().unwrap_or_default();
+                    assert!(paint.items.is_empty(), "{case}: the unread row is left out: {paint:?}");
+                } else {
+                    assert_eq!(text.warnings, ordinary.warnings, "{case}");
+                }
+            }
+        }
+    }
+}
+
+/// A frame painted with a readable fill and a stroke whose pattern isn't read keeps only the fill,
+/// also when `1 BB` or `2 BB` asks for the stroke after it.
+#[test]
+fn legacy_type_path_leaves_out_an_unread_stroke_after_bb() {
+    let path = rect_path(10.0, 10.0, 110.0, 90.0);
+    for bb in ["", "1 BB\n", "2 BB\n"] {
+        let paint = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n0 0 0 1 k\n{path}F\n{bb}");
+        let frame = format!("1 To\n1 0 0 1 10 90 0 Tp\n{paint}TP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
+        let text = read(type_stream7(&frame).as_bytes()).unwrap();
+        let types = art_texts(&text.doc);
+        assert_eq!(types.len(), 1, "{bb:?}");
+        let ap = types[0].type_path_appearance().expect("the readable fill is kept");
+        assert!(ap.fill().is_some() && ap.stroke().is_none(), "{bb:?}: {ap:?}");
+        // Without `BB`, `F` asks for no stroke, so nothing is left out.
+        assert_eq!(text.warnings.iter().any(|w| w.contains("pattern fills")), !bb.is_empty(), "{bb:?}: {:?}", text.warnings);
+    }
+    // `B` already asked for the stroke that was left out, so a following `2 BB` doesn't close the
+    // path, as it doesn't after a stroke that is read.
+    let open = "10 10 m\n110 10 L\n110 90 L\n10 90 L\n";
+    let paint = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n0 0 0 1 k\n{open}B\n2 BB\n");
+    let frame = format!("1 To\n1 0 0 1 10 90 0 Tp\n{paint}TP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
+    let types = art_texts(&read(type_stream7(&frame).as_bytes()).unwrap().doc);
+    let vectorcraft_doc::TextKind::Area { frame } = &types[0].kind else { panic!("area type expected") };
+    assert!(!frame.subpaths[0].closed, "2 BB after B leaves the frame as B painted it");
+}
+
+/// A frame whose fill pattern isn't read still takes the readable stroke `1 BB` or `2 BB` asks
+/// for, and `2 BB` still closes it.
+#[test]
+fn legacy_type_path_keeps_a_readable_bb_stroke_after_an_unread_fill() {
+    let open = "10 10 m\n110 10 L\n110 90 L\n10 90 L\n";
+    for (bb, closed) in [("1 BB", false), ("2 BB", true)] {
+        let paint = format!("(Absent) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 0 1 0 K\n3 w\n{open}F\n{bb}\n");
+        let frame = format!("1 To\n1 0 0 1 10 90 0 Tp\n{paint}TP\n0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n");
+        let text = read(type_stream7(&frame).as_bytes()).unwrap();
+        let types = art_texts(&text.doc);
+        let ap = types[0].type_path_appearance().expect("the readable stroke is kept");
+        assert!(ap.fill().is_none() && ap.stroke().is_some(), "{bb}: {ap:?}");
+        let vectorcraft_doc::TextKind::Area { frame } = &types[0].kind else { panic!("{bb}: area type expected") };
+        assert_eq!(frame.subpaths[0].closed, closed, "{bb}");
+        assert!(text.warnings.iter().any(|w| w.contains("pattern fills")), "{bb}: {:?}", text.warnings);
+    }
+}
+
+/// An area frame keeps its gradient fill and the stroke requested by `1 BB` or `2 BB`.
+/// After uppercase `F`, only `2 BB` closes the frame before stroking it.
+/// Neither paint changes the next path's solid fill or adds a stroke to it.
+#[test]
+fn legacy_type_path_consumes_its_gradient_paint() {
+    for (end, stroked, closed) in [
+        ("0 BB\nf", false, true),
+        ("f\n0 BB", false, true),
+        ("f\n1 BB", true, true),
+        ("f\n2 BB", true, true),
+        ("F\n2 BB", true, true),
+        ("F\n1 BB", true, false),
+    ] {
+        let frame = "1 To\n1 0 0 1 10 110 0 Tp\n0 1 0 Xa\n0 0 1 XA\n3 w\n10 10 m\n110 10 L\n110 110 L\n10 110 L\n\
+                     Bb\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n50 0 0 -50 60 60 Bm\nPAINT_FRAME\nTP\n\
+                     0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(Area) Tx\nTO\n";
+        let next = format!("1 0 0 Xa\n{}f\n", rect_path(120.0, 10.0, 180.0, 90.0));
+        let frame = frame.replace("PAINT_FRAME", end);
+        let source = type_stream7(&format!("{frame}{next}")).replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{G_DEFS}%%EndSetup"));
+        let doc = read(source.as_bytes()).unwrap().doc;
+        let texts = art_texts(&doc);
+        let vectorcraft_doc::TextKind::Area { frame } = &texts[0].kind else { panic!("area type: {:?}", texts[0].kind) };
+        assert_eq!(frame.is_closed(), closed, "{end}: closure of the stroked frame");
+        let paint = texts[0].type_path_appearance().expect("the frame keeps its paint");
+        assert!(matches!(paint.fill_paint(), Paint::Gradient(_)), "{paint:?}");
+        assert_eq!(paint.stroke().is_some(), stroked, "{end}: {paint:?}");
+        if stroked {
+            assert_eq!(paint.stroke_paint().color(), Some(Color::rgb(0.0, 0.0, 1.0)), "the frame keeps its blue stroke");
+            assert!(paint.stroke_width() > 0.0, "{paint:?}");
+        }
+        let paths: Vec<_> = art(&doc).into_iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(fill(&paths[0]).color(), Some(Color::rgb(1.0, 0.0, 0.0)), "the next path keeps its solid fill");
+        assert!(paths[0].appearance.stroke().is_none(), "the next path remains unstroked");
+    }
 }
 
 /// Legacy type is set in the installed face of exactly the PostScript name its `Tf` gives, as type

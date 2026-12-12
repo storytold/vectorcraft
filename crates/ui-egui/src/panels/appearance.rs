@@ -453,8 +453,14 @@ const DUPLICATE_ITEM: &str = "ui.appearance.duplicateItem";
 const REMOVE_ITEM: &str = "ui.appearance.removeItem";
 const THUMBNAIL: &str = "ui.appearance.thumbnail";
 
+/// Whether the selection supports adding, duplicating, deleting and reordering appearance rows.
+/// Type paths keep their fixed fill and stroke rows.
+fn can_edit_stack(app: &VectorcraftApp) -> bool {
+    !app.session.active().is_some_and(|st| st.selection.is_type_paths())
+}
+
 /// The Appearance panel: the object row, the stack of the selected object (or of new art with
-/// nothing selected) and the footer; Delete in the list removes the picked rows.
+/// nothing selected) and the footer; Delete removes picked rows when the selection supports stack edits.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let node = first_subject(app);
     let summary = summary(app);
@@ -468,7 +474,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The list is keyed by the document's contents: rows held across File › Revert name items of contents that are gone.
     let document = app.session.active().map(|st| (st.uid, st.reverts));
     let list_id = ui.scope_id().with(("appearance-rows", document));
-    let has = node.is_some();
+    // A selected type path takes only a fill and a stroke: the rows edit them, and the footer's
+    // buttons, which add, remove and reorder rows, stay off.
+    let has = node.is_some() && can_edit_stack(app);
     // A dragged fill/stroke or effect row lights Duplicate and Delete up, also with nothing picked.
     let dragged = craft::ui::runtime::drag::active::<ListDrag<RowKey>>(ui.ctx())
         .is_some_and(|drag| drag.list == list_id && button_drop_command(&drag.keys, true).is_some());
@@ -567,7 +575,8 @@ fn object_row_label(app: &VectorcraftApp, summary: Option<&Summary>, mixed: bool
     }
 }
 
-/// The list over `rows` (`order` their keys), bound to `selection`.
+/// The list over `rows` (`order` their keys), bound to `selection`, with dragging and reordering
+/// off when the selection does not support stack edits.
 fn show_list(
     ui: &mut Ui,
     cx: &RowCx<'_>,
@@ -577,6 +586,7 @@ fn show_list(
     list_id: egui::Id,
     copy: bool,
 ) -> CollectionResponse<RowKey, RowEvent> {
+    let can_edit = can_edit_stack(cx.app);
     let columns = vec![
         ColumnSpec::toggle(EYE, Label::Empty, ToggleColumn::default()).icon(IconId::new("eye")),
         ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0)),
@@ -588,10 +598,14 @@ fn show_list(
         // start where the Stroke and Fill labels do.
         .tree_leaves(TreeLeaves::Aligned)
         .columns(columns)
+        // The list takes Delete even for rows it can't delete, so the key doesn't reach the
+        // canvas and delete the selected objects; [`apply_list`] ignores it then.
         .deletable(true)
         .selection(Bind::bound(selection))
-        .can_drag(|key: &RowKey| key.drags());
-    if let Some(n) = cx.node {
+        .can_drag(move |key: &RowKey| can_edit && key.drags());
+    if let Some(n) = cx.node
+        && can_edit
+    {
         let mix = cx.mix;
         list = list
             .reorder(ReorderRule::new().copy_with(CopyKeys::Alt).into_groups())
@@ -601,7 +615,7 @@ fn show_list(
 }
 
 /// Applies what the list reported: the picks (the one-list rule, then the active row), opened
-/// rows, eyes, activations, Delete and a reorder.
+/// rows, eyes and activations; deletion and reordering run only for selections that support stack edits.
 fn apply_list(
     app: &mut VectorcraftApp,
     node: Option<&Node>,
@@ -610,6 +624,7 @@ fn apply_list(
     selection: Selection<RowKey>,
     list: CollectionResponse<RowKey, RowEvent>,
 ) {
+    let can_edit = can_edit_stack(app);
     let (mut picked, mut deleted) = (false, false);
     let (mut eyes, mut activated, mut moved) = (vec![], vec![], None);
     for event in list.events {
@@ -626,8 +641,8 @@ fn apply_list(
             }
             CollectionEvent::Activate(key) => activated.push(key),
             CollectionEvent::ContextMenu(request) => app.ui.appearance_panel.menu = Some(request.key),
-            CollectionEvent::Delete(_) => deleted = true,
-            CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) => moved = Some(after),
+            CollectionEvent::Delete(_) if can_edit => deleted = true,
+            CollectionEvent::Reorder(EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) if can_edit => moved = Some(after),
             _ => {}
         }
     }
@@ -667,9 +682,11 @@ enum RowAct {
 /// The context menu of row `key` of `n`, hanging from the list, which picked the row unless it was picked already:
 /// Clear Appearance and Reduce to Basic Appearance on the object row; Duplicate, Delete and Hide or Show on a
 /// fill/stroke row, and Edit Effect…, Duplicate, Delete and Hide or Show on an effect row, Duplicate and Delete for
-/// every picked row of its kind. The other rows have none.
+/// every picked row of its kind. Duplicate and Delete are disabled when the selection does not support
+/// stack edits. The other rows have none.
 fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &Node, key: RowKey) {
     let sel = current_sel(app, Some(n));
+    let can_edit = can_edit_stack(app);
     let rows: Vec<(RowAct, &str, bool)> = match key {
         RowKey::Object => vec![
             (RowAct::Clear, tl!("Clear Appearance"), true),
@@ -689,7 +706,7 @@ fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &
                 (true, false) => tl!("Hide Fill"),
                 (false, false) => tl!("Show Fill"),
             };
-            vec![(RowAct::Duplicate, duplicate, true), (RowAct::Delete, delete, true), (RowAct::Eye(!it.visible()), eye, true)]
+            vec![(RowAct::Duplicate, duplicate, can_edit), (RowAct::Delete, delete, can_edit), (RowAct::Eye(!it.visible()), eye, true)]
         }
         RowKey::Effect(_) | RowKey::ItemEffect(..) => {
             let Some((item, k)) = key.effect() else { return };
@@ -700,8 +717,8 @@ fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &
             let eye = if e.visible { tl!("Hide Effect") } else { tl!("Show Effect") };
             vec![
                 (RowAct::EditEffect, tl!("Edit Effect…"), true),
-                (RowAct::Duplicate, duplicate, true),
-                (RowAct::Delete, delete, true),
+                (RowAct::Duplicate, duplicate, can_edit),
+                (RowAct::Delete, delete, can_edit),
                 (RowAct::Eye(!e.visible), eye, true),
             ]
         }
@@ -1284,7 +1301,19 @@ impl ItemSource<RowKey> for StackRows {
 /// first selected one, as the `Arc` the document holds.
 fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
     let st = app.session.active()?;
+    // A selected type path lists as a path with its own fill and stroke.
+    if st.selection.is_type_paths() {
+        let n = st.doc.node(*st.selection.objects.first()?)?;
+        return type_path_node(n).map(std::sync::Arc::new);
+    }
     st.selection.subjects().first().and_then(|id| super::layers::node_arc(&st.doc, *id))
+}
+
+/// Type `n`'s type path as the path the panel lists while it is selected: its frame or path with
+/// its own fills and strokes, `n`'s id. `None` for point type and anything else.
+fn type_path_node(n: &Node) -> Option<Node> {
+    let vectorcraft_doc::NodeKind::Text(t) = &n.kind else { return None };
+    Some(Node::path(n.id, t.type_path_outline()?, t.type_path_paint.as_deref().cloned().unwrap_or_default()))
 }
 
 /// The selection as the Control bar and the object row name it: "No Selection", the kind ("Path",
@@ -1292,6 +1321,10 @@ fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
 /// object when they are all of one kind, else "Mixed Objects".
 pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
     let Some(st) = app.session.active() else { return "No Selection" };
+    // A selected type path reads as a path.
+    if st.selection.is_type_paths() {
+        return "Path";
+    }
     let mut kinds = st.selection.subjects().iter().map(|id| st.doc.node(*id).map_or("No Selection", Node::kind_label));
     let Some(first) = kinds.next() else { return "No Selection" };
     if kinds.all(|k| k == first) { first } else { "Mixed Objects" }
@@ -1302,6 +1335,10 @@ pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
 /// mode differ. `None` for one object, or several alike.
 fn mixed(app: &VectorcraftApp) -> Option<Mixed> {
     let st = app.session.active()?;
+    // Selected type paths list the first one's fill and stroke.
+    if st.selection.is_type_paths() {
+        return None;
+    }
     let nodes: Vec<&Node> = st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).collect();
     let (first, rest) = nodes.split_first()?;
     let transparency = rest.iter().any(|n| n.opacity != first.opacity || n.blend != first.blend);
@@ -1341,6 +1378,8 @@ pub(crate) struct Summary {
     uid: u64,
     revision: u64,
     subjects: Vec<NodeId>,
+    /// The subjects are selected as type paths ([`vectorcraft_doc::Selection::is_type_paths`]).
+    type_paths: bool,
     /// [`object_label`] of these subjects.
     pub(crate) label: &'static str,
     /// [`mixed`] of these subjects, worked out the first time the Appearance panel asks for it.
@@ -1360,14 +1399,23 @@ impl Summary {
 pub(crate) fn summary(app: &mut VectorcraftApp) -> Option<Arc<Summary>> {
     let st = app.session.active()?;
     let subjects = st.selection.subjects();
+    let type_paths = st.selection.is_type_paths();
     if let Some(s) = &app.canvas.appearance_summary
         && s.uid == st.uid
         && s.revision == st.revision
         && s.subjects == subjects
+        && s.type_paths == type_paths
     {
         return Some(s.clone());
     }
-    let s = Arc::new(Summary { uid: st.uid, revision: st.revision, subjects: subjects.to_vec(), label: object_label(app), mixed: OnceLock::new() });
+    let s = Arc::new(Summary {
+        uid: st.uid,
+        revision: st.revision,
+        subjects: subjects.to_vec(),
+        type_paths,
+        label: object_label(app),
+        mixed: OnceLock::new(),
+    });
     app.canvas.appearance_summary = Some(s.clone());
     Some(s)
 }

@@ -4583,3 +4583,66 @@ fn touched_by_path_symbol_instance_respects_ignore_fills() {
     let stroke_drag = [Point::new(359.0, 5.0), Point::new(359.0, 15.0)];
     assert_eq!(touched_by_path(&d, &stroke_drag, ignore), [inst], "ignore_fills keeps symbol painted stroke effect");
 }
+
+#[test]
+fn painted_type_paths_take_clicks_and_marquees_away_from_characters() {
+    use crate::{CharStyle, TextKind, TextObject};
+
+    for on_path in [false, true] {
+        for painted in [false, true] {
+            let mut d = Document::new(400.0, 400.0);
+            let frame = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0));
+            let mut t = TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle::default());
+            t.kind = if on_path { TextKind::OnPath { path: frame, start: 0.0, end: None } } else { TextKind::Area { frame } };
+            t.cached_bounds = Some(Rect::new(0.0, 0.0, 40.0, 24.0));
+            let b = t.type_path_outline().unwrap().bounds().unwrap();
+            let inside = Point::new(b.x0 + b.width() * 0.75, b.y0 + b.height() * 0.75);
+            let r = Rect::from_center_size(inside, (b.width() * 0.1, b.height() * 0.1));
+            if painted {
+                t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+            }
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+            let expected = if painted || on_path { vec![id] } else { vec![] };
+            assert_eq!(hit_test(&d, inside, HitOptions::default()).map(|h| h.leaf), (painted || on_path).then_some(id), "on path: {on_path}");
+            assert_eq!(touched_by_path(&d, &[r.origin(), Point::new(r.x1, r.y1)], PathTouchOptions::default()), expected);
+            if painted {
+                assert_eq!(marquee(&d, r, None, true), [id]);
+                if !on_path {
+                    assert!(
+                        touched_by_path(&d, &[r.origin(), Point::new(r.x1, r.y1)], PathTouchOptions { ignore_fills: true, ..Default::default() })
+                            .is_empty()
+                    );
+                }
+                assert_eq!(hit_test(&d, inside, HitOptions::default()).unwrap().kind, HitKind::Fill);
+            }
+        }
+    }
+}
+
+#[test]
+fn painted_type_path_strokes_are_picked_outside_text_bounds() {
+    use crate::{CharStyle, TextKind, TextObject};
+
+    for on_path in [false, true] {
+        let mut d = Document::new(400.0, 400.0);
+        let frame = shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0));
+        let mut t = TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle::default());
+        t.kind = if on_path { TextKind::OnPath { path: frame, start: 0.0, end: None } } else { TextKind::Area { frame } };
+        t.cached_bounds = Some(Rect::new(0.0, 0.0, 40.0, 24.0));
+        let b = t.type_path_outline().unwrap().bounds().unwrap();
+        let width = b.width() * 0.1;
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width)));
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        let opt = HitOptions { tol: width * 0.1, ..Default::default() };
+        let near = Point::new(b.x1 + width * 0.55, b.center().y);
+        let far = Point::new(b.x1 + width * 0.7, b.center().y);
+        assert_eq!(hit_test(&d, near, opt).map(|h| h.leaf), Some(id));
+        assert!(hit_test(&d, far, opt).is_none());
+        let edge = Point::new(b.x1 + width * 0.4, b.center().y);
+        let r = Rect::from_center_size(edge, (width * 0.1, width * 0.1));
+        assert_eq!(marquee(&d, r, None, true), [id]);
+        assert_eq!(touched_by_path(&d, &[r.origin(), Point::new(r.x1, r.y1)], PathTouchOptions::default()), [id]);
+    }
+}

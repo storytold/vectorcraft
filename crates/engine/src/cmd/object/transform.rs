@@ -404,13 +404,20 @@ pub(crate) fn preview_copies(s: &mut Session, roots: &[NodeId], with_guides: boo
 
 /// Area type resized by its bounding box: `xf` reshapes its frame (the type area) and the text
 /// reflows at its size. False for anything else (and type in perspective), which transforms as
-/// usual.
+/// usual. Its type path paint follows the frame without scaling stroke weights or characters.
 pub(super) fn resize_type_area(n: &mut Node, xf: Affine) -> bool {
     if n.extras().perspective.is_some() {
         return false;
     }
     let NodeKind::Text(t) = &mut n.kind else { return false };
-    crate::cmd::typecmd::reshape_area_with(t, |t| t.transform_area(xf))
+    let paint = t.type_path_paint.clone();
+    t.transform_type_path_paint(xf, &vectorcraft_doc::Scaling::default());
+    if crate::cmd::typecmd::reshape_area_with(t, |t| t.transform_area(xf)) {
+        true
+    } else {
+        t.type_path_paint = paint;
+        false
+    }
 }
 
 pub(super) fn transform(s: &mut Session, p: &Value) -> Result<Value> {

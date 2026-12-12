@@ -96,6 +96,29 @@ fn a_strokes_own_glow_filters_the_stroke_element_only() {
     assert!(!export(&doc_with(n), &ExportOptions::default()).contains("<filter "));
 }
 
+/// A visible stack filter on a type frame encloses the frame's path and leaves the characters outside it.
+#[test]
+fn a_type_path_stack_filter_is_exported_around_its_frame() {
+    let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 100.0)) };
+    let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+    ap.effects.push(Effect {
+        id: "svg.filter".into(),
+        params: json!({ "xml": r#"<filter id="frame"><feGaussianBlur stdDeviation="3"/></filter>"# }),
+        visible: true,
+    });
+    t.type_path_paint = Some(Box::new(ap));
+    let svg = export(&doc_with(Node::new(NodeId(0), NodeKind::Text(Box::new(t)))), &ExportOptions::default());
+    assert!(svg.contains("<feGaussianBlur"), "{svg}");
+    let open = svg.find("<g filter=\"url(#").expect("the frame has a filter group");
+    let close = open + svg[open..].find("</g>").expect("the filter group closes");
+    let inside = &svg[open..close];
+    assert!(inside.contains("<path") || inside.contains("<rect"), "{inside}");
+    assert!(inside.contains("fill=\"#ffffff\""), "{inside}");
+    assert!(!inside.contains("<text"), "the filter belongs only to the frame");
+    assert!(svg[close..].contains("<text"), "the characters follow the filtered frame");
+}
+
 #[test]
 fn a_clipping_paths_transform_effect_moves_the_written_clip_path() {
     // A clip group whose clipping path covers x 0 to 50; `effect` moves it 50 pt right.

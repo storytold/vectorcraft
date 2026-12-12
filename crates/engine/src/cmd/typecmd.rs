@@ -785,6 +785,10 @@ fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
                     children.push(whole(above));
                 }
             }
+            if let Some(mut path) = n.type_path_shape() {
+                path.id = d.alloc_id();
+                children.insert(0, Arc::new(path));
+            }
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
             d.remove(tid)?;
             if children.is_empty() {

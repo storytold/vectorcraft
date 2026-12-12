@@ -1,0 +1,135 @@
+//! The type paths of area type and type on a path, selected with Direct Selection or Group
+//! Selection (`select.typePath`, [`vectorcraft_doc::Selection::type_paths`]): the fill and stroke
+//! commands paint them ([`vectorcraft_doc::TextObject::type_path_paint`]) instead of the characters.
+//! <https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312>
+
+use craft_geom::Rect;
+use serde_json::Value;
+use vectorcraft_color::Paint;
+use vectorcraft_doc::{Appearance, Node, NodeId, NodeKind};
+
+use super::{EngineError, Result, Session};
+
+/// The type objects whose type paths a fill or stroke command with params `p` paints: the selected
+/// type paths, when only type paths are selected and `p` names no non-null `ids` or `id`. Empty otherwise,
+/// and then the command paints what it paints without them. An `item` stands for a fill or stroke
+/// of the type path's own ([`item`]).
+pub(crate) fn targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let named = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
+    let Some(st) = s.active() else { return Ok(vec![]) };
+    if named || !st.selection.is_type_paths() {
+        return Ok(vec![]);
+    }
+    Ok(st.selection.objects.iter().copied().filter(|id| st.doc.node(*id).is_some_and(|n| outline_of(n).is_some())).collect())
+}
+
+/// The stored fills and strokes of `n`'s type path, in paint order (none for anything but type),
+/// read without building the type path's geometry.
+fn stored_items(n: &Node) -> &[vectorcraft_doc::AppearanceItem] {
+    match &n.kind {
+        NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[], |ap| ap.items.as_slice()),
+        _ => &[],
+    }
+}
+
+/// The fill (`fill`) or stroke of the type paths that `p`'s `item` names, as the Appearance panel
+/// lists them for a selected type path (paint order, from 0). Without `item`, the active row applies
+/// when it has the edited kind in every target; otherwise, and with null, the topmost one applies.
+/// An explicit index that is not a number, or that names no fill (or stroke) of
+/// every one of `ids`, is an error of command `cmd`.
+pub(crate) fn item(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str) -> Result<Option<usize>> {
+    let index = match p.get("item") {
+        None => {
+            let active = s.appearance_item().filter(|index| {
+                ids.iter().all(|id| {
+                    s.active().and_then(|st| st.doc.node(*id)).is_some_and(|n| stored_items(n).get(*index).is_some_and(|it| it.is_fill() == fill))
+                })
+            });
+            return Ok(active);
+        }
+        Some(Value::Null) => return Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .ok_or_else(|| super::bad(cmd, "`item` must be an appearance item index (paint order) or null"))?,
+    };
+    let d = &s.doc()?.doc;
+    let kind = if fill { "fill" } else { "stroke" };
+    for id in ids {
+        let held = d.node(*id).is_some_and(|n| outline_of(n).is_some() && stored_items(n).get(index).is_some_and(|it| it.is_fill() == fill));
+        if !held {
+            return Err(super::bad(cmd, format!("the type path of object {} has no {kind} at item {index}", id.0)));
+        }
+    }
+    Ok(Some(index))
+}
+
+/// Match `index` in the first listed type path to the row of the same kind and rank in each
+/// target's paint order. Targets without that row are omitted; a missing first row is an error
+/// of command `cmd`.
+pub(crate) fn rows(s: &Session, ids: &[NodeId], index: usize, cmd: &str) -> Result<std::collections::HashMap<NodeId, usize>> {
+    let d = &s.doc()?.doc;
+    let first = ids.first().and_then(|id| d.node(*id)).and_then(shape_of);
+    let ap = first.as_ref().map(|n| &n.appearance);
+    let fill = ap
+        .and_then(|ap| ap.items.get(index))
+        .map(|it| it.is_fill())
+        .ok_or_else(|| super::bad(cmd, format!("the first selected type path has no fill or stroke at index {index}")))?;
+    let rank = ap.map_or(0, |ap| ap.items[..index].iter().filter(|it| it.is_fill() == fill).count());
+    Ok(ids
+        .iter()
+        .filter_map(|id| {
+            let n = shape_of(d.node(*id)?)?;
+            let index = n.appearance.items.iter().enumerate().filter(|(_, it)| it.is_fill() == fill).nth(rank)?.0;
+            Some((*id, index))
+        })
+        .collect())
+}
+
+/// The type path of type `n` in document space, `None` for point type and anything else.
+fn outline_of(n: &Node) -> Option<craft_geom::PathData> {
+    match &n.kind {
+        NodeKind::Text(t) => t.type_path_outline(),
+        _ => None,
+    }
+}
+
+/// The type path of type `n` as the path object whose fill and stroke the proxies show: its frame
+/// or path with its own fills and strokes (none when it has none), with `n`'s id. `None` for point
+/// type and anything else.
+pub(crate) fn shape_of(n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let outline = t.type_path_outline()?;
+    Some(Node::path(n.id, outline, t.type_path_paint.as_deref().cloned().unwrap_or_default()))
+}
+
+/// Run `f` on the fills and strokes of the type path of each of `ids`, with the type's id and the
+/// bounds of its type path (document space), in one undo step labeled `label`. A fill or stroke
+/// without paint stays, with its options, as on a path; a type path left with no fill or stroke
+/// stores none. Replies how many type paths changed; when none did, no undo step is recorded.
+pub(crate) fn edit(s: &mut Session, ids: &[NodeId], label: &str, mut f: impl FnMut(&mut Appearance, NodeId, Rect) -> Result<()>) -> Result<usize> {
+    super::overprint::edit_counted(s, label, |d| {
+        let mut changed = 0;
+        for id in ids {
+            let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
+            let NodeKind::Text(t) = &mut n.kind else { continue };
+            let Some(bounds) = t.type_path_outline().and_then(|p| p.bounds()) else { continue };
+            let mut ap = t.type_path_paint.as_deref().cloned().unwrap_or_default();
+            f(&mut ap, *id, bounds)?;
+            let new = (!ap.items.is_empty() || !ap.effects.is_empty()).then(|| Box::new(ap));
+            if new != t.type_path_paint {
+                t.type_path_paint = new;
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    })
+}
+
+/// The paint the proxies remember after an edit of the type paths of `ids`: the first one's fill
+/// (or stroke, `stroke`) at the resolved `index`, or the topmost one when it is `None`.
+pub(crate) fn first_paint(s: &Session, ids: &[NodeId], stroke: bool, index: Option<usize>) -> Option<Paint> {
+    let d = &s.doc().ok()?.doc;
+    let n = shape_of(d.node(*ids.first()?)?)?;
+    Some(super::paint::proxy_paint(&n, stroke, index))
+}

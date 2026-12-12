@@ -138,17 +138,37 @@ pub(crate) fn measures_three_d(n: &Node) -> bool {
     (effects::has_revolve(n) || effects::has_solid(n)) && !effects::has_crop_marks(n) && !effects::addons::halftone::has_halftone(n)
 }
 
+/// Does `n` hold type whose type path, drawn behind the characters, has a 3D effect that
+/// [`measures_three_d`] would measure on a path?
+pub(crate) fn holds_type_path_three_d(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds |= type_path_with_effects(c).is_some_and(|p| measures_three_d(&p)));
+    holds
+}
+
+/// The type path `n` draws behind its characters, as a path ([`Node::type_path_shape`]), when
+/// `n` is type whose type path has effects; `None` otherwise, without building its geometry.
+fn type_path_with_effects(n: &Node) -> Option<Node> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let a = t.type_path_appearance()?;
+    (!a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty())).then(|| n.type_path_shape()).flatten()
+}
+
 /// Does `n` hold an object that [`crate::Renderer::bounds_of`] measures by its 3D effect's art
 /// ([`measures_three_d`])?
 pub(crate) fn holds_measured_three_d(n: &Node) -> bool {
     measures_three_d(n) || n.children().is_some_and(|c| c.iter().any(|c| holds_measured_three_d(c)))
 }
 
-/// Does `n` hold an object with a visible plug-in effect ([`effects::has_plugin_effect`]), in it or
-/// in the opacity masks of the objects in it?
+/// Does `n` hold an object with a visible plug-in effect ([`effects::has_plugin_effect`]), in it,
+/// on the type path of type in it, or in the opacity masks of the objects in it?
 pub(crate) fn holds_plugin_effect(n: &Node) -> bool {
     let mut holds = false;
-    n.walk(&mut |c| holds |= effects::has_plugin_effect(c) || c.extras().mask.as_ref().is_some_and(|m| holds_plugin_effect(&m.art)));
+    n.walk(&mut |c| {
+        holds |= effects::has_plugin_effect(c)
+            || type_path_with_effects(c).is_some_and(|p| effects::has_plugin_effect(&p))
+            || c.extras().mask.as_ref().is_some_and(|m| holds_plugin_effect(&m.art));
+    });
     holds
 }
 
@@ -196,4 +216,53 @@ pub(crate) fn stain_bits(stain: Option<(vectorcraft_color::Color, f32)>) -> [u32
         Color::Lab { l, a, b } => (4, [l, a, b, 0.0]),
     };
     [model, p.to_bits(), q.to_bits(), r.to_bits(), s.to_bits(), amount.to_bits()]
+}
+
+#[cfg(test)]
+mod tests {
+    use vectorcraft_color::{Color, Paint};
+
+    use super::*;
+
+    /// Area type whose type path has a 3D effect holds 3D art for culling, directly and in a group,
+    /// and not when it has no 3D effect or is in perspective, where the type path doesn't draw.
+    #[test]
+    fn a_type_paths_3d_effect_counts_as_3d_art() {
+        let area = |three_d: bool, perspective: bool| {
+            let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Hi", Default::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 30.0)) };
+            let mut ap = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let id = if three_d { "threeD.revolve" } else { "stylize.dropShadow" };
+            ap.effects.push(vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({}), visible: true });
+            t.type_path_paint = Some(Box::new(ap));
+            let mut n = Node::new(vectorcraft_doc::NodeId(1), NodeKind::Text(Box::new(t)));
+            if perspective {
+                n.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)));
+            }
+            n
+        };
+        assert!(holds_type_path_three_d(&area(true, false)));
+        let group = Node::group(vectorcraft_doc::NodeId(2), vec![Arc::new(area(true, false))]);
+        assert!(holds_type_path_three_d(&group));
+        assert!(!holds_type_path_three_d(&area(false, false)));
+        assert!(!holds_type_path_three_d(&area(true, true)));
+        assert!(!measures_three_d(&area(true, false)), "the type object itself has no 3D effect");
+    }
+
+    /// A plug-in effect on a type path makes the type hold a plug-in effect, so a plug-in change
+    /// measures it again; the same type without it does not.
+    #[test]
+    fn a_type_paths_plugin_effect_counts_as_a_plugin_effect() {
+        for plugin in [true, false] {
+            let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Hi", Default::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 30.0)) };
+            let mut ap = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let id = if plugin { vectorcraft_plugins::effect::effect_id("example") } else { "stylize.dropShadow".into() };
+            ap.effects.push(vectorcraft_doc::Effect { id, params: serde_json::json!({}), visible: true });
+            t.type_path_paint = Some(Box::new(ap));
+            let n = Node::new(vectorcraft_doc::NodeId(1), NodeKind::Text(Box::new(t)));
+            assert!(!effects::has_plugin_effect(&n), "the type object itself has no plug-in effect");
+            assert_eq!(holds_plugin_effect(&n), plugin);
+        }
+    }
 }
