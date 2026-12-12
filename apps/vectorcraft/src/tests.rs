@@ -13,6 +13,191 @@ fn desktop_shell_reports_the_backend_selected_for_docking() {
     }
 }
 
+#[test]
+fn desktop_titlebar_at_start_respects_the_saved_opt_in() {
+    use craft::host::target::{Os, Runtime, WindowKind};
+    use craft::window::policy::{Desktop, DesktopKind, Frame, decide};
+    use serde_json::json;
+
+    for (backend, kind, ssd, desktop_default) in [
+        (Backend::X11, DesktopKind::Gnome, None, true),
+        (Backend::Wayland, DesktopKind::Gnome, Some(false), false),
+        (Backend::Wayland, DesktopKind::Kde, Some(true), true),
+        (Backend::Wayland, DesktopKind::Tiling, Some(true), true),
+    ] {
+        let desktop = Desktop { kind, ssd, gtk_theme: None, icon_theme: None };
+        let choose = |saved: &serde_json::Value, env| {
+            window_frame::startup_titlebar(
+                backend,
+                true,
+                |key| saved.get(key).cloned(),
+                |_| None,
+                |pref| decide(Os::Linux, Runtime::Native, backend, &desktop, WindowKind::Main, pref, env),
+            )
+        };
+        let (default, desktop_keeps_frame) = choose(&json!({}), None);
+        assert_eq!(matches!(default.frame, Frame::Native), desktop_default, "{desktop:?}");
+        assert_eq!(desktop_keeps_frame, desktop_default, "{desktop:?}");
+
+        let (opted_in, _) = choose(&json!({"appTitleBar": true}), None);
+        assert!(matches!(opted_in.frame, Frame::Integrated(_)), "{desktop:?}");
+        assert_eq!(opted_in.overridden, None, "the preference is not an environment override");
+
+        let (system, _) = choose(&json!({"systemTitleBar": true, "appTitleBar": true}), None);
+        assert_eq!(system.frame, Frame::Native, "{desktop:?}");
+        let (forced_app, _) = choose(&json!({"systemTitleBar": true}), Some("app"));
+        assert!(matches!(forced_app.frame, Frame::Integrated(_)), "{desktop:?}");
+        assert_eq!(forced_app.overridden, Some(true));
+        let (forced_desktop, _) = choose(&json!({"appTitleBar": true}), Some("desktop"));
+        assert_eq!(forced_desktop.frame, Frame::Native, "{desktop:?}");
+        assert_eq!(forced_desktop.overridden, Some(false));
+        let (unknown_override, _) = choose(&json!({"appTitleBar": "invalid"}), Some("unknown"));
+        assert_eq!(unknown_override, default, "invalid values fall back to the saved default");
+    }
+}
+
+#[test]
+fn desktop_titlebar_opt_in_keeps_caption_overrides_on_tiling_desktops() {
+    use craft::host::target::{Os, Runtime, WindowKind};
+    use craft::window::Button;
+    use craft::window::policy::{CaptionFamily, Desktop, DesktopKind, Frame, decide};
+
+    let backend = Backend::Wayland;
+    let desktop = Desktop { kind: DesktopKind::Tiling, ssd: Some(true), gtk_theme: None, icon_theme: None };
+    let (decision, _) = window_frame::startup_titlebar(
+        backend,
+        true,
+        |key| (key == "appTitleBar").then_some(serde_json::Value::Bool(true)),
+        |key| match key {
+            "VECTORCRAFT_CAPTION_STYLE" => Some("breeze".into()),
+            "CRAFT_CAPTION_STYLE" => Some("windows".into()),
+            "CRAFT_CAPTION_LAYOUT" => Some("close:maximize,minimize".into()),
+            _ => None,
+        },
+        |pref| decide(Os::Linux, Runtime::Native, backend, &desktop, WindowKind::Main, pref, None),
+    );
+    let Frame::Integrated(captions) = decision.frame else { panic!("the saved opt-in draws the title bar") };
+    assert_eq!(captions.family, CaptionFamily::Breeze);
+    assert_eq!(captions.layout.left, [Button::Close]);
+    assert_eq!(captions.layout.right, [Button::Maximize, Button::Minimize]);
+    assert_eq!(decision.overridden, None);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn saved_titlebar_layout_survives_focus_and_follows_desktop_without_an_override() {
+    const CHILD: &str = "VECTORCRAFT_TITLEBAR_LAYOUT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let config = tempfile::tempdir().unwrap();
+        std::fs::create_dir(config.path().join("gtk-3.0")).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::saved_titlebar_layout_survives_focus_and_follows_desktop_without_an_override", "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_CONFIG_HOME", config.path())
+            .env_remove("VECTORCRAFT_CAPTION_LAYOUT")
+            .env_remove("CRAFT_CAPTION_LAYOUT")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use craft::host::target::{Os, Runtime, WindowKind};
+    use craft::ui::runtime::windows::WindowHost;
+    use craft::window::Layout;
+    use craft::window::policy::{Desktop, DesktopKind, Frame, decide};
+
+    let settings = std::path::PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("gtk-3.0/settings.ini");
+    let initial = "close:maximize,minimize";
+    let changed = "maximize:minimize,close";
+    for (app, shared, explicit) in [
+        (Some("minimize,maximize:close"), Some(initial), Some("minimize,maximize:close")),
+        (None, Some("minimize:close"), Some("minimize:close")),
+        (Some(initial), None, Some(initial)),
+        (None, None, None),
+        (Some("invalid"), Some("minimize:close"), None),
+        (Some(""), None, None),
+        (None, Some("invalid"), None),
+    ] {
+        std::fs::write(&settings, format!("[Settings]\ngtk-decoration-layout={initial}\n")).unwrap();
+        let read_env = |key: &str| match key {
+            "VECTORCRAFT_CAPTION_STYLE" => Some("breeze".into()),
+            "VECTORCRAFT_CAPTION_LAYOUT" => app.map(str::to_owned),
+            "CRAFT_CAPTION_LAYOUT" => shared.map(str::to_owned),
+            _ => None,
+        };
+        let backend = Backend::Wayland;
+        let desktop = Desktop { kind: DesktopKind::Tiling, ssd: Some(true), gtk_theme: None, icon_theme: None };
+        let (decision, _) = window_frame::startup_titlebar(
+            backend,
+            true,
+            |key| (key == "appTitleBar").then_some(serde_json::Value::Bool(true)),
+            read_env,
+            |pref| decide(Os::Linux, Runtime::Native, backend, &desktop, WindowKind::Main, pref, None),
+        );
+        let Frame::Integrated(captions) = &decision.frame else { panic!("the saved opt-in draws the title bar") };
+        assert_eq!(captions.layout, Layout::parse(explicit.unwrap_or(initial)), "startup: {app:?}, {shared:?}");
+        assert_eq!(decision.overridden, None);
+        let family = captions.family;
+        let ctx = egui::Context::default();
+        let spec = main_window_spec(desktop_shell_info(backend, false), Arc::new(craft::window::system::NoWindows), |_| Ok(())).frame(decision);
+        craft::ui::install(&ctx, spec).unwrap();
+        window_frame::install_caption_layout(&ctx, read_env);
+        let host = WindowHost::of(&ctx);
+        let frame = |focused| {
+            let mut raw = egui::RawInput { focused, ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().focused = Some(focused);
+            raw.events.push(egui::Event::WindowFocused(focused));
+            window_frame::caption_layout_input(&ctx, &mut raw);
+            let mut output = ctx.run_ui(raw, |_| {});
+            output.textures_delta.clear();
+        };
+        frame(true);
+        assert!(matches!(host.frame(), Frame::Integrated(c) if c.layout == Layout::parse(explicit.unwrap_or(initial))));
+        frame(false);
+        std::fs::write(&settings, format!("[Settings]\ngtk-decoration-layout={changed}\n")).unwrap();
+        frame(false);
+        assert!(
+            matches!(host.frame(), Frame::Integrated(c) if c.layout == Layout::parse(explicit.unwrap_or(initial))),
+            "no refresh without focus gain"
+        );
+        frame(true);
+        let Frame::Integrated(captions) = host.frame() else { panic!("focus keeps the integrated frame") };
+        assert_eq!(captions.layout, Layout::parse(explicit.unwrap_or(changed)), "focus: {app:?}, {shared:?}");
+        assert_eq!(captions.family, family, "a layout override keeps the caption style");
+        let mut hidden = egui::RawInput { focused: false, ..Default::default() };
+        let root = hidden.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        // Keep viewport focus unknown to exercise the raw focus fallback without a UI pass.
+        root.minimized = Some(true);
+        window_frame::caption_layout_input(&ctx, &mut hidden);
+        let _ = ctx.run_logic(&hidden, |_| {});
+        std::fs::remove_file(&settings).unwrap();
+        frame(true);
+        let expected = explicit.map(Layout::parse).unwrap_or_default();
+        assert!(
+            matches!(host.frame(), Frame::Integrated(c) if c.layout == expected),
+            "focus after a hidden frame with missing settings: {app:?}, {shared:?}"
+        );
+        let child = egui::ViewportId::from_hash_of("caption-layout-child");
+        std::fs::write(&settings, format!("[Settings]\ngtk-decoration-layout={initial}\n")).unwrap();
+        let mut raw = egui::RawInput { viewport_id: child, focused: false, ..Default::default() };
+        raw.viewports.insert(child, egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), ..Default::default() });
+        window_frame::caption_layout_input(&ctx, &mut raw);
+        let mut output = ctx.run_ui(raw, |_| {});
+        output.textures_delta.clear();
+        frame(true);
+        assert!(matches!(host.frame(), Frame::Integrated(c) if c.layout == expected && c.family == family), "a child pass keeps the root captions");
+        assert!(host.set_root_frame(craft::window::policy::Decision { frame: Frame::Native, overridden: Some(false), desktop }));
+        frame(false);
+        frame(true);
+        assert_eq!(host.frame(), Frame::Native, "the layout override never enables an integrated frame");
+    }
+}
+
 /// The main window's install spec hands each link the app opens to the link opener once: Help › Discord reaches it,
 /// and the window integration does not get the same request as well.
 #[test]
@@ -32,6 +217,35 @@ fn help_links_open_through_the_main_windows_link_opener() {
     frames.idle(2, |ui| app.tick(ui.ctx()));
     assert_eq!(*opened.lock().unwrap(), ["https://discord.gg/artcraft"], "the opener gets the link once");
     assert!(frames.opened().is_empty(), "the integration is not asked to open it too");
+}
+
+/// winit converts the position a window moves to at the scale of the display the window opened on. A main window saved
+/// on a scale 1 display beside a scale 2 primary, where a new window opens on macOS, lands at its saved desktop position
+/// on macOS and at its saved desktop pixels elsewhere, with its saved size and maximized state. A window with no saved
+/// position does not move.
+#[test]
+fn a_saved_window_moves_to_its_desktop_position_whatever_the_scale_of_the_display_it_opened_on() {
+    use craft::behavior::placement::Placement;
+    use craft::host::target::Os;
+    let opened_on = 2.0;
+    // On the scale 1 display right of the primary, maximized there, and on the primary itself.
+    for (at, scale, maximized, points) in [([2200, 100], 1.0, true, [2200.0, 100.0]), ([400, 200], 2.0, false, [200.0, 100.0])] {
+        let mut saved = Placement::new([1200.0, 800.0], scale);
+        saved.position_px = Some(at);
+        saved.maximized = maximized;
+        let mut store = Store::in_memory();
+        store.set(craft::window::restore::MAIN, &saved);
+        let plan = |os| restore_plan(opened_on as f32, &[], None, &store, None, false, os);
+        let mac = plan(Os::Mac);
+        assert_eq!(mac.position.map(|p| p.to_logical::<f64>(opened_on)).map(|p| [p.x, p.y]), Some(points), "macOS, saved at {at:?}");
+        assert_eq!((mac.size, mac.maximized), ([1200.0, 800.0], maximized), "macOS, saved at {at:?}");
+        for os in [Os::Windows, Os::Linux] {
+            let pixels = plan(os).position.map(|p| p.to_physical::<i32>(opened_on));
+            assert_eq!(pixels.map(|p| [p.x, p.y]), Some(at), "{os:?}, saved at {at:?} at scale {scale}");
+        }
+    }
+    let unsaved = Placement::new([1200.0, 800.0], 1.0);
+    assert!(outer_position(&unsaved, Os::Mac).is_none() && outer_position(&unsaved, Os::Windows).is_none());
 }
 
 /// The saved UI state of an old `ui.json`, as the legacy import reads it.
