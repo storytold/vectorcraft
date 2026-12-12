@@ -485,6 +485,213 @@ fn a_pen_drag_draws_its_handle_in_the_frame_the_pointer_moves() {
     }
 }
 
+#[test]
+fn smart_pen_alt_drag_pulls_type_path_handles_without_taking_over_other_gestures() {
+    use egui::{Event, Modifiers, PointerButton};
+    use vectorcraft_doc::{NodeId, TextKind};
+    use vectorcraft_tools::Overlay;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.ui.task_bar = false;
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let path = app.run("path.create", json!({"d": "M110 155 L280 155"})).unwrap()["id"].as_u64().unwrap();
+    let id = NodeId(
+        app.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Path text", "at": [144, 155]})).unwrap()["id"].as_u64().unwrap(),
+    );
+    let plain = NodeId(app.run("path.create", json!({"d": "M110 245 L280 245"})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    app.run("type.pathOptions", json!({"start": 0.2, "end": 0.85})).unwrap();
+    app.session.prefs.show_handles_multiple_anchors = false;
+    app.select_tool("smartPen");
+
+    let inspect = |app: &VectorcraftApp| {
+        let node = app.session.active().unwrap().doc.node(id).unwrap();
+        let NodeKind::Text(text) = &node.kind else { panic!("the baseline remains text") };
+        let TextKind::OnPath { start, end, .. } = &text.kind else { panic!("the text remains on its path") };
+        (text.type_path().unwrap(), text.plain_text(), *start, *end)
+    };
+    let plain_path = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(plain).unwrap().path_data().unwrap().clone();
+    let undo = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+    let (initial, plain_initial) = (inspect(&app), plain_path(&app));
+
+    let ctx = crate::testing::ui_context();
+    let draw = |app: &mut VectorcraftApp, events| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw);
+    };
+    draw(&mut app, vec![]);
+    draw(&mut app, vec![]);
+    let view = app.canvas_view().unwrap();
+    let modifiers = Modifiers { alt: true, ..Default::default() };
+    let press = |app: &mut VectorcraftApp, p: Point| {
+        let pos = view.to_screen(p);
+        draw(
+            app,
+            vec![
+                Event::ModifiersChanged(modifiers),
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers },
+            ],
+        );
+    };
+    let release = |app: &mut VectorcraftApp, p: Point| {
+        draw(app, vec![Event::PointerButton { pos: view.to_screen(p), button: PointerButton::Primary, pressed: false, modifiers }]);
+    };
+    let moved = |app: &mut VectorcraftApp, p: Point| draw(app, vec![Event::PointerMoved(view.to_screen(p))]);
+
+    for (ai, to) in [(0, Point::new(150.0, 198.0)), (1, Point::new(240.0, 198.0))] {
+        let from = initial.0.subpaths[0].anchors[ai].p;
+        let steps = undo(&app);
+        press(&mut app, from);
+        moved(&mut app, from + (to - from) * 0.5);
+        moved(&mut app, to);
+        let v = app.view_info();
+        let overlays = app.session.overlays(v);
+        assert!(overlays.iter().any(|o| matches!(o, Overlay::Handle { p, .. } if p.distance(to) < 0.1)));
+        assert!(!overlays.iter().any(|o| matches!(o, Overlay::Marquee(_))));
+        release(&mut app, to);
+
+        let (edited, wording, first, last) = inspect(&app);
+        assert_eq!(edited.subpaths[0].anchors.len(), 2);
+        let anchor = edited.subpaths[0].anchors[ai];
+        assert_eq!(anchor.p, from);
+        let handle = if ai == 0 { anchor.h_out } else { anchor.h_in };
+        assert!(handle.distance(to) < 0.1, "{anchor:?}");
+        assert_eq!((wording, first, last), (initial.1.clone(), initial.2, initial.3));
+        assert_eq!(undo(&app), steps + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(inspect(&app), initial);
+        assert_eq!(plain_path(&app), plain_initial);
+    }
+
+    let outside = Point::new(88.0, 225.0);
+    let corner = Point::new(134.0, 265.0);
+    let steps = undo(&app);
+    press(&mut app, outside);
+    moved(&mut app, corner);
+    let v = app.view_info();
+    assert!(app.session.overlays(v).iter().any(|o| matches!(o, Overlay::Marquee(_))));
+    release(&mut app, corner);
+    assert!(app.session.active().unwrap().selection.partial(plain).is_some_and(|s| s.contains(&(0, 0))));
+    assert_eq!(undo(&app), steps);
+
+    let from = Point::new(110.0, 245.0);
+    let to = Point::new(150.0, 282.0);
+    press(&mut app, from);
+    moved(&mut app, to);
+    release(&mut app, to);
+    assert!(plain_path(&app).subpaths[0].anchors[0].h_out.distance(to) < 0.1);
+    assert_eq!(inspect(&app), initial);
+    assert_eq!(undo(&app), steps + 1);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(plain_path(&app), plain_initial);
+}
+
+#[test]
+fn smart_pen_type_path_drag_keeps_deferred_feedback_and_drops_renumbered_handles() {
+    use vectorcraft_doc::NodeId;
+
+    #[derive(Clone, Copy)]
+    enum Between {
+        Unchanged,
+        NoOp,
+        InsertBefore(bool),
+        InsertAfter(bool),
+    }
+
+    let edits = [
+        Between::Unchanged,
+        Between::NoOp,
+        Between::InsertBefore(false),
+        Between::InsertBefore(true),
+        Between::InsertAfter(false),
+        Between::InsertAfter(true),
+    ];
+    for (real_time, edit) in [false, true].into_iter().flat_map(|real_time| edits.into_iter().map(move |edit| (real_time, edit))) {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let path = app.run("path.create", json!({"d": "M110 155 L280 155"})).unwrap()["id"].as_u64().unwrap();
+        let id = app.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Path text", "at": [144, 155]})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let other = app.run("path.create", json!({"d": "M110 245 L280 245"})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.session.prefs.real_time_drawing = real_time;
+        app.select_tool("smartPen");
+
+        let view = app.view_info();
+        let state = |app: &VectorcraftApp| {
+            let st = app.session.active().unwrap();
+            (st.doc.node(NodeId(id)).unwrap().anchor_path().unwrap().into_owned(), st.history.undo.len())
+        };
+        let initial = state(&app);
+        let from = initial.0.subpaths[0].anchors[1].p;
+        let to = from + craft_geom::Vec2::new(-45.0, -8.0);
+        let constrained = from + craft_geom::Vec2::new(-from.distance(to), 0.0);
+        let event = |app: &mut VectorcraftApp, kind, pos| {
+            dispatch(
+                app,
+                &PointerEvent { kind, pos, mods: Mods { alt: true, shift: true, ..Default::default() }, backquote: false, pressure: 1.0, pen: None },
+                view,
+            );
+        };
+        let insert = |app: &mut VectorcraftApp, same_owner| {
+            app.run("path.insertAnchor", json!({"id": if same_owner { id } else { other }, "subpath": 0, "segment": 0, "t": 0.5})).unwrap();
+        };
+        let shows_handle = |app: &mut VectorcraftApp| {
+            app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Handle { p, .. } if p.distance(constrained) < 0.1))
+        };
+        event(&mut app, PointerKind::Down, from);
+        assert!(app.session.active().unwrap().interaction.is_none(), "Down has not started the edit");
+        match edit {
+            Between::InsertBefore(same_owner) => insert(&mut app, same_owner),
+            Between::NoOp => {
+                let handle = initial.0.subpaths[0].anchors[1].h_in;
+                app.run("path.setHandle", json!({"id": id, "subpath": 0, "anchor": 1, "which": "in", "x": handle.x, "y": handle.y})).unwrap();
+                assert_eq!(state(&app), initial, "setting the existing handle is a no-op");
+            }
+            _ => {}
+        }
+        let before_drag = state(&app);
+        event(&mut app, PointerKind::Drag, to);
+
+        if !matches!(edit, Between::InsertBefore(true)) {
+            assert!(shows_handle(&mut app), "the constrained overlay is visible with Real-time Drawing {real_time}");
+            if !real_time {
+                assert_eq!(state(&app), before_drag, "the document edit waits for release");
+            }
+        }
+        if let Between::InsertAfter(same_owner) = edit {
+            insert(&mut app, same_owner);
+        }
+        if matches!(edit, Between::InsertBefore(true) | Between::InsertAfter(true)) {
+            let inserted = state(&app);
+            let mut expected = initial.0.clone();
+            expected.subpaths[0].insert_anchor(0, 0.5);
+            assert_eq!(inserted.0, expected, "the indexed preview did not edit the new anchor");
+            assert_eq!(inserted.1, initial.1 + 1);
+            assert!(!shows_handle(&mut app));
+            assert!(app.session.active().unwrap().interaction.is_none());
+            event(&mut app, PointerKind::Drag, to + craft_geom::Vec2::new(-12.0, -8.0));
+            event(&mut app, PointerKind::Up, to);
+            assert_eq!(state(&app), inserted, "later pointer events cannot edit through the cancelled press");
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(state(&app), initial, "one Undo removes only the insertion");
+            continue;
+        }
+        assert!(shows_handle(&mut app), "unrelated edits leave the handle visible");
+        event(&mut app, PointerKind::Up, to);
+        let (edited, undo) = state(&app);
+        assert!(edited.subpaths[0].anchors[1].h_in.distance(constrained) < 0.1);
+        assert_eq!(edited.subpaths[0].anchors[1].h_out, initial.0.subpaths[0].anchors[1].h_out);
+        assert!(app.session.active().unwrap().interaction.is_none());
+        let insertions = usize::from(matches!(edit, Between::InsertBefore(false) | Between::InsertAfter(false)));
+        assert_eq!(undo, initial.1 + insertions + 1, "the handle commits once");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(state(&app), (initial.0, initial.1 + insertions));
+    }
+}
+
 /// A click with the Selection tool inside an artboard makes it the active one, and Paste in
 /// Place then pastes onto it, where the objects were on their own artboard (#693).
 #[test]

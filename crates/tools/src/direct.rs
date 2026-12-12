@@ -826,13 +826,16 @@ fn type_path_handles(cx: &ToolContext) -> Vec<Overlay> {
         if !cx.doc.node(id).is_some_and(is_path_type) {
             continue;
         }
-        let color = cx.doc.layer_color(id);
-        for h in [a.h_in, a.h_out].into_iter().filter(|h| h.distance(a.p) > 1e-6) {
-            out.push(Overlay::Line { a: a.p, b: h, color, dashed: false });
-            out.push(Overlay::Handle { p: h, color });
-        }
+        draw_type_path_handles(&mut out, cx.doc.layer_color(id), a.p, [a.h_in, a.h_out]);
     }
     out
+}
+
+pub(crate) fn draw_type_path_handles(out: &mut Vec<Overlay>, color: [u8; 3], at: Point, handles: impl IntoIterator<Item = Point>) {
+    for handle in handles.into_iter().filter(|h| h.distance(at) > 1e-6) {
+        out.push(Overlay::Line { a: at, b: handle, color, dashed: false });
+        out.push(Overlay::Handle { p: handle, color });
+    }
 }
 
 /// The anchors and direction handles of selected, editable type on a path's path, for the tools
