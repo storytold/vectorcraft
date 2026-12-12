@@ -194,7 +194,7 @@ pub(super) struct Builder<'p> {
     /// Swatch names in use.
     pub(super) taken: Vec<String>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
-    pub(super) scan: Scan,
+    pub(super) scan: Scan<'p>,
     pub(super) tag_at: usize,
     /// The fills and strokes of paths drawn so far ([`Scan::paints`]).
     pub(super) paint_at: usize,

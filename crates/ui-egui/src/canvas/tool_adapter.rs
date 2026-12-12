@@ -760,12 +760,12 @@ fn host_run(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass, tool: &mut dyn C
     response
 }
 
-/// One pass of the canvas's tool: the pointer and keys through the host, the view it moved, the document under the
-/// pointer, and the tool's overlays over the picture.
-pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> ToolHostResponse {
+/// Takes the pointer and keys through the host, updates the view and finds the document point under the pointer.
+/// The returned view info is for painting overlays after the canvas has settled its transform.
+pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (ToolHostResponse, Option<ViewInfo>) {
     if crate::dialogs::three_d::gizmo_shown(app) {
         // The 3D dialog's gizmo owns the pointer.
-        return ToolHostResponse::default();
+        return (ToolHostResponse::default(), None);
     }
     // Once a frame, before its press, which then uses the new tool; a held press (its grab) waits for the frame after
     // the release, and a pointer over another window for the pointer to come in.
@@ -852,6 +852,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
         drop(tool);
         response
     };
+    drop_lost_press(app, ui, pass);
     // The framework ends a press at Escape; the engine's tool still takes the release that ends it.
     if app.canvas.escaped_press && !ui.input(|i| i.pointer.primary_down()) {
         app.canvas.escaped_press = false;
@@ -896,8 +897,22 @@ pub(crate) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> Too
     if crate::dialogs::rearrange_artboards::refresh_placement(app) {
         crate::dialogs::rearrange_artboards::arm(app);
     }
-    show_overlays(app, ui, pass, view_info);
-    response
+    (response, pass.space.map(|_| view_info))
+}
+
+/// Drops the press the canvas gave the tool ([`crate::caches::CanvasCache::grab`]) when neither its release nor a
+/// cancel reached the tool: after this pass the framework holds no gesture on the canvas and no pointer button is down.
+/// The tool drops it as it drops a press the framework cancels, so the work that waits for the press to end (a paste, a
+/// placed or opened file, a trace) goes on. [`run`] runs only for the current window's canvas, the one that takes
+/// presses.
+fn drop_lost_press(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
+    if app.canvas.grab.is_none() || ToolHost::in_gesture(ui.ctx(), pass.id) || ui.input(|i| i.pointer.any_down()) {
+        return;
+    }
+    app.canvas.grab = None;
+    let view = app.view_info();
+    let r = app.session.drop_tool_press(view).map(|()| vec![]);
+    apply_requests(app, r);
 }
 
 fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> ToolHostResponse {
@@ -933,8 +948,7 @@ fn cmd_released_during_press(ui: &Ui, pass: &ToolPass) -> bool {
 
 /// The session's overlays, then the text threads and Live Paint gaps under them, shown over the picture, and the
 /// loaded place cursor's file over them.
-fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass, view_info: ViewInfo) {
-    let Some(space) = pass.space else { return };
+pub(super) fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, space: &super::CanvasSpace, view_info: ViewInfo) {
     let revolve = crate::dialogs::three_d::gizmo_shown(app);
     // View → Hide Gradient Annotator hides the Gradient tool's annotator.
     let list =
@@ -957,7 +971,7 @@ fn show_overlays(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass, view_in
             extra.extend(super::marks::curvature_comb_overlays(app, space.view.zoom));
         }
     }
-    super::overlays::show(app, ui, &space, &list, &extra);
+    super::overlays::show(app, ui, space, &list, &extra);
     // The loaded place cursor shows its current file and the files left beside the pointer, while the canvas has the
     // pointer and no view tool is held. A press that began on the canvas keeps `hover_doc` while it is dragged off it,
     // so the pointer must also be over the canvas.

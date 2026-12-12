@@ -116,6 +116,11 @@ impl VectorcraftApp {
             return;
         }
         if self.context != 0 {
+            // These questions belong to the adopted context's dialog host. Its replacement
+            // cannot deliver their answers: cancel them before file polling can wait on them.
+            // Deferred profile questions have no host yet and still get their turn.
+            self.pending_plugin_install = None;
+            crate::dialogs::profile_mismatch::cancel_open(self);
             log::info!("vectorcraft: new graphics context: uploading the UI again");
             forget_textures();
             // The IME tracker's pass numbers are per context. A new context starts at pass 0; only

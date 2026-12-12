@@ -314,6 +314,11 @@ impl NewArt {
         n.extras_mut().graphic_style = style.map(|i| d.graphic_style_id(i));
     }
 
+    /// The opacity and blend mode a new object takes from this look ([`NewArt::apply`]).
+    pub(crate) fn transparency(&self) -> (f32, BlendMode) {
+        (self.opacity, self.blend)
+    }
+
     /// The index in `d` of the graphic style this look links to: its style, while the style's
     /// fills, strokes, effects, opacity and blend mode are still the ones this look has.
     pub(crate) fn linked_style(&self, d: &Document) -> Option<usize> {
@@ -339,6 +344,19 @@ impl NewArt {
 }
 
 impl Session {
+    /// With nothing selected, the existing container a newly created path would draw inside.
+    /// Draw Inside reuses a clip group or creates a plain group at the target's position,
+    /// inheriting its parent's drawing.
+    pub fn new_art_parent(&self) -> Option<vectorcraft_doc::NodeId> {
+        let st = self.active()?;
+        if self.draw_mode == crate::DrawMode::Inside
+            && let Some(target) = self.draw_inside.filter(|id| st.doc.node(*id).is_some())
+        {
+            return st.doc.parent_of(target);
+        }
+        st.insertion_parent_for_path()
+    }
+
     /// The template as new art takes it now (an inherited one reduced to basic while New Art Has
     /// Basic Appearance is on).
     fn template(&self) -> Option<Cow<'_, Appearance>> {

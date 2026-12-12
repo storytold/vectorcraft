@@ -24,6 +24,8 @@ use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_engine::{DocState, Prefs, ViewInfo};
 use vectorcraft_tools::Mods;
 
+use crate::caches::{HoverOutlineCache, HoverOutlineKey, Hovered};
+
 use super::cursor::ViewKey;
 use super::outline::{
     ViewHides, c32, linked_crosses, node_outline, selection_hit_at, too_many_anchors, too_many_marks, too_many_to_mark_anchors, walk_drawn,
@@ -78,14 +80,6 @@ pub(super) struct Anchors {
     pub segment_mark: SegmentMark,
     /// The user's anchor size and handle style.
     pub options: PathOptionsSettings,
-}
-
-/// The outline of the object under the pointer and its layer colour.
-pub(super) struct Hovered {
-    /// The object's outline, in document units.
-    pub path: BezPath,
-    /// The object's layer colour.
-    pub color: Color32,
 }
 
 /// The dots of the selection: where each is, in document units, and its layer colour.
@@ -444,14 +438,17 @@ pub(super) fn hover(app: &VectorcraftApp, st: &DocState, tool: &str, at: Point, 
     if kept {
         return None;
     }
-    outline_of(st, id, ViewHides::of(app))
+    outline_of(&app.canvas.hover_outline, st, id, ViewHides::of(app))
 }
 
 /// The hover outline of `id` in its layer colour, without the members `hides` leaves out, unless it has too many
 /// points.
-fn outline_of(st: &DocState, id: NodeId, hides: ViewHides) -> Option<Hovered> {
-    let node = st.doc.node(id).filter(|n| !too_many_anchors([*n], hides))?;
-    Some(Hovered { path: node_outline(node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
+fn outline_of(cache: &HoverOutlineCache, st: &DocState, id: NodeId, hides: ViewHides) -> Option<Hovered> {
+    let key = HoverOutlineKey { doc: (st.uid, st.revision), object: id, templates_hidden: hides.templates, guides_hidden: hides.guides };
+    cache.resolve(key, || {
+        let node = st.doc.node(id).filter(|n| !too_many_anchors([*n], hides))?;
+        Some(Hovered { path: node_outline(node, &st.doc.symbol_boxes(), hides), color: c32(st.doc.layer_color(id)) })
+    })
 }
 
 /// The hover outline the canvas shows at document point `at` with the keys `held`: none while Space lends the view
@@ -481,7 +478,7 @@ pub(super) fn eyedropper_hover(app: &mut VectorcraftApp, at: Point, mods: Mods, 
     }
     let info = app.view_info();
     let id = eyedropper_hover_object(app, at, mods, info)?;
-    outline_of(app.session.active()?, id, ViewHides::of(app))
+    outline_of(&app.canvas.hover_outline, app.session.active()?, id, ViewHides::of(app))
 }
 
 /// What the Eyedropper's hover object depends on: the point, the keys held, the document as it is, the selection and
@@ -807,7 +804,7 @@ impl KeptMesh {
         let lands = |from: f32, to: f32, px: f64| snapped(to) - snapped(from) == px;
         let [anchor, handle] = mark_sides(options, &key.look);
         // The marks' squares, then the halo squares under them.
-        let sides = [anchor, handle, halo_side(anchor, &key.look), halo_side(handle, &key.look)];
+        let sides = [anchor, handle, halo_side(anchor, false, &key.look), halo_side(handle, false, &key.look)];
         // Below this side the tessellator draws a filled square as a line, which it rounds other ways.
         let feathering = if key.options.feathering { key.options.feathering_size_in_pixels / ppp_f32 } else { 0.0 };
         if sides.iter().any(|side| *side <= 2.0 * feathering) {
@@ -1041,9 +1038,9 @@ fn mark_sides(options: &PathOptionsSettings, look: &MarkLook) -> [f32; 2] {
     [anchor, handle_end_side(options.handles, anchor, look.anchor, look.large)]
 }
 
-/// The side of the halo ring under a mark `side` across: the mark, its edge and the ring on each side.
-fn halo_side(side: f32, look: &MarkLook) -> f32 {
-    side + look.thin + 2.0 * look.halo_width
+/// The halo extends from the mark's outer edge: square strokes are inside, circle strokes outside.
+fn halo_side(side: f32, circle: bool, look: &MarkLook) -> f32 {
+    side + if circle { 2.0 * look.thin } else { 0.0 } + 2.0 * look.halo_width
 }
 
 /// The side of a direction handle's end beside anchors `anchor` wide, so that Selection & Anchor Display › Size sizes
@@ -1124,7 +1121,7 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
             }
         };
         // The halo ring under the mark, just outside its edge.
-        out.push(shape(halo_side(side, look), look.halo, Stroke::NONE));
+        out.push(shape(halo_side(side, circle, look), look.halo, Stroke::NONE));
         let shape = |fill: Color32, stroke: Stroke| shape(side, fill, stroke);
         if Joins::join(joins, edge) {
             out.push(shape(fill, edge));
@@ -1334,6 +1331,8 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     let Some(st) = app.session.active() else { return };
     if let Some(h) = hovered {
         HoverOutline::new("Object highlight", Some(HoverShape::Path(h.path))).color(DataColor::new(h.color)).show_at(ui, rect);
+    } else if kind != BodyKind::Pane && app.hover_doc.is_none() {
+        app.canvas.hover_outline.clear();
     }
     let key = marks_key(app, st, tool, tool_points);
     let view = view_key(app, st, tool, tool_points);
