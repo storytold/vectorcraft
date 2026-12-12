@@ -483,7 +483,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         }
         "svg" | "svgz" => {
             let text = vectorcraft_svg::text_of(bytes).map_err(err)?;
-            let editing = vectorcraft_svg::editing(&text).map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
+            let editing = vectorcraft_svg::editing(&text);
+            let size_in_points = editing.as_ref().is_some_and(|e| e.size_in_points);
+            let editing = editing.map(|e| (e.intact, move || vectorcraft_format::base64_decode(&e.data)));
             // Relative links are found in the SVG's folder (when it has a path, or `name` is one).
             let file = opts.path.as_deref().map(absolute_path);
             let folder = std::path::Path::new(file.as_deref().unwrap_or(name))
@@ -491,7 +493,11 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                 .map(|f| f.to_string_lossy())
                 .filter(|f| !f.is_empty())
                 .map(|f| absolute_path(&f));
-            restore_or_import(editing, || open_svg(&text, folder.as_deref()))?
+            let (mut doc, warnings, restored) = restore_or_import(editing, || open_svg(&text, folder.as_deref()))?;
+            // A point-sized root also establishes provenance for older embedded documents.
+            // Responsive roots have no size, so retain the provenance the document carries.
+            doc.svg_size_in_points |= size_in_points;
+            (doc, warnings, restored)
         }
         "pdf" | "ai" | "ait" => {
             // The file is read and checked once, for the document it carries, its pages, the
@@ -1297,7 +1303,9 @@ pub(crate) fn is_raster_image(bytes: &[u8]) -> bool {
 /// PNG keeps its gray or RGB samples at 8 or 16 bits, and the gray or RGB ICC profile they are in;
 /// other samples become 8-bit RGBA. A PSD/PSB composite's stored image keeps its imported
 /// clipping path ([`image_clip`]), and a PNG or TIFF that keeps such a path (as Unembed writes
-/// it) is read with that path. A `.pcraft` document is read by [`super::pcraftread::image`].
+/// it) is read with that path. An opaque RGB TIFF can recover transparency from a single
+/// Photoshop layer when that layer reproduces its stored composite over white.
+/// A `.pcraft` document is read by [`super::pcraftread::image`].
 pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
     if super::pcraftread::is_pcraft(bytes) {
         return super::pcraftread::image(bytes);
@@ -1390,7 +1398,19 @@ pub fn raster_image(bytes: &[u8]) -> Result<RasterImage> {
                 if pixels.saturating_mul(per_pixel) > MAX_RASTER_ALLOC || pixels * 4 > MAX_RASTER_ALLOC {
                     return Err(err(format!("an image of {w} × {h} pixels is too large to draw")));
                 }
-                let (img, profile) = vectorcraft_doc::decode::decode_image(kind, bytes, MAX_RASTER_ALLOC).map_err(err)?;
+                let (img, profile) = if f.id == "tiff" {
+                    let ((img, profile), photoshop) =
+                        vectorcraft_doc::decode::decode_tiff_with_photoshop_layers(bytes, MAX_RASTER_ALLOC).map_err(err)?;
+                    let restored = match (&img, photoshop.as_ref()) {
+                        (image::DynamicImage::ImageRgb8(flat), Some(photoshop)) => {
+                            psdread::tiff_layer_transparency(flat, &photoshop.layers, photoshop.image_resources.as_deref(), MAX_RASTER_ALLOC)
+                        }
+                        _ => None,
+                    };
+                    (restored.map_or(img, image::DynamicImage::ImageRgba8), profile)
+                } else {
+                    vectorcraft_doc::decode::decode_image(kind, bytes, MAX_RASTER_ALLOC).map_err(err)?
+                };
                 // A profile the decoder can't read leaves the image without one. A TIFF's profile is
                 // read by the TIFF reader, as before.
                 icc = match f.id {
