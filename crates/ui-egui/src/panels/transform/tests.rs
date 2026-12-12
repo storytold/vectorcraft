@@ -50,6 +50,29 @@ fn new_app() -> VectorcraftApp {
     app
 }
 
+/// A wheel over an unfocused geometry field changes the selected object without a click. A wheel
+/// outside the fields leaves its bounds alone, so the surrounding panel may scroll instead.
+#[test]
+fn unfocused_geometry_fields_take_the_wheel_without_owning_the_rest_of_the_panel() {
+    for (field, name) in ["X position", "Y position", "Width", "Height"].into_iter().enumerate() {
+        let mut app = new_app();
+        app.run("shape.rectangle", json!({"x": 80, "y": 90, "width": 100, "height": 50})).unwrap();
+        let mut p = panel(app);
+        let before = p.app().selection_box().unwrap().rect;
+        let at = p.rect(name).center();
+        p.scroll_at(at, 40.0);
+        let after = p.app().selection_box().unwrap().rect;
+        let values = |r: Rect| [r.center().x, r.center().y, r.width(), r.height()];
+        let mut expected = values(before);
+        let actual = values(after);
+        assert_ne!(actual[field], expected[field], "wheel over {name} changes its value");
+        expected[field] = actual[field];
+        assert_eq!(actual, expected, "wheel over {name} leaves the other values alone");
+        p.scroll_at(egui::pos2(290.0, 1000.0), -40.0);
+        assert_eq!(p.app().selection_box().unwrap().rect, after, "wheel outside the fields leaves the object");
+    }
+}
+
 #[test]
 fn use_preview_bounds_shows_the_visual_size_and_checks_the_align_flyout() {
     let mut app = new_app();
