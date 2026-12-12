@@ -193,6 +193,9 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         PanelRow::Separator,
         PanelRow::Submenu(tl!("Open Swatch Library").into(), library_rows(app)),
         PanelRow::Command(CommandRef::with_params("ui.saveSwatchLibrary", json!({ "names": deletable(app, &selected(app)) }))),
+        PanelRow::Separator,
+        PanelRow::Command(CommandRef::new("swatch.defaults.save")),
+        PanelRow::Command(CommandRef::new("swatch.defaults.reset")),
     ]);
     rows
 }
@@ -242,6 +245,11 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         ("options", "Swatch Options…"),
         ("spotColors", "Spot Colors…"),
     ];
+    let defaults = [("swatch.defaults.save", "Use Current Swatches as Default"), ("swatch.defaults.reset", "Restore Factory Default Swatches")];
+    for (command, _) in defaults {
+        states.set(CommandRef::new(command), CommandState::new().enabled(crate::menus::enabled(app, command)));
+    }
+    crate::panels::name_rows(states, defaults.into_iter().map(|(command, title)| (CommandRef::new(command), title)));
     let views = View::ALL.into_iter().map(|(v, label)| (view_ref(v), label));
     crate::panels::name_rows(states, names.into_iter().map(|(row, label)| (CommandRef::new(id(row)), label)).chain(views));
 }

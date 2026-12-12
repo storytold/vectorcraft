@@ -9,6 +9,7 @@ use vectorcraft_color::Color;
 use vectorcraft_engine::Session;
 
 mod context_menu;
+mod defaults;
 mod lookups;
 
 fn app() -> VectorcraftApp {

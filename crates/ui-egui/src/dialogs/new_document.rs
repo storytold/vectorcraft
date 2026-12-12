@@ -892,14 +892,18 @@ fn profile_action(app: &mut VectorcraftApp, id: &str) -> bool {
     }
 }
 
-/// Say in the status bar when `file.new`'s result `r` reports a profile it could not read, or
-/// color profiles its file carries that can't be used.
+/// Report both profile errors and warnings, including recovery from unusable saved swatches.
 fn report_profile(app: &mut VectorcraftApp, r: &Value) {
+    let mut messages = Vec::new();
     if let Some(e) = r.get("profileError") {
         let (name, reason) = (e["profile"].as_str().unwrap_or_default(), e["reason"].as_str().unwrap_or_default());
-        app.status(format!("The {name} profile could not be read, so the new document has the default settings: {reason}"));
-    } else if let Some(w) = r["warnings"].as_array().filter(|w| !w.is_empty()) {
-        app.status(w.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
+        messages.push(format!("The {name} profile could not be read, so the new document has the default settings: {reason}"));
+    }
+    if let Some(w) = r["warnings"].as_array() {
+        messages.extend(w.iter().filter_map(Value::as_str).map(str::to_owned));
+    }
+    if !messages.is_empty() {
+        app.status(messages.join("; "));
     }
 }
 
@@ -1837,6 +1841,48 @@ mod tests {
         let built_in = newdoc::find(&app.session, "A4").unwrap();
         let shown = built_in_card(&built_in, &doc, None);
         assert_eq!(shown.settings.settings.units, Unit::Millimeters, "the cards follow the chosen units");
+    }
+
+    #[test]
+    fn review_598379_unreadable_defaults_warn_with_and_without_dialog() {
+        let mut control = app();
+        open(&mut control);
+        create(&mut control);
+        assert!(control.session.active().is_some(), "ordinary dialog creation succeeds");
+        assert!(!control.ui.status.contains("Restore Factory Default Swatches"), "CONTROL: ordinary creation has no recovery warning");
+        assert!(control.dialogs().unwrap().with(|host| !host.is_open::<Hosted>()), "ordinary Create closes New Document");
+
+        let mut app = app();
+        let mut prefs = app.session.prefs.to_json();
+        prefs["defaultSwatches"] = json!({"kind": "custom", "data": "not base64 %"});
+        app.session.apply_prefs(serde_json::from_value(prefs.clone()).unwrap());
+        open(&mut app);
+        create(&mut app);
+        assert!(app.session.active().is_some(), "an unreadable saved payload does not block document creation");
+        assert!(!app.dialogs().unwrap().with(|host| host.is_open::<Hosted>()), "fallback creation closes New Document normally");
+        let warning = app.ui.status.clone();
+        assert!(warning.contains("Swatches > Restore Factory Default Swatches"));
+
+        // Exercise the result/status aggregation with a genuine malformed-palette reply while
+        // retaining an open hosted dialog. New Without Dialog must not replace or mutate it.
+        open(&mut app);
+        let before_ids = app.dialogs().unwrap().with(|host| host.open_dialogs().iter().map(|dialog| dialog.id).collect::<Vec<_>>());
+        let before_fields = fields(&app);
+        app.ui.status.clear();
+        let result = super::create_without_dialog(&mut app).unwrap();
+        assert!(result["swatchDefaultsError"].as_str().unwrap().contains("Restore Factory Default Swatches"));
+        assert!(app.ui.status.contains(result["swatchDefaultsError"].as_str().unwrap()), "without-dialog creation reports recovery");
+        let mut combined = result.clone();
+        combined["profileError"] = json!({"profile": "Print", "reason": "unreadable profile control"});
+        combined["warnings"].as_array_mut().unwrap().push(json!("color profile warning control"));
+        super::report_profile(&mut app, &combined);
+        assert!(app.ui.status.contains("unreadable profile control"));
+        assert!(app.ui.status.contains(result["swatchDefaultsError"].as_str().unwrap()), "a profile error cannot hide the Factory Reset recovery");
+        assert!(app.ui.status.contains("color profile warning control"));
+        let after_ids = app.dialogs().unwrap().with(|host| host.open_dialogs().iter().map(|dialog| dialog.id).collect::<Vec<_>>());
+        assert_eq!(after_ids, before_ids, "New Without Dialog preserves the exact open dialog");
+        assert_eq!(fields(&app), before_fields, "New Without Dialog preserves its fields");
+        assert_eq!(app.session.prefs.to_json()["defaultSwatches"], prefs["defaultSwatches"]);
     }
 
     /// Recent keeps an A4 made in pixels and one made in millimeters as two entries. Only the card the fields came

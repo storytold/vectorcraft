@@ -41,6 +41,16 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let gradient_marks = s.gradient_marks();
     let appearance_item = s.active_appearance_item.clone();
     let concept_jobs = s.concept_jobs_snapshot();
+    // Save/reset and command-running steps can choose defaults. Other batches need no capsule copy.
+    let default_swatches = cmds
+        .iter()
+        .any(|step| {
+            matches!(
+                step.get("command").and_then(Value::as_str),
+                Some("swatch.defaults.save" | "swatch.defaults.reset" | "script.run" | "action.batch")
+            )
+        })
+        .then(|| s.prefs.default_swatches.clone());
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
@@ -78,6 +88,9 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             (s.clipboard_copied, s.copies) = (clipboard_copied, copies);
             s.put_gradient_marks(gradient_marks);
             s.active_appearance_item = appearance_item;
+            if let Some(default_swatches) = default_swatches {
+                s.prefs.default_swatches = default_swatches;
+            }
             s.pending_paint = None;
             s.restore_concept_jobs(concept_jobs);
             return Err(e);
