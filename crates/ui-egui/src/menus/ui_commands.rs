@@ -950,9 +950,26 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     ("window.workspace.new", "New Workspace…", "", "{name?} save the current layout"),
     ("window.workspace.manage", "Manage Workspaces…", "", "{}"),
+    (
+        "window.workspace.options",
+        "Workspace Options…",
+        "",
+        "{} open Workspace Options: the Stroke and Type units the current workspace uses in place of Preferences › Units; OK runs window.workspace.setUnits with the rows that changed, on the workspace it opened in (an error after switching workspaces, even if switched back); returns {dialog}; an error without a window",
+    ),
+    (
+        "window.workspace.setUnits",
+        "Set Workspace Units",
+        "",
+        "{stroke?, type?} set the units the current workspace uses in place of Preferences › Units › Stroke and Type: each a unit those preferences offer, or null to follow the preference; a key left out keeps its unit. A user workspace saves them, so Reset keeps them; in a built-in workspace Reset drops them. The document's units and the preferences are unchanged. An unknown key, another value or a unit the preference does not offer is an error and changes nothing → {workspace, units: {stroke?, type?}}",
+    ),
     ("window.workspace.delete", "Delete Workspace", "", "{name}"),
     ("window.workspace.rename", "Rename Workspace", "", "{name, to}"),
-    ("window.workspace.list", "List Workspaces", "", "{}"),
+    (
+        "window.workspace.list",
+        "List Workspaces",
+        "",
+        "{} → {current, units: the current workspace's units {stroke?, type?}, workspaces: every name, custom: the saved workspaces' records with their names}",
+    ),
     (
         "window.newWindow",
         "New Window",

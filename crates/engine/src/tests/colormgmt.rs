@@ -1632,3 +1632,33 @@ fn batch_paint_finalization_restores_front_profiles() {
         assert_eq!(s.doc().unwrap().doc.color_mode, if fail { original_mode } else { ColorMode::Cmyk });
     }
 }
+
+#[test]
+fn solo_plate_color_command_changes_the_preview_and_rejects_partial_updates() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _v = DefaultView::new();
+    let mut s = session();
+    rect(&mut s, 0.0, 0.0, 100.0, 100.0, json!("cmyk 100 0 0 0"));
+    let ordinary = render(&s.doc().unwrap().doc, RenderOptions::default());
+    let reply = s.execute("view.separationsPreview", &json!({"only": "Cyan", "colorSinglePlate": true})).unwrap();
+    assert_eq!(reply["colorSinglePlate"], true);
+    let preview = |s: &Session| {
+        let opts = RenderOptions {
+            proof: vectorcraft_render::proof::active_proof(),
+            color_single_plate: vectorcraft_render::proof::color_single_plate(),
+            overprint_preview: vectorcraft_render::proof::overprint_preview_on(),
+            ..Default::default()
+        };
+        render(&s.doc().unwrap().doc, opts)
+    };
+    let [r, g, b, _] = preview(&s).pixel(50, 50);
+    assert!(r < g && r < b, "the command selects the Cyan ink color");
+    let before = vectorcraft_render::proof::view();
+    refused(&mut s, "view.separationsPreview", json!({"colorSinglePlate": "false"}), "`colorSinglePlate` must be true or false");
+    refused(&mut s, "view.separationsPreview", json!({"colorSinglePlate": false, "only": "Unknown"}), "unknown plate");
+    assert_eq!(vectorcraft_render::proof::view(), before, "failed commands leave the view intact");
+    s.execute("view.separationsPreview", &json!({"colorSinglePlate": false})).unwrap();
+    let [r, g, b, _] = preview(&s).pixel(50, 50);
+    assert!(r < 30 && r == g && g == b, "clearing the option restores grayscale coverage");
+    assert_eq!(render(&s.doc().unwrap().doc, RenderOptions::default()).pixels, ordinary.pixels, "ordinary output ignores preview state");
+}
