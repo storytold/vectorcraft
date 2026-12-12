@@ -1115,7 +1115,7 @@ mod tests {
         assert!(checks.contains(&"no-bundled-fonts"), "{checks:?}");
         assert!(!checks.contains(&"no-bundled-fonts-tests"), "{checks:?}");
         let workflow = include_str!("../../.github/workflows/ci.yml");
-        assert!(workflow.contains("after-archive-command: cargo xtask ci after-archive\n"), "ci.yml's after-archive-command");
-        assert!(workflow.contains("lint-command: cargo xtask ci checks\n"), "ci.yml's lint-command");
+        assert!(workflow.lines().any(|line| line.trim() == "after-archive-command: cargo xtask ci after-archive"), "ci.yml's after-archive-command");
+        assert!(workflow.lines().any(|line| line.trim() == "lint-command: cargo xtask ci checks"), "ci.yml's lint-command");
     }
 }

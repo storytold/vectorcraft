@@ -98,6 +98,54 @@ jobs:
         **/fixtures/**
         crates/plugins/example-panel/**
 
+  # The same tests on Windows, on every event `gate` runs on, so a test that fails only on Windows
+  # fails the pull request. `gate-windows / gate (windows-latest)` passes when the build and every
+  # Windows test leg that ran passed; nothing in this call is allowed to fail. It is a call of its
+  # own: a failed build skips the shards of every runner in its call, and Windows keeps its own
+  # dependency cache. The test selection, the shards and their members are those of `gate`.
+  # Formatting, clippy and the other checks run once, on Linux, in `gate`'s lint leg.
+  gate-windows:
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-latest"]'
+      # Same craft-fonts commit as `gate` and release.yml.
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      # The Windows test build took 166 minutes with two compiles at a time on 2026-12-10.
+      timeout-minutes: 240
+      # As in `gate`: test binaries without debug info or symbols, and workspace crates without
+      # line tables. A panic still names its file and line. These match print.yml, so both restore
+      # the same Windows dependency entry.
+      dev-strip: true
+      dev-debug: "0"
+      # The script raises the Windows commit limit for the test build. If it fails, Cargo runs
+      # two compiles at a time. This step sets CARGO_BUILD_JOBS after the cache restore because
+      # rust-cache keys on every CARGO_* variable.
+      setup-command: |
+        if ! pwsh -NoProfile -File .github/scripts/windows-paging-file.ps1; then
+          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+        fi
+      # No wasm32 target: the Linux lint leg checks the wasm build.
+      targets: ""
+      test-shards: 5
+      shard-command: cargo xtask ci shard
+      archive-command: cargo xtask ci archive
+      shard-archives: true
+      # Doctests run in the Linux gate. On Windows they compile the workspace a second time,
+      # which took 71 minutes on 2026-12-10.
+      select-tests: true
+      shard-members: |
+        vectorcraft-ui-egui
+        vectorcraft-ui-egui
+        vectorcraft-engine
+        vectorcraft vectorcraft-web vectorcraft-cli vectorcraft-mcp xtask vectorcraft-eps vectorcraft-render vectorcraft-three-d
+        (rest)
+      # Only the dependencies are cached on Windows, not the compiled workspace crates: the
+      # repository's Actions cache holds about 9 of its 10 GB, and a second rolling crates entry
+      # (about 4 GB on Linux) would get the other entries evicted.
+      packages: ""
+
   # The nightly cold run never restores the rolling crates entry, so the old entry is only overlap
   # while the cold run saves its own: two entries of about 4.6 GB, which with the others go over the
   # 10 GB cache limit and get the corpus, SonarCloud and Windows ARM64 entries evicted. This deletes
