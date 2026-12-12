@@ -97,6 +97,7 @@ mod interactivity;
 mod interpolate_handles;
 mod intertwine;
 mod isolation_removed;
+mod isolation_scope;
 mod journal;
 mod keyanchor;
 mod keyguide;

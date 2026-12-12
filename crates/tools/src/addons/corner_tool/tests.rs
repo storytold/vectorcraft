@@ -159,3 +159,18 @@ fn locked_paths_are_left_alone_and_options_are_checked() {
     assert_eq!(t.options(), json!({"radius": RADIUS, "kind": "round"}));
     assert_eq!(t.cursor(&cx, Point::ZERO, Mods::default()), Cursor::CornerTool);
 }
+
+#[test]
+fn isolation_change_refreshes_corner_markers_without_geometry_change() {
+    let (d, id) = doc_with_corner();
+    let (sel, p) = (Selection::default(), paint());
+    let mut cx = cx(&d, &sel, &p);
+    let tool = CornerTool::default();
+    assert!(!tool.markers(&cx).is_empty());
+    cx.isolation = Some(NodeId(u64::MAX));
+    assert!(tool.markers(&cx).is_empty());
+    cx.isolation = Some(id);
+    assert!(tool.markers(&cx).iter().any(|mark| mark.id == id));
+    cx.isolation = None;
+    assert!(!tool.markers(&cx).is_empty());
+}

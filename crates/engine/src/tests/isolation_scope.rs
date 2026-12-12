@@ -1,0 +1,679 @@
+//! In isolation mode a tool that looks for art under its gesture changes only the art in the
+//! isolated object.
+
+use serde_json::{Value, json};
+use vectorcraft_doc::Node;
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+
+use super::{rect, session};
+use crate::*;
+
+fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
+    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+}
+
+fn id_of(r: &Value) -> NodeId {
+    NodeId(r["id"].as_u64().unwrap())
+}
+
+fn node(s: &Session, id: NodeId) -> Option<Node> {
+    s.doc().unwrap().doc.node(id).cloned()
+}
+
+/// Drags the active tool through `pts`, moved right by `x`.
+fn drag(s: &mut Session, x: f64, pts: &[(f64, f64)], mods: Mods) {
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    let (first, last) = (pts[0], pts[pts.len() - 1]);
+    let strokes = pts[1..].iter().map(|q| (PointerKind::Drag, *q));
+    for (kind, (px, py)) in [(PointerKind::Move, first), (PointerKind::Down, first)].into_iter().chain(strokes).chain([(PointerKind::Up, last)]) {
+        s.pointer(&PointerEvent::new(kind, x + px, py).with_mods(mods), v).unwrap();
+    }
+}
+
+/// What went wrong with each tool checked: nothing, when a tool's edit stays in the isolated group.
+#[derive(Default)]
+struct Wrong(Vec<String>);
+
+impl Wrong {
+    /// Makes `art` twice, at x = 300 and in a group at x = 100, and isolates the group with nothing
+    /// selected. `edit` at 300 must leave the art there as it was, and at 100 it must change the
+    /// group.
+    fn check(&mut self, what: &str, art: impl Fn(&mut Session, f64) -> Vec<NodeId>, edit: impl Fn(&mut Session, f64)) {
+        let mut s = session();
+        let outside = art(&mut s, 300.0);
+        let mut inside = art(&mut s, 100.0);
+        inside.push(rect(&mut s, 100.0, 450.0, 10.0, 10.0));
+        run(&mut s, "select.set", json!({"ids": inside.iter().map(|id| id.0).collect::<Vec<_>>()}));
+        let g = id_of(&run(&mut s, "object.group", json!({})));
+        run(&mut s, "object.isolate", json!({"id": g.0}));
+
+        let all = |s: &Session| outside.iter().map(|id| (s.doc().unwrap().doc.parent_of(*id), node(s, *id))).collect::<Vec<_>>();
+        let before = all(&s);
+        edit(&mut s, 300.0);
+        if before != all(&s) {
+            self.0.push(format!("{what} changed art outside the isolated group"));
+        }
+        run(&mut s, "select.none", json!({}));
+        let before = node(&s, g);
+        edit(&mut s, 100.0);
+        if before == node(&s, g) {
+            self.0.push(format!("{what} did not change the isolated group"));
+        }
+    }
+
+    /// [`Wrong::check`] with `tool` dragged through `pts`.
+    fn check_tool(&mut self, tool: &str, art: impl Fn(&mut Session, f64) -> Vec<NodeId>, pts: &[(f64, f64)]) {
+        self.check(tool, art, |s, x| {
+            s.select_tool(tool, ViewInfo::default()).unwrap();
+            drag(s, x, pts, Mods::default());
+        });
+    }
+
+    fn assert_none(self) {
+        assert!(self.0.is_empty(), "{:#?}", self.0);
+    }
+}
+
+/// A red square of side 100 with no stroke.
+fn red_square(s: &mut Session, x: f64) -> Vec<NodeId> {
+    run(s, "select.none", json!({}));
+    run(s, "paint.setFill", json!({"color": "#ff0000", "ids": []}));
+    run(s, "paint.setStroke", json!({"none": true, "ids": []}));
+    vec![rect(s, x, 100.0, 100.0, 100.0)]
+}
+
+fn square(s: &mut Session, x: f64) -> Vec<NodeId> {
+    vec![rect(s, x, 100.0, 100.0, 100.0)]
+}
+
+#[test]
+fn area_tools_leave_art_outside_the_isolated_group() {
+    let mut wrong = Wrong::default();
+    let across = [(-20.0, 150.0), (50.0, 150.0), (120.0, 150.0)];
+    for tool in ["knife", "eraser", "warp"] {
+        wrong.check_tool(tool, square, &across);
+    }
+    wrong.check_tool("blobBrush", red_square, &across);
+    wrong.assert_none();
+}
+
+#[test]
+fn path_tools_leave_art_outside_the_isolated_group() {
+    let mut wrong = Wrong::default();
+    wrong.check_tool("width", square, &[(50.0, 100.0), (50.0, 90.0), (50.0, 70.0)]);
+    wrong.check_tool("cornerTool", square, &[(0.0, 100.0), (10.0, 110.0), (30.0, 130.0)]);
+    wrong.check_tool("slideAnchor", square, &[(0.0, 100.0), (20.0, 100.0), (40.0, 100.0)]);
+    let line = |s: &mut Session, x: f64| vec![id_of(&run(s, "shape.line", json!({"x1": x, "y1": 100, "x2": x + 100.0, "y2": 100})))];
+    wrong.check_tool("extendPath", line, &[(100.0, 100.0), (120.0, 100.0), (150.0, 100.0)]);
+    let pair = |s: &mut Session, x: f64| vec![rect(s, x, 100.0, 50.0, 100.0), rect(s, x + 55.0, 100.0, 50.0, 100.0)];
+    wrong.check_tool("sharedEdge", pair, &[(52.0, 101.0), (52.0, 101.0)]);
+    // Keep Shared Points Together takes along no anchor outside the group.
+    let mut s = session();
+    let ids = [1, 2].map(|_| rect(&mut s, 100.0, 100.0, 100.0, 100.0));
+    run(&mut s, "addon.pathtools.movePointsTogether", json!({"enabled": true}));
+    run(&mut s, "object.isolate", json!({"id": ids[1].0}));
+    let before = node(&s, ids[0]);
+    run(&mut s, "addon.pathtools.slideAnchor", json!({"id": ids[1].0, "anchor": 1, "t": 0.5}));
+    if before != node(&s, ids[0]) {
+        wrong.0.push("Keep Shared Points Together moved an anchor outside the isolated path".into());
+    }
+    // An Alt-marquee with the Corner tool cuts every corner inside it, and a drag on a cut corner's
+    // marker sizes it.
+    wrong.check("cornerTool marquee", square, |s, x| {
+        s.select_tool("cornerTool", ViewInfo::default()).unwrap();
+        drag(s, x, &[(-20.0, 80.0), (60.0, 150.0), (120.0, 220.0)], Mods { alt: true, ..Default::default() });
+    });
+    let cut = |s: &mut Session, x: f64| {
+        let id = rect(s, x, 100.0, 100.0, 100.0);
+        run(s, "addon.pathtools.cornerSet", json!({"items": [{"id": id.0, "anchors": [0]}], "radius": 20, "kind": "round"}));
+        vec![id]
+    };
+    wrong.check_tool("cornerTool", cut, &[(20.0, 120.0), (30.0, 130.0), (40.0, 140.0)]);
+    wrong.assert_none();
+}
+
+#[test]
+fn live_art_tools_leave_art_outside_the_isolated_group() {
+    let mut wrong = Wrong::default();
+    let mesh = |s: &mut Session, x: f64| {
+        let m = rect(s, x, 100.0, 100.0, 100.0);
+        run(s, "object.mesh.create", json!({"ids": [m.0], "rows": 1, "cols": 1}));
+        vec![m]
+    };
+    wrong.check_tool("mesh", mesh, &[(0.0, 100.0), (-10.0, 90.0), (-20.0, 80.0)]);
+
+    let live_paint = |s: &mut Session, x: f64| {
+        let id = red_square(s, x)[0];
+        let g = id_of(&run(s, "livePaint.make", json!({"ids": [id.0]})));
+        run(s, "paint.setFill", json!({"color": "#00ff00", "ids": []}));
+        vec![g]
+    };
+    wrong.check_tool("livePaintBucket", live_paint, &[(50.0, 150.0), (50.0, 150.0)]);
+
+    let symbol = |s: &mut Session, x: f64| {
+        let id = rect(s, x, 100.0, 100.0, 100.0);
+        run(s, "select.set", json!({"ids": [id.0]}));
+        vec![id_of(&run(s, "symbol.new", json!({"name": format!("Box at {x}")})))]
+    };
+    wrong.check("symbol.adjust", symbol, |s, x| {
+        run(s, "symbol.adjust", json!({"tool": "size", "points": [[x + 50.0, 150]], "radius": 50, "intensity": 10}));
+    });
+    wrong.check("symbol.spray", symbol, |s, x| {
+        run(s, "symbol.spray", json!({"name": format!("Box at {x}"), "points": [[x + 50.0, 150]], "radius": 50, "alt": true}));
+    });
+    wrong.check("shaper.scribble", square, |s, x| {
+        run(s, "shaper.scribble", json!({"points": [[x + 25.0, 120], [x + 35.0, 130]]}));
+    });
+    wrong.assert_none();
+}
+
+/// With one path of a compound path isolated, the Knife cuts that path and leaves the rest of the
+/// compound path as it was.
+#[test]
+fn knife_cuts_the_isolated_member_of_a_compound_path() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 100.0, 100.0, 100.0, 100.0), rect(&mut s, 300.0, 100.0, 100.0, 100.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "object.compoundPath.make", json!({}));
+    run(&mut s, "object.isolate", json!({"id": a.0}));
+    let (cut, kept) = (node(&s, a), node(&s, b));
+    run(&mut s, "path.knife", json!({"points": [[80, 150], [420, 150]]}));
+    assert!(node(&s, a) != cut, "the isolated path is cut");
+    assert!(node(&s, b) == kept, "the other path changed");
+}
+
+/// A scribble over the art in an isolated group makes the Shaper Group there and stays in isolation
+/// mode, and a click does not pick a Shaper Group outside it.
+#[test]
+fn shaper_stays_in_the_isolated_group() {
+    let mut s = session();
+    let far = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    let outside = id_of(&run(&mut s, "shaper.scribble", json!({"ids": [far.0], "points": [[325, 120], [335, 130]]})));
+    let (a, b) = (rect(&mut s, 100.0, 100.0, 100.0, 100.0), rect(&mut s, 150.0, 100.0, 100.0, 100.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let g = id_of(&run(&mut s, "object.group", json!({})));
+    run(&mut s, "object.isolate", json!({"id": g.0}));
+    let made = id_of(&run(&mut s, "shaper.scribble", json!({"points": [[110, 120], [130, 130]]})));
+    assert_eq!(s.doc().unwrap().doc.parent_of(made), Some(g));
+    assert_eq!(s.doc().unwrap().isolation, Some(g));
+    assert_eq!(run(&mut s, "shaper.select", json!({"point": [380, 180]}))["id"], Value::Null);
+    run(&mut s, "object.exitIsolation", json!({}));
+    assert_eq!(run(&mut s, "shaper.select", json!({"point": [380, 180]}))["id"], json!(outside.0));
+}
+
+#[test]
+fn split_isolated_path_keeps_all_pieces_reachable() {
+    for cmd in ["path.knife", "path.eraseRegion", "path.eraseSegments"] {
+        let mut s = session();
+        let outside = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+        let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+        run(&mut s, "object.isolate", json!({"id": a.0}));
+        if cmd == "path.eraseSegments" {
+            run(&mut s, "select.set", json!({"ids":[a.0]}));
+        }
+        let before = node(&s, outside);
+        let before_outside = before.clone();
+        assert!(s.execute(cmd, &json!({"points": []})).is_err());
+        assert_eq!(s.doc().unwrap().isolation, Some(a));
+        let mut params = json!({"points": [[80,150],[420,150]]});
+        if cmd == "path.eraseRegion" {
+            params["size"] = json!(8);
+        }
+        if cmd == "path.eraseSegments" {
+            params["width"] = json!(8);
+        }
+        run(&mut s, cmd, params);
+        assert_eq!(node(&s, outside), before);
+        let pieces = s.doc().unwrap().selection.objects.clone();
+        assert!(pieces.len() > 1, "{cmd} must split the root");
+        assert_eq!(s.doc().unwrap().isolation, None);
+        let before: Vec<_> = pieces.iter().map(|id| node(&s, *id)).collect();
+        run(&mut s, "path.eraseRegion", json!({"rect": [140,90,10,120]}));
+        assert!(pieces.iter().zip(before).all(|(id, before)| node(&s, *id) != before));
+        assert_eq!(node(&s, outside), before_outside);
+    }
+}
+
+fn compound(s: &mut Session, a: NodeId, b: NodeId) -> NodeId {
+    run(s, "select.set", json!({"ids": [a.0,b.0]}));
+    id_of(&run(s, "object.compoundPath.make", json!({})))
+}
+
+#[test]
+fn eraser_isolated_open_compound_member_keeps_effective_fill() {
+    for params in [
+        json!({"rect": [170,120,5,5]}),
+        json!({"points": [[172,122]],"size": 5}),
+        json!({"points": [[172,122]],"size": 5,"angleMode":"random","angleVariation":10}),
+    ] {
+        let mut s = session();
+        run(&mut s, "paint.setFill", json!({"color":"#ff0000","ids":[]}));
+        run(&mut s, "paint.setStroke", json!({"none":true,"ids":[]}));
+        let a = id_of(&run(&mut s, "path.create", json!({"d":"M100 100L200 100L200 200"})));
+        let b = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+        compound(&mut s, a, b);
+        run(&mut s, "object.isolate", json!({"id":a.0}));
+        let before = node(&s, a);
+        let sibling = node(&s, b);
+        assert!(s.execute("path.eraseRegion", &json!({"rect":[170,120,0,5]})).is_err());
+        assert_eq!(node(&s, a), before);
+        run(&mut s, "path.eraseRegion", params);
+        assert_ne!(node(&s, a), before);
+        assert_eq!(node(&s, b), sibling);
+    }
+}
+
+#[test]
+fn eraser_isolated_compound_member_does_not_refill_holes() {
+    for (params, fill_rule) in [
+        json!({"rect":[140,140,10,10]}),
+        json!({"points":[[145,145]],"size":10}),
+        json!({"points":[[145,145]],"size":10,"angleMode":"random","angleVariation":10}),
+    ]
+    .into_iter()
+    .flat_map(|params| [craft_geom::FillRule::EvenOdd, craft_geom::FillRule::NonZero].map(|rule| (params.clone(), rule)))
+    {
+        let mut s = session();
+        let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+        let b = rect(&mut s, 130.0, 130.0, 40.0, 40.0);
+        let g = compound(&mut s, a, b);
+        if let vectorcraft_doc::NodeKind::Compound { rule, .. } =
+            &mut std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(g).unwrap().kind
+        {
+            *rule = fill_rule;
+        }
+        run(&mut s, "object.isolate", json!({"id":a.0}));
+        let before = node(&s, g);
+        run(&mut s, "path.eraseRegion", params);
+        assert_eq!(node(&s, g), before, "erasing a hole must do nothing");
+        let sibling = node(&s, b);
+        run(&mut s, "path.eraseRegion", json!({"rect":[110,110,5,5]}));
+        assert_ne!(node(&s, g), before);
+        assert_eq!(node(&s, b), sibling);
+        run(&mut s, "path.eraseRegion", json!({"rect":[120,120,40,40]}));
+        let whole = node(&s, g).unwrap();
+        let outline =
+            craft_geom::PathData::new(whole.children().unwrap().iter().flat_map(|n| n.path_data().unwrap().subpaths.clone()).collect()).to_bezpath();
+        let contains = |x, y| craft_geom::hit::fill_contains(&outline, fill_rule, craft_geom::Point::new(x, y));
+        assert!(!contains(145.0, 145.0), "the old hole remains empty after a cutter crosses its boundary");
+        assert!(!contains(125.0, 125.0), "the filled part of the cutter is erased");
+        assert!(contains(185.0, 185.0), "untouched fill remains");
+        assert_eq!(node(&s, b), sibling);
+    }
+}
+
+#[test]
+fn shaper_isolated_original_edits_owning_group() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    let g = id_of(&run(&mut s, "shaper.scribble", json!({"ids":[a.0],"points":[[120,120],[125,125]]})));
+    run(&mut s, "object.isolate", json!({"id":a.0}));
+    let before = node(&s, g);
+    assert!(s.execute("shaper.scribble", &json!({"ids":[a.0],"points":[[195,180],[205,180]]})).is_err());
+    assert_eq!(node(&s, g), before);
+    let made = id_of(&run(&mut s, "shaper.scribble", json!({"points":[[195,180],[205,180]]})));
+    assert!(node(&s, g).is_none());
+    assert!(node(&s, made).unwrap().extras().shaper.is_some());
+    assert_eq!(s.doc().unwrap().isolation, None);
+}
+
+#[test]
+fn shaper_refuses_isolated_compound_members_before_mutation() {
+    let mut s = session();
+    let a = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    let b = rect(&mut s, 450.0, 100.0, 100.0, 100.0);
+    let g = compound(&mut s, a, b);
+    run(&mut s, "object.isolate", json!({"id":a.0}));
+    let before = node(&s, g);
+    assert!(s.execute("shaper.scribble", &json!({"points":[[320,120],[325,125]]})).is_err());
+    assert_eq!(node(&s, g), before);
+    run(&mut s, "object.exitIsolation", json!({}));
+    run(&mut s, "object.isolate", json!({"id":g.0}));
+    assert!(!run(&mut s, "shaper.scribble", json!({"points":[[320,120],[325,125]]}))["id"].is_null());
+}
+
+#[test]
+fn width_isolated_compound_member_cannot_edit_shared_stroke() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    let b = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    let g = compound(&mut s, a, b);
+    run(&mut s, "object.isolate", json!({"id":a.0}));
+    s.select_tool("width", ViewInfo::default()).unwrap();
+    let before = node(&s, g);
+    drag(&mut s, 100.0, &[(50.0, 100.0), (50.0, 80.0), (50.0, 70.0)], Mods::default());
+    assert_eq!(node(&s, g), before);
+    run(&mut s, "object.exitIsolation", json!({}));
+    run(&mut s, "object.isolate", json!({"id":g.0}));
+    drag(&mut s, 100.0, &[(50.0, 100.0), (50.0, 80.0), (50.0, 70.0)], Mods::default());
+    assert_ne!(node(&s, g), before);
+}
+
+#[test]
+fn bucket_isolated_generated_part_paints_only_that_part() {
+    for edge in [false, true] {
+        let mut s = session();
+        let a = red_square(&mut s, 100.0)[0];
+        let b = red_square(&mut s, 200.0)[0];
+        let g = id_of(&run(&mut s, "livePaint.make", json!({"ids":[a.0,b.0]})));
+        let command = if edge { "livePaint.strokeEdge" } else { "livePaint.fill" };
+        let result = run(&mut s, command, json!({"group":g.0,"point":if edge {[150,100]} else {[150,150]}}));
+        let part = NodeId(result[if edge { "edge" } else { "face" }].as_u64().unwrap());
+        run(&mut s, "object.isolate", json!({"id":part.0}));
+        run(&mut s, "paint.setFill", json!({"color":"#00ff00","ids":[]}));
+        run(&mut s, "paint.setStroke", json!({"color":"#00ff00","ids":[]}));
+        s.select_tool("livePaintBucket", ViewInfo::default()).unwrap();
+        let before = node(&s, g).unwrap();
+        let y = if edge { 100.0 } else { 150.0 };
+        let before_part = node(&s, part);
+        assert!(s.execute(command, &json!({"group":g.0,"point":[150,y],"scope":"invalid"})).is_err());
+        assert_eq!(node(&s, g).as_ref(), Some(&before));
+        drag(&mut s, 0.0, &[(250.0, y), (260.0, y)], Mods { shift: edge, ..Default::default() });
+        assert_eq!(node(&s, g).as_ref(), Some(&before));
+        drag(&mut s, 0.0, &[(150.0, y), (250.0, y)], Mods { shift: edge, ..Default::default() });
+        assert_ne!(node(&s, part), before_part);
+        assert!(before.children().unwrap().iter().any(|n| n.id != part));
+        for sibling in before.children().unwrap().iter().filter(|n| n.id != part) {
+            assert_eq!(node(&s, sibling.id).as_ref(), Some(sibling.as_ref()));
+        }
+        for kind in [PointerKind::DoubleClick, PointerKind::TripleClick] {
+            s.pointer(&PointerEvent::new(kind, 150.0, y).with_mods(Mods { shift: edge, ..Default::default() }), ViewInfo::default()).unwrap();
+        }
+        for sibling in before.children().unwrap().iter().filter(|n| n.id != part) {
+            assert_eq!(node(&s, sibling.id).as_ref(), Some(sibling.as_ref()));
+        }
+    }
+}
+
+#[test]
+fn eraser_isolated_member_uses_compound_fill_rule() {
+    let mut s = session();
+    let a = id_of(&run(&mut s, "path.create", json!({"d":"M100 100H200V200H100Z M130 130H170V170H130Z"})));
+    let b = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    let g = compound(&mut s, a, b);
+    if let vectorcraft_doc::NodeKind::Compound { rule, .. } = &mut std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(g).unwrap().kind {
+        *rule = craft_geom::FillRule::EvenOdd;
+    }
+    run(&mut s, "object.isolate", json!({"id":a.0}));
+    let sibling = node(&s, b);
+    let before = node(&s, a);
+    run(&mut s, "path.eraseRegion", json!({"rect":[110,110,5,5]}));
+    assert_ne!(node(&s, a), before);
+    assert_eq!(node(&s, b), sibling);
+    let pd = node(&s, a).unwrap().path_data().unwrap().clone();
+    assert!(!craft_geom::hit::fill_contains(&pd.to_bezpath(), craft_geom::FillRule::EvenOdd, craft_geom::Point::new(145.0, 145.0)));
+    assert!(!craft_geom::hit::fill_contains(&pd.to_bezpath(), craft_geom::FillRule::EvenOdd, craft_geom::Point::new(112.0, 112.0)));
+    assert!(craft_geom::hit::fill_contains(&pd.to_bezpath(), craft_geom::FillRule::EvenOdd, craft_geom::Point::new(185.0, 185.0)));
+}
+
+#[test]
+fn live_paint_commands_limit_drags_and_repeated_clicks_to_isolated_parts() {
+    for edge in [false, true] {
+        for scope in ["one", "connected", "samePaint"] {
+            let mut s = session();
+            let a = red_square(&mut s, 100.0)[0];
+            let b = red_square(&mut s, 200.0)[0];
+            let g = id_of(&run(&mut s, "livePaint.make", json!({"ids":[a.0,b.0]})));
+            let command = if edge { "livePaint.strokeEdge" } else { "livePaint.fill" };
+            let y = if edge { 100.0 } else { 150.0 };
+            let result = run(&mut s, command, json!({"group":g.0,"point":[150,y]}));
+            let part = NodeId(result[if edge { "edge" } else { "face" }].as_u64().unwrap());
+            run(&mut s, "object.isolate", json!({"id":part.0}));
+            let before = node(&s, g).unwrap();
+            let before_part = node(&s, part);
+            let mut params = json!({"group":g.0,"point":[150,y],"scope":scope,"color":"#00ff00"});
+            if scope == "one" {
+                params["points"] = json!([[150, y], [250, y]]);
+            }
+            assert!(s.execute(command, &json!({"group":g.0,"point":[150,y],"scope":"invalid"})).is_err());
+            assert_eq!(node(&s, g).as_ref(), Some(&before));
+            run(&mut s, command, params);
+            assert_ne!(node(&s, part), before_part);
+            assert!(before.children().unwrap().iter().any(|n| n.id != part));
+            for sibling in before.children().unwrap().iter().filter(|n| n.id != part) {
+                assert_eq!(node(&s, sibling.id).as_ref(), Some(sibling.as_ref()));
+            }
+        }
+    }
+}
+
+#[test]
+fn knife_keeps_container_isolated_when_nested_shaper_faces_are_regenerated() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    let b = rect(&mut s, 150.0, 100.0, 100.0, 100.0);
+    let shaper = id_of(&run(&mut s, "shaper.scribble", json!({"ids":[a.0,b.0],"points":[[110,120],[115,125]]})));
+    let marker = rect(&mut s, 400.0, 400.0, 10.0, 10.0);
+    run(&mut s, "select.set", json!({"ids":[shaper.0,marker.0]}));
+    let group = id_of(&run(&mut s, "object.group", json!({})));
+    run(&mut s, "object.isolate", json!({"id":group.0}));
+    let before = node(&s, shaper);
+    run(&mut s, "path.knife", json!({"points":[[80,150],[270,150]]}));
+    assert_ne!(node(&s, shaper), before);
+    assert_eq!(s.doc().unwrap().isolation, Some(group));
+}
+
+#[test]
+fn repeated_cut_previews_restore_scope_with_geometry() {
+    for command in ["path.knife", "path.eraseRegion", "path.eraseSegments", "shaper.scribble"] {
+        for batch in [false, true] {
+            let mut s = session();
+            let outside = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+            let root = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+            run(&mut s, "object.isolate", json!({"id":root.0}));
+            if command == "path.eraseSegments" {
+                run(&mut s, "select.set", json!({"ids":[root.0]}));
+            }
+            let snapshot = |s: &Session, id| (s.doc().unwrap().doc.parent_of(id), node(s, id));
+            let before_outside = snapshot(&s, outside);
+            let before_root = snapshot(&s, root);
+            let preview = |s: &mut Session, params: Value| {
+                if batch {
+                    s.preview("command.batch", &json!({"commands":[{"command":command,"params":params}]}))
+                } else {
+                    s.preview(command, &params)
+                }
+            };
+            let mut short = json!({"points":[[80,150],[220,150]]});
+            if command == "path.eraseRegion" {
+                short["size"] = json!(8);
+            }
+            if command == "path.eraseSegments" {
+                short["width"] = json!(8);
+            }
+            let mut long = short.clone();
+            long["points"] = json!([[80, 150], [420, 150]]);
+            s.begin_interaction("Scoped cut").unwrap();
+            preview(&mut s, short).unwrap();
+            assert_eq!(s.doc().unwrap().isolation, None);
+            assert_ne!(snapshot(&s, root), before_root);
+            preview(&mut s, long.clone()).unwrap();
+            assert_eq!(snapshot(&s, outside), before_outside, "{command}, batch={batch}: a later preview escaped isolation");
+            assert!(preview(&mut s, json!({"points":[]})).is_err());
+            s.cancel_interaction().unwrap();
+            assert_eq!(snapshot(&s, root), before_root);
+            assert_eq!(snapshot(&s, outside), before_outside);
+            assert_eq!(s.doc().unwrap().isolation, Some(root));
+            s.begin_interaction("Scoped cut").unwrap();
+            preview(&mut s, long).unwrap();
+            s.commit_interaction().unwrap();
+            assert_eq!(s.doc().unwrap().isolation, None);
+            assert_eq!(snapshot(&s, outside), before_outside);
+        }
+    }
+}
+
+#[test]
+fn canceled_cut_groups_and_joined_scopes_restore_edit_ended_isolation() {
+    for command in ["path.knife", "path.eraseRegion", "path.eraseSegments"] {
+        for joined in [0, 1, 2] {
+            for preview in [false, true] {
+                let mut s = session();
+                let root = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+                run(&mut s, "object.isolate", json!({"id":root.0}));
+                if command == "path.eraseSegments" {
+                    run(&mut s, "select.set", json!({"ids":[root.0]}));
+                }
+                let before = s.doc().unwrap().doc.clone();
+                run(&mut s, "edit.undoGroup.begin", json!({}));
+                // Join an empty group or one that already has its first edit recorded.
+                let scope = if joined > 0 {
+                    if joined == 2 {
+                        run(&mut s, "paint.setFill", json!({"color":"#00ff00","ids":[root.0]}));
+                    }
+                    Some(s.begin_undo_scope().unwrap())
+                } else {
+                    None
+                };
+                let baseline = s.doc().unwrap().doc.clone();
+                let mut params = json!({"points":[[80,150],[220,150]]});
+                if command == "path.eraseRegion" {
+                    params["size"] = json!(8);
+                }
+                if command == "path.eraseSegments" {
+                    params["width"] = json!(8);
+                }
+                if preview {
+                    s.begin_interaction("Cut").unwrap();
+                    s.preview(command, &params).unwrap();
+                    s.commit_interaction().unwrap();
+                } else {
+                    run(&mut s, command, params);
+                }
+                assert_eq!(s.doc().unwrap().isolation, None);
+                if let Some(scope) = scope {
+                    s.end_undo_scope(scope, true);
+                    assert_eq!(s.doc().unwrap().doc, baseline);
+                    assert_eq!(s.doc().unwrap().isolation, Some(root), "{command}, joined scope, preview={preview}");
+                }
+                run(&mut s, "edit.undoGroup.end", json!({"cancel":true}));
+                assert_eq!(s.doc().unwrap().doc, before);
+                assert_eq!(s.doc().unwrap().isolation, Some(root), "{command}, preview={preview}");
+            }
+        }
+    }
+}
+
+#[test]
+fn canceled_cut_previews_do_not_make_groups_restore_explicitly_exited_isolation() {
+    let mut s = session();
+    let root = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    run(&mut s, "object.isolate", json!({"id":root.0}));
+    s.begin_undo_group();
+    s.begin_interaction("Cut").unwrap();
+    s.preview("path.knife", &json!({"points":[[80,150],[220,150]]})).unwrap();
+    s.cancel_interaction().unwrap();
+    run(&mut s, "paint.setFill", json!({"color":"#00ff00","ids":[root.0]}));
+    run(&mut s, "object.exitIsolation", json!({}));
+    s.end_undo_group(true);
+    assert_eq!(s.doc().unwrap().isolation, None);
+}
+
+#[test]
+fn canceling_edits_preserves_later_explicit_isolation_choices() {
+    for command in ["path.knife", "path.eraseRegion", "path.eraseSegments", "edit.clear"] {
+        for joined in [false, true] {
+            for choice in ["other", "exit", "otherThenExit", "failed"] {
+                let mut s = session();
+                let other = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+                let root = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+                run(&mut s, "object.isolate", json!({"id":root.0}));
+                if command == "path.eraseSegments" {
+                    run(&mut s, "select.set", json!({"ids":[root.0]}));
+                }
+                let before = s.doc().unwrap().doc.clone();
+                s.begin_undo_group();
+                let scope = joined.then(|| s.begin_undo_scope().unwrap());
+                let mut params = json!({"points":[[80,150],[220,150]]});
+                if command == "path.eraseRegion" {
+                    params["size"] = json!(8);
+                }
+                if command == "path.eraseSegments" {
+                    params["width"] = json!(8);
+                }
+                if command == "edit.clear" {
+                    params = json!({"ids":[root.0]});
+                }
+                run(&mut s, command, params);
+                assert_eq!(s.doc().unwrap().isolation, None);
+                let expected = match choice {
+                    "other" | "otherThenExit" => {
+                        run(&mut s, "object.isolate", json!({"id":other.0}));
+                        if choice == "otherThenExit" {
+                            run(&mut s, "object.exitIsolation", json!({"all":true}));
+                            None
+                        } else {
+                            Some(other)
+                        }
+                    }
+                    "exit" => {
+                        run(&mut s, "object.exitIsolation", json!({"all":true}));
+                        None
+                    }
+                    _ => {
+                        assert!(s.execute("object.isolate", &json!({"id":u64::MAX})).is_err());
+                        assert!(s.execute("object.exitIsolation", &json!({"all":"invalid"})).is_err());
+                        Some(root)
+                    }
+                };
+                if let Some(scope) = scope {
+                    s.end_undo_scope(scope, true);
+                    assert_eq!(s.doc().unwrap().isolation, expected, "{command}, {choice}: joined scope");
+                }
+                s.end_undo_group(true);
+                assert_eq!(s.doc().unwrap().doc, before);
+                assert_eq!(s.doc().unwrap().isolation, expected, "{command}, {choice}: group");
+            }
+        }
+    }
+}
+
+#[test]
+fn bucket_both_paints_falls_through_to_isolated_face_near_edge() {
+    for kind in [PointerKind::Down, PointerKind::DoubleClick, PointerKind::TripleClick] {
+        let mut s = session();
+        let a = red_square(&mut s, 100.0)[0];
+        let b = red_square(&mut s, 200.0)[0];
+        let g = id_of(&run(&mut s, "livePaint.make", json!({"ids":[a.0,b.0]})));
+        let result = run(&mut s, "livePaint.fill", json!({"group":g.0,"point":[150,150]}));
+        let face = NodeId(result["face"].as_u64().unwrap());
+        run(&mut s, "object.isolate", json!({"id":face.0}));
+        run(&mut s, "paint.setFill", json!({"color":"#00ff00","ids":[]}));
+        run(&mut s, "paint.setStroke", json!({"color":"#0000ff","ids":[]}));
+        s.select_tool("livePaintBucket", ViewInfo::default()).unwrap();
+        s.set_tool_option("paintFills", &json!(true));
+        s.set_tool_option("paintStrokes", &json!(true));
+        let before = node(&s, g).unwrap();
+        let before_face = node(&s, face);
+        s.pointer(&PointerEvent::new(kind, 150.0, 102.0), ViewInfo::default()).unwrap();
+        if kind == PointerKind::Down {
+            s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 102.0), ViewInfo::default()).unwrap();
+        }
+        assert_ne!(node(&s, face), before_face, "{kind:?}: the eligible face must be painted");
+        for sibling in before.children().unwrap().iter().filter(|n| n.id != face) {
+            assert_eq!(node(&s, sibling.id).as_ref(), Some(sibling.as_ref()));
+        }
+    }
+}
+
+#[test]
+fn canceled_shaper_group_restores_isolated_original() {
+    for joined in [false, true] {
+        let mut s = session();
+        let original = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+        run(&mut s, "shaper.scribble", json!({"ids":[original.0],"points":[[120,120],[125,125]]}));
+        run(&mut s, "object.isolate", json!({"id":original.0}));
+        let before = s.doc().unwrap().doc.clone();
+        s.begin_undo_group();
+        let scope = joined.then(|| s.begin_undo_scope().unwrap());
+        run(&mut s, "shaper.scribble", json!({"points":[[195,180],[205,180]]}));
+        assert_eq!(s.doc().unwrap().isolation, None);
+        if let Some(scope) = scope {
+            s.end_undo_scope(scope, true);
+            assert_eq!(s.doc().unwrap().isolation, Some(original));
+        }
+        s.end_undo_group(true);
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().isolation, Some(original));
+    }
+}

@@ -178,6 +178,13 @@ pub fn ordinary_isolation(doc: &Document, isolation: Option<NodeId>) -> Option<N
     })
 }
 
+/// Whether `id` is the object isolated by `isolation` (the document's isolated node) or inside it.
+/// Always true outside isolation mode. The editing layers of pattern, opacity mask and symbol
+/// editing count as isolated objects here.
+pub fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
+    isolation.is_none_or(|iso| doc.ancestry(id).is_some_and(|a| a.contains(&iso)))
+}
+
 /// The side (screen points) of the theme's standard handle, `size.handle.md`, that
 /// [`ToolContext::theme_handle_side`] holds when no window has read the theme (headless).
 pub const DEFAULT_THEME_HANDLE_SIDE: f64 = 8.0;
@@ -494,6 +501,12 @@ impl ToolContext<'_> {
         // Anchors are drawn 5 px wide at the default Size 3, a pixel more or less per step.
         let half = (5.0 + f64::from(self.anchor_size.clamp(1, 7)) - 3.0) / 2.0;
         self.tol(self.selection_tolerance.max(half + 2.0))
+    }
+    /// Whether a tool that looks for art under its gesture may change an object: it is editable
+    /// ([`Document::editable`]), and in isolation mode it is the isolated object or inside it.
+    pub fn editable_in_isolation(&self) -> impl Fn(NodeId) -> bool + '_ {
+        let editable = self.doc.editable();
+        move |id| editable(id) && in_isolation(self.doc, self.isolation, id)
     }
     pub fn hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
         vectorcraft_doc::hit::HitOptions {

@@ -1032,7 +1032,8 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
     // Only a new Symbol Set needs a layer that takes new art.
     let parent = if alt || set.is_some() { st.insertion_parent() } else { st.target_parent()? };
     if alt {
-        // Remove instances of this symbol under the brush (within the set, or anywhere).
+        // Remove instances of this symbol under the brush (within the set, or anywhere; in isolation
+        // mode, within the isolated object).
         let d = &st.doc;
         let scope: Vec<NodeId> = match set {
             Some(g) => d.node(g).and_then(|n| n.children()).map(|c| c.iter().map(|c| c.id).collect()).unwrap_or_default(),
@@ -1044,7 +1045,7 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
                 d.node(*id).is_some_and(|n| {
                     matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if *symbol == name)
                         && n.geometric_bounds().is_some_and(|b| pts.iter().any(|q| q.distance(b.center()) <= radius))
-                })
+                }) && vectorcraft_tools::in_isolation(d, st.isolation, *id)
             })
             .collect();
         let n = doomed.len();
@@ -1192,7 +1193,7 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
         let d = &st.doc;
         let mut v =
             if st.selection.is_empty() { instances_of(d, None) } else { instances_in(st.selection.objects.iter().filter_map(|id| d.node(*id))) };
-        let editable = d.editable();
+        let editable = st.editable_in_isolation();
         v.retain(|id| editable(*id));
         v
     };

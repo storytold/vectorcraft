@@ -1,7 +1,7 @@
 use super::cache::RegionCache;
 use super::lookup::{
-    connected_edges, connected_edges_through, edges, face_at, faces, flood_faces, is_live_paint, leaf_shapes, live_paint_at, live_paint_at_where,
-    lp_stroke_paint, node_outline, visible_edge_near, visible_edges_along, visible_face_at,
+    connected_edges, connected_edges_through, edges, face_at, faces, flood_faces, is_live_paint, leaf_shapes, live_paint_at_where, lp_stroke_paint,
+    node_outline, visible_edge_near, visible_edges_along, visible_face_at,
 };
 use super::map::{BuilderMap, HIGHLIGHT_RED, sorted_roots};
 use super::{
@@ -27,7 +27,7 @@ pub(super) enum LpHover {
 }
 
 /// The Live Paint group and part the Live Paint tools hover and click at `p`. Inside a visible face
-/// of a visible Live Paint group ([`live_paint_at`]) it is that group with its visible face under
+/// of a visible Live Paint group ([`live_paint_at_where`]) it is that group with its visible face under
 /// `p`, or with `edge` its visible edge nearest `p` within `tol` (None when there is none). Outside
 /// every visible face, with `edge`, it is the visible edge nearest `p` within `tol` among the
 /// visible Live Paint groups (the front-most group's on a tie). None when no group is found. Only
@@ -91,9 +91,25 @@ fn lp_face_and_edge<'a>(
 }
 
 /// Whether the Live Paint Bucket takes Live Paint group `id`: it is visible, with every layer and
-/// group around it.
+/// group around it, and in isolation mode it is the isolated object, inside it, or owns the
+/// isolated generated part. The painting commands limit their targets to that isolated part.
 fn lp_visible(cx: &ToolContext, id: NodeId) -> bool {
-    cx.doc.is_visible(id)
+    cx.doc.is_visible(id) && (crate::direct::in_scope(cx.doc, cx.isolation, id) || isolated_part(cx, id).is_some())
+}
+
+/// An isolated generated face or edge remains reachable through its owning group.
+fn isolated_part<'a>(cx: &ToolContext<'a>, group: NodeId) -> Option<&'a Node> {
+    let id = cx.isolation?;
+    if cx.doc.parent_of(id) != Some(group) {
+        return None;
+    }
+    cx.doc.node(id).filter(|n| n.path_data().is_some() && matches!(n.name.as_deref(), Some(FACE_NAME | EDGE_NAME)))
+}
+
+/// The front-most Live Paint group the Live Paint Bucket takes ([`lp_visible`]) with a visible face
+/// under `p`.
+fn bucket_group_at(cx: &ToolContext, p: Point) -> Option<NodeId> {
+    live_paint_at_where(cx.doc, p, |id| lp_visible(cx, id))
 }
 
 /// Whether the Live Paint Selection tool takes Live Paint group `id`: it is editable
@@ -512,7 +528,7 @@ impl LivePaintBucketTool {
     /// press of the sequence painted `part` and the last press's drag did not cross it.
     fn before(&self, cx: &ToolContext, part: NodeId, clicks: usize, now: Paint) -> Paint {
         let Some(run) = self.presses.len().checked_sub(clicks).and_then(|from| self.presses.get(from..)) else { return now };
-        let made_part = |at: Point| live_paint_at(cx.doc, at).and_then(|g| visible_face_at(cx.doc.node(g)?, at)).is_some_and(|f| f.id == part);
+        let made_part = |at: Point| bucket_group_at(cx, at).and_then(|g| visible_face_at(cx.doc.node(g)?, at)).is_some_and(|f| f.id == part);
         let on_part = |i: usize, q: &LpPress| q.part == Some(part) || (i == 0 && q.part.is_none() && made_part(q.at));
         let dragged = |q: &LpPress| q.dragged.iter().any(|(id, _)| *id == part);
         // An earlier press of the sequence that painted `part` counts too: a press on the next edge
@@ -530,7 +546,7 @@ impl LivePaintBucketTool {
             // the fill it was made with.
             if i == 0
                 && let Some(drag) = &q.dragged_made
-                && let Some(group) = live_paint_at(cx.doc, q.at).and_then(|g| cx.doc.node(g))
+                && let Some(group) = bucket_group_at(cx, q.at).and_then(|g| cx.doc.node(g))
                 && let Some(face) = faces(group).into_iter().find(|f| f.id == part)
                 && !crossed_faces(std::slice::from_ref(face), &drag.1).is_empty()
             {
@@ -556,6 +572,7 @@ impl LivePaintBucketTool {
         let paint = self.paints(mods.shift);
         if matches!(paint, LpPaint::Strokes | LpPaint::Both)
             && let Some((g, Some(e))) = lp_part_at(cx.doc, p, cx.tol(4.0), true, &|id| lp_visible(cx, id))
+            && crate::direct::in_scope(cx.doc, cx.isolation, e.id)
         {
             let mut v = json!({ "group": g.0, "point": point, "tolerance": cx.tol(4.0), "scope": scope });
             let like = self.before(cx, e.id, clicks, lp_stroke_paint(e));
@@ -588,7 +605,10 @@ impl LivePaintBucketTool {
         if !matches!(paint, LpPaint::Fills | LpPaint::Both) {
             return vec![];
         }
-        let Some((g, f)) = live_paint_at(cx.doc, p).and_then(|g| Some((g, visible_face_at(cx.doc.node(g)?, p)?))) else { return vec![] };
+        let Some((g, f)) = bucket_group_at(cx, p).and_then(|g| Some((g, visible_face_at(cx.doc.node(g)?, p)?))) else { return vec![] };
+        if !crate::direct::in_scope(cx.doc, cx.isolation, f.id) {
+            return vec![];
+        }
         let mut v = json!({ "group": g.0, "point": point, "scope": scope });
         if clicks == 2
             && let Some(group) = cx.doc.node(g)
@@ -625,7 +645,8 @@ impl LivePaintBucketTool {
             LpPaint::Both => (true, true),
         };
         let (face, edge) = lp_face_and_edge(cx.doc, p, cx.tol(4.0), wants_edge, &|id| lp_visible(cx, id));
-        (wants_face, face, edge)
+        let in_scope = |n: &&Arc<Node>| crate::direct::in_scope(cx.doc, cx.isolation, n.id);
+        (wants_face, face.filter(in_scope), edge.filter(in_scope))
     }
 
     /// The face or edge a click at `p` paints, Shift held or not. With Paint Strokes alone, a click
@@ -723,6 +744,7 @@ impl Tool for LivePaintBucketTool {
                 let paint = self.paints(ev.mods.shift);
                 if matches!(paint, LpPaint::Strokes | LpPaint::Both)
                     && let Some((g, Some(e))) = lp_part_at(cx.doc, p, cx.tol(4.0), true, &|id| lp_visible(cx, id))
+                    && crate::direct::in_scope(cx.doc, cx.isolation, e.id)
                 {
                     self.note_part(e, true, p);
                     self.drag_from = cx.doc.node(g).map_or(LpDragFrom::None, |n| LpDragFrom::Edges(Arc::new(n.clone())));
@@ -732,9 +754,10 @@ impl Tool for LivePaintBucketTool {
                     self.note_press(None);
                     return vec![];
                 }
-                if let Some(g) = live_paint_at(cx.doc, p) {
+                if let Some(g) = bucket_group_at(cx, p) {
                     match cx.doc.node(g).and_then(|n| visible_face_at(n, p)) {
-                        Some(f) => self.note_part(f, false, p),
+                        Some(f) if crate::direct::in_scope(cx.doc, cx.isolation, f.id) => self.note_part(f, false, p),
+                        Some(_) => return vec![],
                         None => self.note_press(None),
                     }
                     self.drag_from = LpDragFrom::Faces(cx.doc.node(g).map(|n| faces(n).into_iter().cloned().collect()).unwrap_or_default());

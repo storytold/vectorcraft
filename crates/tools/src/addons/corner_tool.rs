@@ -64,11 +64,11 @@ impl Spot {
     }
 }
 
-/// Every cut corner of the editable paths.
-fn cut_corners(doc: &Document) -> Vec<Spot> {
-    let editable = doc.editable();
+/// Every cut corner of the editable paths, in isolation mode those in the isolated object.
+fn cut_corners(cx: &ToolContext) -> Vec<Spot> {
+    let editable = cx.editable_in_isolation();
     let mut out = vec![];
-    doc.walk(|n| {
+    cx.doc.walk(|n| {
         if matches!(n.kind, NodeKind::Path { live: Some(_), guide: false, .. })
             && editable(n.id)
             && let Some(lc) = LiveCorners::of(n)
@@ -79,9 +79,10 @@ fn cut_corners(doc: &Document) -> Vec<Spot> {
     out
 }
 
-/// The sharp corner of an editable path nearest `p` within the point tolerance.
+/// The sharp corner of an editable path (in isolation mode, one in the isolated object) nearest `p`
+/// within the point tolerance.
 fn sharp_corner_at(cx: &ToolContext, p: Point) -> Option<Spot> {
-    let (tol, editable) = (cx.point_tol(), cx.doc.editable());
+    let (tol, editable) = (cx.point_tol(), cx.editable_in_isolation());
     let mut best: Option<(f64, Spot)> = None;
     cx.doc.walk(|n| {
         let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
@@ -100,9 +101,10 @@ fn sharp_corner_at(cx: &ToolContext, p: Point) -> Option<Spot> {
     best.map(|(_, s)| s)
 }
 
-/// The corners of the editable paths inside `r`, by path: anchor indices of each uncut outline.
+/// The corners of the editable paths (in isolation mode, those in the isolated object) inside `r`,
+/// by path: anchor indices of each uncut outline.
 fn corners_inside(cx: &ToolContext, r: Rect) -> BTreeMap<NodeId, Vec<usize>> {
-    let editable = cx.doc.editable();
+    let editable = cx.editable_in_isolation();
     let mut out = BTreeMap::new();
     cx.doc.walk(|n| {
         if !matches!(n.kind, NodeKind::Path { guide: false, .. }) || !editable(n.id) {
@@ -131,8 +133,8 @@ fn select_params(cx: &ToolContext, id: NodeId, corners: &[usize], mode: &str) ->
     Some(json!({ "id": id.0, "anchors": anchors, "mode": mode }))
 }
 
-/// A document revision and the cut corners it has.
-type Marks = ((u64, u64), Arc<Vec<Spot>>);
+/// A document revision, its isolated object and the cut corners the tool takes there.
+type Marks = ((u64, u64), Option<NodeId>, Arc<Vec<Spot>>);
 
 #[derive(Clone, Debug, Default)]
 enum State {
@@ -172,9 +174,9 @@ impl Default for CornerTool {
 
 impl CornerTool {
     fn markers(&self, cx: &ToolContext) -> Arc<Vec<Spot>> {
-        let kept = self.cache.take().filter(|(rev, _)| *rev == cx.revision);
-        let list = kept.map_or_else(|| Arc::new(cut_corners(cx.doc)), |(_, list)| list);
-        self.cache.set(Some((cx.revision, list.clone())));
+        let kept = self.cache.take().filter(|(rev, isolation, _)| (*rev, *isolation) == (cx.revision, cx.isolation));
+        let list = kept.map_or_else(|| Arc::new(cut_corners(cx)), |(.., list)| list);
+        self.cache.set(Some((cx.revision, cx.isolation, list.clone())));
         list
     }
 

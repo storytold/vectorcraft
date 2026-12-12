@@ -3,6 +3,13 @@ use super::history::{History, HistoryEntry};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 
+/// Rollback tracks edits separately from explicit choices, which outlive a canceled edit group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IsolationChanges {
+    edits: u64,
+    choices: u64,
+}
+
 /// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowView {
@@ -83,6 +90,8 @@ pub struct DocState {
     pub variables_sort: cmd::VariableSort,
     /// Isolation mode container.
     pub isolation: Option<NodeId>,
+    /// Edit-driven exits and explicit choices used to restore canceled isolation changes.
+    pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// Select › Start Global Edit: the objects edited together until Stop Global Edit or Escape
     /// ([`cmd::globaledit`]). Editing state: not saved, not undoable.
     pub global_edit: Option<cmd::globaledit::GlobalEdit>,
@@ -592,6 +601,7 @@ impl DocState {
             variables_highlight: None,
             variables_sort: Default::default(),
             isolation: None,
+            isolation_changes: Default::default(),
             global_edit: None,
             similar_outlines: Default::default(),
             global_edit_support: Default::default(),
@@ -934,7 +944,34 @@ impl DocState {
             self.layer_rows = it.layer_rows;
             self.variables_highlight = it.variables_highlight;
             self.isolation = it.isolation;
+            self.isolation_changes = it.isolation_changes;
             self.revision += 1;
+        }
+    }
+    /// Whether a tool that looks for art under its gesture may change an object: it is editable
+    /// ([`Document::editable`]), and in isolation mode it is the isolated object or inside it.
+    pub(crate) fn editable_in_isolation(&self) -> impl Fn(NodeId) -> bool + '_ {
+        let editable = self.doc.editable();
+        move |id| editable(id) && vectorcraft_tools::in_isolation(&self.doc, self.isolation, id)
+    }
+    /// Choose a scope explicitly, even when it is already current. Canceling earlier edits must
+    /// preserve this choice, including an explicit exit after an edit already ended isolation.
+    pub(crate) fn choose_isolation(&mut self, isolation: Option<NodeId>) {
+        self.isolation_changes.choices = self.isolation_changes.choices.wrapping_add(1);
+        self.isolation = isolation;
+    }
+    /// End ordinary isolation as part of an edit, preserving a mask, pattern or symbol editing
+    /// layer. Replacing a preview must undo this state change even when the old root still exists.
+    pub(crate) fn end_edit_isolation(&mut self) {
+        let next = self
+            .doc
+            .mask_edit
+            .map(|m| m.layer)
+            .or_else(|| self.doc.pattern_edit.as_ref().map(|e| e.layer))
+            .or_else(|| self.doc.symbol_edit.as_ref().map(|e| e.layer));
+        if self.isolation != next {
+            self.isolation_changes.edits = self.isolation_changes.edits.wrapping_add(1);
+            self.isolation = next;
         }
     }
     /// End isolation mode when the isolated object is no longer in the document (an edit deleted,
@@ -952,16 +989,19 @@ impl DocState {
     }
     /// After the document went back from `undone` to a state from when `before` was isolated (a
     /// canceled undo group or undo scope, an interaction's next preview): `before` is isolated
-    /// again when the edits taken back had removed it.
-    pub(crate) fn restore_isolation(&mut self, before: Option<NodeId>, undone: &Document) {
+    /// again when the edits taken back had removed it or ended isolation, unless an explicit
+    /// choice has since superseded that scope.
+    pub(crate) fn restore_isolation(&mut self, before: Option<NodeId>, undone: &Document, isolation_changes: crate::doc_state::IsolationChanges) {
         if let Some(b) = before
             && self.isolation != before
-            && undone.node(b).is_none()
+            && self.isolation_changes.choices == isolation_changes.choices
+            && (undone.node(b).is_none() || self.isolation_changes.edits != isolation_changes.edits)
             && self.doc.node(b).is_some()
         {
             self.isolation = before;
             self.revision += 1;
         }
+        self.isolation_changes.edits = isolation_changes.edits;
     }
     /// Clear the Variables panel highlight when the document defines no variable of that name
     /// (deleted, or taken out by Undo or Redo), so a variable defined later under that name is

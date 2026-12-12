@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Shaper",
             [],
             None,
-            "{points: [[x,y]…], ids?: [id…] (default: nearby art), tolerance?: pt (4)} interior scribbles remove fills; scribbles through several regions merge with the origin fill; ending outside removes fills and boundary strokes; outside scribbles erase stroke pieces. Originals remain editable → {id, regions, strokes}",
+            "{points: [[x,y]…], ids?: [id…] (default: nearby art, in isolation mode in the isolated object), tolerance?: pt (4)} interior scribbles remove fills; scribbles through several regions merge with the origin fill; ending outside removes fills and boundary strokes; outside scribbles erase stroke pieces. Originals remain editable; in Construction mode or with an original source isolated, the enclosing Shaper Group is replaced and isolation ends; isolated compound members are refused, isolate the whole compound first → {id, regions, strokes}",
             has_doc,
             scribble
         ),
@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Shaper Face",
             [],
             None,
-            "{point: [x,y], source?: bool, tolerance?: pt (3)} click selects a group, then a face; with the group or one of its faces selected, a click within tolerance of an original shape's outline enters construction isolation and selects that original; source enters construction isolation and selects an original (while an opacity mask or a pattern is edited, it selects the original and the editing layer stays isolated); while a group's originals are isolated, it selects one of that group's originals → {id}",
+            "{point: [x,y], source?: bool, tolerance?: pt (3)} click selects a group, then a face; with the group or one of its faces selected, a click within tolerance of an original shape's outline enters construction isolation and selects that original; source enters construction isolation and selects an original (while an opacity mask or a pattern is edited, it selects the original and the editing layer stays isolated); while a group's originals are isolated, it selects one of that group's originals; in any other isolation mode, only groups in the isolated object are selected → {id}",
             has_doc,
             select
         ),
@@ -531,12 +531,37 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
     Ok(rebuilt_any)
 }
 
+/// The Shaper Group in Construction mode: the one whose source shapes are isolated.
+fn constructed(st: &crate::DocState) -> Option<NodeId> {
+    let isolated = st.isolation?;
+    st.doc.parent_of(isolated).filter(|g| st.doc.node(*g).and_then(source_group).is_some_and(|s| s.id == isolated))
+}
+
+/// The owning Shaper Group of an original source path.
+fn source_owner(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let source = doc.parent_of(id)?;
+    doc.parent_of(source).filter(|g| doc.node(*g).and_then(source_group).is_some_and(|s| s.id == source))
+}
+
+/// The objects a scribble may take: everything the Selection tool reaches, or in isolation mode the
+/// objects in the isolated layer or plain group, else the isolated object itself (a Shaper Group in
+/// Construction mode or with an original source isolated).
+fn scribble_art(st: &crate::DocState) -> Vec<NodeId> {
+    if let Some(group) = constructed(st).or_else(|| source_owner(&st.doc, st.isolation?)) {
+        return vec![group];
+    }
+    match st.isolation {
+        Some(isolated) if b::fill_area_roots(&st.doc, st.isolation, None).is_none() => vec![isolated],
+        isolation => super::select::selectable(&st.doc, isolation),
+    }
+}
+
 fn candidates(s: &Session, p: &Value, points: &[Point], tolerance: f64) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     let area = points.iter().fold(Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN), |b, p| b.union_pt(*p)).inflate(tolerance, tolerance);
     let supplied = p.get("ids").map(|_| checked_ids_param(s, p, "ids", "shaper.scribble")).transpose()?;
     let expand = supplied.is_none() && st.selection.objects.len() < 2;
-    let ids = supplied.unwrap_or_else(|| if st.selection.objects.len() > 1 { st.selection.objects.clone() } else { st.doc.selectable_art() });
+    let ids = supplied.unwrap_or_else(|| if st.selection.objects.len() > 1 { st.selection.objects.clone() } else { scribble_art(st) });
     let editable = st.doc.editable();
     let eligible: Vec<NodeId> = ids
         .into_iter()
@@ -579,6 +604,12 @@ fn candidates(s: &Session, p: &Value, points: &[Point], tolerance: f64) -> Resul
     let parent = ids.first().and_then(|id| st.doc.position(*id)).map(|p| p.0);
     if ids.iter().any(|id| st.doc.position(*id).map(|p| p.0) != parent) {
         return Err(bad("shaper.scribble", "overlapping Shaper paths must be in the same layer or group"));
+    }
+    if ids.iter().any(|id| st.doc.parent_of(*id).and_then(|p| st.doc.node(p)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))) {
+        return Err(bad("shaper.scribble", "isolate the whole compound path before scribbling"));
+    }
+    if ids.iter().any(|id| source_owner(&st.doc, *id).is_some()) {
+        return Err(bad("shaper.scribble", "scribble the enclosing Shaper Group instead of its source paths"));
     }
     Ok(ids)
 }
@@ -704,19 +735,24 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set([id]);
         Ok(id)
     })?;
-    end_isolation(s)?;
+    // Isolation mode goes on when the Shaper Group was made inside the isolated object.
+    let st = s.doc()?;
+    if !vectorcraft_tools::in_isolation(&st.doc, st.isolation, id) {
+        end_isolation(s)?;
+    }
     Ok(json!({"id": id.0, "regions": touched.len(), "strokes": strokes}))
 }
 
 /// The topmost editable Shaper Group at `point`, measured by its source shapes in `construction`.
-/// When `within` is given, only that group is considered.
-fn group_at(d: &Document, point: Point, construction: bool, within: Option<NodeId>) -> Option<NodeId> {
+/// When `within` is given, only that group is considered, and when `scope` is, only the groups in it.
+fn group_at(d: &Document, point: Point, construction: bool, within: Option<NodeId>, scope: Option<NodeId>) -> Option<NodeId> {
     let mut groups = vec![];
     let editable = d.editable();
     d.walk(|n| {
         if n.extras().shaper.is_some()
             && within.is_none_or(|g| g == n.id)
             && editable(n.id)
+            && vectorcraft_tools::in_isolation(d, scope, n.id)
             && (if construction { source_group(n).and_then(Node::geometric_bounds) } else { n.geometric_bounds() })
                 .is_some_and(|b| b.inflate(6.0, 6.0).contains(point))
         {
@@ -727,12 +763,13 @@ fn group_at(d: &Document, point: Point, construction: bool, within: Option<NodeI
 }
 /// The topmost editable Shaper Group that is selected, or has a face selected, with a visible,
 /// unlocked original shape whose outline lies within `tolerance` of `point`, and the topmost such
-/// shape in it; `None` when a Shaper Group that [`group_at`] finds at `point` lies above it.
-fn outline_at(d: &Document, selection: &vectorcraft_doc::Selection, point: Point, tolerance: f64) -> Option<(NodeId, NodeId)> {
+/// shape in it; `None` when a Shaper Group that [`group_at`] finds at `point` lies above it. When
+/// `scope` is given, only the groups in it count.
+fn outline_at(d: &Document, selection: &vectorcraft_doc::Selection, point: Point, tolerance: f64, scope: Option<NodeId>) -> Option<(NodeId, NodeId)> {
     let mut hit = None;
     let editable = d.editable();
     d.walk(|n| {
-        if n.extras().shaper.is_none() || !editable(n.id) {
+        if n.extras().shaper.is_none() || !editable(n.id) || !vectorcraft_tools::in_isolation(d, scope, n.id) {
             return;
         }
         let picked = selection.contains(n.id) || selection.objects.iter().any(|id| d.parent_of(*id) == Some(n.id));
@@ -756,12 +793,13 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("shaper.select", "invalid tolerance"));
     }
     // In Construction mode a source pick stays in the group whose source shapes are isolated.
-    let isolated =
-        st.isolation.and_then(|i| st.doc.parent_of(i)).filter(|g| st.doc.node(*g).and_then(source_group).is_some_and(|s| st.isolation == Some(s.id)));
+    let isolated = constructed(st);
+    // In any other isolation mode a pick stays in the isolated object.
+    let scope = if isolated.is_some() { None } else { st.isolation };
     // With a group or one of its faces selected, a click on one of its original shapes' outlines
     // enters Construction mode with the topmost such shape selected, wherever the outline lies.
-    let outline = if source { None } else { outline_at(&st.doc, &st.selection, point, tolerance) };
-    let Some(group) = outline.map(|(g, _)| g).or_else(|| group_at(&st.doc, point, source, isolated.filter(|_| source))) else {
+    let outline = if source { None } else { outline_at(&st.doc, &st.selection, point, tolerance, scope) };
+    let Some(group) = outline.map(|(g, _)| g).or_else(|| group_at(&st.doc, point, source, isolated.filter(|_| source), scope)) else {
         return Ok(json!({"id": null}));
     };
     let node = st.doc.node(group).ok_or(EngineError::NoNode(group))?;
@@ -794,7 +832,7 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let isolation = source.then(|| source_group(node).map(|n| n.id)).flatten().filter(|_| editing_layer(&st.doc).is_none());
     s.select(|_, sel| sel.set([target]))?;
     if let Some(id) = isolation {
-        s.doc_mut()?.isolation = Some(id);
+        s.doc_mut()?.choose_isolation(Some(id));
     }
     Ok(json!({"id": target.0}))
 }
@@ -806,8 +844,7 @@ fn editing_layer(d: &Document) -> Option<NodeId> {
 /// Leave isolation mode, Construction mode included. While an opacity mask or a pattern is edited,
 /// its editing layer stays isolated.
 fn end_isolation(s: &mut Session) -> Result<()> {
-    let st = s.doc_mut()?;
-    st.isolation = editing_layer(&st.doc);
+    s.doc_mut()?.end_edit_isolation();
     Ok(())
 }
 fn target(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
