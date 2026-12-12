@@ -365,17 +365,50 @@ fn scissors_without_snapping_passes_an_uncut_end_on_and_keeps_anchors_first() {
 /// position when a path there can be cut: the hover marks that cut and the click makes it.
 #[test]
 fn scissors_snap_to_an_uncuttable_end_gives_way_to_a_cut_at_the_pointer() {
+    for (raw_y, select_stub) in [(298.6, false), (297.4, true)] {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width":800,"height":600})).unwrap();
+        let line = NodeId(session.execute("shape.line", &json!({"x1":100,"y1":300,"x2":200,"y2":300})).unwrap()["id"].as_u64().unwrap());
+        let stub = NodeId(session.execute("shape.line", &json!({"x1":150,"y1":250,"x2":150,"y2":298})).unwrap()["id"].as_u64().unwrap());
+        session.execute("select.set", &json!({"ids": [if select_stub { stub.0 } else { line.0 }]})).unwrap();
+        let view = ViewInfo::default();
+        session.select_tool("scissors", view).unwrap();
+        let stub_before = path(&session, stub);
+        let undo_before = session.doc().unwrap().history.undo.len();
+
+        // The stub's end is nearer the pointer than the line, so Smart Guides snap to it.
+        let raw = Point::new(150.0, raw_y);
+        session.pointer(&PointerEvent::new(PointerKind::Move, raw.x, raw.y), view).unwrap();
+        let markers = review_8655_session_markers(&session.overlays(view));
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            session.pointer(&PointerEvent::new(kind, raw.x, raw.y), view).unwrap();
+        }
+
+        let cut = Point::new(150.0, 300.0);
+        assert_eq!(path(&session, stub), stub_before, "the stub is not cut");
+        let left = path(&session, line);
+        assert_eq!(left.subpaths[0].anchors.len(), 2);
+        assert!(left.subpaths[0].anchors[1].p.distance(cut) < 1e-6, "the line is cut under the pointer");
+        assert_eq!(session.doc().unwrap().history.undo.len(), undo_before + 1);
+        assert_eq!(markers.len(), 1, "the hover marks the cut");
+        assert!(markers[0].distance(cut) < 1e-6);
+    }
+}
+
+/// The fallback keeps its horizontal target even where the selected stub crosses that target.
+#[test]
+fn scissors_fallback_does_not_pick_the_excluded_stub_again() {
     let mut session = Session::new();
-    session.execute("file.new", &json!({"width":800,"height":600})).unwrap();
-    let line = NodeId(session.execute("shape.line", &json!({"x1":100,"y1":300,"x2":200,"y2":300})).unwrap()["id"].as_u64().unwrap());
-    let stub = NodeId(session.execute("shape.line", &json!({"x1":150,"y1":250,"x2":150,"y2":298})).unwrap()["id"].as_u64().unwrap());
-    session.execute("select.set", &json!({"ids": [line.0]})).unwrap();
-    let view = ViewInfo::default();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let line = NodeId(session.execute("shape.line", &json!({"x1": 100, "y1": 300, "x2": 200, "y2": 300})).unwrap()["id"].as_u64().unwrap());
+    let stub = NodeId(session.execute("shape.line", &json!({"x1": 150, "y1": 350, "x2": 150, "y2": 298})).unwrap()["id"].as_u64().unwrap());
+    session.execute("select.set", &json!({"ids": [stub.0]})).unwrap();
+    let view = ViewInfo { smart_guides: true, snap_to_grid: false, snap_to_pixel: false, ..ViewInfo::default() };
     session.select_tool("scissors", view).unwrap();
     let stub_before = path(&session, stub);
     let undo_before = session.doc().unwrap().history.undo.len();
 
-    // The stub's end is nearer the pointer than the line, so Smart Guides snap to it.
+    // The nearest anchor is above the pointer; the fallback line is below it on the stub.
     let raw = Point::new(150.0, 298.6);
     session.pointer(&PointerEvent::new(PointerKind::Move, raw.x, raw.y), view).unwrap();
     let markers = review_8655_session_markers(&session.overlays(view));
@@ -384,12 +417,13 @@ fn scissors_snap_to_an_uncuttable_end_gives_way_to_a_cut_at_the_pointer() {
     }
 
     let cut = Point::new(150.0, 300.0);
-    assert_eq!(path(&session, stub), stub_before, "the stub is not cut");
-    let left = path(&session, line);
-    assert_eq!(left.subpaths[0].anchors.len(), 2);
-    assert!(left.subpaths[0].anchors[1].p.distance(cut) < 1e-6, "the line is cut under the pointer");
+    assert_eq!(path(&session, stub), stub_before, "the excluded stub is unchanged");
+    assert!(path(&session, line).subpaths[0].anchors.last().unwrap().p.distance(cut) < 1e-6);
+    let right_id = session.doc().unwrap().selection.objects[0];
+    assert!(right_id != line && right_id != stub, "the line has a new cut piece");
+    assert!(path(&session, right_id).subpaths[0].anchors[0].p.distance(cut) < 1e-6);
     assert_eq!(session.doc().unwrap().history.undo.len(), undo_before + 1);
-    assert_eq!(markers.len(), 1, "the hover marks the cut");
+    assert_eq!(markers.len(), 1);
     assert!(markers[0].distance(cut) < 1e-6);
 }
 
@@ -419,6 +453,59 @@ fn scissors_preserves_the_endpoint_snap_on_a_lone_open_line() {
     assert_eq!(session.doc().unwrap().selection, selection);
     assert_eq!(session.doc().unwrap().history.undo.len(), undo);
     assert_eq!(session.doc().unwrap().history.redo.len(), redo);
+}
+
+/// Without snapping, a click on the open end of a path that doubles back past it does not cut
+/// the path's own nearby segment instead: the click reports that the end cannot be cut.
+#[test]
+fn scissors_without_snapping_does_not_redirect_an_endpoint_to_its_own_subpath() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = NodeId(session.execute("path.create", &json!({"d": "M100 300 L200 300 L200 302 L120 302"})).unwrap()["id"].as_u64().unwrap());
+    session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_grid: false, snap_to_pixel: false, ..ViewInfo::default() };
+    session.select_tool("scissors", view).unwrap();
+    let document = json!(session.doc().unwrap().doc.as_ref());
+    let selection = session.doc().unwrap().selection.clone();
+    let undo = session.doc().unwrap().history.undo.len();
+    let redo = session.doc().unwrap().history.redo.len();
+
+    // The first segment is within pick reach, but the click is on this subpath's end.
+    session.pointer(&PointerEvent::new(PointerKind::Move, 120.0, 302.0), view).unwrap();
+    assert!(review_8655_session_markers(&session.overlays(view)).is_empty());
+    let error = session.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 302.0), view).unwrap_err();
+    assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
+    session.pointer(&PointerEvent::new(PointerKind::Up, 120.0, 302.0), view).unwrap();
+
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document);
+    assert_eq!(session.doc().unwrap().selection, selection);
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(session.doc().unwrap().history.redo.len(), redo);
+}
+
+/// Every subpath ending at the click must be excluded from the nearby segment search.
+#[test]
+fn scissors_without_snapping_excludes_all_subpaths_with_endpoint_hits() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = NodeId(
+        session.execute("path.create", &json!({"d": "M100 300 L200 300 L200 302 L120 302 M100 304 L200 304 L200 302 L120 302"})).unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_grid: false, snap_to_pixel: false, ..ViewInfo::default() };
+    session.select_tool("scissors", view).unwrap();
+    let document = json!(session.doc().unwrap().doc.as_ref());
+    let undo = session.doc().unwrap().history.undo.len();
+
+    session.pointer(&PointerEvent::new(PointerKind::Move, 120.0, 302.0), view).unwrap();
+    assert!(review_8655_session_markers(&session.overlays(view)).is_empty());
+    let error = session.pointer(&PointerEvent::new(PointerKind::Down, 120.0, 302.0), view).unwrap_err();
+    assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
+    session.pointer(&PointerEvent::new(PointerKind::Up, 120.0, 302.0), view).unwrap();
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document);
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo);
 }
 
 fn review_8655_session_markers(overlays: &[Overlay]) -> Vec<Point> {

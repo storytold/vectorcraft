@@ -1264,6 +1264,49 @@ fn review_8655_scissors_marker_matches_the_fresh_split_geometry() {
     }
 }
 
+/// The cursor follows the snap fallback for the current selection, as the marker and the press
+/// do, rather than the point the last hover resolved.
+#[test]
+fn scissors_cursor_recomputes_endpoint_fallback_after_selection_changes() {
+    let (mut d, _) = doc_with_rect();
+    let above = d.alloc_id();
+    let below = d.alloc_id();
+    for (index, id, y) in [(1, above, 250.0), (2, below, 350.0)] {
+        d.insert(
+            Some(d.layers[0].id),
+            index,
+            vectorcraft_doc::Node::path(
+                id,
+                craft_geom::shapes::line(Point::new(150.0, y), Point::new(150.0, 300.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            ),
+        )
+        .unwrap();
+    }
+    let mut below_selected = Selection::default();
+    below_selected.set([below]);
+    let mut above_selected = Selection::default();
+    above_selected.set([above]);
+    let paint = paint();
+    let before = cx(&d, &below_selected, &paint);
+    let after = cx(&d, &above_selected, &paint);
+    let raw = Point::new(150.0, 300.8);
+    let mut tool = AnchorTool::new("scissors");
+    tool.pointer(&before, &PointerEvent::new(PointerKind::Move, raw.x, raw.y));
+    assert_eq!(tool.cursor(&before, raw, Mods::default()), Cursor::ScissorsNotAllowed);
+    assert!(review_8655_markers(&tool, &before).is_empty());
+
+    // Selection alone changes which endpoint's subpath the fallback must exclude.
+    assert!(tool.current_scissors_hover(&after).is_some());
+    assert_eq!(tool.cursor(&after, raw, Mods::default()), Cursor::Scissors);
+    let markers = review_8655_markers(&tool, &after);
+    let actions = tool.pointer(&after, &PointerEvent::new(PointerKind::Down, raw.x, raw.y));
+    let cut = scissors_cut_at(&d, below, &actions);
+    assert_eq!(markers.len(), 1);
+    assert!(markers[0].distance(cut) < 1e-6);
+    assert!(cut.distance(raw) < 1e-6);
+}
+
 #[test]
 fn review_8655_scissors_selection_change_cannot_reuse_the_wrong_marker() {
     let (mut d, rectangle) = doc_with_rect();
