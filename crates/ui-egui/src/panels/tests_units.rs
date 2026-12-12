@@ -144,6 +144,18 @@ fn type_sizes_follow_units_type() {
     assert!(reads(p.value("Font size"), Unit::Inches, 24.0), "{:?}", p.value("Font size"));
 }
 
+/// The Stroke panel's Weight shows the stroke unit's decimals, three in points and four in millimeters.
+#[test]
+fn the_stroke_weight_shows_the_stroke_units_decimals() {
+    let mut app = app_with_rect();
+    run(&mut app, "stroke.set", json!({"weight": 1.125}));
+    let mut p = Panel::new(app, stroke::show);
+    assert_eq!(p.value("Weight"), Some("1.125 pt".to_owned()));
+    p.app().run("prefs.set", json!({"key": "unitsStroke", "value": "millimeters"})).unwrap();
+    p.frame();
+    assert_eq!(p.value("Weight"), Some("0.3969 mm".to_owned()));
+}
+
 #[test]
 fn the_preferences_dialog_shows_the_documents_units() {
     let mut app = app_with_rect();
