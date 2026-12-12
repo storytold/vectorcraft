@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Separations Preview",
             [],
             None,
-            "{on?: bool, plates?: [names], toggle?: plate, only?: plate, soloToggle?: plate (only that plate, or every plate when it is the only one shown)} Separations Preview: show the chosen plates (one plate = grayscale ink coverage) → {on, plates: [{name, spot, visible, rgb}]}",
+            "{on?: bool, plates?: [names], toggle?: plate, only?: plate, soloToggle?: plate (only that plate, or every plate when it is the only one shown), colorSinglePlate?: bool (one visible plate uses its ink color instead of grayscale)} Separations Preview: show the chosen plates → {on, colorSinglePlate, plates: [{name, spot, visible, rgb}]}",
             always,
             separations
         ),
@@ -1542,6 +1542,7 @@ fn plates_json(s: &Session) -> Value {
     let plates = s.active().map(|d| proof::plates(&d.doc)).unwrap_or_default();
     json!({
         "on": v.separations.is_some(),
+        "colorSinglePlate": v.color_single_plate,
         "plates": plates.iter().map(|pl| json!({
             "name": pl.name,
             "spot": pl.spot,
@@ -1554,6 +1555,9 @@ fn plates_json(s: &Session) -> Value {
 fn separations(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "view.separationsPreview";
     let mut v = proof::view();
+    if let Some(in_color) = on_param(p, "colorSinglePlate", C)? {
+        v.color_single_plate = in_color;
+    }
     let all: Vec<String> = s
         .active()
         .map(|d| proof::plates(&d.doc).into_iter().map(|p| p.name).collect())
