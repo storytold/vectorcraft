@@ -160,10 +160,10 @@ pub struct CanvasCache {
     /// The cursor the active tool last gave over the canvas, with the tool and the modifier keys
     /// it was for: kept while the view moves.
     pub hover_cursor: Option<(&'static str, vectorcraft_tools::Mods, vectorcraft_tools::Cursor)>,
-    /// The object the Eyedropper's click at the pointer would act on, which Object Highlighting
-    /// outlines, with what it was found for: finding it again, which can sample a color, waits
-    /// until one of those changes.
-    pub hover_object: Option<(canvas::HoverObjectKey, Option<vectorcraft_doc::NodeId>)>,
+    /// The object the Eyedropper's or a Type tool's click at the pointer would act on, which the
+    /// canvas outlines, with what it was found for: finding it again, which can sample a color or
+    /// walk a long path, waits until one of those changes.
+    pub hover_object: Option<(canvas::HoverObjectKey, Option<vectorcraft_tools::HoverTarget>)>,
     /// The current target's outline, before it is projected into the canvas view.
     pub(crate) hover_outline: HoverOutlineCache,
     /// Where the press of the gesture running on the canvas landed, in document points: a move carried out of the
