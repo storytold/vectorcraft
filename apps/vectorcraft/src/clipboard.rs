@@ -2169,7 +2169,7 @@ mod portable {
 
     /// Check for arboard's file-list type or the matching text or bitmap type. On the BSDs, where
     /// the Wayland reader is not built, a bitmap is `image/png` in any letter case, as
-    /// [`wire_type`](super::wayland::wire_type) matches it on Linux.
+    /// `wayland::wire_type` matches it on Linux.
     #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
     fn arboard_offers_type(mime: &str, types: &[String]) -> bool {
         match mime {
@@ -3413,7 +3413,7 @@ mod portable {
         }
 
         /// The X11 probe accepts legacy text targets that the Wayland reader does not request.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
         #[test]
         fn the_x11_probe_checks_legacy_text_targets() {
             for target in ["STRING", "TEXT", "text/plain;charset=UTF-8"] {
@@ -3422,10 +3422,11 @@ mod portable {
             for target in ["string", "text"] {
                 assert!(!listed_or_unanswered(TEXT, Ok(Some(vec![target.into()])), || panic!("the list answers")));
             }
+            #[cfg(target_os = "linux")]
             assert_eq!(super::super::wayland::wire_type(TEXT, &["STRING".into()]), None);
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
         #[test]
         fn an_unavailable_x11_file_list_is_an_error_when_uri_list_is_offered() {
             let read = |target: &str| {
@@ -3759,7 +3760,6 @@ mod portable {
 mod data_control;
 // On the BSDs only Paste's type query ([`x11::Reader`]) is used.
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod x11;
 
 /// The compositor's clipboard through the core data-device protocol (`wl_data_device`), on the
