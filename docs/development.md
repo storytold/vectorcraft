@@ -207,7 +207,9 @@ An embedder that also hosts the egui panels depends on `vectorcraft-ui-egui` wit
 engine's on; `vectorcraft-mcp` has the same feature. The panels' interface faces come from the
 framework, with or without these features: Inter Regular and SemiBold (cut to Latin, Greek and
 Cyrillic) and egui's Hack for monospace, which craft-fonts' monospace face leads when the build
-embeds it. `vectorcraft-ui-egui`'s `interface-fonts` feature is still declared but changes nothing.
+embeds it. With `bundled-fonts`, the panels also draw characters that the cut leaves out, such as
+▲ and ▼, in the bundled Inter Regular. `vectorcraft-ui-egui`'s `interface-fonts` feature is still
+declared but changes nothing.
 
 The panels and dialogs draw in egui's proportional and monospace families and the framework's
 semibold family (`craft::ui::fonts::SEMIBOLD`), and egui panics drawing text in a family no font is

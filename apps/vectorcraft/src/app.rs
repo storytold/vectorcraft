@@ -47,6 +47,8 @@ impl eframe::App for App {
         if let Some(pen) = self.wayland_pen.as_mut() {
             pen.raw_input_hook(ctx, raw);
         }
+        // Hidden windows run logic without a UI pass, so track caption focus on the input path too.
+        super::window_frame::caption_layout_input(ctx, raw);
         // winit gives the window its caption back when it changes the window's flags (maximize,
         // restore, …): take it off again before the frame is laid out (#1758).
         if let Some(window_frame) = self.window_frame.as_mut() {
