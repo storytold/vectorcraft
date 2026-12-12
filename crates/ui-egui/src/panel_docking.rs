@@ -44,6 +44,11 @@ use crate::toolbar::Owner;
 pub(crate) const CANVAS: &str = "canvas";
 /// The narrowest a panel other than the canvas is drawn, docked or floating.
 pub(crate) const PANEL_MIN_WIDTH: f32 = 220.0;
+/// The panels that show rows of a list above a footer of buttons.
+pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards", "history", "variables"];
+/// The least body height of a [`LIST_PANELS`] panel, docked or floating: room for its footer and a few rows. This is
+/// VectorCraft's own value. A dock column whose groups need more height than it has scrolls them.
+pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
 
 // PLAN: the sheet deletes HEADLESS_AREA, but a command run before the dock first drew (headless, or before the first frame) still needs an area to float into.
 /// The area a command floats into before the dock area ever drew.
@@ -1279,10 +1284,12 @@ impl PanelSpecs<String> for Specs {
         if panel == CANVAS {
             return spec.canvas();
         }
-        // A toolbar's column is as wide as its grid's steps; every other panel is at least PANEL_MIN_WIDTH wide.
+        // A toolbar's column is as wide as its grid's steps; every other panel is at least PANEL_MIN_WIDTH wide, and a
+        // list panel at least LIST_PANEL_MIN_HEIGHT tall.
+        let height = if LIST_PANELS.contains(&panel.as_str()) { LIST_PANEL_MIN_HEIGHT } else { 0.0 };
         let spec = match self.grids.iter().find(|(rail, _)| rail == panel) {
             Some((_, grid)) => spec.grid(*grid),
-            None => spec.limits(SizeLimits::at_least(egui::vec2(PANEL_MIN_WIDTH, 0.0))),
+            None => spec.limits(SizeLimits::at_least(egui::vec2(PANEL_MIN_WIDTH, height))),
         };
         let icon = crate::state::rail_panel(panel)
             .map(|p| p.2)
