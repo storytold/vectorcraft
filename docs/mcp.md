@@ -15180,9 +15180,11 @@ The rest are VectorCraft's own rules:
 - In an 8-bit or 16-bit CMYK file, a layer that comes in on its own, stores its four ink channels and whose pixels
   are opaque everywhere (its opacity and layer mask are applied to the layer as usual) becomes a CMYK image of its ink
   samples at the file's depth, carrying the file's CMYK ICC profile and resolution. A solid color fill drawn over the
-  canvas in a CMYK color becomes an 8-bit CMYK image of its inks. Layers whose pixels have transparency, layers past the
-  native CMYK pixel limit, layers whose inks need more memory than allowed, and merged layers are read as RGB, converted
-  with the color settings' CMYK, within the RGB path's own memory allowance.
+  canvas in a CMYK color becomes an 8-bit CMYK image of its inks. The stored TIFF uses Deflate when the memory allowance
+  covers the compressed writer's worst case, including its growing output buffer; otherwise it stays uncompressed.
+  Layers with a missing ink channel, layers whose pixels have transparency, layers past the native CMYK pixel limit,
+  layers whose inks need more memory than allowed, and merged layers are read as RGB, converted with the color settings'
+  CMYK, within the RGB path's own memory allowance.
   A warning counts the CMYK layers read as RGB because their inks exceed the pixel or memory limit.
 - An Invert, Threshold or Posterize adjustment layer (`nvrt`, `thrs` and `post` in the PSD file format
   specification) is merged with the visible layers below it in its group, which it changes. Clipped to a layer, it

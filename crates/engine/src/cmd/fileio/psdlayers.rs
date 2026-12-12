@@ -17,11 +17,12 @@
 //! canvas (an RGB, CMYK, Grayscale, Lab or HSB color); type, shape and other fill layers come in as
 //! the pixels the file stores for them.
 //!
-//! In an 8- or 16-bit CMYK file, a layer that comes in alone and whose pixels are opaque keeps its
-//! ink amounts, at the file's depth, as a CMYK image carrying the file's CMYK ICC profile; so does a
-//! solid color fill drawn over the canvas in a CMYK color, at 8 bits. Layers with transparency,
-//! layers of more than [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] pixels, and the images merges make
-//! come in as RGB, their inks converted through the color settings.
+//! In an 8- or 16-bit CMYK file, a layer that comes in alone, stores its four ink channels and whose
+//! pixels are opaque keeps its ink amounts, at the file's depth, as a CMYK image carrying the file's
+//! CMYK ICC profile; so does a solid color fill drawn over the canvas in a CMYK color, at 8 bits.
+//! Layers with transparency, layers of more than [`vectorcraft_doc::cmyk::MAX_CMYK_PIXELS`] pixels,
+//! layers whose inks need more memory than allowed, and the images merges make come in as RGB,
+//! their inks converted through the color settings.
 //!
 //! Layers clipped to the layer below them are merged into it as one image (named after them all,
 //! joined with " + "), shown where the layer below has pixels. Layers clipped to an adjustment
@@ -111,8 +112,17 @@ const TIFF_HEADROOM: u64 = 1 << 20;
 /// samples, three profiles in all, 16 bytes per estimated strip of 1 MiB, and fixed headroom.
 /// These images carry no other payloads.
 pub(super) fn ink_tiff_bytes(inks: u64, profile: u64) -> u64 {
-    let tables = (inks / TIFF_HEADROOM + 1).saturating_mul(16);
-    inks.saturating_mul(2).saturating_add(profile.saturating_mul(3)).saturating_add(tables).saturating_add(TIFF_HEADROOM)
+    ink_tiff_writer_bytes(inks, profile, 1)
+}
+
+/// The inks, their profile and the tag writer's temporary profile copy beside `copies` of the
+/// output estimate. An uncompressed writer reserves one; a compressed writer's growing buffer
+/// may hold three while reallocating.
+fn ink_tiff_writer_bytes(inks: u64, profile: u64, copies: u64) -> u64 {
+    let tables = (inks / TIFF_HEADROOM).saturating_add(1).saturating_mul(16);
+    let output = inks.saturating_add(profile).saturating_add(tables).saturating_add(TIFF_HEADROOM);
+    let held = inks.saturating_add(profile.saturating_mul(2));
+    held.saturating_add(output.saturating_mul(copies))
 }
 
 #[cfg(test)]
@@ -2581,8 +2591,11 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         img.icc = self.icc.map(<[u8]>::to_vec);
         img.meta.dpi = self.ppi.map(|(x, y)| (x as f32, y as f32));
         let size = img.dimensions();
-        let tiff = craft_image_codecs::encode(&img, craft_image_codecs::Format::Tiff, &craft_image_codecs::EncodeOptions::default())
-            .map_err(|e| e.to_string())?;
+        let mut opts = craft_image_codecs::EncodeOptions::default();
+        if ink_tiff_writer_bytes(img.data().len() as u64, self.icc.map_or(0, |p| p.len() as u64), 3) <= self.max_alloc {
+            opts.tiff_compression = craft_image_codecs::TiffCompression::Deflate;
+        }
+        let tiff = craft_image_codecs::encode(&img, craft_image_codecs::Format::Tiff, &opts).map_err(|e| e.to_string())?;
         let raster = stored(tiff, "image/tiff", size, self.ppi).map_err(|e| e.to_string())?;
         Ok(self.raster_node(name, left, top, raster))
     }

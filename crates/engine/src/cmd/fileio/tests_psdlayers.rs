@@ -2258,6 +2258,50 @@ fn kept_inks_allow_for_the_tiff_strip_tables() {
     }
 }
 
+/// Opaque layers use Deflate when its growing output fits the allowance, or an uncompressed
+/// TIFF when only that writer fits. Both keep the same inks at either depth.
+#[test]
+fn kept_inks_compress_only_when_the_writer_fits() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    for depth in [8, 16] {
+        let ink = L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 512, 512], [0, 0, 0, 255]) };
+        let f = cmyk_file(512, 512, &[ink], depth, &[]);
+        let pixel = if depth == 8 { vec![64, 128, 192, 32] } else { [64u16, 128, 192, 32].iter().flat_map(|v| (v * 257).to_ne_bytes()).collect() };
+        let expected = pixel.repeat(512 * 512);
+        let samples = expected.len() as u64;
+        for (allowed, compressed) in [(32 << 20, true), (psdlayers::ink_tiff_bytes(samples, 0), false)] {
+            let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
+            assert!(warnings.is_empty(), "{depth}: {warnings:?}");
+            let blob = cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]);
+            assert!(blob.is_cmyk());
+            assert_eq!(blob.is_cmyk16(), depth == 16);
+            if compressed {
+                assert!(blob.bytes.len() < expected.len() / 10, "a solid layer compresses well");
+            } else {
+                assert!(blob.bytes.len() >= expected.len(), "the TIFF is uncompressed");
+            }
+            assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().data(), expected);
+        }
+    }
+}
+
+/// PackBits-compressed channels in a CMYK PSB keep all four inks at either depth.
+#[test]
+fn packbits_cmyk_psb_layers_keep_their_inks() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    for depth in [8, 16] {
+        let ink = L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 2, 3], [0, 0, 0, 255]) };
+        let f = file_in(3, 2, &[ink], depth, (true, true), 4, &[]);
+        let (doc, warnings) = psdlayers::import(&f, false, 16 << 20, cms).unwrap().unwrap();
+        assert!(warnings.is_empty(), "{depth}: {warnings:?}");
+        let blob = cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]);
+        assert!(blob.is_cmyk());
+        assert_eq!(blob.is_cmyk16(), depth == 16);
+        let pixel = if depth == 8 { vec![64, 128, 192, 32] } else { [64u16, 128, 192, 32].iter().flat_map(|v| (v * 257).to_ne_bytes()).collect() };
+        assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().data(), pixel.repeat(6));
+    }
+}
+
 /// Memory fallbacks count opaque layers and canvas fills once each, in both warning forms.
 /// Transparent layers are RGB without that warning, even when their inks wouldn't fit.
 #[test]
@@ -2306,12 +2350,13 @@ fn cmyk_transparency_is_not_read_past_the_allowance() {
     }
 }
 
-/// Hide the first layer's transparency channel in synthetic 8-bit layer info.
-fn hide_transparency_channel(f: &mut [u8], info: &[u8]) {
+/// Hide channel `index` of the first layer in synthetic PSD layer info.
+fn hide_channel(f: &mut [u8], info: &[u8], index: usize) {
     let start = f.windows(info.len()).position(|b| b == info).unwrap();
-    // After the layer count, bounds and channel count, change the transparency channel's id to
-    // an unused id. Its samples are no longer a transparency plane.
-    f[start + 20..start + 22].copy_from_slice(&(-3i16).to_be_bytes());
+    // After the layer count, bounds and channel count, each entry is a 2-byte id and a 4-byte
+    // length. Change the channel's id to an unused id so its samples are no longer read.
+    let at = start + 20 + index * 6;
+    f[at..at + 2].copy_from_slice(&(-3i16).to_be_bytes());
 }
 
 /// An opaque layer keeps its inks without a warning when the native read fits but the RGBA read
@@ -2324,7 +2369,7 @@ fn cmyk_native_read_fits_without_room_for_rgba() {
     let mut f = cmyk_file(1200, 1000, &layers, 8, &[]);
     for transparency in [true, false] {
         if !transparency {
-            hide_transparency_channel(&mut f, &layer_info(&layers, 8, false, false));
+            hide_channel(&mut f, &layer_info(&layers, 8, false, false), 0);
         }
         let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
         assert!(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]).is_cmyk(), "{transparency}");
@@ -2344,13 +2389,33 @@ fn cmyk_memory_fallback_without_a_transparency_channel() {
     let layers = [L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 1, 1], [0, 0, 0, 255]) }];
     let info = layer_info(&layers, 8, false, false);
     let mut f = cmyk_file(1, 1, &layers, 8, &[]);
-    hide_transparency_channel(&mut f, &info);
+    hide_channel(&mut f, &info, 0);
     for (allowed, kept) in [(256, false), (psdlayers::ink_tiff_bytes(4, 0), true)] {
         psdlayers::ALPHA_DECODES.set(0);
         let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
         assert_eq!(psdlayers::ALPHA_DECODES.get(), 0);
         assert_eq!(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]).is_cmyk(), kept);
         assert_eq!(warnings.is_empty(), kept, "{warnings:?}");
+    }
+}
+
+/// A missing ink channel takes the RGB path without a memory warning, even under a small allowance.
+#[test]
+fn cmyk_layer_with_a_missing_ink_channel_is_rgb_without_a_warning() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    for depth in [8, 16] {
+        let layers = [L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 1, 1], [0, 0, 0, 255]) }];
+        let mut f = cmyk_file(1, 1, &layers, depth, &[]);
+        // Transparency is entry 0; magenta is entry 2. The RGB path reads a missing channel as
+        // zero, which CMYK's inversion turns into full magenta ink before conversion.
+        hide_channel(&mut f, &layer_info(&layers, depth, false, false), 2);
+        for allowed in [256, 16 << 20] {
+            let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
+            assert!(warnings.is_empty(), "{depth}: {warnings:?}");
+            let blob = cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]);
+            assert!(!blob.is_cmyk());
+            assert_eq!(craft_image_codecs::decode(&blob.bytes).unwrap().data(), [64, 255, 192, 255]);
+        }
     }
 }
 
