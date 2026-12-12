@@ -166,14 +166,72 @@ fn text_pointers_draw_a_black_beam() {
     }
 }
 
-/// A `cursor-` icon name a cursor uses must be in the set the host registers.
+/// The images the window gets for `cursors`, at 100% display scale.
+fn drawn<const N: usize>(cursors: [Cursor; N]) -> [craft::ui::runtime::cursor::CursorBitmap; N] {
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::runtime::frame::{FrameInput, set_input};
+    crate::icons::register();
+    register_app_icons(&CURSOR_ICONS);
+    let ctx = crate::testing::ui_context();
+    set_input(&ctx, FrameInput::new(crate::app::root_env(&vectorcraft_engine::Prefs::default(), 1.0, None)));
+    let mut images = None;
+    ctx.run_ui(Default::default(), |ui| {
+        let env = Env::of(ui);
+        images = Some(cursors.map(|c| {
+            let cb::Cursor::Painted(painted) = tool_cursor(c) else { panic!("{c:?} is painted") };
+            painted_image(&env, &painted, 1.0).unwrap_or_else(|| panic!("{c:?} has no image"))
+        }));
+    })
+    .textures_delta
+    .clear();
+    images.unwrap_or_else(|| panic!("the pass ran"))
+}
+
+/// The pointer tells the tools apart (#1998): a brush, a selection tool, a tool that cuts, a tool that keeps the
+/// crosshair to aim with and a symbolism tool each draw something other than the plain crosshair and than each other.
+#[test]
+fn tools_are_told_apart_by_their_pointer() {
+    let [crosshair, tools @ ..] =
+        drawn([Cursor::Crosshair, Cursor::Paintbrush, Cursor::Lasso, Cursor::Scissors, Cursor::Measure, Cursor::SymbolSprayer, Cursor::SymbolSizer]);
+    for (i, tool) in tools.iter().enumerate() {
+        assert!(tool.rgba != crosshair.rgba, "tool {i} is the plain crosshair");
+        assert!(tools[..i].iter().all(|other| other.rgba != tool.rgba), "tool {i} looks like one before it");
+    }
+}
+
+/// A tool that says what a press does keeps its own glyph and its point, and only the badge changes: the Pencil before a
+/// new path, a closing release, a straight line and a continued path, and the Scissors where a click cuts nothing.
+#[test]
+fn a_tools_states_keep_its_point_and_change_its_badge() {
+    for states in [
+        &drawn([Cursor::Pencil, Cursor::PencilNew, Cursor::PencilClose, Cursor::PencilStraight, Cursor::PencilContinue])[..],
+        &drawn([Cursor::Paintbrush, Cursor::PaintbrushClose])[..],
+        &drawn([Cursor::Scissors, Cursor::ScissorsNotAllowed])[..],
+    ] {
+        let window = |b: &craft::ui::runtime::cursor::CursorBitmap| {
+            drawn_pixels(&egui::CustomCursorImage { rgba: b.rgba.clone(), size: b.size, hotspot: b.hotspot })
+        };
+        let plain = window(&states[0]);
+        let near = |pixels: &[(isize, isize, [u8; 4])]| pixels.iter().filter(|(x, y, _)| x.abs() <= 4 && y.abs() <= 4).copied().collect::<Vec<_>>();
+        assert!(!near(&plain).is_empty(), "the glyph has a point on the pointer");
+        for (i, state) in states.iter().enumerate().skip(1) {
+            let state = window(state);
+            assert_eq!(near(&state), near(&plain), "state {i} draws the same point");
+            assert!(state != plain, "state {i} has its badge");
+        }
+    }
+}
+
+/// The icon a cursor uses must be in the sets the host registers: an unknown name draws nothing beside a crosshair and
+/// only logs an error.
 #[test]
 fn every_cursor_icon_the_app_names_is_in_its_set() {
+    crate::icons::register();
+    craft::ui::primitives::register_app_icons(&CURSOR_ICONS);
     for c in GLYPHS {
         let cb::Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::PointerTool { icon, .. }) = tool_cursor(c) else { continue };
-        if icon.name().starts_with("cursor-") {
-            assert!(CURSOR_ICONS.icons.iter().any(|(name, _)| *name == icon.name()), "{c:?} names {}", icon.name());
-        }
+        assert!(craft::ui::primitives::has_icon(&icon), "{c:?} names {}", icon.name());
     }
 }
 
@@ -192,7 +250,7 @@ fn the_painted_pen_nibs_keep_their_breather_holes() {
             let is_ink = |px: &[u8]| px[3] >= 240 && px[..3].iter().all(|value| *value <= 8);
             let scale = 4.0;
             let from_art_units = scale;
-            for c in [Cursor::Pen, Cursor::PenConvert, Cursor::PenJoin, Cursor::Curvature] {
+            for c in [Cursor::Pen, Cursor::PenConvert, Cursor::PenJoin, Cursor::Curvature, Cursor::SmartPen] {
                 let cb::Cursor::Painted(painted @ PaintedCursor::Tool { hotspot, .. }) = tool_cursor(c) else {
                     panic!("{c:?} must have painted tool art");
                 };

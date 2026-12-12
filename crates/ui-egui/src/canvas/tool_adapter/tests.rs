@@ -271,6 +271,39 @@ fn precise_cursors_hide_the_brush_tip_outline() {
     }
 }
 
+/// Over the canvas the Pen, the Paintbrush, the Pencil and the Magic Wand show their own glyphs (#1998), and Caps Lock
+/// swaps each for the crosshair.
+#[test]
+fn drawing_tools_show_their_own_glyph_over_the_canvas() {
+    use craft::behavior::{Cursor, PaintedCursor};
+    use craft::ui::runtime::windows::WindowHost;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+    let mut step = 0.0;
+    for (tool, glyph) in
+        [("pen", "cursor-pen-new"), ("paintbrush", "cursor-paintbrush"), ("pencil", "cursor-pencil-new"), ("magicWand", "cursor-magic-wand")]
+    {
+        app.select_tool(tool);
+        for caps_lock in [false, true] {
+            WindowHost::of(&ctx).set_caps_lock(Some(caps_lock));
+            for _ in 0..2 {
+                step += 1.0;
+                frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(step, 0.0))]);
+            }
+            let shown = craft::ui::runtime::cursor::current(&ctx);
+            if caps_lock {
+                assert_eq!(shown, Some(PaintedCursor::Crosshair.into()), "{tool} with Caps Lock");
+            } else {
+                let Some(Cursor::Painted(PaintedCursor::Tool { icon, .. })) = &shown else { panic!("{tool} shows {shown:?}") };
+                assert_eq!(icon.name(), glyph, "{tool}");
+            }
+        }
+    }
+}
+
 /// `view.capsLock` sets the Caps Lock state the tools and the canvas's pointer follow until the host's state changes.
 #[test]
 fn the_caps_lock_command_gives_the_brushes_the_crosshair() {
