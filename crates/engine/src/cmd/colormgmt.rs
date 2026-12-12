@@ -1010,8 +1010,8 @@ pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, co
     convert_style_colors(d, conv);
 }
 
-/// The objects `nodes` placed from the file read as `src`, and the resources of `src` they bring
-/// (swatches, symbols, patterns, graphic styles, brushes, graph designs, text styles), with their
+/// The objects `nodes` placed from the file read as `src`, and the resources of `src` (the
+/// swatches, symbols, patterns and brushes placement brings along, `place::adopt`), with their
 /// RGB colors in CMYK when `d`, the document they go into, is in CMYK mode, as a paste brings them
 /// ([`paste_profiles`]). A tint of a global swatch is the converted swatch's color at its tint.
 /// Nothing changes in an RGB `d`. The layers of `src` are left as they are.

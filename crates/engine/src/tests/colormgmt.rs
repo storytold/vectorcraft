@@ -299,9 +299,9 @@ fn leaf_fill(s: &Session, id: &Value) -> Color {
 }
 
 /// Paste, Paste in Front, Paste on All Artboards and a drop from an RGB document into a document
-/// in CMYK mode bring RGB colors in as CMYK, as Document Color Mode converts them: a plain fill, each gradient stop, a global swatch and
-/// a tint of it (both linked to the converted swatch). A spot color defined in Lab keeps its Lab
-/// definition.
+/// in CMYK mode bring RGB colors in as CMYK, as Document Color Mode converts them: a plain fill,
+/// each gradient stop, a global swatch and a tint of it (both linked to the converted swatch). A
+/// spot color defined in Lab keeps its Lab definition.
 #[test]
 fn paste_into_a_cmyk_document_converts_rgb_colors() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -404,6 +404,32 @@ fn place_into_a_cmyk_document_converts_rgb_colors() {
     assert_eq!(leaf_fill(&s, &r["ids"][0]), to_cmyk(blue));
     let r = s.execute("library.use", &json!({"kind": "graphic", "item": item})).unwrap();
     assert_eq!(leaf_fill(&s, &r["ids"][0]), to_cmyk(Color::from_hex("#cc3322").unwrap()));
+}
+
+/// A VectorCraft document placed as an editable copy into a document in CMYK mode brings its
+/// global swatch as CMYK, and a tint of it stays linked to the converted swatch at its tint.
+#[test]
+fn place_into_a_cmyk_document_converts_the_swatches_it_brings() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let blue = Color::from_hex("#3366cc").unwrap();
+    let mut src = session();
+    src.execute("swatch.new", &json!({"name": "Placed Blue", "color": "#3366cc", "global": true})).unwrap();
+    let id = rect(&mut src, 0.0, 0.0, 10.0, 10.0, json!("#000000"));
+    src.execute("paint.setFill", &json!({"ids": [id.0], "swatch": "Placed Blue", "tint": 50})).unwrap();
+    let bytes = vectorcraft_format::save_file(&src.doc().unwrap().doc);
+    let place = json!({"name": "art.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
+    let mut s = session();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    let r = s.execute("file.place", &place).unwrap();
+    let swatch = to_cmyk(blue);
+    assert_eq!(s.doc().unwrap().doc.swatch("Placed Blue").unwrap().paint.color(), Some(swatch));
+    let mut fills = vec![];
+    s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().walk(&mut |n| {
+        if n.children().is_none() && n.appearance.fill_paint() != Paint::None {
+            fills.push(n.appearance.fill_paint());
+        }
+    });
+    assert_eq!(fills, [Paint::Solid { color: swatch.tinted(0.5), swatch: Some("Placed Blue".into()), tint: 0.5 }]);
 }
 
 #[test]
