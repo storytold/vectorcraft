@@ -139,6 +139,7 @@ fn written_label(o: &FormatOption) -> Option<String> {
         "pdfCompatible" => tl!("Create PDF-Compatible File").into(),
         "compress" => tl!("Use Compression").into(),
         "editingData" => tl!("Include Editing Data for Other Apps").into(),
+        "editableEps" => tl!("Editable EPS").into(),
         "version" | "aiVersion" => tl!("Version:").into(),
         "transparentImages" => tl!("Transparent Images:").into(),
         "hiddenObjects" => tl!("Hidden Objects:").into(),
@@ -654,6 +655,9 @@ pub(crate) fn confirm(app: &mut VectorcraftApp, open: &Open, fields: &DialogFiel
             // save would otherwise turn Use Artboards on, or narrow All to itself.
             options.remove("artboard");
             options.remove("artboards");
+            if f.id == "eps" && flag(fields, "editableEps") == Some(true) && (on || n != 1) {
+                return Err(tl!("Editable EPS requires the whole document with one artboard").into());
+            }
             options.insert(switch.into(), json!(on));
         }
         if !on || all_artboards(fields) {
