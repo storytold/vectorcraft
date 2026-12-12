@@ -1948,6 +1948,51 @@ fn the_format_rows_fit_the_right_column_at_the_default_and_least_window_sizes() 
     }
 }
 
+/// Check painted triangles, since intersecting a hollow frame's bounds with its clip can leave no paint.
+fn frame_paint_is_visible(r: &egui::epaint::RectShape, clip: egui::Rect, pane: egui::Rect) -> bool {
+    let visible = clip.intersect(pane);
+    let mut mesh = egui::Mesh::default();
+    let options = egui::epaint::TessellationOptions { feathering: false, ..Default::default() };
+    let mut tessellator = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new());
+    tessellator.tessellate_shape(egui::Shape::Rect(r.clone()), &mut mesh);
+    mesh.indices.as_chunks::<3>().0.iter().any(|tri| {
+        let points = tri.map(|i| mesh.vertices[i as usize].pos);
+        let bounds = egui::Rect::from_points(&points).intersect(visible);
+        if !bounds.is_positive() {
+            return false;
+        }
+        let corners = [bounds.left_top(), bounds.right_top(), bounds.right_bottom(), bounds.left_bottom()];
+        // Separating axes of the rectangle were checked above; now check each triangle edge.
+        (0..3).all(|i| {
+            let a = points[i];
+            let edge = points[(i + 1) % 3] - a;
+            let cross = |p: egui::Pos2| edge.x * (p.y - a.y) - edge.y * (p.x - a.x);
+            let inside = cross(points[(i + 2) % 3]);
+            corners.iter().any(|p| cross(*p) * inside >= 0.0)
+        })
+    })
+}
+
+#[test]
+fn a_clipped_frame_needs_visible_paint() {
+    let pane = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 80.0));
+    for kind in [egui::StrokeKind::Inside, egui::StrokeKind::Middle, egui::StrokeKind::Outside] {
+        let frame = |rect, fill, stroke| egui::epaint::RectShape::new(rect, 0.0, fill, stroke, kind);
+        let outline = frame(pane.expand(10.0), egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, egui::Color32::BLACK));
+        assert!(!frame_paint_is_visible(&outline, pane, pane), "all edges are clipped: {kind:?}");
+        let outline = frame(pane.shrink(2.0), egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, egui::Color32::BLACK));
+        assert!(frame_paint_is_visible(&outline, pane, pane), "an outline inside the clip: {kind:?}");
+        let filled = frame(pane.expand(10.0), egui::Color32::WHITE, egui::Stroke::NONE);
+        assert!(frame_paint_is_visible(&filled, pane, pane), "a clipped fill remains visible");
+        let empty = frame(pane, egui::Color32::TRANSPARENT, egui::Stroke::NONE);
+        assert!(!frame_paint_is_visible(&empty, pane, pane), "no paint");
+        assert!(!frame_paint_is_visible(&filled, pane.translate(egui::vec2(200.0, 0.0)), pane), "disjoint clip");
+    }
+    let rounded = egui::epaint::RectShape::new(pane, 20.0, egui::Color32::WHITE, egui::Stroke::NONE, egui::StrokeKind::Inside);
+    let corner = egui::Rect::from_min_size(pane.min, egui::vec2(2.0, 2.0));
+    assert!(!frame_paint_is_visible(&rounded, corner, pane), "bounds at a rounded corner do not prove visible fill");
+}
+
 /// The items pane, in the grid and in the list, with one artboard and with many: the artboards sit in a sunken frame
 /// at least one and a half tiles or five rows tall, the view buttons and the prefix sit under the frame, and the checked
 /// artboards are the selected ones.
@@ -1987,16 +2032,21 @@ fn the_artboards_sit_in_a_framed_view_as_tall_as_the_pane_and_the_checked_ones_a
         // artboards the dialog's body scrolls, and the items view's bounds end where the body's viewport cuts it.
         fn rects(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(egui::epaint::RectShape, egui::Rect)>) {
             match shape {
-                egui::Shape::Rect(r) => out.push((r.clone(), r.rect.intersect(clip))),
+                egui::Shape::Rect(r) => out.push((r.clone(), clip)),
                 egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, clip, out)),
                 _ => {}
             }
         }
         let mut painted = Vec::new();
         shapes.iter().for_each(|c| rects(&c.shape, c.clip_rect, &mut painted));
-        let near: Vec<_> =
-            painted.iter().filter(|(_, shown)| shown.expand(4.0).contains_rect(pane) && pane.expand(4.0).contains_rect(*shown)).collect();
-        let framed = near.iter().any(|(r, _)| r.stroke.width > 0.0 || r.fill.a() > 0);
+        let near: Vec<_> = painted
+            .iter()
+            .filter(|(r, clip)| {
+                let shown = r.rect.intersect(*clip);
+                shown.expand(4.0).contains_rect(pane) && pane.expand(4.0).contains_rect(shown)
+            })
+            .collect();
+        let framed = near.iter().any(|(r, clip)| frame_paint_is_visible(r, *clip, pane));
         assert!(framed, "{boards} {view}: the items view at {pane:?} has a frame: {near:?}");
         assert!(clear.top() >= pane.bottom(), "{boards} {view}: Clear Selection {clear:?} is under the items {pane:?}");
         // One and a half tiles tall in the grid, five rows in the list, whatever the count of artboards.

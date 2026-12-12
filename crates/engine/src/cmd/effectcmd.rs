@@ -1160,13 +1160,13 @@ fn raster_image(d: &mut Document, n: &Node, row: usize, budget: &mut RasterBudge
     }
     let n = &*lower;
     let below = fx.iter().all(effects::RasterFx::is_below);
-    let pixels = budget.take(rasterfx::raster_pixels(d, n, below, true))?;
+    let (images, pixels) = (rasterfx::raster_images(d, n, below, true), rasterfx::raster_pixels(d, n, below, true));
+    budget.take(images, pixels)?;
     let mut image = rasterfx::raster_image(d, n, below, true);
-    if image.is_none() {
-        // No image was made: it takes nothing from the budget.
-        budget.images += 1;
-        budget.pixels += pixels;
-    }
+    // Images that weren't made take nothing from the budget.
+    let unmade = images.saturating_sub(image.as_ref().map_or(0, rasterfx::images_made));
+    budget.images += unmade;
+    budget.pixels += pixels * u64::from(unmade);
     // Rendered alone, over nothing, the shadows and glows can't blend with the art below the
     // object, so the image does, as the canvas draws them.
     let mut modes = fx.iter().filter_map(effects::RasterFx::mode);
@@ -1207,16 +1207,18 @@ impl RasterBudget {
         Self { images: MAX_RASTER_IMAGES, pixels: MAX_RASTER_PIXELS, left: 0 }
     }
 
-    /// Take an image of `pixels` ([`rasterfx::raster_pixels`]) before it is made, and return
-    /// them; `Err`, with its object counted in `left`, when it would go past what is left.
-    fn take(&mut self, pixels: u64) -> std::result::Result<u64, OverBudget> {
-        if self.images == 0 || pixels > self.pixels {
+    /// Take an object's `images` of `pixels` each ([`rasterfx::raster_images`],
+    /// [`rasterfx::raster_pixels`]) before they are made; `Err`, with the object counted in `left`,
+    /// when they would go past what is left.
+    fn take(&mut self, images: u32, pixels: u64) -> std::result::Result<(), OverBudget> {
+        let pixels = pixels.saturating_mul(u64::from(images));
+        if images > self.images || pixels > self.pixels {
             self.left += 1;
             return Err(OverBudget);
         }
-        self.images -= 1;
+        self.images -= images;
         self.pixels -= pixels;
-        Ok(pixels)
+        Ok(())
     }
 }
 

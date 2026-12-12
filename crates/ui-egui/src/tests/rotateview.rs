@@ -536,11 +536,12 @@ fn arrow_key_with_the_rotate_view_tool_moves_the_selection() {
 }
 
 /// A lone Alt tap with the Rotate View tool selected and the canvas holding the keys leaves the
-/// menu bar unfocused, as with the other tools. The window runs as on Windows, where an unclaimed
-/// Alt tap focuses the menu bar.
+/// menu bar unfocused, as with the other tools. The window runs as on Windows with General › Alt Key
+/// Selects the Menu Bar on, where an unclaimed Alt tap focuses the menu bar.
 #[test]
 fn alt_tap_with_the_rotate_view_tool_keeps_the_keys_on_the_canvas() {
     let mut w = Window::new();
+    w.app.session.prefs.alt_selects_menu_bar = true;
     craft::ui::testing::windows::set_os(&w.ctx, craft::host::target::Os::Windows);
     w.app.select_tool("rotateView");
     w.after(0.0, vec![]);
