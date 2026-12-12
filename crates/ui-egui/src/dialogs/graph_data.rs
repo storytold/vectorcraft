@@ -67,8 +67,9 @@ const DEFAULT_DECIMALS: u64 = 2;
 const DEFAULT_WIDTH: u64 = 7;
 /// A cell's height on the sheet.
 const ROW_H: f32 = 19.0;
-/// A digit's width on the sheet, and the room between a cell's text and each side of its column.
+/// A digit's width on the sheet at 100% zoom.
 const DIGIT_W: f32 = 7.0;
+/// The room between a cell's text and each side of its column at 100% zoom.
 const CELL_PAD: f32 = 5.0;
 
 /// Open Graph Data for the selected graph.
@@ -199,7 +200,7 @@ impl GridModel for SheetModel<'_> {
         let text = shown(&self.cell_text(cell), self.sheet.decimals);
         // A column too narrow for the full padding keeps room for one digit.
         let pad = (CELL_PAD * zoom).min((rect.width() - DIGIT_W * zoom) / 2.0).max(0.0);
-        ui.draw().text(rect.shrink2(egui::vec2(pad, 0.0)), &TextRun::new(text).role(TypeRole::Mono).elide());
+        ui.draw().text(rect.shrink2(egui::vec2(pad, 0.0)), &TextRun::new(text).role(TypeRole::Mono).size_scale(zoom).elide());
     }
 
     fn cell_text(&self, cell: CellAt<u32>) -> String {
@@ -1473,6 +1474,43 @@ mod tests {
         assert_eq!(width_at(&mut panel, 0, "8"), one, "a column of 0 digits shows one whole");
         let (cell, run) = (cell(&panel, "8"), run(&panel, "8"));
         assert!(run.left() >= cell.left() + 2.0 && run.right() <= cell.right(), "{run:?} lies in its narrow cell {cell:?}");
+    }
+
+    /// Text and padding scale together: fitting values stay whole, while overflowing values stay elided.
+    #[test]
+    fn cell_text_scales_with_the_sheet_zoom() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let (app, _) = app_with(",Series\nQ1,1", "column");
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1100.0));
+        open(&mut panel.app()).unwrap();
+        let digits = "1234567";
+        let overflow = "123456789012345678901234567890";
+        set_field(&panel.app(), "grid", json!([["", "Series"], ["Q1", digits], ["Q2", "8"], ["Q3", overflow]])).unwrap();
+        let mut full_size = None;
+        for zoom in [1.0, 0.5, 2.0] {
+            edit(&panel.app(), |d| d.state.zoom = zoom);
+            for width in [7, 20, 0] {
+                set_field(&panel.app(), "width", json!(width)).unwrap();
+                panel.frame();
+                panel.frame();
+                let cell = panel.rect_role("8", Role::GRID_CELL);
+                let runs: Vec<_> = panel.painted("8").into_iter().filter(|run| cell.contains(run.center())).collect();
+                assert_eq!(runs.len(), 1, "the digit is drawn once at {zoom} zoom and {width} digits");
+                let run = runs[0];
+                let size = *full_size.get_or_insert(run.size());
+                assert!((run.width() - size.x * zoom).abs() < 1.0, "the digit width scales at {zoom}: {run:?}");
+                // Font metrics round to pixels, so the height follows the zoom without being an exact multiple.
+                assert_eq!(run.height().total_cmp(&size.y), zoom.total_cmp(&1.0), "the digit height follows {zoom}: {run:?}");
+                assert!(cell.contains_rect(run), "the digit stays inside its cell at {zoom}: {run:?}, {cell:?}");
+                assert!(!panel.elided("8"), "one digit stays whole even in a zero-digit column at {zoom}");
+                assert_eq!(panel.elided(digits), width == 0, "seven digits fit a seven-digit column at {zoom}");
+                assert!(panel.elided(overflow), "overflow still elides at {zoom}");
+            }
+        }
     }
 
     /// Leaving Number of Decimals or Column Width on text that is not a number cancels the typing: the decimals go back
