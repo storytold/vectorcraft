@@ -155,7 +155,7 @@ pub(super) enum Scope {
 struct Place {
     /// A member of a compound path.
     in_compound: bool,
-    /// The clipping path of its group or layer.
+    /// Geometry of the clipping path of a group or layer, including descendants.
     clips: bool,
     /// A top-level object of the scope (on a layer, or given).
     top: bool,
@@ -188,7 +188,7 @@ fn visit<'a>(n: &'a Node, place: Place, out: &mut Vec<(&'a Node, Place)>) {
     if !n.visible || n.locked || n.is_ruler_guide() || out.len() >= MAX_OBJECTS {
         return;
     }
-    let inner = |clip: bool, i: usize, top: bool| Place { clips: clip && i == 0, top, in_compound: false };
+    let inner = |clip: bool, i: usize, top: bool| Place { clips: place.clips || clip && i == 0, top, in_compound: false };
     match &n.kind {
         // A layer's objects are top-level ones.
         NodeKind::Layer { children, clip, .. } => children.iter().enumerate().for_each(|(i, c)| visit(c, inner(*clip, i, true), out)),
@@ -198,15 +198,18 @@ fn visit<'a>(n: &'a Node, place: Place, out: &mut Vec<(&'a Node, Place)>) {
         }
         NodeKind::Compound { children, .. } => {
             out.push((n, place));
-            children.iter().for_each(|c| visit(c, Place { in_compound: true, ..Place::default() }, out));
+            children.iter().for_each(|c| visit(c, Place { in_compound: true, clips: place.clips, ..Place::default() }, out));
         }
         _ => out.push((n, place)),
     }
 }
 
-/// Is `id` the clipping path of its group or layer?
+/// Is `id` inside the clipping geometry of a group or layer?
 fn is_clipping_path(d: &Document, id: NodeId) -> bool {
-    d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips))
+    d.ancestry(id)
+        .unwrap_or_default()
+        .iter()
+        .any(|id| d.position(*id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(Node::clips)))
 }
 
 /// A group that stands for live or generated art: its members aren't loose art to clean.
@@ -335,12 +338,22 @@ fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
     if paint.fill.is_some() || paint.stroke.is_some() {
         return None;
     }
-    let clip_box = clip.geometric_bounds()?;
+    // Deletion needs the evaluated clipping bounds. An empty evaluated region hides all art;
+    // an evaluated rectangle's bounding box alone cannot prove that unwrapping preserves it.
+    use craft_geom::Shape;
+    let evaluated = vectorcraft_render::effects::reshaped_clip_outline(clip);
+    let clip_box = match &evaluated {
+        Some(Some((bp, _))) => bp.bounding_box(),
+        Some(None) => return Some(vec![]),
+        None => clip.geometric_bounds()?,
+    };
     let art_box = art.iter().filter_map(|a| a.visual_bounds_with(&cx.symbols)).reduce(|a, b| a.union(b));
     match art_box {
         None => Some(vec![]),
         Some(b) if !meets(clip_box, b) => Some(vec![]),
-        Some(b) if is_rectangle(clip) && inside(b, clip_box.inflate(1e-6, 1e-6)) => Some(art.iter().map(|a| (**a).clone()).collect()),
+        Some(b) if evaluated.is_none() && is_rectangle(clip) && inside(b, clip_box.inflate(1e-6, 1e-6)) => {
+            Some(art.iter().map(|a| (**a).clone()).collect())
+        }
         _ => None,
     }
 }

@@ -4583,3 +4583,122 @@ fn touched_by_path_symbol_instance_respects_ignore_fills() {
     let stroke_drag = [Point::new(359.0, 5.0), Point::new(359.0, 15.0)];
     assert_eq!(touched_by_path(&d, &stroke_drag, ignore), [inst], "ignore_fills keeps symbol painted stroke effect");
 }
+
+/// A clipped rectangular probe keeps filled constraints through nested clipping groups.
+#[test]
+fn review_rectangular_probe_keeps_nested_constraints_and_containment() {
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(4.1, 4.1, 4.5, 4.5)), Appearance::default_art());
+    let art_id = art.id;
+    let triangle = |id, pts: &[(f64, f64)]| {
+        Node::path(
+            id,
+            PathData::single(craft_geom::SubPath::polyline(&pts.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true)),
+            Appearance::default(),
+        )
+    };
+    let a = triangle(d.alloc_id(), &[(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)]);
+    let b = triangle(d.alloc_id(), &[(10.0, 10.0), (4.0, 10.0), (10.0, 4.0)]);
+    let inner = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(a), Arc::new(art)], clip: true });
+    let outer = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(b), Arc::new(inner)], clip: true });
+    let outer_id = outer.id;
+    d.insert(Some(l), 0, outer).unwrap();
+    let picked = |d: &Document, r, outline| marquee_in_view(d, r, None, true, outline, false);
+    let r = Rect::new(3.0, 3.0, 8.0, 8.0);
+    assert!(!picked(&d, r, true).contains(&art_id), "the two triangles share no region");
+    d.node_mut(outer_id).unwrap().set_clips(false);
+    assert!(picked(&d, r, true).contains(&art_id), "inside the remaining triangle");
+    *d.node_mut(art_id).unwrap().path_data_mut().unwrap() = PathData::single(craft_geom::SubPath::polyline(&[Point::new(4.0, 4.0)], false));
+    assert!(picked(&d, r, true).contains(&art_id), "an isolated anchor inside the clipping region remains selectable");
+    *d.node_mut(art_id).unwrap().path_data_mut().unwrap() = PathData::single(craft_geom::SubPath::polyline(&[Point::new(7.0, 7.0)], false));
+    assert!(!picked(&d, r, true).contains(&art_id), "the same anchor outside the clipping region is excluded");
+    let member = d.alloc_id();
+    let plain_path = d.node(art_id).unwrap().kind.clone();
+    for outline in [false, true] {
+        for (point, expected) in [(Point::new(4.0, 4.0), true), (Point::new(7.0, 7.0), false), (Point::new(1.0, 1.0), false)] {
+            let anchor = Node::path(member, PathData::single(craft_geom::SubPath::polyline(&[point], false)), Appearance::default_art());
+            d.node_mut(art_id).unwrap().kind = NodeKind::Compound { children: vec![Arc::new(anchor)], rule: FillRule::NonZero };
+            assert_eq!(picked(&d, r, outline).contains(&art_id), expected, "compound anchor must be inside both marquee and mask");
+            assert_eq!(enclosure_candidates(&d, r, None, outline, false).contains(&art_id), expected, "whole compound candidates keep anchors too");
+        }
+        let mut guide =
+            Node::path(member, PathData::single(craft_geom::SubPath::polyline(&[Point::new(4.0, 4.0)], false)), Appearance::default_art());
+        if let NodeKind::Path { guide, .. } = &mut guide.kind {
+            *guide = true;
+        }
+        d.node_mut(art_id).unwrap().kind = NodeKind::Compound { children: vec![Arc::new(guide)], rule: FillRule::NonZero };
+        assert!(!marquee_in_view(&d, r, None, true, outline, true).contains(&art_id), "skipped guide anchors do not select the compound");
+        assert!(marquee_in_view(&d, r, None, true, outline, false).contains(&art_id), "unlocked guide anchors remain selectable");
+    }
+    d.node_mut(art_id).unwrap().kind = plain_path;
+    // A marquee inside a large background selects no contour, preserving rectangle selection.
+    let art = d.node_mut(art_id).unwrap();
+    *art.path_data_mut().unwrap() = shapes::rectangle(Rect::new(-10.0, -10.0, 20.0, 20.0));
+    assert!(!picked(&d, Rect::new(1.0, 1.0, 2.0, 2.0), false).contains(&art_id), "the background contour is outside the marquee");
+    assert!(!picked(&d, Rect::new(20.0, 20.0, 21.0, 21.0), false).contains(&art_id), "outside the mask");
+}
+
+/// A clipping constraint preserves painted symbol pieces beyond the original symbol frame.
+#[test]
+fn review_rectangular_probe_keeps_painted_symbol_regions() {
+    set_image_paint(painted_far_away);
+    let mut d = Document::new(500.0, 100.0);
+    let l = d.layers[0].id;
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    d.symbols.push(crate::Symbol { dynamic: false, name: "Painted outside".into(), art: Arc::new(art) });
+    let n = painted_instance_of(&mut d, "Painted outside");
+    let inst = n.id;
+    d.insert(Some(l), 0, Arc::unwrap_or_clone(n)).unwrap();
+    let query = Rect::new(295.0, -5.0, 325.0, 25.0);
+    assert!(marquee(&d, query, None, true).contains(&inst), "the painted piece is selectable before clipping");
+    let n = d.remove(inst).unwrap();
+    let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(250.0, -10.0, 400.0, 30.0)), Appearance::default());
+    let mask_id = mask.id;
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), n], clip: true });
+    d.insert(Some(l), 0, group).unwrap();
+    assert!(marquee(&d, query, None, true).contains(&inst), "a clipping region containing the piece keeps it selectable");
+    *d.node_mut(mask_id).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(350.0, -10.0, 400.0, 30.0));
+    assert!(!marquee(&d, query, None, true).contains(&inst), "a region outside the painted piece excludes it");
+    *d.node_mut(mask_id).unwrap().path_data_mut().unwrap() = PathData::default();
+    assert!(!marquee(&d, query, None, true).contains(&inst), "an empty mask excludes it");
+}
+
+/// Symbol frames obey the actual shared clipping area, with empty masks excluding the frame.
+#[test]
+fn review_rectangular_probe_keeps_symbol_frame_constraints() {
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(4.1, 4.1, 4.5, 4.5)), Appearance::default_art());
+    d.symbols.push(crate::Symbol { dynamic: false, name: "Frame".into(), art: Arc::new(art) });
+    let inst = instance_of(&mut d, "Frame");
+    let id = inst.id;
+    let large = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 20.0, 20.0)), Appearance::default_art());
+    d.symbols.push(crate::Symbol { dynamic: false, name: "Large frame".into(), art: Arc::new(large) });
+    let large = instance_of(&mut d, "Large frame");
+    let large_id = large.id;
+    let triangle = |d: &mut Document, points: &[(f64, f64)]| {
+        Node::path(
+            d.alloc_id(),
+            PathData::single(craft_geom::SubPath::polyline(&points.iter().map(|&(x, y)| Point::new(x, y)).collect::<Vec<_>>(), true)),
+            Appearance::default(),
+        )
+    };
+    let a = triangle(&mut d, &[(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)]);
+    let b = triangle(&mut d, &[(10.0, 10.0), (4.0, 10.0), (10.0, 4.0)]);
+    let (a_id, b_id) = (a.id, b.id);
+    let mut mask = Node::group(d.alloc_id(), vec![Arc::new(a), Arc::new(b)]);
+    mask.extras_mut().clip_intersect = true;
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), inst, large], clip: true });
+    d.insert(Some(l), 0, group).unwrap();
+    let picked = |d: &Document| marquee_in_view(d, Rect::new(3.0, 3.0, 8.0, 8.0), None, true, true, false);
+    assert!(!picked(&d).contains(&id), "disjoint regions hide the frame");
+    d.node_mut(b_id).unwrap().visible = false;
+    assert!(picked(&d).contains(&id), "the remaining triangle exposes the frame");
+    assert!(
+        marquee_in_view(&d, Rect::new(-5.0, -5.0, 15.0, 15.0), None, true, true, false).contains(&large_id),
+        "a frame enclosing the whole clipping region remains selectable"
+    );
+    d.node_mut(a_id).unwrap().visible = false;
+    assert!(!picked(&d).contains(&id) && !picked(&d).contains(&large_id), "an empty mask exposes no frame");
+}

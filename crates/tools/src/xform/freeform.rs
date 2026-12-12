@@ -192,28 +192,28 @@ fn on_object(cx: &ToolContext, id: NodeId, p: Point) -> bool {
     let ancestry = cx.doc.ancestry(id).unwrap_or_default();
     let contains =
         |shapes: &[(craft_geom::BezPath, craft_geom::FillRule)]| shapes.iter().any(|(bp, rule)| craft_geom::hit::fill_contains(bp, *rule, p));
-    // A mask with a live effect clips by the effect's result, which the hit test below measures.
-    let plain = |clip: &vectorcraft_doc::Node| {
-        let mut effects = false;
-        clip.walk(&mut |c| {
-            effects |= c.appearance.effects.iter().any(|e| e.visible) || c.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible));
-        });
-        !effects
-    };
-    // A mask that clips by its members' overlap needs `p` inside every member.
-    let inside_mask = |clip: &vectorcraft_doc::Node| {
-        let parts = vectorcraft_doc::hit::clip_plain_parts(clip);
-        !parts.is_empty() && parts.iter().all(|part| contains(part))
-    };
+    // Rendering's region preserves glyph counters and evaluates mask geometry effects.
+    let inside_mask = |clip: &vectorcraft_doc::Node| vectorcraft_effects::clip_outline(clip).is_some_and(|region| contains(&[region]));
     let unmasked = || {
         ancestry
             .iter()
             .filter_map(|a| cx.doc.node(*a))
             .filter(|a| a.clips())
-            .all(|a| a.children().and_then(|c| c.first()).is_none_or(|clip| clip.id == id || plain(clip) && inside_mask(clip)))
+            .all(|a| a.children().and_then(|c| c.first()).is_none_or(|clip| clip.id == id || inside_mask(clip)))
     };
-    if contains(&n.clip_shapes(None)) && unmasked() {
-        return true;
+    // An ancestor's effects can move both its mask and its art. In that case neither the
+    // original path nor the mask on its own locates the painted region; use the hit test below.
+    let plain_ancestors = ancestry
+        .iter()
+        .filter_map(|a| cx.doc.node(*a))
+        .all(|a| !a.appearance.effects.iter().any(|e| e.visible) && !a.appearance.items.iter().any(|i| i.effects().iter().any(|e| e.visible)));
+    if plain_ancestors {
+        if !unmasked() {
+            return false;
+        }
+        if contains(&n.clip_shapes(None)) {
+            return true;
+        }
     }
     let mut keep = std::collections::HashSet::new();
     n.walk(&mut |c| {
@@ -588,6 +588,90 @@ mod tests {
         assert!(t.claims_key(&cx, ToolKey::Escape), "inside the mask the line stays open");
         t.pointer(&cx, &ev(PointerKind::Move, 185.0, 150.0));
         assert!(!t.claims_key(&cx, ToolKey::Escape), "where the mask hides the object the line has ended");
+    }
+
+    /// Container effects move both the clipping region and its art, including on an ancestor.
+    #[test]
+    fn transformed_clip_art_keeps_the_line_open() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Effect, Node, NodeKind};
+        vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+        for ancestor in [false, true] {
+            let (mut d, s) = doc(FreeformMode::Lines);
+            let obj = d.remove(s.objects[0]).unwrap();
+            let mask =
+                Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 160.0, 200.0)), Appearance::default_art());
+            let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), obj], clip: true });
+            if ancestor {
+                group = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+            }
+            let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 100}), visible: true };
+            group.appearance.effects.push(effect);
+            let group_id = group.id;
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            let p = paint();
+            let cx = cx(&d, &s, &p);
+            let mut lines = Lines { open: true, ..Default::default() };
+            hover(&cx, &mut lines, Point::new(230.0, 150.0));
+            assert!(lines.open, "painted art keeps the line open (ancestor {ancestor})");
+            hover(&cx, &mut lines, Point::new(285.0, 150.0));
+            assert!(!lines.open, "the moved mask still clips the art");
+            lines.open = true;
+            hover(&cx, &mut lines, Point::new(130.0, 150.0));
+            assert!(!lines.open, "the original placement no longer paints art");
+            let n = d.node_mut(group_id).unwrap();
+            n.appearance.effects[0].visible = false;
+            let cx = crate::testutil::cx(&d, &s, &p);
+            lines.open = true;
+            hover(&cx, &mut lines, Point::new(230.0, 150.0));
+            assert!(!lines.open, "hidden effects do not move the art");
+            lines.open = true;
+            hover(&cx, &mut lines, Point::new(130.0, 150.0));
+            assert!(lines.open, "without the effect the original art counts");
+        }
+    }
+
+    /// Moving into a text counter closes a line, even though the text frame contains it.
+    #[test]
+    fn review_group_text_mask_counter_ends_the_line() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{CharStyle, Node, NodeKind, TextObject};
+        let (mut d, s) = doc(FreeformMode::Lines);
+        let id = s.objects[0];
+        let obj = d.remove(id).unwrap();
+        let text = TextObject::point(Point::new(105.0, 195.0), "O", CharStyle { size: 100.0, ..Default::default() });
+        let mut text_node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        if let NodeKind::Text(t) = &mut text_node.kind {
+            t.cached_bounds = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).ink_bounds();
+        }
+        let (bp, rule) = vectorcraft_effects::clip_outline(&text_node).unwrap();
+        let mid = bp.bounding_box().center();
+        let ring = (100..200).map(|x| Point::new(f64::from(x), mid.y)).find(|p| craft_geom::hit::fill_contains(&bp, rule, *p)).unwrap();
+        assert!(!craft_geom::hit::fill_contains(&bp, rule, mid));
+        let rect = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(text_node), Arc::new(rect)]);
+        mask.extras_mut().clip_intersect = true;
+        let mask_id = mask.id;
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask), obj], clip: true });
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        let p = paint();
+        let mut cx = cx(&d, &s, &p);
+        cx.freeform_point = Some(2);
+        let mut lines = Lines { open: true, ..Default::default() };
+        hover(&cx, &mut lines, ring);
+        assert!(lines.open, "visible glyph keeps the line open");
+        hover(&cx, &mut lines, mid);
+        assert!(!lines.open, "the counter ends the line");
+        lines.open = true;
+        hover(&cx, &mut lines, Point::new(250.0, 250.0));
+        assert!(!lines.open, "outside the mask ends it too");
+        d.node_mut(mask_id).unwrap().children_mut().unwrap().clear();
+        let cx = crate::testutil::cx(&d, &s, &p);
+        lines.open = true;
+        hover(&cx, &mut lines, ring);
+        assert!(!lines.open, "a mask without any region ends the line");
     }
 
     /// Outline view, a layer with Preview off and Object Selection by Path Only don't shrink the

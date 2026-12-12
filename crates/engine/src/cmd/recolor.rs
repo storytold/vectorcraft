@@ -488,35 +488,20 @@ impl<'a> Theme<'a> {
         if let Some(first) = clip_child {
             self.read(first, area, depth + 1);
         }
-        let inner = match area {
-            Some(r) => match vectorcraft_doc::hit::marquee_in(n, r) {
-                Some(inner) => Some(inner),
-                None => return,
-            },
-            None => None,
-        };
-        // A clip group shows its art where its clipping path's regions and the clip groups around
-        // it all show. A group that clips by its members' overlap gives one part per member, and
-        // the art shows where every part does.
+        // Use the same glyph outlines, fill rules and evaluated effects as rendering. The
+        // marquee stays unchanged; `shows` intersects it with this precise clipping region.
         let outer = self.clip.clone();
-        if n.clips()
-            && let Some(first) = n.children().and_then(|c| c.first())
-        {
-            let parts = vectorcraft_doc::hit::clip_plain_parts(first);
-            let mut clip = match (&outer, parts.is_empty()) {
-                (_, true) => vec![],
-                (Some(o), false) => o.clone(),
-                (None, false) => parts[0].clone(),
-            };
-            for part in parts.iter().skip(usize::from(outer.is_none())) {
-                clip = intersect_regions(&clip, part);
-            }
-            self.clip = Some(clip);
+        if let Some(first) = clip_child {
+            let regions: Vec<_> = vectorcraft_render::effects::clip_outline(first).into_iter().collect();
+            self.clip = Some(match &outer {
+                Some(o) => intersect_regions(o, &regions),
+                None => regions,
+            });
         }
         // A Shaper Group's original shapes, which the group keeps but does not show, are left out.
         for (i, c) in n.children().into_iter().flatten().enumerate().skip(usize::from(clip_child.is_some())) {
             if !vectorcraft_doc::hit::shaper_hides(n, i, self.scope) {
-                self.read(c, inner, depth + 1);
+                self.read(c, area, depth + 1);
             }
         }
         self.clip = outer;
@@ -760,7 +745,7 @@ fn mask_regions(art: &Node, budget: &mut usize) -> Vec<Region> {
                 }
             }
             // Clip groups, live objects and placed documents count by the regions they clip to.
-            _ => out.extend(vectorcraft_doc::hit::clip_regions(n)),
+            _ => out.extend(vectorcraft_render::effects::clip_outline(n)),
         }
     }
     let mut out = vec![];

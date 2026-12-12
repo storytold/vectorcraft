@@ -1143,7 +1143,7 @@ fn clicking_an_action_runs_it() {
     let mut app = self::app();
     let g = clipping_group(&mut app);
     click(&mut app, "Release Clipping Mask");
-    assert!(!matches!(kind(&app, g), NodeKind::Group { clip: true, .. }), "no longer clipped");
+    assert!(app.session.active().unwrap().doc.node(NodeId(g)).is_none(), "the generated wrapper is removed");
     app.run("edit.undo", json!({})).unwrap();
     assert!(matches!(kind(&app, g), NodeKind::Group { clip: true, .. }));
 

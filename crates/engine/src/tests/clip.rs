@@ -519,3 +519,115 @@ fn arranging_inside_a_clip_group_keeps_the_clipping_path_at_the_bottom() {
     send(&mut s, &[clip, a], "object.arrange.bringToFront");
     assert_eq!(child_ids(&s, g), [clip, b, a], "the art selected with it still moves");
 }
+
+/// Hidden geometry cannot change the measurement of the visible overlap.
+#[test]
+fn review_hidden_effects_leave_empty_overlap_bounds_empty() {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    let a = ellipse(&mut s, 20.0, 20.0);
+    let b = ellipse(&mut s, 35.0, 20.0);
+    let hidden = ellipse(&mut s, 0.0, 90.0);
+    let mask = group_of(&mut s, &[a, b, hidden]);
+    select(&mut s, &[art, mask]);
+    let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": 100}, "ids": [hidden.0], "item": null})).unwrap();
+    s.edit("hide member", |d, _| {
+        d.node_mut(hidden).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    let n = s.doc().unwrap().doc.node(g).unwrap();
+    assert!(n.geometric_bounds().is_none() && n.visual_bounds().is_none(), "a hidden effect cannot give empty geometry a box");
+    s.edit("make members overlap", |d, _| {
+        d.node_mut(b).unwrap().transform(Affine::translate((-15.0, -15.0)), false);
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.doc().unwrap().doc.node(g).unwrap().geometric_bounds().is_some(), "visible overlap still has bounds");
+}
+
+/// Rectangular probes retain the common filled region, including across nested masks.
+#[test]
+fn review_outline_marquee_requires_a_common_region() {
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 4.1, "y": 4.1, "width": 0.4, "height": 0.4})).unwrap());
+    let triangle = |s: &mut Session, pts: &[(f64, f64)]| {
+        id_of(
+            &s.execute("path.create", &json!({"closed": true, "anchors": pts.iter().map(|(x,y)| json!({"x": x, "y": y})).collect::<Vec<_>>()}))
+                .unwrap(),
+        )
+    };
+    let a = triangle(&mut s, &[(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)]);
+    let b = triangle(&mut s, &[(10.0, 10.0), (4.0, 10.0), (10.0, 4.0)]);
+    let mask = group_of(&mut s, &[a, b]);
+    select(&mut s, &[art, mask]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let picked = |s: &Session| {
+        vectorcraft_doc::hit::marquee_in_view(&s.doc().unwrap().doc, craft_geom::Rect::new(3.0, 3.0, 8.0, 8.0), None, true, true, false)
+    };
+    assert!(!picked(&s).contains(&art), "disjoint triangles cannot expose the art");
+    assert!(picked(&s).contains(&a), "the clipping contours remain editable even without an overlap");
+    s.edit("hide second member", |d, _| {
+        d.node_mut(b).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    assert!(picked(&s).contains(&art), "the first triangle exposes the art alone");
+    s.edit("hide both members", |d, _| {
+        d.node_mut(a).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!picked(&s).contains(&art), "an empty mask exposes nothing");
+}
+
+/// Cleanup keeps mask geometry in both scopes but removes ordinary unpainted art.
+#[test]
+fn review_cleanup_preserves_unpainted_mask_descendants() {
+    for scope in ["document", "selection"] {
+        let mut s = session();
+        let (_, _, members, _) = group_mask(&mut s, 40.0);
+        let loose = id_of(&s.execute("shape.rectangle", &json!({"x": 0,"y": 0,"width": 2,"height": 2})).unwrap());
+        s.execute("paint.setFill", &json!({"ids": [loose.0],"none": true})).unwrap();
+        s.execute("paint.setStroke", &json!({"ids": [loose.0],"none": true})).unwrap();
+        select(&mut s, &[members[0], members[1], loose]);
+        s.execute("addon.cleanup.fix", &json!({"scope": scope, "kinds": ["unpainted"]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert!(members.iter().all(|m| d.node(*m).is_some()), "mask descendants survive in {scope}");
+        assert!(d.node(loose).is_none(), "ordinary unpainted artwork is removed");
+    }
+}
+
+/// Raw mask bounds must not delete artwork exposed by a mask effect.
+#[test]
+fn review_cleanup_keeps_reshaped_masks() {
+    let mut s = session();
+    let (art, mask, _, g) = group_mask(&mut s, 40.0);
+    s.edit("move artwork", |d, _| {
+        d.node_mut(art).unwrap().transform(Affine::translate((100.0, 0.0)), false);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveH": 100}, "ids": [mask.0], "item": null})).unwrap();
+    s.execute("addon.cleanup.fix", &json!({"scope": "document", "kinds": ["needlessClipGroups"]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(g).is_some(), "visible shifted art keeps its wrapper");
+    s.edit("remove effect", |d, _| {
+        d.node_mut(mask).unwrap().appearance.effects.clear();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("addon.cleanup.fix", &json!({"scope": "document", "kinds": ["needlessClipGroups"]})).unwrap();
+    assert!(s.doc().unwrap().doc.node(g).is_none(), "once the effect is removed the artwork is truly hidden");
+    let mut empty = session();
+    let (_, _, _, empty_group) = group_mask(&mut empty, 70.0);
+    empty.execute("addon.cleanup.fix", &json!({"scope": "document", "kinds": ["needlessClipGroups"]})).unwrap();
+    assert!(empty.doc().unwrap().doc.node(empty_group).is_none(), "an empty evaluated overlap can be removed");
+    let mut plain = session();
+    let art = id_of(&plain.execute("shape.rectangle", &json!({"x": 80,"y": 0,"width": 10,"height": 10})).unwrap());
+    let mask = id_of(&plain.execute("shape.rectangle", &json!({"x": 0,"y": 0,"width": 10,"height": 10})).unwrap());
+    select(&mut plain, &[art, mask]);
+    let g = id_of(&plain.execute("object.clippingMask.make", &json!({})).unwrap());
+    plain.execute("addon.cleanup.fix", &json!({"scope": "document", "kinds": ["needlessClipGroups"]})).unwrap();
+    assert!(plain.doc().unwrap().doc.node(g).is_none(), "disjoint plain masks still clean up");
+}

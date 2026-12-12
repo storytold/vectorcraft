@@ -5586,12 +5586,14 @@ rulers back in the General unit from the ruler origin; they stay shown. It retur
 
 ## Clipping masks
 
-`object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound path, a
-text object or a plain group of paths, compound paths and text objects (it loses its paint, and so do the group's
-members). A group made a clipping mask this way clips to where all of its visible members overlap: two members that do
-not overlap clip everything away. Compound holes, even-odd fills, glyph outlines, that overlap and the union of the
-members of a group in a clip group made another way (an imported SVG clip path, for example) clip alike on screen, in
-hit testing, in raster export and in SVG and PDF.
+`object.clippingMask.make` clips the selected objects by the topmost one, which may be a path, a compound
+path, a text object or a plain group of paths, compound paths and text objects. A path, compound path or text
+object loses its paint; a group's members lose their paint. A group made a clipping mask this way clips to
+where all of its visible members overlap: two members that do not overlap clip everything away. Compound
+holes, even-odd fills, glyph outlines, that overlap and the union of the members of a group in a clip group
+made another way (an imported SVG clip path, for example) clip alike on screen, in raster export and in SVG
+and PDF. Hit testing follows the common region between visible group members. Text is measured by its frame in
+outline view and when no evaluated clipping region is needed.
 
 `object.clippingMask.release` on a clip group made by `object.clippingMask.make` takes the group apart: its members
 take its place and become the selection, and the clipping path goes back on top of the art it clipped, with whatever
