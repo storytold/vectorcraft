@@ -257,6 +257,30 @@ fn select_by_path_opens_options_dialog_on_options_and_enter_and_has_help_bar_hin
     );
 }
 
+/// A double-click on the Rotate View tool's button resets the view's rotation and leaves its zoom, its center and the
+/// document as they were; a single click chooses the tool and leaves the rotation.
+#[test]
+fn double_clicking_the_rotate_view_button_resets_the_rotation() {
+    let mut app = app_with(600, 400);
+    app.run("window.toolbarAdvanced", json!({})).unwrap();
+    app.select_tool("rotateView");
+    let ctx = reader();
+    let at = tool_rect(&settled(&mut app, &ctx, 0.0, 2000.0), "rotateView").center();
+    app.select_tool("selection");
+    app.run("view.rotate", json!({"angle": 30})).unwrap();
+    settled(&mut app, &ctx, 1.0, 2000.0);
+    let state = |app: &VectorcraftApp| {
+        let v = app.view().unwrap();
+        (v.center, v.zoom, app.session.active().unwrap().revision)
+    };
+    let before = state(&app);
+    click(&mut app, &ctx, 2.0, at, 2000.0);
+    assert_eq!((app.session.tool_id(), app.view().unwrap().rotation), ("rotateView", 30.0), "one click chooses the tool");
+    click(&mut app, &ctx, 2.15, at, 2000.0);
+    assert_eq!(app.view().unwrap().rotation, 0.0, "the second click resets the rotation");
+    assert_eq!(state(&app), before);
+}
+
 /// Type on a Path opens its options for the selected type on a path only: nothing selected and a path without type refuse.
 #[test]
 fn type_on_a_path_tools_open_options_for_the_selected_type_on_a_path() {
