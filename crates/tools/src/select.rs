@@ -553,6 +553,29 @@ struct Measured {
     part_boxes: Option<std::sync::Arc<[(NodeId, Rect)]>>,
     /// [`selects_behind_at`]'s last answer, with the point and settings it was for.
     behind: Option<(BehindKey, bool)>,
+    /// The last guide point used by Selection's pointer, cursor, or press at the same position.
+    hover_point: Option<MeasuredHoverPoint>,
+}
+
+type HoverPoint = Option<(Point, &'static str)>;
+
+struct MeasuredHoverPoint {
+    key: HoverPointKey,
+    point: HoverPoint,
+}
+
+#[derive(PartialEq)]
+struct HoverPointKey {
+    at: Point,
+    reach: f64,
+    pick_tol: f64,
+    scope: Option<NodeId>,
+    outline: bool,
+    path_only: bool,
+    type_path_only: bool,
+    unfilled_interiors: bool,
+    skip_guides: bool,
+    smart_guides: bool,
 }
 
 /// What [`selects_behind_at`] answers for besides the document and the selection: the point, the
@@ -634,6 +657,7 @@ impl PreviewMemo {
             painted: [None, None],
             part_boxes: None,
             behind: None,
+            hover_point: None,
         };
         if !st.entry.as_ref().is_some_and(|m| m.is_for(cx)) {
             st.entry = Some(fresh());
@@ -992,11 +1016,48 @@ impl SelectionTool {
     /// "anchor" or "center", as Illustrator shows them while hovering with Smart Guides (#812). A
     /// press there grabs the object by that point, so with Smart Guides or View → Snap to Point
     /// that point is the one that snaps (#1274).
-    fn hover_point(cx: &ToolContext, p: Point) -> Option<(Point, &'static str)> {
+    fn hover_point(cx: &ToolContext, p: Point) -> HoverPoint {
         if !cx.smart_guides && !cx.snap_to_point {
             return None;
         }
         let reach = cx.tol(HOVER_REACH);
+        let Some(memo) = cx.preview_memo else {
+            return Self::measure_hover_point(cx, p, reach);
+        };
+        let opt = cx.selection_hit_options();
+        let key = HoverPointKey {
+            at: p,
+            reach,
+            pick_tol: opt.tol,
+            scope: opt.scope,
+            outline: opt.outline,
+            path_only: opt.path_only,
+            type_path_only: opt.type_path_only,
+            unfilled_interiors: opt.unfilled_interiors,
+            skip_guides: opt.skip_guides,
+            smart_guides: cx.smart_guides,
+        };
+        if let Ok(mut state) = memo.0.try_borrow_mut()
+            && let Some(kept) = &PreviewMemo::current(&mut state, cx).hover_point
+            && kept.key == key
+        {
+            return kept.point;
+        }
+        let live = vectorcraft_doc::hit::live_inputs();
+        let point = Self::measure_hover_point(cx, p, reach);
+        if let Ok(mut state) = memo.0.try_borrow_mut() {
+            let entry = PreviewMemo::current(&mut state, cx);
+            if entry.live == live {
+                entry.hover_point = Some(MeasuredHoverPoint { key, point });
+            }
+        }
+        point
+    }
+
+    /// Find the guide point when the pointer, document, selection or relevant settings changed.
+    fn measure_hover_point(cx: &ToolContext, p: Point, reach: f64) -> HoverPoint {
+        #[cfg(test)]
+        tests::HOVER_POINTS_MEASURED.with(|count| count.set(count.get() + 1));
         // The hit and the object that a press at `p` moves, found as the press finds them: a
         // selected Shaper original shape while a mask or a pattern is edited
         // ([`selected_source_hit`]), else the art under `p`.

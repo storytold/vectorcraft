@@ -98,6 +98,7 @@ pub(crate) fn load_prefs(app: &mut VectorcraftApp, store: &SharedSettings<AppSet
     let ui = store.lock().get().ui.clone();
     app.ui = ui.sanitized();
     vectorcraft_ui_egui::prefs_dialog::restore(app);
+    vectorcraft_ui_egui::workspaces::sync_units(app);
 }
 
 /// How often [`save_tick`] samples the UI state for changes.
