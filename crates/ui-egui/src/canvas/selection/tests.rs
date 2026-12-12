@@ -395,7 +395,7 @@ fn a_selected_linked_image_is_crossed_and_an_embedded_one_is_not() {
         let key = outlines(&app, st).into_iter().find_map(|o| o.key).unwrap();
         assert_eq!(key.elements(), frame_of(corners(&app, id)).as_slice(), "the key object's outline of {id:?}");
         assert_eq!(
-            outline_of(st, id, ViewHides::default()).unwrap().path.elements(),
+            outline_of(&app.canvas.hover_outline, st, id, ViewHides::default()).unwrap().path.elements(),
             frame_of(corners(&app, id)).as_slice(),
             "the hover outline of {id:?}"
         );
@@ -453,7 +453,7 @@ fn a_selected_group_leaves_its_hidden_members_unmarked() {
         let st = app.session.active().unwrap();
         let outlined: Vec<Vec<PathEl>> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.elements().to_vec()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(st, group, ViewHides::of(app)).map(|h| h.path.elements().to_vec());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.elements().to_vec());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app, &[]);
@@ -486,7 +486,7 @@ fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
         let st = app.session.active().unwrap();
         let outlined: Vec<craft_geom::Rect> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.bounding_box()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app);
@@ -715,6 +715,38 @@ fn hover_scene() -> VectorcraftApp {
 
 fn hovered(app: &VectorcraftApp, still: bool) -> bool {
     hover(app, app.session.active().unwrap(), app.session.tool_id(), Point::new(150.0, 150.0), 1.0, still).is_some()
+}
+
+#[test]
+fn the_hover_outline_is_rebuilt_only_when_its_source_changes() {
+    let cache = HoverOutlineCache::default();
+    let key = |doc, object, templates_hidden, guides_hidden| HoverOutlineKey { doc, object, templates_hidden, guides_hidden };
+    let builds = std::cell::Cell::new(0);
+    let build = || {
+        builds.set(builds.get() + 1);
+        Some(Hovered { path: BezPath::new(), color: Color32::WHITE })
+    };
+
+    for changed in [
+        ((1, 1), NodeId(2), false, false),
+        ((1, 1), NodeId(3), false, false),
+        ((1, 2), NodeId(3), false, false),
+        ((2, 2), NodeId(3), false, false),
+        ((2, 2), NodeId(3), true, false),
+        ((2, 2), NodeId(3), true, true),
+    ] {
+        let (doc, object, templates, guides) = changed;
+        let before = builds.get();
+        assert!(cache.resolve(key(doc, object, templates, guides), build).is_some());
+        assert!(cache.resolve(key(doc, object, templates, guides), build).is_some());
+        assert_eq!(builds.get(), before + 1, "staying over the same object reuses its outline");
+    }
+
+    let excluded = key((3, 2), NodeId(3), false, false);
+    assert!(cache.resolve(excluded, || None).is_none());
+    assert!(cache.resolve(key((3, 2), NodeId(3), false, false), build).is_none(), "a skipped outline is also reused");
+    cache.clear();
+    assert!(cache.resolve(key((3, 2), NodeId(3), false, false), build).is_some(), "leaving the canvas releases the kept outline");
 }
 
 #[test]
