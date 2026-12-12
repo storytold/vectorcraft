@@ -805,8 +805,9 @@ In the app's Color panel, RGB, HSB and Web Safe RGB values describe the active d
 profile when it has one, otherwise the working RGB space of Edit › Color Settings. The Color Picker's RGB values
 also use that space. Both hex fields show and take display sRGB. RGB edits preserve the other native channels;
 HSB in the Color panel uses those same RGB components. Colors outside display sRGB retain their native numeric values.
-Swatch Options and New Swatch also show and edit RGB and Web Safe RGB values as components of the active document's RGB space (0 to 255). HSB uses degrees for hue and percentages for
-saturation and brightness derived from those RGB components. Their Out of Web Color warning checks those components,
+Swatch Options and New Swatch show and edit RGB and Web Safe RGB values as components of their opening document's
+RGB space (0 to 255), retaining that color-management context while open. HSB uses degrees for hue and percentages
+for saturation and brightness derived from those RGB components. Their Out of Web Color warning checks those components,
 and Web Safe RGB snaps each one to the nearest multiple of 0x33, as `swatch.edit` with `mode: "web"` does. Their visible
 Hex Color field shows and takes the display sRGB of the color. Setting a valid `hex` dialog field applies that
 display-sRGB input once on the next draw, which removes the key. `ui.colorPanel` selects the panel mode. A rejected conversion leaves
@@ -906,7 +907,8 @@ default color settings). The CSS forms are space-separated and add ` / opacity%`
 `hex` and `cmyk` leave the opacity out. Every notation but `cmyk` writes the active document's RGB components,
 with lowercase hex digits; `oklch` is an error while that RGB space is not sRGB. `hsl()` and `oklch()` give their numbers
 to two decimal places (chroma to four), and `oklch()` takes up to two more where fewer would read back to another color.
-`cmyk` is the color in the working CMYK space through the color settings, written as a new swatch is named; a CMYK color keeps its own values. `color.parse` reads
+`cmyk` is the color in the active document's CMYK space (its assigned profile, otherwise the working CMYK space),
+written as a new swatch is named; a CMYK color keeps its own values. `color.parse` reads
 every notation but `cmyk` back to the same `#rrggbb`. `opacity` is 0 to 100, and any other value, or another
 `notation`, is an error.
 

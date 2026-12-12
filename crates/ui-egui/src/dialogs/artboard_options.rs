@@ -140,6 +140,8 @@ impl ArtboardOptionsValue {
 
 /// What the dialog shows but does not edit, read from the app when it opens.
 struct Setup {
+    /// The owning document's profiles, retained for delayed picker answers and Custom selections.
+    profiles: std::sync::Arc<vectorcraft_color::cms::Cms>,
     /// The lengths the fields keep and show.
     lengths: LengthUnits,
     /// The ruler origin X and Y count from.
@@ -250,7 +252,7 @@ impl StackDialog for ArtboardOptionsDialog {
         match key {
             BACKGROUND => {
                 v.custom_background = Some(color);
-                v.color = custom_background_json(color);
+                v.color = custom_background_json(color, &self.setup.profiles);
             }
             GUIDE_LABEL => {
                 v.custom_guide = Some(color);
@@ -332,9 +334,9 @@ fn swatch(c: &Color) -> Srgba {
 }
 
 /// A picked custom color as the background field keeps it: the RGB color that shows as the picked display sRGB in the
-/// active document's RGB space.
-fn custom_background_json(c: Srgba) -> Value {
-    crate::panels::color_json(&crate::screen_color::sampled(&vectorcraft_color::cms::active(), [c.r, c.g, c.b]))
+/// owning document's RGB space.
+fn custom_background_json(c: Srgba, profiles: &vectorcraft_color::cms::Cms) -> Value {
+    crate::panels::color_json(&crate::screen_color::sampled(profiles, [c.r, c.g, c.b]))
 }
 
 /// The nine points are row-major from the top left, as `Anchor9::ALL` and the reference index are.
@@ -515,7 +517,7 @@ fn background_row(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptionsV
         }
         Some(ChosenColor::Custom) => {
             if let Some(c) = v.custom_background {
-                v.color = custom_background_json(c);
+                v.color = custom_background_json(c, &s.profiles);
             }
         }
         _ => {}
@@ -585,6 +587,7 @@ fn present(app: &mut VectorcraftApp, mut value: ArtboardOptionsValue, artboard: 
     let fills = fill_colors(app);
     value.seed_customs(&fills);
     let setup = Setup {
+        profiles: vectorcraft_engine::cmd::colormgmt::doc_cms(&st.doc),
         lengths: crate::canvas::rulers::general_lengths(app),
         origin: app.ruler_origin(),
         presets: artboard_presets(app),
@@ -1047,6 +1050,39 @@ mod tests {
         open(&mut app).unwrap();
         let custom = app.dialogs().unwrap().with(|h| h.get::<ArtboardOptionsDialog>().unwrap().value.custom_background);
         assert_eq!(custom.map(rgb8), Some(rgb8(picked)));
+    }
+
+    /// A delayed picker answer belongs to the opening document, for existing and new artboards alike.
+    /// Refused confirmation in another document leaves that document unchanged and can be retried in the owner.
+    /// It runs in an isolated process because document activation installs global profiles.
+    #[test]
+    fn picked_background_keeps_the_owning_document_profiles() {
+        use vectorcraft_color::cms;
+        if !crate::testing::in_own_process("dialogs::artboard_options::tests::picked_background_keeps_the_owning_document_profiles") {
+            return;
+        }
+        for (owner, other) in [(cms::SRGB, cms::DISPLAY_P3), (cms::DISPLAY_P3, cms::SRGB)] {
+            for create in [false, true] {
+                let mut app = app();
+                app.run("edit.assignProfile", json!({"rgb": owner})).unwrap();
+                if create {
+                    open_new(&mut app).unwrap();
+                } else {
+                    open(&mut app).unwrap();
+                }
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                app.run("edit.assignProfile", json!({"rgb": other})).unwrap();
+                let before = app.session.active().unwrap().doc.clone();
+                let picked = Srgba::from_hex("#336699").unwrap();
+                app.dialogs().unwrap().with(|h| h.answer_color(id(), BACKGROUND, picked));
+                assert!(ok(&mut app).is_err());
+                assert_eq!(app.session.active().unwrap().doc, before, "refused OK leaves the other drawing alone");
+                app.run("document.activate", json!({"index": 0})).unwrap();
+                ok(&mut app).unwrap();
+                let color = app.session.active().unwrap().doc.artboards.last().unwrap().color.unwrap();
+                assert_eq!(rgb8(swatch(&color)), rgb8(picked), "{owner}, create={create}");
+            }
+        }
     }
 
     /// A name that is no field, and a value of the wrong type, are refused and change nothing.
