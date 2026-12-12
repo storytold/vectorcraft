@@ -17,7 +17,7 @@ impl Renderer {
         let mut screen = bp.clone();
         screen.apply_affine(f.view);
         ctx.set_stroke(kurbo::Stroke::new(self.hairline));
-        ctx.set_paint(f.ink.fixed(rgba));
+        ctx.set_paint(f.editor_paint(rgba));
         ctx.stroke_path(&screen);
     }
 
@@ -28,7 +28,7 @@ impl Renderer {
             let mut screen = bp.clone();
             screen.apply_affine(f.view);
             ctx.set_transform(Affine::IDENTITY);
-            ctx.set_paint(f.ink.fixed([0, 0, 0, 255]));
+            ctx.set_paint(f.editor_paint([0, 0, 0, 255]));
             ctx.set_fill_rule(fill_rule(rule));
             ctx.fill_path(&screen);
         }
