@@ -68,10 +68,10 @@ use craft::keymap::CommandRef;
 use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
-use craft::ui::choice::{Radio, RadioGroup, SwatchSpacing, SwatchTable};
+use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchRows, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, PopupKind, Props as _, Show as _, ShowContainer as _,
-    Sizing, SpaceAction, Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, PopupKind, Props as _, Show as _, ShowCollection as _,
+    ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
@@ -1354,16 +1354,17 @@ pub(crate) fn label_or_name(s: &str, built_in: bool) -> &str {
 /// The Session's recent colors (which every paint command feeds) as a wrapping row of swatch cells named
 /// "Recent Colors", at the cell size of the panel's swatch grid, `per_row` cells to a row where the caller takes its
 /// width from its content (a popover) and as many as the width holds otherwise; returns the one clicked, for the caller
-/// to apply. A cell drags its color as a solid paint, which the Swatches panel makes a swatch of.
+/// to apply. A secondary click must press and release the same cell. A cell is named by its color's values in the
+/// color's own model ([`libraries::own_value`]), also in its tooltip, and drags its color as a solid paint, which the
+/// Swatches panel makes a swatch of.
 pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<usize>) -> Option<Color> {
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
-    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(c.to_hex()), srgba(c))).collect();
+    let cells: Vec<(Label, Srgba)> = stored.iter().map(|c| (Label::from(libraries::own_value(c)), srgba(c))).collect();
     let dragged = stored.clone();
     // The row holds no selection between frames, so every click is a pick.
     let mut current = Selection::default();
     let mut table = SwatchTable::new(tl!("Recent Colors"), &cells)
         .spacing(SwatchSpacing::Spaced)
-        .tips(true)
         .activate(ActivateOn::Click)
         .space(SpaceAction::ActivateLead)
         .selection(Bind::bound(&mut current))
@@ -1371,11 +1372,49 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<u
     if let Some(n) = per_row {
         table = table.per_row(n);
     }
-    let out = table.show_all(ui);
-    // A secondary click selects a cell without activating it, and picks it too.
-    let secondary =
-        || ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Secondary) || i.pointer.button_released(egui::PointerButton::Secondary));
-    let picked = out.open.or_else(|| out.selected.filter(|_| secondary()));
+    // Use the table's actual cell rects, including wrapping and clipping, to match secondary presses and releases.
+    let clip = ui.clip_rect();
+    let mut hits = vec![None; stored.len()];
+    let out = table.show_items(ui, &SwatchRows::new(&cells), &mut |at, cx| {
+        // The drawing pass replaces any rect a measuring pass wrote for this cell.
+        if let Some(hit) = hits.get_mut(*at) {
+            *hit = Some(cx.rect.intersect(clip));
+        }
+        let (name, color) = &cells[*at];
+        Swatch::new(name.clone(), *color).cell().tooltip(name.clone())
+    });
+    let mut picked = out.open;
+    // A table context request checks the press against the table rather than the cell. Remember the cell's index and
+    // original color, so a list changed while the button is down cannot pick a replacement color at the same index.
+    // Recent colors are shared, but a press belongs to the document that was active when it began.
+    let document = app.session.active().map(|st| st.uid);
+    let press_id = ui.scope_id().with(("recent-colors", "secondary-press"));
+    // Measuring passes share the row's ID and input; leave the remembered press for the drawing pass.
+    if !ui.is_sizing_pass() {
+        let mut pressed_on = ui.ctx().data(|d| d.get_temp::<Option<(Option<u64>, usize, Color)>>(press_id)).flatten();
+        for event in ui.input(|i| i.events.clone()) {
+            match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, .. } => {
+                    let on_layer = out.response.enabled() && ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
+                    let cell = hits
+                        .iter()
+                        .position(|r| on_layer && r.is_some_and(|r| r.contains(pos)))
+                        .and_then(|at| stored.get(at).map(|c| (document, at, *c)));
+                    if pressed {
+                        pressed_on = cell;
+                    } else if let Some((pressed_document, at, color)) = pressed_on.take()
+                        && cell == Some((pressed_document, at, color))
+                        && out.context == Some(at)
+                    {
+                        picked = picked.or(Some(at));
+                    }
+                }
+                egui::Event::PointerGone | egui::Event::WindowFocused(false) => pressed_on = None,
+                _ => {}
+            }
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(press_id, pressed_on));
+    }
     // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
     picked.and_then(|i| stored.get(i).copied())
 }
@@ -1757,6 +1796,8 @@ mod tests_panel_spacing;
 mod tests_plugin_panel;
 #[cfg(test)]
 mod tests_script_console;
+#[cfg(test)]
+mod tests_selected_text;
 #[cfg(test)]
 mod tests_stroke;
 #[cfg(test)]
