@@ -26,8 +26,8 @@ jobs:
   # Links folder, folder search). ci.yml runs these tests on Linux only, where a `\\?\` prefix, a
   # drive letter's case or a mix of `\` and `/` never occurs.
   #
-  # The workflow runs on pull requests only, and the gate saves no cache entry for a pull request:
-  # every run builds cold and uses none of the repository's cache budget.
+  # Pull requests can restore shared dependency caches. The gate saves no cache entry for a
+  # pull request, so this workflow adds no cache entry of its own.
   windows:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
