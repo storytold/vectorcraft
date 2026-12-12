@@ -631,9 +631,13 @@ fn run_ui_part5(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
         }
         "window.toolbar" => {
-            let on = !crate::toolbar::shown(&app.ui);
-            crate::toolbar::set_shown(app, on);
-            Ok(json!(on))
+            if let Some(reason) = crate::panel_docking::tools_reveal_unavailable(app) {
+                Err(reason.into())
+            } else {
+                let on = !crate::toolbar::shown(&app.ui);
+                crate::toolbar::set_shown(app, on);
+                Ok(json!(on))
+            }
         }
         "window.toolbarCompact" => opt_bool(p, "on").map(|on| {
             let on = on.unwrap_or(!app.ui.toolbar_compact);

@@ -105,6 +105,13 @@ fn unavailable(tool: &str, reason: &str) -> Value {
     json!({"tool": tool, "location": "unavailable", "toolbar": null, "reason": reason})
 }
 
+/// Show the reason from an unavailable locate reply on the status line.
+pub(crate) fn show_status_reason(app: &mut VectorcraftApp, located: &Value) {
+    if let Some(reason) = located.get("reason").and_then(Value::as_str) {
+        app.status(reason);
+    }
+}
+
 /// Locate `tool` on `target` from the next pass, replacing an earlier locate; the drawer an
 /// earlier one opened closes.
 fn start(app: &mut VectorcraftApp, tool: &'static str, target: Target) {
@@ -187,16 +194,22 @@ pub(crate) fn find(app: &VectorcraftApp, tool: &'static str, shown_first: bool) 
     if crate::panel_docking::tab_hidden(app) {
         return Err("Tab has hidden the toolbars: press Tab to show them");
     }
+    let tools_unavailable = crate::panel_docking::tools_reveal_unavailable(app);
     let tools_shown = crate::toolbar::shown(&app.ui);
-    let main = crate::toolbar::slots(app).into_iter().map(|(_, s)| s).find(|s| s.contains(&tool)).map(|slot| {
-        if slot.len() > 1 && crate::toolbar::is_floating(app, None, slot[0]) {
-            let panel = crate::toolbar::strip_id(&Owner::Tools, slot[0]);
-            Found { target: Target::Tools, location: "strip", shown: None, panel: Some(panel) }
-        } else {
-            let shown = crate::toolbar::shown_tool(app, &slot);
-            Found { target: Target::Tools, location: if shown == tool { "toolbar" } else { "flyout" }, shown: Some(shown), panel: None }
-        }
-    });
+    let main = crate::toolbar::slots(app)
+        .into_iter()
+        .map(|(_, s)| s)
+        .find(|s| s.contains(&tool))
+        .map(|slot| {
+            if slot.len() > 1 && crate::toolbar::is_floating(app, None, slot[0]) {
+                let panel = crate::toolbar::strip_id(&Owner::Tools, slot[0]);
+                Found { target: Target::Tools, location: "strip", shown: None, panel: Some(panel) }
+            } else {
+                let shown = crate::toolbar::shown_tool(app, &slot);
+                Found { target: Target::Tools, location: if shown == tool { "toolbar" } else { "flyout" }, shown: Some(shown), panel: None }
+            }
+        })
+        .filter(|found| tools_unavailable.is_none() || found.panel.is_some());
     if let Some(main) = main.clone().filter(|_| !shown_first || tools_shown) {
         return Ok(main);
     }
@@ -215,5 +228,11 @@ pub(crate) fn find(app: &VectorcraftApp, tool: &'static str, shown_first: bool) 
             let panel = Some(crate::custom_toolbars::panel_id(bar.id));
             Some(Found { target, location: if shown == Some(tool) { "toolbar" } else { "flyout" }, shown, panel })
         });
-    Ok(custom.or(main).unwrap_or(Found { target: Target::AllTools, location: "allTools", shown: None, panel: None }))
+    if let Some(found) = custom.or(main) {
+        Ok(found)
+    } else if let Some(reason) = tools_unavailable {
+        Err(reason)
+    } else {
+        Ok(Found { target: Target::AllTools, location: "allTools", shown: None, panel: None })
+    }
 }

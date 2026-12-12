@@ -257,6 +257,12 @@ pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<R
             let target = crate::custom_toolbars::target(&app.ui, p)?;
             // Toggled: open, or open beside another toolbar, closes or moves it.
             let open = open.unwrap_or(!(app.ui.tools_drawer && app.ui.drawer_toolbar == target));
+            if open
+                && target.is_none()
+                && let Some(reason) = crate::panel_docking::tools_reveal_unavailable(app)
+            {
+                return Err(reason.into());
+            }
             app.ui.tools_drawer = open;
             app.ui.drawer_toolbar = target.filter(|_| open);
             if open {

@@ -81,7 +81,7 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .get("group")
             .and_then(Value::as_str)
             .is_some_and(|g| crate::chrome::CONTROL_BAR_GROUPS.contains(&g) && !app.ui.control_bar_hidden_groups.contains(g)),
-        "window.toolbar" => crate::toolbar::shown(&app.ui),
+        "window.toolbar" => crate::toolbar::shown(&app.ui) && !crate::panel_docking::home_hides_floating_tools(app),
         "window.toolbarAdvanced" => app.ui.toolbar_advanced,
         "window.toolbarCompact" => app.ui.toolbar_compact,
         "window.toolbarColumns" => toolbar_panel(&app.ui, p).is_ok_and(|panel| toolbar_double(&app.ui, &panel)),

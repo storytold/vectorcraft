@@ -111,10 +111,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.ui.trace_hold_source.is_some() && !ui.input(|i| i.pointer.any_down()) {
         app.ui.trace_hold_source = None;
     }
-    // A document that opened, closed or became active since Home was chosen replaces it.
-    if app.ui.home.is_some_and(|k| k != crate::menus::home_key(app)) {
-        app.ui.home = None;
-    }
+    app.clear_stale_home();
     // The Home screen and the empty window show no marks: a closed document's text nodes are not kept.
     if app.session.active().is_none() {
         marks::release_text_marks(app);

@@ -758,10 +758,18 @@ impl VectorcraftApp {
         crate::workspaces::sync_units(self);
     }
 
+    /// A document that opened, closed or became active since Home was chosen replaces it.
+    pub(crate) fn clear_stale_home(&mut self) {
+        if self.ui.home.is_some_and(|key| key != menus::home_key(self)) {
+            self.ui.home = None;
+        }
+    }
+
     /// The canvas panel's body: the document tabs, then the canvas (a pane for each document while
     /// Window › Arrange › Tile is on) and the isolation bar over it. While the current document is
     /// in a floating window, the tab strip's document draws as a pane.
     pub(crate) fn canvas_area(&mut self, ui: &mut egui::Ui) {
+        self.clear_stale_home();
         let opening = !self.opening.pending.is_empty();
         let presenting = self.ui.presenting();
         let large_tabs = self.session.prefs.large_tabs;

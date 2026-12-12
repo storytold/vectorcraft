@@ -127,6 +127,9 @@ wat = { workspace = true }
 # Compresses bad catalogs for the i18n unpacking tests.
 brotli = { version = "9", default-features = false, features = ["std"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+toml = "1"
+
 [build-dependencies]
 serde_json = { workspace = true }
 toml = "1"

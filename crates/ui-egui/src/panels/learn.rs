@@ -66,10 +66,12 @@ pub struct Practice {
 /// Each tab with the name `learn.tab` takes for it.
 const TABS: [(Tab, &str); 2] = [(Tab::ForYou, "forYou"), (Tab::Skills, "skills")];
 
-/// Runs `cmd`; a failure goes to the status line.
+/// Runs `cmd`; a failure or a tool that cannot be located goes to the status line.
 fn run(app: &mut VectorcraftApp, cmd: &str, params: Value) {
-    if let Err(e) = app.run(cmd, params) {
-        app.status(e);
+    match app.run(cmd, params) {
+        Ok(located) if cmd == "learn.locateTool" => locate::show_status_reason(app, &located),
+        Ok(_) => {}
+        Err(e) => app.status(e),
     }
 }
 
@@ -582,3 +584,5 @@ fn next(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_locate;
