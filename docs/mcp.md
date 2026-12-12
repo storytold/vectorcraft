@@ -804,11 +804,21 @@ paint command (and the eyedropper) feeds: up to 30, newest first and each once, 
 `paint.proxies` returns what the proxies show: the fill and stroke, which one is active, and whether the selected
 objects' fills or strokes differ (`fillMixed` / `strokeMixed`, drawn as a "?" proxy).
 
-In the app's Color panel and Color Picker, RGB, HSB, hex and Web Safe RGB values describe the active working RGB
-space. RGB edits preserve the other native channels; HSB uses those same working RGB components. Colors outside
-display sRGB retain their native numeric values. `ui.colorPanel` selects the panel mode. A rejected conversion leaves
-the previous mode selected. `ui.colorPicker` opens the picker through `run_command` with the remote backend.
-Edit › Keyboard Shortcuts lists `ui.colorPicker` as
+In the app's Color panel, RGB, HSB and Web Safe RGB values describe the active document's RGB space: its assigned
+profile when it has one, otherwise the working RGB space of Edit › Color Settings. The Color Picker's RGB values
+also use that space. Both hex fields show and take display sRGB. RGB edits preserve the other native channels;
+HSB in the Color panel uses those same RGB components. Colors outside display sRGB retain their native numeric values.
+Swatch Options and New Swatch show and edit RGB and Web Safe RGB values as components of their opening document's
+RGB space (0 to 255), retaining that color-management context while open. If that context changes, reopen the dialog
+before previewing or saving its draft.
+HSB uses degrees for hue and percentages for saturation and brightness derived from those RGB components. Their Out of Web Color warning checks those components,
+and Web Safe RGB snaps each one to the nearest multiple of 0x33, as `swatch.edit` with `mode: "web"` does. Their visible
+Hex Color field shows and takes the display sRGB of the color. Setting a valid `hex` dialog field applies that
+display-sRGB input once on the next draw, which removes the key.
+Artboard Options also refuses to save a draft after its opening color context changes.
+`ui.colorPanel` selects the panel mode. A rejected conversion leaves
+the previous mode selected, and
+`ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does.
 While the picker is open, it adds no dimming of its own over the canvas of the current window, so the live preview shows the picked color. Another open dialog, such as New Swatch, can still dim the canvas with its own scrim.
 The wheel scrolls and zooms the view, and a middle-button drag or a drag with Space held pans it; other presses on the
@@ -900,11 +910,11 @@ color parameters of the other commands still refuse `#rrggbbaa` and `#rgba`.
 `notation` is `hex` (`#336699`), `hexAlpha` (`#33669980`, and `#336699ff` at 100 % or without `opacity`), `rgb`, `hsl`
 (`hsl(210 50% 40% / 50%)`), `oklch` (`oklch(49.93% 0.0987 250.43 / 50%)`) or `cmyk` (`C=87 M=61 Y=19 K=0` with the
 default color settings). The CSS forms are space-separated and add ` / opacity%` when the opacity, rounded to two decimal places, is under 100 (`99.999` writes no suffix);
-`hex` and `cmyk` leave the opacity out. Every notation but `cmyk` writes the working RGB numbers, the same numbers
-the Color panel's hex field shows, with lowercase hex digits; `oklch` is an error while the working RGB space is not
-sRGB. `hsl()` and `oklch()` give their numbers to two decimal places (chroma to four), and `oklch()` takes up to two
-more where fewer would read back to another color. `cmyk` is the color in the working CMYK space
-through the color settings, written as a new swatch is named; a CMYK color keeps its own values. `color.parse` reads
+`hex` and `cmyk` leave the opacity out. Every notation but `cmyk` writes the active document's RGB components,
+with lowercase hex digits; `oklch` is an error while that RGB space is not sRGB. `hsl()` and `oklch()` give their numbers
+to two decimal places (chroma to four), and `oklch()` takes up to two more where fewer would read back to another color.
+`cmyk` is the color in the active document's CMYK space (its assigned profile, otherwise the working CMYK space),
+written as a new swatch is named; a CMYK color keeps its own values. `color.parse` reads
 every notation but `cmyk` back to the same `#rrggbb`. `opacity` is 0 to 100, and any other value, or another
 `notation`, is an error.
 
@@ -2933,7 +2943,11 @@ end a table cell or make a link, an image or HTML. A reference larger than 1 MiB
 ## Checking scripts written for the reference app
 
 `script.check {path? | data? | dataBase64?, name?, includes?}` reads a script written for the reference app
-(`.jsx`, `.jsxinc`, `.js`, or a compiled `.jsxbin`) and reports what it uses. The check does not run any of the
+(`.jsx`, `.jsxinc`, `.js`, or a compiled `.jsxbin`) and reports what it uses. For `path`, `data`, `dataBase64`,
+`name` and `includes`, `null` is treated as omitted. Any other value of `path`, `data`, `dataBase64` or `name`
+must be a string, and any other value of `includes` must be true or false. A value of the wrong type (such as
+`"includes": "true"` or `"includes": 1`) is an error that names the key, given before any file is read.
+The check does not run any of the
 script, and it does not change the document or the preferences. The reply's `kind` is `script`, `compiled` (a
 `.jsxbin` file, or text that starts with `@JSXBIN@`, which the check doesn't read), `module` (a file with a
 top-level `import` or `export`, such as a React `.jsx` file), `notText` (a NUL byte, or more than one byte in ten a
@@ -5659,12 +5673,17 @@ It returns `{key}`, the key object's id or null, with `guide`, the key guide's i
 
 `select.key {id, anchor: [subpath, anchor]}` makes an anchor point selected with Direct Selection the key anchor, while at least one other point (or a path selected whole) is selected too.
 `select.anchors` with mode `add` or `toggle` and one point makes that point the key anchor when it selects it; a Shift-click on an anchor with Direct Selection runs it, and a plain click still selects that point alone.
-Aligning to the key, `object.align` moves the other selected points to the key anchor's x or y and the key anchor stays put; a pixel-aligned path is then snapped to the pixel grid, as after any other edit.
-`object.distribute {spacing}` and `object.distributeSpacing {spacing}` keep the key anchor in place and put the other points `spacing` apart, outward from it, in their order along the axis.
+Aligning to the key, `object.align` moves the other selected points to the key anchor's x or y and the key anchor stays put; a pixel-aligned path is then snapped to the pixel grid, which can move the key anchor when its segment becomes horizontal or vertical.
+Negative `spacing` is accepted by both Distribute commands. When spacing is used, a negative value reverses the steps from the reference, so points can cross its line or bounds and reverse their order.
+When `to` is omitted or `"key"`, `object.distribute {spacing}` and `object.distributeSpacing {spacing}` keep the key anchor in place and put the other points `spacing` apart from it, using their original order along the axis. Positive spacing steps outward; negative spacing crosses the reference. Pixel snapping can move a key anchor on a segment that becomes horizontal or vertical after either command.
 With `to: "selection"` or `"artboard"`, `object.align`, `object.distribute` and `object.distributeSpacing` do not treat the key anchor as the key: it moves with the other points, as without a key anchor.
 The key anchor goes when it is deselected or deleted, when it is the only point left selected, when `select.key {}` cancels it, and when a key object or key guide replaces it.
 An anchor that is not a selected anchor point (a selected segment's end is not one) is an error, and the key stays as it was.
 The result has `keyAnchor: {id, anchor}` with a key anchor, and `document.inspect` reports it as `keyAnchor`.
+With anchor points selected (Direct Selection) and a key object, `object.align` to the key moves the selected points to the key object's edges or center, and the key object keeps its place and shape.
+`object.distribute {spacing}` and `object.distributeSpacing {spacing}` place the selected points from the key object, stepping outward for positive spacing and across the reference for negative spacing, whatever `to` is. `object.distribute` measures from the chosen edge or center line, so points can remain inside the key object: for a key spanning x=250–350, right-edge distribution with spacing 10 places three points to its left at x=320, 330 and 340. `object.distributeSpacing` measures from the full bounds instead, placing those points at x=220, 230 and 240. With `spacing: -10`, the same three points go to x=380, 370 and 360 for right-edge distribution, or x=280, 270 and 260 for Distribute Spacing.
+When a selected group or compound path contains the key object, aligning to the key and distributing with `spacing` keep that whole group or compound path in place. `object.align` aligns to the key object's own bounds, and the Distribute commands use the chosen line or full bounds of the group or compound path for spacing. For example, with the group starting at x=250 and the key path at x=300, left-edge distribution with spacing 10 places the nearest point to the left at x=240. If what they space from has no bounds, as with an empty group, both Distribute commands with `spacing` return an error and move nothing; without `spacing` they still work.
+Without `spacing` and with `to` left out or `"key"`, the Distribute commands space the points among themselves and leave the key object's points in place, with all the points of a selected group or compound path that contains it. With `to: "selection"` or `"artboard"`, `object.align` and the Distribute commands without `spacing` move a key path's selected points with the others (all its points if the whole path is selected). These are VectorCraft's own rules.
 The canvas draws the key anchor as a larger filled square in a frame, and the Align panel and the Control bar then name the Align To choice Align to Key Anchor.
 The `ui.pointer` and `pointer_gesture` replies list it as `key` beside `selection`.
 The command palette lists `select.key` as Cancel Key Object and runs it without an id.
@@ -8020,6 +8039,7 @@ it, masks that member's solids ([three-d.md](three-d.md#groups)).
 and `bevelHeight` (points, default 4), `bevelRepeat` (1..32), `bevelSpace` (0..90%), `bevelInside`,
 `bevelBothSides`; `bevel` `custom` with `bevelName` and `bevelProfile` is a custom bevel (below). `threeD.inflate`: `depth` (points, default 0), `twist` (degrees, 0..360, 0), `taper` (1..100%, 100), `cap` (true
 solid, false open behind), `volume` (0..100%, default 50), `bothSides`.
+In both Extrude dialogs, setting `bevel` to a shape ID other than `none` through `ui.dialog.set` enables its size controls, including from another tab. Setting it to `"none"` or `null` disables them; `null` restores the default None.
 All three take `rotationX/Y/Z` (degrees, -180..180, default the Off-Axis Front position -21.88/-23.4/9.06),
 `perspectiveAngle` and the lighting parameters as Revolve. See [three-d.md](three-d.md) for the Position presets,
 the scope and what differs from the public documentation.
@@ -11134,7 +11154,7 @@ With `to: "selection"` or `"key"`, or without `to`, `object.distribute` and `obj
 keep the first and last objects where they are, and `object.distribute` without `spacing` moves nothing with fewer than
 three objects. With `spacing` and a key object, `object.distribute` and `object.distributeSpacing` do not use `to`;
 with a key guide, `to` decides whether the guide is the key. With anchor points selected (Direct Selection), both commands space the points
-among themselves and do not use `artboard`; with `to: "selection"` or `"artboard"`, the key anchor is not the key, and
+among themselves, or from a key with `spacing`, and do not use `artboard`; with `to: "selection"` or `"artboard"`, the key anchor is not the key, and
 all the points are spaced as without one.
 
 `object.distribute {spacing}` (the Distribute Objects buttons while the selection has a key object, `select.key`) keeps
@@ -11142,7 +11162,7 @@ the key object where it is, with the compound path or selected group that contai
 (left edges, centers or right edges; top edges, centers or bottom edges) `spacing` points apart, outward from the key
 object's line, in their order on that line. With `spacing: 0`, every object ends on the key object's line. Two objects
 are enough. Without a key object, key guide or key anchor, `object.distribute` does not use `spacing`; with anchor
-points selected, it uses `spacing` only with a key anchor (`select.key {id, anchor}`). A `spacing` that is not a number is an error.
+points selected, it uses `spacing` only with a key object or a key anchor (`select.key {id, anchor}`). A `spacing` that is not a number is an error.
 
 `object.distribute` and `object.distributeSpacing` space the selected ruler guides across the axis (vertical guides
 for the horizontal options, horizontal guides for the vertical ones) with the selected objects, as items with no size
