@@ -5,7 +5,7 @@
 //! onto the clicked object (`reverse`); Shift+Alt-click: add the clicked object's appearance to the
 //! selection's (`append`). Shift-click: sample only the colour under the cursor into the active
 //! fill/stroke (`paint.sampleColor`; in a CMYK document an RGB color is stored as CMYK): a
-//! gradient's color at that point (in a CMYK document, its stops' inks mixed as the canvas draws
+//! gradient's color at that point (in a CMYK document, its expanded stops' inks mixed as the canvas draws
 //! them), a pattern's tile art there (after the pattern's transform), a
 //! gradient mesh's interpolated patch color, or the art a blend or an envelope draws there (a
 //! blend's steps, an envelope's distorted contents). Clicking an image samples its pixels
@@ -93,7 +93,7 @@ fn picked_meshes(cx: &ToolContext, points: &[(NodeId, usize)]) -> Vec<NodeId> {
 
 /// The colour of `paint` at `p` (gradients are sampled along their vector, radial ones honouring
 /// their aspect ratio). With `inks`, the color settings of a CMYK document, a gradient gives the
-/// colour its ink planes draw there: its stops separated into CMYK inks through `inks` and mixed
+/// colour its ink planes draw there: its expanded stops separated into CMYK inks through `inks` and mixed
 /// linearly as inks ([`vectorcraft_color::Gradient::in_inks`]): a CMYK color, or a gray one between
 /// gray stops. Without, its stops are mixed as display colors.
 pub fn paint_color_at(paint: &Paint, bounds: Option<craft_geom::Rect>, p: Point, inks: Option<&Cms>) -> Option<Color> {
@@ -2124,6 +2124,41 @@ mod tests {
         let c = paint_color_at(&paint, None, Point::new(0.0, 50.0), Some(&inks)).unwrap_or_else(|| panic!("a color"));
         let half: [f32; 4] = std::array::from_fn(|i| ([1.0, 0.0, 0.0, 0.0][i] + blue[i]) / 2.0);
         assert!(c.model() == cms::Model::Cmyk && same_inks(c.to_cmyk(), half), "{c:?} vs {half:?}");
+    }
+
+    /// Generated midpoint colors separate before the sampler mixes adjacent ink stops, just as
+    /// the canvas expands the gradient before painting its ink planes.
+    #[test]
+    fn moved_midpoint_samples_match_expanded_ink_stops() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
+        let inks = cms::Cms::new(&cms::ColorSettings { cmyk: cms::DEVICE_CMYK.into(), ..Default::default() }).unwrap();
+        for (a, b) in [
+            (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.2)),
+            (Color::gray(0.1), Color::gray(0.9)),
+            (Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::rgb(1.0, 0.0, 0.0)),
+        ] {
+            let mut gradient = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, a), GradientStop::new(1.0, b)]);
+            gradient.stops[0].midpoint = 0.25;
+            let stops = gradient.expanded_stops();
+            let mut g = GradientPaint::new(gradient);
+            g.geom = Some(GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None });
+            let paint = Paint::Gradient(Box::new(g));
+            for t in [0.125, 0.25, 0.625] {
+                let pair = stops.windows(2).find(|w| t >= w[0].0 && t <= w[1].0).unwrap();
+                let fraction = (t - pair[0].0) / (pair[1].0 - pair[0].0);
+                let left = inks.to_cmyk(&pair[0].1, inks.settings().intent);
+                let right = inks.to_cmyk(&pair[1].1, inks.settings().intent);
+                let want = std::array::from_fn(|i| left[i] + (right[i] - left[i]) * fraction);
+                let got = paint_color_at(&paint, None, Point::new(f64::from(t) * 100.0, 0.0), Some(&inks)).unwrap();
+                assert!(same_inks(got.to_cmyk(), want), "{a:?} to {b:?} at {t}: {got:?} vs {want:?}");
+                let Paint::Gradient(g) = &paint else { panic!("a gradient paint") };
+                let rgb = paint_color_at(&paint, None, Point::new(f64::from(t) * 100.0, 0.0), None).unwrap();
+                assert_eq!(rgb, g.gradient.sample(t).0, "RGB documents retain their display mix");
+            }
+            let Paint::Gradient(mut g) = paint else { panic!("a gradient paint") };
+            g.geom = None;
+            assert!(paint_color_at(&Paint::Gradient(g), None, Point::ZERO, Some(&inks)).is_none(), "no geometry or bounds gives no sample");
+        }
     }
 
     /// An unstroked rectangle of `d` filled with `color`.
