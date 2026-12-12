@@ -133,6 +133,10 @@ zbus = "=5.19.0"
 # offer through it, and Paste reads SVG and PDF (src/clipboard/data_control.rs). MIT OR Apache-2.0,
 # already in the build through arboard.
 wl-clipboard-rs = "0.9"
+# Paste asks the X11 clipboard's owner which types it offers when arboard's read finds none
+# (src/clipboard/x11.rs), on the BSDs as on Linux. Already in the build through arboard.
+x11rb = { version = "0.13", default-features = false }
+rustix = { workspace = true, features = ["std", "event"] }
 
 [build-dependencies]
 # Icon + VERSIONINFO for vectorcraft.exe; build.rs only uses it when targeting Windows.
