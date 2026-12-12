@@ -216,7 +216,8 @@ impl WidthTool {
     /// The hovered stroke while the tool still edits it: a brush applied since the last pointer
     /// move takes away its handles and its edit cursor.
     fn live_hover(&self, cx: &ToolContext) -> Option<Spot> {
-        self.hover.filter(|s| !self.keeps_size(cx, s.owner))
+        let editable = cx.editable_in_isolation();
+        self.hover.filter(|s| editable(s.id) && editable(s.owner) && !self.keeps_size(cx, s.owner))
     }
 
     /// The stroked path nearest to `p` within reach (stroke half-width + a few pixels), in isolation
@@ -231,6 +232,9 @@ impl WidthTool {
             let n = cx.doc.node(id)?;
             let NodeKind::Path { path, guide: false, .. } = &n.kind else { return None };
             let owner = stroke_owner(cx.doc, id);
+            if !editable(owner) {
+                return None;
+            }
             let st = stroke_of(cx.doc, owner)?;
             let widest = st.profile.as_ref().map_or(1.0, |pr| pr.points.iter().map(|q| q.1.max(q.2)).fold(1.0, f64::max));
             let reach = widest * st.width / 2.0 + cx.tol(4.0);
@@ -767,6 +771,21 @@ mod tests {
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, 150.0, 201.0));
         assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::WidthAdd);
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 201.0)), vec![Action::Begin("Width Point".into())]);
+    }
+
+    #[test]
+    fn width_hover_rechecks_isolation_without_pointer_motion() {
+        let (d, id) = doc_line();
+        let (s, p) = (Selection::default(), paint());
+        let mut c = cx(&d, &s, &p);
+        let mut t = WidthTool::default();
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, 150.0, 201.0));
+        assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::WidthAdd);
+        c.isolation = Some(NodeId(u64::MAX));
+        assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::Width);
+        assert!(t.overlays(&c).is_empty());
+        c.isolation = Some(id);
+        assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::WidthAdd);
     }
 
     /// A brush applied to the hovered stroke, with the pointer still, takes away its handles and its

@@ -19,7 +19,7 @@ Smart Guides and Snap to Point do not snap to the original shapes. The reference
 
 Object › Shaper › Release restores the original paths. Expand keeps the visible result as ordinary paths. Each scribble and source edit records one undo step. Sources in a composition must share a parent layer/group; Shaper limits a composition to 64 source paths and 4,096 segments.
 
-In isolation mode, a scribble takes only art in the isolated object, and a Shaper click picks only a Shaper Group there. A scribble over art in an isolated layer or group leaves that layer or group isolated.
+In ordinary isolation mode, a scribble takes only art in the isolated object, and a Shaper click picks only a Shaper Group there. A scribble over art in an isolated layer or plain group leaves that layer or group isolated. In Construction mode, clicks select originals. A scribble in Construction mode, or with an original source isolated, replaces the enclosing Shaper Group and leaves isolation. Scribbling an isolated compound member is refused; isolate the whole compound first.
 
 While an opacity mask or a pattern is edited, its editing layer stays isolated and the arrow widget does not show. A double-click with Shaper on a Shaper Group in the mask or pattern art selects the original shape under the pointer without isolating the group's original shapes, the Selection tool moves that selected shape, and a scribble, Release and Expand leave the editing layer isolated.
 

@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Shaper",
             [],
             None,
-            "{points: [[x,y]…], ids?: [id…] (default: nearby art, in isolation mode in the isolated object), tolerance?: pt (4)} interior scribbles remove fills; scribbles through several regions merge with the origin fill; ending outside removes fills and boundary strokes; outside scribbles erase stroke pieces. Originals remain editable → {id, regions, strokes}",
+            "{points: [[x,y]…], ids?: [id…] (default: nearby art, in isolation mode in the isolated object), tolerance?: pt (4)} interior scribbles remove fills; scribbles through several regions merge with the origin fill; ending outside removes fills and boundary strokes; outside scribbles erase stroke pieces. Originals remain editable; in Construction mode or with an original source isolated, the enclosing Shaper Group is replaced and isolation ends; isolated compound members are refused, isolate the whole compound first → {id, regions, strokes}",
             has_doc,
             scribble
         ),
@@ -537,11 +537,17 @@ fn constructed(st: &crate::DocState) -> Option<NodeId> {
     st.doc.parent_of(isolated).filter(|g| st.doc.node(*g).and_then(source_group).is_some_and(|s| s.id == isolated))
 }
 
+/// The owning Shaper Group of an original source path.
+fn source_owner(doc: &Document, id: NodeId) -> Option<NodeId> {
+    let source = doc.parent_of(id)?;
+    doc.parent_of(source).filter(|g| doc.node(*g).and_then(source_group).is_some_and(|s| s.id == source))
+}
+
 /// The objects a scribble may take: everything the Selection tool reaches, or in isolation mode the
 /// objects in the isolated layer or plain group, else the isolated object itself (a Shaper Group in
-/// Construction mode).
+/// Construction mode or with an original source isolated).
 fn scribble_art(st: &crate::DocState) -> Vec<NodeId> {
-    if let Some(group) = constructed(st) {
+    if let Some(group) = constructed(st).or_else(|| source_owner(&st.doc, st.isolation?)) {
         return vec![group];
     }
     match st.isolation {
@@ -598,6 +604,12 @@ fn candidates(s: &Session, p: &Value, points: &[Point], tolerance: f64) -> Resul
     let parent = ids.first().and_then(|id| st.doc.position(*id)).map(|p| p.0);
     if ids.iter().any(|id| st.doc.position(*id).map(|p| p.0) != parent) {
         return Err(bad("shaper.scribble", "overlapping Shaper paths must be in the same layer or group"));
+    }
+    if ids.iter().any(|id| st.doc.parent_of(*id).and_then(|p| st.doc.node(p)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. }))) {
+        return Err(bad("shaper.scribble", "isolate the whole compound path before scribbling"));
+    }
+    if ids.iter().any(|id| source_owner(&st.doc, *id).is_some()) {
+        return Err(bad("shaper.scribble", "scribble the enclosing Shaper Group instead of its source paths"));
     }
     Ok(ids)
 }
@@ -820,7 +832,7 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let isolation = source.then(|| source_group(node).map(|n| n.id)).flatten().filter(|_| editing_layer(&st.doc).is_none());
     s.select(|_, sel| sel.set([target]))?;
     if let Some(id) = isolation {
-        s.doc_mut()?.isolation = Some(id);
+        s.doc_mut()?.choose_isolation(Some(id));
     }
     Ok(json!({"id": target.0}))
 }
@@ -832,8 +844,7 @@ fn editing_layer(d: &Document) -> Option<NodeId> {
 /// Leave isolation mode, Construction mode included. While an opacity mask or a pattern is edited,
 /// its editing layer stays isolated.
 fn end_isolation(s: &mut Session) -> Result<()> {
-    let st = s.doc_mut()?;
-    st.isolation = editing_layer(&st.doc);
+    s.doc_mut()?.end_edit_isolation();
     Ok(())
 }
 fn target(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {

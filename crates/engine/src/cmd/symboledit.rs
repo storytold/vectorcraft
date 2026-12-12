@@ -268,7 +268,7 @@ pub(crate) struct Return {
 /// Isolate the editing layer `layer` and draw into it.
 fn show_editing(s: &mut Session, layer: NodeId) -> Result<()> {
     let st = s.doc_mut()?;
-    st.isolation = Some(layer);
+    st.choose_isolation(Some(layer));
     st.active_layer = Some(layer);
     st.revision += 1;
     Ok(())
@@ -280,6 +280,7 @@ pub(crate) fn leave_editing(s: &mut Session, se: &SymbolEdit) -> Result<()> {
     let st = s.doc_mut()?;
     st.symbol_edit_return = Return::default();
     go_back(st, se);
+    st.choose_isolation(st.isolation);
     st.revision += 1;
     Ok(())
 }

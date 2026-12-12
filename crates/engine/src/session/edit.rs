@@ -708,6 +708,7 @@ impl Session {
             layer_rows: st.layer_rows.clone(),
             variables_highlight: st.variables_highlight.clone(),
             isolation: st.isolation,
+            isolation_changes: st.isolation_changes,
             perspective_again: None,
             plane_placed: false,
             copies: None,
@@ -749,6 +750,7 @@ impl Session {
             let freed_ids = undone.peek_next_id() > it.doc.peek_next_id();
             let discarded = !Arc::ptr_eq(&undone, &it.doc);
             let isolation = it.isolation;
+            let isolation_changes = it.isolation_changes;
             // A batch, or a preview that changed the new-art paints (a pattern rename), started from
             // the paints the interaction began with.
             it.used_defaults_only |= cmd::asks_defaults_only(params);
@@ -777,9 +779,9 @@ impl Session {
             // Guides locked and slices locked or hidden during the interaction stay deselected,
             // even when the preview fails.
             deselect_hidden(&menu, &st.doc, &mut st.selection);
-            // The previous preview's end of isolation mode, when it removed the isolated object, is
-            // undone with it.
-            st.restore_isolation(isolation, &undone);
+            // Restore scope with the previous preview, including an edit-driven exit whose root
+            // survived as a cut piece or a Shaper source.
+            st.restore_isolation(isolation, &undone, isolation_changes);
             cmd::globaledit::follow_history(st);
             (paint, restore_paint, inherited, last_preview_paint, st.uid, freed_ids, discarded)
         };

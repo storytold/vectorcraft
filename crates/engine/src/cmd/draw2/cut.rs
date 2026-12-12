@@ -274,25 +274,13 @@ pub(super) fn knife(s: &mut Session, p: &Value) -> Result<Value> {
         if !pd.is_closed() {
             continue;
         }
+        let strip = scoped_cutter(&st.doc, id, &strip);
         let pieces = components(&po::boolean(&pd, rule, &strip, FillRule::NonZero, BoolOp::Difference));
         if pieces.len() >= 2 {
             plan.push((id, pieces));
         }
     }
-    if plan.is_empty() {
-        return Ok(json!({ "ids": [] }));
-    }
-    let ids = s.edit("Knife", |d, sel| {
-        let mut all = vec![];
-        let mut cut = Beside::replacing(d, &plan.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-        for (id, pieces) in plan {
-            all.extend(replace_cut_pieces(d, &mut cut, id, pieces)?);
-        }
-        cut.finish(d)?;
-        sel.set(all.iter().copied());
-        Ok(all)
-    })?;
-    Ok(ids_json(&ids))
+    apply_plan(s, "Knife", plan)
 }
 
 pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
@@ -365,6 +353,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(st, target_area, true)? {
         if erase_as_area(&st.doc, id, &pd) {
+            let region = scoped_cutter(&st.doc, id, &region);
             let pd = eraser_fill_operand(pd);
             if po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
                 continue;
@@ -417,13 +406,19 @@ fn fit_eraser_spine(pts: &[Point], fidelity: f64, squash: craft_geom::Affine) ->
 
 /// Whether the target is erased as filled area rather than as an open outline.
 fn erase_as_area(doc: &Document, id: NodeId, pd: &PathData) -> bool {
-    // An unaggregated compound member keeps the outline route: its own appearance does not
-    // paint it. Eligible fill-only compounds were collected as one parent target above.
-    let compound_member =
-        doc.parent_of(id).and_then(|parent| doc.node(parent)).is_some_and(|parent| matches!(parent.kind, NodeKind::Compound { .. }));
-    let filled_open =
-        !compound_member && !has_painted_ancestor_stroke(doc, id) && doc.node(id).is_some_and(|node| has_fill(node) && !has_painted_stroke(node));
+    let owner =
+        doc.parent_of(id).and_then(|parent| doc.node(parent)).filter(|n| matches!(n.kind, NodeKind::Compound { .. })).or_else(|| doc.node(id));
+    let filled_open = !has_painted_ancestor_stroke(doc, id) && owner.is_some_and(|n| has_fill(n) && !has_painted_stroke(n));
     pd.is_closed() || filled_open
+}
+
+/// A scoped compound member must only lose area that the whole compound paints. In particular,
+/// removing area inside an even-odd hole would otherwise turn that hole back into filled art.
+fn scoped_cutter(doc: &Document, id: NodeId, cutter: &PathData) -> PathData {
+    let parent = doc.parent_of(id).and_then(|p| doc.node(p));
+    let Some(NodeKind::Compound { children, rule }) = parent.map(|p| &p.kind) else { return cutter.clone() };
+    let whole = PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| eraser_fill_operand(p.clone()).subpaths).collect());
+    po::boolean(&whole, *rule, cutter, FillRule::NonZero, BoolOp::Intersect)
 }
 
 /// Close only Eraser's temporary fill operand, preserving an open path's straight closing edge.
@@ -484,6 +479,7 @@ fn erase_rect(s: &mut Session, r: Rect) -> Result<Value> {
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(st, r, true)? {
         if erase_as_area(&st.doc, id, &pd) {
+            let region = scoped_cutter(&st.doc, id, &region);
             let pd = eraser_fill_operand(pd);
             if po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
                 continue;
@@ -585,6 +581,7 @@ fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: [(Vari
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(st, poly_bounds(&pts, reach), true)? {
         if erase_as_area(&st.doc, id, &pd) {
+            let region = scoped_cutter(&st.doc, id, &region);
             let pd = eraser_fill_operand(pd);
             if po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
                 continue;
@@ -601,6 +598,9 @@ fn apply_plan(s: &mut Session, label: &str, plan: Vec<(NodeId, Vec<PathData>)>) 
     if plan.is_empty() {
         return Ok(json!({ "ids": [] }));
     }
+    // Only replacing the isolated root can create siblings outside it. Rebuilding nested live
+    // artwork may retire returned ids while its enclosing isolated container remains valid.
+    let cuts_isolated_root = s.doc()?.isolation.is_some_and(|root| plan.iter().any(|(id, _)| *id == root));
     let ids = s.edit(label, |d, sel| {
         // Measure every original painting owner before any geometry or appearance changes.
         // This includes a Compound above a Path Eraser target and containers above live art.
@@ -629,6 +629,10 @@ fn apply_plan(s: &mut Session, label: &str, plan: Vec<(NodeId, Vec<PathData>)>) 
         sel.set(all.iter().copied());
         Ok(all)
     })?;
+    let st = s.doc()?;
+    if cuts_isolated_root && ids.iter().any(|id| !vectorcraft_tools::in_isolation(&st.doc, st.isolation, *id)) {
+        s.doc_mut()?.end_edit_isolation();
+    }
     Ok(ids_json(&ids))
 }
 

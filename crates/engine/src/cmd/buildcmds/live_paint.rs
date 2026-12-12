@@ -804,6 +804,7 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
     // The faces the click or drag paints in Live Paint group `gid`: the visible face at the point,
     // the faces its scope adds, and every visible face the drag crosses; → (the face at the point,
     // the faces).
+    let isolation = s.doc()?.isolation;
     let targets_in = |d: &Document, gid: NodeId| -> Result<(NodeId, std::collections::BTreeSet<NodeId>)> {
         let fid = d
             .node(gid)
@@ -871,11 +872,12 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (g, face, count) = match live {
         Some(gid) => {
-            let (fid, targets) = targets_in(&s.doc()?.doc, gid)?;
+            let (fid, mut targets) = targets_in(&s.doc()?.doc, gid)?;
+            let d = &s.doc()?.doc;
+            targets.retain(|id| vectorcraft_tools::in_isolation(d, isolation, *id));
             let count = targets.len();
             // Faces that already have only the fill the bucket would leave ([`bucket_keeps`]) stay as
             // they are: when every face does, nothing changes and no undo step is recorded.
-            let d = &s.doc()?.doc;
             let unpainted: Vec<NodeId> =
                 targets.into_iter().filter(|t| d.node(*t).is_none_or(|f| !bucket_keeps(&f.appearance, true, &paint, 0.0))).collect();
             if unpainted.is_empty() {
@@ -926,6 +928,7 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
                 .collect::<Result<_>>()?
         }
     };
+    let isolation = s.doc()?.isolation;
     let (eid, count, changed) = {
         let d = &s.doc()?.doc;
         let n = d.node(g).filter(|n| is_live_paint(n)).ok_or_else(|| bad(C, format!("{g} is not a Live Paint group")))?;
@@ -938,7 +941,7 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
         let start = b::visible_edge_near(n, pt, tol).ok_or_else(|| EngineError::Other("no Live Paint edge near that point".into()))?;
         let eid = start.id;
         let like = like.unwrap_or_else(|| b::lp_stroke_paint(start));
-        let targets = match scope {
+        let mut targets: Vec<NodeId> = match scope {
             // A drag also reaches every edge of the group that is not hidden and that its path
             // crosses or touches.
             LpScope::One => std::iter::once(eid)
@@ -956,6 +959,7 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
                 .chain(b::edges(n).into_iter().filter(|e| e.visible && e.id != eid && b::lp_stroke_paint(e) == like).map(|e| e.id))
                 .collect(),
         };
+        targets.retain(|id| vectorcraft_tools::in_isolation(d, isolation, *id));
         let count = targets.len();
         // An edge that already has only the stroke the bucket would leave ([`bucket_keeps`]) stays
         // as it is; when every edge does, nothing changes and no undo step is recorded.
