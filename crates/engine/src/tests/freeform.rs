@@ -726,10 +726,11 @@ fn freeform_commands_refuse_a_number_or_boolean_given_as_text() {
         not_a_number("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": "0.25"}), "t"),
         not_a_switch("paint.freeform.addPoint", json!({"at": [150, 150], "stroke": "false"}), "stroke"),
         not_a_switch("paint.freeform.get", json!({"stroke": [false]}), "stroke"),
+        not_a_number("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": null}), "t"),
     ];
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    run(&mut s, "paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": null}));
+    run(&mut s, "paint.freeform.splitLine", json!({"line": 0, "segment": 0}));
     let g = run(&mut s, "paint.freeform.get", json!({"stroke": false}));
     assert_eq!(g["lines"][0].as_array().map(Vec::len), Some(3));
     assert_eq!(points(&s, id).lines[0].len(), 3);
