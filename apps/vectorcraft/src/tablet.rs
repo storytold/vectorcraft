@@ -33,7 +33,7 @@
 //! the feed marked as the eraser end, and the canvas switches to the Eraser tool
 //! ([`vectorcraft_ui_egui::stylus`]).
 //!
-//! The reader starts only for a window on X11. On native Wayland, `DISPLAY` names an XWayland
+//! The XInput2 reader starts only for a window on X11. On native Wayland, `DISPLAY` names an XWayland
 //! that receives none of the window's input, so a native Wayland window gets the framework's
 //! tablet v2 reader instead (`start_wayland`): it reads the pen's pressure, tilt, barrel
 //! rotation, airbrush wheel and eraser end, and its moves and presses, on the window's own
@@ -323,25 +323,101 @@ pub(crate) fn reader_for(window: Option<RawWindowHandle>) -> Reader {
     }
 }
 
-/// Whether a native Wayland window starts the tablet v2 reader: a pen is attached as the app starts
-/// (`pen`, [`crate::xwayland::pen_attached`]) and the compositor offers the protocol (`offers`,
-/// asked only when a pen is attached). Otherwise the pen, if any, reaches the window only where the
-/// compositor turns it into pointer input, and the app's other windows stay windows of their own.
-/// An error listing the devices and a compositor without the protocol are logged.
-pub(crate) fn wayland_reader_wanted(pen: impl FnOnce() -> crate::xwayland::PenProbe, offers: impl FnOnce() -> bool) -> bool {
+/// Whether a native Wayland window should try its tablet v2 reader: a pen is attached as the app
+/// starts. The reader checks the protocol on the window's connection and logs startup errors.
+/// A display-environment probe cannot decide this for a window opened through `WAYLAND_SOCKET`.
+pub(crate) fn wayland_reader_wanted(pen: impl FnOnce() -> crate::xwayland::PenProbe) -> bool {
     match pen() {
-        Ok(Some(_)) => {
-            let offered = offers();
-            if !offered {
-                log::info!("tablet: the compositor offers no tablet protocol (zwp_tablet_manager_v2), so the pen is not read");
-            }
-            offered
-        }
-        Ok(None) => false,
+        Ok(pen) => pen.is_some(),
         Err(e) => {
             log::warn!("tablet: can't look for a pen ({e}): the pen is not read through the compositor's tablet protocol");
             false
         }
+    }
+}
+
+/// The runtime pairs a pass's pen readings across all its pointer moves. Native Wayland's
+/// existing pointer events are a mouse's, so let those pass unchanged and drain the tablet on
+/// an idle frame instead. Its bounded action queue keeps moves with their readings meanwhile.
+/// A held mouse button also owns idle frames, so a pen hover cannot extend a mouse stroke.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Default)]
+struct WaylandInput {
+    mouse_buttons: Vec<egui::PointerButton>,
+    /// Buttons delivered by the tablet, and where its last event placed the pointer.
+    pen_buttons: Vec<egui::PointerButton>,
+    pen_position: egui::Pos2,
+    modifiers: egui::Modifiers,
+    /// The runtime holds events after each press for a later frame (one press per frame).
+    mouse_passes: usize,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl WaylandInput {
+    /// Returns whether an idle frame should be requested to read the deferred tablet actions.
+    fn read(&mut self, raw: &mut egui::RawInput, pen: &PenSource, read: impl FnOnce(&mut egui::RawInput)) -> bool {
+        if raw.viewport_id != egui::ViewportId::ROOT {
+            return false;
+        }
+        let settling = self.mouse_passes > 0;
+        self.mouse_passes = self.mouse_passes.saturating_sub(1);
+        let mut mouse = false;
+        for event in &raw.events {
+            match *event {
+                egui::Event::PointerButton { button, pressed, modifiers, .. } => {
+                    self.modifiers = modifiers;
+                    mouse = true;
+                    self.mouse_buttons.retain(|held| *held != button);
+                    if pressed {
+                        self.mouse_passes = self.mouse_passes.saturating_add(1);
+                        self.mouse_buttons.push(button);
+                    }
+                }
+                egui::Event::PointerMoved(_) | egui::Event::PointerGone => mouse = true,
+                egui::Event::ModifiersChanged(modifiers) => self.modifiers = modifiers,
+                egui::Event::WindowFocused(false) => {
+                    self.mouse_buttons.clear();
+                    self.modifiers = egui::Modifiers::NONE;
+                }
+                _ => {}
+            }
+        }
+        if !raw.focused {
+            self.mouse_buttons.clear();
+            self.modifiers = egui::Modifiers::NONE;
+        }
+        if mouse || settling || !self.mouse_buttons.is_empty() {
+            // Clearing the sample alone leaves the runtime's contact held. Release it before
+            // mouse input, at the pen's last position, even while its physical lift is queued.
+            let releases = self.pen_buttons.drain(..).map(|button| egui::Event::PointerButton {
+                pos: self.pen_position,
+                button,
+                pressed: false,
+                modifiers: self.modifiers,
+            });
+            raw.events.splice(0..0, releases);
+            pen.set(None);
+            // A held button waits for its release, without a continuous repaint loop.
+            return self.mouse_buttons.is_empty();
+        }
+        let before = raw.events.len();
+        read(raw);
+        for event in &raw.events[before..] {
+            match *event {
+                egui::Event::PointerMoved(pos) => self.pen_position = pos,
+                egui::Event::PointerButton { pos, button, pressed, modifiers } => {
+                    self.modifiers = modifiers;
+                    self.pen_position = pos;
+                    self.pen_buttons.retain(|held| *held != button);
+                    if pressed {
+                        self.pen_buttons.push(button);
+                    }
+                }
+                egui::Event::PointerGone => self.pen_buttons.clear(),
+                _ => {}
+            }
+        }
+        false
     }
 }
 
@@ -351,15 +427,21 @@ pub(crate) fn wayland_reader_wanted(pen: impl FnOnce() -> crate::xwayland::PenPr
 pub(crate) struct WaylandPen {
     #[cfg(target_os = "linux")]
     tablet: craft::tablet::egui::Tablet,
+    #[cfg(target_os = "linux")]
+    input: WaylandInput,
+    #[cfg(target_os = "linux")]
+    pen: PenSource,
 }
 
 impl WaylandPen {
-    /// Adds the pen's moves and presses since the last frame to `raw`, each move's reading written
-    /// into the pen source before it. `eframe::App::raw_input_hook` calls it before the frame reads
-    /// its input.
+    /// Adds queued pen moves and presses when the mouse no longer owns the pointer, each move's
+    /// reading written into the pen source before it. `eframe::App::raw_input_hook` calls it
+    /// before the frame reads its input.
     pub(crate) fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         #[cfg(target_os = "linux")]
-        self.tablet.raw_input_hook(ctx, raw);
+        if self.input.read(raw, &self.pen, |raw| self.tablet.raw_input_hook(ctx, raw)) {
+            ctx.request_repaint();
+        }
         #[cfg(not(target_os = "linux"))]
         let _ = (ctx, raw);
     }
@@ -392,8 +474,9 @@ impl WaylandPenStart {
         {
             ctx.set_embed_viewports(true);
             // The canvas reads the pressure from the pen source, not from the frame.
-            let options = craft::tablet::egui::Options::new("vectorcraft").frame_force(false).sink(vectorcraft_ui_egui::stylus::pen_feed(self.pen));
-            WaylandPen { tablet: craft::tablet::egui::Tablet::start(ctx, Some(self.window), options) }
+            let options =
+                craft::tablet::egui::Options::new("vectorcraft").frame_force(false).sink(vectorcraft_ui_egui::stylus::pen_feed(self.pen.clone()));
+            WaylandPen { tablet: craft::tablet::egui::Tablet::start(ctx, Some(self.window), options), input: WaylandInput::default(), pen: self.pen }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -811,8 +894,8 @@ mod tests {
     /// An X11 window (XWayland included) gets the XInput2 reader and a native Wayland window gets
     /// the tablet v2 reader: the window opened through XWayland (Linux Display Server's X11 choice,
     /// or a pen attached) is an X11 window, and the one that stays on Wayland (no X display,
-    /// `VECTORCRAFT_NATIVE_WAYLAND`) is a Wayland window. No window, or another window system, gets
-    /// none.
+    /// `VECTORCRAFT_NATIVE_WAYLAND` without the X11 preference) is a Wayland window. No window,
+    /// or another window system, gets none.
     #[test]
     fn each_window_system_gets_its_own_pen_reader() {
         use std::num::NonZeroU32;
@@ -827,15 +910,247 @@ mod tests {
         assert_eq!(reader_for(None), Reader::None);
     }
 
-    /// The tablet v2 reader starts on native Wayland only with a pen attached and a compositor that
-    /// offers the protocol; the compositor is not asked when no pen is attached.
+    /// An attached pen requests the reader regardless of display environment; the shared reader
+    /// checks the actual window connection. No device or a failed device probe requests none.
     #[test]
-    fn the_wayland_reader_starts_only_for_an_attached_pen_and_a_tablet_compositor() {
-        let pen = || Ok(Some("Wacom Intuos Pro M Pen".to_string()));
-        assert!(wayland_reader_wanted(pen, || true));
-        assert!(!wayland_reader_wanted(pen, || false), "the compositor offers no tablet protocol");
-        let not_asked = || -> bool { panic!("the compositor is asked only for an attached pen") };
-        assert!(!wayland_reader_wanted(|| Ok(None), not_asked), "no pen attached");
-        assert!(!wayland_reader_wanted(|| Err("/proc/bus/input/devices: denied".to_string()), not_asked), "the devices can't be listed");
+    fn the_wayland_reader_tries_the_windows_connection_for_an_attached_pen() {
+        assert!(wayland_reader_wanted(|| Ok(Some("Test pen".to_owned()))));
+        assert!(!wayland_reader_wanted(|| Ok(None)), "no pen attached");
+        assert!(!wayland_reader_wanted(|| Err("devices: denied".to_owned())), "the devices cannot be listed");
+    }
+
+    /// Mixed mouse/pen input uses separate runtime passes: no mouse move is removed and no
+    /// mouse move consumes an interpolated pen reading. A pending tablet drain stands in for
+    /// the reader's action queue, with its sink called only when those actions are drained.
+    #[test]
+    fn wayland_input_preserves_mouse_motion_and_pairs_pen_readings_on_the_next_frame() {
+        use craft::behavior::PointerEvent;
+        use craft::ui::runtime::pointer::with_pass_pointer;
+        let pen = PenSource::default();
+        let mut input = WaylandInput::default();
+        let mut frames = craft::ui::testing::Frames::uninstalled();
+        craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+        let mouse = egui::Event::PointerMoved(egui::pos2(1.0, 2.0));
+        let modifiers = egui::Event::ModifiersChanged(egui::Modifiers::SHIFT);
+        let pen_moves = [egui::Event::PointerMoved(egui::pos2(3.0, 4.0)), egui::Event::PointerMoved(egui::pos2(5.0, 6.0))];
+        // A stale pen pose must not give the mouse pressure or switch to its eraser end.
+        pen.set(Some(PointerSample::new(0.0)));
+        frames.frame(vec![pen_moves[0].clone()], |_| {});
+        let mut pending = Some(pen_moves.clone());
+        let mut drain = |raw: &mut egui::RawInput| {
+            if let Some(events) = pending.take() {
+                pen.set(Some(PointerSample::new(0.2)));
+                pen.set(Some(PointerSample::new(0.9)));
+                raw.events.extend(events);
+            }
+        };
+        let mut raw = egui::RawInput { events: vec![mouse.clone(), modifiers.clone(), mouse.clone()], ..Default::default() };
+        assert!(input.read(&mut raw, &pen, &mut drain), "request a frame for the deferred pen");
+        assert_eq!(raw.events, [mouse.clone(), modifiers, mouse], "all mouse input survives in order");
+        assert!(pen.current().is_none(), "mouse input has no pen pose");
+        let mut mouse_samples = Vec::new();
+        frames.frame(raw.events, |ui| {
+            with_pass_pointer(ui.ctx(), |pass| {
+                mouse_samples.extend(pass.events.iter().filter_map(|e| match e {
+                    PointerEvent::Moved { sample, .. } => Some(*sample),
+                    _ => None,
+                }));
+            })
+        });
+        assert!(!mouse_samples.is_empty());
+        assert!(mouse_samples.iter().all(Option::is_none), "mouse moves take no pen readings");
+        let mut raw = egui::RawInput::default();
+        assert!(!input.read(&mut raw, &pen, &mut drain));
+        assert_eq!(raw.events, pen_moves, "the queued pen moves survive too");
+        let mut pressures = Vec::new();
+        frames.frame(raw.events, |ui| {
+            with_pass_pointer(ui.ctx(), |pass| {
+                pressures.extend(pass.events.iter().filter_map(|e| match e {
+                    PointerEvent::Moved { sample, .. } => sample.map(|s| s.pressure),
+                    _ => None,
+                }));
+            })
+        });
+        assert_eq!(pressures, [0.2, 0.9], "the mouse never participates in pen interpolation");
+    }
+
+    /// A tablet release may still be queued when the mouse takes over. End the delivered
+    /// contact at its own last position before forwarding any mouse motion or press.
+    #[test]
+    fn wayland_input_releases_pen_contact_before_mouse_takeover() {
+        use craft::behavior::PointerEvent;
+        use craft::ui::runtime::pointer::with_pass_pointer;
+        for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+            for mouse_press in [false, true] {
+                let pen = PenSource::default();
+                let mut input = WaylandInput::default();
+                let mut frames = craft::ui::testing::Frames::uninstalled();
+                craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+                let start = egui::pos2(10.0, 20.0);
+                let end = egui::pos2(30.0, 40.0);
+                let mouse = egui::pos2(100.0, 200.0);
+                let contact = |pos, pressed| egui::Event::PointerButton { pos, button, pressed, modifiers: Default::default() };
+                let mut raw = egui::RawInput::default();
+                input.read(&mut raw, &pen, |raw| {
+                    pen.set(Some(PointerSample::new(0.6)));
+                    raw.events.extend([egui::Event::PointerMoved(start), contact(start, true)]);
+                });
+                frames.frame(raw.events, |_| {});
+                let mut raw = egui::RawInput::default();
+                input.read(&mut raw, &pen, |raw| {
+                    pen.set(Some(PointerSample::new(0.7)));
+                    raw.events.push(egui::Event::PointerMoved(end));
+                });
+                frames.frame(raw.events, |_| {});
+                let mut mouse_events = vec![egui::Event::PointerMoved(mouse)];
+                if mouse_press {
+                    mouse_events.push(contact(mouse, true));
+                }
+                let mut raw = egui::RawInput { events: mouse_events.clone(), ..Default::default() };
+                // The physical pen release is pending in the reader; mouse activity defers it.
+                input.read(&mut raw, &pen, |_| panic!("tablet actions wait during mouse activity"));
+                assert_eq!(raw.events[0], contact(end, false), "end the pen where it last drew");
+                assert_eq!(&raw.events[1..], mouse_events, "the release precedes unchanged mouse input");
+                frames.frame(raw.events, |ui| {
+                    assert_eq!(ui.input(|i| i.pointer.button_down(button)), mouse_press, "only an actual mouse press can keep a button down");
+                    with_pass_pointer(ui.ctx(), |pass| {
+                        let release = pass.events.iter().position(|e| matches!(e, PointerEvent::Released { pos, .. } if *pos == end)).unwrap();
+                        let movement = pass.events.iter().position(|e| matches!(e, PointerEvent::Moved { at, .. } if *at == mouse)).unwrap();
+                        assert!(release < movement, "mouse movement cannot extend the pen stroke");
+                        assert!(pass.events.iter().all(|e| !matches!(e, PointerEvent::Moved { sample: Some(_), .. })));
+                    });
+                });
+                let mut raw = egui::RawInput { events: vec![egui::Event::PointerMoved(mouse)], ..Default::default() };
+                input.read(&mut raw, &pen, |_| panic!("the mouse still owns the pointer"));
+                assert_eq!(raw.events, [egui::Event::PointerMoved(mouse)], "the pen ends only once");
+            }
+        }
+    }
+
+    #[test]
+    fn wayland_input_releases_each_held_pen_button_but_not_lifted_buttons() {
+        let pen = PenSource::default();
+        let mut input = WaylandInput::default();
+        let at = egui::pos2(10.0, 20.0);
+        let button = |button, pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() };
+        let mut raw = egui::RawInput::default();
+        input.read(&mut raw, &pen, |raw| {
+            raw.events.extend([
+                button(egui::PointerButton::Primary, true),
+                button(egui::PointerButton::Secondary, true),
+                button(egui::PointerButton::Middle, true),
+                button(egui::PointerButton::Middle, false),
+            ]);
+        });
+        let mouse = egui::Event::PointerMoved(egui::pos2(100.0, 200.0));
+        let mut raw = egui::RawInput { events: vec![mouse.clone()], ..Default::default() };
+        input.read(&mut raw, &pen, |_| panic!("the mouse owns this frame"));
+        assert_eq!(raw.events, [button(egui::PointerButton::Primary, false), button(egui::PointerButton::Secondary, false), mouse]);
+        // The actual deferred releases and reader cleanup must not leave stale ownership.
+        let mut raw = egui::RawInput::default();
+        input.read(&mut raw, &pen, |raw| {
+            raw.events.extend([button(egui::PointerButton::Primary, false), button(egui::PointerButton::Secondary, false), egui::Event::PointerGone]);
+        });
+        let mut raw = egui::RawInput { events: vec![button(egui::PointerButton::Primary, true)], ..Default::default() };
+        input.read(&mut raw, &pen, |_| panic!("the mouse owns this frame"));
+        assert_eq!(raw.events, [button(egui::PointerButton::Primary, true)], "the next mouse press gets no stale pen release");
+    }
+
+    #[test]
+    fn wayland_input_keeps_pen_hover_out_of_a_mouse_drag_through_release() {
+        for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary, egui::PointerButton::Middle] {
+            let pen = PenSource::default();
+            let mut input = WaylandInput::default();
+            let at = egui::pos2(10.0, 20.0);
+            let press = |pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() };
+            // Pen hover is pending on every frame, including frames with no mouse motion.
+            for (events, repaint_needed) in [
+                (vec![press(true)], false),
+                (vec![], false),
+                (vec![egui::Event::PointerMoved(at)], false),
+                (vec![egui::Event::PointerGone], false),
+                (vec![], false),
+                (vec![egui::Event::PointerMoved(at), press(false)], true),
+            ] {
+                let mut raw = egui::RawInput { events: events.clone(), ..Default::default() };
+                let mut read = false;
+                let repaint = input.read(&mut raw, &pen, |raw| {
+                    read = true;
+                    raw.events.push(egui::Event::PointerMoved(egui::pos2(99.0, 99.0)));
+                });
+                assert!(!read, "a pen hover cannot redirect a held mouse or its release");
+                assert_eq!(raw.events, events, "mouse moves and buttons survive unchanged");
+                assert_eq!(repaint, repaint_needed, "only the release needs an idle repaint");
+            }
+            let mut raw = egui::RawInput::default();
+            let mut read = false;
+            input.read(&mut raw, &pen, |_| read = true);
+            assert!(read, "after release the queued pen can move");
+        }
+    }
+
+    #[test]
+    fn wayland_input_waits_for_mouse_clicks_held_by_the_runtime() {
+        let pen = PenSource::default();
+        let mut input = WaylandInput::default();
+        let mut frames = craft::ui::testing::Frames::uninstalled();
+        craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+        let at = egui::pos2(10.0, 20.0);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let mut raw = egui::RawInput { events: vec![button(true), button(false), button(true), button(false)], ..Default::default() };
+        assert!(input.read(&mut raw, &pen, |_| panic!("the mouse owns the frame")));
+        frames.frame(raw.events, |_| {});
+        // The runtime admits one press per frame and holds the events after it for later frames.
+        for _ in 0..2 {
+            let mut raw = egui::RawInput::default();
+            assert!(input.read(&mut raw, &pen, |_| panic!("the runtime still holds mouse events")));
+            frames.frame(raw.events, |ui| {
+                craft::ui::runtime::pointer::with_pass_pointer(ui.ctx(), |pass| {
+                    assert!(pass.events.iter().all(|e| !matches!(e, craft::behavior::PointerEvent::Moved { sample: Some(_), .. })));
+                });
+            });
+        }
+        let mut raw = egui::RawInput::default();
+        let mut read = false;
+        input.read(&mut raw, &pen, |_| read = true);
+        assert!(read);
+        frames.frame(raw.events, |ui| {
+            craft::ui::runtime::pointer::with_pass_pointer(ui.ctx(), |pass| assert!(pass.events.is_empty(), "all mouse events were consumed"));
+        });
+    }
+
+    #[test]
+    fn wayland_input_ignores_other_viewports() {
+        let pen = PenSource::default();
+        let mut input = WaylandInput::default();
+        let mut raw = egui::RawInput { viewport_id: egui::ViewportId::from_hash_of("other"), ..Default::default() };
+        assert!(!input.read(&mut raw, &pen, |_| panic!("the reader is for the main window")));
+    }
+
+    #[test]
+    fn wayland_input_recovers_after_focus_loss_and_preserves_reader_cleanup() {
+        for (lost, focused) in [(vec![egui::Event::WindowFocused(false)], true), (vec![], false)] {
+            let pen = PenSource::default();
+            let mut input = WaylandInput::default();
+            let mut raw = egui::RawInput {
+                events: vec![egui::Event::PointerButton {
+                    pos: egui::Pos2::ZERO,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Default::default(),
+                }],
+                ..Default::default()
+            };
+            input.read(&mut raw, &pen, |_| panic!("the mouse owns the frame"));
+            let mut raw = egui::RawInput { focused, events: lost.clone(), ..Default::default() };
+            assert!(input.read(&mut raw, &pen, |_| panic!("held mouse events settle first")));
+            assert_eq!(raw.events, lost);
+            let mut raw = egui::RawInput::default();
+            input.read(&mut raw, &pen, |raw| raw.events.push(egui::Event::PointerGone));
+            assert_eq!(raw.events, [egui::Event::PointerGone], "shutdown cleanup follows a lost mouse release");
+            let mut raw = egui::RawInput::default();
+            input.read(&mut raw, &pen, |_| {});
+            assert!(raw.events.is_empty(), "a failed or idle reader adds no input");
+        }
     }
 }

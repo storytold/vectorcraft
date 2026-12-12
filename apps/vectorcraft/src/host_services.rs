@@ -51,9 +51,7 @@ pub(crate) fn start_pen(window: &Parent) -> (Option<PenSource>, Option<WaylandPe
         let handle = window.as_ref().and_then(|w| w.window_handle().ok()).map(|h| h.as_raw());
         match (tablet::reader_for(handle), window) {
             (Reader::X11, _) => (tablet::start(), None),
-            (Reader::Wayland, Some(window))
-                if tablet::wayland_reader_wanted(super::xwayland::pen_attached, craft::tablet::compositor_offers_tablet) =>
-            {
+            (Reader::Wayland, Some(window)) if tablet::wayland_reader_wanted(super::xwayland::pen_attached) => {
                 let (pen, reader) = tablet::start_wayland(window.clone());
                 (Some(pen), Some(reader))
             }

@@ -5,8 +5,9 @@
 //! on native Wayland the app reads the pen itself where the compositor offers that protocol
 //! (`tablet::start_wayland`), and otherwise the pen moves only the compositor's cursor; XWayland
 //! hands the pen to X11 windows as a pointer (#2028, #4967). `VECTORCRAFT_NATIVE_WAYLAND=1` keeps a
-//! pen's window on Wayland. Only when XWayland can run the window: an X display is set and
-//! the X11 libraries winit loads at runtime are installed. Otherwise the window opens on Wayland,
+//! pen's window on Wayland unless the X11 preference is selected. Only when XWayland can run the
+//! window: an X display is set and the X11 libraries winit loads at runtime are installed.
+//! Otherwise the window opens on Wayland,
 //! so a missing library never keeps the app from starting.
 //!
 //! The library check comes from PhotoCraft's `linux_libs.rs`: no `dlopen` (that needs `unsafe`),
