@@ -329,6 +329,38 @@ fn arabic_is_offered_and_a_saved_preference_restores_it() {
     assert!(offered_codes(true, &[&["Arab"]]).contains(&"ar"));
 }
 
+/// On the web, a language whose served face failed to load is not offered: the picker leaves it
+/// out and a saved preference for it opens in English. A later load offers it again.
+#[test]
+fn web_stops_offering_a_language_whose_face_failed_to_load() {
+    let (gu, ar) = (lang("gu"), lang("ar"));
+    const GUJR: &str = "test://served/gujarati-face";
+    const ARAB: &str = "test://served/arabic-face";
+    let served: [(&str, &[&str]); 2] = [(GUJR, &["Gujr"]), (ARAB, &["Arab"])];
+    let faces = loaded_served(served);
+    assert!(drawable(gu, true, &faces) && drawable(ar, true, &faces));
+    note_served_face(GUJR, false);
+    note_served_face(GUJR, false);
+    let faces = loaded_served(served);
+    assert!(!drawable(gu, true, &faces), "Gujarati's only face failed to load");
+    assert!(drawable(ar, true, &faces));
+    assert!(drawable(gu, false, &faces), "the desktop does not depend on served faces");
+    let now = |l: Lang| drawable(l, true, &faces);
+    assert!(!picker_languages(now).contains(&gu));
+    assert!(picker_languages(now).contains(&ar));
+    assert_eq!(pref_language("gu", now), Lang::EN);
+    assert_eq!(pref_language("ar", now), ar);
+    note_served_face(ARAB, false);
+    assert!(!drawable(ar, true, &loaded_served(served)));
+    note_served_face(GUJR, true);
+    note_served_face(GUJR, true);
+    let faces = loaded_served(served);
+    assert!(drawable(gu, true, &faces), "a later load offers it again");
+    assert!(!drawable(ar, true, &faces), "another failed face stays unavailable");
+    assert_eq!(pref_language("gu", |l| drawable(l, true, &faces)), gu);
+    note_served_face(ARAB, true);
+}
+
 /// The web build serves Noto Sans Arabic before the first frame (a `startup` line of
 /// `crates/text/web-fonts.txt`), so the web offers Arabic. Checked where the craft-fonts checkout
 /// has the face.
@@ -2971,3 +3003,26 @@ const RENDER_SITE_ROWS: &[(&str, &str)] = &[
     ("lighting", "Light"),
     ("preflight-output", "Screen"),
 ];
+
+/// A fetch failure before the first catalog lookup must not freeze the language out forever.
+#[test]
+fn catalog_membership_survives_an_early_font_failure() {
+    const URL: &str = "test://catalog-initialization-gujarati";
+    let served = [craft::ui::fonts::ServedFace {
+        family: "Test Gujarati",
+        style: "Regular",
+        scripts: &["Gujr"],
+        index: 0,
+        url: URL,
+        size: 0,
+        integrity: "",
+        coverage: &[],
+    }];
+    let before = build_catalogs(true, &[], &served);
+    note_served_face(URL, false);
+    let failed = build_catalogs(true, &[], &served);
+    assert_eq!(failed.languages(), before.languages());
+    let gu = failed.from_code("gu").expect("the catalog survives a failed font");
+    note_served_face(URL, true);
+    assert_eq!(failed.from_code("gu"), Some(gu));
+}

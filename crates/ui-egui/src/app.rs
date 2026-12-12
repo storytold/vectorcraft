@@ -823,6 +823,9 @@ impl VectorcraftApp {
         if let Err(msg) = file_access::confine(confined.as_ref(), || {
             vectorcraft_engine::guard::catch_panic(|| {
                 self.handle_input(&ctx);
+                if cfg!(target_arch = "wasm32") {
+                    crate::ui_fonts::retry_failed_languages(&ctx, i18n::served_faces());
+                }
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
                 io::save::after_ui(self, &ctx);
