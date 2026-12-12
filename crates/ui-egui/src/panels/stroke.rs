@@ -753,7 +753,9 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
     if let Some(out) = &out {
         let produced = if updated { edit_target(app, ui.ctx()) } else { target };
         remember_gesture(&mut app.ui.stroke_panel.scale_gesture, &scale_target, &out.edit.events, produced);
-    } else {
+    } else if !ui.is_sizing_pass() {
+        // A sizing pass (a floating panel measuring itself again after an edit) shows no field, but the field still
+        // holds its typing: dropping the gesture there would move its target and cancel the text being typed.
         app.ui.stroke_panel.scale_gesture.held = None;
     }
     let aligns: Vec<Entry<ArrowAlign>> = ARROW_ALIGN.iter().map(|(v, _, icon, tip)| Entry::new(*v, *tip).icon(IconId::new(icon))).collect();
