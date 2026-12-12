@@ -336,10 +336,10 @@ fn dialogs_on_a_short_screen_keep_their_buttons_and_rows_in_reach() {
             &["OK", "Cancel", "Copy"],
             // The last row, which shows only once the body has scrolled to its end.
             &["Reference Point"],
-            // The two shortest screens leave room for the dialog's title row with the dialog's padding above and under
-            // it, the rule and the buttons, and at 137 for a row of the body as well.
-            &[(200.0, true), (150.0, true), (137.0, true), (104.0, false)],
-            // On the short screens the body's first row is not at the middle of the screen, so the wheel turns over it.
+            // The two shortest screens leave room for the dialog's title row, the stack gap between it and the rule,
+            // the rule and the buttons, and at 132 for a row of the body as well.
+            &[(200.0, true), (150.0, true), (132.0, true), (96.0, false)],
+            // On a 132 pt screen the body starts below the middle of the screen.
             Some("Horizontal:"),
         ),
     ];

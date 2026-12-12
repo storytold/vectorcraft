@@ -1750,15 +1750,20 @@ mod tests {
 
     /// In a group shorter than its content, the body scrolls above the pinned footer: what the body draws shows only
     /// above the footer's first row, and the wheel brings the Data Sets heading into view there.
+    /// Rendering the tall and short panels and driving wheel input requires several frames.
     #[test]
     fn a_short_panel_scrolls_its_body_above_the_footer() {
         use crate::tests::panel_harness::Panel;
         let mut panel = Panel::new(app_with_data(), show);
+        let heading = tl!("Data Sets");
+        let whole = |panel: &Panel| {
+            panel.painted(heading).into_iter().zip(panel.painted_clips(heading)).any(|(rect, clip)| clip.expand(0.5).contains_rect(rect))
+        };
+        assert!(whole(&panel), "a tall panel shows the heading without scrolling");
         panel.room(egui::vec2(300.0, 100.0));
         panel.frame();
         panel.frame();
         let footer_top = panel.rect(tl!("Make Text Dynamic")).top();
-        let heading = tl!("Data Sets");
         // The part of each run of the heading its clip lets through, and whether all of it is above the footer.
         let seen = |panel: &Panel| -> Vec<egui::Rect> {
             panel.painted(heading).into_iter().zip(panel.painted_clips(heading)).map(|(rect, clip)| rect.intersect(clip)).collect()
@@ -1766,15 +1771,17 @@ mod tests {
         let clear = |shown: &[egui::Rect]| shown.iter().all(|r| !r.is_positive() || r.bottom() <= footer_top + 0.5);
         let before = seen(&panel);
         assert!(clear(&before), "the heading shows past the footer's top at {footer_top}: {before:?}");
+        assert!(!whole(&panel), "the short body needs scrolling to show the whole heading");
         let body = egui::pos2(150.0, (footer_top / 2.0).max(1.0));
         for _ in 0..20 {
-            if seen(&panel).iter().any(|r| r.is_positive()) {
+            if whole(&panel) {
                 break;
             }
-            panel.scroll_at(body, -120.0);
+            panel.scroll_at(body, -10.0);
         }
         let after = seen(&panel);
-        assert!(after.iter().any(|r| r.is_positive()), "the wheel brings the heading into view: {after:?} with {:?}", panel.texts());
+        assert!(whole(&panel), "the wheel brings the whole heading into view: {after:?} with {:?}", panel.texts());
         assert!(clear(&after), "the scrolled heading shows above the footer's top at {footer_top}: {after:?}");
+        assert!((panel.rect(tl!("Make Text Dynamic")).top() - footer_top).abs() < 0.5, "scrolling the body keeps the footer pinned");
     }
 }
