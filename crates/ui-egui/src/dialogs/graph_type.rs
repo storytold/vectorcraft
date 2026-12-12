@@ -24,7 +24,7 @@ use craft::theme::variant::Tone;
 use craft::ui::choice::{Checkbox, Segmented};
 use craft::ui::contract::{Bind, Entry, MemoProps, Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Grid;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::FormDialog;
@@ -752,12 +752,13 @@ fn body(ui: &mut Ui, v: &mut GraphTypeValues, s: &GraphSubject) {
     if let Some(id) = Select::new(tl!("Graph Type"), Bind::given(page), &entries).show(ui).events.committed().copied() {
         v.set(PAGE, json!(id));
     }
-    match page {
+    // The labels of every section of the page share one column, so its controls start at one x.
+    FieldGroup::new(tl!("Graph Type")).show(ui, |ui, _| match page {
         "valueAxis" => value_page(ui, v, s, false),
         "rightAxis" => value_page(ui, v, s, true),
         "categoryAxis" => category_page(ui, v, s),
         _ => options_page(ui, v, s),
-    }
+    });
     if let Some(why) = problem(v, s) {
         Notice::new(Tone::Bad, why).layout(NoticeLayout::Inline).show(ui);
     }
@@ -1215,6 +1216,34 @@ mod tests {
             } else {
                 assert_eq!(after, original);
                 assert_eq!(*panel.app().session.active().unwrap().doc, *document);
+            }
+        }
+    }
+
+    /// The labels of a page share one column through all its sections, so every control starts at one x whatever the
+    /// length of its own label.
+    #[test]
+    fn the_controls_of_a_page_start_at_one_left_edge() {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        let mut panel = Panel::new(app_with_graph("column"), crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 900.0));
+        open(&mut panel.app()).unwrap();
+        let (menu, number, text) = (Role::COMBO_BOX, Role::SPIN_BUTTON, Role::TEXT_INPUT);
+        let options = [("Value Axis", menu), ("Column Width", number), ("Cluster Width", number)];
+        let value_axis =
+            [("Minimum", number), ("Divisions", number), ("Length", menu), ("Tick Marks per Division", number), ("Prefix", text), ("Suffix", text)];
+        let category_axis = [("Length", menu), ("Tick Marks per Division", number)];
+        for (page, controls) in [("options", &options[..]), ("valueAxis", &value_axis[..]), ("categoryAxis", &category_axis[..])] {
+            set(&panel.app(), PAGE, json!(page)).unwrap();
+            panel.frame();
+            panel.frame();
+            let (first, role) = controls[0];
+            let x = panel.rect_role(first, role).left();
+            for &(name, role) in &controls[1..] {
+                let left = panel.rect_role(name, role).left();
+                assert!((left - x).abs() <= 0.5, "{page}: {name} starts at {left}, {first} at {x}");
             }
         }
     }

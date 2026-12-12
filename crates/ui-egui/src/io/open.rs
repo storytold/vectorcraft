@@ -152,8 +152,8 @@ pub fn opens_as(name: &str) -> Option<OpensAs> {
 /// Open a document through the engine loader with the `document.open` options in `p` →
 /// `document.open`'s result, or `{dialog}` when Edit › Color Settings asks about its profile first
 /// ([`dialogs::profile_mismatch::open_or_ask`]): the document then opens, and goes on the recent
-/// files, once the question is answered. PDF font and Text As preferences supply missing options;
-/// explicit `embeddedFonts` and `textAs` choices keep their precedence.
+/// files, once the question is answered. SVG sizing, PDF font and Text As preferences supply
+/// missing options; explicit command options keep their precedence.
 pub fn open_document(app: &mut VectorcraftApp, name: &str, bytes: &[u8], path: Option<String>, p: &Value) -> Result<Value, String> {
     open_document_then(app, name, bytes, path, p, None)
 }
@@ -167,7 +167,7 @@ pub(crate) fn open_document_then(
     p: &Value,
     then: Option<crate::opening::Then>,
 ) -> Result<Value, String> {
-    let p = app.session.prefs.with_pdf_font_choice(p);
+    let p = app.session.prefs.with_open_import_choices(p);
     let p = &dialogs::import_pdf::with_preferred_text_as(app, p);
     let update_links = app.session.prefs.update_links == "automatically";
     let low_res_proxy_eps = app.session.prefs.low_res_proxy_eps;
@@ -258,16 +258,27 @@ fn ask_open(
     owner: Owner,
     then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
 ) -> Result<Value, String> {
+    ask_open_or_contents(app, request, owner, then, |app, files| {
+        for (name, bytes) in &files {
+            open_bytes_reporting(app, name, bytes);
+        }
+        Ok(Value::Null)
+    })
+}
+
+/// [`ask_open`], where `contents` gets the names and bytes of the files the web's picker answers.
+fn ask_open_or_contents(
+    app: &mut VectorcraftApp,
+    request: PickRequest,
+    owner: Owner,
+    then: impl FnOnce(&mut VectorcraftApp, String) -> Result<Value, String> + 'static,
+    contents: impl FnOnce(&mut VectorcraftApp, Vec<(String, Vec<u8>)>) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
     if app.file_dialog_open() {
         return Err(file_asks::busy().into());
     }
     Ok(file_asks::ask(app, request, owner, move |app, picked| match picked {
-        Picked::Contents(files) => {
-            for (name, bytes) in &files {
-                open_bytes_reporting(app, name, bytes);
-            }
-            Ok(Value::Null)
-        }
+        Picked::Contents(files) => contents(app, files),
         Picked::Failed(error) => Err(error),
         picked => match picked.first_path() {
             Some(path) => then(app, path.to_string_lossy().into_owned()),
@@ -463,9 +474,9 @@ pub fn open_dialog(app: &mut VectorcraftApp) -> Result<Value, String> {
 /// extensions the importer plug-in `importer` lists, with that importer, also when a built-in
 /// format reads the extension (`document.open {importer, params}`), and adds it to Open Recent; a
 /// failure is reported as File › Open reports it. An importer with parameters, given no `params`,
-/// asks for them first in dialog `pluginImport`, at their defaults. The web's file picker can't
-/// carry the importer: there the file opens as File › Open opens it. A file the user picked is
-/// read off the UI thread where that is available
+/// asks for them first in dialog `pluginImport`, at their defaults. The web's file picker answers
+/// the file's name and bytes, which open with the importer too ([`import_bytes`]). A file the user
+/// picked is read off the UI thread where that is available
 /// ([`crate::opening`]), and the result is then `{background: true, status}`; with `path` the file
 /// opens before the reply, as automation needs.
 pub fn open_with(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
@@ -489,7 +500,47 @@ pub(crate) fn open_with_on(app: &mut VectorcraftApp, p: &Value, background: bool
     let format = fileio::format(&vectorcraft_plugins::export::format_id(plugin.id())).filter(|f| f.read);
     let request = open_request("importer", open_dialog_folder(app), format.map(|f| (f.label, f.extensions)));
     let p = p.clone();
-    ask_open(app, request, Owner::Free, move |app, path| import_from(app, &p, &path, background))
+    let named = p.clone();
+    ask_open_or_contents(
+        app,
+        request,
+        Owner::Free,
+        move |app, path| import_from(app, &p, &path, background),
+        move |app, files| {
+            // The importer's picker takes one file.
+            let (name, bytes) = files.into_iter().next().ok_or("cancelled")?;
+            import_bytes(app, &named, &name, bytes.into())
+        },
+    )
+}
+
+/// [`open_with_on`] for the file named `name` that the web's picker answered with its `bytes`: an
+/// importer with parameters, given no `params`, asks for them first in dialog `pluginImport`, and
+/// its Open comes back here. → `document.open`'s result, or null while the dialog asks; a failure
+/// is reported as File › Open reports it.
+pub(crate) fn import_bytes(app: &mut VectorcraftApp, p: &Value, name: &str, bytes: std::sync::Arc<[u8]>) -> Result<Value, String> {
+    let opened = (|| {
+        let importer = p.get("importer").and_then(Value::as_str).ok_or("missing `importer` (see document.formats)")?;
+        let plugin = vectorcraft_plugins::import::named(importer).map_err(|e| e.to_string())?;
+        if bytes.len() > vectorcraft_plugins::import::MAX_INPUT_BYTES {
+            return Err(format!("can't open `{name}`: {}", vectorcraft_plugins::import::too_large()));
+        }
+        let importer = vectorcraft_plugins::export::format_id(plugin.id());
+        let given = p.get("params").filter(|v| !v.is_null());
+        if given.is_none() && !plugin.manifest().params.is_empty() {
+            dialogs::plugin::open_import_bytes(app, &plugin, json!({ "name": name, "importer": importer }), bytes);
+            return Ok(Value::Null);
+        }
+        let mut o = json!({ "importer": importer });
+        if let Some(params) = given {
+            o["params"] = params.clone();
+        }
+        open_document(app, name, &bytes, None, &o)
+    })();
+    if let Err(e) = &opened {
+        report_open_error(app, name, e);
+    }
+    opened
 }
 
 /// [`open_with_on`] for the file at `path`.
