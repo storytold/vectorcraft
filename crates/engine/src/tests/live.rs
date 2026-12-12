@@ -1920,3 +1920,33 @@ fn mesh_points_take_and_drop_swatch_links() {
     s.execute("paint.setFill", &json!({"color": "#123456", "keepModel": true})).unwrap();
     assert_eq!(s.proxy_paints().0, Paint::solid(Color::from_hex("#123456").unwrap()));
 }
+
+/// A null swatch fails before either coloring a point or adding lines; saved steps keep omission semantics.
+#[test]
+fn mesh_swatch_params_reject_null_before_editing() {
+    for (command, fields) in [("object.mesh.setPointColor", json!({"index": 0})), ("object.mesh.addLine", json!({"x": 100, "y": 80}))] {
+        let (mut s, id) = gold_mesh();
+        let mut params = fields;
+        params["id"] = json!(id.0);
+        params["color"] = json!("#123456");
+        params["keepModel"] = json!(true);
+        let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        for value in [Value::Null, json!(3), json!(true)] {
+            params["swatch"] = value;
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains("`swatch`"), "{command}: {error}");
+            assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before, "{command} {params}");
+        }
+        params.as_object_mut().unwrap().remove("swatch");
+        s.execute(command, &params).unwrap();
+        assert_ne!(s.doc().unwrap().doc, before.0, "omitting the swatch allows the color edit");
+        params["swatch"] = Value::Null;
+        params["color"] = json!("#abcdef");
+        s.replay(command, &params).unwrap();
+        assert!(mesh_of(&s, id).points.iter().any(|p| p.swatch.is_none() && p.color.to_hex() == "#abcdef"));
+        params["swatch"] = json!("Gold");
+        params["tint"] = json!(80);
+        s.execute(command, &params).unwrap();
+        assert!(mesh_of(&s, id).points.iter().any(|p| p.swatch.as_deref() == Some("Gold") && (p.tint - 0.8).abs() < 1e-6));
+    }
+}

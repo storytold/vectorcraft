@@ -399,15 +399,6 @@ impl Exporter<'_> {
             Some(None) if !n.is_container() => return,
             _ => {}
         }
-        // Expansion carries each lossy piece's original inks through enclosing geometry.
-        // Report only after the normal visibility, layer and page-culling checks above.
-        if n.extras().mesh_ink_sources.as_ref().is_some_and(|sources| {
-            sources.iter().any(|(_, name)| {
-                name.as_deref().is_some_and(|name| name == vectorcraft_color::swatch::REGISTRATION || self.doc.swatch(name).is_some_and(|w| w.spot))
-            })
-        }) {
-            self.warn("expanded gradient meshes that mix a spot color with other colors are exported without the spot ink there");
-        }
         self.warn_raster(&n.appearance.effects, || format!("{} objects", n.kind_label().to_lowercase()));
         let container = n.is_container() && !matches!(n.kind, NodeKind::Compound { .. });
         // Whether this container's children knock each other out (a knockout group is written as a group).
@@ -649,6 +640,17 @@ impl Exporter<'_> {
         true
     }
 
+    /// Report an expanded mesh's lost ink only when its piece is written.
+    fn warn_mesh_ink_loss(&mut self, n: &Node) {
+        if n.extras().mesh_ink_sources.as_ref().is_some_and(|sources| {
+            sources.iter().any(|(_, name)| {
+                name.as_deref().is_some_and(|name| name == vectorcraft_color::swatch::REGISTRATION || self.doc.swatch(name).is_some_and(|w| w.spot))
+            })
+        }) {
+            self.warn("expanded gradient meshes that mix a spot color with other colors are exported without the spot ink there");
+        }
+    }
+
     fn shape(&mut self, s: &mut Surface, n: &Node, bp: &BezPath, r: FillRule, page: Rect) {
         let Some(path) = to_path(s, bp) else { return };
         let bounds = bp.bounding_box();
@@ -661,6 +663,7 @@ impl Exporter<'_> {
                     self.warn_raster(&fl.effects, || "fills".into());
                     self.overprinting(s, fl.overprint, &fl.paint, |ex, s| {
                         if ex.area(s, &path, rule(r), &fl.paint, (fl.opacity, fl.blend), bounds, bounds, true) {
+                            ex.warn_mesh_ink_loss(n);
                             return;
                         }
                         let Some(paint) = ex.paint(s, &fl.paint, bounds) else { return };
@@ -671,6 +674,7 @@ impl Exporter<'_> {
                         s.set_stroke(None);
                         s.set_fill(Some(Fill { paint, opacity: norm(fl.opacity), rule: rule(r) }));
                         s.draw_path(&path);
+                        ex.warn_mesh_ink_loss(n);
                         if bl {
                             s.pop();
                         }

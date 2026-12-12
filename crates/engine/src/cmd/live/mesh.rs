@@ -318,11 +318,10 @@ pub(super) fn whole(x: f64, key: &str, cmd: &str) -> Result<f64> {
 fn point_paint(s: &Session, p: &Value, cmd: &str) -> Result<Option<Paint>> {
     let color = color_param(p, "color", cmd)?.map(|c| Paint::solid(crate::cmd::paint::new_color(s, p, c)));
     let tint = crate::cmd::paint::tint_param(p, cmd)?;
-    match p.get("swatch") {
-        None | Some(Value::Null) if tint.is_some() => Err(bad(cmd, "`tint` goes with a global or spot `swatch`")),
-        None | Some(Value::Null) => Ok(color),
-        Some(Value::String(name)) => crate::cmd::paint::swatch_solid(&s.doc()?.doc, name, tint).map(Some).map_err(|e| bad(cmd, e)),
-        Some(_) => Err(bad(cmd, "`swatch` must be a swatch name")),
+    match crate::cmd::text_param(p, "swatch", cmd)? {
+        None if tint.is_some() => Err(bad(cmd, "`tint` goes with a global or spot `swatch`")),
+        None => Ok(color),
+        Some(name) => crate::cmd::paint::swatch_solid(&s.doc()?.doc, name, tint).map(Some).map_err(|e| bad(cmd, e)),
     }
 }
 

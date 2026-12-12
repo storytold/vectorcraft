@@ -3,7 +3,7 @@
 //! flat-coloured paths that band, show seams and make the file large.
 
 use craft::pdf::syntax::content::{TypedIter, ops::TypedInstruction};
-use craft::pdf::syntax::object::{Name, Object};
+use craft::pdf::syntax::object::{Array, Name, Object};
 use craft_geom::{Rect, shapes};
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
@@ -46,6 +46,20 @@ fn kinds(d: &Document) -> (usize, usize) {
         _ => {}
     });
     (meshes, paths)
+}
+
+/// Count flat pieces whose written fill still names the spot plate.
+fn gold_paths(bytes: &[u8]) -> usize {
+    let back = import(bytes).unwrap();
+    let mut count = 0;
+    back.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. })
+            && n.appearance.fill().is_some_and(|f| matches!(&f.paint, Paint::Solid { swatch: Some(name), .. } if name == "Gold"))
+        {
+            count += 1;
+        }
+    });
+    count
 }
 
 fn import_patches(boundaries: &[[(u8, u8); 12]]) -> Document {
@@ -250,6 +264,7 @@ fn an_opaque_mesh_fallback_warns_only_when_it_loses_ink() {
         m.points[0].set_paint(&paint);
         let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
         assert!(!report.warnings.iter().any(|w| w.contains("spot ink")), "{:?}", report.warnings);
+        assert!(gold_paths(&report.bytes) > 0, "the fallback draws Gold pieces");
     }
 }
 
@@ -272,20 +287,40 @@ fn mesh_ink_shadings_keep_their_corner_tints() {
         }
         let report = export_with_report(&d, &PdfOptions::default()).unwrap();
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let output = crate::pages::open(&report.bytes, None).unwrap();
+        let mut shadings = 0;
+        for object in output.objects() {
+            let Object::Stream(shading) = object else { continue };
+            if shading.dict().get::<i32>(b"ShadingType") != Some(6) {
+                continue;
+            }
+            let space = shading.dict().get::<Array<'_>>(b"ColorSpace").unwrap();
+            let mut fields = space.flex_iter();
+            assert_eq!(fields.next::<Name<'_>>().unwrap().as_str(), if mixed { "DeviceN" } else { "Separation" });
+            if mixed {
+                let names: Vec<_> = fields.next::<Array<'_>>().unwrap().iter::<Name<'_>>().map(|n| n.as_str().to_string()).collect();
+                assert!(names.iter().any(|n| n == "Cyan") && names.iter().any(|n| n == "Gold"), "{names:?}");
+            } else {
+                assert_eq!(fields.next::<Name<'_>>().unwrap().as_str(), "Gold");
+            }
+            shadings += 1;
+        }
+        assert!(shadings > 0, "the output contains ink shadings");
         let back = import(&report.bytes).unwrap();
         let NodeKind::Mesh(original) = &d.node(id).unwrap().kind else { panic!("a mesh") };
-        let mut checked = 0;
+        let mut seen = vec![false; original.points.len()];
         back.walk(|n| {
             if let NodeKind::Mesh(mesh) = &n.kind {
                 for p in &mesh.points {
-                    let want = original.points.iter().min_by(|a, b| a.p.distance(p.p).total_cmp(&b.p.distance(p.p))).unwrap();
+                    let (i, want) =
+                        original.points.iter().enumerate().min_by(|(_, a), (_, b)| a.p.distance(p.p).total_cmp(&b.p.distance(p.p))).unwrap();
                     assert!(want.p.distance(p.p) < 0.01);
                     assert!(p.color.to_rgb().iter().zip(want.color.to_rgb()).all(|(a, b)| (a - b).abs() < 0.03), "{:?} vs {:?}", p.color, want.color);
-                    checked += 1;
+                    seen[i] = true;
                 }
             }
         });
-        assert!(checked >= original.points.len(), "all corners survived");
+        assert!(seen.iter().all(|&found| found), "all corners survived: {seen:?}");
     }
 }
 
@@ -510,10 +545,61 @@ fn mesh_ink_loss_warnings_follow_exported_pieces() {
                 "nested {nested}, offset {offset}, mixed {mixed}: {:?}",
                 report.warnings
             );
-            if offset == 0.0 {
-                let text = String::from_utf8_lossy(&report.bytes);
-                assert!(text.contains("/Gold"), "the included pieces retain their spot plate");
+            if offset == 500.0 {
+                assert_eq!(kinds(&import(&report.bytes).unwrap()), (0, 0), "off-page pieces are omitted");
+            } else if !warns {
+                assert!(gold_paths(&report.bytes) > 0, "the included pieces draw Gold");
             }
+        }
+    }
+}
+
+/// Only writable pieces report lost ink, including pieces made by geometry effects.
+#[test]
+fn mesh_ink_warnings_follow_path_conversion() {
+    check_mesh_ink_warnings(false);
+}
+
+#[test]
+fn mesh_ink_warnings_include_geometry_baking() {
+    check_mesh_ink_warnings(true);
+}
+
+fn check_mesh_ink_warnings(baked: bool) {
+    for (wide, mixed, visible) in [(false, true, true), (true, true, true), (false, false, true), (false, true, false)] {
+        let mut d = Document::new(200.0, 200.0);
+        let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+        d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+        let bounds = if wide { Rect::new(-2e10, 20.0, 2e10, 180.0) } else { Rect::new(20.0, 20.0, 180.0, 180.0) };
+        let mut mesh = GradientMesh::for_path(&shapes::rectangle(bounds), 1, 1, gold, MeshAppearance::Flat, 0.0).unwrap();
+        for p in &mut mesh.points {
+            p.set_paint(&d.tint_paint("Gold", 1.0).unwrap());
+            p.opacity = 0.5;
+        }
+        if mixed {
+            mesh.points[0].set_paint(&Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+        }
+        let mut node = Node::new(d.alloc_id(), NodeKind::Mesh(mesh));
+        node.visible = visible;
+        if baked {
+            node.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "path.offsetPath".into(),
+                params: serde_json::json!({"offset": 1}),
+                visible: true,
+            });
+        }
+        d.insert(Some(d.layers[0].id), 0, node).unwrap();
+        let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        assert_eq!(
+            report.warnings.iter().any(|w| w.contains("exported without the spot ink there")),
+            mixed && visible && !wide,
+            "baked {baked}, wide {wide}, mixed {mixed}, visible {visible}: {:?}",
+            report.warnings
+        );
+        let paths = kinds(&import(&report.bytes).unwrap()).1;
+        assert_eq!(paths > 0, visible && !wide, "baked {baked}, wide {wide}, visible {visible}");
+        if !mixed && visible && !wide {
+            assert!(gold_paths(&report.bytes) > 0, "baking retains Gold on writable pieces");
         }
     }
 }
