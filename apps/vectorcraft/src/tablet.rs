@@ -348,13 +348,14 @@ struct WaylandInput {
     pen_buttons: Vec<egui::PointerButton>,
     pen_position: egui::Pos2,
     modifiers: egui::Modifiers,
-    /// The runtime holds events after each press for a later frame (one press per frame).
-    mouse_passes: usize,
+    /// Mouse motion, releases, leave and focus loss still waiting in the runtime's input stages.
+    mouse_pending: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    pen_owns_pointer: bool,
 }
 
 #[cfg(any(target_os = "linux", test))]
 impl WaylandInput {
-    /// Publish an eventless lift only when an admitted pointer event can drain it in this pass.
+    /// Publish an eventless lift only with a release that survives mouse-takeover filtering.
     /// A normal release keeps its lifted pose; a suppressed release leaves no queued reading.
     fn read_tablet(
         &mut self,
@@ -364,10 +365,13 @@ impl WaylandInput {
         events: &mut WaylandEvents,
         drain: impl FnOnce(&mut egui::RawInput),
     ) -> bool {
+        if ctx.plugin_opt::<MouseAdmission>().is_none() {
+            ctx.add_plugin(MouseAdmission(self.mouse_pending.clone()));
+        }
         let mut state = Update::Keep;
         let repaint = self.read(raw, pen, |raw| state = events.read(ctx, raw, pen, drain));
         if let Update::Set(sample) = state
-            && raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. }))
+            && raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. }))
         {
             pen.set(sample);
         }
@@ -379,8 +383,7 @@ impl WaylandInput {
         if raw.viewport_id != egui::ViewportId::ROOT {
             return false;
         }
-        let settling = self.mouse_passes > 0;
-        self.mouse_passes = self.mouse_passes.saturating_sub(1);
+        let settling = self.mouse_pending.load(std::sync::atomic::Ordering::Relaxed) > 0;
         let mut mouse = false;
         for event in &raw.events {
             match *event {
@@ -389,7 +392,6 @@ impl WaylandInput {
                     mouse = true;
                     self.mouse_buttons.retain(|held| *held != button);
                     if pressed {
-                        self.mouse_passes = self.mouse_passes.saturating_add(1);
                         self.mouse_buttons.push(button);
                     }
                 }
@@ -416,6 +418,10 @@ impl WaylandInput {
                 modifiers: self.modifiers,
             });
             raw.events.splice(0..0, releases);
+            self.mouse_pending.fetch_add(raw.events.iter().filter(|e| mouse_barrier_event(e)).count(), std::sync::atomic::Ordering::Relaxed);
+            if mouse {
+                self.pen_owns_pointer = false;
+            }
             pen.set(None);
             // A held button waits for its release, without a continuous repaint loop.
             return self.mouse_buttons.is_empty();
@@ -424,7 +430,10 @@ impl WaylandInput {
         let _ = read(raw);
         for event in raw.events.split_off(before) {
             match event {
-                egui::Event::PointerMoved(pos) => self.pen_position = pos,
+                egui::Event::PointerMoved(pos) => {
+                    self.pen_position = pos;
+                    self.pen_owns_pointer = true;
+                }
                 egui::Event::PointerButton { pos, button, pressed, modifiers } => {
                     self.modifiers = modifiers;
                     self.pen_position = pos;
@@ -433,17 +442,67 @@ impl WaylandInput {
                     if !pressed && !self.pen_buttons.contains(&button) {
                         continue;
                     }
+                    self.pen_owns_pointer = true;
                     self.pen_buttons.retain(|held| *held != button);
                     if pressed {
                         self.pen_buttons.push(button);
                     }
                 }
-                egui::Event::PointerGone => self.pen_buttons.clear(),
+                egui::Event::PointerGone => {
+                    self.pen_buttons.clear();
+                    if !std::mem::take(&mut self.pen_owns_pointer) {
+                        continue;
+                    }
+                }
                 _ => {}
             }
             raw.events.push(event);
         }
         false
+    }
+}
+
+/// Track the pointer events that survive modal press filtering. A held mouse button already
+/// blocks the pen; after it lifts, its queued release keeps the pen blocked until admission.
+/// Focus loss also ends the held-button guard, so it must pass the stages before the pen resumes.
+/// Counting presses too would wait forever for a press the sampler deliberately discards.
+#[cfg(any(target_os = "linux", test))]
+fn mouse_barrier_event(event: &egui::Event) -> bool {
+    matches!(
+        event,
+        egui::Event::PointerMoved(_)
+            | egui::Event::PointerButton { pressed: false, .. }
+            | egui::Event::PointerGone
+            | egui::Event::WindowFocused(false)
+    )
+}
+
+/// Runs after the runtime processes the pass's staged input in its begin hook.
+/// Acknowledgments follow actual admission through both the press and keyboard stages.
+#[cfg(any(target_os = "linux", test))]
+struct MouseAdmission(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(any(target_os = "linux", test))]
+impl egui::Plugin for MouseAdmission {
+    fn debug_name(&self) -> &'static str {
+        "vectorcraft.mouse_admission"
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return;
+        }
+        if craft::ui::runtime::frame::window_input(ctx) == craft::ui::runtime::frame::WindowInput::Dropped {
+            self.0.store(0, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        // These events survive in egui's post-stage input even when another viewport's modal
+        // clears pass_events. Deferred events appear here only in the pass that processes them.
+        let admitted = ctx.input(|input| input.events.iter().filter(|event| mouse_barrier_event(event)).count());
+        let _ = self
+            .0
+            .try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |pending| Some(pending.saturating_sub(admitted)));
     }
 }
 
@@ -473,7 +532,7 @@ impl WaylandEvents {
         move |sample| readings.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(sample.map(vectorcraft_ui_egui::stylus::reading))
     }
 
-    /// Returns a trailing state update for publication after button releases have been filtered.
+    /// Returns the lift state for publication after button releases have been filtered.
     fn read(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, pen: &PenSource, drain: impl FnOnce(&mut egui::RawInput)) -> Update {
         if self.pending.is_empty() {
             let before = raw.events.len();
@@ -489,7 +548,18 @@ impl WaylandEvents {
                 self.pending.push_back(WaylandEvent::Input(event));
             }
             // A lift or a stopped reader can clear the feed after its last event.
-            self.pending.extend(readings.drain(..).map(WaylandEvent::State));
+            for sample in readings.drain(..) {
+                let release = sample.filter(|s| s.pressure == 0.0).and_then(|_| {
+                    self.pending.iter().rposition(|event| {
+                        matches!(event, WaylandEvent::Input(egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }))
+                    })
+                });
+                if let Some(release) = release {
+                    self.pending.insert(release + 1, WaylandEvent::State(sample));
+                } else {
+                    self.pending.push_back(WaylandEvent::State(sample));
+                }
+            }
         }
         let mut moved = false;
         let mut published = false;
@@ -501,8 +571,9 @@ impl WaylandEvents {
                     state = Update::Set(sample);
                     // PenSource::set(Some(_)) queues a move reading even on an eventless pass.
                     // Retain the lifted pose, but clear live contact until read_tablet confirms
-                    // a pointer event remains to drain this update in the same pass.
+                    // a release remains to drain this update in the same pass.
                     pen.set(None);
+                    published = false;
                 }
                 WaylandEvent::Reading(sample) => {
                     // The runtime drops zero-pressure readings from a batch with contact.
@@ -597,14 +668,11 @@ impl WaylandPenStart {
         #[cfg(target_os = "linux")]
         {
             let events = WaylandEvents::default();
+            let input = WaylandInput::default();
+            ctx.add_plugin(MouseAdmission(input.mouse_pending.clone()));
             // Capture readings without publishing them until their events reach the runtime.
             let options = craft::tablet::egui::Options::new("vectorcraft").frame_force(false).sink(events.sink());
-            WaylandPen {
-                tablet: craft::tablet::egui::Tablet::start(ctx, Some(self.window), options),
-                input: WaylandInput::default(),
-                events,
-                pen: self.pen,
-            }
+            WaylandPen { tablet: craft::tablet::egui::Tablet::start(ctx, Some(self.window), options), input, events, pen: self.pen }
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -1174,6 +1242,7 @@ mod tests {
             let feed = events.sink();
             let mut frames = craft::ui::testing::Frames::uninstalled();
             craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+            frames.ctx.add_plugin(MouseAdmission(input.mouse_pending.clone()));
             let at = egui::pos2(10.0, 20.0);
             let sample = craft::tablet::Sample { pressure: 0.7, eraser: true, ..Default::default() };
             let mut raw = egui::RawInput::default();
@@ -1386,7 +1455,7 @@ mod tests {
                     feed(None);
                     raw.events.push(egui::Event::PointerGone);
                 });
-                assert_eq!(raw.events, [egui::Event::PointerGone], "reader cleanup survives release suppression");
+                assert!(raw.events.is_empty(), "reader cleanup preserves the mouse pointer after takeover");
                 frames.frame(raw.events, |_| {});
                 let mut raw = egui::RawInput::default();
                 input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |_| {});
@@ -1432,6 +1501,7 @@ mod tests {
         let mut input = WaylandInput::default();
         let mut frames = craft::ui::testing::Frames::uninstalled();
         craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+        frames.ctx.add_plugin(MouseAdmission(input.mouse_pending.clone()));
         let mouse = egui::Event::PointerMoved(egui::pos2(1.0, 2.0));
         let modifiers = egui::Event::ModifiersChanged(egui::Modifiers::SHIFT);
         let pen_moves = [egui::Event::PointerMoved(egui::pos2(3.0, 4.0)), egui::Event::PointerMoved(egui::pos2(5.0, 6.0))];
@@ -1488,6 +1558,7 @@ mod tests {
                 let mut input = WaylandInput::default();
                 let mut frames = craft::ui::testing::Frames::uninstalled();
                 craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+                frames.ctx.add_plugin(MouseAdmission(input.mouse_pending.clone()));
                 let start = egui::pos2(10.0, 20.0);
                 let end = egui::pos2(30.0, 40.0);
                 let mouse = egui::pos2(100.0, 200.0);
@@ -1548,12 +1619,13 @@ mod tests {
         let mut raw = egui::RawInput { events: vec![mouse.clone()], ..Default::default() };
         input.read(&mut raw, &pen, |_| panic!("the mouse owns this frame"));
         assert_eq!(raw.events, [button(egui::PointerButton::Primary, false), button(egui::PointerButton::Secondary, false), mouse]);
+        input.mouse_pending.store(0, std::sync::atomic::Ordering::Relaxed);
         // The actual deferred releases and reader cleanup must not leave stale ownership.
         let mut raw = egui::RawInput::default();
         input.read(&mut raw, &pen, |raw| {
             raw.events.extend([button(egui::PointerButton::Primary, false), button(egui::PointerButton::Secondary, false), egui::Event::PointerGone]);
         });
-        assert_eq!(raw.events, [egui::Event::PointerGone], "both physical lifts were already delivered on mouse takeover");
+        assert!(raw.events.is_empty(), "physical lifts and leave cannot disturb the mouse after takeover");
         let mut raw = egui::RawInput { events: vec![button(egui::PointerButton::Primary, true)], ..Default::default() };
         input.read(&mut raw, &pen, |_| panic!("the mouse owns this frame"));
         assert_eq!(raw.events, [button(egui::PointerButton::Primary, true)], "the next mouse press gets no stale pen release");
@@ -1584,6 +1656,7 @@ mod tests {
                 assert!(!read, "a pen hover cannot redirect a held mouse or its release");
                 assert_eq!(raw.events, events, "mouse moves and buttons survive unchanged");
                 assert_eq!(repaint, repaint_needed, "only the release needs an idle repaint");
+                input.mouse_pending.store(0, std::sync::atomic::Ordering::Relaxed);
             }
             let mut raw = egui::RawInput::default();
             let mut read = false;
@@ -1598,6 +1671,7 @@ mod tests {
         let mut input = WaylandInput::default();
         let mut frames = craft::ui::testing::Frames::uninstalled();
         craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+        frames.ctx.add_plugin(MouseAdmission(input.mouse_pending.clone()));
         let at = egui::pos2(10.0, 20.0);
         let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         let mut raw = egui::RawInput { events: vec![button(true), button(false), button(true), button(false)], ..Default::default() };
@@ -1622,6 +1696,327 @@ mod tests {
         });
     }
 
+    /// A release followed by Escape defers later mouse motion in the key stage, even after a long hold.
+    #[test]
+    fn wayland_input_waits_for_keyboard_deferred_mouse_motion() {
+        use craft::ui::contract::Show as _;
+        use craft::ui::runtime::pointer::with_pass_pointer;
+        for escape in [false, true] {
+            let pen = PenSource::default();
+            let mut input = WaylandInput::default();
+            let mut events = WaylandEvents::default();
+            let feed = events.sink();
+            let mut frames = craft::ui::testing::Frames::uninstalled();
+            craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+            frames.ctx.add_plugin(MouseAdmission(input.mouse_pending.clone()));
+            let mut rect = egui::Rect::NOTHING;
+            frames.frame(vec![], |ui| rect = craft::ui::buttons::Button::new("Hold").show(ui).response.rect);
+            let at = rect.center();
+            let mouse = at + egui::vec2(2.0, 2.0);
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            for raw_events in [vec![egui::Event::PointerMoved(at), button(true)], vec![], vec![]] {
+                let mut raw = egui::RawInput { events: raw_events, ..Default::default() };
+                input.read(&mut raw, &pen, |_| panic!("the mouse holds the button"));
+                frames.frame(raw.events, |ui| {
+                    craft::ui::buttons::Button::new("Hold").show(ui);
+                });
+            }
+            let mut raw = egui::RawInput { events: vec![button(false)], ..Default::default() };
+            if escape {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                });
+            }
+            raw.events.push(egui::Event::PointerMoved(mouse));
+            input.read(&mut raw, &pen, |_| panic!("mouse release goes first"));
+            frames.frame(raw.events, |ui| {
+                craft::ui::buttons::Button::new("Hold").show(ui);
+            });
+            assert_eq!(input.mouse_pending.load(std::sync::atomic::Ordering::Relaxed) > 0, escape, "only Escape holds the trailing mouse move");
+            let mut read = false;
+            for _ in 0..3 {
+                let mut raw = egui::RawInput::default();
+                input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| {
+                    read = true;
+                    feed(Some(craft::tablet::Sample { pressure: 0.8, ..Default::default() }));
+                    raw.events.push(egui::Event::PointerMoved(egui::pos2(200.0, 200.0)));
+                });
+                frames.frame(raw.events, |ui| {
+                    with_pass_pointer(ui.ctx(), |pass| {
+                        for event in &pass.events {
+                            if let craft::behavior::PointerEvent::Moved { at, sample, .. } = event {
+                                if *at == mouse {
+                                    assert!(sample.is_none(), "a held mouse move must never take a pen reading");
+                                } else {
+                                    assert!(sample.is_some(), "tablet motion keeps its reading");
+                                }
+                            }
+                        }
+                    });
+                    craft::ui::buttons::Button::new("Hold").show(ui);
+                });
+                if read {
+                    break;
+                }
+            }
+            assert!(read, "the tablet resumes after all mouse input is admitted");
+        }
+    }
+
+    /// A view kept open beneath a modal drops drawing presses before recording pass events.
+    #[test]
+    fn wayland_input_resumes_after_modal_filtered_mouse_presses() {
+        use craft::ui::contract::{Bind, Sampler as _, ShowContainer as _};
+        for taps in [1, 2] {
+            let pen = PenSource::default();
+            let mut input = WaylandInput::default();
+            let mut events = WaylandEvents::default();
+            let mut frames = craft::ui::testing::Frames::uninstalled();
+            craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+            frames.ctx.add_plugin(MouseAdmission(input.mouse_pending.clone()));
+            let mut open = true;
+            let mut scene = |ui: &mut egui::Ui| {
+                let room = ui.available_rect_before_wrap();
+                let shown = craft::ui::canvas::Canvas::new("Test canvas").show_at(ui, room, |_, _| {});
+                craft::ui::dialog::Dialog::new("View only").opened(Bind::bound(&mut open)).show(ui, |_, cx| {
+                    cx.keep_view_open(shown.output.response.id);
+                });
+            };
+            for _ in 0..3 {
+                frames.frame(vec![], &mut scene);
+            }
+            let at = egui::pos2(20.0, 20.0);
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let mut raw = egui::RawInput { events: vec![egui::Event::PointerMoved(at)], ..Default::default() };
+            for _ in 0..taps {
+                raw.events.extend([button(true), button(false)]);
+            }
+            input.read(&mut raw, &pen, |_| panic!("mouse input goes first"));
+            for _ in 0..=taps {
+                frames.frame(std::mem::take(&mut raw.events), |ui| {
+                    assert!(
+                        !craft::ui::runtime::keys::pass_events(ui.ctx())
+                            .iter()
+                            .any(|(_, event)| matches!(event, egui::Event::PointerButton { pressed: true, .. })),
+                        "the modal must actually filter the drawing press"
+                    );
+                    scene(ui);
+                });
+                if input.mouse_pending.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                    input.read(&mut raw, &pen, |_| panic!("deferred mouse releases go first"));
+                }
+            }
+            assert_eq!(input.mouse_pending.load(std::sync::atomic::Ordering::Relaxed), 0, "filtered presses cannot leave outstanding input");
+            open = false;
+            frames.frame(vec![], |ui| {
+                craft::ui::dialog::Dialog::new("View only").opened(Bind::bound(&mut open)).show(ui, |_, _| {});
+            });
+            let mut resumed = false;
+            let repaint = input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |_| resumed = true);
+            assert!(resumed, "tablet input resumes after the modal closes");
+            assert!(!repaint, "idle frames do not keep repainting for a discarded press");
+        }
+    }
+
+    /// A modal in another viewport clears pass_events, but egui still processes motion and releases.
+    #[test]
+    fn wayland_input_resumes_after_mouse_input_beneath_another_viewports_modal() {
+        for taps in [0, 1, 2] {
+            let pen = PenSource::default();
+            let mut input = WaylandInput::default();
+            let mut events = WaylandEvents::default();
+            let mut frames = craft::ui::testing::Frames::uninstalled();
+            craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+            frames.ctx.add_plugin(MouseAdmission(input.mouse_pending.clone()));
+            let other = egui::ViewportId::from_hash_of("Other window");
+            frames.frame_in_viewport(other, vec![], |_| {});
+            frames.app_modal(Some(other));
+            frames.frame(vec![], |_| {});
+            let at = egui::pos2(20.0, 20.0);
+            let mut raw = egui::RawInput { events: vec![egui::Event::PointerMoved(at)], ..Default::default() };
+            for _ in 0..taps {
+                for pressed in [true, false] {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            if taps > 0 {
+                raw.events.extend([egui::Event::PointerGone, egui::Event::WindowFocused(false)]);
+            }
+            input.read(&mut raw, &pen, |_| panic!("mouse input goes first"));
+            for pass in 0..=taps {
+                frames.frame(std::mem::take(&mut raw.events), |ui| {
+                    assert!(craft::ui::runtime::keys::pass_events(ui.ctx()).is_empty(), "the other viewport's modal bypasses the key stage");
+                    assert!(ui.input(|i| i.events.iter().any(mouse_barrier_event)), "mouse input still reaches egui");
+                });
+                if pass < taps {
+                    assert!(input.mouse_pending.load(std::sync::atomic::Ordering::Relaxed) > 0, "held releases still block the tablet");
+                    input.read(&mut raw, &pen, |_| panic!("deferred mouse input goes first"));
+                }
+            }
+            assert_eq!(input.mouse_pending.load(std::sync::atomic::Ordering::Relaxed), 0, "processed input cannot strand the tablet");
+            frames.app_modal(None);
+            frames.frame(vec![], |_| {});
+            let mut resumed = false;
+            let repaint = input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |_| resumed = true);
+            assert!(resumed, "tablet input resumes after the other viewport's modal closes");
+            assert!(!repaint, "processed mouse input does not keep requesting idle frames");
+        }
+    }
+
+    /// Focus loss clears held buttons before the runtime has necessarily consumed their presses.
+    #[test]
+    fn wayland_input_waits_for_focus_loss_after_deferred_mouse_presses() {
+        let pen = PenSource::default();
+        let mut input = WaylandInput::default();
+        let mut frames = craft::ui::testing::Frames::uninstalled();
+        craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+        frames.ctx.add_plugin(MouseAdmission(input.mouse_pending.clone()));
+        let mut raw = egui::RawInput::default();
+        for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+            raw.events.push(egui::Event::PointerButton { pos: egui::pos2(10.0, 20.0), button, pressed: true, modifiers: Default::default() });
+        }
+        raw.events.push(egui::Event::WindowFocused(false));
+        input.read(&mut raw, &pen, |_| panic!("mouse input goes first"));
+        frames.frame(raw.events, |_| {});
+        let mut raw = egui::RawInput::default();
+        input.read(&mut raw, &pen, |_| panic!("focus loss is still behind the second mouse press"));
+        frames.frame(raw.events, |_| {});
+        let mut raw = egui::RawInput::default();
+        input.read(&mut raw, &pen, |_| panic!("focus loss is still behind the second mouse press"));
+        frames.frame(raw.events, |_| {});
+        let mut resumed = false;
+        let mut raw = egui::RawInput::default();
+        input.read(&mut raw, &pen, |_| resumed = true);
+        assert!(resumed, "the pen resumes once focus loss passes the deferred presses");
+    }
+
+    /// Window input can be discarded during recovery. No lost acknowledgment may block the pen afterward.
+    #[test]
+    fn wayland_input_recovers_when_window_input_is_dropped() {
+        use craft::ui::runtime::frame::{FrameInput, WindowInput, set_input};
+        let ctx = egui::Context::default();
+        craft::ui::install(&ctx, craft::ui::testing::install_spec()).unwrap();
+        let pen = PenSource::default();
+        let mut input = WaylandInput::default();
+        ctx.add_plugin(MouseAdmission(input.mouse_pending.clone()));
+        let mut raw = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(10.0, 20.0))], ..Default::default() };
+        input.read(&mut raw, &pen, |_| panic!("mouse input goes first"));
+        let mut other = egui::RawInput { viewport_id: egui::ViewportId::from_hash_of("other"), ..Default::default() };
+        other.viewports.insert(other.viewport_id, Default::default());
+        ctx.run_ui(other, |_| {}).textures_delta.clear();
+        assert!(input.mouse_pending.load(std::sync::atomic::Ordering::Relaxed) > 0, "another viewport cannot acknowledge the main window's input");
+        set_input(&ctx, FrameInput::new(craft::ui::runtime::env::RootEnv::new()).window_input(WindowInput::Dropped));
+        ctx.run_ui(raw, |_| {}).textures_delta.clear();
+        assert_eq!(input.mouse_pending.load(std::sync::atomic::Ordering::Relaxed), 0, "discarded input no longer waits for admission");
+        let mut raw = egui::RawInput::default();
+        let mut resumed = false;
+        input.read(&mut raw, &pen, |_| resumed = true);
+        assert!(resumed, "the tablet resumes after recovery");
+    }
+
+    /// A leave clears pen state but cannot clear the mouse's shared hover after takeover.
+    #[test]
+    fn wayland_input_preserves_mouse_hover_when_the_pen_leaves() {
+        for takeover in [false, true] {
+            let pen = PenSource::default();
+            let mut input = WaylandInput::default();
+            let mut events = WaylandEvents::default();
+            let feed = events.sink();
+            let mut frames = craft::ui::testing::Frames::uninstalled();
+            craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+            let at = egui::pos2(10.0, 20.0);
+            let mut raw = egui::RawInput::default();
+            input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| {
+                feed(Some(craft::tablet::Sample::default()));
+                raw.events.push(egui::Event::PointerMoved(at));
+            });
+            frames.frame(raw.events, |_| {});
+            let mouse = egui::pos2(90.0, 100.0);
+            if takeover {
+                let mut raw = egui::RawInput { events: vec![egui::Event::PointerMoved(mouse)], ..Default::default() };
+                input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |_| panic!("the mouse owns this pass"));
+                frames.frame(raw.events, |_| {});
+            }
+            let mut raw = egui::RawInput::default();
+            input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| {
+                feed(None);
+                raw.events.push(egui::Event::PointerGone);
+            });
+            assert_eq!(raw.events.contains(&egui::Event::PointerGone), !takeover);
+            assert!(pen.current().is_none());
+            assert!(input.pen_buttons.is_empty());
+            frames.frame(raw.events, |ui| assert_eq!(ui.input(|i| i.pointer.hover_pos()), takeover.then_some(mouse)));
+            let mut raw = egui::RawInput::default();
+            input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |_| {});
+            assert!(raw.events.is_empty(), "an idle or failed reader repeats no leave");
+        }
+    }
+
+    /// An eventless lift belongs to primary-up, including when a barrel press ends the same pass.
+    #[test]
+    fn wayland_events_keep_the_lift_with_its_release_before_a_barrel_press() {
+        use craft::ui::runtime::pointer::with_pass_pointer;
+        for takeover in [false, true] {
+            for moved in [false, true] {
+                let pen = PenSource::default();
+                let mut input = WaylandInput::default();
+                let mut events = WaylandEvents::default();
+                let feed = events.sink();
+                let mut frames = craft::ui::testing::Frames::uninstalled();
+                craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
+                let at = egui::pos2(10.0, 20.0);
+                let button = |button, pressed| egui::Event::PointerButton { pos: at, button, pressed, modifiers: Default::default() };
+                let mut raw = egui::RawInput::default();
+                input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| {
+                    feed(Some(craft::tablet::Sample { pressure: 0.4, ..Default::default() }));
+                    raw.events.extend([egui::Event::PointerMoved(at), button(egui::PointerButton::Primary, true)]);
+                });
+                frames.frame(raw.events, |_| {});
+                if takeover {
+                    let mut raw = egui::RawInput { events: vec![egui::Event::PointerMoved(egui::pos2(90.0, 100.0))], ..Default::default() };
+                    input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |_| panic!("mouse takeover"));
+                    frames.frame(raw.events, |_| {});
+                }
+                let mut raw = egui::RawInput::default();
+                input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| {
+                    if moved {
+                        feed(Some(craft::tablet::Sample { pressure: 0.8, ..Default::default() }));
+                        raw.events.push(egui::Event::PointerMoved(at));
+                    }
+                    raw.events.extend([button(egui::PointerButton::Primary, false), button(egui::PointerButton::Secondary, true)]);
+                    feed(Some(craft::tablet::Sample::default()));
+                });
+                assert_eq!(raw.events.contains(&button(egui::PointerButton::Primary, false)), !takeover);
+                assert!(pen.current().is_some_and(|s| s.pressure == 0.0), "the barrel press uses the lifted pose");
+                frames.frame(raw.events, |ui| {
+                    with_pass_pointer(ui.ctx(), |pass| {
+                        for event in &pass.events {
+                            if let craft::behavior::PointerEvent::Moved { sample, .. } = event {
+                                assert!(sample.is_some_and(|s| s.pressure == 0.8), "preceding stroke motion keeps its contact pressure");
+                            }
+                        }
+                    });
+                });
+                let mut raw = egui::RawInput::default();
+                input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |_| {});
+                assert!(raw.events.is_empty());
+                assert!(pen.current().is_some_and(|s| s.pressure == 0.0), "the idle pass keeps the lifted pose");
+                frames.frame(raw.events, |_| {});
+            }
+        }
+    }
+
     #[test]
     fn wayland_input_ignores_other_viewports() {
         let pen = PenSource::default();
@@ -1635,6 +2030,9 @@ mod tests {
         for (lost, focused) in [(vec![egui::Event::WindowFocused(false)], true), (vec![], false)] {
             let pen = PenSource::default();
             let mut input = WaylandInput::default();
+            let mut events = WaylandEvents::default();
+            let mut frames = craft::ui::testing::Frames::uninstalled();
+            craft::ui::install(&frames.ctx, craft::ui::testing::install_spec().pen(pen.clone())).unwrap();
             let mut raw = egui::RawInput {
                 events: vec![egui::Event::PointerButton {
                     pos: egui::Pos2::ZERO,
@@ -1644,15 +2042,15 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            input.read(&mut raw, &pen, |_| panic!("the mouse owns the frame"));
+            input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |_| panic!("the mouse owns the frame"));
+            frames.frame(raw.events, |_| {});
             let mut raw = egui::RawInput { focused, events: lost.clone(), ..Default::default() };
-            assert!(input.read(&mut raw, &pen, |_| panic!("held mouse events settle first")));
-            assert_eq!(raw.events, lost);
+            input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |raw| raw.events.push(egui::Event::PointerGone));
+            assert_eq!(raw.events, lost, "cleanup cannot remove the mouse pointer after a lost release");
+            assert!(input.mouse_buttons.is_empty(), "a lost release does not block the pen forever");
+            frames.frame(raw.events, |_| {});
             let mut raw = egui::RawInput::default();
-            input.read(&mut raw, &pen, |raw| raw.events.push(egui::Event::PointerGone));
-            assert_eq!(raw.events, [egui::Event::PointerGone], "shutdown cleanup follows a lost mouse release");
-            let mut raw = egui::RawInput::default();
-            input.read(&mut raw, &pen, |_| {});
+            input.read_tablet(&frames.ctx, &mut raw, &pen, &mut events, |_| {});
             assert!(raw.events.is_empty(), "a failed or idle reader adds no input");
         }
     }
