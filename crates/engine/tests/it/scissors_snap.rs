@@ -657,6 +657,65 @@ fn scissors_without_snapping_excludes_all_subpaths_with_endpoint_hits() {
     assert_eq!(session.doc().unwrap().history.undo.len(), undo);
 }
 
+#[test]
+fn scissors_without_snapping_preserves_a_click_just_inside_a_lone_endpoint() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let line = NodeId(session.execute("shape.line", &json!({"x1": 100, "y1": 300, "x2": 200, "y2": 300})).unwrap()["id"].as_u64().unwrap());
+    session.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, snap_to_grid: false, snap_to_pixel: false, ..ViewInfo::default() };
+    session.select_tool("scissors", view).unwrap();
+    let document = json!(session.doc().unwrap().doc.as_ref());
+    let selection = session.doc().unwrap().selection.clone();
+    let undo = session.doc().unwrap().history.undo.len();
+    let redo = session.doc().unwrap().history.redo.len();
+
+    let raw = Point::new(101.5, 300.0);
+    session.pointer(&PointerEvent::new(PointerKind::Move, raw.x, raw.y), view).unwrap();
+    let markers = review_8655_session_markers(&session.overlays(view));
+    let error = session.pointer(&PointerEvent::new(PointerKind::Down, raw.x, raw.y), view).unwrap_err();
+    assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
+    session.pointer(&PointerEvent::new(PointerKind::Up, raw.x, raw.y), view).unwrap();
+
+    assert!(markers.is_empty(), "the endpoint hit must not offer a cut on its own subpath");
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document);
+    assert_eq!(session.doc().unwrap().selection, selection);
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(session.doc().unwrap().history.redo.len(), redo);
+}
+
+#[test]
+fn scissors_preserves_a_snap_to_a_shared_endpoint_of_two_open_lines() {
+    let mut session = Session::new();
+    session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let line = NodeId(session.execute("shape.line", &json!({"x1": 100, "y1": 300, "x2": 200, "y2": 300})).unwrap()["id"].as_u64().unwrap());
+    session.execute("shape.line", &json!({"x1": 100, "y1": 300, "x2": 200, "y2": 300.5})).unwrap();
+    session.execute("select.set", &json!({"ids": [line.0]})).unwrap();
+    let view = ViewInfo::default();
+    session.select_tool("scissors", view).unwrap();
+    let document = json!(session.doc().unwrap().doc.as_ref());
+    let selection = session.doc().unwrap().selection.clone();
+    let undo = session.doc().unwrap().history.undo.len();
+    let redo = session.doc().unwrap().history.redo.len();
+
+    // As in the junction tests, the nearby anchor wins over path projections. Both lines
+    // share that anchor, and neither midpoint nor far endpoint is within snapping reach.
+    let raw = Point::new(101.5, 300.0);
+    session.pointer(&PointerEvent::new(PointerKind::Move, raw.x, raw.y), view).unwrap();
+    let overlays = session.overlays(view);
+    let markers = review_8655_session_markers(&overlays);
+    let error = session.pointer(&PointerEvent::new(PointerKind::Down, raw.x, raw.y), view).unwrap_err();
+    assert!(error.to_string().contains("cannot split an open path at its end point"), "{error}");
+    session.pointer(&PointerEvent::new(PointerKind::Up, raw.x, raw.y), view).unwrap();
+
+    assert!(overlays.iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(100.0, 300.0) && text == "anchor")));
+    assert!(markers.is_empty(), "neither subpath ending at the rejected snap offers a cut");
+    assert_eq!(json!(session.doc().unwrap().doc.as_ref()), document);
+    assert_eq!(session.doc().unwrap().selection, selection);
+    assert_eq!(session.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(session.doc().unwrap().history.redo.len(), redo);
+}
+
 fn review_8655_session_markers(overlays: &[Overlay]) -> Vec<Point> {
     overlays
         .iter()
