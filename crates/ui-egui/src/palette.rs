@@ -2173,6 +2173,34 @@ mod tests {
         assert_eq!(none.label().as_str(), name_of(&names(Lang::EN), id_of(none)), "a row with no home keeps its whole name");
     }
 
+    /// A Recent Fonts row the menu adds after the palette's results were built is found in Type › Recent Fonts.
+    #[test]
+    fn a_recent_font_row_added_later_has_its_menu_home() {
+        crate::i18n::set_current(Lang::EN);
+        let mut app = VectorcraftApp::new(Session::new(), crate::Services::default());
+        let ctx = crate::testing::ui_context();
+        let home = |app: &mut VectorcraftApp, id: &str| {
+            let mut home = String::new();
+            let _ = crate::testing::part_frame(app, &ctx, egui::RawInput::default(), |app, ui| {
+                crate::menus::model::refresh(app, ui.ctx());
+                let built = kept_build(app, ui);
+                home = entry(&built.entries, id).home().map(|h| h.as_str().to_string()).unwrap_or_default();
+            });
+            home
+        };
+        let path = format!("{} › {}", tl!("Type"), tl!("Recent Fonts"));
+        app.ui.recent_fonts = vec!["Font A".into()];
+        let first = home(&mut app, "type.recentFont1");
+        assert!(first.starts_with(&path), "{first}");
+        assert_eq!(home(&mut app, "type.recentFont2"), tl!("No menu item"));
+        app.ui.recent_fonts.insert(0, "Font B".into());
+        let second = home(&mut app, "type.recentFont2");
+        assert!(second.starts_with(&path), "{second}");
+        app.ui.recent_fonts.swap(0, 1);
+        assert_eq!(home(&mut app, "type.recentFont1"), format!("{path} › Font A"));
+        assert_eq!(home(&mut app, "type.recentFont2"), format!("{path} › Font B"));
+    }
+
     /// eval-menus must-fix 18: no two results' rows show the same kind, label and home, in any
     /// language.
     #[test]

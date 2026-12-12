@@ -31,8 +31,8 @@ pub struct Listed {
     pub toolbars: Vec<String>,
     /// Effect › SVG Filters: the active document's filters that are not a default's.
     pub svg_filters: Vec<String>,
-    /// Type › Recent Fonts: whether it lists a font. While it lists none, a disabled "No Recent Fonts" row shows.
-    pub recent_fonts: bool,
+    /// Type › Recent Fonts: the font names in slot order. While the list is empty, a disabled "No Recent Fonts" row shows.
+    pub recent_fonts: Vec<String>,
 }
 
 impl Listed {
@@ -42,7 +42,7 @@ impl Listed {
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
-            recent_fonts: !app.recent_fonts().is_empty(),
+            recent_fonts: app.recent_fonts().to_vec(),
         }
     }
 }
@@ -473,7 +473,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 // With no font used yet, the submenu still opens, to its disabled "No Recent Fonts" row.
                 sub("Recent Fonts", {
                     let mut v: Vec<Node> = RECENT_FONT_IDS.iter().map(|id| c("Recent Font", id)).collect();
-                    if !listed.recent_fonts {
+                    if listed.recent_fonts.is_empty() {
                         v.push(placeholder(NO_RECENT_FONTS));
                     }
                     v
