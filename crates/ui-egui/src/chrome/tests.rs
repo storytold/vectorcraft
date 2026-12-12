@@ -582,6 +582,50 @@ fn the_app_bar_home_is_small_and_menu_titles_pad_their_text() {
     }
 }
 
+/// A panel menu opened from any group of the dock, the low ones included, stays below the app bar: a long menu stops
+/// under the bar and scrolls, so it never covers the bar's search, workspace switcher or window buttons.
+#[test]
+fn panel_menus_stay_below_the_app_bar() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.add_document(vectorcraft_doc::Document::new(612.0, 792.0), None);
+    app.sync_views();
+    let mut bar = Shown::new(app, egui::vec2(1440.0, 900.0), |app, ui| app.ui(ui));
+    bar.settle();
+    // Actions, whose panel menu is long, gets a group of its own low in the dock.
+    crate::menus::invoke(&mut bar.app(), "window.collapseDock", json!({"collapsed": false}));
+    bar.settle();
+    crate::menus::invoke(&mut bar.app(), "window.panel.dock", json!({"panel": "actions", "below": "properties"}));
+    bar.settle();
+    let title_height = craft::ui::runtime::env::Env::of_root(bar.fixture.ctx()).tokens.size.bar.title;
+    let buttons = |bar: &Shown| -> Vec<Target> {
+        let tree = bar.tree();
+        tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some("Panel Menu")).filter_map(|key| bar.fixture.target(key)).collect()
+    };
+    let count = buttons(&bar).len();
+    assert!(count > 1, "the dock shows several panel menu buttons: {:?}", bar.names());
+    for at in 0..count {
+        let mut shown = buttons(&bar);
+        shown.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
+        let button = *shown.get(at).expect("closing a panel menu keeps every dock group's menu button in reach");
+        bar.click_on(&button).settle();
+        let menus: Vec<egui::Rect> = {
+            let tree = bar.tree();
+            tree.keys()
+                .into_iter()
+                .filter(|key| tree.role_of(*key) == Some(Role::MENU))
+                .filter_map(|key| bar.fixture.target(key))
+                .map(|t| t.rect)
+                .collect()
+        };
+        assert!(!menus.is_empty(), "the panel menu at {:?} opens", button.rect);
+        for menu in menus {
+            assert!(menu.top() >= title_height - 0.5, "the panel menu {menu:?} of the button at {:?} reaches over the app bar", button.rect);
+        }
+        bar.key(egui::Key::Escape).settle();
+    }
+}
+
 /// A text the status bar painted, with where it lies.
 #[derive(Debug)]
 struct StatusText {

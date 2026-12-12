@@ -19,13 +19,17 @@ use crate::{VectorcraftApp, io};
 
 pub use craft::print::ui::Printer;
 
-/// A print job: a print-ready PDF, every copy and page in it.
+/// A print job: a print-ready PDF, every page in it.
 pub struct PrintJob<'a> {
     /// The printer; `None` = the system's default (the web: the browser's print dialog).
     pub printer: Option<&'a str>,
     /// The job's name in the print queue.
     pub title: &'a str,
     pub pdf: &'a [u8],
+    /// How many copies of `pdf` the print queue makes ([`PrintService::makes_copies`]); 1 when every copy is in it.
+    pub copies: u32,
+    /// Whether the queue's copies come out as complete sets.
+    pub collate: bool,
     /// The printer driver's keyword for the paper the job prints on (`Letter`, `CR80`, `iso_a4_210x297mm`), sent to
     /// CUPS as the job's `media`; `None` leaves the paper to the queue.
     pub paper: Option<&'a str>,
@@ -65,6 +69,11 @@ pub trait PrintService {
     /// `forPrinter`); Windows and the browser's print dialog turn them themselves.
     fn turns_landscape(&self) -> bool {
         true
+    }
+    /// Whether the print queue makes a job's copies ([`PrintJob::copies`]). Without it, every copy
+    /// is in the PDF.
+    fn makes_copies(&self) -> bool {
+        false
     }
     /// Whether Setup… can open the system's printer settings.
     fn has_setup(&self) -> bool {
@@ -361,8 +370,8 @@ pub fn printers(app: &mut VectorcraftApp) -> Value {
 /// print; `None` otherwise.
 pub fn script_printers(app: &mut VectorcraftApp) -> Option<Printers> {
     let service = app.services.print.as_mut().filter(|s| s.scripts_may_print())?;
-    let for_printer = !service.turns_landscape();
-    Some(Printers::new(service.printers().into_iter().map(|p| (p.name, p.default)), for_printer))
+    let (for_printer, spooler_copies) = (!service.turns_landscape(), service.makes_copies());
+    Some(Printers::new(service.printers().into_iter().map(|p| (p.name, p.default)), for_printer).with_spooler_copies(spooler_copies))
 }
 
 /// Runs the engine command `id`. A `script.run`, or a `script.startup.run` whose reason is not
@@ -521,7 +530,8 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
 fn send_each(submit: &mut dyn FnMut(&PrintJob<'_>) -> Result<String, String>, jobs: &[PreparedPrint]) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     for (sent, job) in jobs.iter().enumerate() {
-        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, paper: None, direct_pdf: false }) {
+        let &PreparedPrint { copies, collate, .. } = job;
+        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, copies, collate, paper: None, direct_pdf: false }) {
             Ok(note) => notes.push(note),
             Err(e) if sent == 0 => return Err(e),
             Err(e) => return Err(format!("{e} ({sent} of {} print jobs were sent)", jobs.len())),
@@ -588,6 +598,10 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if app.services.print.as_ref().is_some_and(|s| !s.turns_landscape()) {
         q["forPrinter"] = json!(true);
     }
+    // A printer's own PDF interpreter gets every copy in the PDF: nothing else asks it for them.
+    if !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.makes_copies()) {
+        q["spoolerCopies"] = json!(true);
+    }
     let mut v = app.session.execute("file.print", &q).map_err(|e| e.to_string())?;
     // A job past `maxPages` is not composed: the reply is `{pages, format}` and nothing is sent.
     if q.get("maxPages").is_some() && v.get("dataBase64").is_none() {
@@ -595,6 +609,8 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     let data = v.as_object_mut().and_then(|o| o.remove("dataBase64"));
     let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
+    let copies = v.get("copies").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
+    let collate = v.get("collate").and_then(Value::as_bool).unwrap_or(true);
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
     let printer = s("printer").filter(|n| !n.is_empty());
     let service = app.services.print.as_mut().ok_or("no print service")?;
@@ -608,7 +624,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             label,
             None,
             move |_| {
-                submit(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })
+                submit(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, copies, collate, paper: paper.as_deref(), direct_pdf })
                     .map(|note| json!({ "note": note, "printer": printer }))
             },
             move |app, result| {
@@ -632,7 +648,8 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
         return Ok(v);
     }
-    let done = service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })?;
+    let done =
+        service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, copies, collate, paper: paper.as_deref(), direct_pdf })?;
     app.status(done);
     v["printer"] = json!(printer);
     v["printed"] = json!(true);
