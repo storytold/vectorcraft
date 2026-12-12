@@ -2287,7 +2287,8 @@ fn cmyk_memory_fallbacks_warn_but_transparency_does_not() {
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 
-/// The transparency read respects the RGB path's allowance before allocating a decoded plane.
+/// When the inks don't fit, the transparency read respects the RGBA path's allowance before
+/// allocating a decoded plane.
 #[test]
 fn cmyk_transparency_is_not_read_past_the_allowance() {
     let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
@@ -2305,6 +2306,36 @@ fn cmyk_transparency_is_not_read_past_the_allowance() {
     }
 }
 
+/// Hide the first layer's transparency channel in synthetic 8-bit layer info.
+fn hide_transparency_channel(f: &mut [u8], info: &[u8]) {
+    let start = f.windows(info.len()).position(|b| b == info).unwrap();
+    // After the layer count, bounds and channel count, change the transparency channel's id to
+    // an unused id. Its samples are no longer a transparency plane.
+    f[start + 20..start + 22].copy_from_slice(&(-3i16).to_be_bytes());
+}
+
+/// An opaque layer keeps its inks without a warning when the native read fits but the RGBA read
+/// doesn't, with or without a transparency channel. A transparent layer still needs the RGBA read.
+#[test]
+fn cmyk_native_read_fits_without_room_for_rgba() {
+    let cms = |c: [f32; 4]| [c[0], c[1], c[2]];
+    let mut layers = [L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 1000, 1200], [0, 0, 0, 255]) }];
+    let allowed = psdlayers::ink_tiff_bytes(4 * 1200 * 1000, 0);
+    let mut f = cmyk_file(1200, 1000, &layers, 8, &[]);
+    for transparency in [true, false] {
+        if !transparency {
+            hide_transparency_channel(&mut f, &layer_info(&layers, 8, false, false));
+        }
+        let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();
+        assert!(cmyk_blob(&doc, &doc.layers[0].children().unwrap()[0]).is_cmyk(), "{transparency}");
+        assert!(warnings.is_empty(), "{transparency}: {warnings:?}");
+    }
+    layers[0].rgba[3] = 128;
+    let f = cmyk_file(1200, 1000, &layers, 8, &[]);
+    let e = psdlayers::import(&f, false, allowed, cms).err();
+    assert!(e.as_deref().is_some_and(|e| e.contains("too large to read")), "{e:?}");
+}
+
 /// Without a transparency channel, an opaque layer still keeps its inks when they fit, or warns
 /// when it comes in as RGB, without reading a transparency plane.
 #[test]
@@ -2313,10 +2344,7 @@ fn cmyk_memory_fallback_without_a_transparency_channel() {
     let layers = [L { inks: Some([191, 127, 63, 223]), ..layer("Ink", [0, 0, 1, 1], [0, 0, 0, 255]) }];
     let info = layer_info(&layers, 8, false, false);
     let mut f = cmyk_file(1, 1, &layers, 8, &[]);
-    let start = f.windows(info.len()).position(|b| b == info).unwrap();
-    // After the layer count, bounds and channel count, change the transparency channel's id to
-    // an unused id. Its samples are no longer a transparency plane.
-    f[start + 20..start + 22].copy_from_slice(&(-3i16).to_be_bytes());
+    hide_transparency_channel(&mut f, &info);
     for (allowed, kept) in [(256, false), (psdlayers::ink_tiff_bytes(4, 0), true)] {
         psdlayers::ALPHA_DECODES.set(0);
         let (doc, warnings) = psdlayers::import(&f, false, allowed, cms).unwrap().unwrap();

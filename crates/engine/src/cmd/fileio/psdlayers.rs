@@ -1206,9 +1206,14 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         let out_len = 4 * w as u64 * rows as u64 * sample_bytes as u64;
         let find = |id: i16| rec.channels.iter().find(|(c, _)| *c == id).map(|(_, data)| *data);
         let Some(inked) = (0..4).map(find).collect::<Option<Vec<_>>>() else { return Ok(Inks::Rgb(None, false)) };
-        // The RGBA read must fit too. Check it before reading transparency, including when the
-        // inks alone would be too large, so transparent layers aren't counted as memory fallbacks.
-        self.fits((5 * row as u64 + 4 * w as u64).saturating_mul(rows as u64))?;
+        // The four ink channels and the inks put together; then the inks and their TIFF. The
+        // transparency plane is dropped before the inks are read.
+        let native_fits = !too_many(w, rows) && (4 * row as u64 * rows as u64).saturating_add(out_len).max(encoded(out_len)) <= self.max_alloc;
+        // When the inks don't fit, the layer is read as RGBA whether it is opaque or not. Check
+        // that budget before reading transparency so transparent layers aren't counted as memory fallbacks.
+        if !native_fits {
+            self.fits((5 * row as u64 + 4 * w as u64).saturating_mul(rows as u64))?;
+        }
         let alpha = if let Some(data) = find(-1) {
             let alpha = alpha_plane(data, rows, row, h)?;
             // Opaque in 8 and 16 bits alike: every byte of every sample is 255. A layer that isn't
@@ -1220,9 +1225,7 @@ impl<F: Fn([f32; 4]) -> [f32; 3]> Builder<'_, F> {
         } else {
             None
         };
-        // The transparency and four ink channels read, and the inks put together; then the inks
-        // and their TIFF.
-        if too_many(w, rows) || (5 * row as u64 * rows as u64).saturating_add(out_len).max(encoded(out_len)) > self.max_alloc {
+        if !native_fits {
             return Ok(Inks::Rgb(alpha, true));
         }
         drop(alpha);
