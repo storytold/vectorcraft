@@ -4,6 +4,25 @@ use super::*;
 use crate::Services;
 use crate::tests::picks::{cancel_dialog, close_shown, draw_dialogs, open_dialogs, show_question};
 
+#[test]
+fn synchronous_and_background_svg_open_apply_standard_sizing_and_legacy_override() {
+    let bytes = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="48"><rect width="96" height="48"/></svg>"#;
+    for background in [false, true] {
+        for (params, expected) in [(json!({}), 72.0), (json!({"svgSizing": "legacy"}), 96.0)] {
+            let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+            app.session.prefs.svg_import_standard_sizing = true;
+            if background {
+                start_with(&mut app, "sizing.svg", bytes.to_vec(), params);
+                open_ready(&mut app);
+            } else {
+                crate::io::open_document(&mut app, "sizing.svg", bytes, None, &params).unwrap();
+            }
+            let board = &app.session.doc().unwrap().doc.artboards[0];
+            assert_eq!(board.rect.width(), expected, "background={background}");
+        }
+    }
+}
+
 /// #9286: both real open consumers apply the same preference/explicit-option precedence and bind
 /// the carried program to rendered text, rather than merely storing the requested option.
 #[test]
