@@ -1621,7 +1621,7 @@ fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
         _ => serde_json::Map::new(),
     };
     if e.id == vectorcraft_effects::addons::halftone::HALFTONE {
-        crate::dialogs::halftone::canonical_style(&mut values);
+        crate::dialogs::halftone::canonical_choices(&mut values);
     } else if e.id == vectorcraft_effects::RASTERIZE {
         raster_effects::preset_of(&mut values);
     }

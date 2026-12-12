@@ -298,7 +298,7 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
     } else if id == vectorcraft_effects::RASTERIZE {
         super::raster_effects::preset_of(&mut values);
     } else if id == vectorcraft_effects::addons::halftone::HALFTONE {
-        super::halftone::canonical_style(&mut values);
+        super::halftone::canonical_choices(&mut values);
     }
     values
 }

@@ -280,6 +280,245 @@ fn rgb_cmyk_converts_an_rgb_spot_definition() {
     assert!(plates["plates"].as_array().unwrap().iter().any(|p| p["name"] == "Spot RGB" && p["spot"] == true), "{plates}");
 }
 
+/// The fill of the first leaf object in the subtree of `id`, the object a paste or place reply
+/// names.
+fn leaf_fill_paint(s: &Session, id: &Value) -> Paint {
+    let id = NodeId(id.as_u64().unwrap());
+    let mut out = None;
+    s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+        if out.is_none() && n.children().is_none() {
+            out = Some(n.appearance.fill_paint());
+        }
+    });
+    out.unwrap()
+}
+
+/// The color of [`leaf_fill_paint`].
+fn leaf_fill(s: &Session, id: &Value) -> Color {
+    leaf_fill_paint(s, id).color().unwrap()
+}
+
+/// Paste, Paste in Front, Paste on All Artboards and a drop from an RGB document into a document
+/// in CMYK mode bring RGB colors in as CMYK, as Document Color Mode converts them: a plain fill,
+/// each gradient stop, a global swatch and a tint of it (both linked to the converted swatch). A
+/// spot color defined in Lab keeps its Lab definition.
+#[test]
+fn paste_into_a_cmyk_document_converts_rgb_colors() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut s, [plain, grad, _, filled, stroked, spot]) = reusable_paints_document();
+    let old_plain = fill_of(&s, plain).color().unwrap();
+    let Paint::Gradient(old_grad) = fill_of(&s, grad) else { panic!("not a gradient") };
+    let old_shared = s.doc().unwrap().doc.swatch("Shared").unwrap().paint.color().unwrap();
+    let old_spot = fill_of(&s, spot);
+    let source = s.documents()[0].uid;
+    s.execute("select.set", &json!({"ids": [plain.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    let r = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), to_cmyk(old_plain));
+    for cmd in ["edit.pasteInFront", "edit.pasteOnAllArtboards"] {
+        let r = s.execute(cmd, &json!({})).unwrap();
+        assert_eq!(leaf_fill(&s, &r["ids"][0]), to_cmyk(old_plain), "{cmd}");
+    }
+    let drop = |s: &mut Session, id: NodeId| {
+        let r = s.execute("edit.dropSelection", &json!({"sourceDocument": source, "ids": [id.0], "grab": [5, 5], "at": [50, 50]})).unwrap();
+        NodeId(r["ids"][0].as_u64().unwrap())
+    };
+    let g = drop(&mut s, grad);
+    let Paint::Gradient(new_grad) = fill_of(&s, g) else { panic!("not a gradient") };
+    let stops = |g: &vectorcraft_color::GradientPaint| g.gradient.stops.iter().map(|st| st.color).collect::<Vec<_>>();
+    assert_eq!(stops(&new_grad), stops(&old_grad).into_iter().map(to_cmyk).collect::<Vec<_>>());
+    let shared = to_cmyk(old_shared);
+    let f = drop(&mut s, filled);
+    assert_eq!(fill_of(&s, f), Paint::Solid { color: shared, swatch: Some("Shared".into()), tint: 1.0 });
+    assert_eq!(s.doc().unwrap().doc.swatch("Shared").unwrap().paint.color(), Some(shared));
+    let t = drop(&mut s, stroked);
+    let stroke = s.doc().unwrap().doc.node(t).unwrap().appearance.stroke_paint();
+    assert_eq!(stroke, Paint::Solid { color: shared.tinted(0.5), swatch: Some("Shared".into()), tint: 0.5 });
+    let p = drop(&mut s, spot);
+    assert_eq!(fill_of(&s, p), old_spot, "the spot color keeps its Lab definition");
+}
+
+/// Objects pasted back into the CMYK document they were copied from keep an RGB color they hold,
+/// and a paste into an RGB document keeps RGB colors.
+#[test]
+fn paste_keeps_rgb_in_its_own_document_and_in_rgb_documents() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    let id = rect(&mut s, 0.0, 0.0, 10.0, 10.0, json!("#000000"));
+    s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#3366cc", "keepModel": true})).unwrap();
+    let blue = Color::from_hex("#3366cc").unwrap();
+    assert_eq!(fill_of(&s, id).color(), Some(blue));
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let r = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), blue, "back in its own document");
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let r = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), blue, "in an RGB document");
+}
+
+/// Swatch conflicts are listed as the paste brings the swatches: an RGB global swatch pasted into
+/// a CMYK document whose swatch of that name holds its CMYK conversion is no conflict.
+#[test]
+fn swatch_conflicts_compare_the_cmyk_colors_a_paste_brings() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut s, [.., filled, _, _]) = reusable_paints_document();
+    let old_shared = s.doc().unwrap().doc.swatch("Shared").unwrap().paint.color().unwrap();
+    s.execute("select.set", &json!({"ids": [filled.0]})).unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Shared", "color": to_cmyk(old_shared), "global": true})).unwrap();
+    assert_eq!(s.execute("clipboard.conflicts", &json!({})).unwrap()["swatches"], json!([]));
+    // The paste agrees: the object links to the document's swatch, and nothing comes in renamed.
+    let r = s.execute("edit.paste", &json!({"swatchConflict": "add"})).unwrap();
+    assert_eq!(r["renamed"], json!([]), "{r}");
+    assert_eq!(leaf_fill_paint(&s, &r["ids"][0]), Paint::Solid { color: to_cmyk(old_shared), swatch: Some("Shared".into()), tint: 1.0 });
+    // A swatch of that name with another color still conflicts.
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Shared", "color": {"c": 10, "m": 0, "y": 0, "k": 0}, "global": true})).unwrap();
+    assert_eq!(s.execute("clipboard.conflicts", &json!({})).unwrap()["swatches"].as_array().map(Vec::len), Some(1));
+}
+
+/// Placing an SVG file or a library graphic into a document in CMYK mode brings its RGB colors in
+/// as CMYK; in an RGB document they stay RGB.
+#[test]
+fn place_into_a_cmyk_document_converts_rgb_colors() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><rect width="20" height="20" fill="#3366cc"/></svg>"##;
+    let place = json!({"name": "blue.svg", "dataBase64": vectorcraft_format::base64_encode(svg)});
+    let blue = Color::from_hex("#3366cc").unwrap();
+    let mut s = session();
+    let red = rect(&mut s, 0.0, 0.0, 10.0, 10.0, json!("#cc3322"));
+    s.execute("select.set", &json!({"ids": [red.0]})).unwrap();
+    let item = s.execute("library.add", &json!({"kind": "graphic"})).unwrap()["id"].clone();
+    let r = s.execute("file.place", &place).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), blue, "an RGB document keeps RGB");
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    let r = s.execute("file.place", &place).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), to_cmyk(blue));
+    let r = s.execute("library.use", &json!({"kind": "graphic", "item": item})).unwrap();
+    assert_eq!(leaf_fill(&s, &r["ids"][0]), to_cmyk(Color::from_hex("#cc3322").unwrap()));
+}
+
+/// A VectorCraft document placed as an editable copy into a document in CMYK mode brings its
+/// global swatch as CMYK, and a tint of it stays linked to the converted swatch at its tint.
+#[test]
+fn place_into_a_cmyk_document_converts_the_swatches_it_brings() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let blue = Color::from_hex("#3366cc").unwrap();
+    let mut src = session();
+    src.execute("swatch.new", &json!({"name": "Placed Blue", "color": "#3366cc", "global": true})).unwrap();
+    let id = rect(&mut src, 0.0, 0.0, 10.0, 10.0, json!("#000000"));
+    src.execute("paint.setFill", &json!({"ids": [id.0], "swatch": "Placed Blue", "tint": 50})).unwrap();
+    let bytes = vectorcraft_format::save_file(&src.doc().unwrap().doc);
+    let place = json!({"name": "art.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)});
+    let mut s = session();
+    s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
+    let r = s.execute("file.place", &place).unwrap();
+    let swatch = to_cmyk(blue);
+    assert_eq!(s.doc().unwrap().doc.swatch("Placed Blue").unwrap().paint.color(), Some(swatch));
+    let mut fills = vec![];
+    s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().walk(&mut |n| {
+        if n.children().is_none() && n.appearance.fill_paint() != Paint::None {
+            fills.push(n.appearance.fill_paint());
+        }
+    });
+    assert_eq!(fills, [Paint::Solid { color: swatch.tinted(0.5), swatch: Some("Placed Blue".into()), tint: 0.5 }]);
+}
+
+/// Brush art uses a linked tint, while the stroke overrides the library's Hue Shift key.
+fn tint_key_document() -> (Session, NodeId, Color) {
+    let mut s = session();
+    let base = Color::rgb(0.2, 0.4, 0.6);
+    s.execute("swatch.new", &json!({"name": "Brush Ink", "color": base, "global": true})).unwrap();
+    let art = rect(&mut s, 0.0, 0.0, 20.0, 5.0, json!(base));
+    s.execute("paint.setFill", &json!({"ids": [art.0], "swatch": "Brush Ink", "tint": 50})).unwrap();
+    s.execute("brush.new", &json!({"type": "art", "name": "Tint Bar", "ids": [art.0]})).unwrap();
+    let stroke = rect(&mut s, 30.0, 0.0, 20.0, 10.0, json!("#000000"));
+    s.execute("select.set", &json!({"ids": [stroke.0]})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Tint Bar"})).unwrap();
+    s.execute("brush.objectOptions", &json!({"params": {"colorization": {"method": "hueShift", "key": base.tinted(0.5)}}})).unwrap();
+    (s, stroke, base)
+}
+
+fn stroke_key(a: &vectorcraft_doc::Appearance) -> Color {
+    serde_json::from_value(a.stroke().unwrap().brush_options["colorization"]["key"].clone()).unwrap()
+}
+
+/// Clipboard conversion keeps overrides aligned with converted brush art.
+#[test]
+fn pasted_stroke_keys_follow_linked_brush_tints() {
+    check_transferred_stroke_keys(false);
+}
+
+/// Embedded placement keeps overrides aligned with converted brush art.
+#[test]
+fn placed_stroke_keys_follow_linked_brush_tints() {
+    check_transferred_stroke_keys(true);
+}
+
+fn check_transferred_stroke_keys(place: bool) {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut s, stroke, base) = tint_key_document();
+    let bytes = vectorcraft_format::save_file(&s.doc().unwrap().doc);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "colorMode": "cmyk"})).unwrap();
+    let (cmd, params) = if place {
+        ("file.place", json!({"name": "brush.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)}))
+    } else {
+        ("edit.paste", json!({}))
+    };
+    let r = s.execute(cmd, &params).unwrap();
+    let mut keys = Vec::new();
+    s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().walk(&mut |n| {
+        if n.appearance.stroke().is_some_and(|st| st.brush.is_some()) {
+            keys.push(stroke_key(&n.appearance));
+        }
+    });
+    assert!(!keys.is_empty(), "{cmd} brings the brushed stroke {stroke:?}");
+    assert!(keys.iter().all(|key| *key == to_cmyk(base).tinted(0.5)), "{cmd}: {keys:?}");
+}
+
+/// Graphic styles need the same matching pass; unmatched and unreadable overrides remain usable.
+#[test]
+fn brush_key_conversion_handles_styles_unmatched_and_unreadable_keys() {
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let (s, stroke, base) = tint_key_document();
+    let original = &s.doc().unwrap().doc;
+    let independent = Color::rgb(0.9, 0.1, 0.3);
+    for (brush, key) in [
+        (Some("Tint Bar"), json!(base.tinted(0.5))),
+        (Some("Tint Bar"), json!(independent)),
+        (Some("Missing"), json!(independent)),
+        (None, json!(independent)),
+        (Some("Tint Bar"), json!("invalid")),
+    ] {
+        let mut d = (**original).clone();
+        let n = d.node_mut(stroke).unwrap();
+        let st = n.appearance.stroke_mut().unwrap();
+        st.brush = brush.map(str::to_string);
+        st.brush_options.insert("colorization".into(), json!({"method": "hueShift", "key": key}));
+        let appearance = (*n.appearance).clone();
+        d.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Brushed", appearance));
+        cmd::colormgmt::convert_art_and_style_colors(&mut d, &|c| to_cmyk(*c));
+        for appearance in [&d.node(stroke).unwrap().appearance, &d.graphic_styles.last().unwrap().appearance] {
+            let actual = &appearance.stroke().unwrap().brush_options["colorization"]["key"];
+            if key.is_string() {
+                assert_eq!(actual, &key, "unreadable overrides stay unchanged");
+            } else {
+                let want = if key == json!(base.tinted(0.5)) { to_cmyk(base).tinted(0.5) } else { to_cmyk(independent) };
+                assert_eq!(serde_json::from_value::<Color>(actual.clone()).unwrap(), want, "brush: {brush:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn gamut_check_flags_unprintable_colours() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1240,7 +1479,7 @@ fn pdf_cmyk_document_writes_device_cmyk() {
     s.execute("object.convertDocumentColorMode", &json!({"mode": "cmyk"})).unwrap();
     let pdf = pdf_text(&s.doc().unwrap().doc);
     assert!(has_cmyk_op(&pdf), "CMYK colours are written with the DeviceCMYK `k` operator");
-    // RGB colours pasted into a CMYK document are separated on export.
+    // RGB colors left in a CMYK document (one set with keepModel) are separated on export.
     let mut s2 = session();
     rect(&mut s2, 0.0, 0.0, 10.0, 10.0, json!("#336699"));
     let mut d = (*s2.doc().unwrap().doc).clone();
