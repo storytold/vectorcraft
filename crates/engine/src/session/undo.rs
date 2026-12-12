@@ -19,7 +19,8 @@ impl Session {
             && st.undo_group.is_none()
         {
             let isolation = st.isolation;
-            st.undo_group = Some(UndoGroup { first: None, journal: vec![], steps: vec![], label, paint, gradient_marks, isolation });
+            st.undo_group =
+                Some(UndoGroup { replayable: false, first: None, journal: vec![], steps: vec![], label, paint, gradient_marks, isolation });
         }
     }
 
@@ -36,6 +37,7 @@ impl Session {
             if !open.contains(&st.uid) && st.undo_group.is_none() {
                 let isolation = st.isolation;
                 st.undo_group = Some(UndoGroup {
+                    replayable: true,
                     first: None,
                     journal: vec![],
                     steps: vec![],
@@ -87,11 +89,33 @@ impl Session {
     }
 
     /// Close the open undo groups: their edits stay one undo step or, `cancel`led (Escape), are
-    /// undone and dropped from the journal. A group begun with `edit.undoGroup.begin` ends too, so
-    /// documents opened after this open no undo group.
+    /// undone. Reverted journal entries are dropped unless replay needs their transcript to reproduce
+    /// retained session effects. A group begun with `edit.undoGroup.begin` ends too, so documents
+    /// opened after this open no undo group.
     pub fn end_undo_group(&mut self, cancel: bool) {
+        // Discarded commands can read edits this group will undo, for example Copy after a move.
+        // Keep the explicit Begin/End sequence and those producing edits so replay reads the same
+        // state before End cancels it. Live cancellation still restores the document and history.
+        let replay_cancel = cancel
+            && self.explicit_undo_group.is_some()
+            && (self
+                .docs
+                .iter()
+                .filter_map(|st| st.undo_group.as_ref())
+                .flat_map(|g| &g.journal)
+                .any(|(n, _)| self.journal.get(*n).is_some_and(|(id, p)| id == "command.batch" && p.get("discard") == Some(&Value::Bool(true))))
+                || self.held_interaction.as_ref().is_some_and(|held| held.interaction.inside_steps.is_some()));
+        if replay_cancel {
+            for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()).filter(|g| g.replayable) {
+                g.journal.clear();
+                g.steps.clear();
+            }
+        }
         self.explicit_undo_group = None;
         self.close_undo_groups(cancel, None);
+        if replay_cancel && self.depth == 0 {
+            self.journal.push(("edit.undoGroup.end".into(), serde_json::json!({"cancel": true})));
+        }
     }
 
     /// [`Session::end_undo_group`] without ending a group begun with `edit.undoGroup.begin`, for the
@@ -182,6 +206,9 @@ impl Session {
         let gone: Vec<usize> = journal.into_iter().filter(|(_, index)| index.is_none()).map(|(n, _)| n).collect();
         self.journal.remove(&gone);
         let below = |n: usize| gone.partition_point(|&m| m < n);
+        if let Some(held) = &mut self.held_interaction {
+            held.journal_start -= below(held.journal_start);
+        }
         for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
             g.journal.retain(|(n, _)| gone.binary_search(n).is_err());
             for (n, _) in &mut g.journal {
@@ -220,6 +247,11 @@ impl Session {
             return None;
         }
         let (mut rewritten, mut numbers) = (Vec::with_capacity(commands.len()), Vec::with_capacity(commands.len()));
+        // `inside: true` stays while step 0, the kept preview, stays; without it, every step left is inside.
+        let marks_preview = entry.get("inside") == Some(&Value::Bool(true));
+        let inside = if marks_preview { Some(0) } else { entry.get("inside").and_then(Value::as_u64) };
+        let preview_kept = marks_preview && kept(0);
+        let mut first_inside = 0;
         for (i, c) in commands.iter().enumerate() {
             if kept(i) {
                 numbers.push(Some(rewritten.len()));
@@ -230,10 +262,18 @@ impl Session {
                     rewritten.push(serde_json::json!({ "command": "document.activate", "params": { "index": index } }));
                 }
             }
+            if inside.is_some_and(|first| (i as u64) < first) {
+                first_inside = rewritten.len();
+            }
         }
         let (id, mut entry) = (id.clone(), entry.clone());
         if let Some(o) = entry.as_object_mut() {
             o.insert("commands".into(), Value::Array(rewritten));
+            if preview_kept {
+                o.insert("inside".into(), Value::Bool(true));
+            } else if inside.is_some() {
+                o.insert("inside".into(), serde_json::json!(first_inside));
+            }
         }
         self.journal.replace(n, (id, entry));
         Some(numbers)
@@ -320,6 +360,9 @@ impl Session {
             self.paint = scope.paint;
         }
         self.journal.truncate(scope.journal);
+        if let Some(held) = &mut self.held_interaction {
+            held.journal_start = held.journal_start.min(self.journal.len());
+        }
         // The next commands take the cut entries' numbers, so no open undo group keeps them.
         for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
             g.journal.retain(|&(n, _)| n < scope.journal);

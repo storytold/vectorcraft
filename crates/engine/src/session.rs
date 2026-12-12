@@ -15,5 +15,7 @@ mod edit;
 mod execute;
 mod undo;
 
+pub(crate) use edit::{release_placed_plane, take_changed_paints};
+
 #[cfg(test)]
 pub(crate) use edit::previews_run;

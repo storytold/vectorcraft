@@ -24,6 +24,82 @@ pub(crate) fn grid_kept(d: &Document, g: &PerspectiveGrid) -> bool {
     serde_json::to_value(&g).is_ok_and(|v| d.unknown.get(persp::DOC_KEY) == Some(&v))
 }
 
+/// Whether the grids have the same definition apart from view state and stored attachments.
+fn same_grid_definition(g: &PerspectiveGrid, was: &PerspectiveGrid) -> bool {
+    let (mut g, mut was) = (g.clone(), was.clone());
+    g.visible = was.visible;
+    g.plane = was.plane;
+    g.inferred = was.inferred;
+    g.locked = was.locked;
+    g.lock_station = was.lock_station;
+    g.snap = was.snap;
+    g.rulers = was.rulers;
+    g.attached.clear();
+    was.attached.clear();
+    serde_json::to_value(&g).ok() == serde_json::to_value(&was).ok()
+}
+
+/// Whether the grids place planes and frame points alike, apart from view state and attachments.
+fn same_grid_frame(g: &PerspectiveGrid, was: &PerspectiveGrid) -> bool {
+    let mut g = g.clone();
+    // Labels, colors, measurement display, gridline spacing and drawn extents do not move frame points.
+    g.name.clone_from(&was.name);
+    g.left_color = was.left_color;
+    g.right_color = was.right_color;
+    g.ground_color = was.ground_color;
+    g.opacity = was.opacity;
+    g.units.clone_from(&was.units);
+    g.scale = was.scale;
+    g.cell = was.cell;
+    g.extent = was.extent;
+    g.extent_right = was.extent_right;
+    g.height = was.height;
+    if g.kind == was.kind {
+        // One-point frames use a single receding axis and ignore the viewing angle.
+        if g.kind == 1 {
+            g.vp_right = was.vp_right;
+            g.angle = was.angle;
+        }
+        // Vertical axes converge only in three-point frames.
+        if matches!(g.kind, 1 | 2) {
+            g.vp_vertical = was.vp_vertical;
+        }
+    }
+    same_grid_definition(&g, was)
+}
+
+/// Copy grid view fields that still hold the preview's last write into an undo snapshot, transferring
+/// held points only between matching frames and preserving a snapshot whose stored grid matches.
+pub(crate) fn carry_grid_view(from: &Document, into: &mut Arc<Document>, fields: crate::interaction::GridViewChanges) {
+    let g = PerspectiveGrid::current(from);
+    let mut before = PerspectiveGrid::current(into);
+    if fields.inferred == Some(g.inferred) && (g.inferred.is_none() || same_grid_frame(&g, &before)) {
+        before.inferred = g.inferred;
+    }
+    if fields.visible == Some(g.visible) {
+        before.visible = g.visible;
+    }
+    if fields.plane == Some(g.plane) {
+        before.plane = g.plane;
+    }
+    if fields.locked == Some(g.locked) {
+        before.locked = g.locked;
+    }
+    if fields.lock_station == Some(g.lock_station) {
+        before.lock_station = g.lock_station;
+    }
+    if fields.snap == Some(g.snap) {
+        before.snap = g.snap;
+    }
+    if fields.rulers == Some(g.rulers) {
+        before.rulers = g.rulers;
+    }
+    before.keep_positioning_valid();
+    if !grid_kept(into, &before) {
+        store_grid(Arc::make_mut(into), &before);
+    }
+}
+
 /// Whether `now` differs from `before` only in the view state of its perspective grid (whether it
 /// shows, the active plane, the point Automatic Plane Positioning holds and the view options), the
 /// changes [`silent`] makes without an undo step.
@@ -55,17 +131,102 @@ pub(crate) fn only_grid_view_changed(now: &Document, before: &Document) -> bool 
     rest == normalized_before
 }
 
-/// Change view state of the grid without an undo step.
-pub(crate) fn silent(s: &mut Session, f: impl FnOnce(&mut PerspectiveGrid)) -> Result<PerspectiveGrid> {
+/// Apply the view fields targeted by `f` to an independent snapshot, keeping its grid definition.
+fn change_view_snapshot(was: &PerspectiveGrid, g: &PerspectiveGrid, snapshot: &mut Arc<Document>, f: &impl Fn(&mut PerspectiveGrid)) {
+    let b0 = grid_of(snapshot);
+    let mut b1 = b0.clone();
+    f(&mut b1);
+    let mut before = b0.clone();
+    if was.visible != g.visible || b1.visible != b0.visible {
+        before.visible = g.visible;
+    }
+    if was.plane != g.plane || b1.plane != b0.plane {
+        before.plane = g.plane;
+    }
+    if was.locked != g.locked || b1.locked != b0.locked {
+        before.locked = g.locked;
+    }
+    if was.lock_station != g.lock_station || b1.lock_station != b0.lock_station {
+        before.lock_station = g.lock_station;
+    }
+    if was.snap != g.snap || b1.snap != b0.snap {
+        before.snap = g.snap;
+    }
+    if was.rulers != g.rulers || b1.rulers != b0.rulers {
+        before.rulers = g.rulers;
+    }
+    let same_view = b1.visible == before.visible
+        && b1.plane == before.plane
+        && b1.locked == before.locked
+        && b1.lock_station == before.lock_station
+        && b1.snap == before.snap
+        && b1.rulers == before.rulers;
+    if (was.inferred != g.inferred || (same_view && b1.inferred != b0.inferred)) && (g.inferred.is_none() || same_grid_frame(&before, g)) {
+        before.inferred = g.inferred;
+    }
+    before.keep_positioning_valid();
+    if !grid_kept(snapshot, &before) {
+        store_grid(Arc::make_mut(snapshot), &before);
+    }
+}
+
+/// Change view state of the grid without an undo step. An outside command targets view fields it
+/// changes on either the shown grid or the snapshot, and copies their shown values to the snapshot
+/// while keeping its grid definition. A snapshot hold change targets the held point only when the
+/// closure resolves all other view fields to their merged values. Held points transfer only between
+/// matching frames, and the snapshot drops invalid holds. A preview changes only the shown document.
+pub(crate) fn silent(s: &mut Session, f: impl Fn(&mut PerspectiveGrid)) -> Result<PerspectiveGrid> {
+    let keep_view = !s.previewing && !s.batch_previewing;
+    let mut baseline = s.discard_grid_baseline.take();
     let st = s.doc_mut()?;
+    let shared = st.interaction.as_ref().is_some_and(|it| Arc::ptr_eq(&st.doc, &it.doc));
     let mut g = grid_of(&st.doc);
+    let was = g.clone();
     f(&mut g);
-    store_grid(Arc::make_mut(&mut st.doc), &g);
+    if was != g || !grid_kept(&st.doc, &g) {
+        store_grid(Arc::make_mut(&mut st.doc), &g);
+    }
     if let Some(it) = &mut st.interaction {
-        store_grid(Arc::make_mut(&mut it.doc), &g);
+        if was.inferred != g.inferred {
+            it.plane_placed = None;
+        }
+        if keep_view && shared {
+            it.doc = st.doc.clone();
+        } else if keep_view {
+            change_view_snapshot(&was, &g, &mut it.doc, &f);
+        } else {
+            if was.visible != g.visible {
+                it.grid_view.visible = Some(g.visible);
+            }
+            if was.plane != g.plane {
+                it.grid_view.plane = Some(g.plane);
+            }
+            if was.inferred != g.inferred {
+                it.grid_view.inferred = Some(g.inferred);
+            }
+            if was.locked != g.locked {
+                it.grid_view.locked = Some(g.locked);
+            }
+            if was.lock_station != g.lock_station {
+                it.grid_view.lock_station = Some(g.lock_station);
+            }
+            if was.snap != g.snap {
+                it.grid_view.snap = Some(g.snap);
+            }
+            if was.rulers != g.rulers {
+                it.grid_view.rulers = Some(g.rulers);
+            }
+        }
         it.revision = st.revision + 1;
     }
+    if keep_view
+        && let Some((uid, snapshot)) = &mut baseline
+        && *uid == st.uid
+    {
+        change_view_snapshot(&was, &g, snapshot, &f);
+    }
     st.revision += 1;
+    s.discard_grid_baseline = baseline;
     Ok(g)
 }
 

@@ -1245,3 +1245,49 @@ fn single_export_downloads_are_not_recorded() {
     assert_eq!(downloads.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Art.svg", "Art.png", "Art.pdf", "Selection.svg"]);
     assert!(downloads.iter().all(|(_, bytes)| !bytes.is_empty()));
 }
+
+/// Unsupported discard semantics are reported instead of silently losing retained-tab edits.
+#[test]
+fn recording_reports_discarded_preview_commands() {
+    for discard in [false, true] {
+        for fail in [false, true] {
+            let mut app = app_with_sets();
+            for _ in 0..2 {
+                app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+            }
+            app.run("document.activate", json!({"index": 0})).unwrap();
+            app.run(START_RECORDING, json!({})).unwrap();
+            let mut commands = vec![
+                json!({"command": "document.activate", "params": {"index": 1}}),
+                json!({"command": "shape.rectangle", "params": {"x": 10, "y": 10, "width": 20, "height": 20}}),
+            ];
+            if fail {
+                commands.push(json!({"command": "unknown.review"}));
+            }
+            let mut params = json!({"commands": commands});
+            if discard {
+                params["discard"] = json!(true);
+                params["inside"] = json!(0);
+            }
+            assert_eq!(app.run("command.batch", params).is_err(), fail);
+            let result = app.run(STOP_RECORDING, json!({})).unwrap();
+            assert_eq!(result.get("warning").is_some(), discard && !fail);
+            assert_eq!(app.ui.status.contains("could not be recorded"), discard && !fail);
+        }
+    }
+}
+
+/// The unsupported-preview warning does not replace a recording limit's more specific status.
+#[test]
+fn a_discarded_preview_recording_preserves_the_step_limit_status() {
+    let mut app = app_with_sets();
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    app.run(START_RECORDING, json!({})).unwrap();
+    for _ in 0..=10_000 {
+        app.session.journal.push(("object.move".into(), json!({"dx": 1, "dy": 0})));
+    }
+    app.session.journal.push(("command.batch".into(), json!({"discard": true, "inside": 0, "commands": []})));
+    let result = app.run(STOP_RECORDING, json!({})).unwrap();
+    assert!(result.get("warning").is_some(), "the result still reports the unsupported preview");
+    assert!(app.ui.status.contains("10,000"), "the status keeps the recording limit: {}", app.ui.status);
+}

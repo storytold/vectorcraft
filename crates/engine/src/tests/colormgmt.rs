@@ -1806,6 +1806,72 @@ fn document_mode_index_keeps_registration_and_missing_link_fallbacks() {
     }
 }
 
+/// A deferred preview converts through its own tab even after another tab becomes active.
+#[test]
+fn batch_deferred_conversion_uses_its_documents_profiles() {
+    if !super::in_own_process("tests::colormgmt::batch_deferred_conversion_uses_its_documents_profiles") {
+        return;
+    }
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
+    let own = cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let other = cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#33994d", "keepModel": true})).unwrap();
+    let before = s.paint.clone();
+    let Paint::Solid { color, .. } = before.fill else { panic!("solid fill expected") };
+    let convert = |cms: &cms::Cms| cms.convert(&color, cms::Model::Cmyk, cms.settings().intent);
+    let expected = Paint::solid(convert(&own));
+    assert_ne!(expected, Paint::solid(convert(&other)), "the assigned profiles produce different inks");
+    s.execute(
+        "command.batch",
+        &json!({"inside": true, "commands": [
+            {"command": "file.documentColorMode", "params": {"mode": "cmyk"}},
+            {"command": "document.activate", "params": {"index": 1}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.paint.fill, expected, "acceptance uses the preview tab's profiles");
+    assert_eq!(s.active, Some(1));
+    assert_eq!(cms::active_settings(), other.settings().clone(), "acceptance restores the front tab's profiles");
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.paint.fill, before.fill, "Undo restores the unconverted fill");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.paint.fill, expected, "Redo restores the conversion through the owning tab");
+}
+
+/// Visiting tabs without deferred paints, or rolling back a batch, preserves the front CMS.
+#[test]
+fn batch_paint_finalization_restores_front_profiles() {
+    if !super::in_own_process("tests::colormgmt::batch_paint_finalization_restores_front_profiles") {
+        return;
+    }
+    let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for fail in [false, true] {
+        let mut s = session();
+        s.execute("edit.assignProfile", &json!({"rgb": cms::WIDE_GAMUT_RGB})).unwrap();
+        let expected = cms::active_settings();
+        let original_mode = s.doc().unwrap().doc.color_mode;
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        s.execute("document.activate", &json!({"index": 0})).unwrap();
+        let before = s.paint.clone();
+        let mut commands = vec![json!({"command": "file.documentColorMode", "params": {"mode": "cmyk", "convert": false}})];
+        if fail {
+            commands.push(json!({"command": "document.activate", "params": {"index": 1}}));
+            commands.push(json!({"command": "unknown.review"}));
+        }
+        let result = s.execute("command.batch", &json!({"inside": true, "commands": commands}));
+        assert_eq!(result.is_err(), fail);
+        assert_eq!(s.active, Some(0), "success and rollback keep the original active tab");
+        assert_eq!(cms::active_settings(), expected, "the front tab's profiles survive finalization and rollback");
+        assert_eq!(s.paint, before, "convert: false and rollback leave the new-art paints alone");
+        assert_eq!(s.doc().unwrap().doc.color_mode, if fail { original_mode } else { ColorMode::Cmyk });
+    }
+}
+
 #[test]
 fn solo_plate_color_command_changes_the_preview_and_rejects_partial_updates() {
     let _g = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1834,4 +1900,32 @@ fn solo_plate_color_command_changes_the_preview_and_rejects_partial_updates() {
     let [r, g, b, _] = preview(&s).pixel(50, 50);
     assert!(r < 30 && r == g && g == b, "clearing the option restores grayscale coverage");
     assert_eq!(render(&s.doc().unwrap().doc, RenderOptions::default()).pixels, ordinary.pixels, "ordinary output ignores preview state");
+}
+
+/// A plain batch does not activate unrelated tabs' profiles during paint finalization.
+#[test]
+fn review_batch_skips_tabs_without_paint_handoffs() {
+    if !super::in_own_process("tests::colormgmt::review_batch_skips_tabs_without_paint_handoffs") {
+        return;
+    }
+    let mut s = session();
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA51_CMYK})).unwrap();
+    s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+    let before: Vec<_> = s.documents().iter().map(|st| st.revision).collect();
+    s.execute("command.batch", &json!({"commands": [{"command": "document.info"}]})).unwrap();
+    assert_eq!(s.documents().iter().map(|st| st.revision).collect::<Vec<_>>(), before);
+    assert!(s.execute("command.batch", &json!({"commands": [{"command": "unknown.review"}]})).is_err());
+    // A pending conversion still uses the profile of the tab that owns it.
+    let expected = cmd::colormgmt::doc_cms(&s.docs[0].doc).convert(&Color::rgb(1.0, 0.0, 0.0), cms::Model::Cmyk, cms::working().settings().intent);
+    s.execute("paint.setFill", &json!({"color": "#ff0000", "keepModel": true})).unwrap();
+    s.execute("document.activate", &json!({"index": 0})).unwrap();
+    s.execute(
+        "command.batch",
+        &json!({"inside": true, "commands": [
+            {"command": "file.documentColorMode", "params": {"mode": "cmyk"}},
+            {"command": "document.activate", "params": {"index": 1}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.paint.fill.color(), Some(expected));
 }

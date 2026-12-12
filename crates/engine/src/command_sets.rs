@@ -84,10 +84,18 @@ const REPLAY_ONLY: [(&str, &str); 41] = [
 ];
 
 /// `p`, the params of command `id`, without its [`REPLAY_ONLY`] values (a batch: its steps').
+/// A non-null `select.all` `editing` becomes true: an action selects the text being edited,
+/// or keeps the art selection when no text is being edited, without naming the original frame.
 pub(crate) fn strip_replay_only(id: &str, p: &mut Value) {
     let strip = |id: &str, p: &mut Value| {
         if let Value::Object(m) = p {
             m.retain(|k, _| !REPLAY_ONLY.iter().any(|&(c, key)| c == id && key == k));
+            if id == "select.all"
+                && let Some(editing) = m.get_mut("editing")
+                && !editing.is_null()
+            {
+                *editing = Value::Bool(true);
+            }
         }
     };
     strip(id, p);

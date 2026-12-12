@@ -143,6 +143,7 @@ impl Session {
             explicit_undo_group: None,
             batch_stash: None,
             batch_steps: None,
+            batch_commands: None,
             batch_paint_docs: Vec::new(),
             swatch_renames: Vec::new(),
             composite_names: Vec::new(),
@@ -166,6 +167,10 @@ impl Session {
             plugin_event_frames: false,
             settled_warnings: None,
             held_interaction: None,
+            interactions_begun: 0,
+            batch_previewing: false,
+            batch_direct_preview: false,
+            discard_grid_baseline: None,
             previewing: false,
             decoded_images: Default::default(),
             envelope_defaults: None,
@@ -513,6 +518,9 @@ impl Session {
             && let Some(label) = self.explicit_undo_group.clone()
         {
             self.begin_named_undo_group(label);
+            if let Some(g) = self.active_mut().and_then(|st| st.undo_group.as_mut()) {
+                g.replayable = true;
+            }
         }
         self.plugin_events_see_new_documents();
         i

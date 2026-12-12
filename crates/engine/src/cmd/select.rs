@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "All",
             ["Select"],
             Some("Cmd+A"),
-            "{} → {count}; while the Type tool edits text, all of that text instead → {editing, start, end} (byte offsets); in a frame of threaded text, the whole story: the tool edits the thread's first frame that holds text (selected when it was not) with the text of every frame selected → {editing, start, end, story: [id…] (the frames in thread order)}",
+            "{editing?: true or the id of a type object (default, or null: all the art; the journal gives it for a Select All of the text the Type tool edits in a batch or in threaded text: with no text being edited, true leaves the selection as it is, and an id selects that frame)} → {count}; while the Type tool edits text, all of that text instead → {editing, start, end} (byte offsets); in a frame of threaded text, the whole story: the tool edits the thread's first frame that holds text (selected when it was not) with the text of every frame selected → {editing, start, end, story: [id…] (the frames in thread order)}",
             has_doc,
             all
         ),
@@ -454,7 +454,20 @@ pub(crate) fn first_selectable(st: &DocState) -> Option<&Node> {
     st.selection.objects.iter().find(|id| is_selectable(&st.doc, st.isolation, &locks, **id)).and_then(|id| st.doc.node(*id))
 }
 
-fn all(s: &mut Session, _: &Value) -> Result<Value> {
+fn all(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "select.all";
+    // A Select All of the text being edited, saved in a journal: the frame it selected, if any.
+    let of_text = match p.get("editing") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(true)) => Some(None),
+        Some(v) => {
+            let id = checked_id(s, v, C)?;
+            if !matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+                return Err(bad(C, "`editing` must be true or the id of a type object"));
+            }
+            Some(Some(id))
+        }
+    };
     // While the Type tool edits text, Select All takes all of that text and leaves the art
     // selection as it is (Illustrator: text cursor in a text object).
     if s.tool_wants_text() {
@@ -477,6 +490,8 @@ fn all(s: &mut Session, _: &Value) -> Result<Value> {
             if !selected {
                 s.select(|_, sel| sel.set([first]))?;
             }
+            // A replay has no text being edited: it selects the frame.
+            s.note_journal("editing", if selected { json!(true) } else { json!(first.0) });
             let end = match s.doc()?.doc.node(first).map(|n| &n.kind) {
                 Some(NodeKind::Text(t)) => t.plain_text().len(),
                 _ => 0,
@@ -484,6 +499,7 @@ fn all(s: &mut Session, _: &Value) -> Result<Value> {
             return Ok(json!({ "editing": first.0, "start": 0, "end": end, "story": ids }));
         }
         s.set_tool_option("selectAll", &json!(true));
+        s.note_journal("editing", json!(true));
         let editing = s.tool_options()["editing"].clone();
         let id = editing.as_u64().map(NodeId);
         let end = id.and_then(|id| match &s.doc().ok()?.doc.node(id)?.kind {
@@ -491,6 +507,12 @@ fn all(s: &mut Session, _: &Value) -> Result<Value> {
             _ => None,
         });
         return Ok(json!({ "editing": editing, "start": 0, "end": end.unwrap_or(0) }));
+    }
+    if let Some(frame) = of_text {
+        if let Some(frame) = frame {
+            s.select(|_, sel| sel.set([frame]))?;
+        }
+        return Ok(json!({ "count": s.doc()?.selection.len() }));
     }
     let st = s.doc()?;
     let ids = selectable(&st.doc, st.isolation);

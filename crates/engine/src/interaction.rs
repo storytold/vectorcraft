@@ -4,6 +4,9 @@ use super::{Affine, Arc, Document, NodeId, Selection, Value};
 #[derive(Clone, Debug)]
 pub struct Interaction {
     pub label: String,
+    /// The number the session gave the interaction as it began ([`crate::Session::begin_interaction`]):
+    /// a command that changes its snapshot (a grid view change) still runs inside it.
+    pub(crate) serial: u64,
     /// The built-in effect the last preview applied or edited ([`crate::Session::edit_effect`]):
     /// the step the interaction records keeps it when `label` is the effect's name.
     pub(crate) effect: Option<&'static str>,
@@ -61,9 +64,12 @@ pub struct Interaction {
     /// The perspective transform the previews make (`perspective.transform` params): Transform
     /// Again repeats it once the drag is committed.
     pub perspective_again: Option<Value>,
-    /// A preview drew an object on, or attached one to, a plane held by Automatic Plane
-    /// Positioning: the plane goes back to its place once the drag is committed.
-    pub(crate) plane_placed: bool,
+    /// The point held by Automatic Plane Positioning when a command in the interaction last drew an
+    /// object on, or attached one to, the plane; a change of the held point clears it. Committing
+    /// releases the plane if it still holds this point.
+    pub(crate) plane_placed: Option<[f64; 3]>,
+    /// Grid view fields changed by preview commands that leave the snapshot alone.
+    pub(crate) grid_view: GridViewChanges,
     /// A transform or a perspective edit with `copy` keeps the copies it made of the snapshot here
     /// ([`PreviewCopies`]).
     pub(crate) copies: Option<Arc<PreviewCopies>>,
@@ -78,6 +84,74 @@ pub struct Interaction {
     pub(crate) gradient_marks: crate::cmd::gradient::GradientMarks,
     /// The gradient stop the previews show as selected ([`crate::Session::preview_stop`]), until the interaction ends.
     pub(crate) shown_stop: Option<crate::cmd::gradient::ShownStop>,
+    /// The journal entries of the top-level commands that ran inside the interaction since its
+    /// latest preview (a selection an automation client made while a panel previews), the latest
+    /// first. A commit journals them after the preview, as they acted on what it showed. The next
+    /// preview and a cancel take back what they did to the documents, and journal them so that a
+    /// replay does the same ([`crate::Session::preview`]).
+    pub(crate) inside_steps: Option<Arc<InsideStep>>,
+    /// The new-art paints before the first command in `inside_steps`: the paints those commands
+    /// changed stay when a commit, the next preview or a cancel puts back other paints.
+    pub(crate) inside_paint: Option<vectorcraft_tools::PaintDefaults>,
+    /// The inside-paint baseline converted with the parked preview, used only when merging paints at commit.
+    pub(crate) preview_inside_paint: Option<vectorcraft_tools::PaintDefaults>,
+}
+
+/// The latest values a preview wrote to grid view fields without an undo step.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GridViewChanges {
+    pub(crate) visible: Option<bool>,
+    pub(crate) plane: Option<vectorcraft_tools::distort::perspective::Plane>,
+    pub(crate) inferred: Option<Option<[f64; 3]>>,
+    pub(crate) locked: Option<bool>,
+    pub(crate) lock_station: Option<bool>,
+    pub(crate) snap: Option<bool>,
+    pub(crate) rulers: Option<bool>,
+}
+
+impl GridViewChanges {
+    pub(crate) fn is_empty(self) -> bool {
+        self.visible.is_none()
+            && self.plane.is_none()
+            && self.inferred.is_none()
+            && self.locked.is_none()
+            && self.lock_station.is_none()
+            && self.snap.is_none()
+            && self.rulers.is_none()
+    }
+}
+
+/// A command that ran inside an interaction, linked to the ones that ran before it, so a copy of
+/// the interaction shares them ([`Interaction::inside_steps`]).
+#[derive(Debug)]
+pub(crate) struct InsideStep {
+    pub(crate) id: String,
+    pub(crate) params: Value,
+    pub(crate) before: Option<Arc<InsideStep>>,
+}
+
+impl InsideStep {
+    /// The steps from the first to `last`.
+    pub(crate) fn in_order(last: Option<&Arc<InsideStep>>) -> Vec<(String, Value)> {
+        let mut steps = Vec::new();
+        let mut at = last;
+        while let Some(step) = at {
+            steps.push((step.id.clone(), step.params.clone()));
+            at = step.before.as_ref();
+        }
+        steps.reverse();
+        steps
+    }
+}
+
+impl Drop for InsideStep {
+    /// Drops the steps before this one one at a time, so a long list does not use the stack.
+    fn drop(&mut self) {
+        let mut next = self.before.take();
+        while let Some(step) = next {
+            next = Arc::try_unwrap(step).ok().and_then(|mut s| s.before.take());
+        }
+    }
 }
 
 impl Interaction {
@@ -111,6 +185,8 @@ pub(crate) struct HeldInteraction {
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The command's own selection steps went into the journal before it ran.
     pub(crate) journaled: bool,
+    /// The journal position before the outside command's selection and command entries.
+    pub(crate) journal_start: usize,
     /// The command returned an error.
     pub(crate) refused: bool,
 }
@@ -185,6 +261,8 @@ pub(crate) struct PreviewCopies {
 /// An open undo group ([`Session::begin_undo_group`]): the edits made in it are one undo step.
 #[derive(Clone, Debug)]
 pub struct UndoGroup {
+    /// Whether the journal records boundaries that recreate this group.
+    pub(crate) replayable: bool,
     /// The new-art paints from before the group's first command.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
     /// The selected gradient stop, midpoint and freeform point when the group began.

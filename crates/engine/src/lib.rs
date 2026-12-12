@@ -335,6 +335,9 @@ pub struct Session {
     /// groups: for each step, the documents ([`DocState::uid`]) whose undo groups it belongs to, and
     /// the index of the document it left active when it changed the active document.
     pub(crate) batch_steps: Option<Vec<(Vec<u64>, Option<usize>)>>,
+    /// After a `command.batch` preview ran its steps, until the preview records its entry: the
+    /// steps as the batch journals them, with the artboards and the values each took.
+    pub(crate) batch_commands: Option<Vec<Value>>,
     /// After `command.batch` kept a color-mode step's new-art colors, or a pattern command recorded
     /// the new-art paints it changed, until the top-level command has inherited the selection's
     /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the
@@ -469,6 +472,14 @@ pub struct Session {
     /// The interaction a command from outside the tool set aside while it runs
     /// ([`Session::outside_interaction`]).
     held_interaction: Option<HeldInteraction>,
+    /// How many interactions began in the session: the [`Interaction::serial`] of the next one.
+    pub(crate) interactions_begun: u64,
+    /// While a marked batch runs a preview step, its grid view changes belong to the preview.
+    pub(crate) batch_previewing: bool,
+    /// The current batch step replays a direct preview, whose color conversion waits for acceptance.
+    pub(crate) batch_direct_preview: bool,
+    /// A discard batch's original document, receiving only retained grid view writes.
+    pub(crate) discard_grid_baseline: Option<(u64, Arc<Document>)>,
     /// While [`Session::preview`] runs its command: its edits are the interaction's own.
     previewing: bool,
     /// The images Remove Background decoded during the interaction's preview steps, emptied when

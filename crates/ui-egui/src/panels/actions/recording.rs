@@ -93,18 +93,32 @@ fn record_into(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     Ok(json!({ "set": set, "action": at, "name": name }))
 }
 
+const DISCARDED_NOT_RECORDED: &str = "Discarded preview commands could not be recorded.";
+
+fn recording_has_discarded_commands(app: &VectorcraftApp) -> bool {
+    recording_start(app).is_some_and(|start| {
+        app.session.journal.since(start).iter().any(|(id, p)| id == "command.batch" && p.get("discard") == Some(&Value::Bool(true)))
+    })
+}
+
 /// `ui.action.stop {}`: ends the recording in progress and keeps its steps, in the action New
 /// Action or [`record`] made for it, or the action [`record`] named, at the place it named, as the
 /// bottom bar's Stop Playing/Recording does. It also ends a playback at Step by Step or Pause For, or one that
 /// waits at a stop, whose message box closes: the steps already played stay, and the rest do not
 /// run. With nothing recording or playing it changes nothing. Recorded steps past the limits of an
-/// action set file are left out ([`stop_recording`]). → {stopped}
+/// action set file are left out ([`stop_recording`]). Discarded preview commands are omitted and
+/// reported in the status bar and an optional `warning` in the result. → {stopped, warning?}
 pub fn stop(app: &mut VectorcraftApp, _: &Value) -> Result<Value, String> {
     let playing = app.ui.action_playing.take().is_some();
     close_stop_message(app);
     let recording = app.ui.recording.is_some();
+    let discarded = recording_has_discarded_commands(app);
     stop_recording(app);
-    Ok(json!({ "stopped": recording || playing }))
+    let mut result = json!({ "stopped": recording || playing });
+    if discarded {
+        result["warning"] = json!(DISCARDED_NOT_RECORDED);
+    }
+    Ok(result)
 }
 
 /// The journal entry the recording in progress records from.
@@ -405,6 +419,9 @@ fn put_recorded_in(list: &mut ActionList, flat: usize, steps: Vec<ActionStep>, a
 /// of an action set file ([`steps_that_fit`]) are left out, and the status bar names the limit.
 pub(super) fn stop_recording(app: &mut VectorcraftApp) {
     let Some(start) = recording_start(app) else { return };
+    if recording_has_discarded_commands(app) {
+        app.status(DISCARDED_NOT_RECORDED);
+    }
     let mut steps = app.session.journal_for_action(start);
     let (keep, limit) = steps_that_fit(app, &steps);
     steps.truncate(keep);

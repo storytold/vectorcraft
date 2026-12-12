@@ -452,16 +452,43 @@ pub(crate) fn convert_mode(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     if convert {
-        if s.in_interaction() && s.batch_stash.is_none() {
+        if (s.previewing && s.batch_stash.is_none()) || s.batch_direct_preview {
             if let Some(it) = &mut s.doc_mut()?.interaction {
                 it.deferred_color_mode = Some(DeferredColorMode { mode, intent, grays });
             }
         } else {
             let before = new_art_colors_before(s)?;
-            convert_new_art_colors(s, mode, intent, grays)?;
-            record_new_art_colors(s, before)?;
+            let current = s.paint.clone();
+            let parked = s.doc()?.interaction.as_ref().filter(|_| !s.previewing).and_then(|it| {
+                it.preview_paint.clone().map(|paint| {
+                    let baseline = it.preview_inside_paint.as_ref().or(it.inside_paint.as_ref()).unwrap_or(&current).clone();
+                    (paint, baseline)
+                })
+            });
+            if let Err(error) = convert_new_art_colors(s, mode, intent, grays) {
+                s.paint = current;
+                return Err(error);
+            }
+            if let Some((mut paint, mut baseline)) = parked {
+                // Convert the parked preview and its commit comparison baseline through the same converter.
+                for parked in [&mut paint, &mut baseline] {
+                    std::mem::swap(&mut s.paint, parked);
+                    let result = convert_new_art_colors(s, mode, intent, grays);
+                    std::mem::swap(&mut s.paint, parked);
+                    if let Err(error) = result {
+                        s.paint = current;
+                        return Err(error);
+                    }
+                }
+                if let Some(it) = &mut s.doc_mut()?.interaction {
+                    it.preview_paint = Some(paint);
+                    it.preview_inside_paint = Some(baseline);
+                }
+            }
+            let keep_snapshot = s.doc()?.interaction.is_some();
+            record_new_art_colors_with_snapshot(s, before, keep_snapshot)?;
         }
-    } else if s.batch_stash.is_some() || s.doc()?.undo_group.is_some() {
+    } else if (s.batch_stash.is_some() && !s.batch_direct_preview) || s.doc()?.undo_group.is_some() {
         let before = new_art_colors_before(s)?;
         record_new_art_colors(s, before)?;
     }
@@ -478,8 +505,7 @@ pub(crate) struct DeferredColorMode {
 
 /// Complete the deferred new-art conversion before the interaction becomes an Undo step.
 pub(crate) fn commit_new_art_colors(s: &mut Session) -> Result<()> {
-    let pending =
-        s.doc()?.interaction.as_ref().filter(|it| it.preview.is_some() && it.color_mode_paints.is_none()).and_then(|it| it.deferred_color_mode);
+    let pending = s.doc()?.interaction.as_ref().filter(|it| it.color_mode_paints.is_none()).and_then(|it| it.deferred_color_mode);
     if let Some(DeferredColorMode { mode, intent, grays }) = pending {
         let before = new_art_colors_before(s)?;
         convert_new_art_colors(s, mode, intent, grays)?;
@@ -491,8 +517,13 @@ pub(crate) fn commit_new_art_colors(s: &mut Session) -> Result<()> {
 /// Record new-art paints `before` and the session's current ones with the step just made (or the
 /// interaction or undo group in progress), so Undo puts `before` back and Redo the current ones.
 pub(super) fn record_new_art_colors(s: &mut Session, before: vectorcraft_tools::PaintDefaults) -> Result<()> {
+    record_new_art_colors_with_snapshot(s, before, false)
+}
+
+/// Keep an unchanged snapshot for an inside conversion so commit can record later paint changes.
+fn record_new_art_colors_with_snapshot(s: &mut Session, before: vectorcraft_tools::PaintDefaults, keep_snapshot: bool) -> Result<()> {
     let after = s.paint.clone();
-    if before != after || s.batch_stash.is_some() || s.doc()?.undo_group.is_some() {
+    if keep_snapshot || before != after || s.batch_stash.is_some() || s.doc()?.undo_group.is_some() {
         let st = s.doc_mut()?;
         let slot = if let Some(it) = &mut st.interaction {
             Some(&mut it.color_mode_paints)

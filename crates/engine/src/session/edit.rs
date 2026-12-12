@@ -4,6 +4,23 @@ use super::{
 };
 use crate::doc_state::{kept_from, objects_only};
 
+struct DroppedInside {
+    paints: Option<(vectorcraft_tools::PaintDefaults, vectorcraft_tools::PaintDefaults)>,
+    journal: usize,
+}
+
+/// Release the point used by a kept interaction as view state if it is still held. Undoing the
+/// step holds it again.
+pub(crate) fn release_placed_plane(st: &mut crate::DocState, plane_placed: Option<[f64; 3]>) {
+    if plane_placed.is_some()
+        && vectorcraft_tools::distort::perspective::PerspectiveGrid::positioning(&st.doc)
+        && vectorcraft_tools::distort::perspective::PerspectiveGrid::current(&st.doc).inferred == plane_placed
+    {
+        vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(Arc::make_mut(&mut st.doc));
+        st.revision += 1;
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// How many times [`Session::preview`] ran on this thread.
@@ -411,7 +428,8 @@ impl Session {
     /// another dialog began (it builds its preview from commands), for typing in progress
     /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen (an edit made outside
     /// it ends the path it draws), and for a copy made with `object.transform` during a drag that
-    /// copies (it copies the document as the drag's move left it). A command that settles,
+    /// copies (it copies the document as the drag's move left it). A command that runs inside is
+    /// journaled when a commit keeps what it did ([`crate::Interaction::inside_steps`]). A command that settles,
     /// commits or cancels the interaction, or that hands the active tool actions to apply, gets it
     /// back first ([`Session::put_back_interaction`]), as it found it.
     pub(crate) fn outside_interaction(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
@@ -448,6 +466,7 @@ impl Session {
             .then(|| selection_steps(&st.selection, &interaction.selection, &st.doc, st.active_layer, &st.highlighted_rows()));
         let (uid, state) = (st.uid, crate::interaction::ViewState::of(st));
         let paint = self.paint.clone();
+        let journal_start = self.journal.len();
         let journaled = reselect.is_some();
         if let Some(steps) = reselect {
             let (from, grouped) = (self.journal.len(), self.undo_group_docs());
@@ -456,7 +475,7 @@ impl Session {
             }
             self.journal_in_undo_groups(Some(uid), &grouped, from);
         }
-        self.held_interaction = Some(crate::HeldInteraction { uid, interaction, shown, state, paint, journaled, refused: false });
+        self.held_interaction = Some(crate::HeldInteraction { uid, interaction, shown, state, paint, journaled, journal_start, refused: false });
         if previewed {
             self.sync_front_profiles();
         }
@@ -479,7 +498,9 @@ impl Session {
     /// than a move. A document the command left an interaction of its own on keeps that one.
     /// A dialog adopts the command's selection and paints and reruns its preview on its next pass.
     pub(crate) fn put_back_interaction(&mut self) {
-        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, paint, journaled, refused }) = self.held_interaction.take() else {
+        let Some(crate::HeldInteraction { uid, interaction: mut it, shown, state, paint, journaled, journal_start, refused }) =
+            self.held_interaction.take()
+        else {
             return;
         };
         // A selection command loaded the paints of the selection it made into the fill and stroke
@@ -576,14 +597,20 @@ impl Session {
         // The drag's anchors and segments are numbered in the paths it began on. When the command
         // changed one of those paths in more than a move, the numbers can name other points, and
         // the drag ends without a step.
-        if renumbered(&it.selection, &it.doc, &st.doc) {
+        let ends = renumbered(&it.selection, &it.doc, &st.doc);
+        self.journal_rebased_inside(&mut it, journal_start);
+        if ends {
             self.clear_deferred_overlay_cache();
             return;
         }
+        let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.gradient_marks = gradient_marks;
         st.revision += 1;
         it.revision = st.revision;
+        // The commands that ran inside acted on the preview, which starts again from what the command left.
+        it.inside_paint = None;
+        it.preview_inside_paint = None;
         // The drag acts on the objects it began with: a selection the command made (a paste, a
         // duplicate, Select All) does not change what the drag moves. A dialog's preview acts on
         // the selection the command left, and its dialog previews again on its next pass, from the
@@ -593,6 +620,9 @@ impl Session {
                 it.selection = Arc::new(st.selection.clone());
             }
             it.preview = None;
+            it.deferred_color_mode = None;
+            it.preview_paint = None;
+            it.color_mode_paints = None;
         } else {
             it.selection = Arc::new(drag_selection(&it.selection, &st.doc));
         }
@@ -604,6 +634,9 @@ impl Session {
         // A preview left naming none has nothing to apply, and the drag records no step.
         if it.preview.as_mut().is_some_and(|(_, p)| !drag_targets(p, &began, &st.doc)) {
             it.preview = None;
+            it.deferred_color_mode = None;
+            it.preview_paint = None;
+            it.color_mode_paints = None;
         }
         it.copies = None;
         it.move_box = std::sync::OnceLock::new();
@@ -678,6 +711,7 @@ impl Session {
         }
         self.clear_deferred_overlay_cache();
         let paint = self.paint.clone();
+        let serial = self.interactions_begun;
         let gradient_marks = self.gradient_marks();
         let st = self.doc_mut()?;
         if st.interaction.is_some() {
@@ -685,6 +719,7 @@ impl Session {
         }
         st.interaction = Some(Interaction {
             label: label.to_string(),
+            serial,
             effect: None,
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
@@ -709,18 +744,29 @@ impl Session {
             variables_highlight: st.variables_highlight.clone(),
             isolation: st.isolation,
             perspective_again: None,
-            plane_placed: false,
+            plane_placed: None,
+            grid_view: Default::default(),
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
             gradient_marks,
             shown_stop: None,
+            inside_steps: None,
+            inside_paint: None,
+            preview_inside_paint: None,
         });
+        self.interactions_begun += 1;
         Ok(())
     }
 
     /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
     pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
+        if cmd.starts_with("edit.undoGroup.") {
+            return Err(cmd::bad(cmd, "`edit.undoGroup.*` commands are not accepted in a preview"));
+        }
+        if cmd == "prefs.import" {
+            return Err(cmd::bad(cmd, "`prefs.import` is not accepted in a preview"));
+        }
         #[cfg(test)]
         PREVIEWS.set(PREVIEWS.get() + 1);
         self.put_back_interaction();
@@ -729,6 +775,7 @@ impl Session {
         }
         self.restore_preview_appearance_item();
         let before_item = self.active_appearance_item.clone();
+        let inside_paints = self.journal_dropped_inside();
         // While the active tool paints with the chosen fill or stroke (the Live Paint Bucket, the
         // Shape Builder), paint previews of that kind change only the colors it paints with, so each
         // preview starts from the colors the interaction began with; so does a preview with
@@ -768,12 +815,16 @@ impl Session {
             it.preview_paint = None;
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
-            it.plane_placed = false;
+            it.plane_placed = None;
+            it.grid_view = Default::default();
             // The effect the preview below applies or edits marks the step, not an earlier one's.
             it.effect = None;
             if selection_changed {
                 st.selection.clone_from(&it.selection);
             }
+            st.active_layer = it.active_layer;
+            st.layer_rows.clone_from(&it.layer_rows);
+            st.variables_highlight.clone_from(&it.variables_highlight);
             // Guides locked and slices locked or hidden during the interaction stay deselected,
             // even when the preview fails.
             deselect_hidden(&menu, &st.doc, &mut st.selection);
@@ -799,6 +850,10 @@ impl Session {
         } else if let Some(before) = &inherited {
             self.paint.clone_from(before);
         }
+        // The new-art paints the commands that ran inside changed stay, as the journal replays them.
+        if let Some((before, after)) = inside_paints.as_ref().and_then(|dropped| dropped.paints.as_ref()) {
+            take_changed_paints(&mut self.paint, before, after);
+        }
         let base = base.unwrap_or_else(|| self.paint.clone());
         self.pending_paint = None;
         // The previous preview's Assign Profile is undone with it.
@@ -817,7 +872,14 @@ impl Session {
         if let Some(paint) = color_mode_paint {
             self.paint = paint;
         }
-        let params = self.noted(params);
+        let mut params = self.noted(params);
+        // A batch's entry has its steps as the batch journals them, each naming the artboard it took.
+        if let Some(commands) = self.batch_commands.take()
+            && cmd == "command.batch"
+            && let Some(o) = params.as_object_mut()
+        {
+            o.insert("commands".into(), Value::Array(commands));
+        }
         let batch_paint = (r.is_ok() && cmd == "command.batch").then(|| self.paint.clone());
         // A failed preview leaves the document at the snapshot, so the new-art paints that earlier
         // previews changed (a `paint.*` preview with nothing selected) go back to the paints from
@@ -825,6 +887,8 @@ impl Session {
         if r.is_err() {
             self.paint.clone_from(&base);
         }
+        // A failed replacement keeps the paint baseline from before the discarded preview.
+        self.finish_dropped_inside(inside_paints, r.is_ok() && !restore_paint && inherited.is_none(), true);
         let after_paint = r.is_ok().then(|| (base, self.paint.clone()));
         let after_item = self.active_appearance_item.clone();
         // A preview advances rollbacks when it discards an earlier preview that allocated node IDs, or
@@ -881,16 +945,24 @@ impl Session {
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
         self.put_back_interaction();
-        if let Some(paint) = self.active().and_then(|st| st.interaction.as_ref()).and_then(|it| it.preview_paint.clone()) {
+        if let Some(it) = self.active().and_then(|st| st.interaction.as_ref())
+            && let Some(mut paint) = it.preview_paint.clone()
+        {
+            if let Some(before) = it.preview_inside_paint.as_ref().or(it.inside_paint.as_ref()) {
+                take_changed_paints(&mut paint, before, &self.paint);
+            }
             self.paint = paint;
         }
         // A failed last preview leaves nothing to commit, so the paints an earlier preview set go too.
-        if let Some(paint) = self
+        if let Some(it) = self
             .active()
             .and_then(|st| st.interaction.as_ref())
             .filter(|it| it.preview.is_none() && (it.inherited_preview_paint.is_some() || it.inherited_preview_paint_used))
-            .map(|it| it.paint.clone())
         {
+            let mut paint = it.paint.clone();
+            if let Some(before) = &it.inside_paint {
+                take_changed_paints(&mut paint, before, &self.paint);
+            }
             self.paint = paint;
         }
         self.remember_pending_paint();
@@ -898,7 +970,26 @@ impl Session {
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
-        let Some(preview) = it.preview.take() else { return Ok(()) };
+        let inside = crate::interaction::InsideStep::in_order(it.inside_steps.take().as_ref());
+        let Some(preview) = it.preview.take() else {
+            // Edits made by the commands that ran inside are one undo step, as in a batch.
+            if !inside.is_empty() {
+                let label = it.label.clone();
+                let changed = !st.same_content(&it.doc);
+                let plane_placed = it.plane_placed;
+                st.record_preview_repeat(None, changed, it.perspective_again.take());
+                if let Some((_, after)) = &mut it.color_mode_paints {
+                    after.clone_from(&paint);
+                }
+                st.keep_interaction(it);
+                release_placed_plane(st, plane_placed);
+                self.journal_kept(&label, None, inside, false);
+            }
+            if self.depth == 0 {
+                self.trim_histories();
+            }
+            return Ok(());
+        };
         if let Some((_, after)) = &mut it.color_mode_paints {
             after.clone_from(&paint);
         }
@@ -912,63 +1003,76 @@ impl Session {
             ("Copy", false) if preview.0 == "object.transform" => it.label = "Move".into(),
             _ => {}
         }
-        // A preview that left the document as it was records no Transform Again either (as
-        // `keep_interaction` records no undo step): the last real transformation stands.
-        let changed = !Arc::ptr_eq(&it.doc, &st.doc);
-        // How far a drag of direct-selected anchors moved them (`path.moveAnchors`).
-        let moved = craft_geom::Vec2::new(
-            preview.1.get("dx").and_then(Value::as_f64).unwrap_or(0.0),
-            preview.1.get("dy").and_then(Value::as_f64).unwrap_or(0.0),
-        );
+        let label = it.label.clone();
+        let changed = !st.same_content(&it.doc);
         st.keep_interaction(it);
-        // The drag drew an object on, or attached one to, the plane Automatic Plane Positioning
-        // held: the plane is back in its place now, as view state (undoing the drag holds it again).
-        if plane_placed && vectorcraft_tools::distort::perspective::PerspectiveGrid::positioning(&st.doc) {
-            vectorcraft_tools::distort::perspective::PerspectiveGrid::end_positioning(Arc::make_mut(&mut st.doc));
-            st.revision += 1;
-        }
-        if preview.0 == "object.transform" && changed {
-            let m = cmd::matrix_param(&preview.1, "matrix");
-            if let Some(m) = m {
-                // The options are the last preview's params with the values it noted, without the
-                // matrix, the ids and `drawBehind` (Transform Again puts its copies above).
-                let mut options = preview.1.clone();
-                if let Some(o) = options.as_object_mut() {
-                    o.remove("matrix");
-                    o.remove("ids");
-                    o.remove("drawBehind");
-                }
-                st.last_transform = Some(LastTransform::Matrix(m, options));
-                st.last_perspective = None;
-            }
-        } else if preview.0 == "path.moveAnchors" && (moved.x != 0.0 || moved.y != 0.0) {
-            // A drag of direct-selected anchors (from an anchor, or from a fill with anchors
-            // selected): Transform Again moves the selected anchors and the objects selected whole
-            // by the same distance. A drag that ends where it began leaves the last transform.
-            let mut options = serde_json::json!({ "copy": false });
-            for key in ["patterns", "interpolate"] {
-                if let Some(v) = preview.1.get(key) {
-                    options[key] = v.clone();
-                }
-            }
-            st.last_transform = Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options));
-            st.last_perspective = None;
-        } else if preview.0 == "object.transformEach" && changed {
-            // Transform Again repeats it as it stood when OK was pressed.
-            st.last_transform = Some(LastTransform::Each(preview.1.clone()));
-            st.last_perspective = None;
-        }
-        if perspective_again.is_some() {
-            st.last_perspective = perspective_again;
-        }
-        let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
-        self.note_shape_drawn(&preview.0, &preview.1);
-        self.journal.push(preview);
-        self.journal_in_undo_groups(doc, &grouped, journal);
+        release_placed_plane(st, plane_placed);
+        st.record_preview_repeat(Some((&preview.0, &preview.1)), changed, perspective_again);
+        self.journal_kept(&label, Some(preview), inside, false);
         if self.depth == 0 {
             self.trim_histories();
         }
         Ok(())
+    }
+
+    /// Journal what an interaction named `label` kept as one undo step: its last `preview`, then the
+    /// commands that ran inside it after that preview ([`crate::Interaction::inside_steps`]), which
+    /// acted on what the preview showed. With such commands, the entry is a `command.batch` named
+    /// `label`, which replays as the one undo step the commit made. A batch preview's steps join
+    /// the others, as batches do not nest. `inside: true` makes step 0 the kept preview and records
+    /// Transform Again as a commit does; later steps get separate-command paint handling. An integer
+    /// marks the first inside step (0 means no preview); earlier steps form a batch preview with no
+    /// Transform Again and one paint refresh afterward. Inside steps get separate-command paint
+    /// handling, and a marked batch also records the perspective repeat its steps left. With
+    /// `discard`, for commands the next preview or a cancel takes back, the entry has `discard: true`:
+    /// a replay puts the interaction's document back after the steps, as the live session does.
+    fn journal_kept(&mut self, label: &str, preview: Option<(String, Value)>, inside: Vec<(String, Value)>, discard: bool) {
+        let preview =
+            preview.filter(|(id, p)| id != "command.batch" || p.get("commands").and_then(Value::as_array).is_some_and(|steps| !steps.is_empty()));
+        let entry = if inside.is_empty() {
+            let Some((id, mut params)) = preview else { return };
+            if id == "command.batch" {
+                let steps = params.get("commands").and_then(Value::as_array).map_or(0, Vec::len);
+                if let Some(o) = params.as_object_mut() {
+                    o.entry("inside").or_insert_with(|| serde_json::json!(steps));
+                }
+            }
+            (id, params)
+        } else {
+            let mut commands = Vec::with_capacity(inside.len() + 1);
+            let mut first_inside = serde_json::json!(0);
+            let mut preview_file_access = false;
+            match preview {
+                Some((id, p)) if id == "command.batch" => {
+                    preview_file_access = p.get("fileAccess") == Some(&Value::Bool(false));
+                    commands.extend(p.get("commands").and_then(Value::as_array).into_iter().flatten().cloned());
+                    first_inside = p.get("inside").cloned().unwrap_or_else(|| serde_json::json!(commands.len()));
+                }
+                Some((id, p)) => {
+                    first_inside = Value::Bool(true);
+                    commands.push(serde_json::json!({ "command": id, "params": p }));
+                }
+                None => {}
+            }
+            commands.extend(inside.into_iter().map(|(id, p)| serde_json::json!({ "command": id, "params": p })));
+            let mut params = serde_json::json!({ "label": label, "commands": commands, "inside": first_inside });
+            if preview_file_access {
+                params["previewFileAccess"] = Value::Bool(false);
+            }
+            if discard {
+                params["discard"] = Value::Bool(true);
+                let preserve_paint =
+                    self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.used_defaults_only || it.preserve_paint_on_cancel);
+                params["preservePaint"] = Value::Bool(preserve_paint);
+            }
+            ("command.batch".to_string(), params)
+        };
+        let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
+        if !discard {
+            self.note_shape_drawn(&entry.0, &entry.1);
+        }
+        self.journal.push(entry);
+        self.journal_in_undo_groups(doc, &grouped, journal);
     }
 
     /// Remember the paint a live preview applied (as its interaction is kept).
@@ -991,6 +1095,7 @@ impl Session {
         let open = self.in_interaction() || self.holds_interaction();
         self.put_back_interaction();
         self.restore_preview_appearance_item();
+        let inside_paints = self.journal_dropped_inside();
         self.clear_deferred_overlay_cache();
         self.decoded_images.empty();
         self.pending_paint = None;
@@ -1003,7 +1108,7 @@ impl Session {
         // With New Art Has Basic Appearance off, a preview that selected new art from an empty
         // selection gave that art's appearance to the new-art paints; after the undo nothing is
         // selected to take them from, so the cancel puts back the paints the interaction began with.
-        if let Some(paint) = self
+        let restored_paint = self
             .active()
             .and_then(|st| st.interaction.as_ref())
             .filter(|it| {
@@ -1017,9 +1122,13 @@ impl Session {
                     || it.inherited_preview_paint_used
                     || (!self.prefs.new_art_basic && it.preview.is_some() && it.selection.is_empty())
             })
-            .map(|it| it.paint.clone())
-        {
-            self.paint = paint;
+            .map(|it| it.paint.clone());
+        if let Some(paint) = &restored_paint {
+            self.paint.clone_from(paint);
+        }
+        // The new-art paints the commands that ran inside changed stay, as the journal replays them.
+        if let Some((before, after)) = inside_paints.as_ref().and_then(|dropped| dropped.paints.as_ref()) {
+            take_changed_paints(&mut self.paint, before, after);
         }
         let menu = self.menu.clone();
         let st = self.doc_mut()?;
@@ -1035,10 +1144,78 @@ impl Session {
         if !used_defaults_only && !preserve_paint {
             self.inherit_new_art();
         }
+        self.finish_dropped_inside(inside_paints, restored_paint.is_none(), used_defaults_only || preserve_paint);
         if open {
             self.plugin_events_interaction_ended();
         }
         Ok(())
+    }
+
+    /// Before the next preview or a cancel takes back the commands that ran inside the interaction
+    /// ([`crate::Interaction::inside_steps`]): journal them after the preview they acted on, as a
+    /// `command.batch` with `discard: true`, which a replay runs and then puts the interaction's document back,
+    /// keeping the session state the commands changed (the new-art paints, the clipboard), as the
+    /// live session keeps it. Returns the paint changes to keep and the entry to finish after the reset.
+    fn journal_dropped_inside(&mut self) -> Option<DroppedInside> {
+        let after = self.paint.clone();
+        let it = self.active_mut().and_then(|st| st.interaction.as_mut())?;
+        let before = it.inside_paint.take();
+        it.preview_inside_paint = None;
+        let inside = crate::interaction::InsideStep::in_order(it.inside_steps.take().as_ref());
+        if inside.is_empty() {
+            return None;
+        }
+        // The paints that later previews and a cancel put back keep the fields those commands changed.
+        if let Some(before) = &before {
+            take_changed_paints(&mut it.paint, before, &after);
+        }
+        let (label, preview) = (it.label.clone(), it.preview.clone());
+        let journal = self.journal.len();
+        self.journal_kept(&label, preview, inside, true);
+        Some(DroppedInside { paints: before.map(|before| (before, after)), journal })
+    }
+
+    /// When a command run outside the interaction changes its document, journal the commands that
+    /// ran inside its preview as a discard batch at `journal_start`, before the outside command's
+    /// selection steps and edit, so a replay runs them against the preview they acted on.
+    fn journal_rebased_inside(&mut self, it: &mut Interaction, journal_start: usize) {
+        let inside = crate::interaction::InsideStep::in_order(it.inside_steps.take().as_ref());
+        if inside.is_empty() {
+            return;
+        }
+        let last = self.journal.len();
+        self.journal_kept(&it.label, it.preview.clone(), inside, true);
+        self.finish_dropped_inside(Some(DroppedInside { paints: None, journal: last }), true, true);
+        let Some(entry) = self.journal.get(last).cloned() else { return };
+        for n in (journal_start..last).rev() {
+            if let Some(entry) = self.journal.get(n).cloned() {
+                self.journal.replace(n + 1, entry);
+            }
+        }
+        self.journal.replace(journal_start, entry);
+        // Undo groups keep referring to the same entries after the discard entry moves before them.
+        for g in self.docs.iter_mut().filter_map(|st| st.undo_group.as_mut()) {
+            for n in g.journal.iter_mut().map(|(n, _)| n).chain(g.steps.iter_mut().map(|(n, _)| n)) {
+                if *n == last {
+                    *n = journal_start;
+                } else if *n >= journal_start && *n < last {
+                    *n += 1;
+                }
+            }
+            g.journal.sort_unstable_by_key(|(n, _)| *n);
+            g.steps.sort_unstable_by_key(|(n, _)| *n);
+        }
+    }
+
+    /// Record which paint baseline the reset used and whether it refreshed from the restored selection.
+    fn finish_dropped_inside(&mut self, dropped: Option<DroppedInside>, keep_preview_paint: bool, preserve_paint: bool) {
+        if let Some(dropped) = dropped
+            && let Some((id, mut params)) = self.journal.get(dropped.journal).cloned()
+        {
+            params["keepPreviewPaint"] = Value::Bool(keep_preview_paint);
+            params["preservePaint"] = Value::Bool(preserve_paint);
+            self.journal.replace(dropped.journal, (id, params));
+        }
     }
 
     pub fn in_interaction(&self) -> bool {
@@ -1048,7 +1225,7 @@ impl Session {
 
 /// Copy into `target` each field of `now` that differs from `left`. The pattern lists every field,
 /// so a field added to `PaintDefaults` does not compile until it is handled here.
-fn take_changed_paints(
+pub(crate) fn take_changed_paints(
     target: &mut vectorcraft_tools::PaintDefaults,
     left: &vectorcraft_tools::PaintDefaults,
     now: &vectorcraft_tools::PaintDefaults,
@@ -1272,4 +1449,50 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
         steps.push(("select.key".into(), json!({ "id": key.0 })));
     }
     steps
+}
+
+impl crate::DocState {
+    /// Records the kept preview's transform and any perspective repeat from its interaction.
+    pub(crate) fn record_preview_repeat(&mut self, preview: Option<(&str, &Value)>, changed: bool, perspective_again: Option<Value>) {
+        if let Some((command, params)) = preview {
+            let moved = craft_geom::Vec2::new(
+                params.get("dx").and_then(Value::as_f64).unwrap_or(0.0),
+                params.get("dy").and_then(Value::as_f64).unwrap_or(0.0),
+            );
+            if command == "object.transform" && changed {
+                let m = cmd::matrix_param(params, "matrix");
+                if let Some(m) = m {
+                    // The options are the last preview's params with the values it noted, without the
+                    // matrix, the ids and `drawBehind` (Transform Again puts its copies above).
+                    let mut options = params.clone();
+                    if let Some(o) = options.as_object_mut() {
+                        o.remove("matrix");
+                        o.remove("ids");
+                        o.remove("drawBehind");
+                    }
+                    self.last_transform = Some(LastTransform::Matrix(m, options));
+                    self.last_perspective = None;
+                }
+            } else if command == "path.moveAnchors" && (moved.x != 0.0 || moved.y != 0.0) {
+                // A drag of direct-selected anchors (from an anchor, or from a fill with anchors
+                // selected): Transform Again moves the selected anchors and the objects selected whole
+                // by the same distance. A drag that ends where it began leaves the last transform.
+                let mut options = serde_json::json!({ "copy": false });
+                for key in ["patterns", "interpolate"] {
+                    if let Some(v) = params.get(key) {
+                        options[key] = v.clone();
+                    }
+                }
+                self.last_transform = Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options));
+                self.last_perspective = None;
+            } else if command == "object.transformEach" && changed {
+                // Transform Again repeats it as it stood when OK was pressed.
+                self.last_transform = Some(LastTransform::Each(params.clone()));
+                self.last_perspective = None;
+            }
+        }
+        if perspective_again.is_some() {
+            self.last_perspective = perspective_again;
+        }
+    }
 }

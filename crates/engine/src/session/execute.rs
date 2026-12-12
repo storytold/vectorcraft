@@ -148,7 +148,10 @@ impl Session {
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
         // journaled (`Session::journal_query`), so it is one too.
-        let outside = (spec.journal || find_selects) && !self.previewing && !self.in_tool_actions;
+        let outside = (spec.journal || find_selects)
+            && !self.previewing
+            && !self.in_tool_actions
+            && !(id == "select.all" && params.get("editing") == Some(&Value::Bool(true)) && !self.tool_wants_text());
         // A preview that a top-level command applied first (a drag with Real-time Drawing off, kept
         // before Undo) reports its warning in the command's result.
         let r = if self.depth == 0 {
@@ -238,11 +241,12 @@ impl Session {
         }
         // Only top-level commands are journaled (commands that call other commands would otherwise
         // be recorded twice and replay differently).
+        let mut defaults_only = None;
         if self.depth == 0 {
             self.journal_note.clear();
             self.note_depth = 1;
             self.journal_query = false;
-            self.defaults_only_ran = None;
+            defaults_only = self.defaults_only_ran.take();
             self.batch_stash = None;
             self.batch_steps = None;
         }
@@ -256,9 +260,13 @@ impl Session {
             })
             .flatten();
         let selected_before = select_first.as_ref().and(self.active()).map(|d| (d.uid, d.selection.clone(), d.active_layer, d.selections));
-        // Only a selection command that changes the selection loads its paints for new art: other
-        // commands, and clicking what is already selected, keep a sampled paint in the proxies.
+        // The new-art paints before a command run inside an open interaction.
+        let inside_paint = (self.depth == 0 && !self.previewing && !self.in_tool_actions && self.in_interaction()).then(|| self.paint.clone());
+        // Selection commands load paints only when their selection changes.
         let selection_was = (id.starts_with("select.") || id == "layer.target").then(|| self.active().map(|d| d.selection.clone())).flatten();
+        // The interaction the command runs inside: one the command itself begins is not one it ran
+        // inside.
+        let inside_of = self.open_interaction();
         let run = |s: &mut Session| {
             if let Some(ids) = &select_first {
                 s.execute("select.set", &serde_json::json!({ "ids": ids }))?;
@@ -295,19 +303,16 @@ impl Session {
             cmd::compositefonts::sync(self);
         }
         let r = r?;
-        if self.depth == 0 {
-            // A color-mode history step restores exact new-art colors; selection inheritance
-            // must not immediately replace that restoration.
-            let restored = self.active().is_some_and(|d| match id {
-                "edit.undo" => d.history.redo.last().is_some_and(|e| e.color_mode_paints.is_some()),
-                "edit.redo" => d.history.undo.last().is_some_and(|e| e.color_mode_paints.is_some()),
-                _ => false,
-            });
-            if !restored {
-                self.inherit_new_art();
-                if selection_was.is_some_and(|was| self.active().is_some_and(|d| d.selection != was)) {
-                    self.load_selection_paints();
-                }
+        // Select All of edited text, or its replay with editing: true, selects no art: it keeps
+        // the new-art paints and adds no journal entry, even when no text is being edited.
+        let text_only =
+            self.depth == 0 && id == "select.all" && self.journal_note.get("editing").or_else(|| params.get("editing")) == Some(&Value::Bool(true));
+        if text_only {
+            self.defaults_only_ran = defaults_only;
+        }
+        if self.depth == 0 && !text_only {
+            if id != "command.batch" || params.get("discard") != Some(&Value::Bool(true)) {
+                self.command_paints(id, selection_was);
             }
             for uid in std::mem::take(&mut self.batch_paint_docs) {
                 if let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid)
@@ -335,10 +340,26 @@ impl Session {
             }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
-        if journaled && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
-            let p = self.noted(params);
-            self.note_shape_drawn(id, &p);
-            self.journal.push((id.to_string(), p));
+        if journaled && self.depth == 0 && !text_only {
+            // A command from outside that ran inside the interaction is journaled when the
+            // interaction ends keeping what it did ([`crate::Interaction::inside_steps`]). A
+            // preview's own command leaves what it noted to the preview.
+            let open = self.open_interaction();
+            // An undo group begins or ends as the command runs, so its entry keeps its place.
+            if open.is_none() || id.starts_with("edit.undoGroup.") {
+                let p = self.noted(params);
+                self.note_shape_drawn(id, &p);
+                self.journal.push((id.to_string(), p));
+            } else if open == inside_of && !self.previewing && !self.in_tool_actions {
+                let p = self.noted(params);
+                if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()) {
+                    if it.inside_paint.is_none() {
+                        it.inside_paint = inside_paint;
+                    }
+                    let before = it.inside_steps.take();
+                    it.inside_steps = Some(std::sync::Arc::new(crate::interaction::InsideStep { id: id.to_string(), params: p, before }));
+                }
+            }
         }
         if self.depth == 0 {
             self.journal_in_undo_groups(doc, &grouped, journal);
@@ -349,6 +370,27 @@ impl Session {
             self.notify_text_tool(id);
         }
         Ok(r)
+    }
+
+    /// Refresh new-art paints after a command or a batch step, keeping colors restored by history.
+    pub(crate) fn command_paints(&mut self, id: &str, selection_was: Option<Selection>) {
+        let restored = self.active().is_some_and(|d| match id {
+            "edit.undo" => d.history.redo.last().is_some_and(|e| e.color_mode_paints.is_some()),
+            "edit.redo" => d.history.undo.last().is_some_and(|e| e.color_mode_paints.is_some()),
+            _ => false,
+        });
+        if !restored {
+            self.inherit_new_art();
+            if selection_was.is_some_and(|was| self.active().is_some_and(|d| d.selection != was)) {
+                self.load_selection_paints();
+            }
+        }
+    }
+
+    /// The active document's interaction, known by its [`crate::Interaction::serial`], which a
+    /// command that changes the snapshot its previews start from (a grid view change) keeps.
+    fn open_interaction(&self) -> Option<u64> {
+        Some(self.active()?.interaction.as_ref()?.serial)
     }
 
     /// Is the interface in Japanese? Then new type starts with em box top-to-top leading and em
@@ -423,7 +465,14 @@ impl Session {
                 steps.iter().any(|step| step.get("command").and_then(Value::as_str).is_some_and(|c| draws(c, step.get("params"))))
             })
         };
-        if !self.replaying && !self.script_in_run && (draws(id, Some(params)) || (id == "command.batch" && in_batch())) {
+        if draws(id, Some(params)) || (id == "command.batch" && in_batch()) {
+            self.note_drawn_shape();
+        }
+    }
+
+    /// Report retained drawing through the same notification channel as a single drawing command.
+    pub(crate) fn note_drawn_shape(&mut self) {
+        if !self.replaying && !self.script_in_run {
             self.shape_drawn = true;
         }
     }
@@ -438,10 +487,13 @@ impl Session {
 
     /// The journal from entry `start` on, as an action records it: without the params that only
     /// pin a replay to the original run ([`REPLAY_ONLY`]), so playing the action later acts now.
+    /// Discarded batches are omitted because flattened playback cannot preserve their semantics.
+    /// A frontend recording these entries must report that they could not be recorded.
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
         self.journal
             .since(start)
             .iter()
+            .filter(|(id, p)| id != "command.batch" || p.get("discard") != Some(&Value::Bool(true)))
             .cloned()
             .map(|(id, mut p)| {
                 strip_replay_only(&id, &mut p);
@@ -491,6 +543,7 @@ impl Session {
             // The params' own values win, except a null: it reads as a key left out, so the
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
+            // So does a noted `editing`, the frame Select All of text selected.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
@@ -503,7 +556,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && k != "defaultsOnly") || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }
