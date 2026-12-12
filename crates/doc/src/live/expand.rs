@@ -16,6 +16,8 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
 #[derive(Clone, Copy, Default)]
 pub struct Hooks<'a> {
+    /// Distorted images with non-Normal blends remain images when this is `true`.
+    pub preserve_image_blends: bool,
     /// Type as its glyph outlines, a symbol instance as its art (see [`Outliner`]).
     pub outline: Outliner<'a>,
     /// Distort Appearance: a path's strokes and geometry effects baked into filled art (`None`
@@ -494,7 +496,10 @@ pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
         for c in ch.iter_mut() {
             // A distorted image with fills, strokes or effects of its own stays an image: whoever
             // draws the art draws it with them, as it draws a distorted image anywhere else.
-            if c.is_distorted_image() && !(c.appearance.items.is_empty() && c.appearance.effects.is_empty()) {
+            if c.is_distorted_image()
+                && (!(c.appearance.items.is_empty() && c.appearance.effects.is_empty())
+                    || (hooks.preserve_image_blends && c.blend != vectorcraft_color::BlendMode::Normal))
+            {
                 continue;
             }
             if subtree_has_drawn_live(c) {

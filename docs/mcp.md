@@ -1798,6 +1798,12 @@ Images follow the `compression` settings of their kind (`color`, `gray`, or `mon
 `abovePpi` as placed they are resampled (`downsample`: `average`, `subsample` or `bicubic`) to `ppi`, and compressed
 with `zip`, `jpeg` (at `quality`; images with transparency stay lossless) or `auto` (JPEGs stay JPEG, the others
 lossless). `none`, `jpeg2000`, CCITT and `runLength` are written as ZIP, with a warning when an image needs them.
+
+PDF output that retains native named image plates uses ZIP compression and the `color` downsampling settings.
+Explicit `jpeg`, `jpeg2000`, and `none` choices in `compression.color` return warnings for retained plates.
+Composite PDF print uses the image composite when overprints are discarded or simulated.
+`file.print` returns an error before output when native plate decoding is canceled.
+
 The pieces of an image bent by a Warp effect are resampled once, for the widest and the highest size any piece places
 the image at, and all paint that one image.
 A 16-bit PNG that is not resampled, recompressed or converted keeps its 16 bits a sample in PDF 1.5 and later files,

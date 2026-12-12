@@ -641,12 +641,17 @@ pub struct PrintPlan<'a> {
 
 /// Lay out printing `doc` as `opts` say, for a writer to draw.
 pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>, PdfError> {
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let set = &opts.settings;
     let job = Job::new(doc, set, opts.postscript)?;
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
     let created = opts.created.or_else(vectorcraft_doc::metadata::output_time);
     let sep = Separator::new(&job.doc, set, opts.postscript);
-    let plates: Vec<Document> = (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).map(|i| sep.plate(&i.name)).collect();
+    let plates: Vec<Document> = (0..job.plates.len())
+        .filter_map(|p| job.ink(Some(p)))
+        .map(|i| sep.plate_cancellable(&i.name))
+        .collect::<Result<_, _>>()
+        .map_err(|_| PdfError::Cancelled)?;
     let marks = crate::printer_marks(&set.marks);
     let sheets = job
         .sheets
@@ -680,6 +685,7 @@ pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>,
         })
         .collect();
     let order = job.order(set);
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     Ok(PrintPlan { plates, sheets, order, title, created, warnings: job.warnings, setting_notes: job.setting_notes, doc: job.doc })
 }
 
@@ -728,10 +734,12 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
         ex.left_out = left_out.clone();
     }
     for &i in &plan.order {
+        vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
         let Some(s) = plan.sheets.get(i) else { continue };
         let Some(ex) = exporters.get_mut(s.plate.unwrap_or(0)) else { continue };
         w.page(ex, &s.sheet())?;
     }
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let overprinted = exporters.iter().any(|ex| ex.overprinted);
     let invisible = exporters.iter().any(|ex| ex.invisible);
     for ex in exporters {
@@ -739,6 +747,7 @@ fn print_inner(doc: &Document, opts: &PrintOptions, left_out: &mut HashSet<Strin
     }
     let (bytes, more, settings) = w.finish(left_out, false)?;
     let bytes = crate::forms::finish(bytes, doc, &pdf, false, overprinted, invisible)?;
+    vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let mut warnings = plan.warnings;
     for m in more {
         if !warnings.contains(&m) {

@@ -1,21 +1,48 @@
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Weak;
+
 use super::exporter::{UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, q, writable, xf};
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
+use vectorcraft_doc::separated::{InkPlate, Separated};
+use vectorcraft_doc::{ImageBlob, ImageObject, MAX_RASTER_ALLOC, cancel};
 
 use crate::images::SourceProfiles;
 
 /// The byte count of a repeated color channel, within [`vectorcraft_doc::MAX_RASTER_ALLOC`].
 fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
     let bytes = samples.checked_mul(pixels)?;
-    (u64::try_from(bytes).ok()? <= vectorcraft_doc::MAX_RASTER_ALLOC).then_some(bytes)
+    (u64::try_from(bytes).ok()? <= MAX_RASTER_ALLOC).then_some(bytes)
 }
 
-/// A colorized image's pixels: one color in every pixel, shown as much as its soft mask says.
+#[derive(Clone)]
+enum Samples {
+    Owned(Arc<Vec<u8>>),
+    Plate(Arc<Separated>, usize),
+}
+
+impl Samples {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(data) => data,
+            Self::Plate(planes, index) => &planes.plates[*index].data,
+        }
+    }
+}
+
+impl Hash for Samples {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.bytes().hash(state);
+    }
+}
+
+/// Eight-bit image samples, with an optional common alpha channel.
 #[derive(Clone, Hash)]
 struct Tinted {
-    color: Arc<Vec<u8>>,
-    alpha: Arc<Vec<u8>>,
+    color: Samples,
+    alpha: Option<Arc<Vec<u8>>>,
     width: u32,
     height: u32,
     space: ImageColorspace,
@@ -24,11 +51,11 @@ struct Tinted {
 
 impl CustomImage for Tinted {
     fn color_channel(&self) -> &[u8] {
-        &self.color
+        self.color.bytes()
     }
 
     fn alpha_channel(&self) -> Option<&[u8]> {
-        Some(&self.alpha)
+        self.alpha.as_deref().map(Vec::as_slice)
     }
 
     fn bits_per_component(&self) -> BitsPerComponent {
@@ -52,7 +79,79 @@ impl CustomImage for Tinted {
     }
 }
 
+const MAX_SEPARATED_VARIANTS: usize = 4096;
+const SEPARATED_LIMIT: &str = "named image plates exceeded the PDF raster preparation limit; their composite was exported instead";
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SeparatedKey {
+    source: usize,
+    grid: (u32, u32),
+    interpolate: bool,
+    normal: bool,
+}
+
+type SeparatedEntry = (Weak<Vec<u8>>, Option<Arc<PreparedSeparated>>);
+type DecodedEntry = (Weak<Vec<u8>>, Weak<Separated>);
+
+/// One export's fixed document, color output, intent and compression policy. Bound successful
+/// and rejected variants together, retaining prepared handles for the entire export. Unseen
+/// variants fall back once the cache fills. Weak identities prevent address reuse without
+/// keeping temporary encoded pixels alive.
+#[derive(Default)]
+pub(super) struct SeparatedCache {
+    entries: HashMap<SeparatedKey, SeparatedEntry>,
+    decoded: HashMap<usize, DecodedEntry>,
+    sample_bytes: u64,
+}
+
+/// Drop uncharged decoder samples on every return, including preparation failures.
+struct ExportPlateCache {
+    charged: bool,
+}
+
+impl Drop for ExportPlateCache {
+    fn drop(&mut self) {
+        if !self.charged {
+            vectorcraft_doc::separated::release_cached_plates_except(None);
+        }
+    }
+}
+
+pub(super) struct PreparedSeparated {
+    base: Image,
+    spots: Vec<Image>,
+}
+
+#[derive(Clone)]
+pub(super) enum RasterDraw {
+    Composite(Option<Image>),
+    Separated(Arc<PreparedSeparated>),
+}
+
+pub(super) struct PieceImage {
+    pub(super) node: vectorcraft_doc::NodeId,
+    pub(super) source: Arc<Vec<u8>>,
+    pub(super) draw: RasterDraw,
+}
+
+/// Resolve a color mask's key to its generated pixels even when the original image owns pixels
+/// inline. The shown placement otherwise copies those original pixels along with the transform.
+pub(super) fn shown_raster<'a>(doc: &vectorcraft_doc::Document, n: &Node, im: &'a ImageObject) -> std::borrow::Cow<'a, ImageObject> {
+    let mut shown = doc.shown_image(n, im);
+    if shown.key != im.key && shown.pixels.is_some() {
+        shown.to_mut().pixels = None;
+    }
+    shown
+}
+
 impl Exporter<'_> {
+    /// A weak owner reserves the allocation address for every inline cache key in this export.
+    fn inline_identity(&mut self, blob: &ImageBlob) -> usize {
+        let identity = Arc::as_ptr(&blob.bytes) as usize;
+        self.inline_images.entry(identity).or_insert_with(|| Arc::downgrade(&blob.bytes));
+        identity
+    }
+
     /// Image `im` colorized with `paint` ([`vectorcraft_doc::NodeExtras::colorize`]): every pixel
     /// in the paint's color, with the image's coverage ([`vectorcraft_doc::ImageBlob::coverage`])
     /// as its soft mask, so white pixels are transparent. A spot color is written as its tint of
@@ -139,11 +238,207 @@ impl Exporter<'_> {
             self.images.insert(cache, None);
             return None;
         }
-        let color = Arc::new(samples.repeat(n));
-        let img = Image::from_custom(Tinted { color, alpha: Arc::new(alpha), width, height, space, device_n }, interpolate).ok();
+        let color = Samples::Owned(Arc::new(samples.repeat(n)));
+        let img = Image::from_custom(Tinted { color, alpha: Some(Arc::new(alpha)), width, height, space, device_n }, interpolate).ok();
         self.images.insert(cache, img.clone());
         img
     }
+
+    /// Prepare the shown raster before deciding whether its opacity mask can use the grid fast
+    /// path. Reuse the same resources (or rejection) for every placement on this output grid.
+    pub(super) fn prepare_separated(&mut self, im: &ImageObject, blend: BlendMode, pixelated: bool) -> Option<Arc<PreparedSeparated>> {
+        // A luminosity mask needs the composite brightness, not the named plates.
+        if !self.overprint || self.image_left_out.is_some() || self.left_out.contains(&im.key) {
+            return None;
+        }
+        let doc = self.doc;
+        let blob = doc.image_blob(im)?;
+        if !matches!(blob.bytes.get(..4)?, b"II*\0" | b"MM\0*" | b"II+\0" | b"MM\0+") {
+            return None;
+        }
+        let dims = blob.header_size()?;
+        let to = crate::images::separated_grid(self.compression, dims, self.image_size(im));
+        let interpolate = self.interpolate && !pixelated;
+        let normal = blend == BlendMode::Normal && !self.composite_warp;
+        let key = SeparatedKey { source: Arc::as_ptr(&blob.bytes) as usize, grid: to, interpolate, normal };
+        if let Some((_, found)) = self.separated_images.entries.get(&key) {
+            return found.clone();
+        }
+        if !blob.is_separated() || cancel::check().is_err() {
+            return None;
+        }
+        if self.separated_images.entries.len() >= MAX_SEPARATED_VARIANTS {
+            self.warn(SEPARATED_LIMIT);
+            return None;
+        }
+        let found = match self.build_separated(blob, dims, to, interpolate, normal) {
+            Ok(image) => Some(Arc::new(image)),
+            Err(warning) => {
+                if cancel::check().is_err() {
+                    return None;
+                }
+                self.warn(warning);
+                None
+            }
+        };
+        self.separated_images.entries.insert(key, (Arc::downgrade(&blob.bytes), found.clone()));
+        found
+    }
+
+    /// Distorted images apply the original node's blend and mask around the expanded mesh.
+    /// Prepare for the same size every piece uses, before choosing that outer mask's route.
+    pub(super) fn prepare_distorted_separated(&mut self, n: &Node, im: &ImageObject, expanded: &Node) -> Option<Arc<PreparedSeparated>> {
+        let pieces = expanded.children().and_then(|c| c.first()).map_or(&[][..], |art| vectorcraft_doc::image_quad::distorted_pieces(art));
+        let first = pieces.first()?.warp_piece_image()?;
+        let NodeKind::Image(first_im) = &first.kind else { return None };
+        let doc = self.doc;
+        let shown = shown_raster(doc, first, first_im);
+        if !Arc::ptr_eq(&doc.image_blob(&shown)?.bytes, &doc.image_blob(im)?.bytes) {
+            return None;
+        }
+        let shared = self.warp_image_size(pieces);
+        if self.downsampled() && shared.is_none() {
+            return None;
+        }
+        let outer = std::mem::replace(&mut self.warp_size, shared);
+        let prepared = self.prepare_separated(&shown, n.blend, n.extras().pixelated);
+        self.warp_size = outer;
+        prepared
+    }
+
+    fn build_separated(
+        &mut self,
+        blob: &ImageBlob,
+        dims: (u32, u32),
+        to: (u32, u32),
+        interpolate: bool,
+        normal: bool,
+    ) -> Result<PreparedSeparated, &'static str> {
+        const WRITE_FAILED: &str = "named image plates could not be written; their composite was exported instead";
+        // A process-space conversion of the assembled raster is not the same as converting its
+        // process base before adding spots. Keep the established composite path, explicitly.
+        if !self.out.blends_cmyk(self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk) || self.out.cmyk_pixels().is_some() {
+            return Err("named image plates were converted to the composite because this Output destination cannot retain their ink amounts");
+        }
+        if !normal {
+            return Err("named image plates were converted to the composite because the image blend mode is not Normal");
+        }
+        // Inspect every marked plane without decoding, including only process planes present.
+        let room = MAX_RASTER_ALLOC.saturating_sub(self.separated_images.sample_bytes);
+        let pixels = u64::from(dims.0) * u64::from(dims.1);
+        let key = Arc::as_ptr(&blob.bytes) as usize;
+        let shared = self.separated_images.decoded.get(&key).and_then(|(_, planes)| planes.upgrade()).or_else(|| blob.separated_cached());
+        let decoded_bytes = shared.as_ref().map_or(0, |planes| {
+            let identity = Arc::downgrade(planes);
+            if self.separated_images.decoded.values().any(|(_, known)| Weak::ptr_eq(known, &identity)) {
+                pixels * planes.plates.len() as u64
+            } else {
+                0
+            }
+        });
+        let (process_count, most_spots) =
+            blob.separated_plate_counts().ok_or("named image plates could not be read; their composite was exported instead")?;
+        let most_planes = match &shared {
+            Some(planes) => planes.plates.len() as u64,
+            None => (process_count + most_spots) as u64,
+        };
+        let (_, peak) =
+            crate::images::separated_alloc(dims, to, most_planes, (most_spots as u64).min(most_planes), self.compression).ok_or(SEPARATED_LIMIT)?;
+        // The four-byte process base in this bound is larger than the native decoder's one-plane
+        // Gray8 sample transient. Release LAST's prior reference even when reusing shared planes.
+        // A source profile can need two copies while reading or embedding it.
+        let icc_scratch = if self.out.source_profiles() == SourceProfiles::Keep { 2 * crate::images::MAX_ICC as u64 } else { 0 };
+        if peak.checked_sub(decoded_bytes).and_then(|b| b.checked_add(icc_scratch)).is_none_or(|b| b > room) {
+            return Err(SEPARATED_LIMIT);
+        }
+        cancel::check().map_err(|_| WRITE_FAILED)?;
+        let mut decoder_cache = ExportPlateCache { charged: decoded_bytes > 0 };
+        vectorcraft_doc::separated::release_cached_plates_except(shared.as_ref());
+        let planes = match shared {
+            Some(planes) => planes,
+            None => cancel::quiet(|| blob.separated_cancellable())
+                .map_err(|_| WRITE_FAILED)?
+                .ok_or("named image plates could not be read; their composite was exported instead")?,
+        };
+        cancel::check().map_err(|_| WRITE_FAILED)?;
+        let mut spots = Vec::new();
+        let mut mixed = Vec::new();
+        let mut converted_spot = false;
+        for (index, plate) in planes.plates.iter().enumerate() {
+            if plate.spot()
+                && let Some((name, [c, m, y, k])) = self.spot_ink(&plate.name)
+            {
+                let space = DeviceNSpace::new([Colorant::Spot { name, alternate: cmyk::Color::new_f32(c, m, y, k) }]).ok_or(WRITE_FAILED)?;
+                spots.push((index, space));
+            } else {
+                let equivalents = if plate.spot() {
+                    converted_spot = true;
+                    self.doc
+                        .swatch(&plate.name)
+                        .and_then(|w| w.paint.color())
+                        .map_or(plate.cmyk, |c| self.out.cmyk(&c, self.intent).map(|v| v.clamp(0.0, 1.0)))
+                } else {
+                    plate.cmyk
+                };
+                mixed.push((plate, equivalents));
+            }
+        }
+        let icc = self.out.cmyk_image_icc(blob);
+        let (bytes, peak) =
+            crate::images::separated_alloc(dims, to, planes.plates.len() as u64, spots.len() as u64, self.compression).ok_or(SEPARATED_LIMIT)?;
+        let peak = peak.checked_sub(decoded_bytes).ok_or(SEPARATED_LIMIT)?;
+        let bytes = if dims == to && !spots.is_empty() { bytes.checked_sub(decoded_bytes).ok_or(SEPARATED_LIMIT)? } else { bytes };
+        let icc_bytes = icc.as_ref().map_or(0, |data| data.len() as u64);
+        if self.separated_images.sample_bytes.checked_add(peak).and_then(|b| b.checked_add(icc_bytes * 2)).is_none_or(|b| b > MAX_RASTER_ALLOC) {
+            return Err(SEPARATED_LIMIT);
+        }
+        let process = separated_base(dims, &mixed).ok_or(WRITE_FAILED)?;
+        let process = crate::images::separated_process(process, self.compression, to).ok_or(WRITE_FAILED)?;
+        cancel::check().map_err(|_| WRITE_FAILED)?;
+        let base = crate::images::lossless(process, None, ImageColorspace::Cmyk, to.0, to.1, interpolate, icc.as_deref()).ok_or(WRITE_FAILED)?;
+        let mut named = Vec::with_capacity(spots.len());
+        for (index, space) in spots {
+            cancel::check().map_err(|_| WRITE_FAILED)?;
+            let color = if dims == to {
+                Samples::Plate(planes.clone(), index)
+            } else {
+                let data = crate::images::separated_plane(&planes.plates[index].data, dims, self.compression, to).ok_or(WRITE_FAILED)?;
+                Samples::Owned(Arc::new(data))
+            };
+            let pixels = Tinted { color, alpha: None, width: to.0, height: to.1, space: ImageColorspace::DeviceN, device_n: Some(space) };
+            named.push(Image::from_custom(pixels, interpolate).map_err(|_| WRITE_FAILED)?);
+        }
+        cancel::check().map_err(|_| WRITE_FAILED)?;
+        if converted_spot {
+            self.warn("named image plates without a matching spot swatch were converted to their process equivalents");
+        }
+        if let Some(note) = crate::images::separated_compression_note(self.compression) {
+            self.warn(note);
+        }
+        if dims == to && !named.is_empty() {
+            self.separated_images.decoded.insert(key, (Arc::downgrade(&blob.bytes), Arc::downgrade(&planes)));
+        }
+        self.separated_images.sample_bytes += bytes + icc_bytes;
+        decoder_cache.charged |= dims == to && !named.is_empty();
+        Ok(PreparedSeparated { base, spots: named })
+    }
+
+    /// Draw the opaque process base and overprint each named plane inside the node's one mask.
+    pub(super) fn draw_raster(&mut self, s: &mut Surface, im: &ImageObject, draw: RasterDraw, pixelated: bool) {
+        let prepared = match draw {
+            RasterDraw::Separated(prepared) => prepared,
+            RasterDraw::Composite(img) => {
+                self.image(s, im, img, pixelated);
+                return;
+            }
+        };
+        self.image(s, im, Some(prepared.base.clone()), pixelated);
+        for ink in &prepared.spots {
+            self.overprinted = true;
+            crate::forms::form(s, crate::forms::Mark::Overprint, |s| self.image(s, im, Some(ink.clone()), pixelated));
+        }
+    }
+
     /// Image `im` placed `size` points wide and high, resampled and compressed as the Compression
     /// settings say ([`crate::images::recode`], [`crate::images::recode_cmyk`] for CMYK images);
     /// cached by key (and size when images are resampled). With `interpolate` (and the export's
@@ -156,6 +451,10 @@ impl Exporter<'_> {
         let c = self.compression;
         let interpolate = interpolate && self.interpolate;
         let mut cache = if self.downsampled() { format!("{key}\u{0}{:.3}x{:.3}", size.0, size.1) } else { key.to_string() };
+        if let Some(blob) = &im.pixels {
+            let identity = self.inline_identity(blob);
+            cache.push_str(&format!("\u{0}inline:{identity}"));
+        }
         if !interpolate && self.interpolate {
             cache.push_str("\u{0}pixelated");
         }
@@ -231,7 +530,7 @@ impl Exporter<'_> {
         let art = &m.art;
         let NodeKind::Image(mi) = &art.kind else { return None };
         // A color-masked image in the mask's art masks with the pixels it shows.
-        let shown_mask = self.doc.shown_image(art, mi);
+        let shown_mask = shown_raster(self.doc, art, mi);
         let mi = &*shown_mask;
         let plain =
             art.opacity >= 1.0 && art.blend == BlendMode::Normal && art.extras().mask.is_none() && !art.appearance.effects.iter().any(|e| e.visible);
@@ -241,6 +540,12 @@ impl Exporter<'_> {
         let size = self.image_size(shown);
         let interpolate = interpolate && self.interpolate;
         let mut cache = format!("{}\u{0}{}\u{0}{}\u{0}{}", im.key, shown.key, mi.key, m.clip);
+        for (role, image) in [("original", im), ("shown", shown), ("mask", mi)] {
+            if let Some(blob) = &image.pixels {
+                let identity = self.inline_identity(blob);
+                cache.push_str(&format!("\u{0}{role}:{identity}"));
+            }
+        }
         if self.downsampled() {
             cache.push_str(&format!("\u{0}{:.3}x{:.3}", size.0, size.1));
         }
@@ -278,25 +583,23 @@ impl Exporter<'_> {
     }
 
     /// [`Self::masked_image`] of image `im` of node `n`. A distorted image's is resampled for the
-    /// size every piece of its mesh shares ([`Self::warp_image_size`]), since each piece draws this
-    /// one image; its expanded art, whose pieces were measured, is left in `expanded` for drawing.
+    /// size every piece of its mesh shares ([`Self::warp_image_size`]), measured from `expanded`,
+    /// since each piece draws this one image.
     pub(super) fn node_masked_image(
         &mut self,
         n: &Node,
         im: &vectorcraft_doc::ImageObject,
         m: &vectorcraft_doc::OpacityMask,
-        expanded: &mut Option<Node>,
+        expanded: Option<&Node>,
     ) -> Option<Image> {
         let interpolate = !n.extras().pixelated;
         // A color-masked image keeps the colors it hides hidden.
-        let shown = self.doc.shown_image(n, im);
-        if !n.is_distorted_image() {
+        let shown = shown_raster(self.doc, n, im);
+        let Some(g) = expanded else {
             return self.masked_image(im, &shown, m, interpolate);
-        }
-        let g = expanded.insert(vectorcraft_effects::expand_live_deep(Some(self.doc), n));
+        };
         let pieces = g.children().and_then(|c| c.first()).map_or(&[][..], |art| vectorcraft_doc::image_quad::distorted_pieces(art));
-        let shared =
-            self.warp_image_size(pieces).map(|s| SharedSize { key: shown.key.clone(), width: shown.width, height: shown.height, size: s.size });
+        let shared = self.warp_image_size(pieces).filter(|s| s.matches(self.doc, &shown));
         let outer = shared.map(|w| self.warp_size.replace(w));
         let img = self.masked_image(im, &shown, m, interpolate);
         if let Some(outer) = outer {
@@ -342,7 +645,7 @@ impl Exporter<'_> {
     /// mesh-warped image of the same pixels are written, else the size it is placed at.
     fn image_size(&self, im: &vectorcraft_doc::ImageObject) -> (f64, f64) {
         match &self.warp_size {
-            Some(w) if (w.key.as_str(), w.width, w.height) == (im.key.as_str(), im.width, im.height) => w.size,
+            Some(w) if w.matches(self.doc, im) => w.size,
             _ => placed_size(im),
         }
     }
@@ -360,27 +663,57 @@ impl Exporter<'_> {
         for c in children {
             let n = c.warp_piece_image()?;
             let NodeKind::Image(im) = &n.kind else { return None };
-            let im = self.doc.shown_image(n, im);
+            let im = shown_raster(self.doc, n, im);
+            let resource = self.doc.image_blob(&im)?;
             let (w, h) = placed_size(&im);
             match &mut shared {
-                Some(s) if (s.key.as_str(), s.width, s.height) == (im.key.as_str(), im.width, im.height) => {
+                Some(s) if s.matches(self.doc, &im) => {
                     s.size = (s.size.0.max(w), s.size.1.max(h));
                 }
                 Some(_) => return None,
-                None => shared = Some(SharedSize { key: im.key.clone(), width: im.width, height: im.height, size: (w, h) }),
+                None => shared = Some(SharedSize { source: resource.bytes.clone(), width: im.width, height: im.height, size: (w, h) }),
             }
         }
         shared.filter(|s| s.size.0.is_finite() && s.size.1.is_finite() && s.size.0 > 0.0 && s.size.1 > 0.0)
     }
 }
 
-/// The size the pixels of image `key` (`width` × `height` pixels) are resampled for while the
+/// The size the image resource (`width` × `height` pixels) is resampled for while the
 /// pieces of a mesh-warped image are written ([`Exporter::warp_image_size`]).
 pub(super) struct SharedSize {
-    key: String,
+    source: Arc<Vec<u8>>,
     width: u32,
     height: u32,
     size: (f64, f64),
+}
+
+impl SharedSize {
+    fn matches(&self, doc: &vectorcraft_doc::Document, im: &ImageObject) -> bool {
+        (self.width, self.height) == (im.width, im.height) && doc.image_blob(im).is_some_and(|blob| Arc::ptr_eq(&self.source, &blob.bytes))
+    }
+}
+
+/// Interleave the process equivalents with the same ink union as `Separated::coverage_as`.
+/// Only the final process buffer is allocated, and long plate combinations poll cancellation.
+fn separated_base((width, height): (u32, u32), mixed: &[(&InkPlate, [f32; 4])]) -> Option<vectorcraft_doc::cmyk::Inks> {
+    let pixels = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
+    let len = tinted_color_len(4, pixels)?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).ok()?;
+    for start in (0..pixels).step_by(4096) {
+        cancel::check().ok()?;
+        for i in start..(start + 4096).min(pixels) {
+            let mut clear = [1.0f32; 4];
+            for (plate, equivalents) in mixed {
+                let tint = f32::from(plate.data[i]) / 255.0;
+                for (c, e) in clear.iter_mut().zip(equivalents) {
+                    *c *= 1.0 - tint * e;
+                }
+            }
+            data.extend_from_slice(&clear.map(|c| ((1.0 - c) * 255.0).round() as u8));
+        }
+    }
+    Some(vectorcraft_doc::cmyk::Inks { width, height, data })
 }
 
 /// The size image `im` is placed at: its pixel grid's sides through its transform.
@@ -468,10 +801,11 @@ pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixtee
 
 #[cfg(test)]
 mod tests {
-    use super::{Exporter, tinted_color_len};
+    use super::{Arc, Exporter, tinted_color_len};
     use craft_geom::Affine;
-    use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Document, ImageBlob, ImageObject};
+    use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    use vectorcraft_doc::{ColorMode, Document, ImageBlob, ImageObject};
 
     #[test]
     fn an_image_whose_header_declares_far_more_pixels_than_the_app_reads_is_left_out() {
@@ -585,6 +919,297 @@ mod tests {
             assert!(exporter.masked_image(&inks, &inks, &mask, true).is_some(), "masked at {scale}");
         }
         assert_eq!(exporter.images.len(), 2, "{:?}", exporter.images.keys().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn separated_placements_share_preparation_by_source_and_grid() {
+        let raster = |sample| {
+            let plates = vec![InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![sample, 255] }];
+            ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap()
+        };
+        let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        doc.images.insert("img".into(), raster(0));
+        doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: true });
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        let mut im =
+            ImageObject { key: "img".into(), width: 2, height: 1, xf: Affine::scale(10.0), link: None, placement: Default::default(), pixels: None };
+        exporter.overprint = true;
+        let first = exporter.prepare_separated(&im, BlendMode::Normal, false).unwrap();
+        assert_eq!(first.spots.len(), 1);
+        im.xf = Affine::scale(20.0);
+        let repeated = exporter.prepare_separated(&im, BlendMode::Normal, false).unwrap();
+        assert!(Arc::ptr_eq(&first, &repeated), "reuse the prepared base and spot handles across placements");
+        let pixelated = exporter.prepare_separated(&im, BlendMode::Normal, true).unwrap();
+        assert!(!Arc::ptr_eq(&first, &pixelated), "different interpolation needs a different resource");
+        for _ in 0..2 {
+            assert!(exporter.prepare_separated(&im, BlendMode::Multiply, false).is_none());
+        }
+        let misses = exporter.separated_images.entries.values().filter(|(_, prepared)| prepared.is_none()).count();
+        assert_eq!(misses, 1, "the non-Normal rejection is cached independently of the Normal resource");
+        im.pixels = Some(Arc::new(raster(128)));
+        let inline = exporter.prepare_separated(&im, BlendMode::Normal, false).unwrap();
+        assert_ne!(first.spots, inline.spots, "same placement key with different pixels requires a different resource");
+    }
+
+    #[test]
+    fn separated_preparation_rejects_before_decoding_when_the_process_base_does_not_fit() {
+        let raster = |sample| {
+            let plates = vectorcraft_color::cms::PROCESS_PLATES
+                .iter()
+                .map(|name| InkPlate { name: (*name).into(), cmyk: [0.0; 4], data: vec![sample, 255] })
+                .collect();
+            ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap()
+        };
+        let doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        let mut settings = crate::PdfSettings::default();
+        settings.output.profiles = Some(crate::ProfileInclusion::None);
+        let mut exporter = Exporter::new(&doc, &settings);
+        exporter.out = Arc::new(crate::output::ColorOut::new(&doc, &settings).unwrap());
+        let warm = Arc::downgrade(&raster(0).separated().unwrap());
+        let replacement = raster(128);
+
+        // The four two-pixel plates alone fit. Preparing the process base alongside them doesn't.
+        exporter.separated_images.sample_bytes = super::MAX_RASTER_ALLOC - 12;
+        let dims = (2, 1);
+        assert_eq!(exporter.build_separated(&replacement, dims, dims, true, true).err(), Some(super::SEPARATED_LIMIT));
+        assert!(warm.upgrade().is_some(), "budget rejection must happen before the decoder replaces LAST");
+
+        exporter.separated_images.sample_bytes = 0;
+        assert!(exporter.build_separated(&replacement, dims, dims, true, true).is_ok());
+        assert!(warm.upgrade().is_none(), "the admitted replacement reached the decoder");
+    }
+
+    #[test]
+    fn separated_reserve_counts_present_process_planes() {
+        let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: true });
+        let mut settings = crate::PdfSettings::default();
+        settings.output.profiles = Some(crate::ProfileInclusion::None);
+        for process in [false, true] {
+            let mut plates = vec![InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![0, 255] }];
+            if process {
+                plates.push(InkPlate { name: "Black".into(), cmyk: [0.0; 4], data: vec![128, 0] });
+            }
+            let blob = ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap();
+            let required = if process { 12 } else { 10 };
+            for room in [required - 1, required] {
+                vectorcraft_doc::separated::release_cached_plates_except(None);
+                let mut exporter = Exporter::new(&doc, &settings);
+                exporter.out = Arc::new(crate::output::ColorOut::new(&doc, &settings).unwrap());
+                exporter.separated_images.sample_bytes = super::MAX_RASTER_ALLOC - room;
+                let result = exporter.build_separated(&blob, (2, 1), (2, 1), true, true);
+                if room < required {
+                    assert_eq!(result.err(), Some(super::SEPARATED_LIMIT));
+                    assert!(blob.separated_cached().is_none(), "reject before decoding");
+                } else {
+                    let prepared = result.unwrap();
+                    assert_eq!(prepared.spots.len(), 1);
+                    assert_eq!(exporter.separated_images.sample_bytes, super::MAX_RASTER_ALLOC);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn separated_reduced_and_process_only_exports_release_decoder_ownership() {
+        let doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        let mut settings = crate::PdfSettings::default();
+        settings.output.profiles = Some(crate::ProfileInclusion::None);
+        for name in ["Black", "Unmatched"] {
+            let blob = ImageBlob::separated_tiff(
+                &Separated::new(2, 1, vec![InkPlate { name: name.into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![128, 255] }]).unwrap(),
+                None,
+                &[],
+            )
+            .unwrap();
+            for grid in [(2, 1), (1, 1)] {
+                let mut exporter = Exporter::new(&doc, &settings);
+                exporter.out = Arc::new(crate::output::ColorOut::new(&doc, &settings).unwrap());
+                let owned = blob.separated().unwrap();
+                let weak = Arc::downgrade(&owned);
+                drop(owned);
+                let prepared = exporter.build_separated(&blob, (2, 1), grid, true, true).unwrap();
+                assert!(prepared.spots.is_empty());
+                assert!(weak.upgrade().is_none(), "no uncharged full-size samples survive preparation");
+                assert!(blob.separated_cached().is_none());
+                // Ordinary plate queries still populate and reuse their cache after export.
+                let queried = blob.separated().unwrap();
+                assert!(Arc::ptr_eq(&queried, &blob.separated().unwrap()));
+            }
+        }
+    }
+
+    #[test]
+    fn inline_composites_cache_by_allocation_and_reserve_expired_addresses() {
+        let doc = Document::new(10.0, 10.0);
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        let mut png = Vec::new();
+        image::RgbImage::from_pixel(2, 1, image::Rgb([20, 40, 60])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut im = ImageObject {
+            key: "inline".into(),
+            width: 2,
+            height: 1,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: Some(Arc::new(ImageBlob::png(png))),
+        };
+        let source = Arc::downgrade(&im.pixels.as_ref().unwrap().bytes);
+        let first = exporter.load_image(&im, (2.0, 1.0), true).unwrap();
+        assert_eq!(exporter.load_image(&im, (2.0, 1.0), true), Some(first));
+        assert_eq!(exporter.images.len(), 1);
+        assert!(std::sync::Weak::ptr_eq(&source, exporter.inline_images.values().next().unwrap()));
+        im.pixels = Some(Arc::new(ImageBlob::png(vec![1, 2, 3])));
+        assert!(exporter.load_image(&im, (2.0, 1.0), true).is_none());
+        assert!(exporter.load_image(&im, (2.0, 1.0), true).is_none());
+        assert_eq!(exporter.images.len(), 2, "the failed source has its own cached rejection");
+        assert_eq!(exporter.inline_images.len(), 2);
+        assert!(source.upgrade().is_none(), "cache keys keep only weak source owners");
+        assert!(exporter.inline_images.values().any(|known| std::sync::Weak::ptr_eq(known, &source)));
+    }
+
+    #[test]
+    fn inline_grid_masks_cache_each_source_and_reject_invalid_replacements() {
+        let doc = Document::new_with_mode(10.0, 10.0, ColorMode::Cmyk);
+        let settings = crate::PdfSettings::default();
+        let mut exporter = Exporter::new(&doc, &settings);
+        let blob = ImageBlob::cmyk_tiff(&vectorcraft_doc::cmyk::Inks::new(2, 1, vec![0, 255, 0, 0, 255, 0, 0, 0]).unwrap()).unwrap();
+        let im = ImageObject {
+            key: "inline".into(),
+            width: 2,
+            height: 1,
+            xf: Affine::IDENTITY,
+            link: None,
+            placement: Default::default(),
+            pixels: Some(Arc::new(blob)),
+        };
+        let mask_blob = |samples| {
+            let mut png = Vec::new();
+            image::GrayImage::from_raw(2, 1, samples).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            ImageBlob::png(png)
+        };
+        let mut mask_im = im.clone();
+        mask_im.key = "mask".into();
+        mask_im.pixels = Some(Arc::new(mask_blob(vec![255, 128])));
+        let mask = |image| {
+            vectorcraft_doc::OpacityMask::new(vectorcraft_doc::Node::new(doc.layers[0].id, vectorcraft_doc::NodeKind::Image(Box::new(image))), true)
+        };
+        let first = exporter.masked_image(&im, &im, &mask(mask_im.clone()), true).unwrap();
+        assert_eq!(exporter.masked_image(&im, &im, &mask(mask_im.clone()), true), Some(first.clone()));
+        assert_eq!(exporter.inline_images.len(), 2);
+        mask_im.pixels = Some(Arc::new(mask_blob(vec![128, 255])));
+        let changed = exporter.masked_image(&im, &im, &mask(mask_im.clone()), true).unwrap();
+        assert_ne!(first, changed, "a different allocation with the same mask key must not reuse stale alpha");
+        mask_im.pixels = Some(Arc::new(ImageBlob::png(vec![1, 2, 3])));
+        for _ in 0..2 {
+            assert!(exporter.masked_image(&im, &im, &mask(mask_im.clone()), true).is_none());
+        }
+        assert_eq!(exporter.images.len(), 3);
+        assert_eq!(exporter.inline_images.len(), 4);
+    }
+
+    #[test]
+    fn failed_preparation_releases_decoder_samples_on_early_return() {
+        let blob = ImageBlob::separated_tiff(
+            &Separated::new(2, 1, vec![InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![0, 255] }]).unwrap(),
+            None,
+            &[],
+        )
+        .unwrap();
+        for charged in [false, true] {
+            let attempt = || -> Result<(), &'static str> {
+                let _cache = super::ExportPlateCache { charged };
+                blob.separated().ok_or("decode failed")?;
+                Err("preparation failed after decoding")
+            };
+            let decoded = Arc::downgrade(&blob.separated().unwrap());
+            assert_eq!(attempt(), Err("preparation failed after decoding"));
+            assert_eq!(decoded.upgrade().is_some(), charged);
+            assert_eq!(blob.separated_cached().is_some(), charged);
+            assert_eq!(blob.separated().unwrap().plates[0].data, [0, 255], "ordinary queries still work after failure");
+            vectorcraft_doc::separated::release_cached_plates_except(None);
+        }
+    }
+
+    #[test]
+    fn separated_variants_charge_shared_decoded_samples_once() {
+        let plates = vec![InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![0, 255] }];
+        let blob = ImageBlob::separated_tiff(&Separated::new(2, 1, plates).unwrap(), None, &[]).unwrap();
+        let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: true });
+        let mut settings = crate::PdfSettings::default();
+        settings.output.profiles = Some(crate::ProfileInclusion::None);
+        let mut exporter = Exporter::new(&doc, &settings);
+        exporter.out = Arc::new(crate::output::ColorOut::new(&doc, &settings).unwrap());
+        let first = exporter.build_separated(&blob, (2, 1), (2, 1), true, true).unwrap();
+        let first_bytes = exporter.separated_images.sample_bytes;
+        let second = exporter.build_separated(&blob, (2, 1), (2, 1), false, true).unwrap();
+        assert_eq!(exporter.separated_images.sample_bytes - first_bytes, 8);
+        assert_eq!((first.spots.len(), second.spots.len()), (1, 1));
+        let alias = ImageBlob::new(blob.mime.clone(), blob.bytes.as_ref().clone());
+        assert!(!Arc::ptr_eq(&blob.bytes, &alias.bytes));
+        let before_alias = exporter.separated_images.sample_bytes;
+        let aliased = exporter.build_separated(&alias, (2, 1), (2, 1), true, true).unwrap();
+        assert_eq!(exporter.separated_images.sample_bytes - before_alias, 8);
+        assert_eq!(aliased.spots.len(), 1);
+        let decoded = blob.separated_cached().unwrap();
+        let reduced = exporter.build_separated(&blob, (2, 1), (1, 1), true, true).unwrap();
+        assert_eq!(reduced.spots.len(), 1);
+        assert!(Arc::ptr_eq(&decoded, &blob.separated_cached().unwrap()), "a resized variant keeps already charged planes available");
+        drop(decoded);
+        // Profiles are disabled: only a new process base fits, not another decoded set.
+        let room = 8;
+        exporter.separated_images.sample_bytes = super::MAX_RASTER_ALLOC - room;
+        assert!(exporter.build_separated(&blob, (2, 1), (2, 1), true, true).is_ok());
+        let other = ImageBlob::separated_tiff(
+            &Separated::new(2, 1, vec![InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![255, 0] }]).unwrap(),
+            None,
+            &[],
+        )
+        .unwrap();
+        exporter.separated_images.sample_bytes = super::MAX_RASTER_ALLOC - room;
+        assert!(exporter.build_separated(&other, (2, 1), (2, 1), true, true).is_err());
+    }
+
+    #[test]
+    fn separated_shared_reuse_releases_unaccounted_decoder_samples() {
+        let raster = |sample| {
+            ImageBlob::separated_tiff(
+                &Separated::new(2, 1, vec![InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![sample, 255] }]).unwrap(),
+                None,
+                &[],
+            )
+            .unwrap()
+        };
+        let a = raster(0);
+        let b = raster(128);
+        let mut doc = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), global: true, spot: true });
+        let mut settings = crate::PdfSettings::default();
+        settings.output.profiles = Some(crate::ProfileInclusion::None);
+        let mut exporter = Exporter::new(&doc, &settings);
+        exporter.out = Arc::new(crate::output::ColorOut::new(&doc, &settings).unwrap());
+        let first = exporter.build_separated(&a, (2, 1), (2, 1), true, true).unwrap();
+        // Keep A's pending sample allocation alive even if background compression has finished.
+        let retained = a.separated().unwrap();
+        let reduced = exporter.build_separated(&b, (2, 1), (1, 1), true, true).unwrap();
+        assert_eq!((first.spots.len(), reduced.spots.len()), (1, 1));
+        assert!(b.separated_cached().is_none(), "reduced samples must not leave a full decoded set in LAST");
+        let before = exporter.separated_images.sample_bytes;
+        let variant = exporter.build_separated(&a, (2, 1), (2, 1), false, true).unwrap();
+        assert!(b.separated_cached().is_none(), "shared reuse leaves no unrelated full decoded set");
+        assert_eq!(exporter.separated_images.sample_bytes - before, 8);
+        assert_eq!(variant.spots.len(), 1);
+        let identity = Arc::as_ptr(&a.bytes) as usize;
+        assert!(Arc::ptr_eq(&retained, &exporter.separated_images.decoded[&identity].1.upgrade().unwrap()));
+        let charged = exporter.separated_images.sample_bytes;
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        token.cancel();
+        let result = vectorcraft_doc::cancel::scope(&token, None, || exporter.build_separated(&a, (2, 1), (2, 1), true, true));
+        assert!(result.is_err());
+        assert_eq!(exporter.separated_images.sample_bytes, charged);
     }
 
     #[test]

@@ -5,11 +5,15 @@
 use std::sync::Arc;
 
 use craft::pdf::syntax::Pdf;
-use craft::pdf::syntax::object::{Array, Name, Object, Stream};
+use craft::pdf::syntax::content::{TypedIter, ops::TypedInstruction};
+use craft::pdf::syntax::object::{Array, Dict, Name, Object, Stream};
+use craft::pdf::syntax::page::Resources;
 use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::cms::{self, DEVICE_CMYK, GENERIC_CMYK, SRGB};
-use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
+use vectorcraft_color::{
+    BlendMode, Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch,
+};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{Appearance, ColorMode, Document, ImageBlob, ImageObject, Node, NodeKind};
 
@@ -452,6 +456,562 @@ fn a_dcs_image_prints_each_plate_on_its_own_ink() {
     assert_eq!(get(&process, "Spot Orange"), None);
     assert_eq!(get(&process, "Magenta"), Some(vec![77, 0]), "60% of the spot plate's 50%");
     assert_eq!(get(&process, "Yellow"), Some(vec![128, 0]));
+}
+
+/// An original four-pixel fixture with independent process and spot amounts.
+fn native_separated_doc() -> Document {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let s = Separated::new(
+        4,
+        1,
+        vec![
+            InkPlate { name: "Black".into(), cmyk: [0.0; 4], data: vec![0, 255, 0, 255] },
+            InkPlate { name: "SpotRed".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![0, 0, 255, 255] },
+        ],
+    )
+    .unwrap();
+    let mut d = image_doc(ImageBlob::separated_tiff(&s, None, &[]).unwrap(), 4, 1);
+    d.swatches.push(Swatch { name: "SpotRed".into(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true });
+    d
+}
+
+const GRID_ALPHA: [u8; 4] = [255, 128, 0, 64];
+
+#[test]
+fn native_separated_print_obeys_each_composite_overprint_policy() {
+    for policy in ["discard", "simulate", "preserve"] {
+        let d = native_separated_doc();
+        let settings = serde_json::from_value(json!({"advanced": {"overprints": policy}})).unwrap();
+        let report = print(&d, &PrintOptions { settings, ..Default::default() }).unwrap();
+        let (draws, _) = drawn_rasters(&report.bytes);
+        assert!(!draws.is_empty());
+        assert_eq!(draws.iter().any(|draw| draw.overprint), policy == "preserve", "{policy}: {draws:?}");
+    }
+}
+
+#[test]
+fn native_separated_jpeg_override_is_reported_without_changing_plate_samples() {
+    let d = native_separated_doc();
+    for (kind, compression) in [("color", "jpeg"), ("color", "zip"), ("color", "auto"), ("gray", "jpeg")] {
+        let report = export_with_report(&d, &opts(json!({"compression": {kind: {"compression": compression}}}))).unwrap();
+        let (draws, _) = drawn_rasters(&report.bytes);
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[1].samples, [0, 0, 255, 255]);
+        assert_eq!(
+            report.warnings.iter().any(|warning| warning.contains("JPEG")),
+            kind == "color" && compression == "jpeg",
+            "{kind} {compression}: {:?}",
+            report.warnings
+        );
+    }
+}
+
+#[test]
+fn native_separated_reports_unsupported_compression_choices() {
+    let d = native_separated_doc();
+    let mut missing = Vec::new();
+    for (compression, warning) in [("none", "uncompressed images"), ("jpeg2000", "JPEG 2000 compression is not supported")] {
+        let report = export_with_report(&d, &opts(json!({"compression": {"color": {"compression": compression}}}))).unwrap();
+        let (draws, _) = drawn_rasters(&report.bytes);
+        assert_eq!(draws.len(), 2);
+        assert_eq!(draws[1].samples, [0, 0, 255, 255]);
+        if !report.warnings.iter().any(|text| text.contains(warning)) {
+            missing.push(compression);
+        }
+    }
+    assert!(missing.is_empty(), "missing warnings for {missing:?}");
+}
+
+#[test]
+fn native_separated_print_plans_stop_when_plate_decoding_is_canceled() {
+    let stopped = [false, true].map(|postscript| {
+        std::thread::spawn(move || {
+            let d = native_separated_doc();
+            let token = vectorcraft_doc::cancel::CancelToken::new();
+            let cancel = token.clone();
+            let sink: vectorcraft_doc::cancel::ProgressSink = std::rc::Rc::new(move |_, _, _| cancel.cancel());
+            let settings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+            let opts = PrintOptions { settings, postscript, ..Default::default() };
+            let result = vectorcraft_doc::cancel::scope(&token, Some(sink), || plan(&d, &opts));
+            token.is_cancelled() && matches!(result, Err(PdfError::Cancelled))
+        })
+        .join()
+        .unwrap()
+    });
+    assert_eq!(stopped, [true, true]);
+}
+
+#[test]
+fn a_plate_preview_remains_available_inside_a_canceled_scope() {
+    let d = native_separated_doc();
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let preview = vectorcraft_doc::cancel::scope(&token, None, || crate::plate_document(&d, &Default::default(), "SpotRed"));
+    assert_eq!(preview.color_mode, ColorMode::Rgb);
+    let (width, height, rgba) = preview.images["img"].rgba().unwrap();
+    assert_eq!((width, height), (4, 1));
+    assert_eq!(rgba.as_chunks::<4>().0.iter().map(|pixel| pixel[0]).collect::<Vec<_>>(), [255, 255, 0, 0]);
+}
+
+#[test]
+fn native_separated_nested_intertwine_keeps_the_warp_blend_decision() {
+    for blend in [BlendMode::Normal, BlendMode::Multiply] {
+        let mut d = native_separated_doc();
+        let id = d.layers[0].children().unwrap()[0].id;
+        let image = d.node_mut(id).unwrap();
+        image.blend = blend;
+        image.set_image_corners([(0.0, 0.0), (40.0, 0.0), (34.0, 10.0), (4.0, 10.0)].map(|(x, y)| Point::new(x, y))).unwrap();
+        let image = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().remove(0);
+        let inner = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![image] });
+        let outer = Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(inner)] });
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(outer));
+        let report = export_with_report(&d, &opts(json!({}))).unwrap();
+        let (draws, _) = drawn_rasters(&report.bytes);
+        assert!(!draws.is_empty());
+        assert_eq!(draws.iter().any(|draw| draw.spot.is_some()), blend == BlendMode::Normal, "{blend:?}: {draws:?}");
+        assert_eq!(report.warnings.iter().any(|warning| warning.contains("blend mode is not Normal")), blend == BlendMode::Multiply);
+    }
+}
+
+#[test]
+fn native_separated_envelopes_keep_the_original_blend_and_restore_the_next_image() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    for blend in [BlendMode::Normal, BlendMode::Multiply] {
+        for nested in [false, true] {
+            for masked in [false, true] {
+                let mut d = native_separated_doc();
+                let image = Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().remove(0);
+                let mut image = (*image).clone();
+                image.blend = blend;
+                let envelope = |d: &mut Document, image: Node| {
+                    Node::new(
+                        d.alloc_id(),
+                        NodeKind::Envelope {
+                            content: vec![Arc::new(image)],
+                            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 15.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                            fidelity: 10.0,
+                            editing: false,
+                            options: EnvelopeOptions {
+                                preserve_shape: if masked {
+                                    vectorcraft_doc::live::PreserveShape::Transparency
+                                } else {
+                                    vectorcraft_doc::live::PreserveShape::ClippingMask
+                                },
+                                ..EnvelopeOptions::NEW
+                            },
+                            frame: Box::new(Affine::IDENTITY),
+                        },
+                    )
+                };
+                let mut art = envelope(&mut d, image);
+                if nested {
+                    art = envelope(&mut d, art);
+                }
+                Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(art));
+                let report = export_with_report(&d, &opts(json!({}))).unwrap();
+                let (draws, _) = drawn_rasters(&report.bytes);
+                assert!(!draws.is_empty());
+                assert_eq!(draws.iter().any(|draw| draw.spot.is_some()), blend == BlendMode::Normal, "{blend:?}, nested={nested}, masked={masked}");
+                assert_eq!(report.warnings.iter().any(|w| w.contains("blend mode is not Normal")), blend != BlendMode::Normal);
+                // A sibling after the envelope must still retain its plates.
+                let sibling = native_separated_doc().layers[0].children().unwrap()[0].clone();
+                Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(sibling);
+                let report = export_with_report(&d, &opts(json!({}))).unwrap();
+                let (draws, _) = drawn_rasters(&report.bytes);
+                assert!(draws.iter().any(|draw| draw.spot.is_some()));
+            }
+        }
+    }
+}
+
+#[test]
+fn native_separated_export_reports_only_page_progress_and_still_cancels() {
+    use std::{cell::RefCell, rc::Rc};
+    use vectorcraft_doc::cancel::{self, CancelToken, ProgressSink};
+    let mut d = native_separated_doc();
+    let mut second = d.artboards[0].clone();
+    second.id += 1;
+    d.artboards.push(second);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let sink: ProgressSink = {
+        let seen = seen.clone();
+        Rc::new(move |done, total, _| seen.borrow_mut().push((done, total)))
+    };
+    let report = cancel::scope(&CancelToken::new(), Some(sink), || export_with_report(&d, &opts(json!({})))).unwrap();
+    assert_eq!(*seen.borrow(), [(1, 2), (2, 2)]);
+    assert_eq!(Pdf::new(Arc::new(report.bytes)).unwrap().pages().len(), 2);
+    let token = CancelToken::new();
+    let stop = token.clone();
+    let sink: ProgressSink = Rc::new(move |_, _, _| stop.cancel());
+    let result = cancel::scope(&token, Some(sink), || export_with_report(&d, &opts(json!({}))));
+    assert!(matches!(result, Err(PdfError::Cancelled)));
+    assert_eq!(Pdf::new(Arc::new(export(&d, &opts(json!({}))).unwrap())).unwrap().pages().len(), 2);
+}
+
+#[test]
+fn raster_walker_resets_explicit_soft_masks_and_inherits_only_missing_keys() {
+    let resources = b"<< /XObject << /Im 5 0 R >> /ExtGState << /Lum << /SMask << /S /Luminosity /G 6 0 R >> >> /None << /SMask /None >> /Alpha << /SMask << /S /Alpha /G 6 0 R >> >> /HalfAlpha << /SMask << /S /Alpha /G 7 0 R >> >> /UnknownAlpha << /SMask << /S /Alpha /G 8 0 R >> >> /Keep << /ca 1 >> >> >>";
+    let objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        [b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Resources ".as_slice(), resources, b" >>"].concat(),
+        stream("", b"/Lum gs /Im Do /Keep gs /Im Do q /None gs /Im Do Q /Im Do /Alpha gs /Im Do /HalfAlpha gs /Im Do /UnknownAlpha gs /Im Do"),
+        stream("/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", &[0]),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << >>", b"1 g 0 0 100 100 re f"),
+        stream(
+            "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /ExtGState << /Half << /ca 0.5 >> >> >>",
+            b"/Half gs 1 g 0 0 100 100 re f",
+        ),
+        stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Im 5 0 R >> >>", b"/Im Do"),
+    ];
+    let (draws, masks) = drawn_rasters(&pdf_of(&objects));
+    assert_eq!(masks, 4);
+    assert_eq!(draws.len(), 7);
+    assert!(draws[0].mask.is_some());
+    assert_eq!(draws[1].mask, draws[0].mask);
+    assert_eq!(draws[2].mask, None);
+    assert_eq!(draws[3].mask, draws[0].mask);
+    assert!(matches!(draws[0].mask, Some((_, _, MaskKind::Luminosity))));
+    assert!(matches!(draws[4].mask, Some((_, _, MaskKind::Alpha { opaque_page: true }))));
+    assert!(matches!(draws[5].mask, Some((_, _, MaskKind::Alpha { opaque_page: false }))));
+    assert!(matches!(draws[6].mask, Some((_, _, MaskKind::Alpha { opaque_page: false }))));
+}
+
+fn mask_native_separated(d: &mut Document, id: vectorcraft_doc::NodeId) {
+    d.images.insert("mask".into(), ImageBlob::png(png(image::GrayImage::from_raw(4, 1, GRID_ALPHA.to_vec()).unwrap())));
+    let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("image") };
+    let mut mask_image = (**im).clone();
+    mask_image.key = "mask".into();
+    let mask_node = Node::new(d.alloc_id(), NodeKind::Image(Box::new(mask_image)));
+    d.node_mut(id).unwrap().extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_node, true)));
+}
+
+#[test]
+fn a_native_separated_image_exports_its_independent_ink_samples() {
+    let mut d = native_separated_doc();
+    let id = d.layers[0].children().unwrap()[0].id;
+    // The upper half of the raster covers process cyan, the lower half the same named ink.
+    // The zero-ink pixel is opaque. The mask then admits 128/255 and 64/255 of the assembled
+    // raster at pixels 2 and 4. Independent plate rendering of these cases is still needed.
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("SpotRed".into()), tint: 1.0 };
+    for (index, (y, paint)) in [(0.0, Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), (5.0, spot)].into_iter().enumerate() {
+        let backdrop = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, y, 40.0, y + 5.0)), Appearance::basic(paint, Paint::None, 0.0));
+        d.insert(Some(d.layers[0].id), index, backdrop).unwrap();
+    }
+    for masked in [false, true] {
+        if masked {
+            mask_native_separated(&mut d, id);
+        }
+        let out = export_with_report(&d, &opts(json!({}))).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let (draws, masks) = drawn_rasters(&out.bytes);
+        let [base, spot] = draws.as_slice() else { panic!("expected an ordered process/spot pair: {draws:?}") };
+        assert_eq!(base.space, "DeviceCMYK");
+        assert_eq!(base.samples, [0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 255]);
+        assert_eq!((spot.space.as_str(), spot.spot.as_deref()), ("DeviceN", Some("SpotRed")));
+        assert_eq!(spot.samples, [0, 0, 255, 255]);
+        assert!(base.alpha.is_none() && spot.alpha.is_none(), "opaque base and ink amounts independent of opacity");
+        assert!(!base.overprint && spot.overprint && spot.depth > base.depth, "only the spot draws through an overprint form");
+        assert_eq!(masks, usize::from(masked));
+        if masked {
+            let Some((1, mask_depth, MaskKind::Luminosity)) = base.mask else { panic!("process base should be under the outer mask") };
+            assert!(mask_depth < base.depth && spot.mask == base.mask, "one masked form contains both draws");
+        } else {
+            assert_eq!((base.mask, spot.mask), (None, None));
+        }
+    }
+}
+
+/// Quartz #2159 needs the drawn CMYK composite to carry its same-grid alpha directly. Keep
+/// that route for both unsupported output policies and unsupported image blends.
+#[test]
+fn native_separated_composite_fallback_keeps_its_grid_mask_on_the_drawn_image() {
+    for (case, warning, space) in [
+        ("RGB", "cannot retain their ink amounts", "DeviceCMYK"),
+        ("convert RGB", "cannot retain their ink amounts", "DeviceRGB"),
+        ("convert CMYK", "cannot retain their ink amounts", "DeviceCMYK"),
+        ("blend", "blend mode is not Normal", "DeviceCMYK"),
+        ("warp blend", "blend mode is not Normal", "DeviceCMYK"),
+        ("bad plates", "plates could not be read", "DeviceCMYK"),
+        ("unparseable plates", "plates could not be read", "DeviceCMYK"),
+    ] {
+        let mut d = native_separated_doc();
+        let id = d.layers[0].children().unwrap()[0].id;
+        mask_native_separated(&mut d, id);
+        let settings = match case {
+            "RGB" => {
+                d.color_mode = ColorMode::Rgb;
+                json!({})
+            }
+            "convert RGB" => json!({"output": {"conversion": "destination", "destination": SRGB, "profiles": "none"}}),
+            "convert CMYK" => {
+                d.color_profiles.cmyk = Some(DEVICE_CMYK.into());
+                json!({"output": {"conversion": "destination", "destination": GENERIC_CMYK, "profiles": "none"}})
+            }
+            "blend" | "warp blend" => {
+                let n = d.node_mut(id).unwrap();
+                n.blend = BlendMode::Multiply;
+                if case == "warp blend" {
+                    let q = [(0.0, 0.0), (40.0, 0.0), (34.0, 10.0), (4.0, 10.0)].map(|(x, y)| Point::new(x, y));
+                    n.set_image_corners(q).unwrap();
+                    Arc::make_mut(&mut n.extras_mut().mask.as_mut().unwrap().art).set_image_corners(q).unwrap();
+                }
+                json!({})
+            }
+            "bad plates" | "unparseable plates" => {
+                let mut blob = d.images["img"].clone();
+                // An out-of-range spot equivalent leaves the TIFF composite and plate marker
+                // readable, but prevents the native planes from being prepared.
+                let bytes = Arc::make_mut(&mut blob.bytes);
+                let marker = b"VectorCraft plate 0 1 1 0 ";
+                let start = bytes.windows(marker.len()).position(|s| s == marker).unwrap();
+                bytes[start + b"VectorCraft plate 0 ".len()] = if case == "bad plates" { b'2' } else { b'x' };
+                assert!(blob.is_separated() && blob.separated().is_none() && blob.cmyk().is_some());
+                d.images.insert("img".into(), blob);
+                json!({})
+            }
+            _ => panic!("unknown fixture {case}"),
+        };
+        let out = export_with_report(&d, &opts(settings)).unwrap();
+        assert!(out.warnings.iter().any(|w| w.contains(warning)), "{case}: {:?}", out.warnings);
+        let (draws, masks) = drawn_rasters(&out.bytes);
+        if case == "warp blend" {
+            assert!(draws.len() > 1, "the warp has multiple draws: {draws:?}");
+        } else {
+            assert_eq!(draws.len(), 1, "{case}: {draws:?}");
+        }
+        for composite in draws {
+            assert_eq!(composite.space, space, "{case}");
+            assert_eq!(composite.alpha.as_deref(), Some(GRID_ALPHA.as_slice()), "{case}");
+            assert_eq!(composite.multiply, matches!(case, "blend" | "warp blend"), "{case}");
+            assert!(!composite.overprint, "{case}");
+            if matches!(case, "blend" | "warp blend") {
+                assert!(
+                    matches!(composite.mask, Some((_, _, MaskKind::Alpha { opaque_page: true }))),
+                    "{case}: the page wrapper must cover the page at full opacity"
+                );
+            } else {
+                assert_eq!(composite.mask, None, "{case}: no outer mask");
+            }
+        }
+        assert_eq!(masks, usize::from(matches!(case, "blend" | "warp blend")), "{case}: only the pass-through page wrapper adds an alpha mask");
+    }
+}
+
+/// One-colorant images retain the native model's 64 planes without hitting the backend's
+/// 32-colorant-per-image ceiling or silently converting higher-numbered spot plates.
+#[test]
+fn a_native_separated_image_exports_all_sixty_four_spot_planes() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let plates: Vec<_> = (0..64u8).map(|i| InkPlate { name: format!("Ink{i:02}"), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![i, 255 - i] }).collect();
+    let s = Separated::new(2, 1, plates).unwrap();
+    let mut d = image_doc(ImageBlob::separated_tiff(&s, None, &[]).unwrap(), 2, 1);
+    for p in &s.plates {
+        d.swatches.push(Swatch { name: p.name.clone(), paint: Paint::solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), global: true, spot: true });
+    }
+    let out = export_with_report(&d, &opts(json!({}))).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let (draws, masks) = drawn_rasters(&out.bytes);
+    let [base, spots @ ..] = draws.as_slice() else { panic!("expected the process base and 64 spots") };
+    assert_eq!(base.space, "DeviceCMYK");
+    assert!(!base.overprint && base.alpha.is_none());
+    assert_eq!(masks, 0);
+    assert_eq!(spots.len(), 64);
+    let mut found: Vec<_> = spots
+        .iter()
+        .map(|image| {
+            assert!(image.overprint && image.depth > base.depth && image.alpha.is_none(), "{image:?}");
+            (image.spot.clone().unwrap(), image.samples.clone())
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(found, s.plates.iter().map(|p| (p.name.clone(), p.data.clone())).collect::<Vec<_>>());
+    d.color_mode = ColorMode::Rgb;
+    let out = export_with_report(&d, &opts(json!({}))).unwrap();
+    let (draws, masks) = drawn_rasters(&out.bytes);
+    let [composite] = draws.as_slice() else { panic!("expected one composite draw: {draws:?}") };
+    assert_eq!((composite.space.as_str(), composite.overprint, masks), ("DeviceCMYK", false, 0));
+    assert!(out.warnings.iter().any(|w| w.contains("cannot retain their ink amounts")), "{:?}", out.warnings);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MaskKind {
+    Luminosity,
+    Alpha { opaque_page: bool },
+}
+
+#[derive(Debug)]
+struct DrawnRaster {
+    space: String,
+    spot: Option<String>,
+    samples: Vec<u8>,
+    alpha: Option<Vec<u8>>,
+    overprint: bool,
+    multiply: bool,
+    mask: Option<(usize, usize, MaskKind)>,
+    depth: usize,
+}
+
+/// Recognize a single opaque rectangle covering the page. Unsupported mask art is not
+/// accepted as the constant alpha mask used for pass-through page blending.
+fn opaque_page_mask(source: &Stream<'_>, parent: &Resources<'_>, page: Rect) -> bool {
+    let Ok(data) = source.decoded() else { return false };
+    let dict = source.dict();
+    let Some(bounds) = dict.get::<craft::pdf::syntax::object::Rect>(b"BBox") else { return false };
+    if dict.contains_key(b"Matrix") || bounds.x0 > page.x0 || bounds.y0 > page.y0 || bounds.x1 < page.x1 || bounds.y1 < page.y1 {
+        return false;
+    }
+    let resources = Resources::for_form(dict.get::<Dict<'_>>(b"Resources"), parent.clone());
+    let mut xf = Affine::IDENTITY;
+    let mut opacity = 1.0f32;
+    let mut saved = Vec::new();
+    let mut points = Vec::new();
+    let (mut closed, mut filled) = (false, false);
+    let mut ops = TypedIter::new(&data);
+    while let Some(op) = ops.next() {
+        match op {
+            TypedInstruction::SaveState(_) => saved.push((xf, opacity)),
+            TypedInstruction::RestoreState(_) => {
+                let Some(state) = saved.pop() else { return false };
+                (xf, opacity) = state;
+            }
+            TypedInstruction::Transform(m) => xf *= Affine::new([m.0, m.1, m.2, m.3, m.4, m.5].map(|n| f64::from(n.as_f32()))),
+            TypedInstruction::SetGraphicsState(gs) => {
+                let Some(state) = resources.get_ext_g_state(gs.0) else { return false };
+                if state.contains_key(b"SMask") {
+                    return false;
+                }
+                opacity = state.get::<f32>(b"ca").unwrap_or(opacity);
+            }
+            TypedInstruction::MoveTo(p) if points.is_empty() => points.push(xf * Point::new(f64::from(p.0.as_f32()), f64::from(p.1.as_f32()))),
+            TypedInstruction::LineTo(p) => points.push(xf * Point::new(f64::from(p.0.as_f32()), f64::from(p.1.as_f32()))),
+            TypedInstruction::RectPath(r) if points.is_empty() => {
+                let [x, y, w, h] = [r.0, r.1, r.2, r.3].map(|n| f64::from(n.as_f32()));
+                points.extend([(x, y), (x + w, y), (x + w, y + h), (x, y + h)].map(|(x, y)| xf * Point::new(x, y)));
+                closed = true;
+            }
+            TypedInstruction::ClosePath(_) => closed = true,
+            TypedInstruction::FillPathNonZero(_) => {
+                if filled || !closed || points.len() != 4 || (opacity - 1.0).abs() > 1e-6 {
+                    return false;
+                }
+                let bounds = points.iter().fold(Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY), |r, p| {
+                    Rect::new(r.x0.min(p.x), r.y0.min(p.y), r.x1.max(p.x), r.y1.max(p.y))
+                });
+                let corners = [(bounds.x0, bounds.y0), (bounds.x1, bounds.y0), (bounds.x1, bounds.y1), (bounds.x0, bounds.y1)];
+                if !corners.iter().all(|&(x, y)| points.iter().any(|p| p.distance_squared(Point::new(x, y)) < 1e-6))
+                    || !points.iter().zip(points.iter().cycle().skip(1)).take(4).all(|(a, b)| (a.x - b.x).abs() < 1e-6 || (a.y - b.y).abs() < 1e-6)
+                    || bounds.x0 > page.x0
+                    || bounds.y0 > page.y0
+                    || bounds.x1 < page.x1
+                    || bounds.y1 < page.y1
+                {
+                    return false;
+                }
+                filled = true;
+            }
+            TypedInstruction::NonStrokeColorDeviceRgb(_) | TypedInstruction::NonStrokeColorDeviceGray(_) => {}
+            _ => return false,
+        }
+    }
+    filled && saved.is_empty()
+}
+
+/// Follow the page's draws through forms and their active states. Mask source streams are
+/// intentionally outside this walk: their images supply opacity to the enclosing draw.
+fn drawn_rasters(bytes: &[u8]) -> (Vec<DrawnRaster>, usize) {
+    #[derive(Clone, Copy, Default)]
+    struct State {
+        op: bool,
+        stroke_op: bool,
+        multiply: bool,
+        mask: Option<(usize, usize, MaskKind)>,
+        page: Rect,
+    }
+    fn walk(mut ops: TypedIter<'_>, resources: &Resources<'_>, mut state: State, depth: usize, draws: &mut Vec<DrawnRaster>, masks: &mut usize) {
+        assert!(depth < 32);
+        let mut saved = Vec::new();
+        while let Some(op) = ops.next() {
+            match op {
+                TypedInstruction::SaveState(_) => saved.push(state),
+                TypedInstruction::RestoreState(_) => state = saved.pop().unwrap(),
+                TypedInstruction::SetGraphicsState(gs) => {
+                    let dict = resources.get_ext_g_state(gs.0).unwrap();
+                    let stroke = dict.get::<bool>(b"OP");
+                    let fill = dict.get::<bool>(b"op");
+                    if stroke == Some(true) || fill == Some(true) {
+                        assert_eq!((stroke, fill), (Some(true), Some(true)));
+                    }
+                    state.stroke_op = stroke.unwrap_or(state.stroke_op);
+                    state.op = fill.or(stroke).unwrap_or(state.op);
+                    if let Some(blend) = dict.get::<Name<'_>>(b"BM") {
+                        state.multiply = blend.as_ref() == b"Multiply";
+                    }
+                    if dict.contains_key(b"SMask") {
+                        state.mask = None;
+                    }
+                    if let Some(mask) = dict.get::<Dict<'_>>(b"SMask")
+                        && let Some(kind) = mask.get::<Name<'_>>(b"S")
+                    {
+                        *masks += 1;
+                        let source = mask.get::<Stream<'_>>(b"G").expect("a mask source form");
+                        let kind = match kind.as_ref() {
+                            b"Luminosity" => MaskKind::Luminosity,
+                            b"Alpha" => MaskKind::Alpha { opaque_page: opaque_page_mask(&source, resources, state.page) },
+                            other => panic!("unknown mask subtype: {other:?}"),
+                        };
+                        state.mask = Some((*masks, depth, kind));
+                    }
+                }
+                TypedInstruction::XObject(op) => {
+                    let stream = resources.get_x_object(op.0).unwrap();
+                    let dict = stream.dict();
+                    let subtype = dict.get::<Name<'_>>(b"Subtype").unwrap();
+                    if subtype.as_ref() == b"Form" {
+                        let local = Resources::for_form(dict.get::<Dict<'_>>(b"Resources"), resources.clone());
+                        let content = stream.decoded().unwrap();
+                        walk(TypedIter::new(&content), &local, state, depth + 1, draws, masks);
+                    } else if subtype.as_ref() == b"Image" {
+                        let (space, spot) = if let Some(space) = dict.get::<Name<'_>>(b"ColorSpace") {
+                            (space.as_str().to_owned(), None)
+                        } else {
+                            let array = dict.get::<Array<'_>>(b"ColorSpace").unwrap();
+                            let mut items = array.flex_iter();
+                            let space = items.next::<Name<'_>>().unwrap().as_str().to_owned();
+                            let spot = (space == "DeviceN").then(|| {
+                                let names = items.next::<Array<'_>>().unwrap();
+                                let name = names.iter::<Name<'_>>().map(|n| n.as_str().to_owned()).collect::<Vec<_>>();
+                                let [name] = name.as_slice() else { panic!("expected a one-colorant image: {name:?}") };
+                                name.clone()
+                            });
+                            (space, spot)
+                        };
+                        assert_eq!(state.op, state.stroke_op, "paired overprint state for these draws");
+                        let alpha = dict.get::<Stream<'_>>(b"SMask").map(|mask| mask.decoded().unwrap().into_owned());
+                        draws.push(DrawnRaster {
+                            space,
+                            spot,
+                            samples: stream.decoded().unwrap().into_owned(),
+                            alpha,
+                            overprint: state.op,
+                            multiply: state.multiply,
+                            mask: state.mask,
+                            depth,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let pdf = Pdf::new(Arc::new(bytes.to_vec())).unwrap();
+    let page = &pdf.pages()[0];
+    let mut draws = Vec::new();
+    let mut masks = 0;
+    let area = page.media_box();
+    let state = State { page: Rect::new(area.x0, area.y0, area.x1, area.y1), ..Default::default() };
+    walk(page.typed_operations(), page.resources(), state, 0, &mut draws, &mut masks);
+    (draws, masks)
 }
 
 /// A DCS spot plate that prints as process prints as the document's swatch of its ink does (the

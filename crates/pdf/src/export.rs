@@ -58,11 +58,14 @@ pub(crate) struct Exporter<'a> {
     symbols: SymbolBoxes<'a>,
     warnings: Vec<String>,
     images: HashMap<String, Option<Image>>,
+    inline_images: HashMap<usize, std::sync::Weak<Vec<u8>>>,
+    separated_images: images::SeparatedCache,
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,
-    /// While the pieces of a distorted image whose opacity mask is its own pixel grid are written:
-    /// its image key and the image written with the mask as its alpha, which each piece draws.
-    piece_image: Option<(String, Image)>,
+    /// Prepared raster choice shared by the pieces of the distorted image being written.
+    piece_image: Option<images::PieceImage>,
+    /// A mesh wrapper carries a non-Normal image blend around otherwise Normal pieces.
+    composite_warp: bool,
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,
@@ -149,6 +152,40 @@ pub(crate) struct Exporter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canceled_image_traversal_skips_measurement_and_expansion_and_can_retry() {
+        use vectorcraft_doc::{ImageObject, NodeId, cancel};
+        let doc = Document::new(100.0, 100.0);
+        let settings = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&doc, &settings);
+        let mut image = Node::new(
+            NodeId(90),
+            NodeKind::Image(Box::new(ImageObject {
+                key: "missing".into(),
+                width: 4,
+                height: 1,
+                xf: Affine::scale(10.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            })),
+        );
+        image.set_image_corners([(0.0, 0.0), (40.0, 0.0), (34.0, 10.0), (4.0, 10.0)].map(|(x, y)| craft_geom::Point::new(x, y))).unwrap();
+        let mut pdf = krilla::Document::new();
+        let mut page = pdf.start_page_with(PageSettings::new(Size::from_wh(100.0, 100.0).unwrap()));
+        let mut s = Surface::page(page.surface(), 100.0);
+        let token = cancel::CancelToken::new();
+        token.cancel();
+        nodes::MEASURES.set(0);
+        cancel::scope(&token, None, || ex.node(&mut s, &image, Rect::new(0.0, 0.0, 100.0, 100.0), false));
+        assert_eq!(nodes::MEASURES.get(), 0);
+        assert!(ex.warnings.is_empty());
+        ex.node(&mut s, &image, Rect::new(0.0, 0.0, 100.0, 100.0), false);
+        assert!(nodes::MEASURES.get() > 0);
+        s.finish();
+        page.finish();
+    }
 
     #[test]
     fn writable_bounds_values_the_transform_and_values_through_it() {

@@ -170,7 +170,7 @@ fn neutral(rgba: &[u8]) -> bool {
 
 /// Colour `samples` (grey, RGB, or CMYK ink amounts, as `space` says) with an optional `alpha`
 /// channel, written losslessly, tagged with ICC profile `icc` when given.
-fn lossless(
+pub(crate) fn lossless(
     samples: Vec<u8>,
     alpha: Option<Vec<u8>>,
     space: ImageColorspace,
@@ -726,6 +726,53 @@ pub(crate) fn coverage_sized(w: u32, h: u32, cover: Vec<u8>, size: (f64, f64), c
     }
     let (w, h) = out.dimensions();
     Some((w, h, out.into_raw()))
+}
+
+/// One color-image grid for a separated raster's process and spot planes.
+pub(crate) fn separated_grid(c: &CompressionSettings, dims: (u32, u32), size: (f64, f64)) -> (u32, u32) {
+    sized(&rule(c, Kind::Color), dims, size)
+}
+
+pub(crate) fn separated_compression_note(c: &CompressionSettings) -> Option<&'static str> {
+    rule(c, Kind::Color).instead.or_else(|| {
+        (c.color.compression == ImageCodec::Jpeg).then_some("named image plates use ZIP compression instead of the requested JPEG compression")
+    })
+}
+
+/// Retained samples and a conservative preparation peak, excluding backend compression.
+/// The unchanged spot images share the decoded source. Resampling one plane at a time needs
+/// at most one input copy and one RGBA32F filter intermediate (even for gray).
+pub(crate) fn separated_alloc(dims: (u32, u32), to: (u32, u32), planes: u64, spots: u64, c: &CompressionSettings) -> Option<(u64, u64)> {
+    let from = u64::from(dims.0) * u64::from(dims.1);
+    let decoded = from.checked_mul(planes)?;
+    let base = from.checked_mul(4)?;
+    let mut peak = decoded.checked_add(base)?;
+    if dims == to {
+        return Some((if spots > 0 { peak } else { base }, peak));
+    }
+    let target = u64::from(to.0) * u64::from(to.1);
+    let retained = target.checked_mul(4 + spots)?;
+    peak = peak.checked_add(retained)?;
+    if spots > 0 {
+        peak = peak.checked_add(from)?;
+    }
+    if c.color.downsample != Downsample::Average {
+        let intermediate = u64::from(dims.0) * u64::from(to.1);
+        peak = peak.checked_add(intermediate.checked_mul(16)?)?;
+    }
+    Some((retained, peak))
+}
+
+pub(crate) fn separated_process(inks: Inks, c: &CompressionSettings, to: (u32, u32)) -> Option<Vec<u8>> {
+    resampled_inks(inks, None, &rule(c, Kind::Color), to).ok().map(|(samples, _)| samples)
+}
+
+pub(crate) fn separated_plane(samples: &[u8], (width, height): (u32, u32), c: &CompressionSettings, to: (u32, u32)) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(samples.len()).ok()?;
+    data.extend_from_slice(samples);
+    let img = DynamicImage::ImageLuma8(image::GrayImage::from_raw(width, height, data)?);
+    Some(resample_channels(img, &rule(c, Kind::Color), to).into_luma8().into_raw())
 }
 
 /// [`recode`] of CMYK image `blob` ([`ImageBlob::cmyk`]): a JPEG already as asked is kept as it

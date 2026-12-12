@@ -12,7 +12,7 @@ use vectorcraft_doc::inks::{Link, StopPlates, inks, plates, spot_color, stop_ink
 use vectorcraft_doc::overprint::{
     DiscardWhite, colorized_shown_key, darken_overprints, image_overprints_whole, image_row_draws, is_black_ink, is_colorized_image, refuses_colorize,
 };
-use vectorcraft_doc::{AppearanceItem, ColorMode, Document, ImageBlob, Node, NodeKind};
+use vectorcraft_doc::{AppearanceItem, ColorMode, Document, ImageBlob, Node, NodeKind, cancel};
 
 use super::{DEFAULT_FREQUENCY, InkSettings, PrintInk, PrintSettings};
 
@@ -301,6 +301,18 @@ impl<'a> Separator<'a> {
     /// ink's coverage. Overprinting fills and strokes darken, so where they have none of this
     /// ink the plate below shows through instead of being knocked out.
     pub fn plate(&self, plate: &str) -> Document {
+        self.plate_inner(plate, false)
+    }
+
+    /// Print planning stops between native plane reads and returns no partial document.
+    pub fn plate_cancellable(&self, plate: &str) -> Result<Document, cancel::Cancelled> {
+        cancel::check()?;
+        let document = self.plate_inner(plate, true);
+        cancel::check()?;
+        Ok(document)
+    }
+
+    fn plate_inner(&self, plate: &str, cancellable: bool) -> Document {
         let mut d = self.doc.clone();
         let discard_white = DiscardWhite::printing(&d, |n| !self.converts(n));
         let mut colorized = BTreeSet::new();
@@ -333,7 +345,16 @@ impl<'a> Separator<'a> {
             None => p.cmyk,
         };
         for blob in d.images.values_mut() {
-            if let Some(s) = blob.separated() {
+            let separated = if cancellable {
+                match blob.separated_cancellable() {
+                    Ok(planes) => planes,
+                    // The wrapper checks cancellation and discards this unfinished document.
+                    Err(_) => return d,
+                }
+            } else {
+                blob.separated()
+            };
+            if let Some(s) = separated {
                 if let Some(gray) = s.plate_png(plate, &own, &equivalent) {
                     *blob = gray;
                 }
