@@ -32,7 +32,7 @@ use vectorcraft_effects::{
     CLASSIC_EXTRUDE, CLASSIC_ROTATE, GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, MAP_ART, MAP_INVISIBLE, MAP_SHADE, MAX_MAPS, SurfaceMap,
 };
 
-use super::revolve::{Place, bevel_row, c3, light_editor};
+use super::revolve::{Place, bevel_row, c3, cap_row, light_editor};
 use super::three_d::{Data, with_fields};
 use super::track_cube::{SHADE_DARK, SHADE_LIGHT};
 use crate::VectorcraftApp;
@@ -102,17 +102,6 @@ fn toggle_row(effect: &str, key: &str, label: &'static str) -> Param {
     Param::new(key, label, ParamKind::bool(default)).resettable()
 }
 
-/// The Cap row: its two ids are the JSON booleans the effect stores.
-fn cap_row(effect: &str) -> Param {
-    let default = vectorcraft_effects::default_params(effect).and_then(|p| p.get("cap").and_then(Value::as_bool)).unwrap_or(true);
-    Param::new(
-        "cap",
-        c3("Cap"),
-        ParamKind::radio(vec![("true".into(), c3("Solid").into()), ("false".into(), c3("Hollow").into())], Some(default.to_string())),
-    )
-    .resettable()
-}
-
 /// Map Art…, which shows the Map Art page. The 3D and Materials panel has no such button.
 fn map_art_button(fields: &DialogFields) -> Option<Param> {
     (place_of(fields) == Place::Dialog).then(|| {
@@ -135,7 +124,7 @@ pub(crate) fn object_params(data: &Data, fields: &DialogFields, effect: &str) ->
     let mut rows = vec![
         Param::section(tl!("Object")),
         length_row(effect, "depth", tl!("Depth"), (0.0, 2000.0), lengths),
-        cap_row(effect),
+        cap_row(),
         Param::section(c3("Bevel")),
         bevel_row(data, CLASSIC_EXTRUDE, place_of(fields)),
         length_row(effect, "bevelHeight", tl!("Height"), (1.0, 100.0), lengths).enabled_when_in("bevel", shaped.clone()),
@@ -150,7 +139,7 @@ pub(crate) fn revolve_params(data: &Data, fields: &DialogFields, effect: &str) -
     let mut rows = vec![
         Param::section(tl!("Object")),
         range_row(effect, "angle", tl!("Angle"), (0.0, 360.0), Some(UnitKind::Degrees), 1),
-        cap_row(effect),
+        cap_row(),
         length_row(effect, "offset", tl!("Offset"), (0.0, 1000.0), length_units(data.unit, data.bare_points)),
         choice_row(effect, "edge", tl!("Axis side")),
     ];
@@ -406,7 +395,10 @@ fn flat_view(ui: &mut Ui, fields: &mut DialogFields, flat: &Flat) -> Response {
     let surface = surface_number(fields);
     let map = maps_of(fields).into_iter().find(|m| m.surface == surface);
     let tokens = Env::of(ui).tokens.clone();
-    let size = vec2(ui.available_width().max(tokens.size.plot.width), tokens.size.plot.height);
+    // While the dialog measures its rows, the room offered is the widest the dialog may be: the view asks for its
+    // least width there, and fills the row once the dialog has its size.
+    let offered = if craft::ui::runtime::measure::active(ui.ctx()) { 0.0 } else { ui.available_width() };
+    let size = vec2(offered.max(tokens.size.plot.width), tokens.size.plot.height);
     let (room, response) = ui.allocate_exact_size(size, Sense::hover());
     let (width, height) = (flat.width.max(1e-6), flat.height.max(1e-6));
     let margin = f64::from(tokens.space.gap.item) * 2.0;

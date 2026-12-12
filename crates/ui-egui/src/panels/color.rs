@@ -13,10 +13,9 @@
 //! Colors as the panel menu does, and switches RGB to percent and back. `ui.colorRgbPercent`
 //! switches RGB between percent and 0 to 255 from the command palette or a keyboard shortcut.
 
-use craft::behavior::Mixed;
 use craft::color_ui::ui::{
     ColorPanel, ColorPanelAction, ColorPanelCommand, ColorPanelLayout, ColorPanelMenu, ColorPanelMode, ColorPanelOutput, ColorPanelShown,
-    ColorPanelState, Gamut, PairWell, PanelTarget, PickedColor, TintRow, Well,
+    ColorPanelState, Gamut, PanelTarget, PickedColor, TintRow, Well,
 };
 use craft::color_ui::web_safe;
 use craft::keymap::CommandRef;
@@ -32,7 +31,6 @@ use vectorcraft_color::{Color, Paint};
 use super::{Live, active_paint, color_json, live_run, proxy_events, try_live_run};
 use crate::VectorcraftApp;
 use crate::edits::{EditPath, apply_event};
-use crate::paint_preview::well_paint;
 
 /// The layout the app's panel and its menu use.
 const LAYOUT: ColorPanelLayout = ColorPanelLayout::FillStroke;
@@ -646,20 +644,18 @@ fn switch_rgb_units(app: &mut VectorcraftApp) -> bool {
     app.ui.color_panel.rgb_percent
 }
 
-/// The proxy's paint as one well, drawn as the Tools panel's proxy draws it (a gradient, None or a
-/// pattern as itself), and the color the panel is given for it: a solid paint's color, black for any other paint.
-fn well(label: &'static str, paint: &Paint, mixed: bool) -> (PairWell, Srgba) {
-    let color = srgba(&paint.color().unwrap_or(Color::BLACK));
-    (PairWell::paint(label, if mixed { Mixed::Mixed } else { Mixed::Same(well_paint(paint, &|_| None)) }), color)
+/// The color the panel is given for a proxy's paint: a solid paint's color, black for any other paint.
+fn well_color(paint: &Paint) -> Srgba {
+    srgba(&paint.color().unwrap_or(Color::BLACK))
 }
 
 /// Draw numeric paint controls and run what they report.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let tgt = target(app, ui);
-    let (fill_mixed, stroke_mixed) = super::mixed_paints(app, ui.ctx());
     let (fill, stroke) = super::current_paints(app);
-    let (fill_well, fill_color) = well(tl!("Fill"), &fill, fill_mixed);
-    let (stroke_well, stroke_color) = well(tl!("Stroke"), &stroke, stroke_mixed);
+    let (fill_color, stroke_color) = (well_color(&fill), well_color(&stroke));
+    // The same wells as the Tools panel's proxy, so the Stroke well is a ring here too.
+    let wells = super::proxy_wells(app, ui.ctx());
     // The shared panel uses fixed slots for both the displayed colors and its edit targets.
     let (active, active_target) =
         if app.session.fill_active { (Well::Primary, PanelTarget::Foreground) } else { (Well::Secondary, PanelTarget::Background) };
@@ -672,18 +668,20 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
-    // A CMYK or RGB chip names its model, so the CMYK sliders don't turn an RGB recent colour into inks (#11407); a
-    // gray or Lab chip sets its sRGB, as before.
-    let recent_models: Vec<_> =
-        stored.iter().map(|color| matches!(color, Color::Cmyk { .. } | Color::Rgb { .. }).then(|| model_values(color))).collect();
+    // A chip names its model, so the CMYK sliders don't turn an RGB recent color into inks (#11407) and a Lab color
+    // outside sRGB isn't clipped; a gray chip sets its sRGB, so it keeps the RGB sliders.
+    let recent_models: Vec<_> = stored.iter().map(|color| (!matches!(color, Color::Gray { .. })).then(|| model_values(color))).collect();
+    // A chip shows its color's values in the color's own model, as the Swatches panel's chips do (#11408).
+    let recent_labels: Vec<_> = stored.iter().map(|color| Some(super::libraries::own_value(color).into())).collect();
     let before = app.ui.color_panel;
     let out = ColorPanel::new(Bind::bound(&mut app.ui.color_panel), [fill_color, stroke_color])
         .layout(LAYOUT)
-        .wells([fill_well, stroke_well], Bind::given(active))
+        .wells(wells, Bind::given(active))
         .edited(edited)
         .shown(rows)
         .recent(&chips)
         .recent_models(&recent_models)
+        .recent_labels(&recent_labels)
         // The drag keeps a recent colour's own model for the Swatches panel.
         .recent_payload(move |i| stored.get(i).copied())
         .gamut(printable)
