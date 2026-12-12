@@ -1127,6 +1127,38 @@ fn a_graphtec_job_is_limited_to_its_cutting_width_not_its_media_width() {
 }
 
 #[test]
+fn ce_lite_50_keeps_cutting_limits_separate_from_media_width_and_uses_graphtec_gpgl_conditions() {
+    let ce = machine("graphtec-ce-lite-50").unwrap();
+    assert_eq!(ce.languages, [Language::Hpgl, Language::Gpgl]);
+    assert_eq!(ce.media_length_mm, None);
+    assert_eq!(ce.usb, None);
+    assert!(!ce.verified);
+
+    let tooling = Tooling { speed: Some(50), force: Some(26), acceleration: Some(2), condition: Some(8), ..Tooling::default() };
+    let limits = Limits { media_width_mm: Some(508.0), ..Limits::default() };
+    let options = Options { language: Language::Gpgl, tooling, limits, machine: Some(ce), ..Options::default() };
+    let across = |mm: f64| poly(1, &[(0.0, 0.0), (mm / MM_PER_PT, 0.0)], false);
+    let fits = plan(&[&across(490.0)], &options).unwrap();
+    assert_eq!(fits.media_width_mm, Some(508.0));
+    assert_eq!(program(&fits).unwrap().0.transcript()[..4], ["J8", "!150,8", "*2,26,8", "M0,0"]);
+    assert!(matches!(plan(&[&across(499.0)], &options), Err(Error::PastLimits(m)) if m.contains("498 mm")));
+    let wider = Options { limits: Limits { media_width_mm: Some(509.0), ..Limits::default() }, ..options.clone() };
+    assert!(matches!(plan(&[&across(100.0)], &wider), Err(Error::PastLimits(m)) if m.contains("508 mm")));
+
+    for tooling in [
+        Tooling { speed: Some(12), ..tooling },
+        Tooling { speed: Some(55), ..tooling },
+        Tooling { force: Some(27), ..tooling },
+        Tooling { acceleration: Some(3), ..tooling },
+        Tooling { condition: Some(9), ..tooling },
+    ] {
+        assert!(matches!(plan(&[&across(100.0)], &Options { tooling, ..options.clone() }), Err(Error::Invalid(_))));
+    }
+    let hpgl = Options { language: Language::Hpgl, tooling: Tooling::default(), ..options };
+    assert!(encode(&plan(&[&across(100.0)], &hpgl).unwrap()).is_ok());
+}
+
+#[test]
 fn a_graphtec_gpgl_job_selects_its_tool_condition_and_sets_its_speed_force_and_acceleration() {
     let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
     let fc = machine("graphtec-fc9000-100").unwrap();

@@ -197,6 +197,7 @@ const CAMEO3_TOOLS: &[Tool] = &[Tool::AutoBlade, Tool::Ratchet, Tool::DeepCut, T
 const CAMEO4_TOOLS: &[Tool] = &[Tool::AutoBlade, Tool::Ratchet, Tool::DeepCut, Tool::Pen];
 
 const GRAPHTEC_NOTES: &str = "Set the machine's command mode to the language chosen here (GP-GL with 0.1 mm steps). In GP-GL the program can select a tool condition (1 to 8) and set its speed in cm/s, force and acceleration; for the machine to use them, set its cut condition priority to the command rather than the panel. In HP-GL the speed, force and acceleration are set on the machine's panel.";
+const CE_LITE_NOTES: &str = "Match the machine's command mode to the language chosen here. For GP-GL use 0.1 mm steps and set Condition Priority to Program to use the job's tool condition, speed, force and acceleration. For HP-GL use Lower Left origin and set speed, force and acceleration on the machine's panel.";
 const CE_NOTES: &str = "Set the machine's command mode to the language chosen here (GP-GL with 0.1 mm steps) and use Normal mode, which keeps 8 tool conditions. In GP-GL the program can select a tool condition (1 to 8) and set its speed in cm/s, force and acceleration; for the machine to use them, set its cut condition priority to the command rather than the panel. In HP-GL the speed, force and acceleration are set on the machine's panel.";
 
 /// The speeds of a Graphtec cutter whose top speed is 60 cm/s: 1 to 10 cm/s in steps of 1, then
@@ -214,6 +215,9 @@ const SPEEDS_105: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30, 35, 
 const fn ce(speeds: &'static [u32], force: u32, acceleration: u32, worked_out: Option<(u32, u32)>) -> Conditions {
     Conditions { count: 8, speeds, force: 1..=force, acceleration: 1..=acceleration, worked_out }
 }
+
+// Graphtec CE LITE-50 User's Manual (Rev. 2), sections 5.1–5.3 and Appendix A.1.
+const CE_LITE_50: Conditions = ce(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 15, 20, 25, 30, 35, 40, 45, 50], 26, 2, None);
 
 /// The CE6000-40 and CE7000-40 differ in force.
 const CE6000_40: Conditions = ce(SPEEDS_60, 31, 3, None);
@@ -348,7 +352,7 @@ const ALPHA_VENDOR: u16 = 0x3844;
 const ALPHA_NOTES: &str = "Speed 1 to 30 is cm per second: the cutting speeds up to 300 mm/s in the published specifications. The faster sketch-pen speed is not set by the program.";
 
 /// Every machine, generic ones first.
-pub static MACHINES: [Machine; 65] = [
+pub static MACHINES: [Machine; 66] = [
     Machine {
         id: "generic-hpgl",
         name: "Generic HP-GL cutter",
@@ -397,6 +401,9 @@ pub static MACHINES: [Machine; 65] = [
         verified: false,
         notes: "Any DMPL cutter or plotter at 0.001 in steps. The program has not been checked against a published manual: test it on scrap first. Force and speed are set on the machine's panel. Give the loaded media's size.",
     },
+    // Appendix A.1 distinguishes the 498 mm cut width from the 478 mm precision-guaranteed width.
+    // The roll's 3 m maximum cut does not set the loaded media length used for the HP-GL origin.
+    graphtec("graphtec-ce-lite-50", "Graphtec CE LITE-50", 498.0, 508.0, &CE_LITE_50, CE_LITE_NOTES),
     graphtec_ce("graphtec-ce6000-40", "Graphtec CE6000-40", 375.0, 484.0, &CE6000_40),
     graphtec_ce("graphtec-ce6000-60", "Graphtec CE6000-60", 603.0, 712.0, &CE_64),
     graphtec_ce("graphtec-ce6000-120", "Graphtec CE6000-120", 1213.0, 1346.0, &CE_71),
