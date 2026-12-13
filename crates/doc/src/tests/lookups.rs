@@ -335,7 +335,8 @@ fn remove_many_keeps_the_cache_in_a_layer_with_ruler_guides() {
     let walks = tree_walks();
     for id in ids.iter().rev().take(5) {
         d.remove_many(&[*id]).unwrap();
-        let rest = ids[..15].iter().chain(&guides);
+        let rest: Vec<_> = ids[..15].iter().chain(&guides).collect();
+        assert_eq!(rest.len(), 18);
         assert!(rest.into_iter().all(|id| d.index_path(*id) == d.walk_index_path(*id) && d.node(*id).is_some_and(|n| n.id == *id)));
     }
     assert!(d.has_lookup_cache());
