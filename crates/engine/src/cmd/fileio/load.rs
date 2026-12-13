@@ -1845,7 +1845,7 @@ pub fn losses_summary(losses: &[String]) -> String {
 }
 
 /// Do `a` and `b` name one file (spelled differently, or through a symbolic or hard link)?
-fn same_file(a: &str, b: &str) -> bool {
+pub(crate) fn same_file(a: &str, b: &str) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b || same_identity(&a, &b),
         _ => a == b,

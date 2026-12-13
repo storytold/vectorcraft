@@ -13,7 +13,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
 use vectorcraft_render::Rendered;
 
-use super::super::flatten::{FlattenOptions, expand_transparent_tile_images, flatten_expanded};
+use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting_in};
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
 
@@ -352,7 +352,9 @@ pub(super) fn encode_save(doc: &Document, p: &Value) -> Result<Encoded> {
 }
 
 fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
-    let set = parse(p)?;
+    let mut set = parse(p)?;
+    // EPS flattens over white and keeps no alpha.
+    set.flatten.preserve_alpha = false;
     check_editable_scope(doc, p)?;
     if saving && bool_or(p, "selectedOnly", false) {
         return Err(bad(C, "EPS Save writes all artwork: use document.export for selected-only EPS"));
@@ -383,11 +385,14 @@ fn encode_document(doc: &Document, p: &Value, saving: bool) -> Result<Encoded> {
     let expanded = expand_transparent_tile_images(doc, &set.flatten)?;
     let source = expanded.as_ref().unwrap_or(doc);
     let transparent = source.layers.iter().any(|l| set.flatten.shows_transparency(source, l));
-    let flat = flatten_expanded(source, &set.flatten)?;
+    let (flat, gradients) = flatten_expanded_noting_in(source, &set.flatten, &regions)?;
     let drawn = flat.as_ref().unwrap_or(source);
     let mut enc = Encoded { warnings, joiner: Some("_"), ..Encoded::default() };
     if transparent && (flat.is_some() || expanded.is_some()) {
         enc.warnings.push("transparency is flattened into opaque art and images (EPS has none): see the flattener preset".into());
+    }
+    if gradients {
+        enc.warnings.push(GRADIENTS_RASTERIZED.into());
     }
     let preview_limit = if saving { SAVE_PREVIEW } else { MAX_PREVIEW };
     let created = vectorcraft_doc::metadata::output_time();
