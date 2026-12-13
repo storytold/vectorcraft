@@ -114,6 +114,8 @@ pub struct GradientUi {
     pub(crate) location_scrub: Option<LocationScrub>,
     /// A Location gesture's stop was lost and the selection cleared outside a panel pass; the next pass announces it.
     pub(crate) location_lost: bool,
+    /// View synchronization restored a stop; the next panel pass announces it once.
+    pub(crate) location_restored: bool,
     /// A Location gesture's stop was lost in another edit's preview it joined and the selection was cleared: the stop
     /// selected when it began, selected again if that preview is canceled or undone.
     pub(crate) location_restore: Option<LocationRestore>,
@@ -497,7 +499,8 @@ fn clear_joined_location_stop(app: &mut VectorcraftApp) {
 
 /// Once the preview a lost Location gesture joined has ended, selects the stop the gesture began on again if that
 /// preview was canceled or undone, neither a stop nor a midpoint is selected, the same gradient is shown and that stop
-/// is back at its index. A preview still open keeps the record. Returns true when the stop was selected again.
+/// is back at its index. A preview still open keeps the record. Returns true when the stop was selected again
+/// and queues its announcement for the next panel pass.
 fn settle_location_restore(app: &mut VectorcraftApp) -> bool {
     let Some(r) = app.ui.gradient_panel.location_restore.as_ref() else { return false };
     if is_open_interaction(&r.interaction, app) {
@@ -514,15 +517,17 @@ fn settle_location_restore(app: &mut VectorcraftApp) -> bool {
     if restore {
         select_stop(app, Some(from));
     }
-    restore && app.session.selected_stop() == Some(from)
+    let restored = restore && app.session.selected_stop() == Some(from);
+    app.ui.gradient_panel.location_restored |= restored;
+    restored
 }
 
 /// Settles lost and restored Location selections for this panel pass and announces each change.
 fn announce_location_changes(app: &mut VectorcraftApp, ui: &Ui) {
-    let restored = settle_location_restore(app);
+    settle_location_restore(app);
     if end_lost_location_scrub(app) {
         announce(ui.ctx(), tl!("The stop was changed by another edit. No stop is selected."), Politeness::Polite);
-    } else if restored {
+    } else if std::mem::take(&mut app.ui.gradient_panel.location_restored) {
         announce(ui.ctx(), tl!("Another edit was canceled. The stop is selected again."), Politeness::Polite);
     }
 }

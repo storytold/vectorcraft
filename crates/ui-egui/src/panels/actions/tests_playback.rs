@@ -846,3 +846,101 @@ fn a_select_object_step_that_finds_nothing_stops_the_playback() {
         assert!(app.ui.action_playing.is_none(), "{speed}");
     }
 }
+
+#[test]
+fn review_playback_snapshot_keeps_step_restrictions() {
+    for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("action-step-restrictions");
+        let path = dir.join("forbidden.vectorcraft");
+        app.ui.actions.replace(ActionList::new());
+        push_set(
+            &mut app,
+            "Test",
+            vec![action(
+                "Restricted",
+                &[(
+                    "command.batch",
+                    json!({"commands": [
+                        {"command": "document.save", "params": {"path": path}, "fileAccess": false}
+                    ]}),
+                )],
+            )],
+        );
+        app.ui.action_playback.speed = speed;
+        assert!(play(&mut app, 0, 0).is_err(), "the snapshot keeps the step's refusal");
+        assert!(!path.exists());
+    }
+}
+
+#[test]
+fn review_successful_restricted_dataset_playback() {
+    let dir = vectorcraft_testkit::TempDir::new("action-restricted-image");
+    let red = dir.join("red.png");
+    let blue = dir.join("blue.png");
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).save(&red).unwrap();
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255])).save(&blue).unwrap();
+    for (restricted, outer) in [(false, false), (true, false), (true, true)] {
+        for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({})).unwrap();
+            let id = app.run("file.place", json!({"path": red})).unwrap()["ids"][0].as_u64().unwrap();
+            app.run("variable.define", json!({"name": "Photo", "kind": "image"})).unwrap();
+            app.run("variable.bind", json!({"variable": "Photo", "ids": [id]})).unwrap();
+            app.run("dataset.new", json!({"name": "Blue", "values": {"Photo": blue}})).unwrap();
+            app.ui.actions.replace(ActionList::new());
+            push_set(
+                &mut app,
+                "Test",
+                vec![action(
+                    "Restricted",
+                    &[(
+                        "command.batch",
+                        json!({"commands": [
+            {"command": "dataset.select", "params": {"name": "Blue"}, "fileAccess": !restricted || outer}
+        ], "fileAccess": !outer}),
+                    )],
+                )],
+            );
+            app.ui.action_playback.speed = speed;
+            if restricted {
+                app.session.script_frames = false;
+                app.run("script.run", json!({"source": "app.doScript('Restricted', 'Test');", "name": "restriction-test.js"})).unwrap();
+            }
+            play(&mut app, 0, 0).unwrap();
+            let doc = &app.session.active().unwrap().doc;
+            let vectorcraft_doc::NodeKind::Image(placed) = &doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("image") };
+            assert_eq!(placed.link.as_ref().unwrap().path, if restricted { red.to_string_lossy() } else { blue.to_string_lossy() });
+        }
+    }
+}
+
+#[test]
+fn review_playback_rejects_malformed_outer_options_before_saving() {
+    for key in ["fileAccess", "requireSavePath"] {
+        for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({})).unwrap();
+            let dir = vectorcraft_testkit::TempDir::new("action-options-preflight");
+            let path = dir.join("forbidden.vectorcraft");
+            app.ui.actions.replace(ActionList::new());
+            push_set(
+                &mut app,
+                "Test",
+                vec![action(
+                    "Invalid",
+                    &[(
+                        "command.batch",
+                        json!({key: "invalid", "commands": [
+                            {"command": "document.save", "params": {"path": path}}
+                        ]}),
+                    )],
+                )],
+            );
+            app.ui.action_playback.speed = speed;
+            assert!(play(&mut app, 0, 0).is_err());
+            assert!(!path.exists(), "malformed inherited options run no save step");
+        }
+    }
+}

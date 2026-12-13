@@ -131,8 +131,8 @@ fn select_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
     if index.is_some() && s.gradient_stop.is_some_and(|(_, owner)| owner == StopOwner::of(s)) {
         s.gradient_stop = None;
     }
-    // A midpoint selected while previews run replaces the stop they show as selected.
-    if index.is_some() {
+    // Selecting or clearing a midpoint invalidates this gradient's temporary stop marker.
+    {
         let owner = StopOwner::of(s);
         let same = |shown: &mut Option<ShownStop>| {
             if shown.as_ref().is_some_and(|shown| shown.owner == owner) {

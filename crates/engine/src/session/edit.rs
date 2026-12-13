@@ -373,10 +373,16 @@ impl Session {
         self.deferred_overlay_cache = None;
     }
 
-    /// The interaction's latest preview command when the document is still its snapshot (deferred
-    /// Real-time Drawing), regardless of the preference at commit or overlay time.
+    /// The interaction's queued preview command, regardless of the preference at commit or overlay time.
     pub(crate) fn unapplied_interaction_preview(&self) -> Option<(String, Value)> {
-        self.active().and_then(|d| d.interaction.as_ref().filter(|it| std::sync::Arc::ptr_eq(&it.doc, &d.doc)).and_then(|it| it.preview.clone()))
+        self.active().and_then(|d| {
+            d.interaction
+                .as_ref()
+                // The public preview field also accepts deferred commands without a queue flag.
+                // Applied direct commands are tracked separately and must never run twice.
+                .filter(|it| it.preview_queued || (it.preview_commands.is_empty() && Arc::ptr_eq(&it.doc, &d.doc)))
+                .and_then(|it| it.preview.clone())
+        })
     }
 
     /// Keep `warning`, from a preview that settling an interaction applied, for whatever collects
@@ -723,6 +729,7 @@ impl Session {
             appearance_rows_changed: false,
             revision: st.revision,
             preview: None,
+            preview_queued: false,
             preview_commands: Vec::new(),
             tool: false,
             dialog: false,
@@ -796,9 +803,12 @@ impl Session {
             let restore_paint = it.tool_paints
                 || cmd == "command.batch"
                 || it.used_defaults_only
-                || it.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
+                || it.preview.iter().chain(&it.preview_commands).any(|(id, p)| id == "command.batch" || cmd::asks_defaults_only(p))
                 || it.color_mode_paints.is_some()
-                || (!new_art_basic && it.selection.is_empty() && it.preview.is_some() && cmd.starts_with("paint."));
+                || (!new_art_basic
+                    && it.selection.is_empty()
+                    && (it.preview.is_some() || !it.preview_commands.is_empty())
+                    && cmd.starts_with("paint."));
             let paint = it.paint.clone();
             let last_preview_paint = it.last_preview_paint.take().filter(|_| it.preview.is_some());
             // A preview that took the new-art paints from the art it drew puts back the paints it
@@ -889,6 +899,7 @@ impl Session {
             // A failed preview leaves the document at the snapshot, so nothing is left to commit
             // (not even an earlier successful preview, which the reset above already undid).
             it.preview = r.is_ok().then(|| (cmd.to_string(), params));
+            it.preview_queued = false;
             it.preview_commands.clear();
             it.last_preview_paint = after_paint;
             // After a failed preview a cancel still puts back the paints the interaction began with.
@@ -935,7 +946,9 @@ impl Session {
         if let Some(paint) = self
             .active()
             .and_then(|st| st.interaction.as_ref())
-            .filter(|it| it.preview.is_none() && (it.inherited_preview_paint.is_some() || it.inherited_preview_paint_used))
+            .filter(|it| {
+                it.preview.is_none() && it.preview_commands.is_empty() && (it.inherited_preview_paint.is_some() || it.inherited_preview_paint_used)
+            })
             .map(|it| it.paint.clone())
         {
             self.paint = paint;
@@ -945,8 +958,8 @@ impl Session {
         let paint = self.paint.clone();
         let st = self.doc_mut()?;
         let Some(mut it) = st.interaction.take() else { return Ok(()) };
-        let Some(mut preview) = it.preview.take() else { return Ok(()) };
-        let direct = std::mem::take(&mut it.preview_commands);
+        let mut direct = std::mem::take(&mut it.preview_commands);
+        let Some(mut preview) = it.preview.take().or_else(|| (!direct.is_empty()).then(|| direct.remove(0))) else { return Ok(()) };
         if let Some((_, after)) = &mut it.color_mode_paints {
             after.clone_from(&paint);
         }
@@ -1010,7 +1023,6 @@ impl Session {
             st.last_perspective = perspective_again;
         }
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
-        self.note_shape_drawn(&preview.0, &preview.1);
         let entry = if direct.is_empty() {
             preview
         } else if preview.0 == "command.batch" {
@@ -1039,6 +1051,7 @@ impl Session {
             let commands: Vec<_> = std::iter::once(preview).chain(direct).map(standalone_batch_step).collect();
             ("command.batch".into(), serde_json::json!({ "commands": commands }))
         };
+        self.note_shape_drawn(&entry.0, &entry.1);
         self.journal.push(entry);
         self.journal_in_undo_groups(doc, &grouped, journal);
         if self.depth == 0 {
@@ -1337,7 +1350,7 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
     steps
 }
 
-/// Preserve a standalone command's target when it becomes a batch step. Batch Fit to Artwork
+/// Preserve standalone paint updates and targets when converting to a batch step. Batch Fit to Artwork
 /// Bounds otherwise uses the Artboard tool's selection, while the standalone command uses board 0.
 fn standalone_batch_step((command, mut params): (String, Value)) -> Value {
     if command == "artboard.fitToArt" && params.get("index").is_none() && params.get("indices").is_none() {
@@ -1348,5 +1361,5 @@ fn standalone_batch_step((command, mut params): (String, Value)) -> Value {
             o.insert("index".into(), serde_json::json!(0));
         }
     }
-    serde_json::json!({ "command": command, "params": params })
+    serde_json::json!({ "command": command, "params": params, "standalonePaints": true })
 }

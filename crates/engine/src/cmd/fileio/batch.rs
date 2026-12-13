@@ -16,6 +16,9 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     // `fileAccess: false` runs the steps with no file access, as a panel plug-in's answer runs. The
     // journal entry keeps it, so a replay skips the same files.
     let (no_files, require_save_path) = execution_options(p)?;
+    for step in &cmds {
+        execution_options(step)?;
+    }
     // What an error rolls back besides the documents: session-level state a step may change
     // (paint defaults, drawing mode, clipboard, the Untitled-N count, a begun undo group, the
     // Concept to Vector jobs, the selected gradient stop, midpoint and freeform point, its saved
@@ -109,6 +112,9 @@ pub(super) fn batch(s: &mut Session, p: &Value) -> Result<Value> {
 /// Restrictions may be attached to individual steps when a preview is combined with standalone
 /// commands. A step can add restrictions, but cannot relax those of the batch or automation roots.
 fn execution_options(p: &Value) -> Result<(Option<Arc<crate::file_access::AutomationRoots>>, bool)> {
+    if p.get("standalonePaints").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad("command.batch", "`standalonePaints` must be true or false"));
+    }
     let no_files = match p.get("fileAccess") {
         None | Some(Value::Null | Value::Bool(true)) => None,
         Some(Value::Bool(false)) => Some(crate::file_access::AutomationRoots::none()),
@@ -201,7 +207,21 @@ fn run_steps(
         let held: Vec<(u64, Arc<Document>)> = s.docs.iter().filter(|st| st.undo_group.is_some()).map(|st| (st.uid, st.doc.clone())).collect();
         let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
         let (no_files, step_require_save_path) = execution_options(c)?;
+        let standalone_paints = c.get("standalonePaints").and_then(Value::as_bool) == Some(true);
+        if standalone_paints {
+            // Like a top-level command, this step starts without the preceding command's
+            // defaults-only guard. Ordinary batch steps keep sharing that guard.
+            s.defaults_only_ran = None;
+        }
+        let selection =
+            (standalone_paints && (id.starts_with("select.") || id == "layer.target")).then(|| s.active().map(|d| d.selection.clone())).flatten();
         let (v, noted) = crate::file_access::confine(no_files.as_ref(), || s.execute_step(&id, &params)).map_err(|e| step_error(&e.to_string()))?;
+        if standalone_paints {
+            s.inherit_new_art();
+            if selection.is_some_and(|was| s.active().is_some_and(|d| d.selection != was)) {
+                s.load_selection_paints();
+            }
+        }
         if (require_save_path || step_require_save_path)
             && let Some(reason) = save_without_file(&id, &v)
         {

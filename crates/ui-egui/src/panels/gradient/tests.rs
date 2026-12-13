@@ -3108,13 +3108,15 @@ fn a_restored_location_stop_is_announced() {
     rig.fixture.frame(vec![]);
     rig.fixture.advance(0.5).frame(vec![]);
     rig.app().session.cancel_interaction().unwrap();
+    rig.app().sync_views();
     rig.fixture.frame(vec![]);
     assert_eq!(rig.app().session.selected_stop(), Some(1), "the original stop is selected again");
     let message = tl!("Another edit was canceled. The stop is selected again.");
     let tree = rig.fixture.tree();
     let announced =
         tree.keys().into_iter().any(|key| tree.role_of(key) == Some(craft::ui::contract::Role::STATUS) && tree.name_of(key) == Some(message));
-    assert!(announced, "the restored selection is announced");
+    assert!(announced, "the restored selection is announced after view synchronization");
+    assert!(!rig.app().ui.gradient_panel.location_restored, "drawing consumes the notification once");
 }
 
 /// A Location scrub's stop lost in a joined preview and found by the panel pass is selected again when the owner
@@ -4235,4 +4237,38 @@ fn the_color_panel_follows_an_open_ramp_drag() {
             }
         }
     }
+}
+
+#[test]
+fn review_clearing_midpoint_invalidates_only_its_gradient_marker() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Ramp").unwrap();
+    assert!(app.session.preview_stop(Some(2)));
+    assert!(app.run("gradient.selectMidpoint", json!({"index": 99})).is_err());
+    assert_eq!(app.session.shown_stop(), Some(2), "a refused choice leaves the marker");
+    app.session.fill_active = false;
+    app.run("gradient.selectMidpoint", json!({"index": null})).unwrap();
+    app.session.fill_active = true;
+    assert_eq!(app.session.shown_stop(), Some(2), "clearing another gradient leaves the marker");
+    app.run("gradient.selectMidpoint", json!({"index": null})).unwrap();
+    assert_eq!(app.session.shown_stop(), Some(1));
+    assert_eq!(app.session.selected_stop(), Some(1), "clearing keeps the stored color stop");
+}
+
+#[test]
+fn review_view_sync_keeps_location_restoration_notification() {
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": moved_and_recolored()})).unwrap();
+    assert!(end_lost_location_scrub(&mut app));
+    app.session.cancel_interaction().unwrap();
+    app.sync_views();
+    assert_eq!(app.session.selected_stop(), Some(1));
+    assert!(app.ui.gradient_panel.location_restored, "view sync queues the restored selection announcement");
+    app.sync_views();
+    assert!(app.ui.gradient_panel.location_restored, "another sync does not consume the notification");
 }

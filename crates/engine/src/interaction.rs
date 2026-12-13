@@ -20,7 +20,9 @@ pub struct Interaction {
     /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
-    /// Successful direct commands retained with the last preview for replay on commit.
+    /// The preview is queued for release rather than already applied.
+    pub(crate) preview_queued: bool,
+    /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
@@ -35,7 +37,7 @@ pub struct Interaction {
     pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
-    /// A preview of the interaction gave `defaultsOnly: true`: every later preview and a cancel put
+    /// A preview or direct command gave `defaultsOnly: true`: every later preview and a cancel put
     /// `paint` back, whichever preview is the latest.
     pub(crate) used_defaults_only: bool,
     /// A Flood Fill Artboards preview ran: a cancel puts `paint` back and does not take the
@@ -95,11 +97,11 @@ impl Interaction {
             || self.tool_paints
             || self.used_defaults_only
             || self.preserve_paint_on_cancel
-            || self.preview.as_ref().is_some_and(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(p))
+            || self.preview.iter().chain(&self.preview_commands).any(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(p))
             || self.color_mode_paints.is_some()
             || self.inherited_preview_paint.is_some()
             || self.inherited_preview_paint_used
-            || (!new_art_basic && self.preview.is_some() && self.selection.is_empty()))
+            || (!new_art_basic && (self.preview.is_some() || !self.preview_commands.is_empty()) && self.selection.is_empty()))
         .then(|| self.paint.clone())
     }
 

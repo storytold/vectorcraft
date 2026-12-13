@@ -155,6 +155,12 @@ impl Session {
                 let undone = std::mem::replace(&mut st.doc, e.doc);
                 // The restored document no longer belongs to the open preview's snapshot.
                 // Discard it so a later update, cancel or commit cannot resurrect the canceled group.
+                if active == Some(st.uid)
+                    && let Some(changed) = st.interaction.as_mut().and_then(|it| it.active_appearance_item.take())
+                    && self.active_appearance_item == changed.after
+                {
+                    self.active_appearance_item = changed.before;
+                }
                 if st.discard_interaction().is_some() {
                     self.pending_paint = None;
                 }
@@ -347,6 +353,7 @@ impl Session {
         // A joined scope restores its own baseline, just as a canceled group does.
         let interaction = st.discard_interaction();
         let discarded_preview = interaction.is_some();
+        let preview_item = interaction.as_ref().and_then(|it| it.active_appearance_item.clone());
         let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
         st.selection = selection;
         st.selections = st.selections.wrapping_add(1);
@@ -361,6 +368,12 @@ impl Session {
         st.revision += 1;
         if discarded_preview {
             self.pending_paint = None;
+        }
+        if active == Some(scope.uid)
+            && let Some(changed) = preview_item
+            && self.active_appearance_item == changed.after
+        {
+            self.active_appearance_item = changed.before;
         }
         if rows_changed && active == Some(scope.uid) {
             self.restore_appearance_item(scope.appearance_item);

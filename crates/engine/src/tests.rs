@@ -425,7 +425,7 @@ fn preview_count_increases_for_deferred_pointer_previews() {
 fn preview_count_is_unchanged_by_deferred_preview_overlays() {
     let mut s = session();
     s.prefs.real_time_drawing = false;
-    rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+    let id = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
     let v = ViewInfo::default();
     s.select_tool("selection", v).unwrap();
     s.begin_interaction("Panel scrub").unwrap();
@@ -436,6 +436,8 @@ fn preview_count_is_unchanged_by_deferred_preview_overlays() {
     let before = s.preview_count();
     assert!(!s.overlays(v).is_empty(), "the canvas draws feedback for the queued preview");
     assert_eq!(s.preview_count(), before, "drawing the canvas leaves the preview count unchanged");
+    s.pointer(&PointerEvent::new(PointerKind::Up, 60.0, 35.0), v).unwrap();
+    assert!(s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x0 > 10.0, "measuring feedback leaves the move queued for release");
 }
 
 #[test]
@@ -5818,7 +5820,7 @@ fn deferred_tool_previews_discard_replaced_panel_edits() {
         for realtime in [false, true] {
             for ending in ["commit", "cancel", "failed preview"] {
                 let mut s = session();
-                rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+                let moved_id = rect(&mut s, 10.0, 10.0, 100.0, 50.0);
                 let original = s.doc().unwrap().doc.clone();
                 s.prefs.real_time_drawing = realtime;
                 s.begin_interaction("Panel scrub").unwrap();
@@ -5848,8 +5850,105 @@ fn deferred_tool_previews_discard_replaced_panel_edits() {
                 assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "{realtime} {ending}: replay matches the tool result");
                 if ending != "commit" {
                     assert_eq!(s.doc().unwrap().doc, original, "cancellation or failure discards every preview edit");
+                } else {
+                    let before = original.node(moved_id).unwrap().geometric_bounds().unwrap();
+                    let after = s.doc().unwrap().doc.node(moved_id).unwrap().geometric_bounds().unwrap();
+                    assert!((after.x0 - before.x0 - 30.0).abs() < 1e-9, "release applies the queued move to the original shape");
+                    assert_eq!(after.y0, before.y0, "replacement discards the earlier vertical move");
                 }
             }
         }
     }
+}
+
+/// A direct edit replaces an unapplied tool preview without adding phantom replay commands.
+#[test]
+fn review_queued_preview_before_direct_edit() {
+    use vectorcraft_tools::Action;
+    for realtime in [false, true] {
+        let mut s = session();
+        rect(&mut s, 10.0, 10.0, 100.0, 50.0);
+        s.prefs.real_time_drawing = realtime;
+        s.begin_interaction("Panel").unwrap();
+        s.apply_actions(vec![Action::Begin("Move".into()), Action::Preview("object.move".into(), json!({"dx": 30, "dy": 0}))]).unwrap();
+        s.execute("object.move", &json!({"dx": 0, "dy": 15})).unwrap();
+        let shown = s.doc().unwrap().doc.clone();
+        s.apply_actions(vec![Action::Commit]).unwrap();
+        assert_eq!(s.doc().unwrap().doc, shown);
+        let mut replay = Session::new();
+        for (id, params) in s.journal.since(0) {
+            replay.replay(id, params).unwrap();
+        }
+        assert_eq!(replay.doc().unwrap().doc, shown);
+    }
+}
+
+#[test]
+fn review_copy_is_not_a_queued_preview() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    let b = rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+    s.begin_interaction("Panel").unwrap();
+    s.execute("edit.copy", &json!({})).unwrap();
+    let copies = s.copies;
+    s.execute("select.set", &json!({"ids": [b.0]})).unwrap();
+    s.execute("command.batch", &json!({"commands": []})).unwrap();
+    assert_eq!(s.copies, copies, "settling does not execute Copy again");
+    assert_eq!(s.doc().unwrap().selection.objects, vec![b]);
+}
+
+#[test]
+fn review_combined_selection_paints() {
+    for basic in [true, false] {
+        let mut s = session();
+        s.prefs.new_art_basic = basic;
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let red = rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+        s.execute("paint.setFill", &json!({"color": "#0000ff", "defaultsOnly": true})).unwrap();
+        rect(&mut s, 150.0, 10.0, 40.0, 40.0);
+        s.take_shape_drawn();
+        s.begin_interaction("Move").unwrap();
+        s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+        s.execute("select.set", &json!({"ids": [red.0]})).unwrap();
+        rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+        s.commit_interaction().unwrap();
+        let mut replay = Session::new();
+        replay.prefs.new_art_basic = basic;
+        for (id, params) in s.journal.since(0) {
+            replay.replay(id, params).unwrap();
+        }
+        assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "standalone selection paints survive replay");
+        assert!(!replay.take_shape_drawn(), "replay suppresses shape notifications");
+    }
+}
+
+#[test]
+fn review_appended_shape_notifies_transform_panel() {
+    let mut s = session();
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.take_shape_drawn();
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.commit_interaction().unwrap();
+    assert!(s.take_shape_drawn(), "the appended rectangle notifies the panel");
+}
+
+#[test]
+fn review_combined_appearance_updates_keep_new_art_inheritance() {
+    let mut s = session();
+    s.prefs.new_art_basic = false;
+    rect(&mut s, 10.0, 10.0, 40.0, 40.0);
+    s.begin_interaction("Move").unwrap();
+    s.preview("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+    s.execute("appearance.addFill", &json!({})).unwrap();
+    rect(&mut s, 80.0, 10.0, 40.0, 40.0);
+    s.commit_interaction().unwrap();
+    let mut replay = Session::new();
+    replay.prefs.new_art_basic = false;
+    for (id, params) in s.journal.since(0) {
+        replay.replay(id, params).unwrap();
+    }
+    assert_eq!(replay.doc().unwrap().doc, s.doc().unwrap().doc, "standalone appearance edits update the next shape on replay");
 }

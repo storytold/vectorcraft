@@ -1727,3 +1727,27 @@ fn show_on_shape_creation_is_a_saved_preference() {
     let read: Prefs = serde_json::from_value(saved).unwrap();
     assert!(read.show_on_shape_creation);
 }
+
+#[test]
+fn review_batch_options_preflight_before_saving() {
+    let dir = vectorcraft_testkit::TempDir::new("batch-preflight");
+    for option in ["fileAccess", "requireSavePath", "standalonePaints"] {
+        let path = dir.join("should-not-exist.vectorcraft");
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.begin_interaction("Panel").unwrap();
+        s.preview("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        assert!(
+            s.execute(
+                "command.batch",
+                &json!({"commands": [
+                    {"command": "document.save", "params": {"path": path}},
+                    {"command": "select.none", option: "invalid"}
+                ]})
+            )
+            .is_err()
+        );
+        assert!(!path.exists(), "invalid later options must prevent earlier saves");
+        assert!(s.in_interaction(), "invalid options do not settle the preview");
+    }
+}

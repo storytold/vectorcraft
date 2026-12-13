@@ -2089,8 +2089,8 @@ impl Session {
                         let st = self.doc_mut()?;
                         if let Some(it) = &mut st.interaction {
                             // A deferred preview replaces the shown preview and its direct edits,
-                            // just as an eager preview does. Commit recognizes the restored snapshot
-                            // and applies the queued command once.
+                            // just as an eager preview does. Commit applies the queued command once,
+                            // unless a direct edit replaces it before release.
                             let undone = std::mem::replace(&mut st.doc, it.doc.clone());
                             if !std::sync::Arc::ptr_eq(&undone, &st.doc) || st.selection != *it.selection {
                                 st.revision += 1;
@@ -2101,6 +2101,7 @@ impl Session {
                             st.selection.clone_from(&it.selection);
                             let isolation = it.isolation;
                             it.preview = Some((cmd, p));
+                            it.preview_queued = true;
                             it.preview_commands.clear();
                             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
                             st.restore_isolation(isolation, &undone);
@@ -2244,8 +2245,14 @@ impl Session {
             if !std::sync::Arc::ptr_eq(&it.doc, &st.doc) {
                 return None;
             }
-            let interaction_fields =
-                (it.preview.clone(), it.copies.clone(), it.perspective_again.clone(), it.plane_placed, it.preview_commands.clone());
+            let interaction_fields = (
+                it.preview.clone(),
+                it.copies.clone(),
+                it.perspective_again.clone(),
+                it.plane_placed,
+                it.preview_commands.clone(),
+                it.preview_queued,
+            );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
         let preview_count = self.preview_count;
@@ -2272,6 +2279,7 @@ impl Session {
                 it.perspective_again = interaction_fields.2;
                 it.plane_placed = interaction_fields.3;
                 it.preview_commands = interaction_fields.4;
+                it.preview_queued = interaction_fields.5;
             }
         }
         self.pending_paint = paint;
