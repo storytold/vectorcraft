@@ -638,6 +638,7 @@ impl Session {
             outline: view.outline,
             smart_guides,
             guides: view.guides && !self.menu.guides_locked,
+            guides_visible: view.guides,
             snap_to_grid: view.snap_to_grid,
             show_bbox: view.show_bbox,
             // Snap to Grid and Snap to Pixel are exclusive, as in Illustrator; left both on, the grid
