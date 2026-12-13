@@ -325,11 +325,17 @@ impl CircleTool {
         self.snap.clear();
     }
 
-    /// The second point after an option change since the pointer last moved (`reaim`), where the
-    /// pointer still sets it: the one Enter draws.
+    /// The second point after an option change since the pointer last moved (`reaim`), from the
+    /// pointer's aim or, during a press not yet dragged, the press's own: the one Enter and the
+    /// release draw. None where no circle is shown on two points.
     fn reaimed(&self, cx: &ToolContext) -> Option<Point> {
-        let ready = self.reaim && self.press.is_none() && self.second.is_none() && self.pointer.is_some();
-        self.first.zip(self.aim).filter(|_| ready).map(|(a, aim)| self.second_at(cx, a, aim))
+        let ready = self.reaim && self.value_box_open() && self.pointer.is_some();
+        let aim = match self.press {
+            Some(Press::First { dragged: false, .. } | Press::Second { on_first: true, dragged: false, .. }) => None,
+            Some(Press::Second { aim, dragged: false, .. }) => Some(aim),
+            _ => self.aim,
+        };
+        self.first.zip(aim).filter(|_| ready).map(|(a, aim)| self.second_at(cx, a, aim))
     }
 
     /// Where the pointer at `p`, snapped to `at`, puts the second point. A construction guide through
@@ -370,9 +376,13 @@ impl CircleTool {
     fn retype(&mut self, cx: &ToolContext) {
         let (Some(a), Some(aim)) = (self.first, self.aim) else { return };
         let p = self.second_at(cx, a, aim);
-        if let Some(Press::Second { at, aim: press_aim, on_first, .. }) = &mut self.press {
-            *at = p;
-            *press_aim = aim;
+        // A release back at the press uses its saved aim with the current values.
+        let pressed = match self.press {
+            Some(Press::Second { aim, .. }) => Some(self.second_at(cx, a, aim)),
+            _ => None,
+        };
+        if let Some(Press::Second { at, on_first, .. }) = &mut self.press {
+            *at = pressed.unwrap_or(p);
             if self.values.is_typed() {
                 *on_first = false;
             }
@@ -535,6 +545,9 @@ impl Tool for CircleTool {
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         if !ev.pos.is_finite() {
             return vec![];
+        }
+        if self.reaimed(cx).is_some() {
+            self.retype(cx);
         }
         // Every pointer event sets the second point again.
         self.reaim = false;
@@ -745,7 +758,7 @@ impl Tool for CircleTool {
             ToolKey::Enter if open => {
                 let on_first = matches!(self.press, Some(Press::Second { on_first: true, dragged: false, .. }));
                 let aim = self.aim.filter(|_| self.pointer.is_some() && !on_first);
-                let second = self.first.zip(aim).map(|(a, aim)| self.second_at(cx, a, aim));
+                let second = self.reaimed(cx).or_else(|| self.first.zip(aim).map(|(a, aim)| self.second_at(cx, a, aim)));
                 return self.draw_shown(second);
             }
             ToolKey::Tab if open => self.values.next(mods.shift),

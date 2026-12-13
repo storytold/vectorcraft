@@ -154,6 +154,60 @@ fn typing_during_a_press_on_the_first_point_draws_on_release() {
     assert!(!t.busy());
 }
 
+/// Typing during a drag keeps the press's direction for a release back at the press.
+#[test]
+fn a_typed_radius_released_back_at_the_press_uses_its_direction() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let mut t = from_center();
+    click(&mut t, &cx, (300.0, 300.0));
+    t.pointer(&cx, &ev(PointerKind::Down, (350.0, 300.0), Mods::default()));
+    t.pointer(&cx, &ev(PointerKind::Drag, (300.0, 360.0), Mods::default()));
+    keys(&mut t, &cx, &["40"]);
+    let acts = t.pointer(&cx, &ev(PointerKind::Up, (350.0, 300.0), Mods::default()));
+    let (center, on) = ends(&acts);
+    assert!(close(center, Point::new(300.0, 300.0)));
+    assert!(on.x > center.x && (on.y - center.y).abs() < 1e-9);
+    assert!((center.distance(on) - 40.0).abs() < 1e-9);
+}
+
+/// Clearing a held press's typed radius shows and draws the pointer's distance.
+#[test]
+fn changing_the_center_size_during_a_press_updates_preview_enter_and_release() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    for enter in [true, false] {
+        let mut t = from_center();
+        click(&mut t, &cx, (300.0, 300.0));
+        step(&mut t, &cx, (350.0, 300.0));
+        keys(&mut t, &cx, &["40"]);
+        t.pointer(&cx, &ev(PointerKind::Down, (350.0, 300.0), Mods::default()));
+        let before = preview(&t.overlays(&cx)).unwrap();
+        t.set_option("centerSize", &json!("diameter"));
+        let overlays = t.overlays(&cx);
+        let cells = cells(&overlays).unwrap();
+        assert_eq!(cells.len(), 2);
+        assert!(!cells[SIZE].typed);
+        let shown = preview(&overlays).unwrap();
+        assert!(shown.width() > before.width());
+        assert!((shown.width() / 2.0 - 50.0).abs() < 1e-9);
+        let to = overlays
+            .iter()
+            .find_map(|o| match o {
+                Overlay::ValueBox { to, .. } => Some(*to),
+                _ => None,
+            })
+            .unwrap();
+        assert!((shown.center().distance(to) - 50.0).abs() < 1e-9);
+        let acts = if enter { keys(&mut t, &cx, &["Enter"]) } else { t.pointer(&cx, &ev(PointerKind::Up, (350.0, 300.0), Mods::default())) };
+        let (center, on) = ends(&acts);
+        assert!(close(shown.center(), center) && close(to, on));
+        assert!((center.distance(on) - 50.0).abs() < 1e-9);
+    }
+}
+
 /// Once the pointer leaves the canvas with nothing typed no circle shows, and Enter draws none. A size typed then shows
 /// the circle in the pointer's last direction.
 #[test]
@@ -397,6 +451,33 @@ fn round_sizes_steps_the_diameter_except_at_a_snapped_point() {
         let (from, on) = ends(&keys(&mut t, &cx, &["Enter"]));
         let diameter = from.distance(on) * if centered { 2.0 } else { 1.0 };
         assert!((diameter - Unit::Millimeters.snap_to_ruler_tick(diameter, 1.0)).abs() < 1e-9, "{diameter}");
+    }
+}
+
+/// Changing Round Sizes during a held press updates the preview and both ways of drawing it.
+#[test]
+fn changing_round_sizes_during_a_press_updates_preview_enter_and_release() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    for rounded in [true, false] {
+        for enter in [true, false] {
+            let mut t = from_center();
+            t.set_option("roundSizes", &json!(!rounded));
+            click(&mut t, &cx, (300.0, 350.0));
+            t.pointer(&cx, &ev(PointerKind::Down, (391.0, 377.0), Mods::default()));
+            let before = preview(&t.overlays(&cx)).unwrap();
+            t.set_option("roundSizes", &json!(rounded));
+            let shown = preview(&t.overlays(&cx)).unwrap();
+            assert!((shown.width() - before.width()).abs() > 1e-6);
+            let acts = if enter { keys(&mut t, &cx, &["Enter"]) } else { t.pointer(&cx, &ev(PointerKind::Up, (391.0, 377.0), Mods::default())) };
+            let (center, on) = ends(&acts);
+            let radius = center.distance(on);
+            let distance = Point::new(300.0, 350.0).distance(Point::new(391.0, 377.0));
+            let expected = if rounded { cx.unit.snap_to_ruler_tick(2.0 * distance, cx.zoom) / 2.0 } else { distance };
+            assert!((radius - expected).abs() < 1e-9);
+            assert!(close(shown.center(), center) && (shown.width() - 2.0 * radius).abs() < 1e-9);
+        }
     }
 }
 
