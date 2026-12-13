@@ -1563,12 +1563,12 @@ fn expanded_node(
     }
     if let Some(group) = separate_expandable_type(&n) {
         let before = out.len();
-        let images = has_seeded(&group).then(|| d.images.keys().cloned().collect::<std::collections::HashSet<_>>());
+        let images = has_seeded_frame(&group).then(|| d.images.keys().cloned().collect::<std::collections::HashSet<_>>());
         let budget = (raster.images, raster.pixels);
         let left = raster.left;
         let mut group = expanded_node(d, group, brushes, skip, out, raster)?;
         // A partially expanded frame cannot take a new id while it keeps an id-seeded effect.
-        if raster.left > left && has_seeded(&group) {
+        if raster.left > left && has_seeded_frame(&group) {
             out.truncate(before);
             if let Some(keys) = images {
                 d.images.retain(|key, _| keys.contains(key));
@@ -1582,6 +1582,15 @@ fn expanded_node(
         return Some(group);
     }
     expanded_art(d, n, brushes, skip, out, raster)
+}
+
+/// Include live frame effects when deciding whether partial expansion can renumber its owners.
+fn has_seeded_frame(n: &Node) -> bool {
+    let mut frame = false;
+    n.walk(&mut |n| {
+        frame |= n.type_path_shape().is_some_and(|shape| has_seeded(&shape)) || n.extras().mask.as_ref().is_some_and(|m| has_seeded_frame(&m.art));
+    });
+    has_seeded(n) || frame
 }
 
 /// Preserve clipping geometry before expanding a painted type frame into ordinary artwork.

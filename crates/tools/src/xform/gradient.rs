@@ -117,7 +117,7 @@ impl Annotator {
     pub fn of(cx: &ToolContext) -> Option<Self> {
         cx.selection.objects.iter().find_map(|id| {
             let n = paint_node(cx, *id)?;
-            let (g, geom) = n.proxy_gradient(!cx.fill_active, cx.appearance_item)?;
+            let (g, geom) = n.proxy_gradient(!cx.fill_active, paint_item(cx))?;
             (g.gradient.kind != GradientKind::Freeform).then(|| Self { geom, gradient: g.gradient.clone() })
         })
     }
@@ -367,6 +367,18 @@ pub(super) fn paint_node<'a>(cx: &ToolContext<'a>, id: NodeId) -> Option<Cow<'a,
         return Some(Cow::Owned(Node::path(id, t.type_path_outline()?, t.type_path_paint.as_deref().cloned().unwrap_or_default())));
     }
     Some(Cow::Borrowed(n))
+}
+
+/// Match the engine's selection-wide implicit row fallback for frame annotators and drags.
+pub(super) fn paint_item(cx: &ToolContext) -> Option<usize> {
+    cx.appearance_item.filter(|index| {
+        !cx.selection.is_type_paths()
+            || cx
+                .selection
+                .objects
+                .iter()
+                .all(|id| paint_node(cx, *id).is_some_and(|n| n.appearance.items.get(*index).is_some_and(|it| it.is_fill() == cx.fill_active)))
+    })
 }
 
 /// The vector a click applies to `id`: the targeted object's or type path's current gradient,

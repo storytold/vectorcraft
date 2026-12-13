@@ -723,9 +723,12 @@ impl<'a> Scene<'a> {
     /// paint behind the art (clipped) and its strokes over it (not clipped).
     fn clip_group(&mut self, children: &[Arc<Node>]) {
         let Some((clip, rest)) = children.split_first() else { return };
+        let paint = clip.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, false);
+        }
         // Nothing to clip by hides the clipped art.
         let Some((outline, rule)) = vectorcraft_effects::clip_outline(clip) else { return };
-        let paint = clip.clip_paint();
         self.line("q");
         push_path(&mut self.body, &outline);
         self.body.push_str(clip_op(rule));

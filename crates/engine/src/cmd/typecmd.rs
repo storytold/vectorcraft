@@ -1187,6 +1187,13 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
         t.kind = before;
         return false;
     }
+    if let (vectorcraft_doc::TextKind::Area { frame: old }, vectorcraft_doc::TextKind::Area { frame: new }) = (&before, &t.kind)
+        && let Some(a) = area_frame_affine(old, new)
+    {
+        let changed = std::mem::replace(&mut t.kind, before.clone());
+        t.transform_type_path_paint(t.xf * a * t.xf.inverse(), &vectorcraft_doc::Scaling::default());
+        t.kind = changed;
+    }
     // Setting the height by hand turns Auto Size off (as in Illustrator); a new width keeps it.
     if let (Some(a), Some(b)) = (was, height(t))
         && (a - b).abs() > 1e-6
@@ -1195,6 +1202,25 @@ pub(crate) fn reshape_area_with(t: &mut TextObject, f: impl FnOnce(&mut TextObje
     }
     refresh_bounds(t);
     true
+}
+
+/// Recover an axis-aligned affine only when it maps every frame anchor and handle.
+fn area_frame_affine(old: &craft_geom::PathData, new: &craft_geom::PathData) -> Option<Affine> {
+    let (a, b) = (old.bounds()?, new.bounds()?);
+    if a.width() <= 1e-9 || a.height() <= 1e-9 {
+        return None;
+    }
+    let xf = Affine::translate(b.origin().to_vec2())
+        * Affine::scale_non_uniform(b.width() / a.width(), b.height() / a.height())
+        * Affine::translate(-a.origin().to_vec2());
+    let mapped = old.transformed(xf);
+    let left: Vec<_> = mapped.anchors().collect();
+    let right: Vec<_> = new.anchors().collect();
+    let same = left.len() == right.len()
+        && left.iter().zip(right).all(|((si, ai, a), (sj, aj, b))| {
+            *si == sj && *ai == aj && a.p.distance(b.p) < 1e-6 && a.h_in.distance(b.h_in) < 1e-6 && a.h_out.distance(b.h_out) < 1e-6
+        });
+    same.then_some(xf)
 }
 
 /// Area type's text, if `n` is area type.

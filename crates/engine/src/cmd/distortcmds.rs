@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Width Profile",
             [],
             None,
-            "{ids?|id?, points: [[t, left, right]…] (width factors, 1 = the stroke weight) | null = uniform} Selected type paths without non-null ids or id edit their active or top stroke row (item?: stroke item index|null, aligned?: bool, target?: \"object\"|\"contents\", as stroke.set).",
+            "{ids?|id?, points: [[t, left, right]…] (width factors, 1 = the stroke weight) | null = uniform} Selected type paths without ids or id edit their active or top stroke row; explicit item and aligned parameters are not accepted.",
             has_doc,
             width_profile_set
         ),

@@ -499,7 +499,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
 
 /// Clip group or clipping layer `n` whose clipping path is type with geometry effects (its own, its
 /// fills' or strokes', its frame's, or a perspective), baked as the canvas draws it: the type becomes a
-/// clipping path of the region the canvas clips to ([`crate::clip_outline`]), its fills (with their
+/// clipping path of the region the canvas clips to ([`crate::clip_outline`]). Frame artwork paints
+/// once behind that clip. The character fills (with their
 /// effects baked) paint behind the clipped art inside the clip, and its strokes paint over it
 /// outside the clip, in a group that `n` becomes with its clip group inside ([`Node::clip_paint`]).
 /// The other members are baked as usual. `None` for other objects and when the type has nothing to
@@ -515,7 +516,12 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     {
         return None;
     }
-    let clip = clip_region_path(first)?;
+    let Some(clip) = clip_region_path(first) else {
+        let separated = crate::separate_type_clip(n)?;
+        let mut baked = bake_node(d, &separated).unwrap_or(separated);
+        fresh_ids(d, &mut baked, &mut std::collections::HashSet::new());
+        return Some(baked);
+    };
     let paint = first.clip_paint();
     // The type's fills and strokes as art: baked with the type's id, as the renderer draws them,
     // then given ids of their own.
@@ -527,23 +533,24 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
             Arc::new(a)
         })
     };
+    let background = art(d, paint.background);
     let fill = art(d, paint.fill);
     let stroke = art(d, paint.stroke);
     let members: Vec<Arc<Node>> =
         std::iter::once(Arc::new(clip)).chain(fill).chain(rest.iter().map(|c| bake_node(d, c).map(Arc::new).unwrap_or_else(|| c.clone()))).collect();
     let mut m = n.clone();
-    let Some(stroke) = stroke else {
+    if background.is_none() && stroke.is_none() {
         if let Some(ch) = m.children_mut() {
             *ch = members;
         }
         return Some(m);
-    };
+    }
     // `n` keeps its id, name and transparency, and holds the clip group and the strokes over it.
     let mut inner = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
     knockout_inside(&mut m, &mut inner);
     match &mut m.kind {
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
-            *children = vec![Arc::new(inner), stroke];
+            *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).collect();
             *clip = false;
         }
         _ => return None,
@@ -1035,6 +1042,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -
                         let effects = st.effects.clone();
                         let fill = FillLayer {
                             source_inks: st.source_inks.clone(),
+                            overprint: st.overprint,
                             opacity: st.opacity,
                             blend: st.blend,
                             effects,

@@ -964,16 +964,23 @@ impl Writer<'_> {
                 // The clipping path's fill paints behind the clipped art and its stroke over it,
                 // outside the clip (the group then wraps both).
                 let paint = clip.clip_paint();
-                if paint.stroke.is_some() {
+                let wrapped = paint.background.is_some() || paint.stroke.is_some();
+                if wrapped {
                     self.line(&format!("<g{id}{a}>"));
                     self.depth += 1;
+                    if let Some(background) = &paint.background {
+                        self.node(background);
+                    }
                     self.line(&format!("<g clip-path=\"url(#{cid})\">"));
                 } else {
                     self.line(&format!("<g{id} clip-path=\"url(#{cid})\"{a}>"));
                 }
                 self.depth += 1;
                 if let Some(fill) = &paint.fill {
+                    let anonymous = self.anonymous;
+                    self.anonymous |= paint.background.is_some();
                     self.node(fill);
+                    self.anonymous = anonymous;
                 }
                 self.group_children(n, rest);
                 self.depth -= 1;
@@ -981,9 +988,11 @@ impl Writer<'_> {
                 if let Some(stroke) = &paint.stroke {
                     // One element keeps the clipping path's id.
                     let anonymous = self.anonymous;
-                    self.anonymous |= paint.fill.is_some();
+                    self.anonymous |= paint.background.is_some() || paint.fill.is_some();
                     self.node(stroke);
                     self.anonymous = anonymous;
+                }
+                if wrapped {
                     self.depth -= 1;
                     self.line("</g>");
                 }

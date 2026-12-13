@@ -490,9 +490,12 @@ impl<'a> Writer<'a> {
     /// paint behind the art, inside the clip, and its strokes over it, outside.
     fn clip_group(&mut self, children: &[Arc<Node>], locked: bool) {
         let Some((clip, rest)) = children.split_first() else { return };
+        let paint = clip.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(background, locked);
+        }
         // Nothing to clip by hides the clipped art.
         let Some((outline, rule)) = vectorcraft_effects::clip_outline(clip) else { return };
-        let paint = clip.clip_paint();
         self.lock(locked);
         self.line("q");
         let path = PathData::from_bezpath(&outline);
@@ -957,9 +960,10 @@ impl<'a> Writer<'a> {
             && !(as_text && type_path_inline(t).is_some())
             && let NodeKind::Path { path, rule, .. } = &shape.kind
         {
+            let locked = self.locked;
             let baked = vectorcraft_effects::bake_appearance(Some(self.doc), shape);
             if let Some(baked) = baked {
-                self.node(&baked, false);
+                self.node(&baked, locked);
             } else {
                 self.shape(shape, path, *rule);
             }

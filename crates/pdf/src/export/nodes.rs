@@ -368,6 +368,25 @@ impl Exporter<'_> {
         self.measured_node(s, n, page, force, None);
     }
 
+    /// Paint the frame outside the glyph clip, then character fills, clipped artwork and strokes.
+    fn clip_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect) {
+        let Some((clip, rest)) = children.split_first() else { return };
+        let paint = clip.clip_paint();
+        if let Some(background) = &paint.background {
+            self.node(s, background, page, false);
+        }
+        let Some((p, r)) = vectorcraft_effects::clip_outline(clip).and_then(|(bp, r)| to_path(s, &bp).map(|p| (p, r))) else { return };
+        s.push_clip_path(&p, &rule(r));
+        if let Some(fill) = &paint.fill {
+            self.node(s, fill, page, false);
+        }
+        self.children(s, rest, page);
+        s.pop();
+        if let Some(stroke) = &paint.stroke {
+            self.node(s, stroke, page, false);
+        }
+    }
+
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
     fn measured_node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool, measured: Option<&Measured>) {
         if self.layers
@@ -431,22 +450,7 @@ impl Exporter<'_> {
                 self.group_children(s, children, page, measured.map_or(&[], |m| m.members.as_slice()), isolated_children);
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                // The region every output clips to; nothing to clip by hides the clipped art. The
-                // clipping path's fill paints behind the clipped art and its stroke over it, unclipped.
-                if let Some((clip, rest)) = children.split_first()
-                    && let Some((p, r)) = vectorcraft_effects::clip_outline(clip).and_then(|(bp, r)| to_path(s, &bp).map(|p| (p, r)))
-                {
-                    let paint = clip.clip_paint();
-                    s.push_clip_path(&p, &rule(r));
-                    if let Some(fill) = &paint.fill {
-                        self.node(s, fill, page, false);
-                    }
-                    self.children(s, rest, page);
-                    s.pop();
-                    if let Some(stroke) = &paint.stroke {
-                        self.node(s, stroke, page, false);
-                    }
-                }
+                self.clip_children(s, children, page);
             }
             NodeKind::Path { path, rule, guide, .. } => {
                 if !*guide {

@@ -49,6 +49,26 @@ fn undo_len(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
 }
 
+/// New commands refuse null optional targets and numbers without changing state; saved steps retain their old meaning.
+fn execute_with_saved_nulls(s: &mut Session, command: &str, params: &Value) -> crate::Result<Value> {
+    if !["ids", "id", "opacity", "weight"].iter().any(|key| params.get(*key).is_some_and(Value::is_null)) {
+        return s.execute(command, params);
+    }
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = undo_len(s);
+    let paint = s.paint.clone();
+    let active = s.fill_active;
+    let error = s.execute(command, params).unwrap_err();
+    assert!(matches!(&error, EngineError::BadParams { cmd, .. } if cmd == command), "{command}: {error}");
+    assert_eq!(s.doc().unwrap().doc, before, "{command}: live null must not edit");
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(undo_len(s), undo);
+    assert_eq!(s.paint, paint);
+    assert_eq!(s.fill_active, active);
+    s.replay(command, params)
+}
+
 /// RGB at (`x`, `y`) of `doc` rendered on white.
 fn rgb(doc: &Document, x: u32, y: u32) -> [u8; 3] {
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
@@ -335,7 +355,7 @@ fn bad_type_path_requests_are_refused() {
     assert!(text(&s, id).type_path_paint.is_none());
 }
 
-/// Null target keys do not bypass the refusal to edit a selected type object's appearance stack.
+/// Saved null target keys do not bypass the refusal to edit a selected type object's appearance stack.
 #[test]
 fn type_path_stack_commands_refuse_null_object_targets() {
     let mut s = session();
@@ -347,7 +367,7 @@ fn type_path_stack_commands_refuse_null_object_targets() {
     let n = undo_len(&s);
     for command in ["appearance.addFill", "appearance.addStroke", "appearance.clear"] {
         for params in [json!({"ids": null}), json!({"id": null})] {
-            let err = s.execute(command, &params).unwrap_err().to_string();
+            let err = execute_with_saved_nulls(&mut s, command, &params).unwrap_err().to_string();
             assert!(err.contains("selected type paths"), "{command} {params}: {err}");
             assert_eq!(s.doc().unwrap().doc, before);
             assert_eq!(s.doc().unwrap().selection, selection);
@@ -371,9 +391,19 @@ fn type_path_paint_routes_validate_target_and_aligned() {
     let before = s.doc().unwrap().doc.clone();
     let selection = s.doc().unwrap().selection.clone();
     let n = undo_len(&s);
-    for cmd in ["appearance.setItem", "paint.invert", "paint.complement", "stroke.set", "stroke.weightUp", "stroke.weightDown"] {
+    for cmd in [
+        "paint.setFill",
+        "paint.setStroke",
+        "appearance.setItem",
+        "paint.invert",
+        "paint.complement",
+        "stroke.set",
+        "stroke.weightUp",
+        "stroke.weightDown",
+    ] {
         for (key, value) in [("target", json!("bogus")), ("target", json!(5)), ("aligned", json!("true")), ("aligned", json!(1))] {
             let mut p = match cmd {
+                "paint.setFill" | "paint.setStroke" => json!({"color": "#00ff00"}),
                 "appearance.setItem" => json!({"index": 0, "color": "#00ff00"}),
                 "stroke.set" => json!({"weight": 7}),
                 "stroke.weightUp" | "stroke.weightDown" => json!({}),
@@ -425,10 +455,17 @@ fn uneditable_and_perspective_type_paths_preserve_selection() {
 /// ordinary object selection route and cannot write a hidden type path appearance.
 #[test]
 fn perspective_attachment_returns_type_path_paint_to_the_ordinary_route() {
+    let mut original = session();
+    let id = area(&mut original);
+    let input = original.doc().unwrap().doc.as_ref().clone();
     let mut ordinary = None;
     for select_path in [false, true] {
         let mut s = session();
-        let id = area(&mut s);
+        s.edit("Use the same perspective input", |d, _| {
+            *d = input.clone();
+            Ok(())
+        })
+        .unwrap();
         let command = if select_path { "select.typePath" } else { "select.set" };
         s.execute(command, &json!({"ids": [id.0]})).unwrap();
         s.execute("perspective.attach", &json!({"plane": "left"})).unwrap();
@@ -696,7 +733,7 @@ fn gradient_edits_paint_the_selected_type_path_and_leave_the_runs_unchanged() {
     assert_eq!(text(&s, id).runs, original.runs);
 }
 
-/// Null target keys leave the active type path stroke row in charge of both gradient commands,
+/// Saved null target keys leave the active type path stroke row in charge of both gradient commands,
 /// even with the Fill proxy in front.
 #[test]
 fn type_path_gradient_edits_with_null_targets_use_the_active_row_kind() {
@@ -715,7 +752,7 @@ fn type_path_gradient_edits_with_null_targets_use_the_active_row_kind() {
             let before = type_path(&s, id);
             let mut params = target;
             params.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
-            s.execute(cmd, &params).unwrap();
+            execute_with_saved_nulls(&mut s, cmd, &params).unwrap();
             let after = type_path(&s, id);
             assert!(matches!(after.stroke_at(Some(1)).unwrap().paint, Paint::Gradient(_)), "{cmd}: {params}");
             assert_eq!(after.fill_paint(), before.fill_paint(), "{cmd}: {params}");
@@ -1019,7 +1056,7 @@ fn type_path_transparency_refuses_invalid_blends_and_missing_values() {
         (json!({"item": 0, "blend": null}), "give opacity or blend"),
         (json!({"item": 0, "opacity": null, "blend": null}), "give opacity or blend"),
     ] {
-        let err = s.execute("transparency.set", &params).unwrap_err().to_string();
+        let err = execute_with_saved_nulls(&mut s, "transparency.set", &params).unwrap_err().to_string();
         assert!(err.contains(message), "{params}: {err}");
         assert_eq!(s.doc().unwrap().doc, before);
         assert_eq!(s.doc().unwrap().selection, selection);
@@ -1027,7 +1064,7 @@ fn type_path_transparency_refuses_invalid_blends_and_missing_values() {
     }
 }
 
-/// Omitted and null transparency properties stay omitted when forwarding a selected type path
+/// Omitted properties and saved null opacity stay omitted when forwarding a selected type path
 /// row edit; opacity-only and blend-only requests preserve the other property.
 #[test]
 fn type_path_transparency_preserves_omitted_properties() {
@@ -1044,7 +1081,7 @@ fn type_path_transparency_preserves_omitted_properties() {
     let after = type_path(&s, id);
     assert_eq!(after.fill().unwrap().opacity, before.fill().unwrap().opacity);
     assert_eq!(after.fill().unwrap().blend, vectorcraft_color::BlendMode::Screen);
-    s.execute("transparency.set", &json!({"item": 0, "opacity": null, "blend": "Multiply"})).unwrap();
+    execute_with_saved_nulls(&mut s, "transparency.set", &json!({"item": 0, "opacity": null, "blend": "Multiply"})).unwrap();
     assert_eq!(type_path(&s, id), before);
     s.execute("transparency.set", &json!({"item": 0, "opacity": 60, "blend": null})).unwrap();
     assert!(type_path(&s, id).fill().unwrap().opacity > before.fill().unwrap().opacity);
@@ -1196,7 +1233,7 @@ fn type_path_opacity_uses_the_same_row_as_paint_edits() {
     }
 }
 
-/// Null target keys use the selected type path and leave character paint unchanged.
+/// Saved null target keys use the selected type path; new commands reject them without changing paint.
 #[test]
 fn null_targets_keep_paint_on_the_selected_type_path() {
     for key in ["ids", "id"] {
@@ -1207,7 +1244,7 @@ fn null_targets_keep_paint_on_the_selected_type_path() {
         let n = undo_len(&s);
         let mut params = json!({"color": "#ff0000"});
         params[key] = Value::Null;
-        s.execute("paint.setFill", &params).unwrap();
+        execute_with_saved_nulls(&mut s, "paint.setFill", &params).unwrap();
         assert_eq!(type_path(&s, id).fill_paint(), solid("#ff0000"), "{key}");
         assert_eq!(text(&s, id).runs, runs, "{key}: character paint stays unchanged");
         assert_eq!(undo_len(&s), n + 1);
@@ -1217,7 +1254,7 @@ fn null_targets_keep_paint_on_the_selected_type_path() {
     }
 }
 
-/// Null target keys let transparency edit the selected type path row in one reversible step.
+/// Saved null target keys let transparency edit the selected type path row; new commands reject them atomically.
 #[test]
 fn null_targets_keep_transparency_on_the_selected_type_path() {
     for target in [json!({"ids": null}), json!({"id": null}), json!({"ids": null, "id": null})] {
@@ -1234,7 +1271,7 @@ fn null_targets_keep_transparency_on_the_selected_type_path() {
         let mut params = target;
         params["item"] = json!(0);
         params["opacity"] = json!(40);
-        s.execute("transparency.set", &params).unwrap();
+        execute_with_saved_nulls(&mut s, "transparency.set", &params).unwrap();
         assert_eq!(type_path(&s, id), expected, "{params}");
         assert_eq!(text(&s, id).runs, runs);
         assert_eq!(s.doc().unwrap().doc.node(id).unwrap().appearance, before.node(id).unwrap().appearance);
@@ -1306,7 +1343,7 @@ fn redefined_default_style_paints_the_type_path_in_one_undo_step() {
     assert_eq!(text(&s, id).runs, runs);
 }
 
-/// Null target keys preserve active-row transparency targeting and leave the type object unchanged.
+/// Saved null target keys preserve active-row transparency targeting and leave the type object unchanged.
 #[test]
 fn null_targets_preserve_the_active_type_path_transparency_row() {
     for key in ["ids", "id"] {
@@ -1321,14 +1358,14 @@ fn null_targets_preserve_the_active_type_path_transparency_row() {
         let n = undo_len(&s);
         let mut params = json!({"opacity": 40});
         params[key] = Value::Null;
-        s.execute("transparency.set", &params).unwrap();
+        execute_with_saved_nulls(&mut s, "transparency.set", &params).unwrap();
         assert_eq!(type_path(&s, id).fill().unwrap().opacity, 0.4);
         assert_eq!(text(&s, id).runs, runs);
         let after = s.doc().unwrap().doc.node(id).unwrap();
         assert_eq!(after.appearance, object.appearance);
         assert_eq!(after.opacity, object.opacity);
         assert_eq!(undo_len(&s), n + 1);
-        s.execute("transparency.set", &params).unwrap();
+        execute_with_saved_nulls(&mut s, "transparency.set", &params).unwrap();
         assert_eq!(undo_len(&s), n + 1, "unchanged opacity records no step");
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(type_path(&s, id), before);
@@ -1351,9 +1388,9 @@ fn advanced_arrows_edit_selected_type_paths() {
     let before = type_path(&s, a);
     let n = undo_len(&s);
     let params = json!({"ids": null, "id": null, "arrowScale": [150, 250]});
-    s.execute("stroke.setAdvanced", &params).unwrap();
+    execute_with_saved_nulls(&mut s, "stroke.setAdvanced", &params).unwrap();
     assert_eq!(undo_len(&s), n + 1);
-    s.execute("stroke.setAdvanced", &params).unwrap();
+    execute_with_saved_nulls(&mut s, "stroke.setAdvanced", &params).unwrap();
     assert_eq!(undo_len(&s), n + 1);
     s.execute("stroke.setAdvanced", &json!({"swapArrows": true})).unwrap();
     assert_eq!(undo_len(&s), n + 2);
@@ -1441,7 +1478,7 @@ fn advanced_profile_flips_edit_the_active_type_path_stroke() {
         assert_eq!(s.doc().unwrap().doc, before);
         assert_eq!(undo_len(&s), n);
     }
-    s.execute("stroke.setAdvanced", &json!({"id": null, "flipProfile": "along"})).unwrap();
+    execute_with_saved_nulls(&mut s, "stroke.setAdvanced", &json!({"id": null, "flipProfile": "along"})).unwrap();
     let flipped = type_path(&s, id);
     assert_ne!(flipped.stroke_at(Some(lower)).unwrap().profile, ap.stroke_at(Some(lower)).unwrap().profile);
     assert_eq!(flipped.stroke(), ap.stroke(), "the top stroke stays unchanged");
@@ -1465,10 +1502,10 @@ fn width_profile_set_edits_selected_type_paths() {
     let before = type_path(&s, id);
     let n = undo_len(&s);
     let params = json!({"ids": null, "points": [[0, 0, 0], [1, 1, 2]]});
-    s.execute("stroke.widthProfile.set", &params).unwrap();
+    execute_with_saved_nulls(&mut s, "stroke.widthProfile.set", &params).unwrap();
     assert!(type_path(&s, id).stroke().unwrap().profile.is_some());
     assert_eq!(undo_len(&s), n + 1);
-    s.execute("stroke.widthProfile.set", &params).unwrap();
+    execute_with_saved_nulls(&mut s, "stroke.widthProfile.set", &params).unwrap();
     assert_eq!(undo_len(&s), n + 1);
     s.execute("stroke.widthProfile.set", &json!({"points": null})).unwrap();
     assert_eq!(type_path(&s, id), before);
@@ -1554,7 +1591,7 @@ fn a_named_type_path_decides_the_gradient_rows_kind() {
     assert_eq!(type_path(&s, a), before_a, "the other type path is left alone");
 }
 
-/// Restoring paint treats a null weight like omission, while numeric zero remains intentional.
+/// Saved null weights restore paint like omission, live null weights are refused, and numeric zero remains intentional.
 #[test]
 fn type_path_review_null_weight_restores_only_omitted_width() {
     for weight in [None, Some(json!(null)), Some(json!(0)), Some(json!(4))] {
@@ -1567,7 +1604,7 @@ fn type_path_review_null_weight_restores_only_omitted_width() {
         if let Some(weight) = &weight {
             params["weight"] = weight.clone();
         }
-        s.execute("appearance.setItem", &params).unwrap();
+        execute_with_saved_nulls(&mut s, "appearance.setItem", &params).unwrap();
         let width = type_path(&s, id).stroke().unwrap().width;
         if weight == Some(json!(0)) {
             assert_eq!(width, 0.0);
@@ -1744,7 +1781,7 @@ fn type_path_review_freeform_edits_frame_and_preserves_characters() {
     s.fill_active = true;
     let fill = type_path(&s, id).fill_paint();
     let stroke = type_path(&s, id).stroke_paint();
-    s.execute("paint.freeform.setPoint", &json!({"ids": null, "id": null, "index": 0, "color": "#0000ff"})).unwrap();
+    execute_with_saved_nulls(&mut s, "paint.freeform.setPoint", &json!({"ids": null, "id": null, "index": 0, "color": "#0000ff"})).unwrap();
     assert_ne!(type_path(&s, id).stroke_paint(), stroke);
     assert_eq!(type_path(&s, id).fill_paint(), fill);
     assert_eq!(text(&s, id).runs, runs);
@@ -1893,8 +1930,8 @@ fn type_path_review_preflights_include_drawable_frame_paint() {
     assert!(!s.doc().unwrap().doc.node(id).unwrap().shows_transparency());
     s.execute("transparency.set", &json!({"item": 0, "blend": "Multiply", "opacity": 50})).unwrap();
     let n = s.doc().unwrap().doc.node(id).unwrap();
-    assert!(n.shows_transparency());
     assert!(n.blends_through());
+    assert!(n.shows_transparency());
     s.execute("appearance.setItem", &json!({"index": 0, "visible": false})).unwrap();
     let n = s.doc().unwrap().doc.node(id).unwrap();
     assert!(!n.shows_transparency());
@@ -2100,4 +2137,378 @@ fn type_path_review_raster_staging_preserves_frame_pixels() {
     }
     assert!(types > 0, "characters remain editable text");
     assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// Restored rows bring their owning stack's paint kind forward, and stale rows leave the proxy alone.
+#[test]
+fn restored_type_path_rows_keep_their_paint_proxy() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+    for frame in [true, false] {
+        for fill in [true, false] {
+            let mut s = session();
+            let id = area(&mut s);
+            let row = |fill| {
+                if fill {
+                    AppearanceItem::Fill(FillLayer::new(solid("#ff0000")))
+                } else {
+                    AppearanceItem::Stroke(StrokeLayer::new(solid("#0000ff"), 2.0))
+                }
+            };
+            s.edit("Prepare different paint owners", |d, _| {
+                let n = d.node_mut(id).unwrap();
+                n.appearance = Appearance { items: vec![row(if frame { !fill } else { fill })], ..Default::default() }.into();
+                let NodeKind::Text(t) = &mut n.kind else { panic!("not text") };
+                t.type_path_paint = Some(Box::new(Appearance { items: vec![row(if frame { fill } else { !fill })], ..Default::default() }));
+                Ok(())
+            })
+            .unwrap();
+            s.execute(if frame { "select.typePath" } else { "select.set" }, &json!({"ids": [id.0]})).unwrap();
+            s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+            let saved = s.active_appearance_item.clone();
+            s.fill_active = !fill;
+            s.restore_appearance_item(saved.clone());
+            assert_eq!(s.fill_active, fill, "restored frame={frame} fill={fill}");
+            assert_eq!(s.appearance_item(), Some(0));
+            s.execute("paint.none", &json!({})).unwrap();
+            let appearance = if frame {
+                text(&s, id).type_path_paint.map(|ap| *ap).unwrap_or_default()
+            } else {
+                (*s.doc().unwrap().doc.node(id).unwrap().appearance).clone()
+            };
+            assert!(appearance.paint_at(Some(0), fill).unwrap().is_none(), "the restored proxy clears its own paint row");
+            s.execute(if frame { "select.set" } else { "select.typePath" }, &json!({"ids": [id.0]})).unwrap();
+            s.fill_active = !fill;
+            s.restore_appearance_item(saved);
+            assert_eq!(s.appearance_item(), None, "a row from the other paint owner is stale");
+            assert_eq!(s.fill_active, !fill, "a stale row cannot change the proxy");
+            s.restore_appearance_item(None);
+            assert_eq!(s.fill_active, !fill);
+        }
+    }
+}
+
+/// Defaults sampling remains available without editing selected frame or character paint.
+#[test]
+fn review6_defaults_only_sample_leaves_type_untouched() {
+    let mut s = session();
+    let source = area(&mut s);
+    s.execute("paint.setFill", &json!({"ids": [source.0], "color": "#ff0000"})).unwrap();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.paint.fill = solid("#0000ff");
+    let before = s.doc().unwrap().doc.clone();
+    s.execute("appearance.copyFrom", &json!({"source": source.0, "defaultsOnly": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.paint.fill, text(&s, source).runs[0].style.fill);
+    assert!(s.execute("appearance.copyFrom", &json!({"source": source.0})).is_err());
+    assert!(s.execute("appearance.copyFrom", &json!({"source": source.0, "defaultsOnly": true, "append": true})).is_err());
+}
+
+/// Aligned stroke options address corresponding strokes despite different fill counts.
+#[test]
+fn review6_aligned_frame_strokes_resolve_each_row() {
+    for advanced in [false, true] {
+        let mut s = session();
+        let a = area(&mut s);
+        let b = area(&mut s);
+        s.edit("Prepare unequal stacks", |d, _| {
+            for (id, fill) in [(a, true), (b, false)] {
+                let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+                let mut ap = Appearance::basic(if fill { solid("#ff0000") } else { Paint::None }, solid("#000000"), 2.0);
+                if !fill {
+                    ap.remove_item(0);
+                }
+                t.type_path_paint = Some(Box::new(ap));
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+        let cmd = if advanced { "stroke.setAdvanced" } else { "stroke.set" };
+        let mut p =
+            if advanced { json!({"item": 1, "aligned": true, "arrowScale": [150, 200]}) } else { json!({"item": 1, "aligned": true, "weight": 7}) };
+        let original = type_path(&s, a).stroke().cloned();
+        s.execute(cmd, &p).unwrap();
+        assert_ne!(type_path(&s, a).stroke().cloned(), original);
+        assert_eq!(type_path(&s, a).stroke(), type_path(&s, b).stroke());
+        let before = s.doc().unwrap().doc.clone();
+        p["aligned"] = json!(false);
+        assert!(s.execute(cmd, &p).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+        p["item"] = json!(99);
+        p["aligned"] = json!(true);
+        assert!(s.execute(cmd, &p).is_err());
+    }
+}
+
+/// Stop marks follow paint ownership even when the text ID and topmost row stay the same.
+#[test]
+fn review6_gradient_marks_distinguish_frame_and_characters() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+    s.execute("gradient.selectStop", &json!({"index": 0})).unwrap();
+    assert_eq!(s.selected_stop(), Some(0));
+    let owner = s.gradient_owner();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    assert_ne!(s.gradient_owner(), owner);
+    assert_eq!(s.selected_stop(), None);
+    assert_eq!(s.gradient_owner().freeform_point_count(&s), None);
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    let owner = s.gradient_owner();
+    let points = s.proxy_freeform(false).unwrap().0.points.len();
+    assert_eq!(owner.freeform_point_count(&s), Some(points));
+    assert_eq!(s.gradient_owner(), owner, "reading the same paint retains its owner");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(owner.freeform_point_count(&s), Some(points), "saved frame marks still count frame points");
+}
+
+/// Naming one frame lets a freeform gesture leave another selected solid frame alone.
+#[test]
+fn review6_freeform_named_frame_is_atomic() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("paint.freeform.setPoint", &json!({"index": 0, "at": [80, 90]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.execute("select.typePath", &json!({"ids": [b.0, a.0]})).unwrap();
+    s.execute("paint.freeform.selectPoint", &json!({"typePath": a.0, "index": null})).unwrap();
+    assert!(s.execute("paint.freeform.selectPoint", &json!({"typePath": 999999, "index": null})).is_err());
+    s.execute("paint.freeform.selectPoint", &json!({"typePath": a.0, "index": 0})).unwrap();
+    assert!(s.execute("paint.freeform.selectPoint", &json!({"typePath": b.0, "index": 0})).is_err());
+    assert!(s.execute("paint.freeform.selectPoint", &json!({"typePath": 999999, "index": 0})).is_err());
+    s.execute("paint.freeform.setPoint", &json!({"typePath": a.0, "index": 0, "at": [80, 90]})).unwrap();
+    assert_ne!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().doc.node(b), before.node(b));
+    let before = s.doc().unwrap().doc.clone();
+    assert!(s.execute("paint.freeform.setPoint", &json!({"typePath": 999999, "index": 0, "at": [10, 10]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// Frame resizes move placed gradients while preserving text size, stroke width and rejected geometry.
+#[test]
+fn review6_area_options_and_anchors_move_frame_paint() {
+    for anchors in [false, true] {
+        let mut s = session();
+        let id = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+        s.execute("paint.setGradientGeom", &json!({"start": [20, 20], "end": [180, 20]})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+        let before = text(&s, id);
+        if anchors {
+            s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0,1], [0,2]], "dx": 40, "dy": 0})).unwrap();
+        } else {
+            s.execute("text.areaOptions", &json!({"ids": [id.0], "width": 200})).unwrap();
+        }
+        assert_ne!(text(&s, id).type_path_paint, before.type_path_paint);
+        assert_eq!(text(&s, id).runs, before.runs);
+        assert_eq!(type_path(&s, id).stroke_width(), before.type_path_paint.as_ref().unwrap().stroke_width());
+        let changed = text(&s, id);
+        s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0,1]], "dx": 5, "dy": 3})).unwrap();
+        assert_eq!(text(&s, id).type_path_paint, changed.type_path_paint, "a non-affine corner edit does not stretch placed paint");
+        let changed = text(&s, id);
+        assert!(s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0,1], [0,2]], "dx": crate::MAX_COORD * 2.0, "dy": 0})).is_err());
+        assert_eq!(text(&s, id), changed);
+        assert!(s.execute("text.reshapeArea", &json!({"id": id.0, "anchors": [[0,99]], "dx": 10, "dy": 0})).is_err());
+        assert_eq!(text(&s, id), changed);
+    }
+}
+
+/// Transparency controls keep addressing the masked object when its mask selects a type path.
+#[test]
+fn review6_mask_edit_takes_precedence_over_frame_rows() {
+    for row in [false, true] {
+        let mut s = session();
+        let object = area(&mut s);
+        let mask = area(&mut s);
+        s.execute("select.set", &json!({"ids": [object.0, mask.0]})).unwrap();
+        s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+        s.execute("transparency.editOpacityMask", &json!({})).unwrap();
+        let mask = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [mask.0]})).unwrap();
+        if row {
+            s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+            s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        }
+        let before = text(&s, mask);
+        s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+        assert!((s.doc().unwrap().doc.node(object).unwrap().opacity - 0.4).abs() < 1e-6);
+        assert_eq!(text(&s, mask), before);
+    }
+}
+
+/// Every aligned frame-paint route edits equivalent rows and leaves missing rows untouched.
+#[test]
+fn aligned_type_path_commands_resolve_rows_in_each_frame() {
+    use vectorcraft_doc::{AppearanceItem, FillLayer, StrokeLayer};
+    let cases = [
+        ("paint.setFill", true, json!({"color": "#008080"})),
+        ("paint.setStroke", false, json!({"color": "#008080"})),
+        ("paint.setFill", true, json!({"opacity": 40})),
+        ("paint.setStroke", false, json!({"opacity": 40})),
+        ("paint.invert", true, json!({"stroke": false})),
+        ("paint.invert", false, json!({"stroke": true})),
+        ("paint.complement", true, json!({"stroke": false})),
+        ("paint.complement", false, json!({"stroke": true})),
+        ("paint.editGradient", true, json!({"stroke": false, "kind": "radial"})),
+        ("paint.editGradient", false, json!({"stroke": true, "kind": "radial"})),
+        ("paint.setGradientGeom", true, json!({"stroke": false, "start": [10,10], "end": [50,50]})),
+        ("paint.setGradientGeom", false, json!({"stroke": true, "start": [10,10], "end": [50,50]})),
+        ("paint.freeform.setPoint", true, json!({"stroke": false, "index": 0, "at": [45,55]})),
+        ("paint.freeform.setPoint", false, json!({"stroke": true, "index": 0, "at": [45,55]})),
+    ];
+    for (command, fill, mut params) in cases {
+        let mut s = session();
+        let a = area(&mut s);
+        let b = area(&mut s);
+        let empty = area(&mut s);
+        let chosen = if fill {
+            AppearanceItem::Fill(FillLayer::new(solid("#ff0000")))
+        } else {
+            AppearanceItem::Stroke(StrokeLayer::new(solid("#ff0000"), 2.0))
+        };
+        let other = if fill {
+            AppearanceItem::Stroke(StrokeLayer::new(solid("#000000"), 2.0))
+        } else {
+            AppearanceItem::Fill(FillLayer::new(solid("#000000")))
+        };
+        s.edit("Prepare corresponding rows", |d, _| {
+            for (id, rows) in [(a, vec![other.clone(), chosen.clone()]), (b, vec![chosen.clone()])] {
+                let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("expected text") };
+                t.type_path_paint = Some(Box::new(Appearance { items: rows, ..Default::default() }));
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+        if command == "paint.freeform.setPoint" {
+            s.execute("paint.editGradient", &json!({"stroke": !fill, "kind": "freeform"})).unwrap();
+        }
+        s.execute("select.typePath", &json!({"ids": [a.0, b.0, empty.0]})).unwrap();
+        let before = type_path(&s, a).items[1].clone();
+        let runs = text(&s, a).runs;
+        params["item"] = json!(1);
+        params["aligned"] = json!(true);
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command} fill={fill}: {e}"));
+        let changed = type_path(&s, a).items[1].clone();
+        assert_ne!(changed, before, "{command} fill={fill}");
+        assert_eq!(changed, type_path(&s, b).items[0], "{command} fill={fill}");
+        assert_eq!(type_path(&s, a).items[0], other);
+        assert!(text(&s, empty).type_path_paint.is_none());
+        assert_eq!(text(&s, a).runs, runs);
+        let saved = s.doc().unwrap().doc.clone();
+        let selection = s.doc().unwrap().selection.clone();
+        let paint = s.paint.clone();
+        let active = s.fill_active;
+        let undo = undo_len(&s);
+        for (aligned, item) in [(false, 1), (true, 99)] {
+            params["aligned"] = json!(aligned);
+            params["item"] = json!(item);
+            assert!(s.execute(command, &params).is_err(), "{command}: requested row is absent");
+            assert_eq!(s.doc().unwrap().doc, saved);
+            assert_eq!(s.doc().unwrap().selection, selection);
+            assert_eq!(s.paint, paint);
+            assert_eq!(s.fill_active, active);
+            assert_eq!(undo_len(&s), undo);
+        }
+    }
+    for command in ["stroke.weightUp", "stroke.weightDown", "stroke.widthProfile.set"] {
+        let mut s = session();
+        let id = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let undo = undo_len(&s);
+        for mut params in [json!({"item": 0}), json!({"aligned": true})] {
+            if command == "stroke.widthProfile.set" {
+                params["points"] = json!(null);
+            }
+            assert!(s.execute(command, &params).is_err(), "{command} has no explicit-row parameter");
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_len(&s), undo);
+        }
+    }
+}
+
+/// Named freeform marks keep their own frame and row through deletion, undo and redo.
+#[test]
+fn review10_named_freeform_point_tracks_its_frame_and_row() {
+    for operation in ["selectPoint", "addPoint", "splitLine"] {
+        let mut s = session();
+        let a = area(&mut s);
+        let b = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("select.typePath", &json!({"ids": [b.0]})).unwrap();
+        s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+        let mut ap = type_path(&s, b);
+        let row = ap.items.iter().position(|it| it.is_fill()).unwrap();
+        ap.items.push(vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(solid("#00ff00"))));
+        s.edit("Prepare named freeform row", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(b).unwrap().kind else { panic!("expected text") };
+            t.type_path_paint = Some(Box::new(ap));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("paint.freeform.addLine", &json!({"item": row, "points": [0, 1]})).unwrap();
+        s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+        let params = match operation {
+            "selectPoint" => json!({"typePath": b.0, "item": row, "index": 1}),
+            "addPoint" => json!({"typePath": b.0, "item": row, "at": [80, 90]}),
+            _ => json!({"typePath": b.0, "item": row, "line": 0, "segment": 0}),
+        };
+        s.execute(&format!("paint.freeform.{operation}"), &params).unwrap();
+        let (index, owner) = s.freeform_point.unwrap();
+        let count = owner.freeform_point_count(&s).expect("the named gradient owns the mark");
+        s.execute("paint.freeform.setPoint", &json!({"typePath": b.0, "item": row, "color": "#0000ff"})).unwrap();
+        assert!(index > 0 && index < count);
+        s.execute("paint.freeform.deletePoint", &json!({"typePath": b.0, "item": row, "index": 0})).unwrap();
+        assert_eq!(s.freeform_point, Some((index - 1, owner)), "{operation}: deletion shifts the named frame's mark");
+        assert_eq!(owner.freeform_point_count(&s), Some(count - 1));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.freeform_point, Some((index, owner)), "{operation}: undo restores the mark");
+        assert_eq!(owner.freeform_point_count(&s), Some(count));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.freeform_point, Some((index - 1, owner)), "{operation}: redo restores the shifted mark");
+        let added = s.execute("paint.freeform.addPoint", &json!({"typePath": b.0, "item": row, "at": [70, 80], "line": true})).unwrap()["index"]
+            .as_u64()
+            .unwrap() as usize;
+        let frame = s.doc().unwrap().doc.node(b).unwrap().type_path_shape().unwrap();
+        let freeform = frame.proxy_freeform(false, Some(row)).unwrap().0;
+        assert!(
+            freeform.lines.iter().any(|line| line.windows(2).any(|pair| pair == [index - 1, added] || pair == [added, index - 1])),
+            "the new point connects to the named mark"
+        );
+    }
+    // A solid first frame must not hide the mark on the frame the annotator displays.
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [b.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    s.execute("paint.freeform.selectPoint", &json!({"typePath": b.0, "index": 1})).unwrap();
+    assert_eq!(s.selected_freeform_point(), Some(1));
+    s.execute("paint.freeform.deletePoint", &json!({"typePath": b.0, "index": 0})).unwrap();
+    assert_eq!(s.selected_freeform_point(), Some(0));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.selected_freeform_point(), Some(1));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.selected_freeform_point(), Some(0));
+    let paint = text(&s, b).type_path_paint;
+    s.edit("Show another frame's gradient", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(a).unwrap().kind else { panic!("expected text") };
+        t.type_path_paint = paint;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.selected_freeform_point(), None, "the mark on B must not appear on A's annotator");
 }

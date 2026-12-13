@@ -1424,3 +1424,29 @@ fn type_path_review_expansion_budget_preserves_seeded_frame() {
     assert_eq!(d.images, before.images);
     assert_eq!((raster.images, raster.pixels), (0, u64::MAX));
 }
+
+/// Frame effects and nested frame effects both prevent unsafe renumbering after partial expansion.
+#[test]
+fn review6_seed_guard_reads_nested_frame_paint() {
+    use vectorcraft_doc::{Appearance, CharStyle, Effect, Node, TextKind, TextObject};
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    let mut ap = Appearance::default_art();
+    ap.effects.push(Effect { id: "distort.transform".into(), params: json!({"random": true}), visible: true });
+    t.type_path_paint = Some(Box::new(ap));
+    let mut n = Node::new(NodeId(1), NodeKind::Text(Box::new(t)));
+    assert!(super::has_seeded_frame(&n));
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.type_path_paint.as_mut().unwrap().effects[0].visible = false;
+    assert!(!super::has_seeded_frame(&n));
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.type_path_paint.as_mut().unwrap().effects[0].visible = true;
+    let group = Node::group(NodeId(2), vec![std::sync::Arc::new(n)]);
+    assert!(super::has_seeded_frame(&group));
+    let mut masked = Node::group(NodeId(4), vec![]);
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(group, true)));
+    assert!(super::has_seeded_frame(&masked), "mask artwork also retains seeded frame effects");
+    masked.extras_mut().mask.as_mut().unwrap().art = std::sync::Arc::new(Node::group(NodeId(5), vec![]));
+    assert!(!super::has_seeded_frame(&masked));
+    assert!(!super::has_seeded_frame(&Node::group(NodeId(3), vec![])));
+}

@@ -1021,7 +1021,7 @@ leaves the previous selection unchanged. Attaching selected type to perspective 
 object selection. While only type paths are selected, `paint.setFill`, `paint.setStroke`, `paint.none`,
 `paint.swap`, `paint.default`, `paint.invert`, `paint.complement`, `paint.editGradient`, `paint.setGradientGeom`,
 `stroke.set`, `stroke.setAdvanced`, `stroke.widthProfile.set`, `stroke.weightUp` and `stroke.weightDown` without
-non-null `ids` or `id` paint the type path's own fill and stroke and leave the characters as they are; `item` names a
+`ids` or `id` paint the type path's own fill and stroke and leave the characters as they are; `item` names a
 fill or stroke of the type path for commands that resolve a row, and `paint.proxies` and the Stroke panel show its
 paint and stroke. Row resolution applies to `paint.setFill`, `paint.setStroke`, `paint.none`, `paint.invert`,
 `paint.complement`, `paint.editGradient`, `paint.setGradientGeom`, `stroke.set`, `stroke.setAdvanced`,
@@ -1031,13 +1031,21 @@ always omits `item`. `paint.swap` swaps the top fill and stroke, and `paint.defa
 appearance; neither resolves `item` or the active row. Type paths receive the default art appearance, a white fill and
 1 pt black stroke, or the redefined Default Graphic Style; their characters keep their appearance. When type objects
 are selected instead, their characters receive a black fill and no stroke. Paint opacity proxies and mixed values in
-the Stroke panel use the same row resolution. Null `ids` and `id` count as omitted when the gradient commands infer the
+the Stroke panel use the same row resolution. New commands reject null `ids`, `id`, `opacity`, and `weight` optional
+values without editing. Saved steps replay those null values as omitted, including when gradient commands infer the
 edited kind from the active type path row. Repainting a type path stroke cleared with `paint.none` restores its 1 pt
 weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
 `paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
-click does. It requires a type path selection and no non-null `ids` or `id`; an invalid or unselected id is refused.
+click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
 The Gradient tool's vector and freeform annotators read the selected type path's gradient. Freeform point and line
 edits also use that paint and refuse a type path without a freeform gradient, leaving the characters unchanged.
+Freeform edits and point selection accept `typePath: objectId` with an optional `item` to address the displayed
+frame independently of other selected frames. An unselected id is refused. Frame points remain while dragged
+inside the frame or its painted stroke. With `aligned: true` and an explicit `item`, fill, stroke, gradient,
+and recoloring edits resolve the same paint kind and rank in each frame. Frames without that row
+are skipped; without alignment, literal indexes require that row in every frame. Width profile and weight-step
+commands use the active or top stroke and reject explicit `item` and `aligned` parameters. During opacity-mask editing, implicit transparency
+controls address the masked object. Defaults-only appearance sampling leaves selected frames unchanged.
 An opacity-only `paint.setFill` or `paint.setStroke` reports only the paths with a row that takes the opacity as
 `objects`; paths without that row are skipped, and a request with no such path is refused.
 For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient once across the targeted type paths'
@@ -1048,17 +1056,18 @@ which `appearance.setItem` edits. Its `index` names
 the first listed type path's row; each other type path edits the row of the same kind and rank in paint order, and a
 type path without that row is skipped. A missing first row is an error. For every target, `appearance.setItem`
 refuses invalid blend mode names and non-string blends before editing, and a null `blend` counts as omitted.
-`transparency.set` without non-null `ids` or `id` edits only that row's `opacity` and `blend`, using `item` or the
+`transparency.set` without `ids` or `id` edits only that row's `opacity` and `blend`, using `item` or the
 Appearance panel's active row and the same row matching, and the proxies and the Transparency panel read the type path's
 row. Invalid blend mode names, non-string blends, and requests with neither non-null `opacity` nor non-null `blend` are
-refused before editing. Null `opacity` and `blend` count as omitted. Object transparency (no row or `item: null`),
+refused before editing. A null `opacity` counts as omitted only in saved-step replay; a null `blend` leaves the
+row's blend unchanged. Object transparency (no row or `item: null`),
 object-only keys such as `isolate`, `knockout` and `knockoutShape`, and `target: "contents"` are refused; give the type
 object's id to edit its own transparency. `appearance.setActiveItem` also supports selected type paths and sets their
 active fill or stroke row. Inserting a fill keeps an active stroke selected; replacing the stack with `paint.default`
 clears the active row. The panel exposes item opacity, but no object opacity, effect editing, or thumbnail appearance drag
 for a type path. The Transparency panel and Control bar require an active paint row for frame opacity edits;
 without one, their opacity controls are disabled. Unfinished values reset when switching between whole-object and
-frame paint rows. Other `appearance.*` commands without non-null `ids` or `id` are refused while type paths are
+frame paint rows. Other `appearance.*` commands without `ids` or `id`, except defaults-only sampling, are refused while type paths are
 selected. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path draws behind
 the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai` files write and read a solid fill and a plain
 stroke on the text object's frame or path, and write other fills and strokes as a path behind the type; the editing data

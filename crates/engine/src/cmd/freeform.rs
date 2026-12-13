@@ -6,7 +6,7 @@ use craft_geom::{Affine, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Freeform, FreeformMode, FreeformPoint, GradientKind, Paint};
-use vectorcraft_doc::NodeKind;
+use vectorcraft_doc::{NodeId, NodeKind};
 
 use super::appearance::{edit_items, index_param};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Freeform Point",
             [],
             None,
-            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to the selected point: extends the line ending there, else starts one), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
+            "{at: [x,y] (document coordinates), color? (default: the gradient's colour there; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %; the radius of pure colour around the point, a fraction of half the object's larger side; default 0), line?: true (join it to the selected point: extends the line ending there, else starts one), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point to the freeform gradient (an unplaced one keeps its automatic points first) and select it. On a path directly in a graph series, the graph also stores the edited gradient when it is on the topmost visible fill or stroke, as for the other paint.freeform edits (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its points); the points on a label's characters are not stored; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
             has_doc,
             add_point
         ),
@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Freeform Point",
             [],
             None,
-            "{index? (default: the selected point), at?: [x,y] (document coordinates), color? (#rrggbbaa and #rgba are refused), colorMode?: rgb|cmyk|grayscale|websafe (convert each targeted point's own color; cannot accompany color), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} move or recolour a point of the freeform gradient; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
+            "{index? (default: the selected point), at?: [x,y] (document coordinates), color? (#rrggbbaa and #rgba are refused), colorMode?: rgb|cmyk|grayscale|websafe (convert each targeted point's own color; cannot accompany color), keepModel?: bool (as paint.setFill), opacity?: 0..1 (or 0..100), spread?: 0..1 (or 0..100 %), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} move or recolour a point of the freeform gradient; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
             has_doc,
             set_point
         ),
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Freeform Point",
             [],
             None,
-            "{index? (default: the selected point), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} remove a point (never the last one); lines through it close up around it and lines left with one point go; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
+            "{index? (default: the selected point), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} remove a point (never the last one); lines through it close up around it and lines left with one point go; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
             has_doc,
             delete_point
         ),
@@ -46,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Freeform Line",
             [],
             None,
-            "{points: [index, …] (at least two), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} join points with a smooth line through them, in order; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {line}",
+            "{points: [index, …] (at least two), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} join points with a smooth line through them, in order; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {line}",
             has_doc,
             add_line
         ),
@@ -55,7 +55,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Split Freeform Line",
             [],
             None,
-            "{line: line index, segment: the segment from the line's point `segment` to the next, t?: 0..1 along it (default 0.5), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point on a line there (colour, opacity and spread between the segment's ends) and select it; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
+            "{line: line index, segment: the segment from the line's point `segment` to the next, t?: 0..1 along it (default 0.5), ids?|id?, typePath?: selected type path id (only with type paths selected and no ids or id; edits that frame alone), stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (omitted: the Appearance panel's active item when it is of the edited kind; without one, a Live Paint group's faces take a fill edit and its edges take a stroke edit), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\"} add a point on a line there (colour, opacity and spread between the segment's ends) and select it; an error while the proxy shows the colors the active tool paints with (the Live Paint Bucket's, the Shape Builder's fill) and no ids, id or item are given → {index}",
             has_doc,
             split_line
         ),
@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Freeform Point",
             [],
             None,
-            "{index: point index | null to clear} select a point of the freeform gradient behind the active proxy (the first selected object's; an index is an error while the proxy shows the colors the active tool paints with: the Live Paint Bucket's, the Shape Builder's fill): the point the Gradient tool, the Gradient and Color panels and Delete act on; Undo selects the point that was selected before the step it undoes, and Redo the point that was selected before that Undo → {index}",
+            "{index: point index | null to clear, typePath?: selected type path id, item?: frame paint row index|null (with typePath)} select a point of the freeform gradient behind the active proxy (the first selected object's; an index is an error while the proxy shows the colors the active tool paints with: the Live Paint Bucket's, the Shape Builder's fill): the point the Gradient tool, the Gradient and Color panels and Delete act on; Undo selects the point that was selected before the step it undoes, and Redo the point that was selected before that Undo → {index}",
             has_doc,
             select_point
         ),
@@ -100,10 +100,22 @@ fn no_proxy_freeform(s: &Session, stroke: bool) -> &'static str {
 
 impl Session {
     /// The selected freeform point (`paint.freeform.selectPoint`), while the gradient it was
-    /// selected on is still the one behind the active proxy. Callers check it against the point
-    /// count (an undo can remove points).
+    /// selected on is still the one behind the active proxy or the displayed frame annotator.
+    /// Callers check it against the point count (an undo can remove points).
     pub fn selected_freeform_point(&self) -> Option<usize> {
-        self.freeform_point.filter(|(_, owner)| *owner == StopOwner::of(self)).map(|(i, _)| i)
+        let (i, owner) = self.freeform_point?;
+        let current = if let Some(st) = self.active().filter(|st| st.selection.is_type_paths() && self.painting_tool(!self.fill_active).is_none()) {
+            let item = super::typepath::item(self, &json!({}), &st.selection.objects, self.fill_active, "paint.freeform.selectPoint").ok()?;
+            let id = st.selection.objects.iter().find_map(|id| {
+                let frame = super::typepath::shape_of(st.doc.node(*id)?)?;
+                frame.proxy_freeform(!self.fill_active, item)?;
+                Some(*id)
+            })?;
+            StopOwner::type_path(self, id, item, self.fill_active)
+        } else {
+            StopOwner::of(self)
+        };
+        (owner == current).then_some(i)
     }
 
     /// The freeform gradient behind the Fill (`stroke` false) or Stroke proxy, its points in
@@ -118,14 +130,23 @@ impl Session {
         n.proxy_freeform(stroke, item)
     }
 
-    fn select_freeform_point(&mut self, i: Option<usize>) {
-        self.freeform_point = i.map(|i| (i, StopOwner::of(self)));
+    fn select_freeform_point(&mut self, i: Option<usize>, owner: StopOwner) {
+        self.freeform_point = i.map(|i| (i, owner));
         // Outside commands change the selection a dropped press restores, including an explicit
         // deselection. Tool actions and previews keep the press's selection for cancellation.
         if !self.in_tool_actions && !self.previewing && self.press_point.is_some() {
             self.press_point = Some(self.freeform_point);
         }
     }
+}
+
+/// The owner of a point selected or created on a named frame, including its resolved row.
+fn point_owner(s: &Session, p: &Value, cmd: &str, fill: bool) -> Result<StopOwner> {
+    let Some(v) = p.get("typePath") else { return Ok(StopOwner::of(s)) };
+    let ids = super::typepath::targets(s, p)?;
+    let id = v.as_u64().map(NodeId).filter(|id| ids.contains(id)).ok_or_else(|| bad(cmd, "`typePath` must name a selected type path"))?;
+    let item = super::typepath::item(s, p, &[id], fill, cmd)?;
+    Ok(StopOwner::type_path(s, id, item, fill))
 }
 
 /// Where an edited paint lives: the map from the document to its space and the length its spreads
@@ -211,7 +232,11 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
         let none = tool_no_points(s, kind).unwrap_or(NOT_FREEFORM);
         return Err(bad(cmd, format!("{none} (give ids, id or item to edit an object's)")));
     }
-    let type_paths = super::typepath::targets(s, p)?;
+    let mut type_paths = super::typepath::targets(s, p)?;
+    if let Some(v) = p.get("typePath") {
+        let id = v.as_u64().map(NodeId).filter(|id| type_paths.contains(id)).ok_or_else(|| bad(cmd, "`typePath` must name a selected type path"))?;
+        type_paths = vec![id];
+    }
     let item = super::gradient::gradient_item_target(s, p, cmd)?;
     let stroke = super::gradient::gradient_edits_stroke(s, p, item, cmd)?;
     let item = item.of_kind(s, !stroke);
@@ -243,15 +268,17 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
         Ok(())
     };
     if !type_paths.is_empty() {
-        let index = super::typepath::item(s, p, &type_paths, !stroke, cmd)?;
-        super::typepath::edit(s, &type_paths, "Gradient", |ap, _, bounds| {
+        let rows = super::typepath::row_items(s, p, &type_paths, !stroke, cmd)?;
+        let first_index = type_paths.first().and_then(|id| rows.get(id).copied()).flatten();
+        super::typepath::edit(s, &type_paths, "Gradient", |ap, id, bounds| {
+            let Some(&index) = rows.get(&id) else { return Ok(()) };
             let bounds =
                 if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) }.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
             let paint = if stroke { ap.stroke_at_mut(index).map(|st| &mut st.paint) } else { ap.fill_at_mut(index).map(|f| &mut f.paint) };
             apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, bounds, Affine::IDENTITY)
         })?;
         let result = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
-        if let Some(paint) = super::typepath::first_paint(s, &type_paths, stroke, index) {
+        if let Some(paint) = super::typepath::first_paint(s, &type_paths, stroke, first_index) {
             s.remember_paint(&paint);
         }
         return Ok(result);
@@ -292,7 +319,12 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
 fn point_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
     match p.get("index") {
         Some(v) => v.as_u64().map(index).ok_or_else(|| bad(cmd, "`index` must be a point index")),
-        None => s.selected_freeform_point().ok_or_else(|| bad(cmd, "no point selected (give `index`)")),
+        None => {
+            let item = super::gradient::gradient_item_target(s, p, cmd)?;
+            let stroke = super::gradient::gradient_edits_stroke(s, p, item, cmd)?;
+            let owner = point_owner(s, p, cmd, !stroke)?;
+            s.freeform_point.filter(|(_, held)| *held == owner).map(|(i, _)| i).ok_or_else(|| bad(cmd, "no point selected (give `index`)"))
+        }
     }
 }
 
@@ -302,10 +334,13 @@ fn check_index(f: &Freeform, i: usize) -> std::result::Result<(), String> {
 
 fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.addPoint";
+    let item = super::gradient::gradient_item_target(s, p, C)?;
+    let stroke = super::gradient::gradient_edits_stroke(s, p, item, C)?;
+    let owner = point_owner(s, p, C, !stroke)?;
     let at = point_param(p, "at").ok_or_else(|| bad(C, "missing `at` [x, y]"))?;
     let join = match p.get("line") {
         None | Some(Value::Bool(false)) => None,
-        Some(Value::Bool(true)) => s.selected_freeform_point(),
+        Some(Value::Bool(true)) => s.freeform_point.filter(|(_, held)| *held == owner).map(|(i, _)| i),
         Some(_) => return Err(bad(C, "`line` must be true or false")),
     };
     super::paint::check_keep_model(p, C)?;
@@ -324,7 +359,7 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(i)
     })?;
-    s.select_freeform_point(Some(index));
+    s.select_freeform_point(Some(index), owner);
     Ok(json!({ "index": index }))
 }
 
@@ -397,27 +432,42 @@ fn add_line(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn split_line(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.splitLine";
+    let item = super::gradient::gradient_item_target(s, p, C)?;
+    let stroke = super::gradient::gradient_edits_stroke(s, p, item, C)?;
+    let owner = point_owner(s, p, C, !stroke)?;
     let line = index_param(p, "line", C)?;
     let segment = index_param(p, "segment", C)?;
     let t = number_or(p, "t", 0.5, C)?;
     let index = edit(s, p, C, |f, _| f.split_line(line, segment, t).ok_or_else(|| format!("no segment {segment} on line {line}")))?;
-    s.select_freeform_point(Some(index));
+    s.select_freeform_point(Some(index), owner);
     Ok(json!({ "index": index }))
 }
 
 fn select_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.selectPoint";
+    let owner = point_owner(s, p, C, s.fill_active)?;
+    let named = p
+        .get("typePath")
+        .map(|v| {
+            let ids = super::typepath::targets(s, p)?;
+            let id = v.as_u64().map(NodeId).filter(|id| ids.contains(id)).ok_or_else(|| bad(C, "`typePath` must name a selected type path"))?;
+            let item = super::typepath::item(s, p, &[id], s.fill_active, C)?;
+            let shape =
+                super::typepath::shape_of(s.doc()?.doc.node(id).ok_or(super::EngineError::NoNode(id))?).ok_or_else(|| bad(C, NOT_FREEFORM))?;
+            shape.proxy_freeform(!s.fill_active, item).ok_or_else(|| bad(C, NOT_FREEFORM))
+        })
+        .transpose()?;
     let index = match p.get("index") {
         None => return Err(bad(C, "missing `index` (a point index, or null to clear)")),
         Some(Value::Null) => None,
         Some(v) => {
             let i = v.as_u64().map(index).ok_or_else(|| bad(C, "`index` must be a whole number or null"))?;
-            let (f, _) = s.proxy_freeform(!s.fill_active).ok_or_else(|| bad(C, no_proxy_freeform(s, !s.fill_active)))?;
+            let (f, _) = named.or_else(|| s.proxy_freeform(!s.fill_active)).ok_or_else(|| bad(C, no_proxy_freeform(s, !s.fill_active)))?;
             check_index(&f, i).map_err(|e| bad(C, e))?;
             Some(i)
         }
     };
-    s.select_freeform_point(index);
+    s.select_freeform_point(index, owner);
     Ok(json!({ "index": index }))
 }
 

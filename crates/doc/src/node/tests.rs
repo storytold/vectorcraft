@@ -1265,3 +1265,64 @@ fn clipping_kind_transitions_normalize_marks() {
     path.set_clips(false);
     assert_eq!(path, before, "unsupported kinds remain untouched");
 }
+
+/// Frame-only clip paint is detected and each operation occurs in only its own branch.
+#[test]
+fn review6_clip_frame_paint_splits_once() {
+    let mut t = crate::TextObject::point(Point::ZERO, "", crate::CharStyle::default());
+    t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    t.runs.clear();
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let mut n = Node::new(NodeId(9), NodeKind::Text(Box::new(t)));
+    let paint = n.clip_paint();
+    let background = paint.background.unwrap();
+    assert!(background.appearance.fill().is_some());
+    assert!(background.appearance.stroke().is_some());
+    assert!(paint.fill.is_none() && paint.stroke.is_none());
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.runs = crate::TextObject::point(Point::ZERO, "H", crate::CharStyle::default()).runs;
+    for run in &mut t.runs {
+        run.style.stroke = Paint::solid(Color::BLACK);
+        run.style.stroke_width = 1.0;
+    }
+    let painted = n.clip_paint();
+    for part in [painted.fill.as_ref().unwrap(), painted.stroke.as_ref().unwrap()] {
+        let NodeKind::Text(t) = &part.kind else { panic!("expected text") };
+        assert!(t.type_path_paint.is_none());
+    }
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    for run in &mut t.runs {
+        run.style.stroke = Paint::None;
+    }
+    assert_eq!(n.clip_paint().background.unwrap().appearance, background.appearance);
+    assert!(n.clip_paint().stroke.is_none());
+    n.visible = false;
+    assert!(n.clip_paint().background.is_none());
+    n.visible = true;
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    let ap = t.type_path_paint.as_mut().unwrap();
+    ap.fill_mut().unwrap().visible = false;
+    ap.stroke_mut().unwrap().visible = false;
+    assert!(n.clip_paint().background.is_none());
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.runs.clear();
+    t.type_path_paint = None;
+    assert!(n.clip_paint().background.is_none());
+    assert!(n.clip_paint().fill.is_none());
+    assert!(n.clip_paint().stroke.is_none());
+}
+
+/// A translucent frame stroke is detected while character paint is opaque and object rows are empty.
+#[test]
+fn type_path_frame_stroke_transparency_is_independent_of_characters() {
+    let mut t = crate::TextObject::point(Point::ZERO, "Text", crate::CharStyle::default());
+    t.kind = crate::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0)) };
+    let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    gradient.gradient.stops[0].opacity = 0.5;
+    t.type_path_paint = Some(Box::new(Appearance::basic(Paint::None, Paint::Gradient(Box::new(gradient)), 3.0)));
+    let mut n = Node::new(NodeId(10), NodeKind::Text(Box::new(t)));
+    assert!(n.shows_transparency());
+    let NodeKind::Text(t) = &mut n.kind else { panic!("expected text") };
+    t.type_path_paint.as_mut().unwrap().stroke_mut().unwrap().visible = false;
+    assert!(!n.shows_transparency());
+}

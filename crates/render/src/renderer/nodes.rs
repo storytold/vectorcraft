@@ -8,6 +8,9 @@ use crate::kept_paths::{self, KeptPath};
 use crate::node_checks::{holds_measured_three_d, holds_type_path_three_d, measures_three_d};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
 
+/// Cached frame background, character fills and character strokes of a clipping path.
+type ClipPaintParts = (Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
+
 /// The key of `a`'s cull bounds in [`Renderer::geom`]: its address, and in its lowest bits what the
 /// bounds depend on besides `a`. For an object other than a path that is the mode it is measured in
 /// ([`LayerMode`]): it sets the mode of the layers in it ([`enter_layer`]), a group's included, and
@@ -243,20 +246,21 @@ impl Renderer {
         region
     }
 
-    /// Cached fills and strokes of clipping path `a` ([`Node::clip_paint`]): the parts keep their
+    /// Cached background, fills and strokes of clipping path `a` ([`Node::clip_paint`]): the parts keep their
     /// allocations between frames, so their own geometry stays cached.
-    fn clip_paint_of(&mut self, a: &Arc<Node>) -> (Option<Arc<Node>>, Option<Arc<Node>>) {
+    fn clip_paint_of(&mut self, a: &Arc<Node>) -> ClipPaintParts {
         let key = Arc::as_ptr(a) as usize;
-        if let Some((node, fill, stroke)) = self.clip_paints.get(&key, self.stamp)
+        if let Some((node, background, fill, stroke)) = self.clip_paints.get(&key, self.stamp)
             && Arc::ptr_eq(node, a)
         {
-            return (fill.clone(), stroke.clone());
+            return (background.clone(), fill.clone(), stroke.clone());
         }
         let paint = a.clip_paint();
-        let (fill, stroke) = (paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
-        let bytes = size_of::<ClipPaintEntry>() + [&fill, &stroke].iter().filter_map(|p| p.as_deref()).map(lru::node_bytes).sum::<usize>();
-        self.clip_paints.insert(key, (a.clone(), fill.clone(), stroke.clone()), bytes, self.stamp);
-        (fill, stroke)
+        let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
+        let bytes =
+            size_of::<ClipPaintEntry>() + [&background, &fill, &stroke].iter().filter_map(|p| p.as_deref()).map(lru::node_bytes).sum::<usize>();
+        self.clip_paints.insert(key, (a.clone(), background.clone(), fill.clone(), stroke.clone()), bytes, self.stamp);
+        (background, fill, stroke)
     }
 
     /// Cached BezPath of a path or compound path node (its bounds cached with it, see
@@ -683,13 +687,20 @@ impl Renderer {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+                if let Some(clip) = children.first() {
+                    let (background, _, _) = self.clip_paint_of(clip);
+                    if let Some(background) = &background {
+                        self.draw_arc(ctx, f, background);
+                    }
+                }
                 // Nothing to clip by hides the clipped art (as in the SVG and PDF output). A clip
                 // group doesn't isolate: blending inside it reaches the art below. The clipping
                 // path's fill paints behind the clipped art and its stroke over it, unclipped.
                 if let Some((clip, rest)) = children.split_first()
                     && let Some(region) = self.clip_of(clip)
                 {
-                    let (fill, stroke) = self.clip_paint_of(clip);
+                    let (_, fill, stroke) = self.clip_paint_of(clip);
+
                     // An image inside its own frame painted straight into the clipping path, without
                     // a clip layer (envelopes cut distorted images into many such pieces).
                     if let ([image], None, None) = (rest, &fill, &stroke)

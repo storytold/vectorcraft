@@ -3357,3 +3357,35 @@ fn opaque_tint_alpha_flattens_after_rgb_conversion() {
         assert_eq!(actual, expected, "alpha {alpha}: tint pixels must flatten like explicit color pixels");
     }
 }
+
+/// Baked frame strokes retain overprint through stroke-to-fill conversion.
+#[test]
+fn review6_baked_frame_preserves_printing() {
+    for overprint in [false, true] {
+        let mut doc = typed();
+        let id = texts(&doc)[1].0.id;
+        let mut ap = Appearance::basic(Paint::None, red(), 3.0);
+        ap.stroke_mut().unwrap().overprint = overprint;
+        ap.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 3}), visible: true });
+        paint_type_path(&mut doc, id, ap);
+        doc.node_mut(id).unwrap().locked = true;
+        let out = write_with(&doc, LegacyAiOptions { outline_text: true, ..LegacyAiOptions::default() });
+        let text = String::from_utf8(out.bytes).unwrap();
+        assert!(text.contains(&format!("\n{} O\n", u8::from(overprint))), "stroke conversion keeps overprint");
+    }
+}
+
+/// Fallback frame artwork preserves the effective lock before the following editable text.
+#[test]
+fn review6_baked_frame_preserves_lock() {
+    for locked in [false, true] {
+        let mut doc = typed();
+        let id = texts(&doc)[1].0.id;
+        let mut ap = Appearance::basic(red(), Paint::None, 0.0);
+        ap.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 3}), visible: true });
+        paint_type_path(&mut doc, id, ap);
+        doc.node_mut(id).unwrap().locked = locked;
+        let back = crate::import(&write(&doc).bytes).unwrap().document;
+        assert_eq!(texts(&back)[1].0.locked, locked);
+    }
+}

@@ -39,6 +39,7 @@ const DRAG_START: f64 = 3.0;
 pub(super) struct Annotator {
     /// The object it paints.
     pub id: NodeId,
+    pub item: Option<usize>,
     pub freeform: Freeform,
     pub scale: f64,
 }
@@ -47,8 +48,9 @@ impl Annotator {
     pub fn of(cx: &ToolContext) -> Option<Self> {
         cx.selection.objects.iter().find_map(|id| {
             let n = super::gradient::paint_node(cx, *id)?;
-            let (freeform, scale) = n.proxy_freeform(!cx.fill_active, cx.appearance_item)?;
-            Some(Self { id: *id, freeform, scale })
+            let item = super::gradient::paint_item(cx);
+            let (freeform, scale) = n.proxy_freeform(!cx.fill_active, item)?;
+            Some(Self { id: *id, item, freeform, scale })
         })
     }
 
@@ -156,6 +158,8 @@ pub(super) struct Gesture {
     /// The object whose gradient it edits and its point count at the press.
     id: NodeId,
     points: usize,
+    item: Option<usize>,
+    frame: bool,
     at: Point,
     began: bool,
     /// A dragged point is out of the object (releasing removes it); `left`: it has been.
@@ -173,11 +177,26 @@ impl Gesture {
 /// `params` aimed at the paint behind the active proxy.
 fn on_proxy(cx: &ToolContext, mut params: Value) -> Value {
     params["stroke"] = json!(!cx.fill_active);
+    if cx.selection.is_type_paths()
+        && let Some(a) = Annotator::of(cx)
+    {
+        params["typePath"] = json!(a.id.0);
+        params["item"] = json!(a.item);
+    }
     params
 }
 
 fn select(i: Option<usize>) -> Action {
     Action::Exec("paint.freeform.selectPoint".into(), json!({ "index": i }))
+}
+
+/// Restore a point on the same frame and row after a preview removes it.
+fn select_gesture(g: &Gesture, index: usize) -> Action {
+    if g.frame {
+        Action::Exec("paint.freeform.selectPoint".into(), json!({"index": index, "typePath": g.id.0, "item": g.item}))
+    } else {
+        select(Some(index))
+    }
 }
 
 /// Is `p` on selected art (where a click adds a point)?
@@ -231,7 +250,12 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, p: Point) -> (Vec<Action>, 
     let mut out = vec![];
     let grab = if let Some(i) = a.point_at(cx, p) {
         if cx.freeform_point != Some(i) {
-            out.push(select(Some(i)));
+            let mut params = json!({"index": i});
+            if cx.selection.is_type_paths() {
+                params["typePath"] = json!(a.id.0);
+                params["item"] = json!(a.item);
+            }
+            out.push(Action::Exec("paint.freeform.selectPoint".into(), params));
         }
         Grab::Point(i)
     } else if let Some(index) = a.ring_at(cx, p) {
@@ -244,7 +268,20 @@ pub(super) fn press(cx: &ToolContext, a: &Annotator, p: Point) -> (Vec<Action>, 
     } else {
         Grab::Clear
     };
-    (out, Gesture { grab, id: a.id, points: a.freeform.points.len(), at: p, began: false, out: false, left: false })
+    (
+        out,
+        Gesture {
+            grab,
+            id: a.id,
+            points: a.freeform.points.len(),
+            item: a.item,
+            frame: cx.selection.is_type_paths(),
+            at: p,
+            began: false,
+            out: false,
+            left: false,
+        },
+    )
 }
 
 pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
@@ -262,7 +299,15 @@ pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
     let (cmd, params) = match g.grab {
         Grab::Point(index) => {
             // Out of the object the point goes (never the last one).
-            g.out = g.points > 1 && super::gradient::paint_node(cx, g.id).is_some_and(|n| !n.contains_fn()(p));
+            g.out = g.points > 1
+                && if cx.selection.is_type_paths() {
+                    super::gradient::paint_node(cx, g.id).is_some_and(|n| {
+                        !n.contains_fn()(p)
+                            && !n.path_data().is_some_and(|path| n.appearance.stroke_hit(&path.to_bezpath(), craft_geom::FillRule::NonZero, p, 0.0))
+                    })
+                } else {
+                    super::gradient::paint_node(cx, g.id).is_some_and(|n| !n.contains_fn()(p))
+                };
             g.left |= g.out;
             if g.out {
                 ("paint.freeform.deletePoint", json!({ "index": index }))
@@ -277,7 +322,12 @@ pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
         // Checked above.
         _ => return out,
     };
-    out.push(Action::Preview(cmd.into(), on_proxy(cx, params)));
+    let mut params = on_proxy(cx, params);
+    if cx.selection.is_type_paths() {
+        params["typePath"] = json!(g.id.0);
+        params["item"] = json!(g.item);
+    }
+    out.push(Action::Preview(cmd.into(), params));
     out
 }
 
@@ -290,7 +340,7 @@ pub(super) fn release(cx: &ToolContext, a: Option<&Annotator>, g: Gesture, lines
             && g.left
             && !g.out
         {
-            out.push(select(Some(i)));
+            out.push(select_gesture(&g, i));
         }
         lines.open &= !g.out;
         return out;
@@ -322,7 +372,7 @@ pub(super) fn release(cx: &ToolContext, a: Option<&Annotator>, g: Gesture, lines
 /// came back inside the object.
 pub(super) fn cancel(g: &Gesture) -> Vec<Action> {
     match g.grab {
-        Grab::Point(i) if g.left => vec![Action::Cancel, select(Some(i))],
+        Grab::Point(i) if g.left => vec![Action::Cancel, select_gesture(g, i)],
         _ => vec![Action::Cancel],
     }
 }
@@ -774,11 +824,51 @@ mod tests {
             let mut t = GradientTool::default();
             t.pointer(&cx, &ev(PointerKind::Down, 120.0, 120.0));
             let outside = t.pointer(&cx, &ev(PointerKind::Drag, 60.0, 60.0));
-            assert!(outside.contains(&Action::Preview("paint.freeform.deletePoint".into(), json!({"index": 0, "stroke": false}))));
+            assert!(outside.contains(&Action::Preview(
+                "paint.freeform.deletePoint".into(),
+                json!({"index": 0, "stroke": false, "typePath": id.0, "item": null})
+            )));
             assert_eq!(t.cursor(&cx, Point::new(60.0, 60.0), Default::default()), Cursor::RemoveStop);
             let inside = t.pointer(&cx, &ev(PointerKind::Drag, 140.0, 140.0));
-            assert!(inside.contains(&Action::Preview("paint.freeform.setPoint".into(), json!({"index": 0, "at": [140.0, 140.0], "stroke": false}))));
-            assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 140.0, 140.0)), vec![Action::Commit, select(Some(0))]);
+            assert!(inside.contains(&Action::Preview(
+                "paint.freeform.setPoint".into(),
+                json!({"index": 0, "at": [140.0, 140.0], "stroke": false, "typePath": id.0, "item": null})
+            )));
+            assert_eq!(
+                t.pointer(&cx, &ev(PointerKind::Up, 140.0, 140.0)),
+                vec![Action::Commit, Action::Exec("paint.freeform.selectPoint".into(), json!({"index": 0, "typePath": id.0, "item": null}))]
+            );
+        }
+    }
+
+    /// Stroke paint keeps dragged frame points, including an open type path, until they leave the stroke.
+    #[test]
+    fn review6_frame_freeform_gesture_targets_owner_and_stroke() {
+        for open in [false, true] {
+            let (mut d, mut selection) = doc(FreeformMode::Points);
+            let id = selection.objects[0];
+            let node = d.node_mut(id).unwrap();
+            let mut frame = node.path_data().unwrap().clone();
+            if open {
+                frame.subpaths[0].closed = false;
+            }
+            let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "", vectorcraft_doc::CharStyle::default());
+            text.kind = vectorcraft_doc::TextKind::OnPath { path: frame, start: 0.0, end: None };
+            let mut ap = (*node.appearance).clone();
+            ap.set_stroke(Paint::solid(Color::BLACK));
+            ap.stroke_mut().unwrap().width = 30.0;
+            text.type_path_paint = Some(Box::new(ap));
+            node.kind = vectorcraft_doc::NodeKind::Text(Box::new(text));
+            selection.set_type_paths([id]);
+            let paint = paint();
+            let cx = cx(&d, &selection, &paint);
+            let a = Annotator::of(&cx).unwrap();
+            let (_, mut g) = press(&cx, &a, Point::new(120.0, 120.0));
+            let actions = drag(&cx, &mut g, Point::new(150.0, 95.0));
+            assert!(!g.out, "painted stroke retains a point outside the fill");
+            assert!(actions.iter().any(|a| matches!(a, Action::Preview(cmd,p) if cmd == "paint.freeform.setPoint" && p["typePath"] == id.0)));
+            drag(&cx, &mut g, Point::new(150.0, 50.0));
+            assert!(g.out);
         }
     }
 

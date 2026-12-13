@@ -12,8 +12,8 @@ use super::{EngineError, Result, Session};
 
 /// The type objects whose type paths a fill or stroke command with params `p` paints: the selected
 /// type paths, when only type paths are selected and `p` names no non-null `ids` or `id`. Empty otherwise,
-/// and then the command paints what it paints without them. An `item` stands for a fill or stroke
-/// of the type path's own ([`item`]).
+/// and then the command paints what it paints without them. Null targets occur in saved steps;
+/// new commands refuse them. An `item` stands for a fill or stroke of the type path's own ([`item`]).
 pub(crate) fn targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let named = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null()));
     let Some(st) = s.active() else { return Ok(vec![]) };
@@ -62,6 +62,18 @@ pub(crate) fn item(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str
         }
     }
     Ok(Some(index))
+}
+
+/// Resolve paint rows independently for aligned edits, preserving literal validation otherwise.
+pub(crate) fn row_items(s: &Session, p: &Value, ids: &[NodeId], fill: bool, cmd: &str) -> Result<std::collections::HashMap<NodeId, Option<usize>>> {
+    if super::switch_or(p, "aligned", false, cmd)?
+        && let Some(index) = p.get("item").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok())
+    {
+        item(s, p, ids.get(..1).unwrap_or(ids), fill, cmd)?;
+        return Ok(rows(s, ids, index, cmd)?.into_iter().map(|(id, index)| (id, Some(index))).collect());
+    }
+    let index = item(s, p, ids, fill, cmd)?;
+    Ok(ids.iter().map(|id| (*id, index)).collect())
 }
 
 /// Match `index` in the first listed type path to the row of the same kind and rank in each

@@ -33,7 +33,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Gradient Vector",
             [],
             None,
-            "{start?: [x,y], end?: [x,y] (document coordinates; both or neither: omitted, the vector stays), aspect?: % (radial, conic and diamond: the extent's height / width across the vector, a negative one mirroring a conic's sweep and an error for the other kinds; default: kept), focal?: [x,y] (document coordinates) | null (radial: the focal point, where the first stop sits, pulled inside the extent ellipse; null centres it; default: it keeps its place in the ellipse; an error on a conic or diamond gradient), typePath?: selected type path object id (only with type paths selected and no non-null ids or id; edits that path alone), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (alias: index; omitted: the Appearance panel's active item when it is of the edited kind), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\", index?: appearance item index (as item)} set the gradient vector, aspect ratio and focal point (solid paints become the default gradient; type objects set it on their runs, in text space). On a path directly in a graph series, the graph also stores the gradient with its placement relative to the path's box when it is on the topmost visible fill or stroke, and every path of the series takes it at the same place on its own box (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its placement), and on its characters their gradient without the placement this command sets, fitted to each label; without item, a Live Paint group's faces take a fill edit and its edges take a stroke edit",
+            "{start?: [x,y], end?: [x,y] (document coordinates; both or neither: omitted, the vector stays), aspect?: % (radial, conic and diamond: the extent's height / width across the vector, a negative one mirroring a conic's sweep and an error for the other kinds; default: kept), focal?: [x,y] (document coordinates) | null (radial: the focal point, where the first stop sits, pulled inside the extent ellipse; null centres it; default: it keeps its place in the ellipse; an error on a conic or diamond gradient), typePath?: selected type path object id (only with type paths selected and no ids or id; edits that path alone), ids?|id?, stroke?: bool (default: the targeted item's kind, else the active proxy), item?: fill/stroke item index|null (alias: index; omitted: the Appearance panel's active item when it is of the edited kind), aligned?: bool (as paint.editGradient), target?: \"object\"|\"contents\", index?: appearance item index (as item)} set the gradient vector, aspect ratio and focal point (solid paints become the default gradient; type objects set it on their runs, in text space). On a path directly in a graph series, the graph also stores the gradient with its placement relative to the path's box when it is on the topmost visible fill or stroke, and every path of the series takes it at the same place on its own box (docs/mcp.md); on a graph label's row, or on a graph's axis line, tick mark or radar ring, the graph stores that object's topmost visible fill and stroke rows for every label or line of its kind (a line's gradient without its placement), and on its characters their gradient without the placement this command sets, fitted to each label; without item, a Live Paint group's faces take a fill edit and its edges take a stroke edit",
             has_doc,
             set_gradient_geom
         ),
@@ -352,7 +352,7 @@ impl Session {
 /// (None: the default paint), whether a part of a symbol instance's art is picked, the proxy in
 /// front, the Appearance panel's active item and the tool the proxy in front shows the default
 /// paint for (the Live Paint Bucket, or the Shape Builder's Fill proxy). Selecting other art,
-/// picking a part of the instance, toggling the proxy, picking another item or choosing such a
+/// picking a part of the instance, switching between frame and character paint, toggling the proxy, picking another item or choosing such a
 /// tool or leaving it leaves no stop selected. The Gradient panel keys its selected midpoint
 /// diamond and its fields' unfinished values by it as well ([`Session::gradient_owner`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -366,6 +366,7 @@ pub struct StopOwner {
     /// The paint row on `source` (`None`: topmost), independently of the panel's raw row.
     source_item: Option<usize>,
     part: bool,
+    type_paths: bool,
     fill: bool,
     item: Option<usize>,
     /// The tool whose color the proxy in front stood for ([`Session::painting_tool`]).
@@ -373,6 +374,11 @@ pub struct StopOwner {
 }
 
 impl StopOwner {
+    /// A named frame's resolved paint, independent of the first selected object's proxy.
+    pub(crate) fn type_path(s: &Session, id: NodeId, item: Option<usize>, fill: bool) -> Self {
+        Self { source: Some(id), source_item: item, type_paths: true, fill, painter: None, ..Self::of(s) }
+    }
+
     pub(crate) fn of(s: &Session) -> Self {
         let st = s.active();
         let source = s.proxy_source(!s.fill_active).map(|(n, item)| (n.id, item));
@@ -382,6 +388,7 @@ impl StopOwner {
             source: source.map(|(id, _)| id),
             source_item: source.and_then(|(_, item)| item),
             part: st.is_some_and(|d| d.selection.symbol_part.is_some()),
+            type_paths: source.is_some() && st.is_some_and(|d| d.selection.is_type_paths()),
             fill: s.fill_active,
             item: s.appearance_item(),
             painter: s.painting_tool(!s.fill_active),
@@ -397,6 +404,8 @@ impl StopOwner {
     pub(crate) fn freeform_point_count(self, s: &Session) -> Option<usize> {
         let st = s.docs.iter().find(|st| Some(st.uid) == self.doc)?;
         let n = st.doc.node(self.source?)?;
+        let frame = self.type_paths.then(|| super::typepath::shape_of(n)).flatten();
+        let n = if self.type_paths { frame.as_ref()? } else { n };
         Some(n.proxy_freeform(!self.fill, self.source_item)?.0.points.len())
     }
 
@@ -1122,7 +1131,7 @@ fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
     Ok(params)
 }
 
-/// Resolve a gradient edit's row, treating null target keys as omitted for selected type paths
+/// Resolve a gradient edit's row, treating saved null target keys as omitted for selected type paths
 /// so the active row also determines the implicit fill or stroke kind.
 pub(super) fn gradient_item_target(s: &Session, p: &Value, cmd: &str) -> Result<ItemTarget> {
     let null_target = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(Value::is_null));
@@ -1241,10 +1250,11 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
     )
     .map_err(|e| bad(C, e))?;
     if !type_paths.is_empty() {
-        let index = super::typepath::item(s, p, &type_paths, !stroke, C)?;
+        let rows = super::typepath::row_items(s, p, &type_paths, !stroke, C)?;
         let shapes: std::collections::BTreeMap<_, _> =
             type_paths.iter().filter_map(|id| Some((*id, super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?))).collect();
         let changed = super::typepath::edit(s, &type_paths, "Gradient", |ap, id, bounds| {
+            let Some(&index) = rows.get(&id) else { return Ok(()) };
             if stroke && !stop_edit {
                 super::paint::restore_unpainted_stroke(ap, index, &new_default);
             }
@@ -1270,6 +1280,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
         if !stop_edit || changed > 0 {
             if let Some(shown) = type_paths.first().and_then(|id| {
+                let index = *rows.get(id)?;
                 let n = super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?;
                 Some(super::paint::proxy_paint(&n, stroke, index))
             }) {
@@ -1281,7 +1292,7 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
                 s.paint.fill = new_default;
             }
         }
-        return Ok(json!({"ids": type_paths.iter().map(|i| i.0).collect::<Vec<_>>()}));
+        return Ok(json!({"ids": type_paths.iter().filter(|id| rows.contains_key(*id)).map(|i| i.0).collect::<Vec<_>>()}));
     }
     let of = super::appearance::reference_of(s, p, item, C)?;
     // Only design art was given or selected: nothing changes, the defaults and the remembered paint included.
@@ -1489,9 +1500,10 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
         type_paths.retain(|target| *target == id);
     }
     if !type_paths.is_empty() {
-        let index = super::typepath::item(s, p, &type_paths, !stroke, C)?;
+        let rows = super::typepath::row_items(s, p, &type_paths, !stroke, C)?;
         let model = super::paint::new_color_model(s, &Value::Null);
-        let changed = super::typepath::edit(s, &type_paths, "Gradient", |ap, _, bounds| {
+        let changed = super::typepath::edit(s, &type_paths, "Gradient", |ap, id, bounds| {
+            let Some(&index) = rows.get(&id) else { return Ok(()) };
             let cur = Paint::Gradient(Box::new(gradient_for_edit(ap.paint_at(index, !stroke).unwrap_or(&Paint::None), model.as_ref())));
             if stroke {
                 super::paint::restore_unpainted_stroke(ap, index, &cur);
@@ -1504,13 +1516,14 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
         if changed > 0
             && let Some(shown) = type_paths.first().and_then(|id| {
+                let index = *rows.get(id)?;
                 let n = super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?;
                 Some(super::paint::proxy_paint(&n, stroke, index))
             })
         {
             s.remember_paint(&shown);
         }
-        return Ok(json!({"ids": type_paths.iter().map(|i| i.0).collect::<Vec<_>>()}));
+        return Ok(json!({"ids": type_paths.iter().filter(|id| rows.contains_key(*id)).map(|i| i.0).collect::<Vec<_>>()}));
     }
     let targets = match item {
         ItemTarget::Top => {

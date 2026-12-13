@@ -433,8 +433,12 @@ pub(super) fn resize_type_area(n: &mut Node, xf: Affine, patterns: bool) -> bool
     }
     let NodeKind::Text(t) = &mut n.kind else { return false };
     let paint = t.type_path_paint.clone();
-    t.transform_type_path_paint(xf, &vectorcraft_doc::Scaling::default());
+    let original = t.kind.clone();
     if crate::cmd::typecmd::reshape_area_with(t, |t| t.transform_area(xf)) {
+        t.type_path_paint = paint.clone();
+        let changed = std::mem::replace(&mut t.kind, original);
+        t.transform_type_path_paint(xf, &vectorcraft_doc::Scaling::default());
+        t.kind = changed;
         if patterns
             && paint.is_some()
             && let Some(mut shape) = super::super::typepath::shape_of(n)

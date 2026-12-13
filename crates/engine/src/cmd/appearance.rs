@@ -253,14 +253,16 @@ impl Session {
         }
     }
 
-    /// Restore a history row and bring its valid paint kind forward.
+    /// Restore a history row and bring its owning object or type path paint kind forward.
     pub(crate) fn restore_appearance_item(&mut self, item: Option<ActiveItem>) {
+        let type_paths = item.as_ref().is_some_and(|row| row.type_paths);
         self.active_appearance_item = item;
         if let Some(index) = self.appearance_item()
-            && let Some(row) = self
-                .active()
-                .and_then(|st| st.selection.subjects().first().and_then(|id| st.doc.node(*id)))
-                .and_then(|n| n.appearance.items.get(index))
+            && let Some(row) =
+                self.active().and_then(|st| st.selection.subjects().first().and_then(|id| st.doc.node(*id))).and_then(|n| match &n.kind {
+                    NodeKind::Text(t) if type_paths => t.type_path_paint.as_deref()?.items.get(index),
+                    _ => n.appearance.items.get(index),
+                })
         {
             self.fill_active = row.is_fill();
         }
@@ -2037,7 +2039,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         s.eyedropper_sample = Some(src);
         return Ok(json!({ "ids": [id.0] }));
     }
-    if !super::typepath::targets(s, p)?.is_empty() {
+    if !defaults_only && !super::typepath::targets(s, p)?.is_empty() {
         return Err(bad(C, "select whole objects or give explicit ids to copy an appearance"));
     }
     let range = if !defaults_only && !reverse && !append && p.get("ids").is_none() {

@@ -1071,27 +1071,36 @@ pub(crate) fn clip_region_path(clip: &Node) -> Option<Node> {
 }
 
 /// Separate a group's or layer's clipping type into its glyph region and painted artwork.
-/// Fills stay behind the clipped members; strokes paint above them outside the clip. Effects
+/// Frame artwork stays behind the glyph clip; character fills stay inside it and strokes paint
+/// above it. Effects
 /// remain live for the caller to evaluate. Source ids are retained until evaluation finishes.
 pub fn separate_type_clip(n: &Node) -> Option<Node> {
     let (first, rest) = n.children()?.split_first()?;
     if !n.clips() || !matches!(first.kind, NodeKind::Text(_)) {
         return None;
     }
-    let clip = clip_region_path(first)?;
     let paint = first.clip_paint();
-    let mut m = n.clone();
-    let members = std::iter::once(Arc::new(clip)).chain(paint.fill.map(Arc::new)).chain(rest.iter().cloned()).collect();
-    let Some(stroke) = paint.stroke else {
-        *m.children_mut()? = members;
+    let Some(clip) = clip_region_path(first) else {
+        let mut m = n.clone();
+        let guides = &rest[Node::guide_run_start(rest)..];
+        *m.children_mut()? = paint.background.map(Arc::new).into_iter().chain(guides.iter().cloned()).collect();
+        m.set_clips(false);
         return Some(m);
     };
+    let mut m = n.clone();
+    let members = std::iter::once(Arc::new(clip)).chain(paint.fill.map(Arc::new)).chain(rest.iter().cloned()).collect();
+    let stroke = paint.stroke;
+    if stroke.is_none() && paint.background.is_none() {
+        *m.children_mut()? = members;
+        return Some(m);
+    }
     let mut members = members;
     let guides = members.split_off(Node::guide_run_start(&members));
     let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
     knockout_inside(&mut m, &mut inner);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
-        *children = [Arc::new(inner), Arc::new(stroke)].into_iter().chain(guides).collect();
+        *children =
+            paint.background.map(Arc::new).into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke.map(Arc::new)).chain(guides).collect();
         *clip = false;
     }
     Some(m)
@@ -1108,19 +1117,18 @@ pub(crate) fn knockout_inside(m: &mut Node, inner: &mut Node) {
     }
 }
 
-/// The clip group in `n` when `n` is a group or layer that [`paint_type_clip`] made of a clip
-/// group and its clipping type's strokes: a group that does not clip whose first member is a clip
-/// group with `n`'s id and whose second member has the id of that clip group's clipping path. The
-/// clip group's region is what `n` stands for, as the clip group it was made from: the strokes
-/// paint outside it and add nothing to its outline ([`crate::member_shapes`]) or its bounds
-/// ([`clip_bounds`]).
+/// The inner glyph clip in a wrapper made by [`paint_type_clip`]: it keeps the container's id,
+/// while background frame artwork and character strokes keep the clipping text's id outside it.
+/// The inner region determines clipping geometry; the surrounding paint does not enlarge it.
 pub(crate) fn painted_clip_inner(n: &Node) -> Option<&Node> {
     if n.clips() || !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
     }
-    let [inner, stroke, ..] = n.children()?.as_slice() else { return None };
-    let clip = inner.children()?.first()?;
-    (inner.clips() && inner.id == n.id && stroke.id == clip.id && !stroke.clips()).then_some(&**inner)
+    let children = n.children()?;
+    children.iter().find_map(|inner| {
+        let clip = inner.children()?.first()?;
+        (inner.clips() && inner.id == n.id && children.iter().any(|part| part.id == clip.id && !part.clips())).then_some(&**inner)
+    })
 }
 
 /// The geometric bounds of `n` ([`Node::geometric_bounds`]) with each group or layer in it that
@@ -1182,7 +1190,8 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
 /// art inside the clip, and its strokes as art paint over it, outside the clip. Each part is the
 /// type's art with only those fills or strokes, their own geometry effects applied. With strokes,
 /// `n` becomes a group (keeping its id, name, visibility and transparency) that holds a clip group
-/// of the clipping path, the fills and the other members, with `n`'s id, then the strokes; a
+/// of the clipping path, the character fills and the other members, with `n`'s id, then the strokes.
+/// Frame artwork paints before that clip group; a
 /// clipping layer keeps its ruler guides last. [`knockout_inside`] sets the Knockout Group of both,
 /// and [`painted_clip_inner`] finds that clip group. The other members stay as they are. Hidden
 /// type paints nothing.
@@ -1192,10 +1201,18 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
         return;
     }
     let paint = first.clip_paint();
-    if paint.fill.is_none() && paint.stroke.is_none() {
+    if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
         return;
     }
-    let Some(clip) = clip_region_path(first) else { return };
+    let background = paint.background.map(|p| Arc::new(own_effects_art(doc, &p).unwrap_or(p)));
+    let Some(clip) = clip_region_path(first) else {
+        if let Some(children) = n.children_mut() {
+            let guides = children.split_off(Node::guide_run_start(children));
+            *children = background.into_iter().chain(guides).collect();
+        }
+        n.set_clips(false);
+        return;
+    };
     let art = |part: Option<Node>| part.and_then(|p| as_art(doc, &p, None)).map(Arc::new);
     let (fill, stroke) = (art(paint.fill), art(paint.stroke));
     let id = n.id;
@@ -1205,12 +1222,14 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     if let Some(fill) = fill {
         ch.insert(1, fill);
     }
-    let Some(stroke) = stroke else { return };
+    if background.is_none() && stroke.is_none() {
+        return;
+    }
     let guides = ch.split_off(Node::guide_run_start(ch));
     let mut inner = Node::new(id, NodeKind::Group { children: std::mem::take(ch), clip: true });
     knockout_inside(n, &mut inner);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut n.kind {
-        *children = [Arc::new(inner), stroke].into_iter().chain(guides).collect();
+        *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
         *clip = false;
     }
 }

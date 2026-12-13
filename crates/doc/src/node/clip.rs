@@ -120,7 +120,8 @@ impl Node {
     /// What this object paints as the clipping path of a clip group, shared by the renderer and
     /// the SVG and PDF writers: its fills, painted behind the clipped art, and its strokes, painted
     /// over it (unclipped). Each part is this object keeping only those appearance items (type:
-    /// also only its characters' fills or strokes); `None` where it paints nothing, as right after
+    /// also only its characters' fills or strokes). A type path is returned separately as background
+    /// artwork, outside the glyph clip. `None` where it paints nothing, as right after
     /// Make Clipping Mask. Only paths, compound paths and type paint as clipping paths, and so does
     /// a group of the pieces a clipping path's fills and strokes draw ([`crate::NodeExtras::clip_pieces`]),
     /// even after effects around it split or copy those pieces into groups: each part is then that
@@ -138,7 +139,7 @@ impl Node {
                 n.extras_mut().clip_pieces = false;
                 paints.then_some(n)
             };
-            return ClipPaint { fill: part(true), stroke: part(false) };
+            return ClipPaint { background: None, fill: part(true), stroke: part(false) };
         }
         let runs = match &self.kind {
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => None,
@@ -159,6 +160,7 @@ impl Node {
                     }
                 }
                 if let NodeKind::Text(t) = &mut n.kind {
+                    t.type_path_paint = None;
                     for r in &mut t.runs {
                         *(if fill { &mut r.style.stroke } else { &mut r.style.fill }) = vectorcraft_color::Paint::None;
                     }
@@ -166,7 +168,18 @@ impl Node {
                 n
             })
         };
-        ClipPaint { fill: part(true), stroke: part(false) }
+        let background =
+            self.type_path_shape().filter(|frame| self.visible && frame.appearance.items.iter().any(|i| item(i.is_fill(), i))).map(|mut frame| {
+                frame.visible = self.visible;
+                frame.opacity = self.opacity;
+                frame.blend = self.blend;
+                frame.isolate = self.isolate;
+                frame.locked = self.locked;
+                frame.extras_mut().mask = self.extras().mask.clone();
+                frame.appearance.effects.extend(self.appearance.effects.iter().cloned());
+                frame
+            });
+        ClipPaint { background, fill: part(true), stroke: part(false) }
     }
 }
 
@@ -197,6 +210,8 @@ fn pieces_of(n: &Node, fill: bool, paints_item: &dyn Fn(&crate::appearance::Appe
 /// What a clipping path paints ([`Node::clip_paint`]).
 #[derive(Clone, Debug, Default)]
 pub struct ClipPaint {
+    /// A text frame or type path, painted once behind the glyph clip without clipping to it.
+    pub background: Option<Node>,
     /// The clipping path with only its fills: painted behind the clipped art (inside the clip).
     pub fill: Option<Node>,
     /// The clipping path with only its strokes: painted over the clipped art, not clipped.

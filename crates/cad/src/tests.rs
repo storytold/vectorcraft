@@ -1938,3 +1938,37 @@ fn dxf_artboards_bake_perf() {
         );
     }
 }
+
+/// A clipping frame exports like separate frame artwork followed by the glyph clip.
+#[test]
+fn review10_clip_frame_background_matches_separate_art() {
+    for content in ["", "H"] {
+        let d = doc_with(|d| {
+            let mut t = TextObject::point(Point::ZERO, content, CharStyle::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 90.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::rgb8(0, 0, 255)), 2.0)));
+            let clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+            group.set_clips(true);
+            vec![group]
+        });
+        let mut expected = d.clone();
+        let group_id = expected.layers[0].children().unwrap()[0].id;
+        let mut group = expected.node(group_id).unwrap().clone();
+        let mut clip = (**group.children().unwrap().first().unwrap()).clone();
+        let mut frame = clip.type_path_shape().unwrap();
+        frame.id = expected.alloc_id();
+        group.id = expected.alloc_id();
+        let NodeKind::Text(t) = &mut clip.kind else { panic!("expected text") };
+        t.type_path_paint = None;
+        *group.children_mut().unwrap() = vec![Arc::new(clip)];
+        *expected.node_mut(group_id).unwrap() = Node::group(group_id, vec![Arc::new(frame), Arc::new(group)]);
+        for preserve in [Preserve::Appearance, Preserve::Editability] {
+            let o = DxfOptions { preserve, ..opts(&d) };
+            let out = export(&d, &o).unwrap();
+            let reference = export(&expected, &o).unwrap();
+            assert!(!entities(&reference).is_empty(), "frame artwork must export with empty text");
+            assert_eq!(entities(&out), entities(&reference), "{content:?}, {preserve:?}");
+        }
+    }
+}

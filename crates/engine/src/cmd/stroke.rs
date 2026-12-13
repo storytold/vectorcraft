@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             [],
             None,
-            "{arrowScale?: [start %, end %], swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (selected type paths without non-null ids or id edit their own stroke rows, as stroke.set; with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, a null ids or id counting as none; without item, a group's or layer's own stroke takes them when it has one and `target` is not \"contents\", as stroke.set, except with brush, which goes to the objects in it; a Live Paint group's edges take them and its faces are left alone)",
+            "{arrowScale?: [start %, end %], swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (selected type paths without ids or id edit their own stroke rows, as stroke.set; with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, saved steps counting a null ids or id as none; without item, a group's or layer's own stroke takes them when it has one and `target` is not \"contents\", as stroke.set, except with brush, which goes to the objects in it; a Live Paint group's edges take them and its faces are left alone)",
             has_doc,
             stroke_advanced
         ),
@@ -375,8 +375,9 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
         // As on a path without a stroke: options alone make none, a weight, an arrowhead or a
         // profile gives it a black one (#6739).
         let visible = change.weight.is_some() || sa.is_some() || ea.is_some() || profile.is_some();
-        let index = super::typepath::item(s, p, &type_paths, false, C)?;
-        super::typepath::edit(s, &type_paths, "Stroke", |ap, _, _| {
+        let rows = super::typepath::row_items(s, p, &type_paths, false, C)?;
+        super::typepath::edit(s, &type_paths, "Stroke", |ap, id, _| {
+            let Some(&index) = rows.get(&id) else { return Ok(()) };
             if ap.stroke().is_none() {
                 ap.set_stroke(if visible { Paint::solid(Color::BLACK) } else { Paint::None });
             }
@@ -388,7 +389,7 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(w) = change.weight {
             s.paint.stroke_width = w;
         }
-        return Ok(json!({"objects": type_paths.len()}));
+        return Ok(json!({"objects": rows.len()}));
     }
     let of = super::appearance::reference_of(s, p, item, C)?;
     // The objects counted: with a design's art, those with a row equal to the art's. A graph line keeps the weight
@@ -875,8 +876,9 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     if !type_paths.is_empty() {
-        let index = super::typepath::item(s, p, &type_paths, false, C)?;
-        super::typepath::edit(s, &type_paths, "Stroke", |ap, _, _| {
+        let rows = super::typepath::row_items(s, p, &type_paths, false, C)?;
+        super::typepath::edit(s, &type_paths, "Stroke", |ap, id, _| {
+            let Some(&index) = rows.get(&id) else { return Ok(()) };
             let Some(st) = ap.stroke_at_mut(index) else { return Ok(()) };
             arrows_and_profile(st);
             if let Some(b) = &brush {

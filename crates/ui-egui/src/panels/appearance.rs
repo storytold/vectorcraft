@@ -682,15 +682,16 @@ enum RowAct {
     Eye(bool),
 }
 
+/// Whether the selection edits frame paint independently of characters.
+fn type_paths_selected(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| st.selection.is_type_paths())
+}
+
 /// The context menu of row `key` of `n`, hanging from the list, which picked the row unless it was picked already:
 /// Clear Appearance and Reduce to Basic Appearance on the object row; Duplicate, Delete and Hide or Show on a
 /// fill/stroke row, and Edit Effect…, Duplicate, Delete and Hide or Show on an effect row, Duplicate and Delete for
 /// every picked row of its kind. Duplicate and Delete are disabled when the selection does not support
 /// stack edits. Type paths also disable object actions and effect controls. The other rows have none.
-fn type_paths_selected(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| st.selection.is_type_paths())
-}
-
 fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &Node, key: RowKey) {
     let sel = current_sel(app, Some(n));
     let can_edit = can_edit_stack(app);

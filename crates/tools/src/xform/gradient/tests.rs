@@ -563,3 +563,42 @@ fn type_path_review_freeform_annotator_reads_the_selected_frame() {
     selection.clear();
     assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_none());
 }
+
+/// Annotators share the engine fallback when a selected frame lacks the active stroke index.
+#[test]
+fn review6_frame_annotator_resolves_selection_wide_rows() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, StrokeLayer, TextKind, TextObject};
+    let (mut d, a) = doc_with_rect();
+    let b = d.alloc_id();
+    let make = |id, lower: bool| {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+        let grad = |angle| {
+            let mut g = GradientPaint::new(Gradient::default());
+            g.angle = angle;
+            AppearanceItem::Stroke(StrokeLayer::new(Paint::Gradient(Box::new(g)), 3.0))
+        };
+        let mut ap = Appearance::default();
+        if lower {
+            ap.items.push(grad(15.0));
+        }
+        ap.items.push(grad(70.0));
+        t.type_path_paint = Some(Box::new(ap));
+        Node::new(id, NodeKind::Text(Box::new(t)))
+    };
+    *d.node_mut(a).unwrap() = make(a, true);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, make(b, false)).unwrap();
+    let mut selection = Selection::default();
+    selection.set_type_paths([a, b]);
+    let paint = paint();
+    let mut context = cx(&d, &selection, &paint);
+    context.fill_active = false;
+    context.appearance_item = Some(1);
+    // Row 1 is absent on B, so both tool and command use the top stroke.
+    assert_eq!(super::paint_item(&context), None);
+    context.appearance_item = Some(0);
+    assert_eq!(super::paint_item(&context), Some(0));
+    context.appearance_item = Some(99);
+    assert_eq!(super::paint_item(&context), None);
+}
