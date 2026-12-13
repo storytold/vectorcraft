@@ -160,10 +160,14 @@ and `document.exportFont`. The object accepts `ascent` from 0 to 16,000,
 and optional `capHeight` and `xHeight` from 1 to 16,000. Set `ascent`,
 `descent`, `capHeight`, or `xHeight` to null to clear the override.
 The resolved ascender minus descender must be greater than zero.
+Binary fonts give regular and nonbreaking spaces the same advance.
 Line gap defaults to zero. TTF, OTF, WOFF, WOFF2, and UFOZ store line gap.
 UFOZ omits a Windows ascent or descent value above 65,535 font units.
 Create Font shows the omission, and `document.exportFont` returns it in
 `warnings`.
+Shorten the sample or reduce spacing if fitting a PNG proof line would
+leave every glyph smaller than four pixels in both dimensions.
+When the sample is empty, the proof shortens the automatically selected text to fit and returns a warning if it omitted characters.
 SVG stores ascender, descender, cap height, x-height, and space advance.
 Set line gap to zero before exporting SVG.
 

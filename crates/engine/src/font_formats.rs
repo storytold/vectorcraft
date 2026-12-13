@@ -443,6 +443,9 @@ mod tests {
             assert_eq!(face.capital_height(), Some(720));
             assert_eq!(face.x_height(), Some(490));
             assert_eq!(face.glyph_index(' ').and_then(|id| face.glyph_hor_advance(id)), Some(420));
+            assert_eq!(face.glyph_index('\u{a0}'), face.glyph_index(' '));
+            let os2 = face.raw_face().table(ttf_parser::Tag::from_bytes(b"OS/2")).ok_or("Missing OS/2 table.")?;
+            assert_eq!(os2.get(66..68), Some(&[0, 0xa0][..]));
         }
         assert!(export(&letters, "Metrics", "", "svg").is_err());
         let ufo = export(&letters, "Metrics", "", "ufoz")?;

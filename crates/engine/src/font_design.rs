@@ -334,7 +334,8 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     }
     let count = metrics.len() as u16;
     let (glyf, loca, format) = builder.build();
-    let cmap = Cmap::from_mappings(ids.iter().map(|(&c, &id)| (c, GlyphId::new(id.into())))).map_err(|e| format!("{e:?}"))?;
+    let mapped = ids.iter().map(|(&c, &id)| (c, GlyphId::new(id.into()))).chain([('\u{a0}', GlyphId::new(1))]);
+    let cmap = Cmap::from_mappings(mapped).map_err(|e| format!("{e:?}"))?;
     for record in &cmap.encoding_records {
         if let write_fonts::tables::cmap::CmapSubtable::Format4(table) = &*record.subtable
             && 16 + 8 * table.end_code.len() + 2 * table.glyph_id_array.len() > usize::from(u16::MAX)
@@ -378,7 +379,8 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         ..Default::default()
     };
     let avg = metrics.iter().map(|m| u32::from(m.advance)).sum::<u32>() / u32::from(count);
-    let ranges = unicode_ranges(ids.keys().copied());
+    let ranges = unicode_ranges(ids.keys().copied().chain(['\u{a0}']));
+    let code_pages = windows_code_pages(&ids);
     let kern_context = if pairs.trim().is_empty() { 1 } else { 2 };
     let typographic = authored.has_typographic_override();
     let extended = typographic || authored.cap_height.is_some() || authored.x_height.is_some();
@@ -393,14 +395,14 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         ach_vend_id: Tag::new(b"NONE"),
         fs_selection: selection,
         us_first_char_index: 32,
-        us_last_char_index: ids.keys().next_back().map_or(32, |&c| (c as u32).min(65535) as u16),
+        us_last_char_index: ids.keys().next_back().map_or(0xa0, |&c| (c as u32).clamp(0xa0, 0xffff) as u16),
         s_typo_ascender: ascent,
         s_typo_descender: descent,
         s_typo_line_gap: authored.line_gap,
         us_win_ascent: bounds.y_max.max(ascent) as u16,
         us_win_descent: bounds.y_min.min(descent).unsigned_abs(),
-        ul_code_page_range_1: extended.then_some(0),
-        ul_code_page_range_2: extended.then_some(0),
+        ul_code_page_range_1: (extended || code_pages != 0).then_some(code_pages),
+        ul_code_page_range_2: (extended || code_pages != 0).then_some(0),
         sx_height: extended.then_some(authored.x_height.unwrap_or(0)),
         s_cap_height: extended.then_some(authored.cap_height.unwrap_or(0)),
         us_default_char: extended.then_some(0),
@@ -503,6 +505,33 @@ fn woff2(ttf: &[u8]) -> Result<Vec<u8>, String> {
     let total = u32::try_from(out.len()).map_err(|_| invalid)?;
     out[8..12].copy_from_slice(&total.to_be_bytes());
     Ok(out)
+}
+
+fn windows_code_pages(ids: &BTreeMap<char, u16>) -> u32 {
+    use encoding_rs::{
+        WINDOWS_874, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257, WINDOWS_1258,
+    };
+    [
+        (0, WINDOWS_1252),
+        (1, WINDOWS_1250),
+        (2, WINDOWS_1251),
+        (3, WINDOWS_1253),
+        (4, WINDOWS_1254),
+        (5, WINDOWS_1255),
+        (6, WINDOWS_1256),
+        (7, WINDOWS_1257),
+        (8, WINDOWS_1258),
+        (16, WINDOWS_874),
+    ]
+    .into_iter()
+    .filter(|&(_, encoding)| {
+        (0x20_u8..=u8::MAX).all(|byte| {
+            encoding
+                .decode_without_bom_handling_and_without_replacement(&[byte])
+                .is_none_or(|decoded| decoded.chars().all(|ch| ch.is_control() || matches!(ch, ' ' | '\u{a0}') || ids.contains_key(&ch)))
+        })
+    })
+    .fold(0, |bits, (bit, _)| bits | (1 << bit))
 }
 
 fn unicode_ranges(chars: impl Iterator<Item = char>) -> [u32; 4] {
@@ -693,6 +722,19 @@ fn unicode_ranges(chars: impl Iterator<Item = char>) -> [u32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_code_page_requires_printable_repertoire() {
+        let mut ids: BTreeMap<_, _> = ('!'..='~')
+            .chain('\u{a1}'..='\u{ff}')
+            .chain("€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ".chars())
+            .enumerate()
+            .map(|(i, ch)| (ch, i as u16 + 2))
+            .collect();
+        assert_eq!(windows_code_pages(&ids) & 0b101, 0b001);
+        ids.remove(&'€');
+        assert_eq!(windows_code_pages(&ids) & 1, 0);
+    }
     use craft_geom::Shape;
     #[test]
     fn web_font_preserves_the_true_type_table_stream() -> Result<(), String> {

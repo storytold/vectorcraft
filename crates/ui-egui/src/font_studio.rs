@@ -36,7 +36,7 @@ pub(crate) struct Studio {
     #[serde(skip)]
     error: String,
     #[serde(skip)]
-    preview: Option<std::sync::Arc<egui::ColorImage>>,
+    preview: Option<(std::sync::Arc<egui::ColorImage>, String)>,
     #[serde(skip)]
     mapped: String,
 }
@@ -45,9 +45,13 @@ fn default_margin() -> u16 {
     50
 }
 
-fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<egui::ColorImage, String> {
-    let image = vectorcraft_engine::font_export::proof(bytes, sample, letters, features)?;
-    Ok(egui::ColorImage::from_rgba_premultiplied([image.width() as usize, image.height() as usize], image.data()))
+fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<(egui::ColorImage, String), String> {
+    let (image, sample) = if sample.is_empty() {
+        vectorcraft_engine::font_export::default_proof(bytes, letters, features)?
+    } else {
+        (vectorcraft_engine::font_export::proof(bytes, sample, letters, features)?, sample.chars().take(80).collect())
+    };
+    Ok((egui::ColorImage::from_rgba_premultiplied([image.width() as usize, image.height() as usize], image.data()), sample))
 }
 
 impl Studio {
@@ -91,7 +95,8 @@ impl Studio {
         self.mapped = letters.keys().take(80).collect();
         if ext.is_empty() {
             let bytes = export(&letters, &self.family, &self.pairs, "ttf")?;
-            self.preview = Some(proof(&bytes, if self.sample.is_empty() { &self.mapped } else { &self.sample }, &letters, &self.features)?.into());
+            let (image, sample) = proof(&bytes, &self.sample, &letters, &self.features)?;
+            self.preview = Some((image.into(), sample));
             return Ok(());
         }
         letters.check_format(ext)?;
@@ -271,11 +276,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if !s.mapped.is_empty() {
             ui.label(&s.mapped);
         }
-        if let Some(image) = &s.preview {
+        if let Some((image, sample)) = &s.preview {
             ui.label(tr("The preview fits up to 80 characters within the image."));
+            if s.sample.is_empty() && sample.chars().count() < s.mapped.chars().count() {
+                ui.label(tr(vectorcraft_engine::font_export::PROOF_DEFAULT_SHORTENED));
+            }
             let texture = ctx.load_texture_cached("font-proof", egui::Id::unique("font-proof"), image.clone(), egui::TextureOptions::LINEAR);
-            let sample = if s.sample.is_empty() { &s.mapped } else { &s.sample };
-            let alt = format!("{} {}", tr("Font preview"), sample.chars().take(80).collect::<String>());
+            let alt = format!("{} {}", tr("Font preview"), sample);
             ui.add(egui::Image::new((texture.id(), egui::vec2(420., 90.))).alt_text(alt));
         }
         if let Some((added, missing, full)) = &s.suggestion {
@@ -350,7 +357,7 @@ mod tests {
         assert_eq!(*width, 600);
         assert_eq!(p.bounding_box(), Rect::new(40., -40., 520., 700.));
         let bytes = export(&letters, "Demo", "", "ttf")?;
-        assert!(proof(&bytes, "A", &letters, &Features::default())?.pixels.contains(&egui::Color32::BLACK));
+        assert!(proof(&bytes, "A", &letters, &Features::default())?.0.pixels.contains(&egui::Color32::BLACK));
         assert!(collect(&doc, "AB", 800).is_err());
         doc.artboards.push(doc.artboards[0].clone());
         assert!(collect(&doc, "", 800).is_err());

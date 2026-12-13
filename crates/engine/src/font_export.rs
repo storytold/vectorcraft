@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::Document;
 
 pub const KEY: &str = "vectorcraftFontDesign";
+const PROOF_SAMPLE_TOO_WIDE: &str = "Shorten the sample or reduce spacing to fit the proof image.";
+pub const PROOF_DEFAULT_SHORTENED: &str = "The proof uses fewer mapped characters to fit the image.";
 
 pub fn validate(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
     crate::font_design::validate_settings(letters, family, pairs)
@@ -39,6 +41,7 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
     image.fill(tiny_skia::Color::WHITE);
     let mut x = 0.;
     let mut horizontal = None::<(f32, f32)>;
+    let mut ink_size = 0_f32;
     let mut positions = Vec::new();
     let bounds = face.global_bounding_box();
     let mut top = f32::from(bounds.y_max.max(face.ascender()));
@@ -90,6 +93,7 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
                         let (left, right) = (origin + f32::from(b.x_min), origin + f32::from(b.x_max));
                         let (min, max) = horizontal.unwrap_or((left, right));
                         horizontal = Some((min.min(left), max.max(right)));
+                        ink_size = ink_size.max(f32::from(b.y_max) - f32::from(b.y_min)).max(right - left);
                         top = top.max(offset + f32::from(b.y_max));
                         bottom = bottom.min(offset + f32::from(b.y_min));
                     }
@@ -107,7 +111,11 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
         }
     }
     let (left, right) = horizontal.unwrap_or_default();
-    let scale = (140. / (top - bottom)).min(816. / (right - left).max(1.));
+    let normal_scale = 140. / (top - bottom);
+    let scale = normal_scale.min(816. / (right - left).max(1.));
+    if scale < normal_scale && ink_size > 0. && scale * ink_size < 4. {
+        return Err(PROOF_SAMPLE_TOO_WIDE.into());
+    }
     for (id, position, offset, [r, g, b]) in positions {
         let x = 12. + (position - left) * scale;
         let baseline = 20. + (top - offset) * scale;
@@ -120,6 +128,21 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
         }
     }
     Ok(image)
+}
+
+pub fn default_proof(bytes: &[u8], letters: &Letters, features: &Features) -> Result<(tiny_skia::Pixmap, String), String> {
+    let mut text: String = letters.keys().take(80).collect();
+    loop {
+        let result = proof(bytes, &text, letters, features);
+        match &result {
+            Err(error) if error == PROOF_SAMPLE_TOO_WIDE => {
+                let half = text.chars().count() / 2;
+                let Some((end, _)) = text.char_indices().nth(half).filter(|(end, _)| *end > 0) else { return result.map(|image| (image, text)) };
+                text.truncate(end);
+            }
+            _ => return result.map(|image| (image, text)),
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
@@ -275,10 +298,15 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     features.apply(&mut letters).map_err(|e| bad(cmd, e))?;
     let (bytes, warnings) = if format == "png" {
         let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
-        let default: String = letters.keys().take(80).collect();
-        let sample = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default);
-        let png = proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?.encode_png().map_err(|e| bad(cmd, e.to_string()))?;
-        (png, Vec::new())
+        let (image, warnings) = if let Some(sample) = text("sample")?.filter(|s| !s.is_empty()) {
+            (proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?, Vec::new())
+        } else {
+            let (image, sample) = default_proof(&ttf, &letters, &features).map_err(|e| bad(cmd, e))?;
+            let warnings = if sample.chars().count() < letters.len().min(80) { vec![PROOF_DEFAULT_SHORTENED] } else { Vec::new() };
+            (image, warnings)
+        };
+        let png = image.encode_png().map_err(|e| bad(cmd, e.to_string()))?;
+        (png, warnings)
     } else {
         if p.get("sample").is_some() {
             return Err(bad(cmd, "Only PNG proofs accept sample text."));
@@ -477,6 +505,14 @@ mod tests {
         assert!(rows.any(|row| row[760..].iter().any(|pixel| pixel.red() < 128)));
         let image = proof(&bytes, &format!("{}A", " ".repeat(79)), &letters, &features)?;
         assert!(image.pixels().iter().filter(|pixel| pixel.red() < 128).count() > 300);
+        assert!(proof(&bytes, &format!("A{}A", " ".repeat(78)), &letters, &features).is_err());
+        let glyphs: [_; 16] = std::array::from_fn(|index| (char::from(b'A' + index as u8), (letters[&'A'].0.clone(), 16000)));
+        let letters = Letters::from(glyphs);
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        assert!(proof(&bytes, "ABCDEFGHIJKLMNOP", &letters, &features).is_err());
+        let (image, sample) = default_proof(&bytes, &letters, &features)?;
+        assert!(!sample.is_empty() && sample.len() < 16);
+        assert!(image.pixels().iter().any(|pixel| pixel.red() < 128));
         Ok(())
     }
 
