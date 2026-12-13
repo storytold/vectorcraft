@@ -639,11 +639,8 @@ fn params(catalog: &Catalog, fields: &DialogFields) -> Value {
     if let Some(tool) = tool {
         p.insert("tool".into(), json!(tool));
     }
-    let whole = |k: &str| {
-        fields
-            .number(k)
-            .map(|n| if matches!(k, "toolCondition" | "toolAcceleration") && n.fract() != 0.0 { json!(n) } else { json!(n.round() as i64) })
-    };
+    // Send fractions as entered so the cut command can report that the setting needs a whole number.
+    let whole = |k: &str| fields.number(k).map(|n| if n.fract() == 0.0 { json!(n as i64) } else { json!(n) });
     let shown = [
         ("toolCondition", language.condition && machine.conditions.is_some()),
         ("toolSpeed", language.speed && machine.speed.is_some()),
