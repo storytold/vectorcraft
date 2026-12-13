@@ -356,7 +356,7 @@ fn expanding_a_brushed_compound_shape_follows_its_area() {
         .collect();
     let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let NodeKind::Path { path, .. } = &mut d.node_mut(a).unwrap().kind else { panic!("a rectangle") };
-    *path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)).into();
+    *path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
     let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
     let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
     assert!(e.contains("too complex to expand"), "{e}");
