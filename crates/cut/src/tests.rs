@@ -1615,3 +1615,29 @@ fn camm_requests_the_roland_mark_search_before_cutting() {
         assert!(planned.warnings.iter().any(|warning| warning == ROLAND_MARKS_UNVERIFIED));
     }
 }
+
+#[test]
+fn circle_marks_round_trip_and_refuse_invalid_layouts() {
+    for system in [MarkSystem::RolandThree, MarkSystem::RolandFour] {
+        let marks = Marks::on_page(system, 210.0, 297.0, 10.0).unwrap();
+        let mut shapes = marks.marks();
+        shapes.rotate_left(1);
+        assert_eq!(Marks::from_marks(&shapes).unwrap(), marks);
+        assert!(Marks::from_marks(&shapes[..2]).is_err());
+        let mut mixed = shapes.clone();
+        mixed[0] = marks::Mark::Square([10.0, 10.0, 15.0, 15.0]);
+        assert!(Marks::from_marks(&mixed).is_err());
+        for displacement in [1.0, f64::NAN, f64::INFINITY] {
+            let mut changed = shapes.clone();
+            let marks::Mark::Circle((x, y)) = &mut changed[0] else { panic!("circle expected") };
+            if displacement.is_finite() {
+                // Moving the bottom-right circle horizontally can define a valid three-circle width.
+                // Move it vertically to break its alignment with the bottom-left circle instead.
+                *y += displacement;
+            } else {
+                *x += displacement;
+            }
+            assert!(Marks::from_marks(&changed).is_err());
+        }
+    }
+}

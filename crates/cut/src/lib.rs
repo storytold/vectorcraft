@@ -529,7 +529,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
             }
         }
     }
-    // A print-and-cut job's toolpaths are measured from the first mark; the document sees them
+    // A print-and-cut job's toolpaths are measured from the marks' origin; the document sees them
     // where they lie on the page.
     let to_document = match marks {
         None => placed.to_document,

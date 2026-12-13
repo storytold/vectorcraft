@@ -197,7 +197,7 @@ impl Marks {
     }
 
     /// [`Marks::from_marks`] for marks printed with the strokes `strokes_mm`, one width for each
-    /// mark in `marks` (a square's is not read): the printed extent takes in those strokes rather
+    /// mark in `marks` (only corner strokes are read): the printed extent takes in those strokes rather
     /// than [`STROKE_MM`]. The registration is still measured from the marks' centerlines.
     pub fn from_stroked_marks(marks: &[Mark], strokes_mm: &[f64]) -> Result<Self, Error> {
         if strokes_mm.len() != marks.len() || !strokes_mm.iter().all(|w| w.is_finite() && *w >= 0.0) {
