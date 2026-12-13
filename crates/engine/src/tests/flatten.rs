@@ -1224,3 +1224,56 @@ fn flattened_gradients_keep_overprint_only_for_unchanged_source_samples() {
         }
     }
 }
+
+#[test]
+fn flattened_clipping_paint_keeps_the_rendered_gradient_colors() {
+    let _settings = settings_lock();
+    for layer in [false, true] {
+        for paint in ["none", "fill", "stroke", "both"] {
+            for hidden in [false, true] {
+                let mut s = session();
+                let g = rect(&mut s, 20.0, 20.0, 160.0, 160.0, "#000000");
+                red_to_blue(&mut s, g, "linear");
+                run(&mut s, "transparency.set", json!({"ids": [g], "opacity": 50}));
+                let clip = rect(&mut s, 40.0, 40.0, 120.0, 120.0, "#000000");
+                let group = run(&mut s, "object.clippingMask.make", json!({"ids": [g, clip]}))["id"].as_u64().unwrap();
+                if paint == "fill" || paint == "both" {
+                    run(&mut s, "paint.setFill", json!({"ids": [clip], "color": "#00ff00"}));
+                }
+                if paint == "stroke" || paint == "both" {
+                    run(&mut s, "paint.setStroke", json!({"ids": [clip], "color": "#00ff00"}));
+                    run(&mut s, "stroke.set", json!({"ids": [clip], "weight": 16}));
+                }
+                let inner = group;
+                let group = if hidden {
+                    let outer = rect(&mut s, 0.0, 0.0, 10.0, 10.0, "#000000");
+                    run(&mut s, "object.clippingMask.make", json!({"ids": [group, outer]}))["id"].as_u64().unwrap()
+                } else {
+                    group
+                };
+                if layer {
+                    let mut kind = s.doc().unwrap().doc.layers[0].kind.clone();
+                    let NodeKind::Layer { children, clip: clips, .. } = &mut kind else { panic!("layer") };
+                    let mut child = node(&s, inner);
+                    *children = child.children().unwrap().to_vec();
+                    *clips = true;
+                    child.kind = kind;
+                    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                    child.id = d.alloc_id();
+                    d.node_mut(NodeId(inner)).unwrap().kind = NodeKind::Group { children: vec![std::sync::Arc::new(child)], clip: false };
+                }
+                let before = picture(&s);
+                let (ids, _, rasterized) = flatten(&mut s, json!({"ids": [group], "preset": "high"}));
+                assert!(changed(&before, &picture(&s)) < 0.005, "layer {layer}, {paint}, hidden {hidden}: clipping paint changed");
+                if hidden {
+                    assert_eq!(rasterized, 0, "an outer clip hides all the art");
+                } else if paint == "none" {
+                    assert_eq!(rasterized, 0, "an unpainted clip keeps vector fitting");
+                    assert!(!region_gradients(&s, ids[0]).is_empty());
+                } else {
+                    assert!(rasterized > 0, "painted clips retain the raster fallback");
+                }
+            }
+        }
+    }
+}

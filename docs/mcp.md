@@ -1859,7 +1859,9 @@ shadings where the flattener keeps them as gradients. Colors are checked at samp
 are added until the sampled colors are within 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
 in a blend mode other than Normal, Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where
 two gradients, a dithered, conic, diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp
-blends beneath them from rasterization. Hard endpoint jumps with different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image. A region whose composited colors do not change along the gradient becomes a
+blends beneath them from rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
+different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
+A region whose composited colors do not change along the gradient becomes a
 flat color. When a gradient or mesh still goes into an image within an exported page, a second warning
 says "gradients or meshes that meet transparency are written as images: see the flattener preset".
 In the Save PDF dialog, the Custom… button beside Flattener preset sets `flattener` (`ui.savePdfDialog` keeps a
@@ -9061,7 +9063,9 @@ along each span, and stops are added until the sampled colors are within 1/255 o
 Gradient regions stay in the image when visible art in the region contributes in a blend mode other than Normal,
 Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where two gradients, a dithered, conic,
 diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp blends beneath them from
-rasterization. Hard endpoint jumps with different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image. A region whose composited colors do not change along the gradient becomes a flat color.
+rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
+different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
+A region whose composited colors do not change along the gradient becomes a flat color.
 The image leaves out the part of such art that the clipping path of a clip group or clipping layer hides, so art under
 the hidden part of a cropped picture stays as it is. Transparent art that such a clipping path hides entirely is
 removed. A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
@@ -14124,7 +14128,9 @@ Level 2. Colors are checked at sample points along each span, and stops are adde
 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
 in a blend mode other than Normal, Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where
 two gradients, a dithered, conic, diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp
-blends beneath them from rasterization. Hard endpoint jumps with different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image. A region whose composited colors do not change along the gradient becomes a
+blends beneath them from rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
+different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
+A region whose composited colors do not change along the gradient becomes a
 flat color. When a gradient or mesh still goes into an image within an exported page, a second warning
 says "gradients or meshes that meet transparency are written as images: see the flattener preset". EPS
 Options' Custom… button sets every `flattener` option.

@@ -1597,7 +1597,10 @@ fn indexed_ramps_keep_the_first_matching_span() {
             } else {
                 stops.last().unwrap().1
             };
-            assert!(ramp.at(t).iter().zip(expected).all(|(a, b)| *a == b || (a.is_nan() && b.is_nan())), "at {t}");
+            let actual = ramp.at(t);
+            for k in 0..expected.len() {
+                assert!(actual[k] == expected[k] || (actual[k].is_nan() && expected[k].is_nan()), "at {t}, channel {k}");
+            }
         }
     }
     assert_eq!(Ramp::<4>::from_stops(vec![]).at(0.5), [0.0; 4]);

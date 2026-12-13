@@ -268,7 +268,15 @@ impl Builder {
         if !n.visible {
             return None;
         }
-        let body = if masked(n) || has_effects(n) {
+        // The compositor models the clipping outline, but not its fill behind the children
+        // or its unclipped stroke above them. Render painted clips as a whole so both paints
+        // keep their ordering, effects and transparency. Unpainted clips still fit gradients.
+        let painted_clip = n.clips()
+            && n.children().and_then(|ch| ch.first()).is_some_and(|first| {
+                let paint = first.clip_paint();
+                paint.fill.is_some() || paint.stroke.is_some()
+            });
+        let body = if masked(n) || has_effects(n) || painted_clip {
             let shape = self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, Kind::Other)?;
             let paths = gradient_paths(n);
             self.gradient_art[shape] = !paths.is_empty();
