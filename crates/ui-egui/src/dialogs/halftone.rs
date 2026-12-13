@@ -518,7 +518,8 @@ mod tests {
         );
     }
 
-    /// Cancel and an OK the revert refused keep the values of the last OK that applied.
+    /// Cancel, an OK the revert refused and an OK whose command failed keep the values of the last
+    /// OK that applied.
     #[test]
     fn vector_halftone_keeps_nothing_from_cancel_or_a_failed_ok() {
         let (mut panel, _dir) = open_on_a_saved_drawing("halftone-remember-cancel");
@@ -545,6 +546,19 @@ mod tests {
         panel.frame();
         open_dialog(&mut panel);
         assert_eq!(shown(&panel).number("frequency"), Some(25.0), "a refused OK keeps the last applied values");
+
+        // With Preview off and nothing selected, the command itself fails at OK.
+        set(&mut panel, "preview", json!(false));
+        set(&mut panel, "frequency", json!(60));
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.click("OK");
+        panel.frame();
+        assert!(panel.app().effect_dialogs.halftone.is_some(), "the failed OK leaves the dialog open");
+        panel.click("Cancel");
+        panel.frame();
+        panel.app().run("select.all", json!({})).unwrap();
+        open_dialog(&mut panel);
+        assert_eq!(shown(&panel).number("frequency"), Some(25.0), "a failed OK keeps the last applied values");
     }
 
     /// With Preview off, OK after File > Revert is refused and leaves the restored drawing as it is.

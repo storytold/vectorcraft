@@ -851,6 +851,38 @@ mod tests {
         );
     }
 
+    /// A new Vector Halftone effect whose OK fails keeps the values of the last OK that applied,
+    /// the hidden Color included (#11930).
+    #[test]
+    fn a_failed_halftone_ok_keeps_the_last_applied_values() {
+        let effect = vectorcraft_effects::addons::halftone::HALFTONE;
+        let mut app = app();
+        rect(&mut app, 10);
+        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+        set(&mut app, "frequency", json!(33));
+        set(&mut app, "color", json!([1.0, 0.0, 0.0]));
+        set(&mut app, "fromArt", json!(true));
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_none(), "OK applied the effect");
+
+        rect(&mut app, 80);
+        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+        set(&mut app, "frequency", json!(50));
+        app.run("select.none", json!({})).unwrap();
+        ok(&mut app);
+        assert!(app.effect_dialogs.effect.is_some(), "OK with nothing selected fails and the dialog stays open");
+        let (ctx, dialog) = (app.ui_ctx.clone().unwrap(), id(&app));
+        assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, dialog)));
+        super::super::host::pump(&mut app, &ctx);
+
+        let last = rect(&mut app, 140);
+        app.run("effect.dialog", json!({"effect": effect, "item": null})).unwrap();
+        assert_eq!(number(&mut app, "frequency"), Some(33.0), "the failed OK kept the last applied values");
+        set(&mut app, "fromArt", json!(false));
+        ok(&mut app);
+        assert_eq!(params(&app, last)["color"].as_str(), Some("#ff0000"), "the hidden Color is kept too");
+    }
+
     #[test]
     fn edit_and_add_new_still_open_after_an_idle_effect_prompt() {
         for (choice, editing) in [("proceed", true), ("alternate", false)] {
