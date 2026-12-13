@@ -1026,6 +1026,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ),
     ("tool.select", "Select Tool", "", "{tool: id} (see tools) → {tool}; a tool that cannot be chosen returns the error"),
     (
+        crate::panels::transform::SCALE_PERCENTAGE,
+        "Scale by Percentage…",
+        "",
+        "{} open the Scale dialog from the Transform panel using its current reference point → {dialog: object.scale}. Enter percentages; turn off Uniform to scale width and height separately. Requires a selection",
+    ),
+    (
         "tool.selectLastSelection",
         "Select Last Selection Tool",
         "Cmd+~",
