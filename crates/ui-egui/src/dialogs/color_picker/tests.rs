@@ -529,6 +529,9 @@ fn unchanged_picker_ok_keeps_the_swatch_link_and_tint() {
         assert_eq!(app.ui.color_guide_spot.is_some(), spot, "the Color Guide's base is the spot color's tint");
         app.run("swatch.edit", json!({"name": "Ink", "color": "#cc2200"})).unwrap();
         assert_ne!(paint_of(&app, stroke).color(), paint.color(), "the paint follows its swatch");
+        if spot {
+            assert_eq!(crate::panels::color_guide::base_color(&app), paint_of(&app, stroke).color().unwrap());
+        }
     }
 }
 
@@ -2033,14 +2036,19 @@ fn unchanged_picker_ok_keeps_its_link_after_a_failed_plugin_call() {
         (data (i32.const 8192) "swatch.delete") (data (i32.const 8448) "{}")"#,
         tpl::string(args)
     );
-    let first = format!("(drop (call $call (i32.const 8192) (i32.const 13) (i32.const 8448) (i32.const {}))) unreachable", args.len());
+    let first = format!(
+        "(if (i32.eq (call $call (i32.const 8192) (i32.const 13) (i32.const 8448) (i32.const {})) (i32.const {})) (then unreachable))",
+        args.len(),
+        vectorcraft_plugins::host::CALL_OK
+    );
     let wasm = wat::parse_str(tpl::with_imports(&manifest.to_string(), &imports, &first, "{}")).unwrap();
     app.session.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
     app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
     let expected = paint_of(&app, false);
     app.run("ui.colorPicker", json!({})).unwrap();
     frame(&mut app, &ctx);
-    assert!(app.session.execute("plugin.run", &json!({"id": plugin})).is_err());
+    let error = app.session.execute("plugin.run", &json!({"id": plugin})).unwrap_err().to_string();
+    assert!(error.contains("unreachable"), "expected the intentional trap after deletion: {error}");
     assert!(app.session.doc().unwrap().doc.swatch("Ink").is_some());
     ok(&mut app, &ctx);
     assert_eq!(paint_of(&app, false), expected);
@@ -2072,20 +2080,31 @@ fn unchanged_picker_ok_drops_unverified_links_after_notification_overflow() {
 /// A script's consolidated step must replay each identity edit in order.
 #[test]
 fn unchanged_picker_ok_tracks_script_swatch_history() {
-    for source in [
-        "vc.run('swatch.edit', {name:'Ink', newName:'Final'});",
-        "vc.run('swatch.edit', {name:'Ink', newName:'Final'}); for (var i=0; i<40; i++) { vc.run('shape.rectangle', {x:i,y:0,width:1,height:1}); }",
-        "for (var i=0; i<600; i++) { vc.run('swatch.edit', {name:i ? 'Ink '+i : 'Ink', newName:'Ink '+(i+1)}); }",
-        "vc.run('swatch.edit', {name:'Ink', newName:'Final'}); for (var i=0; i<40; i++) { vc.run('shape.rectangle', {x:i,y:0,width:1,height:1}); } \
+    for (source, final_name) in [
+        ("vc.run('swatch.edit', {name:'Ink', newName:'Final'});", Some("Final")),
+        (
+            "vc.run('swatch.edit', {name:'Ink', newName:'Final'}); for (var i=0; i<40; i++) { vc.run('shape.rectangle', {x:i,y:0,width:1,height:1}); }",
+            Some("Final"),
+        ),
+        ("for (var i=0; i<600; i++) { vc.run('swatch.edit', {name:i ? 'Ink '+i : 'Ink', newName:'Ink '+(i+1)}); }", Some("Ink 600")),
+        (
+            "vc.run('swatch.edit', {name:'Ink', newName:'Final'}); for (var i=0; i<40; i++) { vc.run('shape.rectangle', {x:i,y:0,width:1,height:1}); } \
          vc.run('swatch.edit', {name:'Final', newName:'Later'}); vc.run('edit.undo'); \
          try { vc.run('command.batch', {commands:[{command:'swatch.edit', params:{name:'Final', newName:'Wrong'}}, {command:'no.such', params:{}}]}); } catch(e) {} \
          vc.run('edit.redo'); vc.run('edit.undo'); vc.run('shape.rectangle', {x:50,y:0,width:1,height:1});",
-        "vc.run('swatch.delete', {name:'Ink'});",
-        "vc.run('swatch.edit', {name:'Ink', newName:'Middle'}); vc.run('swatch.delete', {name:'Middle'}); vc.run('swatch.new', {name:'Ink', color:'#cc2200', spot:true});",
+            Some("Final"),
+        ),
+        ("vc.run('swatch.delete', {name:'Ink'});", None),
+        (
+            "vc.run('swatch.edit', {name:'Ink', newName:'Middle'}); vc.run('swatch.delete', {name:'Middle'}); vc.run('swatch.new', {name:'Ink', color:'#cc2200', spot:true});",
+            None,
+        ),
     ] {
         for redo in [false, true] {
             let (mut app, ctx) = app_with_ink(true);
             app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+            let original = *app.session.doc().unwrap().selection.objects.iter().next().unwrap();
+            let opened = paint_of(&app, false);
             app.run("ui.colorPicker", json!({})).unwrap();
             frame(&mut app, &ctx);
             app.session.doc_mut().unwrap().history.limit = 8;
@@ -2097,8 +2116,17 @@ fn unchanged_picker_ok_tracks_script_swatch_history() {
             if redo {
                 app.session.execute("edit.redo", &json!({})).unwrap();
             }
-            let expected = paint_of(&app, false);
-            let linked = matches!(&expected, Paint::Solid { swatch: Some(_), .. });
+            let name = if redo { final_name } else { Some("Ink") };
+            let mut expected = opened.clone();
+            if let Paint::Solid { swatch, tint, .. } = &mut expected {
+                *swatch = name.map(str::to_owned);
+                if name.is_none() {
+                    *tint = 1.0;
+                }
+            }
+            assert_eq!(app.session.doc().unwrap().doc.node(original).unwrap().appearance.fill_paint(), expected, "{source}, redo {redo}");
+            app.session.execute("select.set", &json!({"ids": [original.0]})).unwrap();
+            let linked = name.is_some();
             let before = undo_len(&app);
             ok(&mut app, &ctx);
             assert_eq!(paint_of(&app, false), expected, "{source}, redo {redo}");

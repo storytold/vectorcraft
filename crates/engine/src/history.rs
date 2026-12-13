@@ -244,7 +244,34 @@ pub struct History {
     pub(crate) set_aside: Option<Vec<HistoryEntry>>,
     /// Applied identity edits from trimmed working undo steps, oldest first. Only script
     /// histories keep this prefix for consolidation; ordinary histories drop unreachable edits.
-    pub(crate) swatch_prefix: Option<Vec<crate::swatch_state::SwatchEdit>>,
+    pub(crate) swatch_prefix: Option<SwatchPrefix>,
+}
+
+/// Prefix edits and their cached heap cost travel together through history clones and restores.
+#[derive(Debug, Default)]
+pub(crate) struct SwatchPrefix {
+    edits: Vec<crate::swatch_state::SwatchEdit>,
+    heap_bytes: usize,
+}
+
+impl Clone for SwatchPrefix {
+    fn clone(&self) -> Self {
+        // Cloning the strings may shrink their allocations, so count the copies' heap.
+        let edits = self.edits.clone();
+        let heap_bytes = edits.iter().map(|e| e.heap_bytes()).sum();
+        Self { edits, heap_bytes }
+    }
+}
+
+impl SwatchPrefix {
+    fn append(&mut self, edits: &mut Vec<crate::swatch_state::SwatchEdit>) {
+        self.heap_bytes += edits.iter().map(|e| e.heap_bytes()).sum::<usize>();
+        self.edits.append(edits);
+    }
+
+    fn bytes(&self) -> usize {
+        self.edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>() + self.heap_bytes
+    }
 }
 
 impl Default for History {
@@ -323,10 +350,18 @@ impl History {
     /// Roughly the memory the steps keep of their own ([`HistoryEntry::bytes`]), plus any
     /// identity prefix kept for script consolidation.
     pub fn bytes(&self) -> usize {
-        let prefix = self.swatch_prefix.as_ref().map_or(0, |edits| {
-            edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>() + edits.iter().map(|e| e.heap_bytes()).sum::<usize>()
-        });
+        let prefix = self.swatch_prefix.as_ref().map_or(0, SwatchPrefix::bytes);
         self.undo.iter().chain(&self.redo).map(|e| e.bytes).sum::<usize>().saturating_add(prefix)
+    }
+
+    /// Start collecting trimmed script edits with an empty allocation and byte count.
+    pub(crate) fn start_swatch_prefix(&mut self) {
+        self.swatch_prefix = Some(SwatchPrefix::default());
+    }
+
+    /// Finish collecting trimmed script edits, removing their cached cost with them.
+    pub(crate) fn take_swatch_prefix(&mut self) -> Vec<crate::swatch_state::SwatchEdit> {
+        self.swatch_prefix.take().map_or_else(Vec::new, |prefix| prefix.edits)
     }
 
     /// Which step the document is at: the newest undo step and the next redo step, by numbers no
@@ -548,4 +583,69 @@ pub fn default_history_budget() -> usize {
 /// reading is `None` or 0.
 pub(crate) fn history_budget_for(memory: Option<u64>) -> usize {
     memory.filter(|&m| m > 0).map_or(1 << 30, |m| usize::try_from(m / 4).unwrap_or(usize::MAX).clamp(64 << 20, usize::MAX / 4))
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn swatch_prefix_reuse_clears_the_previous_scripts_bytes() {
+        let mut h = History::default();
+        for run in 0..2 {
+            h.start_swatch_prefix();
+            assert_eq!(h.bytes(), 0, "script {run} starts with an empty prefix");
+            for step in 0..12 {
+                let doc = Arc::new(Document::new(100.0, 100.0));
+                let mut entry = HistoryEntry::kept("Rename".into(), doc.clone(), Arc::new(Selection::default()), &doc);
+                entry
+                    .swatch_edits
+                    .push(crate::swatch_state::SwatchEdit::Rename { from: format!("Ink {run} {step}"), to: format!("Ink {run} {}", step + 1) });
+                h.undo.push(entry);
+                h.trim();
+            }
+            assert!(h.bytes() > 0);
+            let edits = h.take_swatch_prefix();
+            assert_eq!(edits.len(), 12);
+            assert_eq!(h.bytes(), 0, "script {run} no longer retains the prefix");
+        }
+    }
+
+    #[test]
+    fn swatch_prefix_accounts_for_appended_edits_without_rescanning() {
+        let mut h = History::default();
+        h.start_swatch_prefix();
+        assert_eq!(h.bytes(), 0);
+        for n in 0..12 {
+            let doc = Arc::new(Document::new(100.0, 100.0));
+            let mut entry = HistoryEntry::kept("Rename".into(), doc.clone(), Arc::new(Selection::default()), &doc);
+            let mut from = format!("Ink {n}");
+            from.reserve(64);
+            entry.swatch_edits.push(crate::swatch_state::SwatchEdit::Rename { from, to: format!("Ink {}", n + 1) });
+            h.undo.push(entry);
+            h.trim();
+            let prefix = &h.swatch_prefix.as_ref().unwrap().edits;
+            assert_eq!(prefix.len(), n + 1);
+            let heap = prefix.iter().map(|e| e.heap_bytes()).sum::<usize>();
+            assert!(heap > 0);
+            assert_eq!(h.swatch_prefix.as_ref().unwrap().heap_bytes, heap);
+            let reads = crate::swatch_state::HEAP_BYTE_READS.with(|n| n.get());
+            assert_eq!(h.bytes(), prefix.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>() + heap);
+            assert_eq!(crate::swatch_state::HEAP_BYTE_READS.with(|n| n.get()), reads, "accounting must not rescan retained edits");
+            let cloned = h.clone();
+            let edits = &cloned.swatch_prefix.as_ref().unwrap().edits;
+            let heap = edits.iter().map(|e| e.heap_bytes()).sum::<usize>();
+            assert_eq!(cloned.bytes(), edits.capacity() * std::mem::size_of::<crate::swatch_state::SwatchEdit>() + heap);
+            assert!(cloned.bytes() < h.bytes(), "cloning shrinks the reserved strings");
+        }
+        let mut ordinary = History::default();
+        ordinary.undo.push(HistoryEntry::kept(
+            "Empty".into(),
+            Arc::new(Document::new(100.0, 100.0)),
+            Arc::new(Selection::default()),
+            &Document::new(100.0, 100.0),
+        ));
+        ordinary.trim();
+        assert_eq!(ordinary.bytes(), 0);
+    }
 }

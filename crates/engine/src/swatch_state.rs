@@ -4,6 +4,12 @@ use std::collections::{HashSet, VecDeque};
 
 use vectorcraft_doc::{Document, Shared};
 
+#[cfg(test)]
+thread_local! {
+    /// Per-edit size reads, for checking that retained prefixes are not rescanned.
+    pub(crate) static HEAP_BYTE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One identity edit. Presence tokens distinguish restoring a swatch from reusing its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SwatchEdit {
@@ -25,6 +31,8 @@ impl SwatchEdit {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
+        #[cfg(test)]
+        HEAP_BYTE_READS.with(|n| n.set(n.get() + 1));
         match self {
             Self::Rename { from, to } => from.capacity() + to.capacity(),
             Self::Presence { name, .. } => name.capacity(),

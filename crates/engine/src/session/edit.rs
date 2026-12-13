@@ -43,10 +43,24 @@ impl Session {
     }
 
     pub(crate) fn deliver_swatch_changes(&mut self, document: u64, edits: &[crate::swatch_state::SwatchEdit], delivery: Delivery) {
-        if self.previewing {
+        if self.previewing || edits.is_empty() {
             return;
         }
-        let edits: Vec<_> = if matches!(delivery, Delivery::Undo) { edits.iter().rev().map(|e| e.reversed()).collect() } else { edits.to_vec() };
+        let mut edits: Vec<_> = if matches!(delivery, Delivery::Undo) { edits.iter().rev().map(|e| e.reversed()).collect() } else { edits.to_vec() };
+        if matches!(delivery, Delivery::Commit)
+            && let Some(it) = self.docs.iter_mut().find(|st| st.uid == document).and_then(|st| st.interaction.as_mut())
+        {
+            // A committed command can refer to identities introduced by the preview. Deliver
+            // their tentative prefix first so subscribers see the same names as the command.
+            // Cancel and replacement reverse this prefix along with the command's edits.
+            let pending = it.swatch_edits.len().saturating_sub(it.delivered_swatch_edits.len() + edits.len());
+            if pending > 0 {
+                let mut ordered: Vec<_> = it.swatch_edits.iter().take(pending).cloned().collect();
+                ordered.append(&mut edits);
+                edits = ordered;
+            }
+            it.delivered_swatch_edits.extend_from_slice(&edits);
+        }
         let history = !matches!(delivery, Delivery::Commit);
         for edit in edits {
             self.swatch_renames.push(crate::swatch_state::SwatchChange { document, edit, history });
@@ -676,6 +690,7 @@ impl Session {
         }
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
+        it.delivered_swatch_edits.clear();
         it.gradient_marks = gradient_marks;
         it.appearance_item_baseline = baseline_item;
         it.active_appearance_item = None;
@@ -785,6 +800,7 @@ impl Session {
         st.interaction = Some(Interaction {
             label: label.to_string(),
             swatch_edits: vec![],
+            delivered_swatch_edits: vec![],
             effect: None,
             doc: st.doc.clone(),
             selection: Arc::new(st.selection.clone()),
@@ -837,8 +853,7 @@ impl Session {
         // `defaultsOnly: true`, and one after it.
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let new_art_basic = self.prefs.new_art_basic;
-        let discarded_swatches =
-            self.active().and_then(|st| st.interaction.as_ref().filter(|it| it.preview.is_none()).map(|it| (st.uid, it.swatch_edits.clone())));
+        let discarded_swatches = self.active().and_then(|st| st.interaction.as_ref().map(|it| (st.uid, it.delivered_swatch_edits.clone())));
         let (paint, restore_paint, inherited, last_preview_paint, discarded_uid, freed_ids, discarded) = {
             let menu = self.menu.clone();
             let st = self.doc_mut()?;
@@ -870,6 +885,7 @@ impl Session {
             // started from, which an earlier paint preview may have set.
             let inherited = it.inherited_preview_paint.take();
             it.swatch_edits.clear();
+            it.delivered_swatch_edits.clear();
             it.preview_paint = None;
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
@@ -954,6 +970,7 @@ impl Session {
             it.preview = r.is_ok().then(|| (cmd.to_string(), params));
             if r.is_err() {
                 it.swatch_edits.clear();
+                it.delivered_swatch_edits.clear();
             }
             it.last_preview_paint = after_paint;
             // After a failed preview a cancel still puts back the paints the interaction began with.
@@ -1017,7 +1034,9 @@ impl Session {
         if let Some((_, after)) = &mut it.color_mode_paints {
             after.clone_from(&paint);
         }
-        let swatch_edits = it.swatch_edits.clone();
+        // Only tentative preview edits still need delivery; later command edits were delivered immediately.
+        let swatch_edits: Vec<_> =
+            it.swatch_edits.iter().take(it.swatch_edits.len().saturating_sub(it.delivered_swatch_edits.len())).cloned().collect();
         let uid = st.uid;
         let perspective_again = it.perspective_again.take();
         let plane_placed = it.plane_placed;
@@ -1142,7 +1161,7 @@ impl Session {
         let menu = self.menu.clone();
         let st = self.doc_mut()?;
         let uid = st.uid;
-        let swatch_edits = st.interaction.as_ref().filter(|it| it.preview.is_none()).map(|it| it.swatch_edits.clone()).unwrap_or_default();
+        let swatch_edits = st.interaction.as_ref().map(|it| it.delivered_swatch_edits.clone()).unwrap_or_default();
         st.undo_interaction();
         // Guides locked and slices locked or hidden during the interaction stay deselected.
         deselect_hidden(&menu, &st.doc, &mut st.selection);

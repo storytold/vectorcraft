@@ -621,7 +621,7 @@ impl World {
         for st in &mut docs {
             st.history.undo.clear();
             st.history.redo.clear();
-            st.history.swatch_prefix = Some(Vec::new());
+            st.history.start_swatch_prefix();
         }
         Self {
             swatch_renames: s.swatch_renames.working(),
@@ -2867,7 +2867,7 @@ impl Session {
             // was recorded in the run.
             let recorded = !st.history.undo.is_empty();
             let changed = !st.same_content(&b.doc) && (recorded || !cmd::distortcmds::only_grid_view_changed(&st.doc, &b.doc));
-            let mut swatch_edits = st.history.swatch_prefix.take().unwrap_or_default();
+            let mut swatch_edits = st.history.take_swatch_prefix();
             swatch_edits.extend(st.history.undo.iter_mut().flat_map(|e| std::mem::take(&mut e.swatch_edits)));
             // Only retained edits count: a row edit the script undid must not restore a row.
             let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
@@ -3343,21 +3343,73 @@ mod history_tests {
             let history = &s.doc().unwrap().history;
             assert!(history.undo.len() <= history.limit);
         }
-        let prefix = s.doc().unwrap().history.swatch_prefix.clone();
-        assert_eq!(prefix, Some(vec![SwatchEdit::Rename { from: "Ink".into(), to: "Middle".into() }]));
+        let prefix = s.doc().unwrap().history.clone().take_swatch_prefix();
+        assert_eq!(prefix, vec![SwatchEdit::Rename { from: "Ink".into(), to: "Middle".into() }]);
         s.execute("swatch.edit", &json!({"name": "Middle", "newName": "Final"})).unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
+        let bytes_before_failure = s.doc().unwrap().history.bytes();
         let save = Savepoint::take(&mut s, "swatch.edit");
         s.execute("swatch.edit", &json!({"name": "Middle", "newName": "Wrong"})).unwrap();
         assert!(!s.doc().unwrap().history.set_aside.as_ref().unwrap().is_empty());
         assert!(save.restore(&mut s));
-        assert_eq!(s.doc().unwrap().history.swatch_prefix, prefix);
+        assert_eq!(s.doc().unwrap().history.bytes(), bytes_before_failure);
+        assert_eq!(s.doc().unwrap().history.clone().take_swatch_prefix(), prefix);
         assert!(s.doc().unwrap().doc.swatch("Middle").is_some());
         s.take_swatch_renames();
         s.execute("edit.redo", &json!({})).unwrap();
         let renames = s.take_swatch_renames();
         assert_eq!(renames.iter().map(|(_, from, to)| (from.as_str(), to.as_str())).collect::<Vec<_>>(), vec![("Middle", "Final")]);
-        assert_eq!(s.doc().unwrap().history.swatch_prefix, prefix);
+        assert_eq!(s.doc().unwrap().history.clone().take_swatch_prefix(), prefix);
+        let save = Savepoint::take(&mut s, "file.close");
+        let saved_bytes = save.docs[0].whole.as_ref().unwrap().bytes();
+        s.execute("file.close", &json!({})).unwrap();
+        assert!(s.doc().is_err());
+        assert!(save.restore(&mut s));
+        assert_eq!(s.doc().unwrap().history.bytes(), saved_bytes);
+        assert_eq!(s.doc().unwrap().history.clone().take_swatch_prefix(), prefix);
+    }
+
+    #[test]
+    fn consecutive_scripts_account_for_swatch_history_bytes() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#336699", "global": true})).unwrap();
+        s.doc_mut().unwrap().history.limit = crate::History::MIN_STEPS;
+        s.script_frames = true;
+        for (from, to) in [("Ink", "Middle"), ("Middle", "Final")] {
+            let source = format!(
+                "vc.run('swatch.edit', {{name:'{from}', newName:'{to}'}}); \
+                 for (var i=0; i<600; i++) {{ vc.run('shape.rectangle', {{x:i,y:0,width:1,height:1}}); }}"
+            );
+            assert_eq!(s.execute("script.run", &json!({"source": source})).unwrap()["running"], true);
+            JOBS.with(|jobs| {
+                let jobs = jobs.borrow();
+                let job = jobs.get(&s.script_key.as_ref().unwrap().id).unwrap();
+                let history = &job.world.docs[0].history;
+                assert_eq!(history.bytes(), 0, "each working history starts empty");
+            });
+            let mut trimmed = false;
+            loop {
+                let done = s.script_pump();
+                JOBS.with(|jobs| {
+                    if let Some(key) = &s.script_key
+                        && let Some(job) = jobs.borrow().get(&key.id)
+                    {
+                        let history = &job.world.docs[0].history;
+                        trimmed |= !history.clone().take_swatch_prefix().is_empty();
+                    }
+                });
+                if let Some(result) = done {
+                    assert_eq!(result.unwrap()["ok"], true);
+                    break;
+                }
+            }
+            assert!(trimmed, "each script trims its rename into the prefix before consolidation");
+            let history = &s.doc().unwrap().history;
+            assert!(history.clone().take_swatch_prefix().is_empty());
+            assert_eq!(history.bytes(), history.undo.iter().chain(&history.redo).map(|e| e.bytes).sum::<usize>());
+        }
+        assert!(s.doc().unwrap().doc.swatch("Final").is_some());
     }
 
     #[test]
