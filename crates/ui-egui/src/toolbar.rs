@@ -982,7 +982,6 @@ pub(crate) mod card;
 /// Search and Edit Toolbar share a row in a wide rail. A one-column rail shows Edit Toolbar alone, so the default
 /// rail still fits a 1000 pt window; Search Commands stays in the title bar, the Help menu and on its shortcut.
 fn search_and_edit_buttons(app: &VectorcraftApp, ui: &mut Ui, footer: RailFooter) -> Option<egui::Response> {
-    let enabled = !crate::panel_docking::modal_window_up(app);
     let wide = footer.columns > 1;
     let mut edit = None;
     let buttons = |ui: &mut Ui, _: &mut BodyCx<'_>| {
@@ -991,7 +990,6 @@ fn search_and_edit_buttons(app: &VectorcraftApp, ui: &mut Ui, footer: RailFooter
                 .label(tl!("Search commands"))
                 .tooltip(tl!("Search commands, tools, panels and effects"))
                 .selected(app.ui.palette_open)
-                .enabled(enabled)
                 .show(ui);
         }
         edit = Some(
