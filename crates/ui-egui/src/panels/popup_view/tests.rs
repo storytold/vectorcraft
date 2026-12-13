@@ -28,9 +28,21 @@ fn control_bar(app: VectorcraftApp) -> Panel {
 fn pop_up_shows(app: VectorcraftApp, opener: &str, control: &str) -> bool {
     let mut bar = control_bar(app);
     assert!(!bar.shows(control), "{opener} {control}: shows before the pop-up opens");
-    bar.click(opener);
+    if bar.shows_role(opener, Role::LINK) {
+        bar.click_role(opener, Role::LINK);
+    } else {
+        bar.click(opener);
+    }
     bar.frame();
     bar.shows(control)
+}
+
+fn click_popup_menu_item(bar: &mut Panel, name: &str) {
+    let role = [Role::MENU_ITEM, Role::MENU_ITEM_CHECK_BOX, Role::MENU_ITEM_RADIO]
+        .into_iter()
+        .find(|role| bar.shows_role(name, *role))
+        .unwrap_or_else(|| panic!("no popup menu item {name:?}"));
+    bar.click_role(name, role);
 }
 
 /// Hide Options in a panel's menu leaves the options of that panel's Control bar pop-up, which has no Show Options,
@@ -78,12 +90,14 @@ fn views(app: &mut VectorcraftApp, panel: &str) -> [Value; 2] {
 /// panel's menu sets the panel's alone.
 #[test]
 fn the_swatches_pop_up_has_its_own_view_and_recent_colors() {
-    let mut bar = control_bar(app_with_rect());
+    let mut app = app_with_rect();
+    app.run("paint.setFill", json!({"color": "#2467b2"})).unwrap();
+    let mut bar = control_bar(app);
     bar.click("Fill");
     assert!(bar.shows("Recent Colors"), "the pop-up starts with Recent Colors");
     for row in ["Small List View", "Show Recent Colors", "Show Find Field"] {
         bar.click("Panel menu");
-        bar.click_menu_item(row);
+        click_popup_menu_item(&mut bar, row);
         bar.key(Key::Escape, Modifiers::NONE);
         if !bar.shows("Show Swatch Kinds") {
             bar.click("Fill");
@@ -112,7 +126,7 @@ fn show_swatch_kinds_in_the_pop_up_leaves_the_panel_unfiltered() {
     bar.click("Fill");
     assert!(bar.shows(RED));
     bar.click("Show Swatch Kinds");
-    bar.click_menu_item("Show Gradient Swatches");
+    click_popup_menu_item(&mut bar, "Show Gradient Swatches");
     bar.frame();
     assert!(!bar.shows(RED), "the pop-up shows gradients alone");
     let app = bar.app().ui.clone();
@@ -132,7 +146,7 @@ fn the_graphic_styles_pop_up_has_its_own_view_and_previews() {
     let mut bar = control_bar(app);
     bar.click("Style:");
     bar.click("Panel menu");
-    bar.click_menu_item("Small List View");
+    click_popup_menu_item(&mut bar, "Small List View");
     assert_eq!(views(&mut bar.app(), "graphicStyles"), [json!("largeList"), json!("smallList")]);
     let checked = |app: &VectorcraftApp, popup: bool| {
         let mut states = Default::default();
@@ -200,7 +214,7 @@ fn a_scrub_in_the_stroke_pop_up_outlives_a_docked_panel_with_hidden_options() {
         );
     }
     let mut app = app_with_rect();
-    app.run("select.deselect", json!({})).unwrap();
+    app.run("select.none", json!({})).unwrap();
     app.run("stroke.set", json!({"dash": [12, 12]})).unwrap();
     app.run("ui.stroke.options", Value::Null).unwrap();
     let dash = |panel: &Panel| panels::current_stroke(&panel.app()).unwrap().dash.unwrap().pattern[0];
