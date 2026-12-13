@@ -625,7 +625,7 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
             plan.language.name()
         )));
     }
-    check_rounded(plan)?;
+    check_rounded_fit(plan)?;
     match plan.language {
         Language::Hpgl => hpgl(plan),
         Language::Camm(camm) => Ok((camm_gl3(plan, camm), Vec::new())),
@@ -778,9 +778,9 @@ fn check_mark_region(m: &Marks, media_width_mm: Option<f64>, media_length_mm: Op
 /// writers do. GP-GL and the Silhouette dialect add the job's origin offsets to every point first,
 /// as craft-plotter writes them; HP-GL and DMPL measure from the bottom edge instead. CAMM-GL III
 /// without marks compares the cut's rounded height with the media's top edge, both measured up from
-/// the cut's bottom and rounded as [`camm_gl3`] rounds them, and with the media's length. A print-and-cut plan's
-/// coordinates are rounded from the marks' origin, then placed on the page.
-fn check_rounded(plan: &Plan) -> Result<(), Error> {
+/// the cut's bottom and rounded as [`camm_gl3`] rounds them, and with the media's length.
+/// A print-and-cut plan's coordinates are rounded from the marks' origin, then placed on the page.
+pub fn check_rounded_fit(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
     let q = |mm: f64| (mm * per_mm).round() / per_mm;
     let (right, down) = match plan.language {

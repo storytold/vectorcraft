@@ -1055,7 +1055,7 @@ fn opening_cut_again_while_a_send_runs_keeps_the_send() {
 }
 
 #[test]
-fn a_dry_run_refusal_stays_when_the_preview_is_made_again_in_the_same_frame() {
+fn the_cut_preview_rejects_rounding_past_the_media_edge() {
     use craft::ui::testing::Fixture;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1080,19 +1080,30 @@ fn a_dry_run_refusal_stays_when_the_preview_is_made_again_in_the_same_frame() {
     fixture.settle();
     let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
     // The 25.4 mm square ends 25.42 mm across, on the media's edge: HP-GL writes 1,017 units (25.425 mm), past it.
-    set("mediaWidth", json!(25.42));
+    set("mediaWidth", json!(25.45));
     set("positionX", json!(0.02));
     fixture.settle();
     assert!(fields(&app.borrow()).text(ERROR).is_none(), "{:?}", fields(&app.borrow()).text(ERROR));
     assert!(fields(&app.borrow()).get(PREVIEW).is_some());
-    // A changed field and Dry Run in one frame: the preview is made again, and the refusal stays.
+    set("mediaWidth", json!(25.42));
+    fixture.settle();
+    let error = fields(&app.borrow()).text(ERROR).map(str::to_string);
+    assert!(error.as_deref().is_some_and(|e| e.contains("past the media's width")), "{error:?}");
+    assert!(fields(&app.borrow()).get(PREVIEW).is_none());
+
+    set("mediaWidth", json!(25.45));
+    fixture.settle();
+    assert!(fields(&app.borrow()).text(ERROR).is_none());
+    assert!(fields(&app.borrow()).get(PREVIEW).is_some());
+    // Changing the width and clicking Dry Run in the same frame leaves the refusal visible.
     let at = fixture.by_label("Dry Run").expect("the Dry Run button").center();
     let button = |pressed: bool| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
     fixture.frame(vec![egui::Event::PointerMoved(at)]).frame(vec![button(true)]);
-    set("passes", json!(2));
+    set("mediaWidth", json!(25.42));
     fixture.frame(vec![button(false)]).settle();
     let error = fields(&app.borrow()).text(ERROR).map(str::to_string);
     assert!(error.as_deref().is_some_and(|e| e.contains("past the media's width")), "{error:?}");
+    assert!(fields(&app.borrow()).get(PREVIEW).is_none());
     assert!(fields(&app.borrow()).get(TRANSCRIPT).is_none());
 }
 
