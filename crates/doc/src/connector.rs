@@ -3,7 +3,7 @@
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::{Document, LiveShape, NodeId, NodeKind, SymbolBoxes};
+use crate::{Document, LiveShape, Node, NodeId, NodeKind, SymbolBoxes};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,27 +40,67 @@ impl Binding {
     /// Return the position and outward direction in document coordinates. A port travels with
     /// the shape's local side when the shape or symbol is turned or reflected.
     pub fn resolve(self, doc: &Document, symbols: &SymbolBoxes) -> Option<(Point, Vec2)> {
-        let node = doc.node(self.object)?;
+        PortFrame::new(doc, doc.node(self.object)?, symbols)?.resolve(self.port)
+    }
+
+    /// Resolve the ports on one object, measuring its frame once.
+    pub fn on_object(doc: &Document, node: &Node, symbols: &SymbolBoxes) -> impl Iterator<Item = (Self, Point, Vec2)> {
+        let object = node.id;
+        let frame = PortFrame::new(doc, node, symbols);
+        Port::ALL.into_iter().filter_map(move |port| {
+            let (point, direction) = frame?.resolve(port)?;
+            Some((Self { object, port }, point, direction))
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PortFrame {
+    bounds: Rect,
+    xf: Affine,
+    drawn_center: Option<Point>,
+}
+
+impl PortFrame {
+    fn new(doc: &Document, node: &Node, symbols: &SymbolBoxes) -> Option<Self> {
         if node.extras().connector.is_some() || node.is_ruler_guide() {
             return None;
         }
-        let (bounds, xf) = match (&node.kind, node.live_shape()) {
+        let live = node.live_shape();
+        let (bounds, xf) = match (&node.kind, live) {
             (_, Some(LiveShape::Rectangle { w, h, xf, .. } | LiveShape::Ellipse { w, h, xf, .. })) => (Rect::new(0.0, 0.0, *w, *h), *xf),
-            (_, Some(LiveShape::Polygon { radius, xf, .. })) => (Rect::new(-radius, -radius, *radius, *radius), *xf),
-            (_, Some(LiveShape::Star { r1, r2, xf, .. })) => {
-                let radius = r1.max(*r2);
-                (Rect::new(-radius, -radius, radius, radius), *xf)
+            (_, Some(shape @ (LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. }))) => {
+                let inverse = xf.inverse();
+                let path = if inverse.as_coeffs().into_iter().all(f64::is_finite) {
+                    node.path_data()?.transformed(inverse)
+                } else {
+                    // A flattened shape has no inverse. Regenerate its local path and place the ports with the same transform.
+                    let mut local = shape.clone();
+                    let (LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. }) = &mut local else { return None };
+                    *xf = Affine::IDENTITY;
+                    local.to_path()
+                };
+                (path.bounds()?, *xf)
             }
             (NodeKind::SymbolInstance { symbol, xf }, _) => (symbols.art(symbol)?.geometric, *xf),
             (NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }, _) => {
-                let bounds = node.geometric_bounds_with(symbols)?;
-                (bounds, Affine::IDENTITY)
+                let oriented = doc.oriented_bounds_with(&[node.id], false, symbols)?;
+                (oriented.rect, oriented.to_doc())
             }
             _ => return None,
         };
-        let direction = self.port.direction();
+        Some(Self { bounds, xf, drawn_center: live.and_then(LiveShape::center) })
+    }
+
+    fn resolve(self, port: Port) -> Option<(Point, Vec2)> {
+        let Self { bounds, xf, drawn_center } = self;
+        let direction = port.direction();
         let center = bounds.center();
-        let position = xf * (center + Vec2::new(bounds.width() * direction.x / 2.0, bounds.height() * direction.y / 2.0));
+        let position = if port == Port::Center {
+            drawn_center.unwrap_or(xf * center)
+        } else {
+            xf * (center + Vec2::new(bounds.width() * direction.x / 2.0, bounds.height() * direction.y / 2.0))
+        };
         let direction = xf * (center + direction) - xf * center;
         let len = direction.hypot();
         position.is_finite().then_some((position, if len > 0.0 { direction / len } else { Vec2::ZERO }))
@@ -135,14 +175,10 @@ mod tests {
     #[test]
     fn triangle_bottom_port_is_on_the_base_and_center_stays_at_the_drawn_center() {
         let mut doc = Document::new(300.0, 300.0);
-        let object = insert_live(&mut doc, LiveShape::Polygon {
-            radius: 40.0,
-            sides: 3,
-            xf: Affine::translate((100.0, 100.0)),
-            radii: vec![],
-            kinds: vec![],
-            radii_relative: false,
-        });
+        let object = insert_live(
+            &mut doc,
+            LiveShape::Polygon { radius: 40.0, sides: 3, xf: Affine::translate((100.0, 100.0)), radii: vec![], kinds: vec![], radii_relative: false },
+        );
         let symbols = doc.symbol_boxes();
         let (point, direction) = Binding { object, port: Port::Bottom }.resolve(&doc, &symbols).unwrap();
         assert!(point.distance(Point::new(100.0, 120.0)) < 1e-9, "triangle base is at y=120: {point:?}");
@@ -154,7 +190,8 @@ mod tests {
     fn star_bottom_port_follows_its_local_bounds_when_rotated() {
         let mut doc = Document::new(300.0, 300.0);
         let xf = Affine::translate((120.0, 120.0)) * Affine::rotate(0.7);
-        let object = insert_live(&mut doc, LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf, radii: vec![], kinds: vec![], radii_relative: false });
+        let object =
+            insert_live(&mut doc, LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf, radii: vec![], kinds: vec![], radii_relative: false });
         let (point, _) = Binding { object, port: Port::Bottom }.resolve(&doc, &doc.symbol_boxes()).unwrap();
         let local_bottom = 40.0 * 36.0_f64.to_radians().cos();
         assert!(point.distance(xf * Point::new(0.0, local_bottom)) < 1e-9, "port follows the star's local bottom: {point:?}");
@@ -162,14 +199,22 @@ mod tests {
 
     #[test]
     fn plain_path_side_port_turns_with_its_box() {
-        let mut doc = Document::new(300.0, 300.0);
-        let object = doc.alloc_id();
-        let mut node = Node::path(object, craft_geom::shapes::rectangle(Rect::new(40.0, 60.0, 160.0, 100.0)), Appearance::default_art());
-        let turn = Affine::rotate_about(0.6, Point::new(100.0, 80.0));
-        node.transform(turn, false);
-        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
-        let (point, direction) = Binding { object, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).unwrap();
-        assert!(point.distance(turn * Point::new(160.0, 80.0)) < 1e-9, "the side port turns around the object's center: {point:?}");
-        assert!((direction - Vec2::new(0.6_f64.cos(), 0.6_f64.sin())).hypot() < 1e-9, "the direction follows the local right side");
+        for is_compound in [false, true] {
+            let mut doc = Document::new(300.0, 300.0);
+            let path = craft_geom::shapes::rectangle(Rect::new(40.0, 60.0, 160.0, 100.0));
+            let path = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            let mut node = if is_compound {
+                let children = vec![std::sync::Arc::new(path)];
+                Node::new(doc.alloc_id(), NodeKind::Compound { children, rule: craft_geom::FillRule::NonZero })
+            } else {
+                path
+            };
+            let turn = Affine::rotate_about(0.6, Point::new(100.0, 80.0));
+            node.transform(turn, false);
+            let object = doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+            let (point, direction) = Binding { object, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).unwrap();
+            assert!(point.distance(turn * Point::new(160.0, 80.0)) < 1e-9, "the side port turns around the object's center: {point:?}");
+            assert!((direction - Vec2::new(0.6_f64.cos(), 0.6_f64.sin())).hypot() < 1e-9, "the direction follows the local right side");
+        }
     }
 }

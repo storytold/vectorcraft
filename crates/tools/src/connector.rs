@@ -1,7 +1,8 @@
-use craft_geom::{Point, Rect, Vec2};
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::connector::{Binding, Port, Route};
-use vectorcraft_doc::hit::enclosure_candidates;
+use vectorcraft_doc::connector::{Binding, Route};
+use vectorcraft_doc::hit::{HitOptions, ancestor_clips_contain, shaper_hides};
+use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -20,28 +21,87 @@ impl End {
     }
 }
 
+/// Last document and view whose usable ports were measured, ordered front to back.
+struct PortTargets {
+    revision: (u64, u64),
+    isolation: Option<NodeId>,
+    ports: Vec<End>,
+}
+
+impl PortTargets {
+    fn gather(cx: &ToolContext) -> Self {
+        let doc = cx.doc;
+        let symbols = doc.symbol_boxes();
+        let editable = doc.editable();
+        // Ports can be reached even where the shape paints nothing, such as an empty rectangle's center.
+        let mut ports = Vec::new();
+        let mut collect = |node: &Node| {
+            if editable(node.id) {
+                ports.extend(Binding::on_object(doc, node, &symbols).map(|(binding, at, direction)| End { at, direction, binding: Some(binding) }));
+            }
+        };
+        if let Some(n) = cx.isolation.and_then(|id| doc.node(id)) {
+            if editable(n.id) {
+                walk_port_objects(n, cx.isolation, &mut collect);
+            }
+        } else {
+            for layer in doc.layers.iter().rev().filter(|layer| doc.pattern_edit.as_ref().is_none_or(|edit| edit.layer == layer.id)) {
+                walk_port_objects(layer, cx.isolation, &mut collect);
+            }
+        }
+        Self { revision: cx.revision, isolation: cx.isolation, ports }
+    }
+
+    fn is_current(&self, cx: &ToolContext) -> bool {
+        self.revision == cx.revision && self.isolation == cx.isolation
+    }
+}
+
+fn walk_port_objects(node: &Node, scope: Option<NodeId>, collect: &mut impl FnMut(&Node)) {
+    if !node.visible || node.locked || node.is_template() || node.is_ruler_guide() {
+        return;
+    }
+    // A compound is one object outside isolation. Inside it, its own members are editable.
+    match &node.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::SymbolInstance { .. } => return collect(node),
+        NodeKind::Compound { .. } if scope != Some(node.id) => return collect(node),
+        _ => {}
+    }
+    let Some(children) = node.children() else { return };
+    for (index, child) in children.iter().enumerate().rev() {
+        if !shaper_hides(node, index, scope) {
+            walk_port_objects(child, scope, collect);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ConnectorTool {
     start: Option<End>,
     cursor: Option<End>,
     route: Route,
     arrow: bool,
+    targets: Option<PortTargets>,
 }
 
 impl ConnectorTool {
-    fn snap(cx: &ToolContext, at: Point) -> End {
-        let radius = cx.tol(11.0);
-        let nearby = Rect::from_points(at, at).inflate(radius, radius);
-        let boxes = cx.doc.symbol_boxes();
-        let ids = enclosure_candidates(cx.doc, nearby, cx.isolation, cx.outline, true);
-        ids.into_iter()
-            .rev()
-            .flat_map(|object| Port::ALL.map(|port| Binding { object, port }))
-            .filter_map(|binding| {
-                let (port, direction) = binding.resolve(cx.doc, &boxes)?;
-                (port.distance(at) <= radius).then_some(End { at: port, direction, binding: Some(binding) })
+    fn snap(&mut self, cx: &ToolContext, at: Point) -> End {
+        if self.targets.as_ref().is_none_or(|targets| !targets.is_current(cx)) {
+            self.targets = Some(PortTargets::gather(cx));
+        }
+        let limit = cx.tol(11.0).powi(2);
+        let hit = HitOptions { scope: cx.isolation, outline: cx.outline, skip_guides: true, ..HitOptions::default() };
+        self.targets
+            .iter()
+            .flat_map(|targets| targets.ports.iter().copied())
+            .filter_map(|port| {
+                let offset = port.at - at;
+                let distance = offset.x * offset.x + offset.y * offset.y;
+                (distance <= limit && port.binding.is_some_and(|binding| ancestor_clips_contain(cx.doc, binding.object, port.at, hit)))
+                    .then_some((distance, port))
             })
-            .min_by(|a, b| a.at.distance(at).total_cmp(&b.at.distance(at)))
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, port)| port)
             .unwrap_or(End { at, direction: Vec2::ZERO, binding: None })
     }
 }
@@ -91,7 +151,7 @@ impl Tool for ConnectorTool {
             self.cursor = None;
             return vec![];
         }
-        let end = Self::snap(cx, ev.pos);
+        let end = self.snap(cx, ev.pos);
         self.cursor = Some(end);
         match ev.kind {
             PointerKind::Down => self.start = Some(end),
@@ -123,6 +183,7 @@ impl Tool for ConnectorTool {
     fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.start = None;
         self.cursor = None;
+        self.targets = None;
         vec![]
     }
 
@@ -148,8 +209,10 @@ impl Tool for ConnectorTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{cx, doc_with_live_rect, paint};
+    use crate::testutil::{cx, doc_with_live_rect, doc_with_masked_square, paint};
+    use craft_geom::{Rect, shapes};
     use vectorcraft_doc::Selection;
+    use vectorcraft_doc::connector::Port;
 
     #[test]
     fn unpainted_rectangle_center_can_start_a_bound_connector() {
@@ -161,12 +224,52 @@ mod tests {
             let mut tool = ConnectorTool::default();
             tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
             let done = tool.pointer(&cx, &PointerEvent::new(PointerKind::Up, 240.0, 240.0));
-            assert_eq!(done, vec![Action::Exec("connector.create".into(), json!({
-                "start": Binding { object, port: Port::Center },
-                "end": [240.0, 240.0],
-                "route": Route::Straight,
-                "arrow": false,
-            }))], "the hollow center binds in both views");
+            assert_eq!(
+                done,
+                vec![Action::Exec(
+                    "connector.create".into(),
+                    json!({
+                        "start": Binding { object, port: Port::Center },
+                        "end": [240.0, 240.0],
+                        "route": Route::Straight,
+                        "arrow": false,
+                    })
+                )],
+                "the hollow center binds in both views"
+            );
         }
+    }
+
+    #[test]
+    fn connector_snaps_to_ports_within_reach_and_refreshes_after_a_change() {
+        let (mut doc, object) = doc_with_live_rect();
+        let mut above = doc.node(object).unwrap().clone();
+        let top = doc.alloc_id();
+        above.id = top;
+        doc.insert(Some(doc.layers[0].id), 1, above).unwrap();
+        let selection = Selection::default();
+        let paint = paint();
+        let mut tool = ConnectorTool::default();
+        let at = Point::new(150.0, 150.0);
+        let ctx = cx(&doc, &selection, &paint);
+        assert_eq!(tool.snap(&ctx, at).binding, Some(Binding { object: top, port: Port::Center }), "the front object wins a tie");
+        assert_eq!(tool.snap(&ctx, Point::new(175.0, 150.0)).binding, None, "the interior alone does not snap");
+        doc.node_mut(top).unwrap().locked = true;
+        let ctx = ToolContext { revision: (1, 1), ..cx(&doc, &selection, &paint) };
+        assert_eq!(tool.snap(&ctx, at).binding, Some(Binding { object, port: Port::Center }), "a revision drops the locked front object's ports");
+    }
+
+    #[test]
+    fn connector_does_not_snap_to_a_center_hidden_by_a_clip() {
+        let (mut doc, _, clip, art) = doc_with_masked_square();
+        let selection = Selection::default();
+        let paint = paint();
+        let mut tool = ConnectorTool::default();
+        let at = Point::new(450.0, 450.0);
+        let ctx = cx(&doc, &selection, &paint);
+        assert_eq!(tool.snap(&ctx, at).binding, Some(Binding { object: art, port: Port::Center }));
+        *doc.node_mut(clip).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(400.0, 400.0, 430.0, 500.0));
+        let ctx = ToolContext { revision: (1, 1), ..cx(&doc, &selection, &paint) };
+        assert_eq!(tool.snap(&ctx, at).binding, None, "the clipping mask now hides the center port");
     }
 }
