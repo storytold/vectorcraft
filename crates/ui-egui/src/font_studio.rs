@@ -39,6 +39,8 @@ pub(crate) struct Studio {
     preview: Option<std::sync::Arc<egui::ColorImage>>,
     #[serde(skip)]
     mapped: String,
+    #[serde(skip)]
+    editing_set: Option<u8>,
 }
 
 fn default_margin() -> u16 {
@@ -194,6 +196,44 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, WOFF or WOFF2."));
                 changed |= ui.add(egui::Slider::new(&mut f.preview_weight, 400..=900).text(tr("Preview weight"))).changed();
             }
+            ui.collapsing(tr("Small caps, fractions and contextual alternates"), |ui| {
+                for (caption, rules) in [
+                    ("Small caps (a=ᴀ)", &mut f.small_caps),
+                    ("Fractions (1/2=½)", &mut f.fractions),
+                    ("Contextual alternates (ABA=C)", &mut f.contextual),
+                ] {
+                    let label = ui.label(tr(caption));
+                    changed |= ui.text_edit_singleline(rules).labelled_by(label.id).changed();
+                }
+                let number = s.editing_set.get_or_insert(1);
+                let label = ui.label(tr("Stylistic set"));
+                ui.add(egui::DragValue::new(number).range(1..=20)).labelled_by(label.id);
+                let mut rules = f.stylistic_sets.get(number).cloned().unwrap_or_default();
+                let label = ui.label(tr("Replacements (A=B)"));
+                let editor = ui.push_id((s.uid, *number), |ui| ui.text_edit_singleline(&mut rules).labelled_by(label.id));
+                if editor.inner.changed() {
+                    if rules.trim().is_empty() {
+                        f.stylistic_sets.remove(number);
+                    } else {
+                        f.stylistic_sets.insert(*number, rules);
+                    }
+                    changed = true;
+                }
+                let mut tags =
+                    vec![("smcp".to_owned(), tr("Preview small caps").to_owned()), ("frac".to_owned(), tr("Preview fractions").to_owned())];
+                tags.push((format!("ss{number:02}"), tr("Preview this stylistic set").to_owned()));
+                for (tag, label) in tags {
+                    let mut active = f.preview_features.contains(&tag);
+                    if ui.checkbox(&mut active, label).changed() {
+                        if active {
+                            f.preview_features.push(tag);
+                        } else {
+                            f.preview_features.retain(|value| value != &tag);
+                        }
+                        changed = true;
+                    }
+                }
+            });
         });
         if changed {
             s.suggestion = None;

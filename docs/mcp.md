@@ -175,6 +175,18 @@ outlines must have matching point counts and types. Unpaired glyphs stay
 fixed. Use TTF, WOFF or WOFF2 for variable weights. Static OTF also supports
 ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
+Open **Small caps, fractions and contextual alternates** to author mapped
+glyph replacements. Map `smallCaps` as `a=ᴀ` and set a numbered entry in
+`stylisticSets` to rules such as `A=B`. Set `fractions` to rules such
+as `1/2=½`. Set `contextual` to rules such as `ABA=C` to replace B
+with C when A appears on both sides. Each rule uses mapped artboards.
+Fraction boundaries recognize ASCII digits mapped in the font. Map all ten
+digits when you need fraction rules to recognize every decimal digit.
+Contextual rules support Latin, Greek, Cyrillic, and composed
+Hangul. Keep each rule in one script and one text direction.
+The preview accepts `previewFeatures` with tags such as `smcp`, `frac`
+or `ss01`. Contextual alternates are enabled by default in the proof.
+
 Set `previewWeight` from 400 to 900 and `previewAlternate` from 0 to 32 for the
 editor preview or PNG proof. The defaults are 400 and 0. Zero keeps the
 original glyph. Applications that use the exported font control these
@@ -17770,7 +17782,8 @@ ligature substitutions of the font's `GSUB` features, each glyph once, in this o
 `hlig`), `swashes` (`swsh`, `cswh`), `stylisticAlternates` (`salt`), `ss01` to `ss20`, `smallCaps` (`smcp`, `c2sc`),
 `ornaments` (`ornm`), `fractions` (`frac`, `afrc`, `numr`, `dnom`) and `figures` (`lnum`, `onum`, `pnum`, `tnum`). A
 category without glyphs is left out, a stylistic set carries the font's name for it as `name` when the font gives one
-(the menu shows that name, else Set N), and contextual lookups are not followed. Without `style` the family's first
+(the menu shows that name, else Set N). For fractions, exact sequences can use a chained context that calls a ligature lookup.
+Without `style` the family's first
 style is used. The command refuses a family or style that is not available and a `family` or `style` that is not a
 string. The categories, their features, their names and their order are VectorCraft's own; the panel restricting its
 glyphs to a category chosen from the Show menu is described in [Glyphs panel

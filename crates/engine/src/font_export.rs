@@ -67,7 +67,11 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
             buffer.push_str(run);
             buffer.set_direction(if levels[range.start].is_rtl() { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
             buffer.guess_segment_properties();
-            let options = [harfrust::Feature::new(harfrust::Tag::new(b"salt"), u32::from(features.preview_alternate), ..)];
+            let mut options = vec![harfrust::Feature::new(harfrust::Tag::new(b"salt"), u32::from(features.preview_alternate), ..)];
+            options.extend(features.preview_features.iter().filter_map(|tag| {
+                let bytes: &[u8; 4] = tag.as_bytes().try_into().ok()?;
+                Some(harfrust::Feature::new(harfrust::Tag::new(bytes), 1, ..))
+            }));
             let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options));
             if let (Some(left_id), Some(first)) = (previous, shaped.glyph_infos().first())
                 && let Some(kern) = face.tables().kern.and_then(|k| k.subtables.into_iter().next())
@@ -451,6 +455,39 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authored_small_caps_fractions_and_context_shape_in_the_proof() -> Result<(), String> {
+        let mut letters = Letters::from(['a', 'A', 'B', 'C', '1', '/', '2', '3', '½', '⅔', 'Z'].map(|ch| {
+            let x = 100. + f64::from(u32::from(ch));
+            (ch, (Rect::new(20., 0., x, 600.).to_path(0.1), 500))
+        }));
+        let mut settings = Features {
+            small_caps: "a=A".into(),
+            stylistic_sets: std::collections::BTreeMap::from([(1, "B=C,3=C".into())]),
+            fractions: "1/2=½,1/22=Z,2/3=⅔".into(),
+            contextual: "ABA=C".into(),
+            ..Default::default()
+        };
+        settings.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        settings.preview_features = vec!["smcp".into(), "frac".into(), "ss01".into()];
+        let draw = |sample| proof(&bytes, sample, &letters, &settings);
+        assert!(draw("a")? == draw("A")?);
+        assert!(draw("1/2")? == draw("½")?);
+        assert!(draw("11/2")? != draw("1½")?);
+        assert!(draw("1/22")? == draw("Z")?);
+        assert!(draw("1/222")? != draw("Z2")?);
+        let mut only_style = settings.clone();
+        only_style.preview_features.retain(|tag| tag != "frac");
+        assert!(draw("1/23")? == proof(&bytes, "1/2C", &letters, &only_style)?);
+        assert!(draw("11/2/3")? == draw("11/⅔")?);
+        assert!(draw("B")? == draw("C")?);
+        assert!(draw("ABA")? == draw("ACA")?);
+        settings.preview_features.clear();
+        assert!(proof(&bytes, "ABA", &letters, &settings)? == proof(&bytes, "ACA", &letters, &settings)?);
+        Ok(())
+    }
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Node};
     #[test]
