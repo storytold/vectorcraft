@@ -351,8 +351,9 @@ fn expanding_a_brushed_compound_shape_follows_its_area() {
     assert_eq!(brush(&s, shape).as_deref(), Some("3 pt. Round"), "one undo step");
     // A shape whose area is past the budget is refused and stays as it was.
     let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS + 1;
-    let points: Vec<craft_geom::Point> =
-        (0..n).map(|k| craft_geom::Point::new(20.0, 20.0) + craft_geom::Vec2::from_angle(k as f64 * std::f64::consts::TAU / n as f64) * 20.0).collect();
+    let points: Vec<craft_geom::Point> = (0..n)
+        .map(|k| craft_geom::Point::new(20.0, 20.0) + craft_geom::Vec2::from_angle(k as f64 * std::f64::consts::TAU / n as f64) * 20.0)
+        .collect();
     let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let NodeKind::Path { path, .. } = &mut d.node_mut(a).unwrap().kind else { panic!("a rectangle") };
     *path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)).into();
@@ -361,6 +362,26 @@ fn expanding_a_brushed_compound_shape_follows_its_area() {
     assert!(e.contains("too complex to expand"), "{e}");
     assert_eq!(s.doc().unwrap().doc, before);
     assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
+#[test]
+fn expanding_a_transformed_compound_uses_the_area_its_brush_drew() {
+    for transform in [json!({"moveH": 90}), json!({"scaleH": 200, "scaleV": 50, "strokes": false})] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": transform, "ids": [shape.0], "item": null}));
+        let doc = &s.doc().unwrap().doc;
+        let evaluated = vectorcraft_render::effects::evaluate_container(Some(doc), doc.node(shape).unwrap()).unwrap();
+        let pieces: Vec<_> = evaluated.children().unwrap().iter().filter_map(|child| vectorcraft_brush::node_pieces(doc, child)).flatten().collect();
+        let drawn = vectorcraft_brush::pieces_bounds(&pieces).unwrap();
+
+        let result = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let doc = &s.doc().unwrap().doc;
+        let group = doc.node(NodeId(result["ids"][0].as_u64().unwrap())).unwrap();
+        let [kept, art] = group.children().unwrap().as_slice() else { panic!("the group holds the editable fill and brush outline") };
+        assert!(kept.is_compound_shape());
+        assert_eq!(art.geometric_bounds().unwrap(), drawn, "{transform}");
+    }
 }
 
 /// The outermost compound shape draws everything in it, so a path in a compound path or a group in the

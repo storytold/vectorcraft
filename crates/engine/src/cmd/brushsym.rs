@@ -39,11 +39,11 @@ mod symbolism;
 mod symbols;
 
 pub(crate) use brushes::{apply_brush, frame_marker, stroke_paint};
-pub use brushes::{brush_targets, drawn_brush};
 use brushes::{
     brush_apply, brush_delete, brush_duplicate, brush_freehand, brush_get, brush_list, brush_move, brush_new, brush_object_options, brush_options,
     brush_place_art, brush_remove, brush_replace_art, brush_selection_art, brush_set_current, brush_unused, expand_brush,
 };
+pub use brushes::{brush_targets, drawn_brush};
 pub(crate) use dynamic::{edit_part, fit_parts, part_only, selected_part};
 use dynamic::{symbol_instance_reset, symbol_instance_select_part, symbol_instance_set_appearance};
 use symbolism::symbol_set_density;

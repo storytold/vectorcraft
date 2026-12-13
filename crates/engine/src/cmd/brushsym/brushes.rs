@@ -909,6 +909,39 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": copy }))
 }
 
+fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
+    use vectorcraft_render::effects;
+
+    // Check the area budget before asking the renderer to evaluate the shape.
+    let hook = |c: &Node| effects::outline_object(Some(d), c);
+    let area = effects::compound_shape_art(Some(d), n, Some(&hook))
+        .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
+    if n.appearance.effects.is_empty() {
+        return Ok(brush::expand_along(d, n, [&area]));
+    }
+
+    // The effect stack reshapes the member area before the brush is painted. Generate the brush
+    // outline from the evaluated stroke paths and leave the shape's own fill and geometry editable.
+    let evaluated = effects::evaluate_container(Some(d), n).ok_or_else(|| EngineError::Other("the compound shape could not be evaluated".into()))?;
+    let paths = evaluated.children().into_iter().flatten();
+    for path in paths.clone() {
+        let mut nested_brush = false;
+        for member in path.children().into_iter().flatten() {
+            member.walk(&mut |leaf| nested_brush |= brush::has_brush(leaf));
+        }
+        if nested_brush {
+            return Err(EngineError::Other("turn off the effect that groups the compound shape's brush art before expanding it".into()));
+        }
+    }
+    let Some(mut group) = brush::expand_along(d, n, paths.map(AsRef::as_ref)) else { return Ok(None) };
+    if let Some(base) = group.children_mut().and_then(|children| children.first_mut()).filter(|base| base.is_compound_shape()) {
+        Arc::make_mut(base).appearance.effects.retain(|effect| effects::is_geometry(&effect.id) || effects::is_pathfinder(&effect.id));
+    }
+    // The effects left by evaluation act on the composite, so they follow the whole replacement.
+    group.appearance.effects = evaluated.appearance.effects.clone();
+    Ok(Some(group))
+}
+
 pub(super) fn expand_brush(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
     let ids: Vec<NodeId> = ids.into_iter().filter(|id| s.doc().ok().and_then(|st| st.doc.node(*id)).is_some_and(brush::has_brush)).collect();
@@ -919,15 +952,7 @@ pub(super) fn expand_brush(s: &mut Session, p: &Value) -> Result<Value> {
         let mut out = vec![];
         for id in &ids {
             let Some(n) = d.node(*id).cloned() else { continue };
-            let expanded = if n.is_compound_shape() {
-                // Its brush art follows the outline of the area its members make.
-                let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
-                let area = vectorcraft_render::effects::compound_shape_art(Some(d), &n, Some(&hook))
-                    .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
-                brush::expand_along(d, &n, &area)
-            } else {
-                brush::expand(d, &n)
-            };
+            let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
             let Some(g) = expanded else { continue };
             let g = d.reid(&g);
             let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
