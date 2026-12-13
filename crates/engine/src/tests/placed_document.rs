@@ -1238,6 +1238,61 @@ fn an_ai_saved_without_pdf_compatibility_places_the_requested_artboard() {
 }
 
 #[test]
+fn placed_editing_art_keeps_only_the_selected_artboards_fill() {
+    let dir = Folder::new("placed-editing-artboard-fill");
+    for format in ["ai", "vectorcraft", "eps"] {
+        for filled in [true, false] {
+            let mut d = Document::new(100.0, 50.0);
+            d.artboards[0].color = Some(Color::rgb8(255, 0, 0));
+            // Overlapping boards expose a fill accidentally taken from an unselected board.
+            let mut second = d.artboards[0].clone();
+            second.id = 2;
+            second.color = filled.then(|| Color::rgb8(BLUE[0], BLUE[1], BLUE[2]));
+            d.artboards.push(second);
+            let layer = d.layers[0].id;
+            let id = d.alloc_id();
+            d.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(40.0, 15.0, 60.0, 35.0)), look(RED))).unwrap();
+            let path = dir.file(&format!("fill-{filled}.{format}"));
+            let options = if format == "ai" { json!({"pdfCompatible": false}) } else { json!({}) };
+            write(&path, &cmd::fileio::encode_all(&d, format, &options).unwrap().files[0].1);
+            for link in [false, true] {
+                for crop in ["crop", "bounding"] {
+                    let mut s = session();
+                    let params = json!({"path": path, "link": link, "page": 2, "crop": crop, "at": [200, 150]});
+                    let r = s.execute("file.place", &params).unwrap();
+                    let id = NodeId(r["ids"][0].as_u64().unwrap());
+                    let check = |s: &Session| {
+                        let image = vectorcraft_render::Renderer::new().render_region(
+                            &s.doc().unwrap().doc,
+                            Rect::new(150.0, 125.0, 250.0, 175.0),
+                            1.0,
+                            false,
+                        );
+                        let pixel = image.pixel(5, 5);
+                        if filled {
+                            assert!(near([pixel[0], pixel[1], pixel[2]], BLUE) && pixel[3] == 255, "{params}: {pixel:?}");
+                        } else {
+                            assert_eq!(pixel[3], 0, "{params}: no fill stays transparent");
+                        }
+                        let pixel = image.pixel(50, 25);
+                        assert!(near([pixel[0], pixel[1], pixel[2]], RED), "{params}: artwork stays above the fill");
+                    };
+                    check(&s);
+                    if link {
+                        s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+                        check(&s);
+                    }
+                    let before = s.doc().unwrap().doc.layers.clone();
+                    let error = s.execute("file.place", &json!({"path": path, "link": link, "page": 3})).unwrap_err();
+                    assert!(error.to_string().contains("page 3"), "{error}");
+                    assert_eq!(s.doc().unwrap().doc.layers, before, "a missing page leaves the document unchanged");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_ai_saved_without_pdf_compatibility_cannot_open_as_linked_pdf_pages() {
     let dir = Folder::new("open-ai-editing-only-as-pdf-pages");
     let path = dir.file("badge.ai");

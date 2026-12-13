@@ -500,6 +500,13 @@ fn load_into(
         (l.doc, l.warnings)
     };
     doc.drop_edit_modes();
+    // Native editing data stores the page fill as metadata, rather than a layer object.
+    if !matches!(format.id, "svg" | "svgz" | "dxf" | "hpgl")
+        && !fileio::reads_as_dwg(format.id)
+        && let Some(filled) = doc.with_artboard_fills([page - 1])
+    {
+        doc = filled;
+    }
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
     let layers = std::mem::take(&mut doc.layers);
     let symbols = doc.symbol_boxes();
@@ -635,6 +642,10 @@ pub(crate) fn pdf_art(
         super::links::resolve(&mut doc, super::links::LinkBase::file(path), false, false);
     }
     doc.drop_edit_modes();
+    // Restored artwork keeps its fill in artboard metadata; only this page's fill is placed.
+    if alone && let Some(filled) = doc.with_artboard_fills([index]) {
+        doc = filled;
+    }
     let layers = std::mem::take(&mut doc.layers);
     let symbols = doc.symbol_boxes();
     // The page placed is a PDF import's only one, with one layer; the editing data's art is

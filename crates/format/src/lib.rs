@@ -1286,6 +1286,9 @@ mod tests {
 
     #[test]
     fn file_info_keeps_the_pdf_preference_without_artboards() {
+        for bytes in [b"".as_slice(), b"not a native file", b"{\"pdfCompatible\":false,\"document\":", b"\x1f\x8b"] {
+            assert_eq!(pdf_compatibility_preference(bytes), None, "unreadable data has no preference");
+        }
         let mut d = Document::new(10.0, 10.0);
         d.artboards.clear();
         for compatible in [false, true] {
