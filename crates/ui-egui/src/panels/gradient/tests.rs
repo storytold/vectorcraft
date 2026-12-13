@@ -421,6 +421,74 @@ fn a_stops_opacity_steps_at_every_arrow_press() {
     }
 }
 
+/// The selected freeform point follows a wheel run over its Opacity or Spread before the run ends, and the run is one
+/// undo step that leaves the other points alone.
+#[test]
+fn a_wheel_run_on_a_point_shows_in_the_gradient_as_it_turns() {
+    use craft::ui::testing::pointer::{moved, wheel_lines};
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+    app.run("paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5, "spread": 0.5})).unwrap();
+    let mut rig = Rig::new(app);
+    let points = |rig: &Rig| fill(&rig.app()).freeform.unwrap().points.iter().map(|p| (p.opacity, p.spread)).collect::<Vec<_>>();
+    let steps = |rig: &Rig| rig.app().session.active().unwrap().history.undo.len();
+    let (before, depth) = (points(&rig), steps(&rig));
+    for (label, turned) in [("Opacity", (0.53, 0.5)), ("Spread", (0.5, 0.53))] {
+        let mut want = before.clone();
+        want[0] = turned;
+        rig.click(label);
+        let at = rig.at(label);
+        for _ in 0..3 {
+            rig.fixture.frame(vec![moved(at), wheel_lines(1.0)]);
+        }
+        rig.fixture.frame(vec![]);
+        assert_eq!((points(&rig), steps(&rig)), (want.clone(), depth), "{label} shows before the run ends");
+        rig.fixture.advance(craft::behavior::GESTURE_GAP * 2.0).idle(3);
+        assert_eq!((points(&rig), steps(&rig)), (want, depth + 1), "{label} is one undo step");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        rig.fixture.settle();
+        assert_eq!(points(&rig), before, "{label}");
+    }
+}
+
+/// Clearing the selected freeform point during a wheel run or typing in its Opacity or Spread ends the edit: the point
+/// keeps the value it showed, as one undo step, and no preview stays open.
+#[test]
+fn clearing_the_point_ends_an_edit_of_its_opacity_or_spread() {
+    use craft::ui::testing::pointer::{moved, wheel_lines};
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5, "spread": 0.5})).unwrap();
+    let mut rig = Rig::new(app);
+    let point = |rig: &Rig| fill(&rig.app()).freeform.map(|f| (f.points[0].opacity, f.points[0].spread)).unwrap();
+    let steps = |rig: &Rig| rig.app().session.active().unwrap().history.undo.len();
+    let depth = steps(&rig);
+    for (label, typed, want) in
+        [("Opacity", false, (0.52, 0.5)), ("Opacity", true, (0.2, 0.5)), ("Spread", false, (0.5, 0.52)), ("Spread", true, (0.5, 0.2))]
+    {
+        rig.app().run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        rig.fixture.settle();
+        if typed {
+            rig.type_unfinished(label, "20");
+        } else {
+            rig.click(label);
+            let at = rig.at(label);
+            for _ in 0..2 {
+                rig.fixture.frame(vec![moved(at), wheel_lines(1.0)]);
+            }
+        }
+        assert_eq!((point(&rig), steps(&rig)), (want, depth), "{label}, typed {typed}: the value shows");
+        rig.app().run("paint.freeform.selectPoint", json!({"index": null})).unwrap();
+        rig.fixture.frame(vec![]);
+        rig.fixture.advance(craft::behavior::GESTURE_GAP * 2.0).idle(3);
+        assert!(!rig.app().session.in_interaction(), "{label}, typed {typed}: no preview is open");
+        assert_eq!((point(&rig), steps(&rig)), (want, depth + 1), "{label}, typed {typed}: the value stays as one undo step");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(point(&rig), (0.5, 0.5), "{label}, typed {typed}");
+    }
+}
+
 /// An unfinished value in a freeform point's Opacity or Spread field does not reach the next point selected, and one
 /// in Angle does not reach another object's gradient.
 #[test]
@@ -1017,6 +1085,64 @@ fn a_removed_location_gesture_commits_the_preview_it_opened() {
     assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the removed preview keeps the moved stop, selected");
 }
 
+/// A Word Gap step settles a typed Location as its own step and keeps its moved stop selected. Enter or Escape in
+/// Location keeps both steps, and a Location committed without another field's step moves its stop normally.
+#[test]
+fn stepping_word_gap_keeps_a_location_being_typed() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    for (step, end) in [(true, Key::Enter), (false, Key::Enter), (true, Key::Escape)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let id = app.run("text.create", json!({"x": 10, "y": 10, "text": "Panel\ntext", "area": {"width": 100, "height": 120}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("type.dynamicText", json!({"ids": [id], "on": true, "lineGap": 2})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let base = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, |app, ui| {
+            show(app, ui);
+            crate::panels::properties::type_sections(app, ui);
+        });
+        panel.click_role("Location", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("80");
+        assert!(panel.app().session.in_interaction());
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), base);
+        if step {
+            panel.click_part("Word Gap", craft::ui::text::NumberField::STEP_UP, Modifiers::NONE);
+            assert!(!panel.app().session.in_interaction());
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), base + 2);
+        }
+        let word_gap = {
+            let app = panel.app();
+            let vectorcraft_doc::NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+                panic!("the area text frame remains");
+            };
+            text.area.block_gaps().0
+        };
+        if step {
+            assert!(word_gap > 100.0, "Word Gap steps up");
+        } else {
+            assert_eq!(word_gap, 100.0);
+        }
+        panel.key(end, Modifiers::NONE);
+        let app = panel.app();
+        let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+        assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the moved stop stays selected");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), base + if step { 2 } else { 1 });
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+            panic!("the area text frame remains");
+        };
+        assert_eq!(text.area.block_gaps().0, word_gap, "ending Location keeps the Word Gap value");
+        assert!(!app.session.in_interaction());
+        assert!(app.settled_previews.is_empty());
+    }
+}
+
 /// A Location scrub that begins inside another edit's preview and loses its stop before its first write leaves that
 /// preview open on its Commit.
 #[test]
@@ -1567,6 +1693,7 @@ fn a_location_commit_with_a_lost_stop_leaves_its_joined_preview_open() {
 /// before that preview.
 fn released_into_a_joined_preview() -> (VectorcraftApp, Vec<GradientStop>) {
     let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true})).unwrap();
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
     let before = fill(&app).gradient.stops;
     app.begin_interaction("Other edit").unwrap();
@@ -3136,4 +3263,64 @@ fn a_color_drag_during_a_location_gesture_keeps_recoloring_the_moved_stop() {
     }
     let hexes: Vec<String> = fill(&app).gradient.stops.iter().map(|s| s.color.to_hex()).collect();
     assert_eq!(hexes, ["#ffffff", "#404040", "#0000ff", "#000000"], "only the moved stop takes the drag's colors");
+}
+
+/// A Color Wheel opacity drag on the stop a Location gesture moved past its neighbor inside another edit's preview
+/// changes that stop on every update, and the panel's passes between the updates keep finding the changed stop.
+#[test]
+fn an_opacity_drag_in_a_joined_location_preview_keeps_changing_the_moved_stop() {
+    use crate::panels::color::{Target as ColorTarget, target_now};
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert_eq!(app.session.shown_stop(), Some(2), "the gray stop moved past its neighbor");
+    for opacity in [0.75, 0.5, 0.25] {
+        assert!(!end_lost_location_scrub(&mut app), "the panel's pass finds the moved stop before {opacity}");
+        let tgt = target_now(&app);
+        assert!(matches!(tgt, ColorTarget::Stop { index: 2, .. }), "the drag targets the moved stop before {opacity}");
+        crate::panels::color_wheel::apply_opacity(&mut app, &tgt, opacity, Live::Dragging);
+    }
+    let opacities: Vec<f32> = fill(&app).gradient.stops.iter().map(|s| s.opacity).collect();
+    assert_eq!(opacities, [1.0, 1.0, 0.25, 1.0], "only the moved stop takes the drag's opacities");
+    assert!(app.session.in_interaction(), "the other edit's preview stays open");
+}
+
+/// A hex value typed into the Color Wheel for the stop a released Location scrub moved inside another edit's preview
+/// recolors that stop and commits the preview, and the recolored stop is selected afterward.
+#[test]
+fn a_typed_hex_in_a_joined_location_preview_selects_the_recolored_stop() {
+    use crate::panels::color::{Target as ColorTarget, target_now};
+    let (mut app, _) = released_into_a_joined_preview();
+    let tgt = target_now(&app);
+    assert!(matches!(tgt, ColorTarget::Stop { index: 2, .. }), "the hex field edits the moved stop");
+    crate::panels::color_wheel::apply_typed(&mut app, &tgt, Color::from_hex("#ff0000").unwrap(), None);
+    end_lost_location_scrub(&mut app);
+    assert!(!app.session.in_interaction(), "the typed value commits the preview");
+    assert_eq!(hexes(&app), ["#ffffff", "#404040", "#ff0000", "#000000"], "only the moved stop takes the typed color");
+    assert_eq!(app.session.selected_stop(), Some(2), "the recolored stop is selected");
+}
+
+/// Picking a linked Document Colors tint for the stop a Location scrub moved commits the joined preview and keeps
+/// the recolored stop selected at that tint.
+#[test]
+fn a_linked_document_color_in_a_joined_location_preview_selects_the_recolored_stop() {
+    use crate::panels::color::{Target as ColorTarget, target_now};
+    use crate::panels::color_wheel::{Used, apply_used};
+    let (mut app, _) = released_into_a_joined_preview();
+    let tint = 0.5;
+    let color = app.session.active().unwrap().doc.tint_paint("Ink", tint).unwrap().color().unwrap();
+    let used = Used { color, hex: color.to_hex(), count: 1, link: Some(("Ink".into(), tint)) };
+    assert!(app.session.in_interaction(), "the Location scrub leaves the joined preview open");
+    let tgt = target_now(&app);
+    assert!(matches!(tgt, ColorTarget::Stop { index: 2, .. }), "the pick targets the moved stop");
+    apply_used(&mut app, &tgt, &used, false);
+    end_lost_location_scrub(&mut app);
+    assert!(!app.session.in_interaction(), "the pick commits the preview");
+    assert_eq!(hexes(&app), ["#ffffff", "#404040", used.hex.as_str(), "#000000"], "only the moved stop takes the picked color");
+    let stops = fill(&app).gradient.stops;
+    assert_eq!(stops[2].swatch.as_deref(), Some("Ink"), "the moved stop keeps the swatch link");
+    assert_eq!(stops[2].tint, tint, "the moved stop keeps the swatch tint");
+    assert_eq!(app.session.selected_stop(), Some(2), "the recolored stop is selected");
 }
