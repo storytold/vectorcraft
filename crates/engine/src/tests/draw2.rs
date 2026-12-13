@@ -5416,6 +5416,37 @@ fn segment_edits_reject_ineligible_targets_without_history() {
     }
 }
 
+/// A command between press and release must not retarget a stored segment index.
+#[test]
+fn modified_segment_press_cancels_after_external_anchor_insertion() {
+    for mods in [Mods { alt: true, cmd: true, ..Mods::default() }, Mods { alt: true, shift: true, ..Mods::default() }] {
+        let mut s = session();
+        let id = NodeId(
+            s.execute("path.create", &json!({"d": "M60 100 C90 20 150 20 180 100 C210 180 270 180 300 100"})).unwrap()["id"].as_u64().unwrap(),
+        );
+        s.execute("paint.setStroke", &json!({"color": "#143f7d"})).unwrap();
+        let v = view();
+        s.select_tool("directSelection", v).unwrap();
+        let event = |kind| PointerEvent::new(kind, 240.0, 160.0).with_mods(mods);
+        s.pointer(&event(PointerKind::Down), v).unwrap();
+        s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let selection = s.doc().unwrap().selection.clone();
+        let undo = undo_steps(&s);
+        s.pointer(&event(PointerKind::Up), v).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "release must not edit a renumbered segment");
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(undo_steps(&s), undo);
+        // A fresh press resolves segment 2 from the current geometry.
+        s.pointer(&event(PointerKind::Down), v).unwrap();
+        s.pointer(&event(PointerKind::Up), v).unwrap();
+        assert_ne!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
 #[test]
 fn modified_segment_press_cancellation_never_edits_geometry() {
     let mut s = session();

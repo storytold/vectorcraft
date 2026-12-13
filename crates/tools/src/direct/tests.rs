@@ -2031,6 +2031,54 @@ fn segment_preview_yields_to_text_mesh_and_blend_controls() {
 }
 
 #[test]
+fn segment_preview_rejects_stale_indices_and_missing_geometry() {
+    let (mut d, id) = arch_doc();
+    let selection = Selection::default();
+    let paint = paint();
+    let mods = Mods { shift: true, alt: true, ..Mods::default() };
+    let c = cx(&d, &selection, &paint);
+    let target = DirectSelectionTool::new(false).segment_edit_at(&c, Point::new(150.0, 262.5), mods).unwrap();
+    assert!(target.overlay(&c).is_some());
+    for revision in [(0, 1), (1, 0)] {
+        assert!(target.overlay(&ToolContext { revision, ..c }).is_none());
+    }
+    let mut invalid = target;
+    invalid.segment = 99;
+    assert!(invalid.overlay(&c).is_none());
+    invalid = target;
+    invalid.subpath = 99;
+    assert!(invalid.overlay(&c).is_none());
+    d.remove(id).unwrap();
+    assert!(target.overlay(&cx(&d, &selection, &paint)).is_none());
+}
+
+#[test]
+fn pending_segment_edit_rejects_changed_document_identity_or_revision() {
+    let (d, _) = arch_doc();
+    let selection = Selection::default();
+    let paint = paint();
+    let c = cx(&d, &selection, &paint);
+    for revision in [(0, 1), (1, 0)] {
+        for kind in [PointerKind::Up, PointerKind::Drag] {
+            for mods in [Mods { shift: true, alt: true, ..Mods::default() }, Mods { cmd: true, alt: true, ..Mods::default() }] {
+                let mut t = DirectSelectionTool::new(false);
+                let event = |kind, x| PointerEvent::new(kind, x, 262.5).with_mods(mods);
+                assert!(t.pointer(&c, &event(PointerKind::Down, 150.0)).is_empty());
+                assert!(matches!(t.state, State::SegmentEdit { .. }));
+                let changed = ToolContext { revision, ..c };
+                let x = if kind == PointerKind::Drag { 182.0 } else { 150.0 };
+                assert!(t.pointer(&changed, &event(kind, x)).is_empty(), "stale {kind:?} at {revision:?}");
+                assert!(matches!(t.state, State::Idle));
+                assert!(t.pointer(&changed, &event(PointerKind::Up, x)).is_empty());
+                t.pointer(&changed, &event(PointerKind::Down, 150.0));
+                let actions = t.pointer(&changed, &event(PointerKind::Up, 150.0));
+                assert!(matches!(actions.as_slice(), [Action::Exec(cmd, _)] if cmd == "path.editSegment"));
+            }
+        }
+    }
+}
+
+#[test]
 fn group_selection_modified_segment_clicks_keep_the_group_gesture() {
     let (d, _) = arch_doc();
     let selection = Selection::default();

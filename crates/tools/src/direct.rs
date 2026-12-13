@@ -1021,6 +1021,7 @@ struct SegmentEdit {
     subpath: usize,
     segment: usize,
     operation: SegmentOperation,
+    revision: (u64, u64),
 }
 
 impl SegmentEdit {
@@ -1040,7 +1041,7 @@ impl SegmentEdit {
         if operation == SegmentOperation::Straighten && sp.segment_is_line(segment) {
             return None;
         }
-        Some(Self { id, subpath, segment, operation })
+        Some(Self { id, subpath, segment, operation, revision: cx.revision })
     }
 
     fn action(self) -> Action {
@@ -1052,6 +1053,9 @@ impl SegmentEdit {
     }
 
     fn overlay(self, cx: &ToolContext) -> Option<Overlay> {
+        if self.revision != cx.revision {
+            return None;
+        }
         let sp = cx.doc.node(self.id)?.path_data()?.subpaths.get(self.subpath)?;
         if self.segment >= sp.segment_count() {
             return None;
@@ -1822,6 +1826,11 @@ impl DirectSelectionTool {
 
     /// Keep a modified press as a click until it moves beyond the normal drag threshold.
     fn continue_segment_edit(&mut self, cx: &ToolContext, ev: &PointerEvent, press: PointerEvent, target: SegmentEdit) -> Vec<Action> {
+        // Segment indices and the fallback selection belong to the press snapshot.
+        if target.revision != cx.revision {
+            self.state = State::Idle;
+            return vec![];
+        }
         let distance = ev.pos.distance(press.pos);
         let threshold = cx.tol(3.0);
         match ev.kind {
