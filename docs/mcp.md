@@ -774,6 +774,10 @@ while an export runs (#2165, #2171, #2172):
   (every ordinary edit is over in milliseconds) runs to its end, but its reply is dropped all the
   same. Against a running app (`--connect`) the server stops waiting and drops the connection, but
   the app cannot be told to stop what it started.
+  Print jobs also check for cancellation while reading separated image plates and between output
+  sheets. In headless mode, the existing output file stays intact if the job observes cancellation
+  before replacing it. A cancel after replacement can still suppress the reply. With `--connect`,
+  the app can finish the print job and replace the file.
 - **Progress.** A request with `_meta.progressToken` gets `notifications/progress`
   ([spec](https://modelcontextprotocol.io/specification/2025-06-18/basic/utilities/progress)) before
   its reply: the PDF writer reports "Writing page 2 of 5" with `progress` 2 and `total` 5, raster
