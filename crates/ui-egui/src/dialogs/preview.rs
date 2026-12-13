@@ -32,13 +32,14 @@ struct Owner {
 }
 
 impl LivePreview {
-    /// Whether the active document's interaction is the one this preview ran in.
+    /// Whether the active document's interaction is the one this preview ran in, and no panel's drag has taken it over.
     fn owns(&self, app: &VectorcraftApp) -> bool {
         let Some(owner) = &self.owner else { return false };
         app.session.active().is_some_and(|state| {
             (state.uid, state.reverts) == owner.document
                 && state.interaction.as_ref().is_some_and(|interaction| {
-                    owner.selection.as_ptr() == Arc::as_ptr(&interaction.selection) || (owner.marked && interaction.dialog)
+                    interaction.dialog_preview
+                        && (owner.selection.as_ptr() == Arc::as_ptr(&interaction.selection) || (owner.marked && interaction.dialog))
                 })
         })
     }
@@ -91,6 +92,9 @@ impl LivePreview {
         if let Err(e) = app.begin_interaction(label) {
             app.status(e);
             return None;
+        }
+        if let Some(interaction) = app.session.active_mut().and_then(|state| state.interaction.as_mut()) {
+            interaction.dialog_preview = true;
         }
         let answer = match crate::addons::dialogs::with_opening_artboard(app, cmd, |app| app.session.preview(cmd, params)) {
             Ok(v) => Ok(v),
