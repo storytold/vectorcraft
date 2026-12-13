@@ -1322,7 +1322,7 @@ mod tests {
         let rev = |app: &VectorcraftApp, panel: &mut GraphicStylesPanel, i: usize, preview: Preview| {
             let d = doc(app);
             let looks = look_hashes(panel, app);
-            style_thumbs(app, &d, &looks, preview).revision(&d.graphic_styles[i].name, &request)
+            style_thumbs(app, &d, &looks, preview, STYLE_THUMBS).revision(&d.graphic_styles[i].name, &request)
         };
         app.session.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
         app.session.execute("graphicStyle.new", &json!({"name": "Red"})).unwrap();
