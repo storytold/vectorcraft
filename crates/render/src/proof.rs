@@ -436,8 +436,9 @@ pub(crate) fn plate_image(lut: &PlateLut, key: &ImageKey, pm: &Pixmap, blob: Opt
             });
             for (o, p) in out.data_mut().iter_mut().zip(inks.data.as_chunks::<4>().0) {
                 let [x, y, z, _] = t.apply(p.map(|v| f32::from(v) / 255.0));
-                let [r, g, b] = lab::xyz_to_srgb([x, y, z]).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                *o = PremulRgba8 { r, g, b, a: 255 };
+                let a = o.a;
+                let [r, g, b] = lab::xyz_to_srgb([x, y, z]).map(|v| (v.clamp(0.0, 1.0) * f32::from(a)).round() as u8);
+                *o = PremulRgba8 { r, g, b, a };
             }
         }
         None => {
