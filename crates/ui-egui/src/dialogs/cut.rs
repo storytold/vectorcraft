@@ -1328,10 +1328,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let p = params(&catalog, &fields);
     let Some(key) = preview_key(app, &p) else {
-        // No document: what was shown belonged to the one that closed.
+        // The old preview and its error belong to the document that closed.
         if let Some(open) = app.cut_dialog.as_mut() {
-            open.shown = None;
+            let had_preview = open.shown.take().is_some();
             open.transcript = None;
+            if had_preview && !refused {
+                set_field(app, ERROR, None);
+            }
         }
         set_field(app, PREVIEW, None);
         set_field(app, TRANSCRIPT, None);

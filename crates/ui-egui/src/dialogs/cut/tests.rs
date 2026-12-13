@@ -541,6 +541,19 @@ fn closing_the_last_document_clears_the_preview_and_the_dry_run() {
 }
 
 #[test]
+fn closing_the_last_document_clears_its_preview_error() {
+    let mut app = opened();
+    app.run("select.none", json!({})).unwrap();
+    frame(&mut app);
+    assert!(fields(&app).text(ERROR).is_some_and(|error| error.contains("nothing to cut")));
+
+    assert!(app.session.close_document(0));
+    frame(&mut app);
+    assert!(fields(&app).text(ERROR).is_none(), "the error belonged to the drawing that closed");
+    assert!(app.run("ui.cutDryRun", json!({})).unwrap_err().contains("no document"));
+}
+
+#[test]
 fn a_dry_run_for_settings_changed_back_is_not_shown_beside_the_preview() {
     let mut app = opened();
     assert_eq!(reply(&app, PREVIEW)["pathCount"], 1);
