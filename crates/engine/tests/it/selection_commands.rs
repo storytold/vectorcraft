@@ -577,10 +577,8 @@ fn corner_recuts_expand_independent_anchors_alongside_selected_segments() {
                 let segments = st.selection.segments.get(&id).cloned().unwrap_or_default();
                 let expected_segment = segment + usize::from(corner > 0 && corner <= segment) + usize::from(cut_segment_start && segment > 0);
                 assert_eq!(segments, [(0, expected_segment)].into(), "{command}, corner {corner}");
-                for (si, k) in [(0, expected_segment)] {
-                    let n = node.path_data().unwrap().subpaths[si].anchors.len();
-                    expected.extend([(si, k), (si, (k + 1) % n)]);
-                }
+                let n = node.path_data().unwrap().subpaths[0].anchors.len();
+                expected.extend([(0, expected_segment), (0, (expected_segment + 1) % n)]);
                 assert_eq!(st.selection.anchors.get(&id), Some(&expected), "{command}, corner {corner}, cut edge start {cut_segment_start}");
                 let after = st.selection.clone();
                 s.execute(command, &p).unwrap();
@@ -1088,4 +1086,24 @@ fn wrapped_fractional_pie_angles_clear_selection_if_the_piece_count_changes() {
     assert!(st.doc.node(id).unwrap().path_data().unwrap().anchor_count() > count);
     assert_eq!(st.selection.key_anchor, None);
     assert!(!st.selection.anchors.contains_key(&id));
+}
+
+#[test]
+fn distribution_preserves_an_unkeyed_stationary_live_endpoint() {
+    for command in ["object.distribute", "object.distributeSpacing"] {
+        let (mut s, _, _) = session();
+        let id = NodeId(s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+        let other = NodeId(s.execute("path.create", &json!({"d": "M10 0 L40 0"})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+        s.execute("select.anchors", &json!({"id": other.0, "anchors": [[0, 0], [0, 1]], "mode": "add"})).unwrap();
+        let before = s.active().unwrap().doc.node(id).unwrap().clone();
+        let mut p = json!({"to": "selection"});
+        if command == "object.distribute" {
+            p["horizontal"] = json!("center");
+        }
+        s.execute(command, &p).unwrap();
+        assert_eq!(s.active().unwrap().doc.node(id), Some(&before));
+        let points: Vec<_> = s.active().unwrap().doc.node(other).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p.x).collect();
+        assert_eq!(points, vec![20.0, 40.0]);
+    }
 }
