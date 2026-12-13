@@ -4,7 +4,18 @@ use craft_geom::{BezPath, PathEl, Point, Rect, Shape, kurbo::QuadBez};
 use std::fmt::Write as _;
 use write_fonts::tables::glyf::Bbox;
 
+impl Letters {
+    pub fn check_format(&self, format: &str) -> Result<(), String> {
+        match format {
+            "otf" if !self.plan.masters.is_empty() => Err("Choose TTF, WOFF or WOFF2 for variable weights.".into()),
+            "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
+            _ => Ok(()),
+        }
+    }
+}
+
 pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+    letters.check_format(format)?;
     let family = family.trim();
     for (&ch, (path, _)) in letters.iter() {
         if !path.is_finite() || path.area() == 0. {

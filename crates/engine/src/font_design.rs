@@ -1,6 +1,7 @@
 use craft_geom::{BezPath, Rect};
 use std::collections::BTreeMap;
 pub struct Letters {
+    pub(crate) plan: crate::font_opentype::Plan,
     pub(crate) baseline: i16,
     pub(crate) glyphs: BTreeMap<char, (BezPath, u16)>,
 }
@@ -15,7 +16,7 @@ impl std::ops::Deref for Letters {
 #[cfg(test)]
 impl<const N: usize> From<[(char, (BezPath, u16)); N]> for Letters {
     fn from(entries: [(char, (BezPath, u16)); N]) -> Self {
-        Self { baseline: 800, glyphs: entries.into() }
+        Self { baseline: 800, glyphs: entries.into(), plan: Default::default() }
     }
 }
 
@@ -25,7 +26,7 @@ use write_fonts::{
     tables::{
         cmap::Cmap,
         glyf::{GlyfLocaBuilder, Glyph, SimpleGlyph},
-        head::Head,
+        head::{Flags, Head},
         hhea::Hhea,
         hmtx::{Hmtx, LongMetric},
         maxp::Maxp,
@@ -44,7 +45,7 @@ pub(crate) fn validate_coordinates(path: &BezPath) -> Result<(), String> {
     Ok(())
 }
 
-fn outline(path: &BezPath) -> Result<SimpleGlyph, String> {
+fn quadratic(path: &BezPath) -> Result<BezPath, String> {
     validate_coordinates(path)?;
     let mut out = BezPath::new();
     let mut last = None;
@@ -84,7 +85,60 @@ fn outline(path: &BezPath) -> Result<SimpleGlyph, String> {
     if out.area() == 0. {
         return Err("Remove stray points and collapsed contours.".into());
     }
-    let glyph = SimpleGlyph::from_bezpath(&out).map_err(|e| format!("Invalid outline: {e:?}"))?;
+    Ok(out)
+}
+
+fn outline(path: &BezPath) -> Result<SimpleGlyph, String> {
+    checked_glyph(SimpleGlyph::from_bezpath(&quadratic(path)?).map_err(|e| format!("Invalid outline: {e:?}"))?)
+}
+
+pub(crate) fn masters(a: &BezPath, b: &BezPath) -> Result<(SimpleGlyph, SimpleGlyph), String> {
+    let invalid = "Match contour counts, point order and curve types for both weight masters.";
+    validate_coordinates(a)?;
+    validate_coordinates(b)?;
+    if a.elements().len() != b.elements().len() {
+        return Err(invalid.into());
+    }
+    let mut paths = [BezPath::new(), BezPath::new()];
+    let mut previous = None;
+    for (p, q) in a.iter().zip(b.iter()) {
+        match (p, q) {
+            (PathEl::CurveTo(c, d, end), PathEl::CurveTo(e, f, target)) => {
+                let (start, other) = previous.ok_or(invalid)?;
+                let cubics = [CubicBez::new(start, c, d, end), CubicBez::new(other, e, f, target)];
+                let splines = craft_geom::kurbo::cubics_to_quadratic_splines(&cubics, 0.35).ok_or("Simplify the weight master curves.")?;
+                for (path, spline) in paths.iter_mut().zip(splines) {
+                    for quad in spline.to_quads() {
+                        path.quad_to(quad.p1, quad.p2);
+                    }
+                }
+                previous = Some((end, target));
+            }
+            _ => {
+                previous = match (p, q) {
+                    (PathEl::MoveTo(a), PathEl::MoveTo(b))
+                    | (PathEl::LineTo(a), PathEl::LineTo(b))
+                    | (PathEl::QuadTo(_, a), PathEl::QuadTo(_, b)) => Some((a, b)),
+                    (PathEl::ClosePath, PathEl::ClosePath) => None,
+                    _ => return Err(invalid.into()),
+                };
+                paths[0].push(p);
+                paths[1].push(q);
+            }
+        }
+        if paths[0].elements().len() > 32000 {
+            return Err("Simplify the weight master curves.".into());
+        }
+    }
+    let mut glyphs = SimpleGlyph::interpolatable_glyphs_from_bezpaths(&[quadratic(&paths[0])?, quadratic(&paths[1])?])
+        .map_err(|_| "Match contour counts, point order and curve types for both weight masters.")?
+        .into_iter();
+    let first = checked_glyph(glyphs.next().ok_or("Missing regular outline.")?)?;
+    let second = checked_glyph(glyphs.next().ok_or("Missing heavy outline.")?)?;
+    Ok((first, second))
+}
+
+fn checked_glyph(glyph: SimpleGlyph) -> Result<SimpleGlyph, String> {
     let collapsed = glyph.contours.iter().any(|contour| {
         let mut points = contour.iter().map(|p| (i64::from(p.x), i64::from(p.y)));
         let Some(a) = points.next() else { return true };
@@ -240,7 +294,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let family = family.trim();
     let ps = format!("{}-Regular", family.replace(' ', ""));
     let names = [family.to_owned(), "Regular".into(), format!("1.000;{ps}"), format!("{family} Regular"), "Version 1.000".into(), ps];
-    let name = Name::new(names.into_iter().enumerate().map(|(i, s)| NameRecord::new(3, 1, 0x409, NameId::new(i as u16 + 1), s.into())).collect());
+    let mut name = Name::new(names.into_iter().enumerate().map(|(i, s)| NameRecord::new(3, 1, 0x409, NameId::new(i as u16 + 1), s.into())).collect());
     let mut ids = BTreeMap::from([(' ', 1u16)]);
     let mut builder = GlyfLocaBuilder::new();
     let mut metrics = vec![LongMetric::new(600, 50), LongMetric::new(300, 0)];
@@ -256,7 +310,11 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         let bbox = if cff {
             crate::font_formats::cubic_bounds(path).map_err(|e| format!("{e}\n{ch}"))?
         } else {
-            let g = outline(path).map_err(|e| format!("{e}\n{ch}"))?;
+            let g = match letters.plan.masters.get(&ch) {
+                Some(master) => masters(path, &letters[master].0).map(|(regular, _)| regular),
+                None => outline(path),
+            }
+            .map_err(|e| format!("{e}\n{ch}"))?;
             points = points.max(g.contours.iter().map(|c| c.len()).sum::<usize>());
             contours = contours.max(g.contours.len());
             builder.add_glyph(&g).map_err(|e| e.to_string())?;
@@ -279,8 +337,15 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     }
     let timestamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
     let date = write_fonts::types::LongDateTime::new(timestamp as i64 + 2_082_844_800);
+    let mut flags = Flags::empty();
+    if web {
+        flags |= Flags::LOSSLESS_TRANSFORMED_FONT_DATA;
+    }
+    if !letters.plan.masters.is_empty() {
+        flags |= Flags::LSB_AT_X_0;
+    }
     let head = Head {
-        flags: if web { write_fonts::tables::head::Flags::LOSSLESS_TRANSFORMED_FONT_DATA } else { Default::default() },
+        flags,
         created: date,
         modified: date,
         font_revision: Fixed::ONE,
@@ -342,6 +407,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         max_component_depth: Some(0),
     };
     let mut font = FontBuilder::new();
+    crate::font_opentype::add_tables(&mut font, &mut name, letters, &ids, cff)?;
     font.add_table(&head)
         .and_then(|f| f.add_table(&hhea))
         .and_then(|f| f.add_table(&Hmtx::new(metrics, vec![])))
