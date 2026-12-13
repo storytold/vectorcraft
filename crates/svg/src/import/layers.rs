@@ -453,7 +453,8 @@ pub(super) fn apply_settings(doc: &mut vectorcraft_doc::Document, (units, guides
     let mut by_layer: HashMap<NodeId, Vec<Arc<Node>>> = HashMap::new();
     for g in guides {
         let layer = g.layer.as_deref().and_then(|name| layers.get(name).copied()).unwrap_or(home);
-        let mut node = Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: board.filter(|_| g.artboard) });
+        let mut node =
+            Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: 0.0, artboard: board.filter(|_| g.artboard) });
         node.name = g.name;
         node.visible = !g.hidden;
         node.locked = g.locked;
