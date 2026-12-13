@@ -141,6 +141,14 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
         if advance > 16000. || !(-16000. ..=16000.).contains(&left) || width > 16000. {
             return Err(format!("The imported glyph exceeds the editor's coordinate limit.\n{ch}"));
         }
+        let normalized = Affine::new([scale, 0., 0., scale, 20. - bounds.x0 * scale, 0.]) * &path;
+        let bearing = left as i16;
+        let positioned = if bytes.starts_with(b"OTTO") {
+            crate::font_formats::cff_outline(&normalized, Some(bearing)).map(|_| ())
+        } else {
+            crate::font_design::outline(&normalized).and_then(|glyph| crate::font_design::place_bearing(glyph, Some(&bearing))).map(|_| ())
+        };
+        positioned.map_err(|error| format!("The imported glyph cannot be exported with its original metrics.\n{ch} {error}"))?;
         if index % 16 == 0 && index > 0 {
             x = 0.;
             y += row_height;
@@ -211,7 +219,7 @@ mod tests {
         let block = Rect::new(-30., -60., 340., 680.).to_path(0.1);
         let source = Letters::from([('A', (block.clone(), 520)), ('B', (block, 610))]);
         for format in ["ttf", "otf"] {
-            let bytes = export(&source, "Import Proof", "", format)?;
+            let mut bytes = export(&source, "Import Proof", "", format)?;
             let doc = import(&bytes, "BA")?;
             assert_eq!(doc.artboards.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["U+0042", "U+0041"]);
             let mut letters = collect(&doc, "", 800)?;
@@ -224,6 +232,15 @@ mod tests {
             assert_eq!((face.glyph_hor_advance(b), face.glyph_hor_side_bearing(b)), (Some(610), Some(-30)));
             assert!(import(&bytes, "AA").is_err());
             assert!(import(&bytes, "Z").is_err());
+            if format == "ttf" {
+                let src = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+                let a = usize::from(src.glyph_index('A').ok_or("Missing A")?.0);
+                let metrics =
+                    src.raw_face().table_records.into_iter().find(|table| table.tag == ttf_parser::Tag::from_bytes(b"hmtx")).ok_or("Missing hmtx")?;
+                let offset = metrics.offset as usize + 4 * a + 2;
+                bytes[offset..offset + 2].copy_from_slice(&15900_i16.to_be_bytes());
+                assert!(import(&bytes, "A").is_err());
+            }
         }
         Ok(())
     }

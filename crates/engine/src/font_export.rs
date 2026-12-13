@@ -257,7 +257,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
             .unwrap_or(50);
         let default: String = letters.keys().take(80).collect();
         let sample: String = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default).chars().take(80).collect();
-        features.apply_kerning_metrics(&mut letters, &sample).map_err(|e| bad(cmd, e))?;
+        features.apply_kerning_metrics(&mut letters, &sample, auto_space).map_err(|e| bad(cmd, e))?;
         if sample.char_indices().any(|(i, _)| vectorcraft_text::char_is_rtl(&sample, None, i)) {
             return Err(bad(cmd, "Kerning suggestions require a left-to-right sample."));
         }
@@ -451,9 +451,15 @@ fn collect_outlines(
         }
         shapes.entry(ch).or_default().push((pd, rule));
     }
+    let preserve_metric_contours =
+        if sample.is_some() && !auto_space && !features.glyph_metrics.is_empty() { features.metric_contour_glyphs()? } else { Default::default() };
     for (ch, paths) in shapes {
         let outline = match paths.as_slice() {
-            [(p, FillRule::NonZero)] if !auto_space && sample.is_none() && p.to_bezpath().area() != 0. => p.to_bezpath(),
+            [(p, FillRule::NonZero)]
+                if !auto_space && (sample.is_none() || preserve_metric_contours.contains(&ch)) && p.to_bezpath().area() != 0. =>
+            {
+                p.to_bezpath()
+            }
             _ => {
                 let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
                 craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
@@ -480,6 +486,37 @@ fn collect_outlines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kern_suggestions_keep_contours_of_masters_with_custom_metrics() -> crate::Result<()> {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::{Appearance, Node};
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (i, (name, second)) in [("A", Some(120.)), ("B", Some(230.)), ("V", None)].into_iter().enumerate() {
+            let x = 640. * i as f64;
+            let mut board = template.clone();
+            board.id = (i + 1) as u32;
+            board.name = name.into();
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            let mut path = shapes::rectangle(Rect::new(x + 30., 150., x + 190., 700.));
+            if let Some(second) = second {
+                path.subpaths.extend(shapes::rectangle(Rect::new(x + second, 200., x + second + 140., 620.)).subpaths);
+            }
+            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            doc.insert(Some(layer), i, node).map_err(|error| bad("document.suggestKerning", error.to_string()))?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let result = session.execute(
+            "document.suggestKerning",
+            &json!({"sample":"AV", "features":{"weightMasters":"A=B","glyphMetrics":{"A":{"advance":600,"leftBearing":30}}}}),
+        )?;
+        assert!(result["pairs"].as_str().is_some_and(|pairs| pairs.starts_with("AV -")));
+        Ok(())
+    }
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Node};
     #[test]

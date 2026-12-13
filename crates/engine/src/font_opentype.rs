@@ -192,14 +192,32 @@ impl Features {
         Ok(outline.bbox.x_min)
     }
 
-    pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
+    pub(crate) fn metric_contour_glyphs(&self) -> Result<std::collections::BTreeSet<char>, String> {
+        Ok(self
+            .metric_masters()?
+            .into_iter()
+            .filter(|(base, _)| self.glyph_metrics.contains_key(base))
+            .flat_map(|(base, master)| [base, master])
+            .collect())
+    }
+
+    pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str, auto_space: bool) -> Result<(), String> {
         self.apply_metrics(letters)?;
         let sampled: std::collections::BTreeSet<_> = sample.chars().collect();
-        for ch in sampled {
+        for &ch in &sampled {
             let Some(metric) = self.glyph_metrics.get(&ch) else { continue };
             let bearing = self.default_bearing(letters, ch)?;
             let offset = f64::from(metric.left_bearing) - f64::from(bearing);
             letters.glyphs.get_mut(&ch).ok_or("Enter one mapped character.")?.0.apply_affine(craft_geom::Affine::translate((offset, 0.)));
+        }
+        if !auto_space && !self.glyph_metrics.is_empty() {
+            for ch in self.metric_contour_glyphs()?.intersection(&sampled) {
+                let Some((path, _)) = letters.glyphs.get_mut(ch) else { continue };
+                let outline = craft_geom::PathData::from_bezpath(path);
+                *path = craft_pathops::try_boolean_n(&[(&outline, craft_geom::FillRule::NonZero)], |inside| !inside.is_empty())
+                    .map_err(|error| format!("The glyph paths could not be combined.\n{ch} {error:?}"))?
+                    .to_bezpath();
+            }
         }
         Ok(())
     }
