@@ -221,8 +221,19 @@ pub(crate) fn apply(
             .filter(|ch| characters.next().is_none() && letters.contains_key(ch))
             .ok_or_else(|| format!("Use one mapped glyph character.\n{text}"))
     };
+    let recipes = rules(components)?;
+    let mut origins = BTreeMap::new();
+    for &(target, recipe) in &recipes {
+        let first = recipe.split('+').next().unwrap_or_default();
+        let first = first.split_once('@').map_or(first, |(source, _)| source);
+        origins.insert(glyph(target)?, glyph(first)?);
+    }
     let mut anchors = read_anchors(bases, marks, &glyph)?;
-    let move_anchor = |ch, point: &mut Coordinate| -> Result<(), String> {
+    let move_anchor = |mut ch, point: &mut Coordinate| -> Result<(), String> {
+        for _ in 0..8 {
+            let Some(&base) = origins.get(&ch) else { break };
+            ch = base;
+        }
         if let Some(dx) = letters.fitted_offsets.get(&ch) {
             let x = (f64::from(point[0]) + dx).round();
             if !(f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&x) {
@@ -241,7 +252,7 @@ pub(crate) fn apply(
         move_anchor(ch, point)?;
     }
     let mut composites = BTreeMap::new();
-    for (target, recipe) in rules(components)? {
+    for (target, recipe) in recipes {
         let ch = glyph(target)?;
         let mut parts: Vec<(char, Coordinate)> = Vec::new();
         for spec in recipe.split('+') {
@@ -346,8 +357,9 @@ mod tests {
             fitted.fitted_offsets.insert(ch, 50. - glyph.0.bounding_box().x0);
             *glyph = crate::font_spacing::spacing(&glyph.0, 50)?;
         }
-        let anchors = apply(&mut fitted, "Á=A+\u{300}@anchor", "A=top:300:650", "\u{300}=top:10:0", None, true)?;
+        let anchors = apply(&mut fitted, "Á=A+\u{300}@anchor", "A=top:300:650,Á=top:300:650", "\u{300}=top:10:0", None, true)?;
         assert_eq!(anchors.placement('A', '\u{300}'), Some([280, 650]));
+        assert_eq!(anchors.placement('Á', '\u{300}'), Some([280, 650]));
         assert!(apply(&mut fitted, "Á=Á", "", "", Some("A"), true).is_err());
         Ok(())
     }
