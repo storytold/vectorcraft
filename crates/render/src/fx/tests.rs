@@ -550,6 +550,70 @@ fn cached_effect_geometry_draws_the_same_pixels() {
     assert!(edited.pixels == Renderer::new().render(&e, 400, 400, view, &opts).pixels, "and matches a fresh render");
 }
 
+/// A shadow over live geometry keeps the same painted bounds on an unchanged frame.
+#[test]
+fn mixed_live_effects_keep_their_painted_bounds_on_warm_frames() {
+    let cases = [
+        ("path.offsetPath", json!({"offset": 3})),
+        ("path.outlineStroke", json!({"width": 4})),
+        ("distort.roughen", json!({"size": 4, "relative": true})),
+        ("warp.arc", json!({"bend": 30})),
+        ("stylize.scribble", json!({"angle": 45, "spacing": 3})),
+    ];
+    let mut counts = Vec::new();
+    for (id, params) in cases {
+        let doc =
+            doc_with(Rect::new(20.0, 20.0, 60.0, 70.0), Color::rgb(0.2, 0.4, 0.9), vec![(id, params), ("stylize.dropShadow", json!({"blur": 3}))]);
+        let opts = RenderOptions::default();
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let before = super::renderer::shape_bounds_measures();
+        let cold = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        let measured = super::renderer::shape_bounds_measures();
+        assert_eq!(measured - before, 1, "{id}: the cold render takes the path's painted bounds");
+        let warm = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        counts.push((id, super::renderer::shape_bounds_measures() - measured));
+        assert!(warm.pixels == cold.pixels, "{id}: a warm frame changes the pixels");
+    }
+    assert_eq!(counts, [("path.offsetPath", 0), ("path.outlineStroke", 0), ("distort.roughen", 0), ("warp.arc", 0), ("stylize.scribble", 0)],);
+}
+
+/// A fill's glow extends Rasterize's image by an amount that follows the document resolution.
+#[test]
+fn painted_bounds_follow_raster_resolution_on_the_same_path() {
+    let mut doc = doc_with(
+        Rect::new(23.25, 26.5, 64.75, 72.25),
+        Color::rgb(0.2, 0.4, 0.9),
+        vec![("path.offsetPath", json!({"offset": 3})), ("rasterize", json!({"useDocumentResolution": true}))],
+    );
+    let id = doc.layers[0].children().unwrap()[0].id;
+    doc.node_mut(id).unwrap().appearance.fill_mut().unwrap().effects.push(Effect {
+        id: "stylize.outerGlow".into(),
+        params: json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 4}),
+        visible: true,
+    });
+    let owner = doc.layers[0].children().unwrap()[0].clone();
+    let opts = RenderOptions::default();
+    let mut renderer = Renderer::new();
+    renderer.threads = 1;
+    let mut resolution_frames = Vec::new();
+    for ppi in [36.0, 144.0] {
+        doc.raster_effects_ppi = ppi;
+        assert!(Arc::ptr_eq(&owner, &doc.layers[0].children().unwrap()[0]));
+        let before = super::renderer::shape_bounds_measures();
+        let changed = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        let measured = super::renderer::shape_bounds_measures();
+        assert_eq!(measured - before, 1, "measure with the new resolution {ppi}");
+        let warm = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        assert_eq!(super::renderer::shape_bounds_measures(), measured, "reuse the bounds at {ppi} ppi");
+        let fresh = Renderer::new().render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        assert!(changed.pixels == fresh.pixels);
+        assert!(warm.pixels == fresh.pixels);
+        resolution_frames.push(changed.pixels);
+    }
+    assert!(resolution_frames[0] != resolution_frames[1], "the raster resolution changes the resulting pixels");
+}
+
 /// Shadow rasters of objects in the tree are matched by the node's `Arc` (kept alive), not by
 /// comparing nodes; over the byte budget the least recently drawn go first.
 #[test]
