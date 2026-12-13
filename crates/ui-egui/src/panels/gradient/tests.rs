@@ -231,6 +231,61 @@ fn mixed_gradient_app(gradient_first: bool) -> (VectorcraftApp, [u64; 2]) {
 }
 
 #[test]
+fn a_missing_fill_row_uses_the_mixed_gradient_draft_in_either_order() {
+    for gradient_first in [true, false] {
+        for invalid in [false, true] {
+            let (mut app, ids) = mixed_gradient_app(gradient_first);
+            let empty = ids[usize::from(gradient_first)];
+            app.run("select.set", json!({ "ids": [empty] })).unwrap();
+            let index = app.session.doc().unwrap().doc.node(NodeId(empty)).unwrap().appearance.items.iter().position(|row| row.is_fill()).unwrap();
+            app.run("appearance.removeItem", json!({ "index": index })).unwrap();
+            app.run("select.set", json!({ "ids": ids })).unwrap();
+            if invalid {
+                app.session.last_gradient.gradient.stops[1].plates = Some([f32::NAN, 0.0, 0.0, 0.0]);
+            }
+            let expected = app.session.last_gradient.gradient.stops.clone();
+            let before = app.session.doc().unwrap().doc.clone();
+            let undo = app.session.doc().unwrap().history.undo.len();
+            let mut rig = Rig::new(app);
+            if invalid {
+                let first = rig.at("Color stop 1 of 2");
+                let last = rig.at("Color stop 2 of 2");
+                rig.drag(last, last - (last - first) * 0.25);
+            } else {
+                rig.click("Gradient Fill");
+            }
+            if invalid {
+                assert_eq!(rig.app().session.doc().unwrap().doc, before);
+                assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+                assert!(rig.app().ui.status.contains("plates"), "an invalid draft reports its failure");
+            } else {
+                for id in ids {
+                    rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
+                    assert_eq!(current(&rig.app()).unwrap().gradient.stops, expected);
+                }
+                assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1);
+                rig.app().run("edit.undo", json!({})).unwrap();
+                assert_eq!(rig.app().session.doc().unwrap().doc, before, "Undo restores the absent fill row too");
+            }
+        }
+    }
+}
+
+#[test]
+fn different_existing_gradients_keep_the_edit_path() {
+    let (mut app, ids) = mixed_gradient_app(true);
+    app.run("select.set", json!({ "ids": [ids[1]] })).unwrap();
+    app.run("paint.setFill", json!({ "gradient": {} })).unwrap();
+    app.run("select.set", json!({ "ids": ids })).unwrap();
+    let before = app.session.doc().unwrap().doc.clone();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let mut rig = Rig::new(app);
+    rig.click("Gradient Fill");
+    assert_eq!(rig.app().session.doc().unwrap().doc, before);
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
 fn mixed_gradient_controls_apply_the_last_ramp_in_either_selection_order() {
     for gradient_first in [false, true] {
         for control in ["Gradient Fill", "Linear Gradient", "Radial Gradient", "slider", "Angle", "Aspect Ratio"] {

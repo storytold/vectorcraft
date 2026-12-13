@@ -422,8 +422,9 @@ pub struct GradientEditPaints(Vec<EditedPaint>);
 
 impl GradientEditPaints {
     /// Whether every edited paint, including every text run's paint, satisfies `matches`.
-    pub fn all_paints_match(&self, matches: impl FnMut(&Paint) -> bool) -> bool {
-        self.0.iter().flat_map(|target| &target.paints).all(matches)
+    /// A target without a paint row counts as `Paint::None`.
+    pub fn all_paints_match(&self, mut matches: impl FnMut(&Paint) -> bool) -> bool {
+        self.0.iter().all(|target| if target.paints.is_empty() { matches(&Paint::None) } else { target.paints.iter().all(&mut matches) })
     }
 }
 
