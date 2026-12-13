@@ -596,13 +596,32 @@ fn press(at: Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
 }
 
-/// The rectangle that the gray band of an Eraser drag covers in the next canvas frame.
-fn eraser_band(app: &mut VectorcraftApp, ctx: &egui::Context) -> egui::Rect {
-    let mut covered = egui::Rect::NOTHING;
-    for shape in shapes(app, ctx) {
-        if let Shape::Mesh(m) = shape {
-            m.vertices.iter().filter(|v| v.color == Color32::from_rgb(0x80, 0x80, 0x80)).for_each(|v| covered.extend_with(v.pos));
+/// Whether an opaque gray mesh triangle covers `point`, excluding degenerate triangles.
+pub(super) fn band_covers(mesh: &egui::Mesh, point: Pos2) -> bool {
+    mesh.indices.chunks_exact(3).any(|indices| {
+        let vertices = [indices[0], indices[1], indices[2]].map(|index| mesh.vertices[index as usize]);
+        if vertices.iter().any(|v| v.color != Color32::from_rgb(128, 128, 128)) {
+            return false;
         }
+        let [a, b, c] = vertices.map(|v| v.pos);
+        let cross = |u: egui::Vec2, v: egui::Vec2| u.x * v.y - u.y * v.x;
+        let area = cross(b - a, c - a);
+        if area == 0.0 {
+            return false;
+        }
+        [cross(b - a, point - a), cross(c - b, point - b), cross(a - c, point - c)].iter().all(|side| side * area >= 0.0)
+    })
+}
+
+/// The gray band's bounds in the next canvas frame, checking that its triangles cover the drag's interior.
+fn eraser_band(app: &mut VectorcraftApp, ctx: &egui::Context, samples: &[Pos2]) -> egui::Rect {
+    let mut covered = egui::Rect::NOTHING;
+    let meshes: Vec<_> = shapes(app, ctx).into_iter().filter_map(|shape| if let Shape::Mesh(m) = shape { Some(m) } else { None }).collect();
+    for mesh in &meshes {
+        mesh.vertices.iter().filter(|v| v.color == Color32::from_rgb(128, 128, 128)).for_each(|v| covered.extend_with(v.pos));
+    }
+    for point in samples {
+        assert!(meshes.iter().any(|mesh| band_covers(mesh, *point)), "the band leaves a gap at {point:?}");
     }
     covered
 }
@@ -638,7 +657,9 @@ fn a_long_eraser_drag_shows_a_band_as_wide_as_a_short_one() {
                 continue;
             }
             let before = built();
-            let covered = eraser_band(&mut app, &ctx);
+            // Check between pointer samples, including where the long preview changes pieces.
+            let samples: Vec<_> = (0..step).map(|i| start + vec2(1.5 * (f32::from(i) + 0.5), half * 0.5)).collect();
+            let covered = eraser_band(&mut app, &ctx, &samples);
             let want = egui::Rect::from_min_max(start - vec2(half, half), at + vec2(half, half));
             assert!(
                 (covered.min - want.min).length() < 1.5 && (covered.max - want.max).length() < 1.5,

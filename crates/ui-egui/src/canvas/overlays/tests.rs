@@ -200,6 +200,14 @@ fn a_band_is_round_at_its_ends_and_corners() {
         let shapes = line_shapes(&path, [128; 3], LineLook::Band(20.0), &key);
         let mesh = super::super::selection::tessellate(shapes, 1.0, key.options, key.view.rect);
         let solid: Vec<Pos2> = mesh.vertices.iter().filter(|v| v.color == Color32::from_rgb(128, 128, 128)).map(|v| v.pos).collect();
+        let covers = |point| super::super::tests::band_covers(&mesh, point);
+        assert!(covers(Pos2::new(60.0, 100.0)), "to {last:?}: the band covers the segment interior");
+        assert!(covers(Pos2::new(34.0, 94.0)), "to {last:?}: the start cap is round");
+        assert!(!covers(Pos2::new(60.0, 85.0)), "to {last:?}: outside the band stays uncovered");
+        if last == (80.0, 140.0) {
+            assert!(covers(Pos2::new(86.0, 94.0)), "the outer corner is round");
+            assert!(!covers(Pos2::new(89.0, 91.0)), "the outer corner stays within the round footprint");
+        }
         let points = [line[0], line[1], Pos2::new(last.0 as f32, last.1 as f32)];
         let from_line = |p: Pos2| {
             points
