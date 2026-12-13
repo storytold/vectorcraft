@@ -1576,7 +1576,7 @@ fn a_color_image_beyond_the_allowance_for_a_conversion_is_unconverted() {
     let settings: PdfSettings = serde_json::from_value(json!({"output": {"conversion": "destination", "destination": GENERIC_CMYK}})).unwrap();
     let out = crate::output::ColorOut::new(&d, &settings).unwrap();
     assert!(out.pixels().is_some());
-    let then = out.converts_tagged_pixels().then_some(&out);
+    let then = out.tagged_rgb_output();
     let grey = out.converts_grey_images();
     let to_srgb = out.image_srgb_intent().map(|intent| crate::images::ToSrgb { intent, sixteen_bit: false, then, grey });
     assert!(to_srgb.is_some());
@@ -2427,6 +2427,52 @@ fn convert_to_destination_converts_tagged_images_from_their_profile() {
     assert_eq!(image_spaces(&r.bytes), device("DeviceCMYK"), "unread profile");
     let as_srgb = converted_samples(&img, to_cmyk);
     assert!(image_samples(&r.bytes).first().is_some_and(|s| samples_close(s, &as_srgb, false, 1)), "unread profile: converted as sRGB");
+}
+
+#[test]
+fn destination_matching_document_uses_the_images_own_rgb_profile() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings, DISPLAY_P3, WIDE_GAMUT_RGB, icc_bytes};
+    let source = "Compression Wide Gamut Source";
+    let alias = "Compression Wide Gamut Destination Alias";
+    let wide = icc_bytes(WIDE_GAMUT_RGB).unwrap();
+    cms::register_icc(&wide, Some(source.into())).unwrap();
+    cms::register_icc(&wide, Some(alias.into())).unwrap();
+    let own = std::sync::Arc::new(Cms::new(&ColorSettings { rgb: source.into(), ..Default::default() }).unwrap());
+    let img = colour();
+    let p3 = icc_bytes(DISPLAY_P3).unwrap();
+    let destination = cms::ProofLut::build(|rgb| own.srgb_to_rgb(rgb));
+    let options = json!({"output": {"conversion": "destination", "destination": alias, "profiles": "none"}});
+    let image_doc = |icc: &[u8]| {
+        let mut d = doc(tagged(&img, icc, ImageFormat::Png), "image/png");
+        d.color_profiles.rgb = Some(source.into());
+        d
+    };
+    let samples = |icc: &[u8]| {
+        let (spaces, pdf) = cms::with_active(own.clone(), || export_images(&image_doc(icc), options.clone()));
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0].space, "DeviceRGB");
+        assert!(spaces[0].icc.is_none());
+        image_samples(&pdf).pop().unwrap()
+    };
+    let unchanged = img.to_rgb8().into_raw();
+    let srgb_doc = doc(tagged(&img, &wide, ImageFormat::Png), "image/png");
+    let (spaces, pdf) = cms::with_active(std::sync::Arc::new(Cms::default()), || export_images(&srgb_doc, options.clone()));
+    assert_eq!(spaces.len(), 1);
+    assert!(spaces[0].icc.is_none());
+    assert!(samples_close(&image_samples(&pdf)[0], &unchanged, false, 0), "the destination profile matches the image even in an sRGB document");
+    let converted = samples(&p3);
+    let srgb = srgb_samples(&img, &p3, own.settings().intent, false);
+    let expected = srgb.as_chunks::<3>().0.iter().flat_map(|rgb| destination.apply8(*rgb)).collect::<Vec<_>>();
+    assert!(samples_close(&converted, &expected, false, 1), "the differing image profile supplies the source transform");
+    assert!(converted != unchanged, "the differing profile requires conversion");
+    assert!(samples(&wide) == unchanged, "an image in the destination profile keeps its samples");
+    let options = PdfOptions { settings: serde_json::from_value(options).unwrap(), ..Default::default() };
+    let unreadable = image_doc(&icc_profile(b"RGB ", 600));
+    let r = cms::with_active(own, || export_with_report(&unreadable, &options)).unwrap();
+    assert!(image_spaces(&r.bytes).is_empty(), "an image whose required conversion fails is omitted");
+    assert!(r.warnings.iter().any(|w| w.contains("couldn't be converted to the Output destination")), "{:?}", r.warnings);
+    cms::unregister_icc(alias);
+    cms::unregister_icc(source);
 }
 
 /// With Preserve Numbers, an RGB image that carries an ICC profile is converted from that profile

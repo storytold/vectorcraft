@@ -565,8 +565,8 @@ pub(crate) struct ToSrgb<'a> {
     pub sixteen_bit: bool,
     /// The colour output whose [`crate::output::ColorOut::tagged_pixels`] then convert a colour
     /// image converted from its profile, when other colour images are not converted (`recode`'s
-    /// `convert`): to an RGB destination whose untagged images keep their numbers (Preserve
-    /// Numbers). Its table is built when the first such image needs it.
+    /// `convert`): to an RGB destination whose untagged images keep their numbers. Its table is
+    /// built when the first such image needs it.
     pub then: Option<&'a crate::output::ColorOut>,
     /// Gray images are converted too: with an sRGB destination
     /// ([`crate::output::ColorOut::converts_grey_images`]). In the others they keep their profile.
@@ -619,14 +619,6 @@ impl<'a> CmykTag<'a> {
 /// ([`vectorcraft_doc::cmyk::jpeg_without_icc`]). `None` when those can't be taken out.
 pub(crate) fn jpeg_data(bytes: &[u8], remove: bool) -> Option<Vec<u8>> {
     if remove { vectorcraft_doc::cmyk::jpeg_without_icc(bytes) } else { Some(bytes.to_vec()) }
-}
-
-/// The ICC profile image `bytes` carries ([`source_icc`]), when it is a well-formed profile of
-/// colour space `space` (`GRAY` or `RGB `, [`valid_icc`]): `None` without one, `Some(None)` when
-/// the CMS can't read it.
-fn source_profile(icc: Option<&[u8]>, space: [u8; 4]) -> Option<Option<IccProfile>> {
-    let icc = icc.filter(|icc| valid_icc(icc, space))?;
-    Some(IccProfile::from_bytes(None, icc).ok())
 }
 
 const UNCONVERTED: &str = "an image's ICC profile couldn't be used: the image is not converted to sRGB";
@@ -1188,6 +1180,14 @@ fn is_icc_segment((marker, data): &(u8, &[u8])) -> bool {
     *marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0")
 }
 
+pub(crate) fn has_cmyk_profile_tag(bytes: &[u8]) -> bool {
+    if bytes.starts_with(b"\xff\xd8") {
+        jpeg_segments(bytes).any(|segment| is_icc_segment(&segment))
+    } else {
+        vectorcraft_doc::cmyk::tiff_has_icc_tag(bytes)
+    }
+}
+
 /// The width and height the header of image `bytes` declares ([`recode_header`]): read from the
 /// bytes of a PNG, JPEG or GIF, by a decoder for other formats. `None` when it can't be read.
 pub(crate) fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -1273,7 +1273,8 @@ pub(crate) fn recode(
     // Apply the gray policy before deciding whether any decoding is needed.
     let then = to_srgb.and_then(|t| t.then);
     let to_srgb = to_srgb.filter(|t| !grey || t.grey);
-    let convert = convert.filter(|_| !grey);
+    let strict = then.is_some() && profiles == SourceProfiles::Remove;
+    let mut convert = convert.filter(|_| !grey);
     let color_rule = rule(c, if grey { Kind::Gray } else { Kind::Color });
     let mono_rule = grey.then(|| rule(c, Kind::Mono));
     // An image kept as it is needs neither a decoder nor a raster reservation here: the exporter
@@ -1298,7 +1299,7 @@ pub(crate) fn recode(
     let refused_early = || Recoded {
         budget_refused: Some(source_dims),
         warning: (header.profile && to_srgb.is_some_and(|t| !grey || t.grey)).then_some(UNDECODED),
-        unconverted: convert.is_some() && !grey,
+        unconverted: convert.is_some() || (strict && header.profile && to_srgb.is_some()),
         ..Recoded::default()
     };
     let Some(decoded_bytes) = input.bytes() else { return refused_early() };
@@ -1313,20 +1314,32 @@ pub(crate) fn recode(
     // Converted to the destination as sRGB, as before, when the profile can't be read; an image
     // scaled down to fit reports the failed conversion as a note.
     let mut note = None;
+    let space = if grey { *b"GRAY" } else { *b"RGB " };
     // A profile that is neither converted from nor kept is not read.
     let source_icc = if header.profile && (to_srgb.is_some() || (profiles == SourceProfiles::Keep && convert.is_none())) {
         match recode_icc(bytes, codec_bytes, &budget) {
-            // One of another color space, or malformed, is not used either.
-            Ok(profile) => profile.filter(|icc| valid_icc(icc, if grey { *b"GRAY" } else { *b"RGB " })),
+            Ok(profile) => {
+                let profile = profile.filter(|icc| valid_icc(icc, space));
+                if profile.is_none() && strict && to_srgb.is_some() {
+                    return Recoded { unconverted: true, ..keep };
+                }
+                profile
+            }
             Err(image::ImageError::Limits(_)) => return refused_early(),
+            Err(_) if strict && to_srgb.is_some() => return Recoded { unconverted: true, ..keep },
             Err(_) => return keep,
         }
     } else {
         None
     };
     let Some(_profile) = budget.reserve(source_icc.as_ref().map_or(0, |p| p.capacity() as u64 + p.len() as u64 * 2)) else { return refused_early() };
-    let source = match to_srgb.and_then(|t| Some((source_profile(source_icc.as_deref(), if grey { *b"GRAY" } else { *b"RGB " })?, t))) {
+    let source = match to_srgb.and_then(|t| Some((IccProfile::from_bytes(None, source_icc.as_deref()?).ok(), t))) {
+        Some((Some(p), t)) if t.then.is_some_and(|out| out.keeps_tagged_rgb_samples(&p)) => {
+            convert = None;
+            None
+        }
         Some((Some(p), t)) => Some((p, t)),
+        Some((None, _)) if strict => return Recoded { unconverted: true, ..keep },
         Some((None, _)) if convert.is_some() => {
             note = Some(CONVERTED_AS_SRGB);
             None
@@ -1341,9 +1354,14 @@ pub(crate) fn recode(
     // Pixels that can't be decoded are kept as they are, with a warning when they were to be
     // converted.
     let keep = Recoded { warning: source.as_ref().map(|_| UNDECODED), unconverted: false, ..keep };
+    let requires_profile_conversion = strict && source.is_some();
     // A refused allocation omits the image, even if decoding or conversion already succeeded.
-    let refused =
-        || Recoded { budget_refused: Some(source_dims), warning: keep.warning, unconverted: convert.is_some() && !grey, ..Recoded::default() };
+    let refused = || Recoded {
+        budget_refused: Some(source_dims),
+        warning: keep.warning,
+        unconverted: convert.is_some() || requires_profile_conversion,
+        ..Recoded::default()
+    };
     if !compatibility
         && source.is_none()
         && convert.is_none()
@@ -1402,7 +1420,7 @@ pub(crate) fn recode(
         if matches!(err, image::ImageError::Limits(_)) {
             refused()
         } else {
-            Recoded { warning: keep.warning, oversize: keep.oversize, ..Recoded::default() }
+            Recoded { warning: keep.warning, oversize: keep.oversize, unconverted: requires_profile_conversion, ..Recoded::default() }
         }
     };
     let codec_alloc = budget.remaining.get() + workspace.bytes + codec.bytes;
@@ -1434,6 +1452,7 @@ pub(crate) fn recode(
     if let Some((p, t)) = &source {
         let srgb = match into_srgb(img, p, t.intent) {
             Some(s) => Some(s),
+            None if strict => return Recoded { unconverted: true, ..keep },
             None if convert.is_some() => {
                 // Converted to the destination as sRGB: decoded again (a colour image), as the
                 // conversion took the pixels.

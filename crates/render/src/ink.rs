@@ -69,8 +69,8 @@ pub(crate) enum InkSpace {
     Proofed(u32),
 }
 
-/// What [`Ink::Proofed`] paints with: its number, the color settings and the proof setup.
-type Proof = (u32, Arc<Cms>, vectorcraft_color::cms::ProofSetup, u64);
+/// What [`Ink::Proofed`] paints with: its number, source context, setup, profile generation, and pinned device.
+type Proof = (u32, Arc<Cms>, vectorcraft_color::cms::ProofSetup, u64, Arc<Cms>);
 
 /// The proofs [`proofed_ink`] registered last, the newest last: a few, for renderers drawing with
 /// different ones.
@@ -86,14 +86,28 @@ thread_local! {
 
 /// Keeps the proof [`proofed_ink`] registered for a frame while the frame is drawn: a proof that
 /// something holds stays registered.
-pub(crate) struct ProofHold(#[allow(dead_code)] Arc<Proof>);
+pub(crate) struct ProofHold(Arc<Proof>);
+
+impl ProofHold {
+    pub(crate) fn contexts(&self) -> (Arc<Cms>, Cms, u64) {
+        let (_, source, _, generation, device) = self.0.as_ref();
+        (source.clone(), device.as_ref().clone(), *generation)
+    }
+}
 
 /// The ink a frame drawn with a proof that preserves the colors' numbers paints screen colours
 /// with: the same [`Ink::Proofed`] number for the same proof setup, active color settings and
 /// loaded profiles ([`cms::profiles_generation`]), and a new one when any of them changes. The
 /// proof stays registered while the hold returned with it is kept.
 pub(crate) fn proofed_ink(proof: &vectorcraft_color::cms::ProofSetup) -> (Ink, ProofHold) {
-    let (c, profiles) = (cms::active(), cms::profiles_generation());
+    let (c, profiles, device) = loop {
+        let c = cms::active();
+        let profiles = cms::profiles_generation();
+        let device = Arc::new(c.resolved_proof(proof));
+        if profiles == cms::profiles_generation() {
+            break (c, profiles, device);
+        }
+    };
     let mut proofs = PROOFS.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(p) = proofs.iter().find(|p| Arc::ptr_eq(&p.1, &c) && p.2 == *proof && p.3 == profiles) {
         return (Ink::Proofed(p.0), ProofHold(p.clone()));
@@ -105,7 +119,7 @@ pub(crate) fn proofed_ink(proof: &vectorcraft_color::cms::ProofSetup) -> (Ink, P
     {
         proofs.remove(i);
     }
-    let p = Arc::new((number, c, proof.clone(), profiles));
+    let p = Arc::new((number, c, proof.clone(), profiles, device));
     proofs.push(p.clone());
     (Ink::Proofed(number), ProofHold(p))
 }
@@ -119,15 +133,26 @@ pub(crate) fn proof_of(ink: Ink) -> Option<vectorcraft_color::cms::ProofSetup> {
 /// Display sRGB of `c` as the proof [`proofed_ink`] registered under `number` shows it; a proof
 /// no longer registered shows the colour as it is.
 fn proofed_rgb(number: u32, c: &Color) -> [f32; 3] {
-    let proof = LAST_PROOF.with(|l| l.borrow().clone().filter(|p| p.0 == number)).or_else(|| {
+    match registered_proof(number) {
+        Some(p) => p.4.proof_color(c, &p.2),
+        None => c.to_rgb(),
+    }
+}
+
+fn registered_proof(number: u32) -> Option<Arc<Proof>> {
+    LAST_PROOF.with(|l| l.borrow().clone().filter(|p| p.0 == number)).or_else(|| {
         let p = PROOFS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|p| p.0 == number).cloned();
         LAST_PROOF.with(|l| l.borrow_mut().clone_from(&p));
         p
-    });
-    match proof {
-        Some(p) => p.1.proof_color(c, &p.2),
-        None => c.to_rgb(),
-    }
+    })
+}
+
+/// Convert the frame's straight-alpha background with its pinned proof device.
+pub(crate) fn under_art(ink: Ink, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
+    let Ink::Proofed(number) = ink.base() else { return [r, g, b, a] };
+    let Some(proof) = registered_proof(number) else { return [r, g, b, a] };
+    let [r, g, b] = proof.4.proof_srgb([r, g, b].map(|v| f32::from(v) / 255.0), &proof.2).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+    [r, g, b, a]
 }
 
 impl Ink {
@@ -420,20 +445,20 @@ static PROOFED: Mutex<Vec<ProofedLut>> = Mutex::new(Vec::new());
 
 /// Ink amounts → their display sRGB as `proof` shows a CMYK color of those inks
 /// ([`Cms::proof_color`]), for the active color settings and loaded profiles. Cached.
-fn proofed_lut(proof: &vectorcraft_color::cms::ProofSetup) -> Arc<InkLut> {
-    let (c, profiles) = (cms::active(), cms::profiles_generation());
+fn proofed_lut(pinned: &Proof) -> Arc<InkLut> {
+    let (_, c, proof, profiles, device) = pinned;
     let mut kept = PROOFED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((.., t)) = kept.iter().find(|(o, p, g, _)| Arc::ptr_eq(o, &c) && p == proof && *g == profiles) {
+    if let Some((.., t)) = kept.iter().find(|(o, p, g, _)| Arc::ptr_eq(o, c) && p == proof && g == profiles) {
         return t.clone();
     }
     let t = Arc::new(InkLut(CmykLut::build(|[cy, m, y, k]| {
-        let [px, py, pz] = lab::srgb_to_xyz(c.proof_color(&Color::Cmyk { c: cy, m, y, k }, proof));
+        let [px, py, pz] = lab::srgb_to_xyz(device.proof_color(&Color::Cmyk { c: cy, m, y, k }, proof));
         [px, py, pz, 0.0]
     })));
     if kept.len() >= KEPT_TABLES {
         kept.remove(0);
     }
-    kept.push((c, proof.clone(), profiles, t.clone()));
+    kept.push((c.clone(), proof.clone(), *profiles, t.clone()));
     t
 }
 
@@ -460,11 +485,23 @@ pub(crate) fn black_coverage(pixels: &[u8]) -> Vec<u8> {
 /// each other band (this thread does when that one can't start). Returns the picture and the number
 /// of threads that composed it.
 pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, threads: u16) -> (Vec<u8>, usize) {
+    let pinned = crate::proof::preserving(opts).map(|p| proofed_ink(p).1);
+    compose_with_proof(cmy, k, rich, opts, threads, pinned.as_ref())
+}
+
+pub(crate) fn compose_with_proof(
+    cmy: &[u8],
+    k: &[u8],
+    rich: &[u8],
+    opts: &RenderOptions,
+    threads: u16,
+    pinned: Option<&ProofHold>,
+) -> (Vec<u8>, usize) {
     // With a proof that preserves the numbers, the inks show as the proof's device shows them,
     // and the background as it shows white paper.
-    let lut = match crate::proof::preserving(opts) {
-        Some(p) => proofed_lut(p),
-        None => cached(&DISPLAY, InkLut::build).0,
+    let (lut, proof_ink) = match pinned {
+        Some(hold) => (proofed_lut(&hold.0), Ink::Proofed(hold.0.0)),
+        None => (cached(&DISPLAY, InkLut::build).0, Ink::Display),
     };
     // Match the premultiplied bytes written beneath an empty pixel on each plane.
     let premultiplied = |rgba| {
@@ -472,9 +509,7 @@ pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, t
         crate::renderer::over_background(&mut pixel, rgba);
         pixel
     };
-    let bg = opts
-        .background
-        .map(|b| (premultiplied(Ink::Cmy.fixed8(b)), premultiplied(Ink::K.fixed8(b)), premultiplied(crate::proof::under_art(opts, b))));
+    let bg = opts.background.map(|b| (premultiplied(Ink::Cmy.fixed8(b)), premultiplied(Ink::K.fixed8(b)), premultiplied(under_art(proof_ink, b))));
     let mut out = vec![0; cmy.len().min(k.len()) / 4 * 4];
     let pixels = out.len() / 4;
     let bands = (pixels / BAND_PIXELS).clamp(1, usize::from(threads).max(1));
@@ -1387,5 +1422,37 @@ mod tests {
         assert_eq!(Ink::Display.fixed8([12, 34, 56, 78]), [12, 34, 56, 78]);
         assert_eq!(Ink::K.rgb(&Color::gray(0.25)), [0.75; 3]);
         assert_eq!(Ink::Cmy.rgb(&Color::cmyk(0.1, 0.2, 0.3, 0.4)), [0.9, 0.8, 0.7]);
+    }
+    #[test]
+    fn solid_proof_frames_pin_success_and_failure_until_the_next_generation() {
+        let name = "Solid Frame Proof RGB";
+        let proof = cms::ProofSetup { target: cms::ProofTarget::Rgb(name.into()), preserve_numbers: true, ..Default::default() };
+        let color = Color::rgb(0.3, 0.5, 0.7);
+        let (missing, hold) = proofed_ink(&proof);
+        let Ink::Proofed(number) = missing else { panic!("proof ink") };
+        let before = proofed_rgb(number, &color);
+        let paper = [255, 236, 205, 128];
+        let paper_before = under_art(missing, paper);
+        let doc = vectorcraft_doc::Document::new(20.0, 20.0);
+        let opts = RenderOptions { proof: Some(proof.clone()), ..Default::default() };
+        let plates_before = crate::proof::plate_lut_with_proof(&opts, &doc, None, Some(&hold)).unwrap();
+        let bytes = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+        cms::register_icc(&bytes, Some(name.into())).unwrap();
+        assert_eq!(proofed_rgb(number, &color), before, "the failed frame keeps its unavailable device");
+        assert_eq!(under_art(missing, paper), paper_before);
+        let same_plates = crate::proof::plate_lut_with_proof(&opts, &doc, Some(&plates_before), Some(&hold)).unwrap();
+        assert!(Arc::ptr_eq(&plates_before, &same_plates), "image plates reuse the frame's proof");
+        let (recovered, _hold) = proofed_ink(&proof);
+        let Ink::Proofed(next) = recovered else { panic!("proof ink") };
+        let after = proofed_rgb(next, &color);
+        let paper_after = under_art(recovered, paper);
+        assert_ne!(after, before, "a later frame resolves the recovered device");
+        assert_ne!(paper_after, paper_before, "a later background uses the recovered device");
+        cms::unregister_icc(name);
+        assert_eq!(proofed_rgb(next, &color), after, "a successful frame retains its device after removal");
+        assert_eq!(under_art(recovered, paper), paper_after);
+        let (missing_again, _hold) = proofed_ink(&proof);
+        let Ink::Proofed(last) = missing_again else { panic!("proof ink") };
+        assert_eq!(proofed_rgb(last, &color), before);
     }
 }

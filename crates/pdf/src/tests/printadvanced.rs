@@ -138,3 +138,34 @@ fn separations_separate_with_a_cmyk_printer_profile() {
     let r = job(&d, json!({"output": {"mode": "separations"}, "color": {"profile": cms::SRGB}}));
     assert!(r.setting_notes.iter().any(|w| w.contains("RGB printer profile")), "{:?}", r.setting_notes);
 }
+
+#[test]
+fn separation_printer_profile_resolves_same_name_replacement() {
+    let name = "Separation Printer Profile Replacement";
+    let current = "Separation Current Printer Bytes";
+    cms::register_icc(&cms::icc_bytes(GENERIC_CMYK).unwrap(), Some(name.into())).unwrap();
+    let source = Arc::new(Cms::new(&ColorSettings { cmyk: name.into(), ..Default::default() }).unwrap());
+    let replacement = cms::icc_bytes(DEVICE_CMYK).unwrap();
+    cms::register_icc(&replacement, Some(name.into())).unwrap();
+    cms::register_icc(&replacement, Some(current.into())).unwrap();
+    let rgb = Color::rgb(0.5, 0.5, 0.5);
+    let cmyk = Color::cmyk(0.15, 0.4, 0.6, 0.2);
+    let lab = source.convert(&cmyk, cms::Model::Lab, Intent::RelativeColorimetric);
+    let mut d = doc(&[(rgb, false), (cmyk, false)]);
+    d.color_profiles.cmyk = Some(name.into());
+    cms::with_active(source, || {
+        let plates = |d: &Document, profile, preserve_numbers| {
+            let r = job(d, json!({"output": {"mode": "separations"}, "color": {"profile": profile, "preserveNumbers": preserve_numbers}}));
+            (0..4).map(|page| colours(&r.bytes, page)).collect::<Vec<_>>()
+        };
+        for preserve_numbers in [true, false] {
+            let explicit = plates(&d, name, preserve_numbers);
+            assert_eq!(explicit, plates(&d, current, preserve_numbers), "the named printer uses current catalog bytes");
+            assert_ne!(explicit, plates(&d, "", preserve_numbers), "a blank choice still uses the document profile");
+        }
+        let by_appearance = doc(&[(rgb, false), (lab, false)]);
+        assert_eq!(plates(&d, name, false), plates(&by_appearance, name, false), "CMYK samples are interpreted in the retained document profile");
+    });
+    cms::unregister_icc(name);
+    cms::unregister_icc(current);
+}

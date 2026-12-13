@@ -323,6 +323,9 @@ pub struct Document {
     /// kept them in `unknown`, see [`Document::migrate_color_profiles`]).
     #[serde(default, skip_serializing_if = "ColorProfiles::is_empty")]
     pub color_profiles: ColorProfiles,
+    /// Runtime ownership of carried ICC profiles, shared by document snapshots.
+    #[serde(skip)]
+    pub carried_profiles: vectorcraft_color::cms::ProfileOwners,
     /// File → Export for Screens: the settings it last exported with (`document.exportForScreens`
     /// params), so the dialog reopens on them.
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]

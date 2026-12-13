@@ -86,20 +86,17 @@ const MAX_NAMED: usize = 10;
 /// The colour settings separations of `doc` convert with: the document's colour spaces
 /// ([`crate::output::document_cms`]), with the printer profile as their CMYK profile when it is a
 /// CMYK one.
-fn separation_cms(doc: &Document, set: &PrintSettings) -> Arc<Cms> {
-    let (own, _) = crate::output::document_cms(doc);
+fn separation_cms(source: &Arc<Cms>, set: &PrintSettings) -> Arc<Cms> {
     match cms::profile(set.color.profile.trim()) {
-        Some(p) if p.kind == ProfileKind::Cmyk && cms::canonical_name(&own.settings().cmyk) != p.name => {
-            let settings = cms::ColorSettings { cmyk: p.name, ..own.settings().clone() };
-            Cms::new(&settings).map_or(own, Arc::new)
-        }
-        _ => own,
+        Some(p) if p.kind == ProfileKind::Cmyk => source.with_source_profile(&p.name, ProfileKind::Cmyk).map_or_else(|_| source.clone(), Arc::new),
+        _ => source.clone(),
     }
 }
 
 /// Separates colours into inks as the job's colour options say.
 pub(crate) struct Separator<'a> {
     pub doc: &'a Document,
+    source: Arc<Cms>,
     cms: Arc<Cms>,
     set: &'a PrintSettings,
     /// The inks whose own options convert them to process ([`InkSettings::convert_to_process`]).
@@ -111,7 +108,9 @@ pub(crate) struct Separator<'a> {
 impl<'a> Separator<'a> {
     pub fn new(doc: &'a Document, set: &'a PrintSettings, postscript: bool) -> Self {
         let converted = ink_options(set).into_iter().filter(|(_, o)| o.convert_to_process).map(|(name, _)| name).collect();
-        Self { doc, cms: separation_cms(doc, set), set, converted, postscript }
+        let (source, _) = crate::output::document_cms(doc);
+        let cms = separation_cms(&source, set);
+        Self { doc, source, cms, set, converted, postscript }
     }
 
     /// Whether colors linked to swatch `name` print as process inks: every swatch but
@@ -129,7 +128,7 @@ impl<'a> Separator<'a> {
         // Without Preserve Numbers, CMYK colours are separated again from their appearance.
         let lab;
         let c = if !color.preserve_numbers && matches!(c, Color::Cmyk { .. }) {
-            lab = self.cms.convert(c, Model::Lab, color.intent);
+            lab = self.source.convert(c, Model::Lab, color.intent);
             &lab
         } else {
             c

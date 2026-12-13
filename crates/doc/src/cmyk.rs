@@ -782,6 +782,11 @@ pub fn tiff_icc_profile_len(bytes: &[u8]) -> Option<u64> {
     tiff_icc_len(&mut d)
 }
 
+/// Whether the first TIFF image declares an ICC profile, including an unreadable one.
+pub fn tiff_has_icc_tag(bytes: &[u8]) -> bool {
+    tiff_decoder(bytes).is_some_and(|mut d| d.image_ifd().find_entry(tiff::tags::Tag::IccProfile).is_some())
+}
+
 /// [`tiff_icc_profile_len`] when the profile's bytes lie within the file: held in the entry
 /// itself (four bytes or fewer), or at an offset where all of them can be read. The decoder uses
 /// the last ICCProfile entry of the first directory, so its offset is read from that entry.

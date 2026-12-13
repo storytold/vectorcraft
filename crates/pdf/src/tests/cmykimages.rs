@@ -715,6 +715,37 @@ fn the_output_settings_convert_cmyk_images_and_compression_recompresses_them_in_
     assert_eq!(blob.cmyk().unwrap().data, flat(ink, 16));
 }
 
+#[test]
+fn destination_matching_document_uses_the_images_own_cmyk_profile() {
+    let scope = Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: DEVICE_CMYK.into(), ..Default::default() }).unwrap());
+    let ink = [10, 100, 200, 30];
+    let export = |profile, masked| {
+        let blob = cmyk_tiff_with(ink, 2, 2, &cms::icc_bytes(profile).unwrap());
+        let d = if masked {
+            let mut d = masked_doc(png(image::GrayImage::from_raw(2, 2, vec![255, 128, 0, 64]).unwrap()), true, false);
+            d.images.insert("img".into(), blob);
+            d
+        } else {
+            image_doc(blob, 2, 2)
+        };
+        let settings = opts(json!({"output": {"conversion": "destination", "destination": DEVICE_CMYK, "profiles": "none"}}));
+        let out = cms::with_active(scope.clone(), || export_with_report(&d, &settings)).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let w = written(&out.bytes);
+        assert_eq!(w.iter().find(|w| w.space == "DeviceCMYK").unwrap().smask, masked);
+        blobs(&import(&out.bytes).unwrap()).iter().find_map(|b| b.cmyk()).unwrap().data
+    };
+    let press = scope.with_cmyk_icc(&cms::icc_bytes(GENERIC_CMYK).unwrap()).unwrap();
+    let lab = press.lab(&Color::cmyk(ink[0] as f32 / 255.0, ink[1] as f32 / 255.0, ink[2] as f32 / 255.0, ink[3] as f32 / 255.0));
+    let expected = scope.lab_to_cmyk(lab, scope.settings().intent).map(|v| (v * 255.0).round() as u8);
+    for masked in [false, true] {
+        let converted = export(GENERIC_CMYK, masked);
+        assert_ne!(converted, flat(ink, 4), "the differing image profile requires conversion");
+        assert!(close(&converted[..4], &expected, 3), "the embedded CMYK profile supplies the source transform");
+        assert_eq!(export(DEVICE_CMYK, masked), flat(ink, 4), "an image in the destination profile keeps its samples");
+    }
+}
+
 /// A version 2.1 output profile of CMYK colors with a one-tag table (`cprt`), its header and table
 /// consistent with its size; `edit` changes it after it is made.
 fn cmyk_profile(edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
@@ -1110,6 +1141,25 @@ fn a_cmyk_image_with_a_malformed_profile_is_written_untagged() {
     let out = export_with_report(&d, &opts(json!({"output": {"profiles": "taggedSource"}}))).unwrap();
     let w = written(&out.bytes);
     assert_eq!((w.len(), w[0].space.as_str()), (1, "DeviceCMYK"), "{w:?}");
+    let conversion = opts(json!({"output": {"profiles": "none", "conversion": "destination", "destination": cms::active_settings().cmyk}}));
+    let profile = cmyk_profile(|_| {});
+    let tiff = cmyk_tiff_with([0, 102, 255, 0], 4, 4, &profile);
+    let mut tiff = tiff.bytes.to_vec();
+    let header = tiff.windows(profile.len()).position(|bytes| bytes == profile).unwrap();
+    tiff[header + 16..header + 20].copy_from_slice(b"RGB ");
+    let mut jpeg = cmyk_jpeg_with(&flat([0, 102, 255, 0], 16), 4, 4, &profile);
+    let segment = jpeg.windows(12).position(|bytes| bytes == b"ICC_PROFILE\0").unwrap();
+    jpeg[segment + 13] = 2;
+    let cases = [ImageBlob::new("image/tiff", tiff), ImageBlob::new("image/jpeg", jpeg)];
+    for blob in cases {
+        assert!(blob.is_cmyk() && blob.cmyk_icc_profile().is_none());
+        let d = image_doc(blob, 4, 4);
+        let before = export_with_report(&d, &opts(json!({}))).unwrap();
+        assert_eq!(written(&before.bytes).len(), 1);
+        let out = export_with_report(&d, &conversion).unwrap();
+        assert!(written(&out.bytes).is_empty());
+        assert!(out.warnings.iter().any(|w| w.contains("couldn't be converted")), "{:?}", out.warnings);
+    }
 }
 
 /// An ICC-based CMYK image opens with the profile its color space holds, byte for byte, beside its
@@ -1863,6 +1913,34 @@ fn press_quality_writes_cmyk_in_an_rgb_document_too() {
         if what == "CMYK image" {
             let back = import(&out.bytes).unwrap();
             assert_eq!(all_images(&back)[0].cmyk().unwrap().data, flat(ink, 16), "{what} inks");
+        }
+    }
+}
+
+#[test]
+fn missing_destination_intent_rejects_cmyk_conversion() {
+    let mut destination = cms::icc_bytes(GENERIC_CMYK).unwrap().to_vec();
+    let tags = u32::from_be_bytes(destination[128..132].try_into().unwrap()) as usize;
+    let tag = (0..tags).map(|i| 132 + 12 * i).find(|&at| &destination[at..at + 4] == b"B2A2").unwrap();
+    destination[tag..tag + 4].copy_from_slice(b"test");
+    let scoped = Arc::new(cms::Cms::new(&Default::default()).unwrap().with_cmyk_icc(&destination).unwrap());
+    assert!(scoped.can_separate(cms::Intent::RelativeColorimetric));
+    assert!(!scoped.can_separate(cms::Intent::Saturation));
+    let blob = cmyk_tiff_with([10, 100, 200, 30], 2, 2, &cms::icc_bytes(DEVICE_CMYK).unwrap());
+    let mut d = image_doc(blob, 2, 2);
+    d.color_mode = ColorMode::Cmyk;
+    for (intent, fails) in [(cms::Intent::RelativeColorimetric, false), (cms::Intent::Saturation, true)] {
+        let settings = opts(json!({"output": {"conversion": "destination", "profiles": "none"}}));
+        let mut scope = scoped.settings().clone();
+        scope.intent = intent;
+        // Retain the parsed destination while selecting the export intent.
+        let scope = Arc::new(cms::Cms::new(&scope).unwrap().with_cmyk_icc(&destination).unwrap());
+        let result = cms::with_active(scope, || export_with_report(&d, &settings));
+        if fails {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("no CMYK transform") && error.contains("saturation"), "{error}");
+        } else {
+            assert!(result.unwrap().warnings.is_empty());
         }
     }
 }

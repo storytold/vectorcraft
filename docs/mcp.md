@@ -11067,14 +11067,17 @@ conversion it keeps its profile. With `destination` and a CMYK destination, or a
 are converted to, an RGB image that carries an ICC profile is converted from that profile to sRGB with the same intent
 and then to the destination, instead of having its numbers read as sRGB (a profile the color engine can't read leaves
 them read as sRGB, with a warning); a gray image keeps its profile, as gray is not converted. An RGB destination other
-than sRGB that is the document's own RGB profile leaves RGB colors and RGB images as they are, so a tagged RGB image keeps its profile
-there.
+than sRGB that matches the document's own RGB profile keeps the document's RGB numbers. Tagged RGB images keep their
+own profile there when profiles are included. When `profiles` is `none`, Convert to Destination uses a tagged RGB or
+CMYK image's own profile before removing it on conversion to the same color model. An image already in the destination
+profile keeps its samples. If the required conversion cannot be applied, the export reports that the image is missing.
 `preserveNumbers` (and PDF/X-1a, which converts the same way) keeps the numbers of untagged content only: an RGB image
 that carries an ICC profile is converted from that profile to sRGB with the same intent, and then to a CMYK or other
 RGB destination, the document's own RGB profile included (written as sRGB when colours are ICC-tagged), while an untagged RGB image keeps its numbers in an RGB
 destination and converts from sRGB to a CMYK one. A gray image that carries one is converted to sRGB grays in an
-sRGB destination and keeps its profile in the others, and a profile the color engine can't
-read leaves the image as it is in an RGB destination, with a warning, and its numbers read as sRGB in a CMYK one.
+sRGB destination and keeps its profile in the others when profiles are included. The export reports an unreadable profile.
+A CMYK destination converts those samples as sRGB. An untagged non-sRGB RGB destination leaves out the image when
+`profiles` is `none` and the image needs its profile for conversion.
 In both modes, any other image whose colors are converted (a CMYK image, an RGB image going to a CMYK destination, or
 with `destination` an RGB image going to an RGB one other than sRGB) but whose pixels are more than VectorCraft decodes
 or can't be written that way is left out with the warning "an image couldn't be converted to the Output destination and
@@ -11082,8 +11085,10 @@ is missing from the picture", rather than written in its own colors. One whose p
 the warning "an image couldn't be decoded and is missing from the picture", as without a conversion. A tagged RGB image
 that `preserveNumbers` converts in an RGB destination but whose pixels can't be decoded keeps its profile, with a
 warning, as with `destination` and an sRGB destination.
-The destination is any profile `edit.colorSettings` lists (default: the document's
-for its colour mode). `profiles` (`all`, `destination`, or `taggedSource` for a document assigned profiles with
+A named destination resolves from the catalog shown by `edit.colorSettings`. A blank destination uses the
+document's profile for its color mode, except in PDF/X-1a, and Document CMYK uses its CMYK profile.
+Convert to Destination keeps same-model values when the resolved ICC profile is identical.
+A CMYK destination without a transform for the selected intent is an error. `profiles` (`all`, `destination`, or `taggedSource` for a document assigned profiles with
 `edit.assignProfile`) writes colours in ICC-based spaces with their profiles embedded: CMYK with the destination's or
 the document's CMYK profile, RGB as sRGB, grey with the sRGB tone curve (PDF/A, PDF/X-3 and PDF/X-4 files are
 always tagged, whatever `profiles` says). In PDF/X-3 and PDF/X-4 files, CMYK colors whose profile is the profile of a
@@ -11098,7 +11103,8 @@ preset's value), `profiles` writes device colours and gray and RGB images keep t
 PDF/X-1a). Set to `none`, it also writes every image without the profile it carries, and a JPEG kept as it is without
 its `ICC_PROFILE` segments, its other segments and compressed samples unchanged; PDF/A, PDF/X-3 and PDF/X-4 files keep
 the profiles they tag images with, except CMYK images when CMYK colors are DeviceCMYK. The Save PDF dialog lists the unset value as Default. `outputIntent` embeds a profile as the file's
-`/GTS_PDFX` output intent with `outputCondition`, `outputConditionId` and `registry`, and `trapped` sets `/Trapped`
+`/GTS_PDFX` output intent with `outputCondition`, `outputConditionId` and `registry`. An explicit profile name resolves
+from the catalog. A blank PDF/X intent embeds the CMYK profile in effect. `trapped` sets `/Trapped`
 (PDF/A files keep their own output intent). Type is written as selectable, searchable text in embedded subset fonts
 with a ToUnicode map (fonts whose licence forbids embedding stay outlines, with a warning); `advanced: {outlineText:
 true}` writes every glyph as an outline instead. The hyphen that ends a line broken inside a word (`hyphenate`, or a

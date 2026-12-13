@@ -315,6 +315,7 @@ pub(crate) struct PlateLut {
     /// ones, in that swatch's color, and else as the swatch of its name ([`plates_shown`]).
     swatches: Vec<(String, bool, Color)>,
     cms: Arc<Cms>,
+    device: Cms,
     /// [`cms::profiles_generation`].
     profiles: u64,
     /// What pixels shown through these tables are kept under ([`ImageKey::plates`]): never reused.
@@ -334,10 +335,10 @@ impl PlateLut {
     /// Numbers outside Separations Preview, the inks as the proof's device shows them.
     fn shown(&self, cmyk: [f32; 4]) -> [f32; 3] {
         match self.proof.separations.as_deref() {
-            Some(visible) => plate_rgb(&self.cms, &self.proof, visible, &Inks { cmyk, spot: None, registration: false }),
+            Some(visible) => plate_rgb(&self.device, &self.proof, visible, &Inks { cmyk, spot: None, registration: false }),
             None => {
                 let [c, m, y, k] = cmyk;
-                self.cms.proof_color(&Color::Cmyk { c, m, y, k }, &self.proof)
+                self.device.proof_color(&Color::Cmyk { c, m, y, k }, &self.proof)
             }
         }
     }
@@ -348,7 +349,7 @@ impl PlateLut {
     fn shown_rgb(&self, rgb: [f32; 3]) -> [f32; 3] {
         match self.proof.separations {
             Some(_) => self.shown(self.cms.srgb_to_cmyk(rgb, self.proof.intent)),
-            None => self.cms.proof_srgb(rgb, &self.proof),
+            None => self.device.proof_srgb(rgb, &self.proof),
         }
     }
 }
@@ -376,8 +377,30 @@ pub(crate) fn plate_lut(opts: &RenderOptions, doc: &Document) -> Option<Arc<Plat
 
 /// Reuse the placement's plate tables even when the shared recent-table cache is full.
 pub(crate) fn plate_lut_kept(opts: &RenderOptions, doc: &Document, kept: Option<&Arc<PlateLut>>) -> Option<Arc<PlateLut>> {
+    plate_lut_with_proof(opts, doc, kept, None)
+}
+
+pub(crate) fn plate_lut_with_proof(
+    opts: &RenderOptions,
+    doc: &Document,
+    kept: Option<&Arc<PlateLut>>,
+    pinned: Option<&crate::ink::ProofHold>,
+) -> Option<Arc<PlateLut>> {
     let proof = opts.proof.as_ref().filter(|p| p.separations.is_some() || preserves(p))?;
-    let (c, profiles) = (cms::active(), cms::profiles_generation());
+    let (c, device, profiles) = pinned.map_or_else(
+        || {
+            cms::installed::refresh_failed();
+            loop {
+                let c = cms::active();
+                let profiles = cms::profiles_generation();
+                let device = c.resolved_proof(proof);
+                if profiles == cms::profiles_generation() {
+                    break (c, device, profiles);
+                }
+            }
+        },
+        crate::ink::ProofHold::contexts,
+    );
     // The spot ones are the spot plates of `vectorcraft_doc::inks::plates`; their colors are part
     // of the tables' identity, so a swatch edit shows.
     let swatches: Vec<(String, bool, Color)> = doc
@@ -399,7 +422,7 @@ pub(crate) fn plate_lut_kept(opts: &RenderOptions, doc: &Document, kept: Option<
         luts.remove(0);
     }
     let generation = PLATE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
-    let l = Arc::new(PlateLut { proof: proof.clone(), swatches, cms: c, profiles, generation, rgb: OnceLock::new(), cmyk: OnceLock::new() });
+    let l = Arc::new(PlateLut { proof: proof.clone(), swatches, cms: c, device, profiles, generation, rgb: OnceLock::new(), cmyk: OnceLock::new() });
     luts.push(l.clone());
     Some(l)
 }
@@ -704,6 +727,7 @@ impl How<'_> {
 /// symbol art and member that is still the node its kept art was made from is drawn from that art,
 /// with its `Arc`. `kept` then holds this frame's art, or nothing when neither preview is on.
 pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Option<Prepared>) -> Cow<'a, Document> {
+    cms::installed::refresh_failed();
     if !overprints(opts) {
         *kept = None;
         return Cow::Borrowed(doc);
@@ -878,16 +902,6 @@ pub(crate) fn post(pixels: &mut [u8], opts: &RenderOptions, doc: &Document, guid
     }
 }
 
-/// Solid color `[r, g, b, a]` (straight alpha) under the art of a frame drawn with `opts`: with a
-/// proof that [`preserves`] the numbers, whose art [`prepare`] proofs before drawing, as the
-/// proof's device shows it (white paper takes Simulate Paper Color's tint), so the art's
-/// transparency and edges mix with it as they print; else as it is.
-pub(crate) fn under_art(opts: &RenderOptions, [r, g, b, a]: [u8; 4]) -> [u8; 4] {
-    let Some(proof) = preserving(opts) else { return [r, g, b, a] };
-    let [r, g, b] = cms::active().proof_srgb([r, g, b].map(|v| f32::from(v) / 255.0), proof).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-    [r, g, b, a]
-}
-
 /// View-level proof state (View → Proof Setup / Proof Colors / Overprint Preview, Separations
 /// Preview panel). Process-wide: the app has one proof state for all windows.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -911,6 +925,13 @@ pub fn view() -> ProofView {
 }
 
 pub fn set_view(v: ProofView) {
+    let proof = proof_from_view(v.clone());
+    let target = proof.as_ref().and_then(|p| match &p.target {
+        ProofTarget::Rgb(name) => Some((name.as_str(), cms::ProfileKind::Rgb)),
+        ProofTarget::Cmyk(name) => Some((name.as_str(), cms::ProfileKind::Cmyk)),
+        _ => None,
+    });
+    cms::installed::track_proof_target(target);
     *VIEW.write().unwrap_or_else(|e| e.into_inner()) = Some(v);
 }
 
