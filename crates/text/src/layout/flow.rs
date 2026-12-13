@@ -1436,6 +1436,25 @@ fn line_start_repeat(cx: &mut Ctx<'_>, paragraph: &ParagraphData<'_, '_>, first:
     Some(glyph)
 }
 
+fn justified_flow_gap(
+    paragraph: &ParagraphData<'_, '_>,
+    line: &LineGeometry,
+    justification: &LineJustification,
+    glyph: &SGlyph,
+    glyph_index: usize,
+    vertical: bool,
+) -> f64 {
+    let boundaries = (justification.after.as_slice(), justification.begun.as_slice());
+    if justification.per_cjk != 0.0 || justification.squeeze != 0.0 {
+        if is_cjk_gap(glyph_index, &line.held, boundaries, line.index, &paragraph.sg) {
+            return justification.per_cjk + squeeze_after(glyph, justification.squeeze, vertical);
+        }
+    } else if is_letter_gap(glyph_index, &line.held, boundaries, line.index, &paragraph.sg, line.hyphen.is_some()) {
+        return justification.per_gap;
+    }
+    0.0
+}
+
 /// Lay out `line` of `paragraph` as `justification` aligns it: each glyph placed along the
 /// baseline (tabs as [`tab_glyph`] sets them), its hyphen, and the line's record, then the pen
 /// moved on past it.
@@ -1499,13 +1518,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
             } else {
                 advance += justification.fit.letter(&flex) + justification.fit.glyph(&flex);
                 scale = justification.fit.glyph_scale(&flex);
-                if justification.per_cjk != 0.0 || justification.squeeze != 0.0 {
-                    if is_cjk_gap(glyph_index, &line.held, (&justification.after, &justification.begun), index, sg) {
-                        advance += justification.per_cjk + squeeze_after(glyph, justification.squeeze, cx.vertical);
-                    }
-                } else if is_letter_gap(glyph_index, &line.held, (&justification.after, &justification.begun), index, sg, line.hyphen.is_some()) {
-                    advance += justification.per_gap;
-                }
+                advance += justified_flow_gap(paragraph, line, justification, glyph, glyph_index, cx.vertical);
             }
         }
         // The kashida before a cluster in the text is drawn at the cluster's right, between
