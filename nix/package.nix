@@ -5,7 +5,8 @@
 #
 # Kept in step with the release workflow (.github/workflows/release.yml) and packaging/:
 #   * `Cargo.lock` drives the dependencies (`cargoLock`), so there is no vendorHash to bump. The
-#     git sources (storytold/craft-libs) are fetched at the revision the lock file pins;
+#     git sources (storytold/acadrust, storytold/craft-libs) are fetched at the revision the
+#     lock file pins (`allowBuiltinFetchGit`);
 #   * the desktop file, hicolor icons, MIME types and AppStream metadata are the same files the
 #     .deb/.rpm ship (packaging/linux/), so `apt` and NixOS users see one identical VectorCraft;
 #   * `CRAFT_FONTS_DIR` embeds the fonts from storytold/craft-fonts (the `craft-fonts` flake input, pinned to
@@ -156,6 +157,7 @@ rustPlatform.buildRustPackage {
     # Desktop integration: byte-for-byte the files the .deb/.rpm/.AppImage install.
     install -Dm644 packaging/linux/${appId}.desktop $out/share/applications/${appId}.desktop
     install -Dm644 packaging/linux/${appId}.mime.xml $out/share/mime/packages/${appId}.xml
+    mkdir -p $out/share/icons
     cp -r assets/app-icon/hicolor $out/share/icons/
     install -d $out/share/metainfo
     substitute packaging/linux/${appId}.metainfo.xml.in \
@@ -206,7 +208,7 @@ rustPlatform.buildRustPackage {
       asl20
     ];
     sourceProvenance = with lib.sourceTypes; [ fromSource ];
-    platforms = lib.platforms.linux ++ lib.platforms.darwin;
+    platforms = lib.platforms.linux;
     # `nix run` and the desktop entry both start the GUI.
     mainProgram = "vectorcraft";
   };

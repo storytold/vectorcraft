@@ -2,8 +2,10 @@
   description = "VectorCraft — vector illustration, a free alternative to Illustrator, in pure Rust";
 
   inputs = {
-    # VectorCraft needs edition 2024 and rustc ≥ 1.95, so the flake tracks unstable. Consumers on a
-    # release channel can retarget it: `inputs.vectorcraft.inputs.nixpkgs.follows = "nixpkgs";`
+    # VectorCraft needs edition 2024 and rustc ≥ 1.100 (workspace `rust-version`). nixpkgs-unstable's default
+    # `rustc` is still 1.99, so the flake builds with its `rust_1_100` toolchain. Consumers on a
+    # release channel need a nixpkgs that has `rust_1_100`:
+    # `inputs.vectorcraft.inputs.nixpkgs.follows = "nixpkgs";`
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
     # Optional build input of the repository: the fonts that the build embeds when `CRAFT_FONTS_DIR`
@@ -11,7 +13,7 @@
     # scripts have no glyphs. Pinned to the revision the release workflow uses — bump deliberately
     # (`nix flake update craft-fonts`).
     craft-fonts = {
-      url = "github:storytold/craft-fonts/3d9ab3a132ed0eff457e424226a435a901da30d3";
+      url = "github:storytold/craft-fonts/16bbfc3d451fad51971ca3f2a28c1e69e279b67c";
       flake = false;
     };
   };
@@ -28,7 +30,6 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "aarch64-darwin"
       ];
 
       # The AppStream metadata carries a release date. The flake source's own commit date is
@@ -46,13 +47,24 @@
         inherit craft-fonts buildDate;
       };
 
+      # The toolchain: nixpkgs' default rustc lags the workspace `rust-version`, so use the pinned release.
+      rustFor = pkgs: pkgs.rust_1_100.packages.stable;
+      mkPackage =
+        pkgs:
+        pkgs.callPackage ./nix/package.nix (
+          packageArgs
+          // {
+            rustPlatform = pkgs.makeRustPlatform { inherit (rustFor pkgs) cargo rustc; };
+          }
+        );
+
       forAllSystems = f: lib.genAttrs systems (system: f (import nixpkgs { inherit system; }) system);
     in
     {
       packages = forAllSystems (
         pkgs: _:
         let
-          vectorcraft = pkgs.callPackage ./nix/package.nix packageArgs;
+          vectorcraft = mkPackage pkgs;
         in
         {
           inherit vectorcraft;
@@ -62,7 +74,7 @@
 
       # `nixpkgs.overlays = [ inputs.vectorcraft.overlays.default ]` → `pkgs.vectorcraft` everywhere.
       overlays.default = final: _prev: {
-        vectorcraft = final.callPackage ./nix/package.nix packageArgs;
+        vectorcraft = mkPackage final;
       };
 
       apps = forAllSystems (
@@ -84,13 +96,17 @@
             {
               # The package's own native inputs, so `cargo build` in the shell needs no extra setup.
               inputsFrom = [ vectorcraft ];
-              packages = with pkgs; [
-                cargo
-                rustc
-                clippy
-                rustfmt
-                rust-analyzer
-              ];
+              packages =
+                with pkgs;
+                [
+                  rust-analyzer
+                ]
+                ++ (with (rustFor pkgs); [
+                  cargo
+                  rustc
+                  clippy
+                  rustfmt
+                ]);
               # `cargo run` dlopens the Vulkan loader, libwayland and libxkbcommon like the packaged binary.
               LD_LIBRARY_PATH = lib.makeLibraryPath vectorcraft.passthru.runtimeLibs;
               RUST_BACKTRACE = "1";
