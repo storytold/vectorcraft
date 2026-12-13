@@ -1263,6 +1263,28 @@ fn a_style_pattern_fill_is_placed_as_a_direct_one() {
     }
 }
 
+#[test]
+fn listed_pattern_styles_keep_the_tile_and_its_placement_in_a_library() {
+    let ops = "25 30 1.5 .75 30 1 45 10 0 [.8 .1 -.2 1.1 4 -6]";
+    let listed = "%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n";
+    let direct = format!("(Dots) {ops} p\n{}f\n", rect_path(10.0, 20.0, 70.0, 80.0));
+    let setup = format!("{DOTS}{}{listed}", tiled_style("Dots", ops));
+    let imported = read_ok(&format!("{setup}{}", layer(&direct)));
+    let style = imported.doc.graphic_styles.iter().find(|s| s.name == "Tiled").unwrap();
+    assert_eq!(style.appearance.fill_paint(), fill(&art(&imported.doc)[0]));
+
+    let has_dots = imported.doc.pattern("Dots").unwrap();
+    let library = super::read::graphic_styles(stream(&setup).as_bytes(), true, std::slice::from_ref(has_dots), None, true, &mut Default::default());
+    let [style] = library.styles.as_slice() else { panic!("the listed pattern style should be imported") };
+    let [tile] = library.patterns.as_slice() else { panic!("the style's pattern should travel with it") };
+    let Paint::Pattern { pattern, xf } = style.appearance.fill_paint() else { panic!("expected a pattern fill") };
+    let Paint::Pattern { xf: direct_xf, .. } = fill(&art(&imported.doc)[0]) else { panic!("expected a direct pattern fill") };
+    assert_eq!(pattern, tile.name);
+    assert_ne!(pattern, has_dots.name);
+    assert_eq!(xf, direct_xf);
+    assert_eq!(tile.art, has_dots.art);
+}
+
 /// An art style `Stacked` whose stack holds `filters` (basic filters, top first).
 fn stacked_style(filters: &[String]) -> String {
     format!(
@@ -7238,7 +7260,7 @@ fn a_style_library_reads_the_heads_of_symbols_defined_after_its_styles() {
         arrow_style("Arrowed", END_WEDGE, 2.0),
         symbols(&symbol("Wedge", WEDGE_ART, 5))
     ));
-    let (styles, _, _) = graphic_styles(data.as_bytes(), false, &mut obj::Names::default());
+    let styles = graphic_styles(data.as_bytes(), false, &[], None, true, &mut obj::Names::default()).styles;
     let stroke = styles.iter().find(|g| g.name == "Arrowed").and_then(|g| g.appearance.stroke());
     assert!(matches!(stroke.and_then(|s| s.end_arrow.as_ref()), Some(Arrowhead::Custom(h)) if h.name == "Wedge"), "{styles:?}");
 }
@@ -7717,7 +7739,10 @@ fn a_symbol_library_without_layers_gives_its_symbols() {
     );
     let list = "%AI24_BeginSymbolList\n(Tile)\n(Pair)\n(Lost)\n(Dot)\n%AI24_EndSymbolList\n";
     let body = format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{styles}{defs}{list}");
-    let read = super::symbols(stream(&body).as_bytes(), &mut Names::default()).expect("the library's symbols");
+    let data = stream(&body);
+    let mut doc = Document::new(1.0, 1.0);
+    doc.graphic_styles = super::graphic_styles(data.as_bytes(), false, &[], None, true, &mut Names::default()).styles.into();
+    let read = super::symbols(data.as_bytes(), &doc, &mut Names::default()).expect("the library's symbols");
     let names: Vec<&str> = read.symbols.iter().map(|(s, _)| s.name.as_str()).collect();
     assert_eq!(names, ["Tile", "Pair", "Dot", "Pic"]);
     let registrations: Vec<u8> = read.symbols.iter().map(|(_, r)| r.0).collect();
@@ -7726,7 +7751,6 @@ fn a_symbol_library_without_layers_gives_its_symbols() {
     let Some(((tile, _), (pair, _))) = read.symbols.first().zip(read.symbols.get(1)) else { panic!("two symbols") };
     assert_eq!(tile.art.extras().graphic_style, Some(1), "{:#?}", tile.art);
     // Dot sits at (10, 5) in Pair's art.
-    let mut doc = Document::new(1.0, 1.0);
     doc.symbols = read.symbols.iter().map(|(s, _)| s.clone()).collect();
     assert_eq!(pair.art.visual_bounds_with(&doc.symbol_boxes()), Some(Rect::new(8.0, 3.0, 12.0, 7.0)));
     let keys: Vec<String> =
@@ -7734,7 +7758,13 @@ fn a_symbol_library_without_layers_gives_its_symbols() {
     assert_eq!(keys.len(), 1);
     assert_eq!(read.images.keys().cloned().collect::<Vec<_>>(), keys);
     // Without symbols there are none to give.
-    assert!(super::symbols(stream(&styles).as_bytes(), &mut Names::default()).is_none());
+    assert!(super::symbols(stream(&styles).as_bytes(), &doc, &mut Names::default()).is_none());
+    // A style left out of the displayed document leaves its symbol's drawn appearance in place.
+    doc.graphic_styles.clear();
+    let unlinked = super::symbols(data.as_bytes(), &doc, &mut Names::default()).expect("the library's symbols without style links");
+    let (unlinked_tile, _) = unlinked.symbols.first().expect("the tile symbol");
+    assert_eq!(unlinked_tile.art.extras().graphic_style, None);
+    assert_eq!(unlinked_tile.art.appearance.fill_paint(), tile.art.appearance.fill_paint());
 }
 
 #[test]
@@ -7829,18 +7859,20 @@ fn an_unread_style_list_is_noted_after_the_warning_limit() {
 /// reported as unread. A list that yields a style, an empty list and no list are not.
 #[test]
 fn a_style_library_whose_list_yields_no_style_is_reported() {
-    let read = |body: &str| graphic_styles(stream(body).as_bytes(), false, &mut obj::Names::default());
+    let read = |body: &str| graphic_styles(stream(body).as_bytes(), false, &[], None, true, &mut obj::Names::default());
     let red = |name: &str| fill_style(name, "0 0 0 0 1 0 0 Xa\n");
     for (case, body) in [
         ("unbalanced", styles_and_list(&[red("Red(")], &["Red"])),
         ("inline begin after an error", styles_and_list(&[red("Red(")], &["Red"]).replace("%AI9_BeginArtStyleList", "Np %AI9_BeginArtStyleList")),
         ("undefined", styles_and_list(&[red("Red")], &["Blue"])),
     ] {
-        let (styles, _, unread) = read(&body);
-        assert!(styles.is_empty() && unread, "{case}: {styles:?}");
+        let library = read(&body);
+        assert!(library.styles.is_empty(), "{case}: {:?}", library.styles);
+        assert_eq!(library.warning.as_deref(), Some(read::STYLES_UNREAD), "{case}");
     }
-    let (styles, _, unread) = read(&styles_and_list(&[red("Red")], &["Red"]));
-    assert!(styles.len() == 1 && !unread, "{styles:?}");
+    let library = read(&styles_and_list(&[red("Red")], &["Red"]));
+    assert_eq!(library.styles.len(), 1, "{:?}", library.styles);
+    assert_eq!(library.warning, None);
     let art = layer(&format!("{RED}{}f", rect_path(10.0, 10.0, 30.0, 30.0)));
     for (case, body) in [
         ("empty list", styles_and_list(&[red("Red")], &[])),
@@ -7854,8 +7886,9 @@ fn a_style_library_whose_list_yields_no_style_is_reported() {
             styles_and_list(&[red("Red(")], &[]).replace("%AI9_EndArtStyleList", "(\\( % ignored) Np %AI9_EndArtStyleList"),
         ),
     ] {
-        let (styles, _, unread) = read(&body);
-        assert!(styles.is_empty() && !unread, "{case}: {styles:?}");
+        let library = read(&body);
+        assert!(library.styles.is_empty(), "{case}: {:?}", library.styles);
+        assert_eq!(library.warning, None, "{case}");
         let data = crate::AiLayers::decoded(Ok(stream(&format!("{art}{body}")).into_bytes()));
         let (_, warnings, _) = crate::layered_ai_from(data, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default());
         assert!(!warnings.iter().any(|w| w == read::STYLES_UNREAD), "{case}: {warnings:?}");
@@ -13557,7 +13590,7 @@ fn a_symbol_librarys_art_has_notes_on_its_object_names() {
     let inner = format!("{}{}", dot(), vectorcraft_testkit::ai::named(KO_GRA));
     let data = stream(&symbols(&symbol(KO_RED, &inner, 5)));
     let mut names = obj::Names::new(NameEncoding::Korean);
-    assert!(super::symbols(data.as_bytes(), &mut names).is_some());
+    assert!(super::symbols(data.as_bytes(), &Document::new(1.0, 1.0), &mut names).is_some());
     let notes = names.notes();
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes.iter().any(|n| n.contains("`그라`")), "{notes:?}");

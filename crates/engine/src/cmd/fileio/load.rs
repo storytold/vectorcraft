@@ -628,7 +628,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             None => {
                                 let layers = layers
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))
-                                    .map(|layers| layers.with_bounding_source(r.bounding_source));
+                                    .map(|layers| {
+                                        let sizes = opened.as_ref().ok().map(vectorcraft_pdf::Opened::unrotated_trim_sizes);
+                                        layers.with_bounding_source(r.bounding_source).with_pdf_trim(r.graphic_style_trim_transform, sizes)
+                                    });
                                 through_editing_data(layers, opts, r.document, r.warnings, r.user_unit)
                             }
                         };

@@ -1739,6 +1739,67 @@ fn an_ai_graphic_style_library_without_layers_keeps_its_styles() {
     assert_eq!(d.graphic_styles, Document::new(1.0, 1.0).graphic_styles, "{warnings:?}");
 }
 
+/// A style that paints with a pattern whose tile uses Ink at half tint.
+fn fallback_pattern_with_spot(page: Document, other: &str) -> Document {
+    let tile = "%AI3_BeginPattern: (Ink Tile)\n(Ink Tile) 0 0 4 4\n%_0 0 1 0 (Ink) 0.5 0 Xx\n\
+                %_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Tile Fill) /Name ,\n/SimpleStyle :\n0 O\n\
+                  (Ink Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n\
+                  %AI9_BeginArtStyleList\n(Tile Fill)\n%AI9_EndArtStyleList\n";
+    let (d, warnings, read) = crate::layered_ai(&private(&native(&format!("{tile}{styles}{other}"))), page, vec![], false, true, 1.0);
+    assert!(!read, "the style comes in with the PDF part: {warnings:?}");
+    d
+}
+
+fn assert_fallback_tile_ink(d: &Document, expected_name: &str) {
+    use vectorcraft_color::{Color, Paint};
+
+    let style = d.graphic_style("Tile Fill").expect("the named pattern style is present");
+    let Paint::Pattern { pattern, .. } = style.appearance.fill_paint() else { panic!("expected the pattern fill") };
+    let tile = d.pattern(&pattern).expect("the style's tile is present");
+    let ink = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+    let swatch = d.swatch(expected_name).expect("the named spot used only inside the tile must come along");
+    assert!(swatch.spot);
+    assert_eq!(swatch.paint, Paint::solid(ink));
+    assert_eq!(tile.art[0].appearance.fill_paint(), Paint::Solid { color: ink.tinted(0.5), swatch: Some(expected_name.into()), tint: 0.5 });
+}
+
+#[test]
+fn a_fallback_graphic_style_pattern_keeps_its_spot_ink() {
+    let d = fallback_pattern_with_spot(pdf_part(10.0, 86.0), "");
+    assert_fallback_tile_ink(&d, "Ink");
+}
+
+#[test]
+fn a_fallback_graphic_style_pattern_preserves_a_conflicting_page_ink() {
+    use vectorcraft_color::{Color, Paint, Swatch};
+
+    let mut page = pdf_part(10.0, 86.0);
+    let page_ink = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    page.swatches.push(Swatch { name: "Ink".into(), paint: page_ink.clone(), global: true, spot: true });
+    let d = fallback_pattern_with_spot(page, "");
+    assert_eq!(d.swatch("Ink").unwrap().paint, page_ink);
+    assert_fallback_tile_ink(&d, "Ink 2");
+}
+
+#[test]
+fn a_fallback_graphic_style_pattern_shares_its_renamed_ink_with_symbols() {
+    use vectorcraft_color::{Color, Paint, Swatch};
+
+    let mut page = pdf_part(10.0, 86.0);
+    let page_ink = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    page.swatches.push(Swatch { name: "Ink".into(), paint: page_ink, global: true, spot: true });
+    let art = "0 0 1 0 (Ink) 0.5 0 Xx\n0 0 m\n4 0 L\n4 4 L\n0 4 L\nf\n";
+    let symbol = symbol_def("Ink Symbol", art, 1);
+    let symbols = format!("%AI5_Begin_NonPrinting\n{symbol}%AI5_End_NonPrinting--\n%AI24_BeginSymbolList\n(Ink Symbol)\n%AI24_EndSymbolList\n");
+    let d = fallback_pattern_with_spot(page, &symbols);
+    assert_fallback_tile_ink(&d, "Ink 2");
+    let symbol = d.symbols.iter().find(|s| s.name == "Ink Symbol").expect("the symbol is present");
+    let mut shared_ink = false;
+    vectorcraft_doc::swatches::node_colors(&symbol.art, &mut |_, link| shared_ink |= link == Some("Ink 2"));
+    assert!(shared_ink && d.swatch("Ink 3").is_none(), "the file's artwork shares a single imported ink");
+}
+
 /// A graphic style library whose artboard is its page in the units of a `UserUnit` of 10 comes in
 /// with its styles' stroke weights and effects ten times as large, as the page's art is; one whose
 /// artboard is the page in points keeps them. Without a `UserUnit`, a Large Canvas library whose
@@ -9240,6 +9301,25 @@ fn a_placed_eps_with_a_preview_in_a_pattern_keeps_its_bytes() {
     let art = &d.pattern("Pic").unwrap().art;
     assert!(matches!(&art[..], [n] if matches!(&n.kind, NodeKind::Image(im) if im.link.is_some())), "{art:?} {notes:?}");
     assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "{notes:?}");
+}
+
+#[test]
+fn a_fallback_eps_style_uses_the_page_origin_and_keeps_its_tile_artwork() {
+    let placed = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
+    let tile = placed_eps_with_preview(placed);
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Tile Fill) /Name ,\n/SimpleStyle :\n0 O\n\
+                  (Pic) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n\
+                  %AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Tile Fill)\n%AI9_EndArtStyleList\n";
+    let data = native(&format!("%AI3_BeginPattern: (Pic)\n(Pic) 0 0 40 40\n{tile}E\n%AI3_EndPattern\n{styles}"));
+    let file = String::from_utf8(eps(&page_square(50, 90), &data)).unwrap().replacen("%%BoundingBox: 0 0 100 100", "%%BoundingBox: 30 80 130 180", 1);
+    let document = import(file.as_bytes()).unwrap().document;
+    let style = document.graphic_style("Tile Fill").expect("the editing data provides the style");
+    let vectorcraft_color::Paint::Pattern { pattern, xf } = style.appearance.fill_paint() else { panic!("expected a pattern fill") };
+    assert_eq!(xf * craft_geom::Point::ZERO, craft_geom::Point::new(-30.0, 180.0 - 40.0));
+    let tile = document.pattern(&pattern).expect("the style's tile comes along");
+    let [node] = tile.art.as_slice() else { panic!("expected the placed EPS in the tile") };
+    let NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected the placed EPS in the tile") };
+    assert_eq!(&*document.images[&p.key].bytes, placed.as_bytes());
 }
 
 /// A placed EPS file at `/files/shape.eps` whose bytes `eps` the data includes, with a 2 × 2 preview.

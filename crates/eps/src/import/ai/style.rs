@@ -859,6 +859,8 @@ struct OnePaint {
     /// The gradient swatch's name and angle of its last fill paint, when that is a gradient
     /// instance's `Bg`.
     fill_gradient: Option<(String, f64)>,
+    /// The named pattern and its placement when the last fill paint is a pattern.
+    fill_pattern: Option<StyleItem>,
     /// The same for its last stroke paint.
     stroke_gradient: Option<(String, f64)>,
 }
@@ -867,7 +869,10 @@ impl OnePaint {
     fn op(&mut self, op: &str, vals: &[V], names: &mut Names) {
         match op {
             "Xd" => self.xd |= vals.iter().filter_map(V::num).count() >= 2,
-            "p" => self.fill_unread = true,
+            "p" => {
+                self.fill_unread = true;
+                self.fill_pattern = pattern_operands(vals, names).map(|(name, matrix, controls)| StyleItem::Pattern { name, matrix, controls });
+            }
             "P" => self.stroke_unread = true,
             // The flag of the instance it is in says which one it paints, as an object's does
             // (`Instance::begin` in `paint.rs`); outside one it is read as either one's.
@@ -875,12 +880,12 @@ impl OnePaint {
             "BB" => self.instance = None,
             "Bg" => match self.instance {
                 Some(true) => self.stroke_unread = true,
-                Some(false) => self.fill_unread = true,
-                None => (self.fill_unread, self.stroke_unread) = (true, true),
+                Some(false) => (self.fill_unread, self.fill_pattern) = (true, None),
+                None => (self.fill_unread, self.stroke_unread, self.fill_pattern) = (true, true, None),
             },
             // A color replaces what came before it; one that isn't read leaves none.
             "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "xa" | "xx" | "xk" | "xs" | "xz" => {
-                (self.fill_unread, self.paint.fill) = (false, None);
+                (self.fill_unread, self.paint.fill, self.fill_pattern) = (false, None, None);
             }
             "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" => (self.stroke_unread, self.paint.stroke) = (false, None),
             _ => {}
@@ -917,6 +922,7 @@ impl OnePaint {
             match (&f.fill, &self.fill_gradient) {
                 (Some(p), _) if !self.fill_unread => items.push(StyleItem::Fill(p.clone())),
                 (_, Some((name, angle))) if self.fill_unread => items.push(StyleItem::Gradient { name: Some(name.clone()), angle: *angle }),
+                _ if self.fill_pattern.is_some() => items.extend(self.fill_pattern.iter().cloned()),
                 _ => return Err(()),
             }
         }
