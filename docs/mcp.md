@@ -91,13 +91,29 @@ to write a file instead. The destination must differ from every open drawing.
 Set `acknowledgeLoss` to `true` only if you intend
 to overwrite a source file after a lossy import. The command accepts `ttf`, `otf`, `woff`, `woff2`,
 `svg` and `ufoz` as the format. It uses saved values for omitted `family`,
-`sequence`, `pairs` and `baseline` settings. Supply a family if none is saved.
+`sequence`, `pairs`, `baseline`, `autoSpace` and `margin` settings. Supply a family if none is saved.
 Use `"format":"png"` with optional `sample` text for an 840 by 180 pixel
 proof. The proof shows up to 80 characters and clips text at the right edge.
 
 Use `document.setFontSettings` with `family` and optional `sequence`, `pairs`,
-`sample` and `baseline` to replace the document settings. Omitted text fields
-default to empty strings. The baseline defaults to 800.
+`sample`, `baseline`, `autoSpace` and `margin` to replace the document settings.
+Omitted text fields default to empty strings. The baseline defaults to 800.
+By default, `autoSpace` is false. Set it to true to use the outline width
+rounded up to a whole unit plus `margin` on each side. The margin accepts
+integers from 0 to 500 and defaults to 50. The original artwork stays in place.
+
+Use `document.suggestKerning` to read suggested adjustments without changing
+the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
+`autoSpace`, `margin` and `gap`. The target gap accepts integers from 0 to
+500 and defaults to 50. The result includes the existing and suggested
+pairs in `pairs` and lists skipped characters in `unmapped`. Review the pairs
+before passing them to `document.setFontSettings`. Wait for pending tool edits
+to finish before requesting suggestions. You can save spacing settings while
+glyphs are still blank. Suggestions check the advances of sampled glyphs
+and stop at 10,920 total pairs. The result sets `atCapacity` to true at
+that limit. Export checks every mapped glyph. Fully
+transparent gradients contribute no ink. TrueType outlines must retain a
+filled area after rounding to font units.
 
 1. Draw each character with closed, filled paths on a separate artboard. Expand strokes
    and live objects and convert text to outlines first. Expand group and layer
@@ -111,9 +127,17 @@ default to empty strings. The baseline defaults to 800.
    per artboard in **Characters**, in artboard order.
 3. Enter a family name. Each artboard scales to 1,000 units high. The baseline
    starts 800 units below the top. The artboard width sets the advance.
-   Move artwork horizontally to adjust the side bearings.
+   Move artwork horizontally to adjust the side bearings, or select
+   **Fit margins to visible outlines** and adjust **Margin on each side**.
+   TrueType metrics include curve control points, so the reported side
+   bearings can differ from the visible margins in TTF, WOFF and WOFF2.
 4. Enter optional kerning pairs such as `AV -60, To -30`. Enter sample text
    and click **Preview** to see the compiled outlines and pair adjustments.
+   **Suggest Kerning** estimates adjustments for adjacent glyphs in the first
+   80 sample characters using **Target gap**. Suggestions require a
+   left-to-right sample. An empty sample uses the mapped
+   characters in Unicode order. The editor keeps existing pairs. Remove a pair
+   before requesting a new suggestion for it.
 5. Click **Save Settings**, then save the native document to keep the settings
    with the artwork. Under **Export**, choose **TTF** for TrueType outlines,
    **OTF** for cubic CFF outlines, **WOFF** or **WOFF2** for web fonts,

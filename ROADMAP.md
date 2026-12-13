@@ -124,7 +124,7 @@ Ranked; detail in [docs/roadmap.md](docs/roadmap.md) and [docs/gaps.md](docs/gap
 
 ## Progress log
 
-- 2026-12-12: Type > Create Font maps artboards to Unicode characters, previews spacing and kerning, and exports TTF, OTF, WOFF, WOFF2, SVG and UFOZ files.
+- 2026-12-12: Type > Create Font maps artboards to Unicode characters, fits margins to visible outlines, suggests kerning pairs from sample text, previews spacing and kerning, and exports TTF, OTF, WOFF, WOFF2, SVG and UFOZ files.
 
 - 2026-12-11: `vectorcraft-cli convert --compress` writes smaller native `.vectorcraft` and `.drawcraft` files that open normally in VectorCraft. Omit the flag for text diffs (#3628). Headline numbers unchanged.
 - 2026-12-05: Window › Swatch Strip shows a None chip and the document's color swatches as a strip of chips that wraps to the panel's room: docked on the window's bottom edge it runs across in one line, and in a dock column or a narrow floating window it runs down. A click sets the fill and a right-click or Alt-click sets the stroke (#10951). A VectorCraft addition: headline numbers unchanged.

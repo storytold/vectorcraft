@@ -6,7 +6,7 @@ use craft::host::PickRequest;
 use craft::theme::variant::Tone;
 use craft::ui::contract::{Politeness, Show as _};
 use craft::ui::notices::{Notice, NoticeLayout};
-use vectorcraft_engine::font_export::{KEY, collect, export};
+use vectorcraft_engine::font_export::{KEY, collect_spaced, export};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -24,6 +24,14 @@ pub(crate) struct Studio {
     pairs: String,
     sample: String,
     baseline: Option<u16>,
+    #[serde(rename = "autoSpace")]
+    auto_space: bool,
+    #[serde(default = "default_margin")]
+    margin: u16,
+    #[serde(skip)]
+    gap: Option<u16>,
+    #[serde(skip)]
+    suggestion: Option<(bool, String, bool)>,
     #[serde(skip)]
     error: String,
     #[serde(skip)]
@@ -32,24 +40,51 @@ pub(crate) struct Studio {
     mapped: String,
 }
 
+fn default_margin() -> u16 {
+    50
+}
+
 fn proof(bytes: &[u8], sample: &str) -> Result<egui::ColorImage, String> {
     let image = vectorcraft_engine::font_export::proof(bytes, sample)?;
     Ok(egui::ColorImage::from_rgba_premultiplied([image.width() as usize, image.height() as usize], image.data()))
 }
 
 impl Studio {
-    fn store(&self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
-        let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
+    fn store(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
+        let mut value = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
         value["baseline"] = self.baseline.unwrap_or(800).into();
         session.execute("document.setFontSettings", &value).map(|_| ()).map_err(|e| match e {
             vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
             other => other.to_string(),
-        })
+        })?;
+        self.saved = session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned();
+        Ok(())
     }
 
     fn build(&mut self, app: &mut VectorcraftApp, ext: &str) -> Result<(), String> {
+        if app.session.tool_editing() {
+            return Err("Finish the current tool edit before working with the font.".into());
+        }
+        if ext == "kern" {
+            let params = serde_json::json!({
+                "sample": self.sample, "pairs": self.pairs, "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800),
+                "autoSpace": self.auto_space, "margin": self.margin, "gap": self.gap.unwrap_or(50)
+            });
+            let result = app.session.execute("document.suggestKerning", &params).map_err(|e| match e {
+                vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
+                other => other.to_string(),
+            })?;
+            let pairs = result["pairs"].as_str().ok_or("Missing kerning pairs.")?;
+            let missing = result["unmapped"].as_str().unwrap_or_default().to_owned();
+            self.suggestion = Some((pairs != self.pairs, missing, result["atCapacity"] == true));
+            if pairs != self.pairs {
+                self.pairs = pairs.to_owned();
+                self.preview = None;
+            }
+            return Ok(());
+        }
         let doc = &app.session.active().ok_or("Open a document first.")?.doc;
-        let letters = collect(doc, &self.sequence, self.baseline.unwrap_or(800))?;
+        let letters = collect_spaced(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin)?;
         vectorcraft_engine::font_export::validate(&letters, &self.family, &self.pairs)?;
         self.mapped = letters.keys().take(80).collect();
         if ext.is_empty() {
@@ -63,6 +98,8 @@ impl Studio {
             file_asks::save(app, request, bytes, Owner::Document, |_, _| Ok(serde_json::Value::Null));
         } else {
             let mut params = serde_json::json!({"format":ext,"family":self.family,"sequence":self.sequence,"baseline":self.baseline.unwrap_or(800),"pairs":self.pairs});
+            params["autoSpace"] = self.auto_space.into();
+            params["margin"] = self.margin.into();
             let revision = app.session.active().map(|st| st.revision);
             file_asks::ask(app, request, Owner::Document, move |app, picked| {
                 let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
@@ -97,7 +134,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let saved = st.doc.unknown.get(KEY);
     if s.uid != Some(st.uid) || saved != s.saved.as_ref() {
-        s = saved.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        s = saved.cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| Studio { margin: 50, ..Default::default() });
         s.uid = Some(st.uid);
         s.saved = saved.cloned();
     }
@@ -111,7 +148,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let mut open = true;
     let mut action = None;
     egui::Window::new(tr("Create Font")).open(&mut open).default_width(430.).show(ctx, |ui| {
-        ui.label(tr("Use closed paths on one artboard per glyph. The width sets the advance."));
+        ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
         ui.label(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order."));
         let mut changed = false;
         for (label, field) in
@@ -123,7 +160,19 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             });
         }
         changed |= ui.add(egui::Slider::new(s.baseline.get_or_insert(800), 0..=1000).text(tr("Baseline from top (1,000 units)"))).changed();
+        changed |= ui.checkbox(&mut s.auto_space, tr("Fit margins to visible outlines")).changed();
+        if s.auto_space {
+            changed |= ui.add(egui::Slider::new(&mut s.margin, 0..=500).text(tr("Margin on each side"))).changed();
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::Slider::new(s.gap.get_or_insert(50), 0..=500).text(tr("Target gap")));
+            if ui.button(tr("Suggest Kerning")).clicked() {
+                action = Some("kern");
+            }
+        });
+        ui.label(tr("Suggestions add missing pairs from the first 80 sample characters and keep existing pairs."));
         if changed {
+            s.suggestion = None;
             s.preview = None;
             s.error.clear();
             s.mapped.clear();
@@ -154,6 +203,18 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let alt = format!("{} {}", tr("Font preview"), sample.chars().take(80).collect::<String>());
             ui.add(egui::Image::new((texture.id(), egui::vec2(420., 90.))).alt_text(alt));
         }
+        if let Some((added, missing, full)) = &s.suggestion {
+            let status = if *full {
+                tr("The list contains the maximum of 10,920 kerning pairs.")
+            } else if *added {
+                tr("The editor added kerning pairs.")
+            } else {
+                tr("The editor found no new kerning pairs.")
+            };
+            let message =
+                if missing.is_empty() { status.to_string() } else { format!("{status} {} {missing}", tr("The editor skipped unmapped characters.")) };
+            Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        }
         if !s.error.is_empty() {
             let (key, detail) = s.error.split_once('\n').unwrap_or((&s.error, ""));
             let message = format!("{} {detail}", crate::i18n::tr(lang, key));
@@ -162,6 +223,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     });
     if let Some(ext) = action {
         s.error.clear();
+        s.suggestion = None;
         let result = if ext == "settings" { s.store(&mut app.session) } else { s.build(app, ext) };
         if let Err(e) = result {
             s.error = e;
@@ -177,11 +239,21 @@ mod tests {
     use super::*;
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Document, Node};
+    use vectorcraft_engine::font_export::collect;
     #[test]
     fn settings_survive_native_save_and_skip_unchanged_edits() -> Result<(), String> {
+        let older: Studio = serde_json::from_value(serde_json::json!({"family":"Proof"})).map_err(|e| e.to_string())?;
+        assert_eq!(older.margin, 50);
+        let mut doc = Document::new(300., 500.);
+        doc.unknown.insert(KEY.into(), serde_json::json!({"family":"Proof","sequence":"A","baseline":800,"pairs":"","sample":""}));
+        let mut old_session = vectorcraft_engine::Session::new();
+        old_session.add_document(doc, None);
+        let rev = old_session.active().ok_or("Missing document")?.revision;
+        Studio { sequence: "A".into(), ..older }.store(&mut old_session)?;
+        assert_eq!(old_session.active().ok_or("Missing document")?.revision, rev);
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(Document::new(300., 500.), None);
-        let settings = Studio { family: "Proof".into(), sequence: "A".into(), pairs: "AA -20".into(), baseline: Some(800), ..Default::default() };
+        let mut settings = Studio { family: "Proof".into(), sequence: "A".into(), pairs: "AA -20".into(), baseline: Some(800), ..Default::default() };
         settings.store(&mut session)?;
         let rev = session.active().ok_or("Missing document")?.revision;
         settings.store(&mut session)?;

@@ -91,11 +91,48 @@ fn outline(path: &BezPath) -> Result<SimpleGlyph, String> {
         let Some(b) = points.find(|p| *p != a) else { return true };
         points.all(|c| (b.0 - a.0) * (c.1 - a.1) == (b.1 - a.1) * (c.0 - a.0))
     });
-    if glyph.contours.is_empty() || collapsed {
+    if glyph.contours.is_empty() || collapsed || !has_rounded_fill(&glyph)? {
         return Err("Remove stray points and collapsed contours.".into());
     }
     Ok(glyph)
 }
+
+fn has_rounded_fill(glyph: &SimpleGlyph) -> Result<bool, String> {
+    use craft_geom::{FillRule, PathData, Point};
+    let mut path = BezPath::new();
+    for contour in &glyph.contours {
+        let points: Vec<_> = contour.iter().map(|p| (Point::new(f64::from(p.x), f64::from(p.y)), p.on_curve)).collect();
+        let Some(&(first, on)) = points.first() else { return Ok(false) };
+        let (last, end_on) = points[points.len() - 1];
+        path.move_to(if on {
+            first
+        } else if end_on {
+            last
+        } else {
+            last.midpoint(first)
+        });
+        for (i, &(p, on_curve)) in points.iter().enumerate() {
+            if on_curve {
+                if i > 0 && points[i - 1].1 {
+                    path.line_to(p);
+                }
+            } else {
+                let (next, next_on) = points[(i + 1) % points.len()];
+                path.quad_to(p, if next_on { next } else { p.midpoint(next) });
+            }
+        }
+        path.close_path();
+    }
+    if path.area().abs() > 0.001 {
+        return Ok(true);
+    }
+    let data = PathData::from_bezpath(&path);
+    let filled = craft_pathops::try_boolean_n(&[(&data, FillRule::NonZero)], |inside| !inside.is_empty())
+        .map_err(|e| format!("The rounded outline could not be checked.\n{e:?}"))?;
+    Ok(filled.to_bezpath().area() != 0.)
+}
+
+pub(crate) const MAX_PAIRS: usize = 10920;
 
 pub(crate) fn parse_pairs(mut input: &str) -> Result<Vec<(char, char, i16)>, String> {
     let invalid = "Enter pairs as AV -60, To -30 using mapped characters.";
@@ -113,7 +150,7 @@ pub(crate) fn parse_pairs(mut input: &str) -> Result<Vec<(char, char, i16)>, Str
             None => (chars.as_str(), ""),
         };
         pairs.push((a, b, amount.trim().parse().map_err(|_| invalid)?));
-        if pairs.len() > 10920 {
+        if pairs.len() > MAX_PAIRS {
             return Err("Use at most 10,920 kerning pairs.".into());
         }
         input = rest;
