@@ -3368,3 +3368,39 @@ fn expanding_keeps_unresolved_strokes_in_the_editable_base() {
     let expanded = expand(&d, &n).unwrap();
     assert_eq!(expanded.children().unwrap()[0].appearance.stroke(), Some(&missing));
 }
+
+#[test]
+fn expanding_keeps_hidden_paint_on_an_ordinary_path() {
+    let d = Document::new(100.0, 100.0);
+    for remaining in ["fill", "stroke", "none"] {
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        match remaining {
+            "fill" => {
+                let fill = ap.fill_mut().unwrap();
+                fill.paint = Paint::solid(Color::BLACK);
+                fill.visible = false;
+            }
+            "stroke" => {
+                let mut stroke = ap.stroke().unwrap().clone();
+                stroke.brush = None;
+                stroke.visible = false;
+                ap.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+            }
+            _ => {}
+        }
+        let n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), ap);
+        let g = expand(&d, &n).unwrap();
+        let children = g.children().unwrap();
+        if remaining == "none" {
+            assert_eq!(children.len(), 1);
+        } else {
+            let [base, art] = children.as_slice() else { panic!("hidden paint stays editable: {remaining}") };
+            assert!(base.path_data().is_some() && art.path_data().is_some());
+            assert!(base.appearance.items.iter().any(|item| match item {
+                vectorcraft_doc::AppearanceItem::Fill(f) => !f.visible && !f.paint.is_none(),
+                vectorcraft_doc::AppearanceItem::Stroke(st) => !st.visible && st.brush.is_none(),
+            }));
+        }
+    }
+}

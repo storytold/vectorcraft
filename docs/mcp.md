@@ -6853,9 +6853,12 @@ already walks Image Trace. Short agent entry points:
   `object.expandBrush {ids?}`, `brush.objectOptions {ids?, params?, reset?}`. `brush.apply`, `brush.remove`,
   `brush.objectOptions` and `object.expandBrush` change paths, compound paths and compound shapes. An object in a
   compound path or compound shape, at any depth, stands for the outermost compound it is in, whose stroke is the one
-  drawn; `ids` in the reply name that compound. The Brushes panel and Brush Options read the compound's brush for it.
+  drawn. For `brush.apply`, `brush.remove` and `brush.objectOptions`, the reply’s `ids` name that compound.
+  For `object.expandBrush`, the originals are removed and the reply’s `ids` name the replacement groups; use those
+  returned group IDs for later commands. The Brushes panel and Brush Options read the compound's brush for it.
   Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces
-  the shape keeps it, still editable, when it has a fill or a stroke without a brush. A shape too complex to evaluate
+  the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
+  that row is hidden. Hidden rows stay hidden. A shape too complex to evaluate
   is refused with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound
   shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects

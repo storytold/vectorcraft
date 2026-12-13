@@ -1453,11 +1453,12 @@ pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item 
     base.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if keeps_brush_size(&lib, s)));
     // Visibility belongs to the replacement so showing it later also shows the editable base.
     base.visible = true;
-    let painted = base.appearance.items.iter().any(|i| match i {
-        AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
-        AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
+    // Hidden paint still belongs to the editable base, even though it does not affect paint order.
+    let has_paint = base.appearance.items.iter().any(|i| match i {
+        AppearanceItem::Fill(f) => !f.paint.is_none(),
+        AppearanceItem::Stroke(s) => !s.paint.is_none() && s.width > 0.0,
     });
-    if painted {
+    if has_paint {
         base.id = NodeId(0);
         children.push(Arc::new(base));
     }

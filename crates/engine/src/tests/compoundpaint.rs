@@ -318,6 +318,8 @@ fn a_brush_given_to_a_member_goes_to_its_compound() {
             assert_eq!(crate::cmd::drawn_brush(&s.doc().unwrap().doc, b), Some("Charcoal"), "{make}: the member shows the compound's brush");
             let r = run(&mut s, "brush.objectOptions", with(json!({"params": {"width": 150}})));
             assert_eq!(r["changed"], json!([compound.0]), "{make}");
+            let readback = run(&mut s, "brush.objectOptions", with(json!({})));
+            assert_eq!(readback["options"]["width"], json!(150.0), "{make}: {readback}");
             if !given {
                 assert_eq!(run(&mut s, "brush.remove", json!({}))["ids"], json!([compound.0]), "{make}");
                 assert_eq!(brush(&s, compound), None, "{make}");
@@ -425,6 +427,54 @@ fn expanding_a_compound_ignores_hidden_or_unpainted_rows_in_paint_order() {
         assert!(kept.is_compound_shape());
         assert!(art.path_data().is_some(), "brush stays above the visible fill");
         assert_eq!(kept.appearance.items.len(), 2, "both fill rows stay editable");
+    }
+}
+
+#[test]
+fn expanding_keeps_hidden_paint_editable_without_changing_paint_order() {
+    for make in COMPOUNDS {
+        for remaining in ["fill", "stroke", "none"] {
+            let (mut s, shape, [member, _], _) = compound_with_unused_paint(make);
+            run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [member.0]}));
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let ap = &mut d.node_mut(shape).unwrap().appearance;
+            ap.items.retain(|item| matches!(item, vectorcraft_doc::AppearanceItem::Stroke(_)));
+            match remaining {
+                "fill" => {
+                    let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+                    fill.visible = false;
+                    ap.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+                }
+                "stroke" => {
+                    let mut stroke = ap.stroke().unwrap().clone();
+                    stroke.brush = None;
+                    stroke.visible = false;
+                    ap.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+                }
+                _ => {}
+            }
+            let expected = ap
+                .items
+                .iter()
+                .filter(|item| !matches!(item, vectorcraft_doc::AppearanceItem::Stroke(st) if st.brush.is_some()))
+                .cloned()
+                .collect::<Vec<_>>();
+            let before = s.doc().unwrap().doc.clone();
+            let result = run(&mut s, "object.expandBrush", json!({"ids": [member.0]}));
+            let doc = &s.doc().unwrap().doc;
+            assert!(doc.node(shape).is_none());
+            let group = doc.node(NodeId(result["ids"][0].as_u64().unwrap())).unwrap();
+            let children = group.children().unwrap();
+            if remaining == "none" {
+                assert_eq!(children.len(), 1, "a brush-only compound needs no base");
+            } else {
+                let [base, art] = children.as_slice() else { panic!("hidden paint stays editable: {make} {remaining}") };
+                assert_eq!(base.appearance.items, expected);
+                assert!(art.path_data().is_some(), "hidden paint does not move the brush below the base");
+            }
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.doc().unwrap().doc, before);
+        }
     }
 }
 
