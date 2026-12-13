@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use craft::behavior::{EditEvent, PointerButton};
+use craft::behavior::{EditEvent, GestureId, PointerButton};
 use craft::keymap::CommandRef;
 use craft::text::ui::DocUnit;
 use craft::text::ui::ruler::{RulerItem, RulerValues, TabAlign as RulerAlign, TabLeader, TabStop as RulerStop, TextRuler};
@@ -96,6 +96,8 @@ pub(crate) struct TabsPanel {
 /// values then, the command targets, and whether the drag moves all stops together.
 #[derive(Clone, Debug)]
 struct RulerDragStart {
+    /// The runtime gesture that owns this pending edit.
+    id: GestureId,
     target: egui::IdSalt,
     values: RulerValues,
     indents: Vec<(u64, usize)>,
@@ -118,6 +120,13 @@ fn stop_targets(app: &VectorcraftApp) -> StopTargets {
     match super::character::text_editing(app) {
         Some((id, start, end)) => super::character::text_story(app).map_or(StopTargets::Range(id, start, end), StopTargets::Frames),
         None => StopTargets::Frames(super::character::selected_stories(app)),
+    }
+}
+
+/// Discards an unapplied ruler drag when its component's gesture is removed.
+pub(crate) fn end_removed_ruler_drag(app: &mut VectorcraftApp, removed: &[GestureId]) {
+    if app.ui.tabs_panel.drag.as_ref().is_some_and(|drag| removed.contains(&drag.id)) {
+        app.ui.tabs_panel.drag = None;
     }
 }
 
@@ -915,9 +924,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // The indent and stop commands must also still reach the same targets.
     for event in out.edit.events.iter() {
         match event {
-            EditEvent::Begin { .. } => {
+            EditEvent::Begin { id, .. } => {
                 let move_all = craft::ui::runtime::pointer::mods(ui.ctx()).cmd;
                 app.ui.tabs_panel.drag = Some(RulerDragStart {
+                    id: *id,
                     target: edited,
                     values: values.clone(),
                     indents: indent_keys().collect(),

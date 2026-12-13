@@ -1218,6 +1218,13 @@ fn a_stop_drag_released_on_another_stop_applies_the_merge_once() {
     assert_eq!(held.item, RulerItem::Stop(0), "the grabbed stop takes the first stop's index");
     assert_eq!(stop_positions(&panel.app()), vec![0.0, 80.0]);
     assert_eq!(undo_steps(&panel.app()), undo);
+    // A visible ruler keeps the merge pending even when the grabbed stop's part is gone.
+    for _ in 0..40 {
+        panel.frame();
+    }
+    craft::ui::testing::memory::dispose_evicted(panel.ctx());
+    panel.frame();
+    assert!(panel.app().ui.tabs_panel.drag.is_some());
 
     panel.release();
     panel.frame();
@@ -1231,6 +1238,68 @@ fn a_stop_drag_released_on_another_stop_applies_the_merge_once() {
     panel.release();
     assert!(matches!(stop_positions(&panel.app()).as_slice(), [position] if *position > 0.0));
     assert_eq!(undo_steps(&panel.app()), undo + 2);
+}
+
+/// Hiding the ruler until its gesture is removed discards a pending edit. Reopening it and
+/// releasing an unrelated click must leave both the stops and undo history unchanged.
+#[test]
+fn a_removed_ruler_drag_never_applies_on_an_unrelated_release() {
+    use craft::ui::contract::Role;
+    use std::{cell::Cell, rc::Rc};
+    let (app, _) = decimal_stops_app(1, &[40.0]);
+    let undo = undo_steps(&app);
+    let visible = Rc::new(Cell::new(true));
+    let shown = Rc::clone(&visible);
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, move |app, ui| {
+        if shown.get() {
+            show(app, ui);
+        }
+    });
+    panel.drag_hold_role("Decimal Tab at 40.0 pt", Role::SLIDER, egui::vec2(40.0, 0.0));
+    assert!(panel.app().ui.tabs_panel.drag.as_ref().unwrap().proposed.is_some());
+    visible.set(false);
+    panel.release();
+    // Leave the component unshown through the runtime's gesture eviction.
+    for _ in 0..40 {
+        panel.frame();
+    }
+    // The host drops evicted slots outside the frame hooks, emitting their removal notifications.
+    craft::ui::testing::memory::dispose_evicted(panel.ctx());
+    panel.frame();
+    assert!(panel.app().ui.tabs_panel.drag.is_none(), "removing the ruler discards the pending proposal");
+    visible.set(true);
+    panel.frame();
+    let outside = egui::pos2(700.0, 500.0);
+    panel.drag_hold_between(outside, outside);
+    panel.release();
+    assert_eq!(stop_positions(&panel.app()), vec![40.0]);
+    assert_eq!(undo_steps(&panel.app()), undo);
+    // The reopened ruler still accepts a fresh drag.
+    panel.drag_hold_role("Decimal Tab at 40.0 pt", Role::SLIDER, egui::vec2(40.0, 0.0));
+    panel.release();
+    assert!(stop_positions(&panel.app())[0] > 40.0);
+    assert_eq!(undo_steps(&panel.app()), undo + 1);
+}
+
+/// Removing another component preserves a live ruler drag. Repeated cleanup after commit changes nothing.
+#[test]
+fn removing_another_gesture_preserves_the_pending_ruler_drag() {
+    use craft::ui::contract::Role;
+    let (app, _) = decimal_stops_app(1, &[40.0]);
+    let undo = undo_steps(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.drag_hold_role("Decimal Tab at 40.0 pt", Role::SLIDER, egui::vec2(40.0, 0.0));
+    let id = panel.app().ui.tabs_panel.drag.as_ref().unwrap().id;
+    crate::edits::end_removed(&mut panel.app(), &[]);
+    crate::edits::end_removed(&mut panel.app(), &[id.next()]);
+    assert!(panel.app().ui.tabs_panel.drag.is_some());
+    panel.release();
+    assert!(stop_positions(&panel.app())[0] > 40.0);
+    assert_eq!(undo_steps(&panel.app()), undo + 1);
+    crate::edits::end_removed(&mut panel.app(), &[id]);
+    crate::edits::end_removed(&mut panel.app(), &[id]);
+    assert!(panel.app().ui.tabs_panel.drag.is_none());
+    assert_eq!(undo_steps(&panel.app()), undo + 1);
 }
 
 /// Linking another frame to the selected frame during a stop drag discards the drag on release.
