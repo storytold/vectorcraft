@@ -452,7 +452,7 @@ pub struct AiLayers {
     /// when they are still to be read.
     structure: Option<Result<Box<ai::Structure>, String>>,
     /// The pages and their unit the layers open on without the PDF part, when they wait on it only
-    /// for their envelopes of type ([`ai_layers_alone`]).
+    /// for their envelopes of type ([`ai_layers_alone`]). Selecting a PDF frame clears this fallback.
     alone: Option<(Vec<(f64, f64)>, f64)>,
     /// The text objects' frames and the text document of the editing copy, as far as they were read.
     text: Box<ReadText>,
@@ -474,6 +474,9 @@ impl AiLayers {
 
     /// Keep the original PDF frame available when the output is cropped to painted bounds.
     pub fn with_bounding_source(mut self, source: Option<Rect>) -> Self {
+        if source.is_some() {
+            self.alone = None;
+        }
         self.page_frame = source.map_or(AiPageFrame::Artboard, |source| AiPageFrame::BoundingBox(Box::new(source)));
         self
     }
@@ -481,6 +484,7 @@ impl AiLayers {
     /// Honor the requested Crop Box when the PDF page differs from the editing data's artboard.
     pub fn with_pdf_crop_box(mut self) -> Self {
         self.page_frame = AiPageFrame::CropBox;
+        self.alone = None;
         self
     }
 

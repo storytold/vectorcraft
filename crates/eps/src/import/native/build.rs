@@ -17,7 +17,7 @@ use vectorcraft_doc::{PlacedDocument, Symbol};
 pub(super) enum Page {
     /// An EPS's page is its art's bounding box.
     Art,
-    /// A `.ai` is read on its (first and only) artboard.
+    /// A `.ai` is read on its saved artboards.
     Artboard,
     /// An explicit PDF Crop Box allows native artboards that match the pages they preview.
     CropBox,
