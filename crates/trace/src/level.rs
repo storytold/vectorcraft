@@ -14,7 +14,7 @@ use crate::parallel_map;
 /// One closed outline, in samples (sample `(x, y)` is at `(x, y)`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LevelOutline {
-    /// The outline, one closed subpath of curves and, along a [`Cut`], lines.
+    /// The outline, one closed subpath of curves and, along a [`Cut`] or at zero tolerance, lines.
     pub path: BezPath,
     /// The outline goes around a hole of the region, and winds the other way than the region's
     /// outer outlines.
@@ -56,7 +56,7 @@ impl<'a> Level<'a> {
 
     /// The outlines of the region where the field is positive, each within about `tol` samples of
     /// it. The region's outlines close inside the grid only, so the field must not be positive on
-    /// the grid's border.
+    /// the grid's border. At zero tolerance, the sampled crossings are emitted as lines.
     pub fn outlines(&self, tol: f64) -> Vec<LevelOutline> {
         let (w, h) = (self.w.saturating_sub(1), self.h.saturating_sub(1));
         self.fitted((0..h).flat_map(|y| (0..w).map(move |x| (x, y))), None, tol)
@@ -64,6 +64,7 @@ impl<'a> Level<'a> {
 
     /// The outlines of the region where the field and `cut` are positive, looked for in `squares`
     /// only (each by its top left sample), which must hold every square the outlines cross.
+    /// Zero tolerance keeps the smooth sides as sampled lines.
     pub fn outlines_cut(&self, squares: &[(usize, usize)], cut: Cut, tol: f64) -> Vec<LevelOutline> {
         let (w, h) = (self.w.saturating_sub(1), self.h.saturating_sub(1));
         self.fitted(squares.iter().copied().filter(|&(x, y)| x < w && y < h), Some(cut), tol)
@@ -261,7 +262,7 @@ impl<'a> Level<'a> {
 
 /// Appends `p` (from the current point on) as curves that join smoothly, with outline directions
 /// `dirs` at the points: cut into at least `least` pieces that each turn by about [`TURN`] at most,
-/// and fitted within `tol`.
+/// and fitted within `tol`. Zero tolerance keeps the sampled lines.
 fn smooth(p: &[Point], dirs: &[Vec2], least: usize, tol: f64, path: &mut BezPath) {
     let turns: Vec<f64> = dirs.windows(2).map(|d| d[0].cross(d[1]).atan2(d[0].dot(d[1])).abs()).collect();
     let total: f64 = turns.iter().sum();
@@ -285,8 +286,13 @@ fn smooth(p: &[Point], dirs: &[Vec2], least: usize, tol: f64, path: &mut BezPath
     }
 }
 
-/// Appends the run `p` (from the current point on), which turns little, as curves within `tol`.
+/// Appends the run `p` (from the current point on), which turns little, as curves within `tol`,
+/// or as sampled lines at zero tolerance.
 fn fit_run(p: &[Point], dirs: &[Vec2], tol: f64, path: &mut BezPath) {
+    if tol <= 0.0 {
+        p.iter().skip(1).for_each(|&q| path.line_to(q));
+        return;
+    }
     let (Some(&from), Some(&to), Some(&d0), Some(&d1)) = (p.first(), p.last(), dirs.first(), dirs.last()) else { return };
     if p.len() <= 3 {
         // Too few points to fit: the arc of that turn and chord.
@@ -306,7 +312,7 @@ fn fit_run(p: &[Point], dirs: &[Vec2], tol: f64, path: &mut BezPath) {
     let fitted = fit_cubics(p, d0, -d1, tol);
     // Between nearly parallel ends, a curve can pass by every point of the run and still leave it
     // between two of them, on handles longer than its chord.
-    if fitted.iter().all(|[a, b, c, d]| a.distance(*b).max(c.distance(*d)) <= a.distance(*d)) {
+    if !fitted.is_empty() && fitted.iter().all(|[a, b, c, d]| a.distance(*b).max(c.distance(*d)) <= a.distance(*d)) {
         fitted.into_iter().for_each(|[_, b, c, d]| path.curve_to(b, c, d));
         return;
     }
@@ -496,6 +502,47 @@ mod tests {
             assert!(path.elements().iter().any(|e| matches!(e, PathEl::CurveTo(_, _, q) if q.distance(p[1]) < 0.01)), "{path:?}");
             assert!(path.control_box().is_finite());
         }
+    }
+
+    #[test]
+    fn an_empty_fit_falls_back_to_segments() {
+        // The fitter declines a tolerance that is not positive, even with finite crossings.
+        let points = [(0.0, 0.0), (1.0, 0.1), (2.0, 0.1), (3.0, 0.0)].map(Point::from);
+        let dirs = [Vec2::new(1.0, 0.0); 4];
+        let mut path = BezPath::new();
+        path.move_to(points[0]);
+        fit_run(&points, &dirs, f64::NAN, &mut path);
+        assert!(matches!(path.elements().last(), Some(PathEl::CurveTo(_, _, p)) if *p == points[3]));
+        assert!(path.control_box().is_finite());
+    }
+
+    #[test]
+    fn zero_tolerance_keeps_every_sampled_crossing() {
+        let mut f = vec![-1.0; 13 * 5];
+        for x in 1..=11 {
+            f[2 * 13 + x] = 1.0;
+        }
+        let level = Level::new(&f, 13, 5).unwrap();
+        let loops = loop_edges(13, (0..4).flat_map(|y| (0..12).map(move |x| (x, y))), |x, y| f[y * 13 + x], |_, _| false);
+        assert_eq!(loops.len(), 1);
+        let crossings: Vec<Point> = loops[0].iter().map(|&e| level.vertex(e, None).0.p).collect();
+        let mut expected = BezPath::new();
+        expected.move_to(crossings[0]);
+        crossings.iter().skip(1).for_each(|&p| expected.line_to(p));
+        expected.close_path();
+        let out = level.outlines(0.0);
+        assert_eq!(out.len(), 1);
+        let elements = out[0].path.elements();
+        assert!(elements.len() >= crossings.len());
+        assert!(elements.iter().all(|e| !matches!(e, PathEl::CurveTo(..))));
+        assert!((out[0].path.area() - expected.area()).abs() < 1e-9);
+        for p in crossings {
+            assert!(out[0].path.elements().iter().any(|e| matches!(e, PathEl::MoveTo(q) | PathEl::LineTo(q) if *q == p)), "missing {p:?}");
+        }
+        let smooth = level.outlines(0.01);
+        assert!(smooth[0].path.elements().iter().any(|e| matches!(e, PathEl::CurveTo(..))));
+        assert!((smooth[0].path.area() - expected.area()).abs() < 1.0);
+        assert!(Level::new(&[-1.0; 65], 13, 5).unwrap().outlines(0.0).is_empty());
     }
 
     #[test]

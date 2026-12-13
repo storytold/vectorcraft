@@ -231,6 +231,11 @@ impl Scatter {
     }
 }
 
+/// Cells on each side needed by every scatter round.
+fn scatter_margin() -> usize {
+    (ROUNDS as f64 * 2.0 * NEAREST).ceil() as usize + 1
+}
+
 /// The dots of screen `channel` for `seed` in the cells `nx` × `ny` from cell (`x0`, `y0`) of the
 /// document.
 ///
@@ -239,7 +244,7 @@ impl Scatter {
 /// near to a dot are dropped. A round reads no farther than 2 × [`NEAREST`], so with enough cells
 /// around the wanted ones the dots do not depend on which cells were asked for.
 fn scatter(seed: u64, channel: usize, (x0, y0): (i64, i64), (nx, ny): (usize, usize)) -> Scatter {
-    let margin = (ROUNDS as f64 * 2.0 * NEAREST).ceil() as usize + 1;
+    let margin = scatter_margin();
     let (w, h) = (nx + 2 * margin, ny + 2 * margin);
     let corner = (x0 - margin as i64, y0 - margin as i64);
     // Every random number has its own place in the sequence of its cell.
@@ -648,6 +653,18 @@ fn cell_bounds(bounds: Rect, cell: f64) -> (i64, i64, i64, i64) {
 pub(super) fn cell_count(bounds: Rect, cell: f64) -> f64 {
     let (_, _, nx, ny) = cell_bounds(bounds, cell);
     (nx as f64 + 2.0 * AROUND as f64) * (ny as f64 + 2.0 * AROUND as f64)
+}
+
+/// Screens made together within a 128 MiB budget for the scatter's candidate scratch.
+/// A screen that exceeds that budget runs alone. Include both field padding and the scatter
+/// margin, since thin art can have far more candidates than its unpadded area suggests.
+pub(super) fn batch_size(bounds: Rect, cell: f64) -> usize {
+    let (_, _, nx, ny) = cell_bounds(bounds, cell);
+    let padding = 2.0 * (AROUND + scatter_margin()) as f64;
+    let candidates = (nx as f64 + padding) * (ny as f64 + padding) * CANDIDATES as f64;
+    // places, left, won, open and taken can all be live in the same round.
+    let bytes = candidates * (std::mem::size_of::<(Point, f64)>() + 2 * std::mem::size_of::<usize>() + 2 * std::mem::size_of::<bool>()) as f64;
+    ((128.0 * 1024.0 * 1024.0 / bytes) as usize).clamp(1, 4)
 }
 
 impl Screen<'_> {
@@ -1216,6 +1233,20 @@ mod tests {
             }
         }
         (sharpest, tight, least / (std::f64::consts::PI * dot * dot), at)
+    }
+
+    #[test]
+    fn scattered_batches_follow_padded_candidate_memory() {
+        let small = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(batch_size(small, 1.0), 4, "small screens retain full concurrency");
+        let large = Rect::new(0.0, 0.0, 300.0, 300.0);
+        assert!(batch_size(large, 1.0) < batch_size(small, 1.0));
+        for length in [10_000.0, 10_001.0] {
+            let thin = Rect::new(0.0, 0.0, length, 1.0);
+            assert_eq!(batch_size(thin, 1.0), 1, "large candidate scratch runs alone");
+            assert_eq!(batch_size(Rect::new(-1.0, -length, 0.0, 0.0), 1.0), batch_size(thin, 1.0));
+        }
+        assert_eq!(batch_size(Rect::new(0.0, 0.0, 1e12, 1.0), 1.0), 1, "oversized scratch never starts extra screens");
     }
 
     /// At the spreads [`RADII`] holds and at one between them.

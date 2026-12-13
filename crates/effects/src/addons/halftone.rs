@@ -1041,8 +1041,8 @@ impl Halftone {
         (layers, count)
     }
 
-    /// [`Self::layers`] with [`Screening::Scattered`], with at most two screens made at once for
-    /// large art, and up to four otherwise.
+    /// [`Self::layers`] with [`Screening::Scattered`], making up to four screens together
+    /// according to their padded candidate scratch memory.
     fn scattered_layers(
         &self,
         samples: &Samples,
@@ -1065,7 +1065,7 @@ impl Halftone {
             }
             (by_color.into_iter().map(|(rgb, shapes)| (merged(shapes, outline), art_color(rgb))).collect(), ink.count)
         };
-        let at_once = if bounds.area() > 10_000.0 * self.cell().powi(2) { 2 } else { 4 };
+        let at_once = scattered::batch_size(bounds, self.cell());
         let made: Vec<(Vec<(PathData, Color)>, usize)> =
             self.screens().chunks(at_once).flat_map(|screens| vectorcraft_trace::parallel_map(screens, make)).collect();
         let count = made.iter().map(|m| m.1).sum();

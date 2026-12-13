@@ -212,6 +212,11 @@ fn halftone_takes_scattered_screening_and_refuses_bad_values() {
     let id = red_rect(&mut s);
     let nulls = json!({"screening": "scattered", "spread": null, "seed": null});
     s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": nulls})).unwrap();
+    let applied = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().screening;
+    assert_eq!(applied, vectorcraft_render::effects::addons::halftone::Screening::Scattered { spread: 0.5, seed: 0 });
+    s.execute("effect.setParams", &json!({"index": 0, "params": {"spread": 70, "seed": 12}})).unwrap();
+    let changed = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().screening;
+    assert_eq!(changed, vectorcraft_render::effects::addons::halftone::Screening::Scattered { spread: 0.7, seed: 12 });
     s.execute("effect.setParams", &json!({"index": 0, "params": nulls})).unwrap();
     let live = vectorcraft_render::effects::addons::halftone::Halftone::of(&node(&s, id)).unwrap().screening;
     assert_eq!(live, vectorcraft_render::effects::addons::halftone::Screening::Scattered { spread: 0.5, seed: 0 });

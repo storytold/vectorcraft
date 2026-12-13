@@ -148,7 +148,11 @@ fn thin_scattered_art_can_be_sampled_within_render_limits() {
             let (region, scale) = h.plan(bounds).unwrap();
             let plain = Node::path(n.id, shapes::rectangle(bounds), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
             assert!(super::sample(&d, vec![plain], region, scale, mono, false).is_some(), "{bounds:?}, mono={mono}");
-            assert!(crate::raster_size(region, scale).is_ok());
+            let (w, h) = crate::raster_size(region, scale).unwrap();
+            assert!(w <= 32768 && h <= 32768, "{w} by {h} exceeds the renderer's side limit");
+            assert!((f64::from(w) - region.width() * scale).abs() <= 1.0);
+            assert!((f64::from(h) - region.height() * scale).abs() <= 1.0);
+            assert!(region.x0 < bounds.x0 && region.y0 < bounds.y0 && region.x1 > bounds.x1 && region.y1 > bounds.y1);
         }
     }
 }
