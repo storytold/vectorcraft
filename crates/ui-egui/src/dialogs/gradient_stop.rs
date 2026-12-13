@@ -556,8 +556,8 @@ impl StackDialog for GradientStopPopover {
 /// The popover's body: the tabs, the eyedropper and the Color panel or the swatches ([`show_view`]), then opacity and
 /// location (a point: spread). What the user edits is filed in `filed`. On the first pass the view that is not shown is
 /// measured without drawing it, and the shown view keeps the larger size of the two and the largest it takes later
-/// (`view_size`), so the popover's edges and the opacity and location fields stay where they are when the view or the
-/// color mode changes.
+/// (`view_size`), so switching views does not move the popover's edges or the opacity and location fields. A color mode with
+/// more rows can grow the reserved size once.
 fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, filed: &mut Filed, view_size: &mut Option<HeldSize>) -> bool {
     let mut outside = false;
     Stack::new().show(ui, |ui, _| {
@@ -639,7 +639,7 @@ fn show_view(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelStat
                 }
                 filed.color_picker |= Button::new(tl!("Color Picker...")).show(ui).clicked();
             }
-            // The grid wraps at the same width when measured or shown, and a long list scrolls.
+            // The scrolling body takes at most its room; the grid wraps at the same width when measured or shown.
             Tab::Swatches => {
                 Stack::new()
                     .width(LeastWidth::Points(POPOVER_WIDTH))
@@ -1213,6 +1213,50 @@ mod tests {
         set(&panel.app(), "tab", json!("swatches")).unwrap();
         panel.frame();
         panel
+    }
+
+    /// Empty and short lists need no scrolling; an overflowing list keeps both fields in the window and lets its
+    /// last tile be revealed and picked without moving those fields.
+    #[test]
+    fn swatches_scroll_without_pushing_the_stop_fields_out_of_view() {
+        for count in [0, 2, 300] {
+            let mut app = app();
+            {
+                let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+                doc.swatches.clear();
+                doc.swatch_groups.clear();
+            }
+            for i in 0..count {
+                app.run("swatch.new", json!({"name": format!("Scroll swatch {i:03}"), "color": "#008080"})).unwrap();
+            }
+            let mut panel = swatches_view(app);
+            panel.room(vec2(1000.0, 600.0));
+            panel.frame();
+            panel.frame();
+            let window = panel.ctx().content_rect();
+            let fields = [panel.rect("Opacity"), panel.rect("Location")];
+            for field in fields {
+                assert!(window.contains_rect(field), "{count} swatches pushed a stop field out of view: {field:?} in {window:?}");
+            }
+            if count == 0 {
+                assert!(panel.shows("The document has no colour swatches."));
+                continue;
+            }
+            let last = format!("Scroll swatch {:03}", count - 1);
+            let before = panel.rect(&last);
+            if count == 300 {
+                assert!(before.min.y > fields[0].min.y, "the last tile starts below the viewport");
+            }
+            panel.reveal(&last);
+            if count == 300 {
+                assert!(panel.rect(&last).min.y < before.min.y, "revealing the last tile scrolls the list");
+            }
+            panel.click(&last);
+            assert_eq!(shown_swatch(&mut panel).as_deref(), Some(last.as_str()));
+            for (before, after) in fields.into_iter().zip([panel.rect("Opacity"), panel.rect("Location")]) {
+                assert!((before.min - after.min).length() < 0.5, "scrolling moved a stop field: {before:?} -> {after:?}");
+            }
+        }
     }
 
     /// The popover keeps its size, and the Opacity and Location fields their places, when its view changes between
