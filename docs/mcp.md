@@ -10731,7 +10731,8 @@ default except `fromCenter` and `roundSizes`, which are off, `color` is `"blue"`
 - `centerSize` (Size, in the Control bar while From Center is on) is the size the box shows and takes for a circle drawn
   from its center: `"radius"` or `"diameter"`. Changing it while a size is typed empties the size cell and keeps the angle.
 - `roundSizes` (Round Sizes, a checkbox in the Control bar) on steps the diameter to the rulers' ticks at the current
-  zoom without Alt, except where the second point snaps to Smart Guides, an anchor point, the grid or pixels.
+  zoom without Alt, except where the second point snaps to Smart Guides, an anchor point, the grid or pixels. A typed
+  angle keeps that exception when it leaves the endpoint on the snapped point; Alt still rounds the diameter.
 
 `tool.setOption` returns an error and changes none of the options when a value is not one the option takes
 (`` `radii` must be true or false ``, `` `color` must be one of red, blue, magenta, green, black, gray ``) or the key is

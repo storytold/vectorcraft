@@ -664,3 +664,100 @@ fn changing_round_sizes_updates_the_circle_shown_before_enter() {
         }
     }
 }
+
+/// Clearing an undragged first press uses the live pointer rather than the typed endpoint.
+#[test]
+fn changing_center_size_during_the_first_press_discards_the_typed_endpoint() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    for angle in [None, Some("90"), Some("90+")] {
+        for moved in [false, true] {
+            let mut t = from_center();
+            t.pointer(&cx, &ev(PointerKind::Down, (300.0, 300.0), Mods::default()));
+            if moved {
+                t.pointer(&cx, &ev(PointerKind::Drag, (301.0, 300.0), Mods::default()));
+            }
+            keys(&mut t, &cx, &["40"]);
+            assert!(preview(&t.overlays(&cx)).is_some());
+            if let Some(angle) = angle {
+                keys(&mut t, &cx, &["Tab", angle]);
+            }
+            // Reapplying the same option keeps a typed size.
+            t.set_option("centerSize", &json!("radius"));
+            assert_eq!(t.values.typed(&cx, SIZE), Typed::Value(40.0));
+            t.set_option("centerSize", &json!("diameter"));
+            assert_eq!(t.values.typed(&cx, SIZE), Typed::Nothing);
+            let overlays = t.overlays(&cx);
+            if moved && angle != Some("90+") {
+                let shown = preview(&overlays).unwrap();
+                assert!((shown.width() - 2.0).abs() < 1e-9);
+                let (center, on) = ends(&keys(&mut t, &cx, &["Enter"]));
+                assert!((center.distance(on) - 1.0).abs() < 1e-9);
+            } else {
+                assert!(preview(&overlays).is_none());
+                assert!(keys(&mut t, &cx, &["Enter"]).is_empty());
+                assert!(t.busy());
+                // A later valid size can still complete the circle.
+                keys(&mut t, &cx, &["Tab"]);
+                if angle.is_none() {
+                    keys(&mut t, &cx, &["Tab"]);
+                }
+                keys(&mut t, &cx, &["20"]);
+                if angle == Some("90+") {
+                    keys(&mut t, &cx, &["Tab", "90"]);
+                }
+                assert!(!keys(&mut t, &cx, &["Enter"]).is_empty());
+            }
+        }
+    }
+    // A second press on the center also has no endpoint once the size is cleared.
+    let mut t = from_center();
+    click(&mut t, &cx, (300.0, 300.0));
+    t.pointer(&cx, &ev(PointerKind::Down, (300.0, 300.0), Mods::default()));
+    keys(&mut t, &cx, &["40"]);
+    t.set_option("centerSize", &json!("diameter"));
+    let overlays = t.overlays(&cx);
+    assert!(preview(&overlays).is_none());
+    assert!(overlays.iter().any(|o| matches!(o, Overlay::ValueBox { from, to, .. } if from == to)));
+    assert!(keys(&mut t, &cx, &["Enter"]).is_empty());
+}
+
+/// A typed angle preserves a snap only while it still reaches the snapped endpoint; Alt rounds explicitly.
+#[test]
+fn round_sizes_keeps_a_snap_when_the_typed_angle_keeps_its_endpoint() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { unit: Unit::Points, snap_to_pixel: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    for centered in [false, true] {
+        for (angle, pointer, alt, preserved) in [
+            ("270", (300.0, 401.0), false, true),
+            ("-90", (300.0, 401.0), false, true),
+            ("315", (401.0, 401.0), false, true),
+            ("270.000001", (300.0, 401.0), false, false),
+            ("45", (300.0, 401.0), false, false),
+            ("270", (300.0, 401.0), true, false),
+        ] {
+            let mut t = if centered { from_center() } else { CircleTool::default() };
+            t.set_option("roundSizes", &json!(true));
+            click(&mut t, &cx, (300.0, 300.0));
+            t.pointer(&cx, &ev(PointerKind::Move, pointer, Mods { alt, ..Mods::default() }));
+            keys(&mut t, &cx, &["Tab", angle]);
+            let (from, on) = ends(&keys(&mut t, &cx, &["Enter"]));
+            let diameter = from.distance(on) * if centered { 2.0 } else { 1.0 };
+            if preserved {
+                assert!(close(on, Point::new(pointer.0, pointer.1)), "{centered}, {angle}: {on:?}");
+            } else {
+                assert!((diameter - cx.unit.snap_to_ruler_tick(diameter, cx.zoom)).abs() < 1e-9);
+                assert!(!close(on, Point::new(pointer.0, pointer.1)));
+            }
+        }
+        let mut t = if centered { from_center() } else { CircleTool::default() };
+        t.set_option("roundSizes", &json!(true));
+        click(&mut t, &cx, (300.0, 300.0));
+        step(&mut t, &cx, (300.0, 401.0));
+        keys(&mut t, &cx, &["Tab", "270+"]);
+        assert!(preview(&t.overlays(&cx)).is_none());
+        assert!(keys(&mut t, &cx, &["Enter"]).is_empty());
+    }
+}

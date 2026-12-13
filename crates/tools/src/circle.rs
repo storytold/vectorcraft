@@ -33,8 +33,9 @@
 //! keeps the direction while the pointer's distance gives the size, and with both the circle no
 //! longer depends on the pointer. A typed size wins over snapping and over Alt's rounding. A click,
 //! or Enter, draws the circle; text that gives no circle (`30+`, 0, past the canvas) draws nothing
-//! and keeps the first point. Escape first empties the box, then drops the first point. With a
-//! value typed, a press on a second point dragged on moves that point: there is no third point.
+//! and keeps the first point. Escape first empties the box, then drops the first point; during a
+//! held press it cancels the gesture at once. With a value typed, a press on a second point dragged
+//! on moves that point: there is no third point.
 //! From Center, the box shows the Radius or the Diameter (`centerSize`). Before the first point the
 //! pointer shows its position from the rulers' zero point. With `roundSizes` on, the diameter
 //! steps to the rulers' ticks without Alt, except where the second point snaps to something.
@@ -327,12 +328,11 @@ impl CircleTool {
     }
 
     /// The second point after an option change since the pointer last moved (`reaim`), from the
-    /// pointer's aim or, during a press not yet dragged, the press's own: the one Enter and the
-    /// release draw. None where no circle is shown on two points.
+    /// pointer's aim or, during a second press not yet dragged, the press's own: the one Enter and
+    /// the release draw. None where no circle is shown on two points.
     fn reaimed(&self, cx: &ToolContext) -> Option<Point> {
         let ready = self.reaim && self.value_box_open() && self.pointer.is_some();
         let aim = match self.press {
-            Some(Press::First { dragged: false, .. }) => None,
             Some(Press::Second { on_first: true, dragged: false, .. }) if !self.values.is_typed() => None,
             Some(Press::Second { aim, dragged: false, .. }) => Some(aim),
             _ => self.aim,
@@ -354,7 +354,7 @@ impl CircleTool {
         let toward = aim.at - first;
         let distance = toward.hypot();
         let (size, angle) = (self.values.typed(cx, SIZE), self.values.typed(cx, ANGLE));
-        let rounds = aim.alt || (self.options.round_sizes && (!aim.snapped || angle != Typed::Nothing));
+        let rounds = aim.alt || (self.options.round_sizes && !aim.snapped);
         let unit = match angle {
             Typed::Value(degrees) => direction(degrees),
             Typed::Unreadable => return first,
@@ -369,7 +369,10 @@ impl CircleTool {
             Typed::Value(_) | Typed::Unreadable => first,
             Typed::Nothing => {
                 let p = first + unit * distance;
-                if rounds { round_diameter(cx, first, p, self.centered) } else { p }
+                // An angle can keep the snapped endpoint, including an equivalent full turn.
+                // Allow only floating-point noise from constructing the direction again.
+                let keeps_snap = aim.snapped && p.distance(aim.at) <= 16.0 * f64::EPSILON * distance.max(1.0);
+                if aim.alt || (self.options.round_sizes && !keeps_snap) { round_diameter(cx, first, p, self.centered) } else { p }
             }
         }
     }
@@ -420,13 +423,13 @@ impl CircleTool {
     /// The value box over the circle `circle` on the first point and the second: none once the
     /// second point is placed, and with nothing typed only while the diameter shows.
     fn value_box(&self, cx: &ToolContext, circle: Option<(Point, f64)>) -> Option<Overlay> {
-        let (from, aim) = (self.first?, self.aim?);
+        let from = self.first?;
         let shown = self.values.is_typed() || (cx.measurement_labels && self.options.diameter);
         if !shown || !self.value_box_open() {
             return None;
         }
         // The second point the preview shows, so the values measure the circle Enter draws.
-        let to = self.shown_points(cx).get(1).copied().or(self.pointer).unwrap_or_else(|| self.second_at(cx, from, aim));
+        let to = self.shown_points(cx).get(1).copied().unwrap_or(from);
         let radius = self.centered && self.options.center_radius;
         let (distance, angle, ..) = crate::xform::measure(from, to);
         let mut cells = self.values.shown(|cell| {
