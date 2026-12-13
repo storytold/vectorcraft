@@ -103,13 +103,14 @@
 //! * `verbatim-path`: the text of a path straight from `canonicalize`, in test code and in that
 //!   file code, or a test function that returns such a path: on Windows it starts with `\\?\`.
 //!   The path rules leave out code that a `cfg` keeps off Windows.
-//! * `stamp-race`: in test code, a function that sets `held_from_thread` to anything but `false`
-//!   (the next save compares its file on a thread), or a function of the file it calls, that
-//!   writes, renames, copies or creates a file in a statement of its own and sets no file time
-//!   (`set_modified`, `set_times`). The save starts the comparison only when the file's stamp
-//!   changed, and Windows can give a file rewritten soon after a save the same times and length.
-//!   Writes inside closure bodies are excluded. Changed-lines mode also checks the assignment
-//!   and the calls that lead to the rewrite.
+//! * `stamp-race`: in test code, a function that assigns `held_from_thread` a right-hand side
+//!   other than the literal `false` (the next save compares its file on a thread), or a function
+//!   of the file it calls, that writes, renames, copies or creates a file in a statement of its
+//!   own and sets no file time (`set_modified`, `set_times`). The save starts the comparison only
+//!   when the file's stamp changed, and Windows can give a file rewritten soon after a save the
+//!   same times and length.
+//!   Writes inside closure bodies are excluded. Changed-lines mode also checks every line of the
+//!   assignment through its terminating `;` and the calls that lead to the rewrite.
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -7956,13 +7957,13 @@ struct Imports {
 }
 
 /// `stamp-race`: a function of the test code that says the next save compares its file on a thread
-/// (it assigns `held_from_thread` anything but `false`), or a function of the file it calls, that
-/// writes, renames, copies or creates a file in a statement of its own (`std::fs::write(…)`,
-/// `let f = File::create(…)`) and sets no file time (`set_modified`, `set_times`). The comparison
-/// requires a changed stamp. On Windows a file rewritten shortly after it was saved can keep
+/// (it assigns `held_from_thread` a right-hand side other than the literal `false`), or a function
+/// of the file it calls, that writes, renames, copies or creates a file in a statement of its
+/// own (`std::fs::write(…)`, `let f = File::create(…)`) and sets no file time (`set_modified`,
+/// `set_times`). The comparison requires a changed stamp. On Windows a file rewritten shortly after it was saved can keep
 /// the same times and length, which prevents the comparison from starting. The rule excludes
-/// writes inside closure bodies. Each hit includes the assignment and intervening call sites
-/// as changed-line gates.
+/// writes inside closure bodies. Each hit includes changed-line gates from the assignment through
+/// the end of its value, any terminating `;`, and the intervening call sites.
 fn stamp_race_hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
     let fns: Vec<(&[u8], usize, usize)> = words(m, b"fn", 0, m.len())
@@ -7970,8 +7971,10 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
         .filter(|&at| in_regions(&file.regions, at))
         .filter_map(|at| item_at(m, at).filter(|&(_, is_macro, ..)| !is_macro).map(|(name, _, open, close)| (name, open, close)))
         .collect();
-    let mut gates: Vec<BTreeSet<usize>> =
-        fns.iter().map(|&(_, open, close)| compare_thread_claims(m, open, close).map(|at| file.lines.of(at)).collect()).collect();
+    let mut gates: Vec<BTreeSet<usize>> = fns
+        .iter()
+        .map(|&(_, open, close)| compare_thread_claims(m, open, close).flat_map(|(at, end)| file.lines.of(at)..=file.lines.of(end)).collect())
+        .collect();
     let mut pending: BTreeSet<usize> = (0..fns.len()).filter(|&i| !gates[i].is_empty()).collect();
     let mut calls = vec![None; fns.len()];
     while let Some(i) = pending.pop_first() {
@@ -8016,12 +8019,20 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
         .collect()
 }
 
-/// Where `m[open..close]` assigns `held_from_thread` a value other than `false`.
-fn compare_thread_claims(m: &[u8], open: usize, close: usize) -> impl Iterator<Item = usize> + '_ {
-    words(m, b"held_from_thread", open, close).into_iter().filter(move |&at| {
+/// The inclusive spans of assignments to `held_from_thread` whose right-hand side is not exactly `false`.
+fn compare_thread_claims(m: &[u8], open: usize, close: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+    words(m, b"held_from_thread", open, close).into_iter().filter_map(move |at| {
         let eq = skip_ws(m, at + "held_from_thread".len());
-        let value = skip_ws(m, eq + 1);
-        is_assignment(m, eq) && !(m[value..].starts_with(b"false") && !m.get(value + 5).copied().is_some_and(is_ident))
+        if !is_assignment(m, eq) {
+            return None;
+        }
+        let bound = block_close(m, at).min(close);
+        let end = arm_end(&m[..bound], eq + 1);
+        if m[eq + 1..end].trim_ascii() == b"false" {
+            return None;
+        }
+        let last = if end < bound && m[end] == b';' { end } else { at + m[at..end].trim_ascii_end().len() - 1 };
+        Some((at, last))
     })
 }
 
@@ -9018,7 +9029,7 @@ fn value_bindings_for(m: &[u8], open: usize, close: usize, to: usize, flow: &Bin
 }
 
 /// The function returns the index of the `,` or `;` that ends the match arm body starting at `from`,
-/// outside brackets, or the end of `m`.
+/// or of the `)`, `]` or `}` that closes the bracket around it, outside brackets, or the end of `m`.
 fn arm_end(m: &[u8], from: usize) -> usize {
     let mut at = from;
     while at < m.len() {
@@ -9028,7 +9039,7 @@ fn arm_end(m: &[u8], from: usize) -> usize {
             continue;
         }
         match m[at] {
-            b',' | b';' => return at,
+            b',' | b';' | b')' | b']' | b'}' => return at,
             b'(' | b'[' | b'{' => match matching(m, at) {
                 Some(close) => at = close + 1,
                 None => return m.len(),
@@ -18386,6 +18397,43 @@ mod tests {
                 assert!(touches(&hit, Some(&[line].into_iter().collect())));
             }
             assert!(!touches(&hit, Some(&[9].into_iter().collect())), "an unrelated call is outside the gates");
+        }
+    }
+
+    #[test]
+    fn stamp_race_counts_changes_through_the_assignment_semicolon() {
+        let source = PUT_BACK_UNSET.replace("held_from_thread = on_thread;", "held_from_thread =\n        true\n    ;");
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &source, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3, 4]);
+        for hit in hits {
+            assert_eq!(hit.gates, [8, 9, 10, 11]);
+            for line in [9, 10, 11] {
+                assert!(touches(&hit, Some(&[line].into_iter().collect())));
+            }
+            assert!(!touches(&hit, Some(&[12].into_iter().collect())));
+        }
+    }
+
+    #[test]
+    fn stamp_race_exempts_only_a_literal_false_assignment() {
+        let literal = PUT_BACK_UNSET.replace("held_from_thread = on_thread;", "held_from_thread =\n        false  ;");
+        assert_eq!(only("stamp-race", &literal), []);
+        let expression = literal.replace("false", "false || true");
+        assert_eq!(only("stamp-race", &expression), [(3, "stamp-race"), (4, "stamp-race")]);
+    }
+
+    #[test]
+    fn stamp_race_checks_the_assignment_value_in_a_match_arm() {
+        let literal = PUT_BACK_UNSET.replace(
+            "app.saves.held_from_thread = on_thread;",
+            "match result {\n        Some(_) => app.saves.held_from_thread =\n            false,\n        None => (),\n    }",
+        );
+        assert_eq!(only("stamp-race", &literal), []);
+        let claim = literal.replace("false", "true");
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &claim, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3, 4]);
+        for hit in hits {
+            assert_eq!(hit.gates, [8, 10, 11]);
         }
     }
 
