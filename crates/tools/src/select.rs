@@ -170,6 +170,7 @@ enum State {
         handle: Handle,
         bx: OrientedBox,
         start: Point,
+        press: PointerEvent,
     },
     Marquee {
         start: Point,
@@ -227,7 +228,7 @@ pub struct SelectionTool {
     /// Whether Alt was held for the most recent rotation or shear preview.
     last_box_alt: bool,
     /// Pointer position used for the most recent bounding-box preview. For shear, this stays
-    /// `None` until the pointer has moved away from the press, so stationary drags remain clicks.
+    /// `None` until the pointer crosses the drag threshold, so small movements remain clicks.
     last_box_pos: Option<Point>,
     /// The move snapped to a point or a guide at its last step: the arrow turns hollow.
     snapped: bool,
@@ -1516,14 +1517,14 @@ impl Tool for SelectionTool {
                 }
                 vec![Action::Preview("object.transform".into(), params)]
             }
-            (PointerKind::Drag, State::Shearing { handle, bx, start }) => {
+            (PointerKind::Drag, State::Shearing { handle, bx, start, press }) => {
+                if self.last_box_pos.is_none() && p.distance(press.pos) < Self::drag_threshold(cx) {
+                    return vec![];
+                }
                 self.last_backquote = ev.backquote;
                 self.last_box_alt = m.alt;
                 let delta = bx.to_local(p) - start;
-                // A frontend can send a stationary final drag even for a click.
-                if self.last_box_pos.is_some() || delta != Vec2::ZERO {
-                    self.last_box_pos = Some(p);
-                }
+                self.last_box_pos = Some(p);
                 let a = shear_for_side(bx.rect, handle, delta, m.alt);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(handle, a))));
                 let mut params = json!({"matrix": matrix_json(bx.conjugate(a)), "copy": false});
@@ -1862,19 +1863,19 @@ impl SelectionTool {
         self.last_backquote = false;
         self.last_box_alt = false;
         self.last_box_pos = None;
-        self.state = State::Shearing { handle, bx, start: bx.to_local(ev.pos) };
+        self.state = State::Shearing { handle, bx, start: bx.to_local(ev.pos), press: *ev };
         Some(vec![Action::Begin("Shear".into())])
     }
 
     fn finish_box_transform(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        // A stationary edge press is an ordinary click, using the selection tolerance and
-        // path-only preference. Cancel the empty transform before applying its selection actions.
-        if let State::Shearing { bx, start, .. } = self.state
+        // An edge press below the drag threshold is an ordinary click at the original press,
+        // with its modifiers. Cancel the empty transform before applying its selection actions.
+        if let State::Shearing { press, .. } = self.state
             && self.last_box_pos.is_none()
-            && bx.to_local(ev.pos) == start
+            && ev.pos.distance(press.pos) < Self::drag_threshold(cx)
         {
             let mut out = self.key(cx, ToolKey::Escape, ev.mods);
-            out.extend(self.press_art(cx, &PointerEvent { kind: PointerKind::Down, ..*ev }));
+            out.extend(self.press_art(cx, &press));
             out.extend(self.pointer(cx, ev));
             return out;
         }

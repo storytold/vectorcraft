@@ -8522,6 +8522,9 @@ fn selection_edge_release_applies_its_position_and_modifiers() {
         (Some(200.0), 200.0, true, false),
         (Some(200.0), 200.0, false, true),
         (Some(180.0), 160.0, false, false),
+        (Some(180.0), 161.0, false, false),
+        (None, 163.0, false, false),
+        (None, 157.0, false, true),
     ];
     for (intermediate, release_x, held_alt, alt) in releases {
         let mut s = session();
@@ -8617,4 +8620,51 @@ fn selection_edge_targets_respect_modifiers_reach_and_degenerate_bounds() {
     }
     line(&mut s, 100.0, 100.0, 300.0, 100.0);
     assert!(!matches!(s.cursor(edge, Mods::default(), view()), Cursor::ShearH | Cursor::ShearV));
+}
+
+#[test]
+fn selection_edge_jitter_stays_a_click_until_the_screen_threshold() {
+    for zoom in [1.0, 2.0] {
+        for drag_x in [None, Some(1.0), Some(-1.0)] {
+            for under in [false, true] {
+                let mut s = session();
+                let behind = under.then(|| rect(&mut s, 140.0, 80.0, 40.0, 19.0));
+                let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+                let v = ViewInfo { zoom, ..view() };
+                let edge_y = 100.0 - 8.0 / zoom;
+                s.select_tool("selection", v).unwrap();
+                let original = path(&s, id);
+                let undo = undo_steps(&s);
+                s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, edge_y), v).unwrap();
+                if let Some(dx) = drag_x {
+                    s.pointer(&PointerEvent::new(PointerKind::Drag, 160.0 + dx, edge_y), v).unwrap();
+                }
+                s.pointer(&PointerEvent::new(PointerKind::Up, 161.0, edge_y), v).unwrap();
+                assert_eq!(s.doc().unwrap().selection.objects, behind.into_iter().collect::<Vec<_>>(), "zoom {zoom}, drag {drag_x:?}");
+                assert_eq!(path(&s, id), original);
+                assert_eq!(undo_steps(&s), undo);
+            }
+        }
+    }
+}
+
+#[test]
+fn selection_edge_click_keeps_the_press_modifiers() {
+    for press_alt in [false, true] {
+        for release_mods in
+            [Mods { shift: true, ..Mods::default() }, Mods { alt: true, ..Mods::default() }, Mods { cmd: true, ..Mods::default() }, Mods::default()]
+        {
+            let mut s = session();
+            let behind = rect(&mut s, 140.0, 80.0, 40.0, 15.0);
+            let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+            s.select_tool("selection", view()).unwrap();
+            let original = path(&s, id);
+            let undo = undo_steps(&s);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 92.0).with_mods(Mods { alt: press_alt, ..Mods::default() }), view()).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Up, 160.0, 92.0).with_mods(release_mods), view()).unwrap();
+            assert_eq!(s.doc().unwrap().selection.objects, vec![behind], "press Alt {press_alt}, release {release_mods:?}");
+            assert_eq!(path(&s, id), original);
+            assert_eq!(undo_steps(&s), undo);
+        }
+    }
 }

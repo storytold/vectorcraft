@@ -3671,16 +3671,20 @@ fn a_press_near_an_anchor_of_a_selected_group_member_grabs_it_by_that_anchor() {
 }
 
 #[test]
-fn a_stationary_shear_click_clears_its_measurement() {
+fn a_shear_measurement_appears_only_after_the_threshold_and_clears_on_finish() {
     let (d, id) = doc_with_rect();
     let (mut s, p) = (Selection::default(), paint());
     s.add(id);
     let c = ToolContext { transform_tools_guides: true, ..cx(&d, &s, &p) };
-    for cancel in [false, true] {
+    for (cancel, crosses) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut t = SelectionTool::default();
         t.pointer(&c, &ev(PointerKind::Down, 160.0, 92.0));
-        t.pointer(&c, &ev(PointerKind::Drag, 160.0, 92.0));
-        assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Measure { .. })));
+        assert!(t.pointer(&c, &ev(PointerKind::Drag, 161.0, 92.0)).is_empty());
+        assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Measure { .. })));
+        if crosses {
+            t.pointer(&c, &ev(PointerKind::Drag, 180.0, 92.0));
+            assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Measure { .. })));
+        }
         if cancel {
             t.key(&c, ToolKey::Escape, Mods::default());
         } else {
