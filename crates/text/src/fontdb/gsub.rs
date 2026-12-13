@@ -211,6 +211,7 @@ fn read_categories(face: &FontFace) -> Vec<GlyphCategory> {
     let mut reads = MAX_SUBTABLE_READS;
     let mut contextual_fractions = std::collections::BTreeSet::new();
     let mut context_reads = 3072;
+    let mut ligature_reads = 4096;
     if let Some(index) = kinds.iter().position(|kind| *kind == GlyphCategoryKind::Fractions) {
         for &lookup in &wanted[index] {
             let Ok(SubstitutionSubtables::ChainContextual(subtables)) = all.get(usize::from(lookup)).and_then(|value| value.subtables()) else {
@@ -240,13 +241,17 @@ fn read_categories(face: &FontFace) -> Vec<GlyphCategory> {
                     else {
                         continue;
                     };
-                    let count = MAX_SUBTABLES.min(reads);
-                    'tables: for table in tables.iter().take(count).inspect(|_| reads -= 1).flatten() {
+                    let count = MAX_SUBTABLES.min(ligature_reads);
+                    'tables: for table in tables.iter().take(count).inspect(|_| ligature_reads -= 1).flatten() {
                         let Ok(coverage) = table.coverage() else { continue };
                         let Some(index) = coverage.get(sequence[0]) else { continue };
                         let Ok(set) = table.ligature_sets().get(usize::from(index)) else { continue };
                         for glyph in set.ligatures().iter().take(1024).flatten() {
-                            if glyph.component_glyph_ids().iter().map(|id| id.get()).eq(sequence[1..].iter().copied()) {
+                            let components = glyph.component_glyph_ids();
+                            if !components.is_empty()
+                                && let Some(prefix) = sequence.get(1..=components.len())
+                                && components.iter().map(|id| id.get()).eq(prefix.iter().copied())
+                            {
                                 let id = u32::from(glyph.ligature_glyph().to_u16());
                                 if id != 0 && id < glyphs && contextual_fractions.len() < MAX_ENTRIES {
                                     contextual_fractions.insert(id);

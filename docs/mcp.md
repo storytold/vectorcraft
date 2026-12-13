@@ -17782,7 +17782,7 @@ ligature substitutions of the font's `GSUB` features, each glyph once, in this o
 `hlig`), `swashes` (`swsh`, `cswh`), `stylisticAlternates` (`salt`), `ss01` to `ss20`, `smallCaps` (`smcp`, `c2sc`),
 `ornaments` (`ornm`), `fractions` (`frac`, `afrc`, `numr`, `dnom`) and `figures` (`lnum`, `onum`, `pnum`, `tnum`). A
 category without glyphs is left out, a stylistic set carries the font's name for it as `name` when the font gives one
-(the menu shows that name, else Set N). For fractions, exact sequences can use a chained context that calls a ligature lookup.
+(the menu shows that name, else Set N). For fractions, a chained context can call a ligature lookup for a mapped glyph sequence.
 Without `style` the family's first
 style is used. The command refuses a family or style that is not available and a `family` or `style` that is not a
 string. The categories, their features, their names and their order are VectorCraft's own; the panel restricting its
