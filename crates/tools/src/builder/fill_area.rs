@@ -171,9 +171,6 @@ fn unmasked(doc: &Document, leaf: &Node, shape: po::Shape, masks: &mut Masks, un
     let (mut out, mut around, mut cut) = (Some(shape), vec![], vec![]);
     for a in line.iter().filter(|a| **a != leaf.id) {
         let Some(mask) = doc.node(*a).and_then(Node::clipping_path) else { continue };
-        if line.contains(&mask.id) {
-            continue;
-        }
         let outline = masks.entry(*a).or_insert_with(|| {
             vectorcraft_effects::clip_outline(mask).map(|(bp, rule)| (PathData::from_bezpath(&bp), rule)).filter(|(p, _)| !p.is_empty())
         });
