@@ -16,6 +16,8 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
 #[derive(Clone, Copy, Default)]
 pub struct Hooks<'a> {
+    /// Distorted images with non-Normal blends or matching grid masks remain images when this is `true`.
+    pub preserve_image_blends_and_masks: bool,
     /// Type as its glyph outlines, a symbol instance as its art (see [`Outliner`]).
     pub outline: Outliner<'a>,
     /// Distort Appearance: a path's strokes and geometry effects baked into filled art (`None`
@@ -519,9 +521,13 @@ pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
     };
     if let Some(ch) = out.children_mut() {
         for c in ch.iter_mut() {
-            // A distorted image with fills, strokes or effects of its own stays an image: whoever
-            // draws the art draws it with them, as it draws a distorted image anywhere else.
-            if c.is_distorted_image() && !(c.appearance.items.is_empty() && c.appearance.effects.is_empty()) {
+            // Keep the original image when the caller needs its appearance, blend or grid mask.
+            if c.is_distorted_image()
+                && (!(c.appearance.items.is_empty() && c.appearance.effects.is_empty())
+                    || (hooks.preserve_image_blends_and_masks
+                        && (c.blend != vectorcraft_color::BlendMode::Normal
+                            || c.extras().mask.as_ref().is_some_and(|m| !m.disabled && m.art.image_quad() == c.image_quad()))))
+            {
                 continue;
             }
             if subtree_has_drawn_live(c) {
@@ -535,6 +541,12 @@ pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
 /// Most objects one evaluation of live art (an expansion, an envelope's mapping and everything
 /// inside them) may make.
 pub const MAX_GENERATED: usize = 4_000_000;
+
+/// Evaluate live art and any deferred descendants within one generated-object budget.
+pub fn with_expansion_budget<R>(f: impl FnOnce() -> R) -> R {
+    let _generating = Generating::enter();
+    f()
+}
 
 std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside

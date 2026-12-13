@@ -249,6 +249,14 @@ fn parse_files(s: &str) -> Vec<PlateFile> {
     words.chunks(3).take(MAX_PLATES).filter_map(file).collect()
 }
 
+thread_local! {
+    static LAST: std::cell::RefCell<Option<(String, Arc<Separated>)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn cached_planes(key: &str) -> Option<Arc<Separated>> {
+    LAST.with_borrow(|last| last.as_ref().filter(|(k, _)| k.as_str() == key).map(|(_, s)| s.clone()))
+}
+
 impl ImageBlob {
     /// A TIFF of separated image `s`: its composite in CMYK, then its plates (Deflate-compressed),
     /// declaring the resolution `ppi` when it is given and both are finite and above 0, and noting
@@ -313,6 +321,46 @@ impl ImageBlob {
         plates > 0
     }
 
+    /// Process and spot plate counts, inspected without decoding samples. Invalid marked
+    /// metadata, duplicate names, incompatible grids and excessive directories reject the set.
+    pub fn separated_plate_counts(&self) -> Option<(usize, usize)> {
+        let names = self.separated_plate_names()?;
+        let process = names.iter().filter(|name| PROCESS_PLATES.contains(&name.as_str())).count();
+        Some((process, names.len() - process))
+    }
+
+    /// Validated plate names in directory order, without decoding any samples.
+    pub fn separated_plate_names(&self) -> Option<Vec<String>> {
+        let (_, mut d) = crate::cmyk::tiff(&self.bytes)?;
+        let (w, h) = d.dimensions().ok()?;
+        let mut names = std::collections::HashSet::new();
+        let mut ordered = Vec::new();
+        let mut directories = 1;
+        while d.more_images() {
+            directories += 1;
+            if directories > MAX_DIRECTORIES {
+                return None;
+            }
+            d.next_image().ok()?;
+            let Ok(text) = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription) else { continue };
+            if !text.starts_with(MARK) {
+                continue;
+            }
+            let (name, cmyk) = parse_description(&text)?;
+            if name.is_empty()
+                || (!PROCESS_PLATES.contains(&name.as_str()) && !cmyk.iter().all(|v| (0.0..=1.0).contains(v)))
+                || !names.insert(name.clone())
+                || d.dimensions().ok()? != (w, h)
+                || !matches!(d.colortype().ok()?, tiff::ColorType::Gray(8))
+                || !Separated::fits(w, h, names.len())
+            {
+                return None;
+            }
+            ordered.push(name);
+        }
+        (!ordered.is_empty()).then_some(ordered)
+    }
+
     /// The plate files of their own a separated image was read from, as they were then; none for
     /// other images. Reads only the TIFF's first directory.
     pub fn plate_files(&self) -> Vec<PlateFile> {
@@ -350,12 +398,14 @@ impl ImageBlob {
 
     /// The plates of a separated image; `None` for other images, and ones whose plates can't be
     /// read. The plates of the last image read are kept for the next call (print separates one
-    /// image plate after plate).
+    /// image plate after plate). A replacement releases the cache's old reference before reading
+    /// its plates, leaving the cache empty if the read fails. Other holders keep their plates.
     pub fn separated(&self) -> Option<Arc<Separated>> {
         self.read_separated(false)
     }
 
-    /// Decode the image plates, stopping between planes if the current job is canceled.
+    /// Plate decoding stops between planes when the current scope is canceled.
+    /// `Err(Cancelled)` indicates cancellation. `Ok(None)` indicates unreadable plates or another image format.
     pub fn separated_cancellable(&self) -> Result<Option<Arc<Separated>>, crate::cancel::Cancelled> {
         crate::cancel::check()?;
         let plates = self.read_separated(true);
@@ -363,21 +413,42 @@ impl ImageBlob {
         Ok(plates)
     }
 
-    fn read_separated(&self, cancellable: bool) -> Option<Arc<Separated>> {
-        thread_local! {
-            static LAST: std::cell::RefCell<Option<(String, Arc<Separated>)>> = const { std::cell::RefCell::new(None) };
+    /// Decode plates for an export without retaining them in the ordinary query cache.
+    /// The caller owns every returned sample and must budget and release it.
+    pub fn separated_for_export(&self) -> Result<Option<Arc<Separated>>, crate::cancel::Cancelled> {
+        crate::cancel::check()?;
+        let plates = read_plates(&self.bytes, true).map(Arc::new);
+        crate::cancel::check()?;
+        Ok(plates)
+    }
+
+    /// `separated_cached` returns cached plates for this image without decoding or replacing the current thread's cache.
+    pub fn separated_cached(&self) -> Option<Arc<Separated>> {
+        if !self.is_separated() {
+            return None;
         }
+        cached_planes(&self.content_key())
+    }
+
+    fn read_separated(&self, cancellable: bool) -> Option<Arc<Separated>> {
         if !self.is_separated() {
             return None;
         }
         let key = self.content_key();
-        if let Some(cached) = LAST.with_borrow(|last| last.as_ref().filter(|(k, _)| *k == key).map(|(_, s)| s.clone())) {
+        if let Some(cached) = cached_planes(&key) {
             return Some(cached);
         }
-        let plates = Arc::new(read_plates(&self.bytes, cancellable)?);
-        LAST.with_borrow_mut(|last| *last = Some((key, plates.clone())));
-        Some(plates)
+        LAST.with_borrow_mut(|last| *last = None);
+        let s = Arc::new(read_plates(&self.bytes, cancellable)?);
+        LAST.with_borrow_mut(|last| *last = Some((key, s.clone())));
+        Some(s)
     }
+}
+
+/// Release this thread's ordinary plate cache before export preparation. Other owners
+/// keep their plates, and subsequent ordinary queries populate the cache as usual.
+pub fn release_cached_plates() {
+    LAST.with_borrow_mut(|last| *last = None);
 }
 
 /// The plates of TIFF `bytes`, each the size of its first image.
@@ -385,9 +456,8 @@ fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
     let (_, mut d) = crate::cmyk::tiff(bytes)?;
     let (w, h) = d.dimensions().ok()?;
     let n = usize::try_from(u64::from(w) * u64::from(h)).ok()?;
-    let mut plates = vec![];
-    // Every plate is read: a file with more than [`MAX_PLATES`] is refused ([`Separated::fits`]),
-    // not cut short, and so is one with more than [`MAX_DIRECTORIES`] directories.
+    let mut plates: Vec<InkPlate> = vec![];
+    // Refuse files beyond the plate or directory limits rather than returning a partial image.
     let mut directories = 1usize;
     while d.more_images() {
         if cancellable {
@@ -398,9 +468,15 @@ fn read_plates(bytes: &[u8], cancellable: bool) -> Option<Separated> {
             return None;
         }
         d.next_image().ok()?;
-        let Some((name, cmyk)) = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription).ok().as_deref().and_then(parse_description) else {
+        let Ok(description) = d.get_tag_ascii_string(tiff::tags::Tag::ImageDescription) else { continue };
+        if !description.starts_with(MARK) {
             continue;
-        };
+        }
+        let (name, cmyk) = parse_description(&description)?;
+        // Refuse duplicates before decoding so at most four process planes are ever read.
+        if plates.iter().any(|plate| plate.name == name) {
+            return None;
+        }
         // Checked before the plate is decoded.
         if d.dimensions().ok()? != (w, h) || !matches!(d.colortype().ok()?, tiff::ColorType::Gray(8)) || !Separated::fits(w, h, plates.len() + 1) {
             return None;
@@ -432,6 +508,16 @@ mod tests {
     }
 
     #[test]
+    fn plates_mix_into_the_composite_as_inks_print() {
+        let s = two();
+        assert_eq!(s.plates[0].cmyk, [1.0, 0.0, 0.0, 0.0], "a process plate stands for its own ink");
+        let c = s.composite();
+        // Magenta: 0.6 × 128/255; yellow: 128/255.
+        assert_eq!(&c.data[..4], &[255, 77, 128, 0]);
+        assert_eq!(&c.data[4..], &[0, 0, 0, 0]);
+    }
+
+    #[test]
     fn a_canceled_plate_read_stops_before_the_next_plane_and_can_be_retried() {
         let blob = ImageBlob::separated_tiff(&two(), None, &[]).unwrap();
         let token = crate::cancel::CancelToken::new();
@@ -448,6 +534,24 @@ mod tests {
         assert!(matches!(result, Err(crate::cancel::Cancelled)));
         assert_eq!(*seen.borrow(), [1]);
         assert_eq!(*blob.separated().unwrap(), two());
+    }
+
+    #[test]
+    fn export_plate_reads_leave_ordinary_queries_cached_and_own_their_samples() {
+        let ordinary = ImageBlob::separated_tiff(&two(), None, &[]).unwrap();
+        let cached = ordinary.separated().unwrap();
+        let exported = ordinary.separated_for_export().unwrap().unwrap();
+        assert_eq!(*exported, *cached);
+        assert!(!Arc::ptr_eq(&exported, &cached));
+        let weak = Arc::downgrade(&exported);
+        drop(exported);
+        assert!(weak.upgrade().is_none(), "export reads have no hidden owner");
+        let invalid = ImageBlob::png(vec![1, 2, 3]);
+        assert!(invalid.separated_for_export().unwrap().is_none());
+        let token = crate::cancel::CancelToken::new();
+        token.cancel();
+        assert!(crate::cancel::scope(&token, None, || ordinary.separated_for_export()).is_err());
+        assert!(Arc::ptr_eq(&cached, &ordinary.separated().unwrap()), "failure and cancellation leave ordinary caching usable");
     }
 
     #[test]
@@ -473,16 +577,6 @@ mod tests {
             }
         });
         assert_eq!(*seen.borrow(), [1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn plates_mix_into_the_composite_as_inks_print() {
-        let s = two();
-        assert_eq!(s.plates[0].cmyk, [1.0, 0.0, 0.0, 0.0], "a process plate stands for its own ink");
-        let c = s.composite();
-        // Magenta: 0.6 × 128/255; yellow: 128/255.
-        assert_eq!(&c.data[..4], &[255, 77, 128, 0]);
-        assert_eq!(&c.data[4..], &[0, 0, 0, 0]);
     }
 
     #[test]
@@ -518,6 +612,31 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_replacement_releases_the_previous_decoded_plates() {
+        use tiff::encoder::{TiffEncoder, colortype};
+
+        let warm = ImageBlob::separated_tiff(&two(), None, &[]).unwrap();
+        let decoded = warm.separated().unwrap();
+        assert!(Arc::ptr_eq(&decoded, &warm.separated().unwrap()));
+        let old = Arc::downgrade(&decoded);
+        drop(decoded);
+
+        let mut out = Cursor::new(Vec::new());
+        let mut enc = TiffEncoder::new(&mut out).unwrap();
+        enc.write_image::<colortype::CMYK8>(1, 1, &[0, 0, 0, 0]).unwrap();
+        let mut img = enc.new_image::<colortype::RGB8>(1, 1).unwrap();
+        img.encoder().write_tag(tiff::tags::Tag::ImageDescription, description(&plate("Spot", [0.0; 4], &[0])).as_str()).unwrap();
+        img.write_data(&[255, 255, 255]).unwrap();
+        let replacement = ImageBlob::new("image/tiff", out.into_inner());
+        assert_eq!(replacement.spot_plates().len(), 1);
+        assert!(replacement.is_separated());
+        assert!(old.upgrade().is_some(), "LAST owns the warmed planes before replacement");
+        assert!(replacement.separated().is_none(), "a named plate must be Gray8");
+        assert!(replacement.separated_plate_counts().is_none());
+        assert!(old.upgrade().is_none(), "the failed replacement released LAST's old reference");
+    }
+
+    #[test]
     fn the_tiff_keeps_the_clipping_path_beside_the_plate_files() {
         let s = two();
         let clip = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 1.5, 1.0));
@@ -550,6 +669,8 @@ mod tests {
         assert!(over.separated().is_none(), "not cut short to the first {MAX_PLATES}");
         assert!(!over.is_separated() && over.spot_plates().is_empty(), "the CMYK image of its composite only");
         assert!(tiff(MAX_PLATES).is_separated());
+        assert_eq!(tiff(MAX_PLATES).separated_plate_counts(), Some((0, MAX_PLATES)));
+        assert!(over.separated_plate_counts().is_none());
     }
 
     #[test]
@@ -570,8 +691,10 @@ mod tests {
         };
         let most = tiff(MAX_PLATES - 1);
         assert!(most.is_separated() && most.separated().is_some());
+        assert_eq!(most.separated_plate_counts(), Some((0, 1)));
         let over = tiff(MAX_PLATES);
         assert!(!over.is_separated() && over.separated().is_none() && over.spot_plates().is_empty());
+        assert!(over.separated_plate_counts().is_none());
         assert!(read_plates(&over.bytes, false).is_none(), "read_plates stops at the limit too");
     }
 
@@ -580,6 +703,76 @@ mod tests {
         let s = Separated::new(1, 1, vec![plate("Grün 100 % (A)", [0.5, 0.0, 1.0, 0.0], &[9])]).unwrap();
         let b = ImageBlob::separated_tiff(&s, None, &[]).unwrap();
         assert_eq!(b.separated().unwrap().plates[0].name, "Grün 100 % (A)");
+    }
+
+    #[test]
+    fn marked_metadata_is_all_or_nothing_and_unmarked_directories_are_skipped() {
+        use tiff::encoder::{TiffEncoder, colortype};
+        use tiff::tags::Tag;
+        for kind in [
+            "valid",
+            "process equivalent",
+            "unmarked",
+            "missing",
+            "bad amount",
+            "bad name",
+            "unreadable",
+            "duplicate",
+            "wrong grid",
+            "empty name",
+            "out of range",
+        ] {
+            let mut out = Cursor::new(Vec::new());
+            let mut enc = TiffEncoder::new(&mut out).unwrap();
+            enc.write_image::<colortype::CMYK8>(1, 1, &[0, 255, 255, 255]).unwrap();
+            let mut black = enc.new_image::<colortype::Gray8>(1, 1).unwrap();
+            black
+                .encoder()
+                .write_tag(
+                    Tag::ImageDescription,
+                    description(&plate("Black", if kind == "process equivalent" { [2.0; 4] } else { [0.0; 4] }, &[255])).as_str(),
+                )
+                .unwrap();
+            black.write_data(&[0]).unwrap();
+            let width = if kind == "wrong grid" { 2 } else { 1 };
+            let mut next = enc.new_image::<colortype::Gray8>(width, 1).unwrap();
+            let valid = description(&plate("Spot", [0.0, 1.0, 1.0, 0.0], &[255]));
+            match kind {
+                "valid" | "process equivalent" | "wrong grid" => next.encoder().write_tag(Tag::ImageDescription, valid.as_str()).unwrap(),
+                "duplicate" => next.encoder().write_tag(Tag::ImageDescription, description(&plate("Black", [0.0; 4], &[255])).as_str()).unwrap(),
+                "empty name" => next.encoder().write_tag(Tag::ImageDescription, format!("{MARK}0 1 1 0 ").as_str()).unwrap(),
+                "out of range" => next.encoder().write_tag(Tag::ImageDescription, valid.replacen("0 1", "0 2", 1).as_str()).unwrap(),
+                "unmarked" => next.encoder().write_tag(Tag::ImageDescription, "Thumbnail").unwrap(),
+                "missing" => {}
+                "bad amount" => next.encoder().write_tag(Tag::ImageDescription, valid.replacen("0 1", "0 x", 1).as_str()).unwrap(),
+                "bad name" => next.encoder().write_tag(Tag::ImageDescription, format!("{MARK}0 1 1 0 zz").as_str()).unwrap(),
+                "unreadable" => next.encoder().write_tag(Tag::ImageDescription, 12u32).unwrap(),
+                _ => panic!("unknown fixture {kind}"),
+            }
+            next.write_data(&vec![0; width as usize]).unwrap();
+            let blob = ImageBlob::new("image/tiff", out.into_inner());
+            assert!(blob.is_separated());
+            let count = blob.separated().map(|s| s.plates.len());
+            assert_eq!(
+                count,
+                match kind {
+                    "valid" | "process equivalent" => Some(2),
+                    "unmarked" | "missing" | "unreadable" => Some(1),
+                    _ => None,
+                },
+                "{kind}"
+            );
+            assert_eq!(
+                blob.separated_plate_counts(),
+                match kind {
+                    "valid" | "process equivalent" => Some((1, 1)),
+                    "unmarked" | "missing" | "unreadable" => Some((1, 0)),
+                    _ => None,
+                },
+                "{kind}"
+            );
+            assert_eq!(blob.cmyk().unwrap().data, [0, 255, 255, 255], "the composite is still intact");
+        }
     }
 
     #[test]

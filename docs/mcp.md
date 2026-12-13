@@ -1973,6 +1973,15 @@ Images follow the `compression` settings of their kind (`color`, `gray`, or `mon
 `abovePpi` as placed they are resampled (`downsample`: `average`, `subsample` or `bicubic`) to `ppi`, and compressed
 with `zip`, `jpeg` (at `quality`; images with transparency stay lossless) or `auto` (JPEGs stay JPEG, the others
 lossless). `none`, `jpeg2000`, CCITT and `runLength` are written as ZIP, with a warning when an image needs them.
+
+PDF output that retains native named image plates uses ZIP compression and the `color` downsampling settings.
+When the output retains named spot plates, the process image and spot plates use the same pixel grid without interpolation.
+Explicit `jpeg`, `jpeg2000`, and `none` choices in `compression.color` return warnings for retained plates.
+PDF 1.3, PDF/X-1a, PDF/X-3, and PDF/A-2b use the composite when the image has matching named spot plates.
+An image with a matching source-grid mask uses the composite with an image-level soft mask and reports a warning. Downsampling weights the source inks by that mask.
+This route requires a plain, non-inverted image mask with matching transform, dimensions, and distortion corners whose pixels decode as neutral RGB or grayscale. Other masks retain eligible native plates inside an outer mask.
+Composite PDF print uses the image composite when overprints are discarded or simulated.
+
 The pieces of an image bent by a Warp effect are resampled once, for the widest and the highest size any piece places
 the image at, and all paint that one image.
 A 16-bit PNG that is not resampled, recompressed or converted keeps its 16 bits a sample in PDF 1.5 and later files,

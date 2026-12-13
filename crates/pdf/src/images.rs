@@ -233,7 +233,7 @@ fn neutral(rgba: &[u8]) -> bool {
 
 /// Colour `samples` (grey, RGB, or CMYK ink amounts, as `space` says) with an optional `alpha`
 /// channel, written losslessly, tagged with ICC profile `icc` when given.
-fn lossless(
+pub(crate) fn lossless(
     samples: Vec<u8>,
     alpha: Option<Arc<Vec<u8>>>,
     space: ImageColorspace,
@@ -256,6 +256,40 @@ pub(crate) const MAX_EMBED_PIXELS: u64 = 1 << 27;
 /// within ([`vectorcraft_doc::MAX_RASTER_ALLOC`]). The decoded pixels, their conversions, the
 /// resampler's output and scratch and the samples written are all held within it at once.
 const MAX_RECODE_BYTES: u64 = vectorcraft_doc::MAX_RASTER_ALLOC;
+
+thread_local! {
+    static RETAINED_NATIVE_BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Charge retained native samples while preparing another raster.
+#[must_use]
+pub(crate) struct NativeRasterReservation {
+    previous: u64,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+impl NativeRasterReservation {
+    pub(crate) fn new(retained: u64) -> Self {
+        let previous = RETAINED_NATIVE_BYTES.get();
+        RETAINED_NATIVE_BYTES.set(previous.max(retained));
+        Self { previous, _thread: std::marker::PhantomData }
+    }
+}
+
+impl Drop for NativeRasterReservation {
+    fn drop(&mut self) {
+        RETAINED_NATIVE_BYTES.set(self.previous);
+    }
+}
+
+fn recode_limit() -> u64 {
+    MAX_RECODE_BYTES.saturating_sub(RETAINED_NATIVE_BYTES.get())
+}
+
+/// An unchanged JPEG needs room for its encoded data and metadata copies.
+pub(crate) fn encoded_jpeg_fits(bytes: &[u8]) -> bool {
+    RETAINED_NATIVE_BYTES.get() == 0 || (bytes.len() as u64).saturating_mul(3) <= recode_limit()
+}
 
 #[cfg(test)]
 thread_local! {
@@ -314,6 +348,8 @@ pub(crate) fn raster_bytes((w, h): (u32, u32), bytes_per_pixel: u64) -> Option<u
 struct ImageBudget {
     /// The bytes not reserved.
     remaining: Cell<u64>,
+    #[cfg(test)]
+    retained: u64,
 }
 
 impl ImageBudget {
@@ -323,7 +359,12 @@ impl ImageBudget {
         let bytes = TEST_RECODE_BYTES.get();
         #[cfg(not(test))]
         let bytes = MAX_RECODE_BYTES;
-        Self { remaining: Cell::new(bytes) }
+        let retained = RETAINED_NATIVE_BYTES.get().min(bytes);
+        Self {
+            remaining: Cell::new(bytes - retained),
+            #[cfg(test)]
+            retained,
+        }
     }
 
     /// `bytes` reserved until the reservation is dropped; `None`, with nothing reserved, when
@@ -337,7 +378,7 @@ impl ImageBudget {
 #[cfg(test)]
 impl Drop for ImageBudget {
     fn drop(&mut self) {
-        TEST_RECODE_BYTES.set(self.remaining.get());
+        TEST_RECODE_BYTES.set(self.remaining.get() + self.retained);
     }
 }
 
@@ -899,7 +940,7 @@ fn unreadable_header(bytes: &[u8], keep: Recoded) -> Recoded {
     let layout = craft_image_codecs::detect(bytes).and_then(|format| vectorcraft_doc::decode::decoded_layout(bytes, format));
     let Some((w, h, bpp)) = layout else { return keep };
     let dims = (w, h);
-    if raster_bytes(dims, bpp).is_none_or(|n| n > MAX_RECODE_BYTES) {
+    if raster_bytes(dims, bpp).is_none_or(|n| n > recode_limit()) {
         return Recoded { budget_refused: Some(dims), ..keep };
     }
     let oversize = (u64::from(w) * u64::from(h) > max_embed_pixels()).then_some(dims);
@@ -1621,6 +1662,51 @@ pub(crate) fn darkness_sized(
     Some((to.0, to.1, dark, Some(alpha)))
 }
 
+/// One color-image grid for a separated raster's process and spot planes.
+pub(crate) fn separated_grid(c: &CompressionSettings, dims: (u32, u32), size: (f64, f64)) -> (u32, u32) {
+    sized(&rule(c, Kind::Color), dims, size)
+}
+
+pub(crate) fn separated_compression_note(c: &CompressionSettings) -> Option<&'static str> {
+    rule(c, Kind::Color).instead.or_else(|| {
+        (c.color.compression == ImageCodec::Jpeg).then_some("named image plates use ZIP compression instead of the requested JPEG compression")
+    })
+}
+
+/// Retained samples and a conservative preparation peak, excluding backend compression.
+/// The unchanged spot images share the decoded source. Resampling one plane at a time needs
+/// at most one input copy and one RGBA32F filter intermediate (even for gray).
+pub(crate) fn separated_alloc(dims: (u32, u32), to: (u32, u32), planes: u64, spots: u64, c: &CompressionSettings) -> Option<(u64, u64)> {
+    let from = u64::from(dims.0) * u64::from(dims.1);
+    let decoded = from.checked_mul(planes)?;
+    let base = from.checked_mul(4)?;
+    let mut peak = decoded.checked_add(base)?;
+    if dims == to {
+        return Some((if spots > 0 { peak } else { base }, peak));
+    }
+    let target = u64::from(to.0) * u64::from(to.1);
+    let retained = target.checked_mul(4 + spots)?;
+    peak = peak.checked_add(retained)?;
+    if spots > 0 {
+        peak = peak.checked_add(from)?;
+    }
+    let resizing = resize_bytes(dims, to, 4, false, false, resampling(&rule(c, Kind::Color)))?;
+    peak = peak.checked_add(resizing.checked_sub(target.checked_mul(4)?)?)?;
+    Some((retained, peak))
+}
+
+pub(crate) fn separated_process(inks: Inks, c: &CompressionSettings, to: (u32, u32)) -> Option<Vec<u8>> {
+    resampled_inks(inks, None, &rule(c, Kind::Color), to).ok().map(|(samples, _)| samples)
+}
+
+pub(crate) fn separated_plane(samples: &[u8], (width, height): (u32, u32), c: &CompressionSettings, to: (u32, u32)) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(samples.len()).ok()?;
+    data.extend_from_slice(samples);
+    let img = DynamicImage::ImageLuma8(image::GrayImage::from_raw(width, height, data)?);
+    Some(resample_channels(img, &rule(c, Kind::Color), to).into_luma8().into_raw())
+}
+
 /// [`recode`] of CMYK image `blob` ([`ImageBlob::cmyk`]): a JPEG already as asked is kept as it
 /// is when its numbers are (`convert` is `None`); otherwise its ink amounts are resampled,
 /// converted by `convert` and compressed again. With `alpha` (one sample a pixel, see
@@ -1645,13 +1731,30 @@ pub(crate) fn recode_cmyk(
         // The JPEG data as it is (without its `ICC_PROFILE` segments with `CmykTag::Removed`: its
         // inks are encoded again when those can't be taken out), tagged with `icc` rather than
         // with its own segments; one larger than [`MAX_EMBED_PIXELS`] is not written.
-        if let Some((w, h)) = dims.filter(|d| kept(&rule, *d, size, true))
-            && let Some(data) = jpeg_data(&blob.bytes, tag == CmykTag::Removed)
-        {
-            let image = (u64::from(w) * u64::from(h) <= MAX_EMBED_PIXELS)
-                .then(|| Image::from_jpeg_with_icc(data.into(), icc.map(|i| i.to_vec().into()), interpolate).ok())
-                .flatten();
-            return Recoded { image, warning: rule.instead, ..Recoded::default() };
+        if let Some((w, h)) = dims.filter(|d| kept(&rule, *d, size, true)) {
+            if !encoded_jpeg_fits(&blob.bytes) {
+                return Recoded { budget_refused: Some((w, h)), ..Recoded::default() };
+            }
+            if let Some(data) = jpeg_data(&blob.bytes, tag == CmykTag::Removed) {
+                let image = (u64::from(w) * u64::from(h) <= MAX_EMBED_PIXELS)
+                    .then(|| Image::from_jpeg_with_icc(data.into(), icc.map(|i| i.to_vec().into()), interpolate).ok())
+                    .flatten();
+                return Recoded { image, warning: rule.instead, ..Recoded::default() };
+            }
+        }
+    }
+    if RETAINED_NATIVE_BYTES.get() != 0
+        && let Some(dims) = blob.header_size()
+    {
+        let to = sized(&rule, dims, size);
+        let peak = || {
+            let (_, resample) = separated_alloc(dims, to, 0, 0, c)?;
+            let decoded = raster_bytes(dims, 16)?;
+            let encoded = (blob.bytes.len() as u64).checked_mul(2)?;
+            resample.checked_add(decoded)?.checked_add(encoded)
+        };
+        if peak().is_none_or(|bytes| bytes > recode_limit()) {
+            return Recoded { budget_refused: Some(dims), ..Recoded::default() };
         }
     }
     // Inks that can't be read can't be converted: the image is not to be kept as it is.
@@ -2215,7 +2318,7 @@ mod tests {
 
     #[test]
     fn jpeg_buffer_growth_uses_the_available_capacity_and_releases_it() {
-        let budget = ImageBudget { remaining: Cell::new(160) };
+        let budget = ImageBudget { remaining: Cell::new(160), retained: 0 };
         {
             let mut out = JpegBuffer { data: Vec::new(), budget: &budget, allocation: None, refused: false };
             out.write_all(&[1; 64]).unwrap();
