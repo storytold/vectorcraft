@@ -50,7 +50,7 @@ fn close_dialog(app: &mut VectorcraftApp, ok: bool) {
 }
 
 fn bar(app: &mut VectorcraftApp, ui: &mut Ui) {
-    transform::object_bar_fields(app, ui);
+    transform::object_bar_fields(app, ui, transform::panel_groups());
 }
 
 /// Whether a length field's `value` reads `pt` points in `unit`, to the decimals it shows: a length field's value is
