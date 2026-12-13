@@ -437,7 +437,7 @@ impl Node {
             NodeKind::Repeat(r) => match symbols {
                 None => r.bounds(None),
                 Some(symbols) if r.template_layout() => r.template_bounds(symbols),
-                Some(symbols) => r.copies_bounds(union(r.repeated())?, Some(symbols.document())),
+                Some(symbols) => r.copies_bounds(union(r.repeated())?, symbols),
             },
             NodeKind::PlacedDocument(p) => Some(p.bounds()),
             // The members drawn over the others are drawn where they are.

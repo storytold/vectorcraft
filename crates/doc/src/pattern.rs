@@ -681,8 +681,9 @@ struct NestedCount<'a> {
     symbols: RefCell<HashMap<String, Option<usize>>>,
     /// Costs already measured in this immutable budget walk, by borrowed specification address.
     repeat_costs: RefCell<HashMap<usize, Cost>>,
-    /// Source layout uses default symbol boxes, independently of document-aware copy costs.
+    /// Source layout keeps legacy symbol boxes except when fitting named Template artwork.
     geometry_counts: Option<Box<NestedCount<'a>>>,
+    template_symbols: Option<&'a SymbolBoxes<'a>>,
     /// Geometry and placements shared by bounds, frame measurement, and budget walks.
     layouts: RefCell<HashMap<usize, Arc<RepeatLayout>>>,
 }
@@ -690,7 +691,23 @@ struct NestedCount<'a> {
 impl<'a> NestedCount<'a> {
     fn new(doc: Option<&'a Document>) -> Self {
         let geometry_counts = doc.map(|_| Box::new(Self::new(None)));
-        Self { doc, symbols: RefCell::default(), repeat_costs: RefCell::default(), geometry_counts, layouts: RefCell::default() }
+        Self {
+            doc,
+            symbols: RefCell::default(),
+            repeat_costs: RefCell::default(),
+            geometry_counts,
+            template_symbols: None,
+            layouts: RefCell::default(),
+        }
+    }
+
+    fn with_template_symbols(mut self, symbols: Option<&'a SymbolBoxes<'a>>) -> Self {
+        if let Some(geometry) = &mut self.geometry_counts {
+            geometry.template_symbols = symbols;
+        } else {
+            self.template_symbols = symbols;
+        }
+        self
     }
 
     fn geometry(&self) -> &Self {
@@ -841,10 +858,11 @@ impl RepeatSpec {
     /// Where the instances go, counting toward the budget the Repeats in the art of the symbols
     /// of `doc` that instances in the source show (none without a document).
     pub fn transforms(&self, doc: Option<&Document>) -> Vec<Affine> {
-        if self.template_layout() && doc.is_some() {
-            return self.transforms_from(doc, None);
-        }
-        let count = NestedCount::new(doc);
+        let symbols = doc.map(Document::symbol_boxes);
+        self.transforms_in(&NestedCount::new(doc).with_template_symbols(symbols.as_ref()))
+    }
+
+    fn transforms_in(&self, count: &NestedCount) -> Vec<Affine> {
         let mut transforms = self.measured_layout(count.geometry()).placements.clone();
         transforms.truncate(self.kept(count.nodes(self.repeated())));
         transforms
@@ -886,7 +904,7 @@ impl RepeatSpec {
             // Reuse the measured box instead of restarting layout on a transformed clone.
             NodeKind::Repeat(r) => {
                 let layout = r.measured_layout(count);
-                if template_source && !layout.template_footprints.is_empty() {
+                if !layout.template_footprints.is_empty() {
                     return layout
                         .template_footprints
                         .iter()
@@ -909,9 +927,14 @@ impl RepeatSpec {
                 craft_geom::union_opt(children, spine)
             }
             _ => {
-                let mut c = n.clone();
-                c.transform(m, false);
-                c.geometric_bounds()
+                let symbols = if template_source { count.template_symbols } else { None };
+                if m == Affine::IDENTITY {
+                    n.geometric(symbols)
+                } else {
+                    let mut local = n.clone();
+                    local.transform(m, false);
+                    local.geometric(symbols)
+                }
             }
         }
     }
@@ -940,7 +963,7 @@ impl RepeatSpec {
         matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template)
     }
 
-    fn template_sources(&self, count: &NestedCount, symbols: Option<&SymbolBoxes<'_>>) -> Option<TemplateSources<'_>> {
+    fn template_sources(&self, count: &NestedCount) -> Option<TemplateSources<'_>> {
         let RepeatKind::Repeater(grid) = &self.kind else { return None };
         if grid.geometry != RepeaterGeometry::Template {
             return None;
@@ -958,17 +981,8 @@ impl RepeatSpec {
                 let bounds = if name.is_empty() {
                     None
                 } else {
-                    match (symbols, frame == Affine::IDENTITY) {
-                        (Some(symbols), true) => node.geometric_bounds_with(symbols),
-                        (Some(symbols), false) => {
-                            let mut local = (**node).clone();
-                            local.transform(frame, false);
-                            local.geometric_bounds_with(symbols)
-                        }
-                        (None, true) => Self::budget_node_bounds(node, count),
-                        // Cached layouts keep nested budget walks on the original nodes.
-                        (None, false) => Self::node_in_frame(node, frame, count, true),
-                    }
+                    // Use the same cached placements when the named source is another Repeater.
+                    Self::node_in_frame(node, frame, count, true)
                 };
                 NamedTile { name, bounds: bounds.filter(|b| b.width() > 0.0 && b.height() > 0.0).unwrap_or(Rect::ZERO) }
             })
@@ -983,14 +997,13 @@ impl RepeatSpec {
 
     /// The same check with the actual art of symbols available for Template placement.
     pub fn repeater_fit_valid_with_doc(&self, doc: &Document) -> bool {
-        let symbols = self.template_layout().then(|| doc.symbol_boxes());
-        self.repeater_fit_valid_in(symbols.as_ref())
+        self.repeater_fit_valid_in(Some(&doc.symbol_boxes()))
     }
 
     fn repeater_fit_valid_in(&self, symbols: Option<&SymbolBoxes<'_>>) -> bool {
         let RepeatKind::Repeater(grid) = &self.kind else { return true };
-        let count = NestedCount::new(None);
-        let sources = self.template_sources(&count, symbols);
+        let count = NestedCount::new(None).with_template_symbols(symbols);
+        let sources = self.template_sources(&count);
         let bounds = if sources.is_none() { self.budget_source_bounds(&count) } else { None };
         self.repeater_instances(grid, bounds, &count, sources.as_ref()).is_some()
     }
@@ -1018,7 +1031,7 @@ impl RepeatSpec {
     }
     #[cfg(test)]
     fn laid_out_in(&self, bounds: Option<Rect>, count: &NestedCount) -> Vec<Affine> {
-        let sources = self.template_sources(count, None);
+        let sources = self.template_sources(count);
         self.placed_in(bounds, count, sources.as_ref()).into_iter().map(|instance| instance.transform).collect()
     }
 
@@ -1034,18 +1047,17 @@ impl RepeatSpec {
     }
     /// [`Self::transforms`] with the source's bounds (as [`Self::source_bounds`] measures them)
     /// already at hand: measuring them again, at every level of nested Repeats, doubles the work.
+    #[cfg(test)]
     fn transforms_from(&self, doc: Option<&Document>, bounds: Option<Rect>) -> Vec<Affine> {
         self.instances_from(doc, bounds).into_iter().map(|instance| instance.transform).collect()
     }
 
     fn instances_from(&self, doc: Option<&Document>, bounds: Option<Rect>) -> Vec<RepeatInstance> {
-        let count = NestedCount::new(doc);
-        let sources = if self.template_layout() {
-            let symbols = doc.map(Document::symbol_boxes);
-            self.template_sources(count.geometry(), symbols.as_ref())
-        } else {
-            None
-        };
+        let symbols = doc.map(Document::symbol_boxes);
+        let count = NestedCount::new(doc).with_template_symbols(symbols.as_ref());
+        let geometry = count.geometry();
+        let sources = self.template_sources(geometry);
+        let bounds = if doc.is_some() && sources.is_none() { self.budget_source_bounds(geometry) } else { bounds };
         self.instances_in(bounds, &count, sources.as_ref())
     }
 
@@ -1085,15 +1097,11 @@ impl RepeatSpec {
     /// options make, fewer when the Repeats in its source would take it past
     /// [`MAX_REPEAT_INSTANCES`], or the copies of its source past [`MAX_REPEAT_COPIES`].
     pub fn instances(&self, doc: Option<&Document>) -> usize {
-        if self.template_layout() && doc.is_some() {
-            return self.instances_from(doc, None).len();
-        }
+        let symbols = doc.map(Document::symbol_boxes);
+        let count = NestedCount::new(doc).with_template_symbols(symbols.as_ref());
         match self.kind {
-            RepeatKind::Repeater(_) => {
-                let count = NestedCount::new(doc);
-                self.measured_layout(count.geometry()).placements.len().min(self.kept(count.nodes(self.repeated())))
-            }
-            _ => self.kept(NestedCount::new(doc).nodes(self.repeated())).min(self.kind.count()),
+            RepeatKind::Repeater(_) => self.measured_layout(count.geometry()).placements.len().min(self.kept(count.nodes(self.repeated()))),
+            _ => self.kept(count.nodes(self.repeated())).min(self.kind.count()),
         }
     }
 
@@ -1144,7 +1152,7 @@ impl RepeatSpec {
     /// as [`Self::transforms`] keeps for `doc`. A clipped Repeater gives one clip group instead:
     /// its boundary, unpainted, clipping the copies.
     pub fn expand(&self, doc: Option<&Document>) -> Vec<Node> {
-        let bounds = if self.template_layout() { None } else { self.source_bounds() };
+        let bounds = if doc.is_none() && !self.template_layout() { self.source_bounds() } else { None };
         let copies: Vec<Node> = self.instances_from(doc, bounds).into_iter().map(|instance| self.copy(instance)).collect();
         match (&self.kind, self.boundary()) {
             (RepeatKind::Repeater(g), Some(b)) if g.clipped && !copies.is_empty() => {
@@ -1165,15 +1173,19 @@ impl RepeatSpec {
         match doc {
             None => self.measured_layout(&NestedCount::new(None)).bounds,
             Some(doc) if self.template_layout() => self.template_bounds(&doc.symbol_boxes()),
-            Some(doc) => self.copies_bounds(self.source_bounds()?, Some(doc)),
+            Some(doc) => {
+                let symbols = doc.symbol_boxes();
+                let count = NestedCount::new(Some(doc)).with_template_symbols(Some(&symbols));
+                self.copies_bounds_in(self.budget_source_bounds(count.geometry())?, &count)
+            }
         }
     }
 
     /// Use the same measured sources for both layout and its resulting bounds. The symbol boxes
     /// are shared with the enclosing walk, including when it visits a nested Template or symbol.
     pub(crate) fn template_bounds(&self, symbols: &SymbolBoxes<'_>) -> Option<Rect> {
-        let count = NestedCount::new(Some(symbols.document()));
-        let sources = self.template_sources(count.geometry(), Some(symbols))?;
+        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(symbols));
+        let sources = self.template_sources(count.geometry())?;
         let instances = self.instances_in(None, &count, Some(&sources));
         let copies = instances
             .iter()
@@ -1185,10 +1197,13 @@ impl RepeatSpec {
     /// The bounds of all instances of a source measuring `source`, each placed by its transform
     /// ([`Self::transforms`] for `doc`). A clipped Repeater with at least one copy measures as
     /// its boundary's geometric bounds, matching its expanded clip group; without copies, `None`.
-    pub(crate) fn copies_bounds(&self, source: Rect, doc: Option<&Document>) -> Option<Rect> {
-        // Without a document the supplied source bounds need not be measured twice.
-        let transforms = if doc.is_none() { self.transforms_from(None, Some(source)) } else { self.transforms(doc) };
-        let copies = transforms.into_iter().fold(None, |acc, m| craft_geom::union_opt(acc, Some(m.transform_rect_bbox(source))));
+    pub(crate) fn copies_bounds(&self, source: Rect, symbols: &SymbolBoxes<'_>) -> Option<Rect> {
+        let count = NestedCount::new(Some(symbols.document())).with_template_symbols(Some(symbols));
+        self.copies_bounds_in(source, &count)
+    }
+
+    fn copies_bounds_in(&self, source: Rect, count: &NestedCount) -> Option<Rect> {
+        let copies = self.transforms_in(count).into_iter().fold(None, |acc, m| craft_geom::union_opt(acc, Some(m.transform_rect_bbox(source))));
         self.clip_bounds(copies)
     }
 
@@ -1209,7 +1224,7 @@ impl RepeatSpec {
         if let Some(layout) = count.layouts.borrow().get(&key) {
             return layout.clone();
         }
-        let template_sources = self.template_sources(count, None);
+        let template_sources = self.template_sources(count);
         let source = if template_sources.is_none() { self.budget_source_bounds(count) } else { None };
         let instances = self.placed_in(source, count, template_sources.as_ref());
         let kept = &instances[..instances.len().min(self.kept(count.nodes(self.repeated())))];
@@ -2303,6 +2318,46 @@ mod tests {
         assert_eq!(r.laid_out(Some(source)), expected);
         assert_eq!(r.transforms_from(None, Some(source)), expected);
         assert!(r.laid_out(None).is_empty());
+    }
+
+    #[test]
+    fn outer_repeater_fits_the_authored_art_in_a_nested_template() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let artwork = Rect::new(0.0, 0.0, 40.0, 5.0);
+        let art = Arc::new(Node::path(NodeId(1), shapes::rectangle(artwork), Appearance::default_art()));
+        doc.symbols.push(crate::Symbol { name: "Wide".into(), art, dynamic: false });
+        let symbol = Arc::new(Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Wide".into(), xf: Affine::IDENTITY }));
+        let mut inner = RepeatSpec::repeater(vec![symbol], sq(0.0, 0.0, 6.0));
+        let RepeatKind::Repeater(grid) = &mut inner.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        grid.clipped = false;
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Wide".into(), bounds: Rect::new(0.0, 0.0, 40.0, 10.0) }]).map(Box::new);
+
+        let inner = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(inner)));
+        let source = inner.geometric_bounds_with(&doc.symbol_boxes()).unwrap();
+        assert!((source.width() - artwork.width()).abs() < 1e-9);
+        let group = Arc::new(Node::group(NodeId(4), vec![inner]));
+        let mut outer = RepeatSpec::repeater(vec![group], sq(0.0, 0.0, 80.0));
+        let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("a Repeater") };
+        grid.extent_w = 20.0;
+        grid.extent_h = 20.0;
+        grid.space_x = 0.0;
+        grid.space_y = 0.0;
+        grid.clipped = false;
+
+        let placements = outer.transforms(Some(&doc));
+        let copies = outer.expand(Some(&doc));
+        assert!(!copies.is_empty());
+        assert_eq!(copies.len(), placements.len());
+        let symbols = doc.symbol_boxes();
+        for (copy, transform) in copies.iter().zip(placements) {
+            let drawn = copy.geometric_bounds_with(&symbols).unwrap();
+            let fitted = transform.transform_rect_bbox(source);
+            assert!((fitted.width() - 20.0).abs() < 1e-9, "{fitted:?}");
+            assert!((drawn.width() - fitted.width()).abs() < 1e-9, "{drawn:?} {fitted:?}");
+        }
     }
 
     #[test]
