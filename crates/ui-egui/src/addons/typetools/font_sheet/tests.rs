@@ -85,6 +85,13 @@ fn keyboard_and_checkbox_edits_reach_font_sheet_preview_ok_and_cancel() {
     }
 }
 
+fn type_font_sheet_text(panel: &mut Panel, label: &str, value: &str) {
+    panel.click_role(label, Role::TEXT_INPUT);
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text(value);
+    panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+}
+
 #[test]
 fn typing_several_sizes_previews_the_ladder_and_refuses_duplicates() {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -95,18 +102,12 @@ fn typing_several_sizes_previews_the_ladder_and_refuses_duplicates() {
     panel.room(egui::vec2(820.0, 720.0));
     crate::menus::invoke(&mut panel.app(), super::COMMAND, json!({}));
     panel.frame();
-    let type_field = |panel: &mut Panel, label, value| {
-        panel.click_role(label, Role::TEXT_INPUT);
-        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
-        panel.type_text(value);
-        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-    };
-    type_field(&mut panel, "Font Names Containing", "Source Serif 4");
-    type_field(&mut panel, "Sizes (pt, comma-separated)", "12, 12");
+    type_font_sheet_text(&mut panel, "Font Names Containing", "Source Serif 4");
+    type_font_sheet_text(&mut panel, "Sizes (pt, comma-separated)", "12, 12");
     assert!(!panel.enabled("OK"));
     assert!(panel.app().session.active().unwrap().doc == before);
 
-    type_field(&mut panel, "Sizes (pt, comma-separated)", "12, 24, 36");
+    type_font_sheet_text(&mut panel, "Sizes (pt, comma-separated)", "12, 24, 36");
     assert!(panel.enabled("OK"));
     panel.click_role("Preview", Role::CHECK_BOX);
     panel.frame();
@@ -116,6 +117,42 @@ fn typing_several_sizes_previews_the_ladder_and_refuses_duplicates() {
     assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
     panel.click("Cancel");
     assert!(panel.app().session.active().unwrap().doc == before);
+}
+
+#[test]
+fn correcting_font_sheet_sizes_clears_only_the_owned_preview_error() {
+    let sizes = "Sizes (pt, comma-separated)";
+    for previewing in [true, false] {
+        for later_message in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+            let before = app.session.active().unwrap().history.undo.len();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(820.0, 720.0));
+            crate::menus::invoke(&mut panel.app(), super::COMMAND, json!({}));
+            panel.frame();
+            type_font_sheet_text(&mut panel, "Font Names Containing", "Source Serif 4");
+            type_font_sheet_text(&mut panel, sizes, "12, 24");
+            panel.click_role("Preview", Role::CHECK_BOX);
+            type_font_sheet_text(&mut panel, sizes, "12, 12");
+            assert!(panel.app().ui.status.contains("sizes"), "{}", panel.app().ui.status);
+
+            let expected = if later_message { "A later command reported a warning." } else { "" };
+            if later_message {
+                panel.app().status(expected);
+            }
+            if !previewing {
+                panel.click_role("Preview", Role::CHECK_BOX);
+            }
+            type_font_sheet_text(&mut panel, sizes, "12, 36");
+            if previewing {
+                assert_eq!(panel.app().ui.status, expected, "after corrected Preview");
+            }
+            panel.click("OK");
+            assert_eq!(panel.app().ui.status, expected, "after OK");
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), before + 1);
+        }
+    }
 }
 
 /// Asserts that every entry of the selected font sheet starts on artboard `index`.
