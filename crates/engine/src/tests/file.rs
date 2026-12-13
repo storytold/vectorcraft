@@ -266,7 +266,7 @@ fn draw_inside_a_compound_path_makes_it_the_clipping_path() {
     let g = d.node(d.parent_of(NodeId(t)).unwrap()).unwrap();
     assert_eq!((g.kind_label(), g.children().unwrap().len()), ("Clip Group", 3));
     assert_eq!(g.clipping_path().map(|n| n.id), Some(NodeId(t)));
-    assert_eq!(**g.clipping_path().unwrap(), look, "only the deliberate clipping mark changes");
+    assert_eq!(**g.clipping_path().unwrap(), look, "only the clipping mark changes");
     // An artboard alone on the clipboard: Paste on All Artboards adds nothing inside the object.
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300, "artboards": 2})).unwrap();
