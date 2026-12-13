@@ -16,9 +16,9 @@ fn ppd_text(level: u32) -> String {
     )
 }
 
-/// `text` written to a file named `name` (with this process's id) in the temp folder → its path.
-fn temp_file(name: &str, text: &[u8]) -> String {
-    let path = std::env::temp_dir().join(format!("vc-printppd-{}-{name}", std::process::id()));
+/// Write `text` inside the test's automatically cleaned fixture directory.
+fn temp_file(dir: &vectorcraft_testkit::TempDir, name: &str, text: &[u8]) -> String {
+    let path = dir.join(name);
     std::fs::write(&path, text).unwrap();
     path.to_string_lossy().into_owned()
 }
@@ -37,8 +37,9 @@ fn nums(v: &Value) -> Vec<f64> {
 
 #[test]
 fn print_ppd_lists_the_page_sizes_level_and_resolution() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
     let mut s = Session::new();
-    let path = temp_file("list.ppd", ppd_text(2).as_bytes());
+    let path = temp_file(&dir, "list.ppd", ppd_text(2).as_bytes());
     let v = s.execute("print.ppd", &json!({"path": path})).unwrap();
     assert_eq!((v["nickname"].clone(), v["languageLevel"].clone(), v["resolution"].clone()), (json!("Test Setter"), json!(2), json!([2400, 2400])));
     assert_eq!(v["defaultPageSize"], "Letter");
@@ -48,18 +49,19 @@ fn print_ppd_lists_the_page_sizes_level_and_resolution() {
     assert_eq!((sizes[1]["name"].clone(), sizes[1]["width"].clone(), sizes[1]["edges"].clone()), (json!("A4"), json!(595.0), Value::Null));
     // A missing path, a file that is no PPD, and one larger than 4 MB are refused.
     assert!(s.execute("print.ppd", &json!({})).unwrap_err().to_string().contains("path"));
-    let not = temp_file("not.ppd", b"%!PS-Adobe-3.0\n");
+    let not = temp_file(&dir, "not.ppd", b"%!PS-Adobe-3.0\n");
     assert!(s.execute("print.ppd", &json!({"path": not})).unwrap_err().to_string().contains("not a PPD file"));
-    let big = temp_file("big.ppd", &vec![b' '; vectorcraft_eps::MAX_PPD_BYTES + 1]);
+    let big = temp_file(&dir, "big.ppd", &vec![b' '; vectorcraft_eps::MAX_PPD_BYTES + 1]);
     assert!(s.execute("print.ppd", &json!({"path": big})).unwrap_err().to_string().contains("larger than 4 MB"));
-    let missing = std::env::temp_dir().join("vc-printppd-no-such-file.ppd");
+    let missing = dir.join("missing.ppd");
     assert!(s.execute("print.ppd", &json!({"path": missing.to_string_lossy()})).is_err());
 }
 
 #[test]
 fn a_ppd_page_size_is_the_paper_and_its_imageable_area_the_edges() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
     let mut s = session();
-    let path = temp_file("layout.ppd", ppd_text(3).as_bytes());
+    let path = temp_file(&dir, "layout.ppd", ppd_text(3).as_bytes());
     // Letter upright (no auto-rotate), placed top left in the PPD's imageable area.
     let settings = json!({"ppd": {"path": path}, "autoRotate": false, "placement": {"origin": "topLeft"}});
     let v = s.execute("print.preview", &json!({"settings": settings})).unwrap();
@@ -104,8 +106,9 @@ fn a_ppd_page_size_is_the_paper_and_its_imageable_area_the_edges() {
 
 #[test]
 fn the_tiling_pages_follow_the_ppd_edges() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
     let mut s = session();
-    let path = temp_file("tiling.ppd", ppd_text(3).as_bytes());
+    let path = temp_file(&dir, "tiling.ppd", ppd_text(3).as_bytes());
     s.execute("print.setup", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false}})).unwrap();
     let pages = crate::cmd::printtiling::pages(&s.doc().unwrap().doc).unwrap();
     let edges = |p: &vectorcraft_pdf::TilingPage| {
@@ -137,6 +140,7 @@ fn has(bytes: &[u8], s: &str) -> bool {
 
 #[test]
 fn the_settings_set_the_postscript_level_and_data_format() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
     let mut s = session();
     let mut png = vec![];
     image::RgbaImage::from_fn(8, 8, |x, y| image::Rgba([(x * 31) as u8, (y * 29) as u8, 90, 255]))
@@ -151,7 +155,7 @@ fn the_settings_set_the_postscript_level_and_data_format() {
     let ps = print_ps(&mut s, json!({"level": 3, "dataFormat": "ascii", "settings": {"graphics": {"postscript": "2", "dataFormat": "binary"}}}));
     assert!(has(&ps, "%%LanguageLevel: 3") && has(&ps, "/ASCII85Decode"));
     // A PPD below level 3 prints at level 2, on its paper (turned to the wide artboard).
-    let path = temp_file("level2.ppd", ppd_text(2).as_bytes());
+    let path = temp_file(&dir, "level2.ppd", ppd_text(2).as_bytes());
     let ps = print_ps(&mut s, json!({"settings": {"ppd": {"path": path, "pageSize": "A4"}}}));
     assert!(has(&ps, "%%LanguageLevel: 2") && has(&ps, "%%PageBoundingBox: 0 0 842 595"), "{}", String::from_utf8_lossy(&ps[..400]));
     // Unknown values are refused.
@@ -165,8 +169,9 @@ fn the_settings_set_the_postscript_level_and_data_format() {
 
 #[test]
 fn a_ppd_below_level_3_refuses_an_explicit_level_3() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
     let mut s = session();
-    let path = temp_file("level-override.ppd", ppd_text(2).as_bytes());
+    let path = temp_file(&dir, "level-override.ppd", ppd_text(2).as_bytes());
     let mut params = json!({"format": "postscript", "settings": {"ppd": {"path": path}}});
     for level in [json!(3), json!("LanguageLevel 3")] {
         params["level"] = level;
@@ -180,8 +185,9 @@ fn a_ppd_below_level_3_refuses_an_explicit_level_3() {
 
 #[test]
 fn print_presets_keep_the_ppd_level_and_data_format() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
     let mut s = session();
-    let path = temp_file("preset.ppd", ppd_text(3).as_bytes());
+    let path = temp_file(&dir, "preset.ppd", ppd_text(3).as_bytes());
     let settings = json!({"ppd": {"path": path, "pageSize": "A4"}, "graphics": {"postscript": "2", "dataFormat": "binary"}});
     s.execute("print.presets.save", &json!({"name": "Setter", "settings": settings})).unwrap();
     let list = s.execute("print.presets.list", &json!({})).unwrap();
@@ -203,8 +209,10 @@ fn print_presets_keep_the_ppd_level_and_data_format() {
 
 #[test]
 fn square_ppd_paper_rotates_imageable_edges_and_fit_scale() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
     let mut s = session();
-    let path = temp_file("square.ppd", b"*PPD-Adobe: \"4.3\"\n*PageSize Square: \"/PageSize[600 600]\"\n*ImageableArea Square: \"10 40 570 580\"\n");
+    let path =
+        temp_file(&dir, "square.ppd", b"*PPD-Adobe: \"4.3\"\n*PageSize Square: \"/PageSize[600 600]\"\n*ImageableArea Square: \"10 40 570 580\"\n");
     for (orientation, transverse, expected) in [
         ("portrait", false, [10.0, 20.0, 570.0, 560.0]),
         ("landscape", false, [40.0, 10.0, 580.0, 570.0]),
@@ -219,8 +227,27 @@ fn square_ppd_paper_rotates_imageable_edges_and_fit_scale() {
 
 #[test]
 fn out_of_paper_ppd_area_uses_the_configured_margin() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
     let mut s = session();
-    let path = temp_file("outside.ppd", ppd_text(3).replace("18 36 570 720", "10 10 612.4 780").as_bytes());
+    let path = temp_file(&dir, "outside.ppd", ppd_text(3).replace("18 36 570 720", "10 10 612.4 780").as_bytes());
     let v = s.execute("print.preview", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false, "margin": 25}})).unwrap();
     assert_eq!(nums(&v["sheets"][0]["imageable"]), [25.0, 25.0, 587.0, 767.0]);
+}
+
+#[test]
+fn print_ppd_fixtures_are_isolated_and_cleaned_after_failure() {
+    let path = std::cell::RefCell::new(std::path::PathBuf::new());
+    let failed = vectorcraft_testkit::catch_quiet(|| {
+        let dir = vectorcraft_testkit::TempDir::new("printppd-cleanup");
+        let first = temp_file(&dir, "fixture.ppd", ppd_text(3).as_bytes());
+        *path.borrow_mut() = std::path::PathBuf::from(&first);
+        let other = vectorcraft_testkit::TempDir::new("printppd-cleanup");
+        let second = temp_file(&other, "fixture.ppd", b"invalid");
+        assert_ne!(first, second);
+        assert!(std::fs::read(&first).unwrap().starts_with(b"*PPD"));
+        panic!("simulate a failed fixture consumer");
+    });
+    assert_eq!(failed.unwrap_err(), "simulate a failed fixture consumer");
+    assert!(!path.borrow().as_os_str().is_empty());
+    assert!(!path.borrow().exists(), "fixtures must be removed during unwinding");
 }

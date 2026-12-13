@@ -1846,7 +1846,8 @@ mod ppd_refresh_tests {
     #[test]
     fn ppd_preview_stamp_refreshes_when_restored_metadata_matches() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        let path = std::env::temp_dir().join(format!("vc-preview-stamp-{}.ppd", std::process::id()));
+        let dir = vectorcraft_testkit::TempDir::new("vc-preview-stamp");
+        let path = dir.join("fixture.ppd");
         let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 800]\"\n");
         std::fs::write(&path, ppd(600)).unwrap();
         app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
@@ -1887,7 +1888,8 @@ mod ppd_refresh_tests {
     #[test]
     fn ppd_preview_read_failures_retry_independently_of_metadata() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        let path = std::env::temp_dir().join(format!("vc-preview-read-retry-{}.ppd", std::process::id()));
+        let dir = vectorcraft_testkit::TempDir::new("vc-preview-read-retry");
+        let path = dir.join("fixture.ppd");
         let contents = "*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[600 800]\"\n";
         std::fs::write(&path, contents).unwrap();
         app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
@@ -1952,7 +1954,8 @@ mod ppd_refresh_tests {
         assert_eq!((saved["width"].as_f64(), saved["height"].as_f64()), (Some(400.0), Some(500.0)));
         assert_eq!(saved["graphics"]["dataFormat"], "binary");
         app.session.execute("print.preview", &json!({"settings": saved})).unwrap();
-        let out = std::env::temp_dir().join(format!("vc-browser-ppd-{}.pdf", std::process::id()));
+        let dir = vectorcraft_testkit::TempDir::new("vc-browser-ppd");
+        let out = dir.join("fixture.pdf");
         app.session.execute("file.print", &json!({"settings": saved, "path": out})).unwrap();
         assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF"));
         std::fs::remove_file(out).unwrap();
@@ -1966,7 +1969,8 @@ mod ppd_refresh_tests {
     #[test]
     fn ppd_dialog_failures_retry_at_bounded_intervals() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        let path = std::env::temp_dir().join(format!("vc-failed-dialog-ppd-{}.ppd", std::process::id()));
+        let dir = vectorcraft_testkit::TempDir::new("vc-failed-dialog-ppd");
+        let path = dir.join("fixture.ppd");
         std::fs::write(&path, "invalid").unwrap();
         app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
         app.run("print.setup", json!({"settings": {"ppd": {"path": path}}})).unwrap();
@@ -1993,7 +1997,8 @@ mod ppd_refresh_tests {
     #[test]
     fn ppd_preview_refreshes_changed_removed_and_restored_files() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
-        let path = std::env::temp_dir().join(format!("vc-preview-ppd-{}.ppd", std::process::id()));
+        let dir = vectorcraft_testkit::TempDir::new("vc-preview-ppd");
+        let path = dir.join("fixture.ppd");
         let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 800]\"\n");
         std::fs::write(&path, ppd(600)).unwrap();
         app.run("file.new", json!({"width": 100, "height": 80})).unwrap();

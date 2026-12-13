@@ -4557,7 +4557,8 @@ const PPD_SAMPLE: &str = "*PPD-Adobe: \"4.3\"\n*% A comment\n*NickName: \"Fuzz S
 fn ppd(what: &str, bytes: &[u8]) -> Result<(), TestCaseError> {
     let read = catch_quiet(|| vectorcraft_eps::parse_ppd(bytes).ok()).map_err(|msg| TestCaseError::fail(format!("{what}: panicked: {msg}")))?;
     let Some(read) = read else { return Ok(()) };
-    let path = std::env::temp_dir().join(format!("vc-fuzz-ppd-{}-{:?}.ppd", std::process::id(), std::thread::current().id()));
+    let dir = vectorcraft_testkit::TempDir::new("fuzz-ppd");
+    let path = dir.join("fixture.ppd");
     std::fs::write(&path, bytes).unwrap();
     let path = path.to_string_lossy().into_owned();
     let mut s = rich_session();

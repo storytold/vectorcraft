@@ -496,14 +496,13 @@ fn auto_spell_check_is_a_toggle_of_the_canvas_lines() {
 /// A document with a placed document whose file is gone, View › Show Missing Links on and its markers
 /// inspected → (app, the placed object).
 fn missing_placed(name: &str) -> (VectorcraftApp, NodeId) {
-    let dir = std::env::temp_dir().join(format!("vectorcraft-marks-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new(&format!("marks-{name}"));
     let path = dir.join("placed.vectorcraft");
     std::fs::write(&path, vectorcraft_format::save_file(&vectorcraft_doc::Document::new(80.0, 40.0))).unwrap();
     let mut app = app();
     let r = app.session.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [200, 150]})).unwrap();
     let id = NodeId(r["ids"][0].as_u64().unwrap());
-    std::fs::remove_dir_all(&dir).unwrap();
+    drop(dir);
     app.run("view.showMissingLinks", json!({"on": true})).unwrap();
     // The synchronous inspection stands in for the link watcher's scan.
     app.run("links.marked", json!({})).unwrap();
@@ -549,7 +548,8 @@ fn ppd_tiling_refreshes_after_external_edits_and_failed_reads() {
     marks_of(&mut app, &view());
     assert!(!Arc::ptr_eq(&before, &app.canvas.print_tiling.as_ref().unwrap().1));
 
-    let path = std::env::temp_dir().join(format!("vc-marks-ppd-{}.ppd", std::process::id()));
+    let dir = vectorcraft_testkit::TempDir::new("vc-marks-ppd");
+    let path = dir.join("fixture.ppd");
     let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 800]\"\n");
     std::fs::write(&path, ppd(600)).unwrap();
     app.session.execute("print.setup", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false}})).unwrap();
@@ -593,7 +593,8 @@ fn ppd_tiling_failures_retry_at_bounded_intervals() {
     assert!(marks_of(&mut app, &view()).tile_boxes.is_empty());
     assert!(app.canvas.print_tiling_failed.is_none(), "document errors wait for a settings change");
     assert!(Arc::ptr_eq(&invalid_settings, &app.canvas.print_tiling.as_ref().unwrap().1));
-    let path = std::env::temp_dir().join(format!("vc-failed-marks-ppd-{}.ppd", std::process::id()));
+    let dir = vectorcraft_testkit::TempDir::new("vc-failed-marks-ppd");
+    let path = dir.join("fixture.ppd");
     std::fs::write(&path, "*PPD-Adobe: \"4.3\"\n*% no usable page sizes\n").unwrap();
     app.session.execute("print.setup", &json!({"settings": {"ppd": {"path": path}}})).unwrap();
     app.session.active_mut().unwrap().print_tiling = true;

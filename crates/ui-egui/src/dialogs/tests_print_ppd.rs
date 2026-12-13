@@ -17,14 +17,14 @@ use crate::{Services, VectorcraftApp};
 /// What the app wrote: (path, bytes).
 type Written = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
 
-/// A PPD at `level` with Letter and A4, written to the temp folder as `name` → its path.
-fn ppd_file(name: &str, level: u32) -> String {
+/// A PPD at `level` with Letter and A4, written as `name` inside the test's fixture directory.
+fn ppd_file(dir: &vectorcraft_testkit::TempDir, name: &str, level: u32) -> String {
     let text = format!(
         "*PPD-Adobe: \"4.3\"\n*NickName: \"Proof Setter\"\n*LanguageLevel: \"{level}\"\n*DefaultResolution: 1200dpi\n*DefaultPageSize: Letter\n\
          *PageSize Letter/US Letter: \"<</PageSize[612 792]>>setpagedevice\"\n*PageSize A4/A4: \"<</PageSize[595 842]>>setpagedevice\"\n\
          *ImageableArea Letter/US Letter: \"18 36 570 720\"\n*PaperDimension Letter/US Letter: \"612 792\"\n*PaperDimension A4/A4: \"595 842\"\n"
     );
-    let path = std::env::temp_dir().join(format!("vc-dialog-ppd-{}-{name}", std::process::id()));
+    let path = dir.join(name);
     std::fs::write(&path, text).unwrap();
     path.to_string_lossy().into_owned()
 }
@@ -98,8 +98,9 @@ fn the_postscript_rows_take_input_only_for_postscript_file() {
 
 #[test]
 fn a_ppd_gives_the_paper_and_holds_a_level_2_printer_at_level_2() {
+    let dir = vectorcraft_testkit::TempDir::new("dialog-printppd");
     let (mut app, written, picker) = app();
-    let path = ppd_file("level2.ppd", 2);
+    let path = ppd_file(&dir, "level2.ppd", 2);
     set(&mut app, "printer", json!("PostScript File"));
     set(&mut app, "ppd.path", json!(path));
     pump(&mut app);
@@ -156,8 +157,9 @@ impl PrintService for PpdPaperQueues {
 
 #[test]
 fn a_ppd_page_size_selects_the_matching_queue_paper() {
+    let dir = vectorcraft_testkit::TempDir::new("dialog-printppd");
     let queues = PpdPaperQueues::default();
-    let path = ppd_file("queue-paper.ppd", 3);
+    let path = ppd_file(&dir, "queue-paper.ppd", 3);
 
     for printer in ["A4 Queue", "Letter Queue"] {
         let services = Services { print: Some(Box::new(queues.clone())), ..Default::default() };
@@ -181,8 +183,9 @@ fn a_ppd_page_size_selects_the_matching_queue_paper() {
 
 #[test]
 fn a_level_3_ppd_leaves_the_level_to_choose_and_an_unreadable_one_is_refused() {
+    let dir = vectorcraft_testkit::TempDir::new("dialog-printppd");
     let (mut app, written, _) = app();
-    let path = ppd_file("level3.ppd", 3);
+    let path = ppd_file(&dir, "level3.ppd", 3);
     set(&mut app, "printer", json!("PostScript File"));
     set(&mut app, "ppd.path", json!(path));
     pump(&mut app);
@@ -190,7 +193,7 @@ fn a_level_3_ppd_leaves_the_level_to_choose_and_an_unreadable_one_is_refused() {
     pump(&mut app);
     assert_eq!((fields(&app)["graphics.postscript"].clone(), fields(&app)["__postscript.level"].clone()), (json!("3"), json!(true)));
     // An unreadable PPD draws, and printing says why it can't.
-    set(&mut app, "ppd.path", json!(std::env::temp_dir().join("vc-dialog-ppd-none.ppd").to_string_lossy()));
+    set(&mut app, "ppd.path", json!(dir.join("missing.ppd").to_string_lossy()));
     for s in ["General", "Graphics", "Summary"] {
         set(&mut app, "section", json!(s));
         pump(&mut app);
@@ -202,8 +205,9 @@ fn a_level_3_ppd_leaves_the_level_to_choose_and_an_unreadable_one_is_refused() {
 
 #[test]
 fn browse_puts_the_picked_ppd_in_the_row() {
+    let dir = vectorcraft_testkit::TempDir::new("dialog-printppd");
     let (mut app, _, picker) = app();
-    let path = ppd_file("browsed.ppd", 3);
+    let path = ppd_file(&dir, "browsed.ppd", 3);
     app.dialogs().unwrap().with(|host| {
         let p = host.get_mut::<HostedPrint>().expect("the Print dialog is open");
         p.requests_mut().request_path(PathRequest::new("ppd.path", PathKind::open_file(&["ppd"])));
@@ -232,10 +236,11 @@ fn the_summary_names_the_level_and_data_format() {
 
 #[test]
 fn ppd_first_confirmation_normalizes_the_held_size_and_level() {
+    let dir = vectorcraft_testkit::TempDir::new("dialog-printppd");
     let (mut app, written, picker) = app();
-    let path = ppd_file("held.ppd", 2);
+    let path = ppd_file(&dir, "held.ppd", 2);
     set(&mut app, "printer", json!("PostScript File"));
-    let old = ppd_file("held-old.ppd", 3);
+    let old = ppd_file(&dir, "held-old.ppd", 3);
     let previous = std::fs::read_to_string(&old).unwrap().replace("A4", "Legal");
     std::fs::write(&old, previous).unwrap();
     set(&mut app, "ppd.path", json!(old));
@@ -252,8 +257,9 @@ fn ppd_first_confirmation_normalizes_the_held_size_and_level() {
 
 #[test]
 fn ppd_cached_metadata_resolves_empty_sizes_and_preserves_valid_choices() {
+    let dir = vectorcraft_testkit::TempDir::new("dialog-printppd");
     let (mut app, _, _) = app();
-    let path = ppd_file("cached.ppd", 3);
+    let path = ppd_file(&dir, "cached.ppd", 3);
     set(&mut app, "ppd.path", json!(path));
     pump(&mut app);
     set(&mut app, "ppd.pageSize", json!("A4"));

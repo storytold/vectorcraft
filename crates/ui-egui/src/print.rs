@@ -770,7 +770,8 @@ mod ppd_watch_tests {
 
     #[test]
     fn ppd_watch_reuses_unchanged_files_and_checks_preserved_metadata() {
-        let path = std::env::temp_dir().join(format!("vc-watch-ppd-{}.ppd", std::process::id()));
+        let dir = vectorcraft_testkit::TempDir::new("vc-watch-ppd");
+        let path = dir.join("fixture.ppd");
         let path = path.to_str().unwrap();
         let mut watch = PpdWatch::default();
         assert!(watch.stamp("").is_none());
