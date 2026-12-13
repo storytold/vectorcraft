@@ -1,7 +1,7 @@
 use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::connector::{Binding, Route};
-use vectorcraft_doc::hit::{HitOptions, ancestor_clips_contain, shaper_hides};
+use vectorcraft_doc::hit::{AncestorClips, HitOptions, shaper_hides};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -65,6 +65,7 @@ fn walk_port_objects(node: &Node, scope: Option<NodeId>, collect: &mut impl FnMu
     match &node.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::SymbolInstance { .. } => return collect(node),
         NodeKind::Compound { .. } if scope != Some(node.id) => return collect(node),
+        NodeKind::Envelope { editing: false, .. } => return,
         _ => {}
     }
     let Some(children) = node.children() else { return };
@@ -97,7 +98,7 @@ impl ConnectorTool {
             .filter_map(|port| {
                 let offset = port.at - at;
                 let distance = offset.x * offset.x + offset.y * offset.y;
-                (distance <= limit && port.binding.is_some_and(|binding| ancestor_clips_contain(cx.doc, binding.object, port.at, hit)))
+                (distance <= limit && port.binding.is_some_and(|binding| AncestorClips::new(cx.doc, binding.object, hit).contains_inclusive(port.at)))
                     .then_some((distance, port))
             })
             .min_by(|(a, _), (b, _)| a.total_cmp(b))
@@ -271,5 +272,56 @@ mod tests {
         *doc.node_mut(clip).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(400.0, 400.0, 430.0, 500.0));
         let ctx = ToolContext { revision: (1, 1), ..cx(&doc, &selection, &paint) };
         assert_eq!(tool.snap(&ctx, at).binding, None, "the clipping mask now hides the center port");
+    }
+    #[test]
+    fn review_clipping_boundary_ports_snap_but_outside_ports_do_not() {
+        let (mut doc, _, _, art) = doc_with_masked_square();
+        *doc.node_mut(art).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(400.0, 400.0, 500.0, 500.0));
+        let selection = Selection::default();
+        let paint = paint();
+        let mut tool = ConnectorTool::default();
+        for at in [Point::new(500.0, 450.0), Point::new(450.0, 500.0), Point::new(450.0, 450.0)] {
+            assert!(tool.snap(&cx(&doc, &selection, &paint), at).binding.is_some(), "{at:?}");
+        }
+        *doc.node_mut(art).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(400.0, 400.0, 540.0, 500.0));
+        let ctx = ToolContext { revision: (2, 2), ..cx(&doc, &selection, &paint) };
+        assert!(tool.snap(&ctx, Point::new(540.0, 450.0)).binding.is_none());
+    }
+
+    #[test]
+    fn review_envelope_ports_follow_content_edit_visibility() {
+        use craft_geom::Affine;
+        use std::sync::Arc;
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, grid_points};
+        let (mut doc, object) = doc_with_live_rect();
+        let rect = doc.node(object).unwrap().clone();
+        doc.remove(object).unwrap();
+        let id = doc.alloc_id();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points: grid_points(Rect::new(300.0, 300.0, 400.0, 400.0), 1, 1), handles: vec![] };
+        doc.insert(
+            Some(doc.layers[0].id),
+            0,
+            Node::new(
+                id,
+                NodeKind::Envelope {
+                    content: vec![Arc::new(rect)],
+                    kind: Box::new(kind),
+                    fidelity: 50.0,
+                    editing: false,
+                    options: EnvelopeOptions::NEW,
+                    frame: Box::new(Affine::IDENTITY),
+                },
+            ),
+        )
+        .unwrap();
+        let selection = Selection::default();
+        let paint = paint();
+        let mut tool = ConnectorTool::default();
+        assert!(tool.snap(&cx(&doc, &selection, &paint), Point::new(150.0, 150.0)).binding.is_none());
+        if let NodeKind::Envelope { editing, .. } = &mut doc.node_mut(id).unwrap().kind {
+            *editing = true;
+        }
+        let ctx = ToolContext { revision: (1, 1), ..cx(&doc, &selection, &paint) };
+        assert!(tool.snap(&ctx, Point::new(150.0, 150.0)).binding.is_some());
     }
 }

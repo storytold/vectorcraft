@@ -752,8 +752,7 @@ fn trim_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The Circle tool's Control bar: From Center (the first point is the circle's center and the
-/// outline passes through the second), set through `tool.setOption`.
+/// Connector routing and arrowhead options, set through `tool.setOption`.
 fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let opts = app.session.tool_options();
     let choices = [("straight", tl!("Straight")), ("curved", tl!("Curved")), ("elbow", tl!("Elbow"))];
@@ -768,6 +767,8 @@ fn connector_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The Circle tool's Control bar: From Center (the first point is the circle's center and the
+/// outline passes through the second), set through `tool.setOption`.
 fn circle_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let on = app.session.tool_options()["fromCenter"].as_bool().unwrap_or(false);
     let picked = Checkbox::new(Bind::given(on)).label(tl!("From Center")).id_salt("fromCenter").show(ui).value().copied();

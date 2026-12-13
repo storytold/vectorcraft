@@ -260,13 +260,21 @@ impl PlacementOrder {
         shapers: Vec<(NodeId, NodeId)>,
         dimensions: &[(NodeId, &DimensionSource)],
     ) -> Option<Self> {
-        if groups.is_empty() && shapers.is_empty() && dimensions.is_empty() {
+        let compound_target = routes.iter().any(|(_, route)| {
+            route.connector.is_some_and(|spec| {
+                [spec.start, spec.end]
+                    .into_iter()
+                    .flatten()
+                    .any(|binding| doc.node(binding.object).is_some_and(|node| matches!(node.kind, vectorcraft_doc::NodeKind::Compound { .. })))
+            })
+        });
+        if groups.is_empty() && shapers.is_empty() && dimensions.is_empty() && !compound_target {
             return None;
         }
         let route_by_id: HashMap<_, _> =
             routes.iter().enumerate().filter(|(_, (_, route))| route.connector.is_some()).map(|(i, (_, route))| (route.id, i)).collect();
         let groups: Vec<_> = groups.into_iter().filter_map(|(group, path)| Some((group, *route_by_id.get(&path)?))).collect();
-        if groups.is_empty() && shapers.is_empty() && dimensions.is_empty() {
+        if groups.is_empty() && shapers.is_empty() && dimensions.is_empty() && !compound_target {
             return None;
         }
         let placement_by_id: HashMap<_, _> =
@@ -305,6 +313,17 @@ impl PlacementOrder {
                     }
                 }
             }
+            for binding in [spec.start, spec.end].into_iter().flatten() {
+                if let Some(target) = doc.node(binding.object)
+                    && matches!(target.kind, vectorcraft_doc::NodeKind::Compound { .. })
+                {
+                    target.walk(&mut |child| {
+                        if let Some(&dependency) = route_by_id.get(&child.id) {
+                            dependencies[i].push(dependency);
+                        }
+                    });
+                }
+            }
             dependencies[i].sort_unstable();
             dependencies[i].dedup();
         }
@@ -337,7 +356,10 @@ impl PlacementOrder {
         }
         let (steps, cyclic) = dependency_order(&dependencies);
         // The session handles acyclic Shapers and Dimensions. Their routes can use the batched pass.
-        if groups.is_empty() && !cyclic[..routes.len()].contains(&true) {
+        if groups.is_empty()
+            && !cyclic[..routes.len()].contains(&true)
+            && dependencies[..routes.len()].iter().all(|after| after.iter().all(|&id| id >= routes.len()))
+        {
             return None;
         }
         let waiting_for_dependency = dependencies[..routes.len()].iter().map(|after| !after.is_empty()).collect();
@@ -1034,5 +1056,159 @@ mod tests {
         check_fill_and_measurement(&mut session, 205.0);
         session.execute("edit.redo", &json!({})).unwrap();
         check_fill_and_measurement(&mut session, 215.0);
+    }
+    #[test]
+    fn review_compound_port_waits_for_connector_children() {
+        let mut session = Session::new();
+        let (left, _) = two_boxes(&mut session);
+        let wire = session.execute("connector.create", &json!({"start": [200, 180], "end": {"object": left, "port": "right"}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let compound = session
+            .edit("Compound fixture", |doc, _| {
+                let child = doc.remove(NodeId(wire))?;
+                let id = doc.alloc_id();
+                doc.insert(
+                    Some(doc.layers[0].id),
+                    0,
+                    Node::new(id, vectorcraft_doc::NodeKind::Compound { children: vec![child], rule: craft_geom::FillRule::NonZero }),
+                )?;
+                Ok(id)
+            })
+            .unwrap();
+        let binding = Binding { object: compound, port: Port::Left };
+        let outer = session.execute("connector.create", &json!({"start": [400, 300], "end": binding})).unwrap()["id"].clone();
+        session.execute("object.move", &json!({"ids": [left], "dx": -50, "dy": 0})).unwrap();
+        let doc = &session.doc().unwrap().doc;
+        let port = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
+        assert_eq!(session.execute("connector.get", &json!({"id": outer})).unwrap()["points"][1], json!([port.x, port.y]));
+    }
+
+    fn editing_symbol() -> Session {
+        let mut s = Session::new();
+        let (left, _) = two_boxes(&mut s);
+        s.execute("symbol.new", &json!({"name": "Test", "ids": [left]})).unwrap();
+        s.execute("symbol.edit", &json!({"name": "Test"})).unwrap();
+        s
+    }
+
+    #[test]
+    fn review_symbol_reentry_remaps_internal_connector_bindings() {
+        let mut s = editing_symbol();
+        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
+        let wire =
+            s.execute("connector.create", &json!({"start": [300, 280], "end": {"object": target, "port": "right"}})).unwrap()["id"].as_u64().unwrap();
+        let external = s.doc().unwrap().doc.layers[0]
+            .children()
+            .unwrap()
+            .iter()
+            .find(|node| matches!(node.kind, vectorcraft_doc::NodeKind::Path { .. }))
+            .unwrap()
+            .id;
+        s.edit("External binding fixture", |doc, _| {
+            doc.node_mut(NodeId(wire)).unwrap().extras_mut().connector.as_mut().unwrap().start =
+                Some(Binding { object: external, port: Port::Right });
+            Ok(())
+        })
+        .unwrap();
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+        // A file reopened with connectors only in stored symbol art has no live routes yet.
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).connectors = false;
+        s.execute("symbol.edit", &json!({"name": "Test"})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let layer = doc.symbol_edit.as_ref().unwrap().layer;
+        let mut found = None;
+        doc.node(layer).unwrap().walk(&mut |n| {
+            if let Some(c) = n.extras().connector {
+                assert!(c.start.is_none(), "targets outside the copied artwork are detached");
+                found = Some((n.id, c.end.unwrap()));
+            }
+        });
+        let (wire, binding) = found.expect("reentry keeps the connector");
+        let old = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
+        s.execute("object.move", &json!({"ids": [binding.object], "dx": 25, "dy": 0})).unwrap();
+        assert_eq!(s.execute("connector.get", &json!({"id": wire})).unwrap()["points"][1], json!([old.x + 25.0, old.y]));
+    }
+
+    #[test]
+    fn review_symbol_stores_final_dimension_connector_route() {
+        let mut s = editing_symbol();
+        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
+        let dimension = s
+            .execute(
+                "dimension.create",
+                &json!({"source": {"kind": "extent", "node": target}, "orientation": "horizontal", "options": {"units": "pt"}}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let line = horizontal_dimension_line(&s.doc().unwrap().doc, NodeId(dimension));
+        let wire =
+            s.execute("connector.create", &json!({"start": [140, 800], "end": {"object": line, "port": "center"}, "route": "curved"})).unwrap()["id"]
+                .as_u64()
+                .unwrap();
+        // Keep an outside instance and its connector off the symbol editing layer.
+        let (outer, outside_binding) = s
+            .edit("Outside symbol connector fixture", |doc, _| {
+                let layer = doc.layers[0].id;
+                let instance = doc.alloc_id();
+                doc.insert(
+                    Some(layer),
+                    usize::MAX,
+                    Node::new(
+                        instance,
+                        vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Test".into(), xf: craft_geom::Affine::translate((300.0, 100.0)) },
+                    ),
+                )?;
+                let binding = Binding { object: instance, port: Port::Left };
+                let (end, direction) = binding.resolve(doc, &doc.symbol_boxes()).unwrap();
+                let outer = doc.alloc_id();
+                let mut node =
+                    Node::path(outer, Route::Straight.path(Point::new(450.0, 80.0), end, Vec2::ZERO, direction), Appearance::default_art());
+                node.extras_mut().connector = Some(Connector { route: Route::Straight, start: None, end: Some(binding) });
+                doc.insert(Some(layer), usize::MAX, node)?;
+                Ok((outer, binding))
+            })
+            .unwrap();
+        s.execute("object.move", &json!({"ids": [target], "dx": 25, "dy": 0})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let live = doc.node(NodeId(wire)).unwrap().path_data().unwrap();
+        let mut stored = None;
+        doc.symbols.iter().find(|s| s.name == "Test").unwrap().art.walk(&mut |n| {
+            if n.id == NodeId(wire) {
+                stored = Some(n.path_data().unwrap().clone());
+            }
+        });
+        let expected = live.transformed(doc.symbol_edit.as_ref().unwrap().xf.inverse());
+        assert_eq!(stored.as_ref(), Some(&expected));
+        let port = outside_binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
+        assert_eq!(s.execute("connector.get", &json!({"id": outer})).unwrap()["points"][1], json!([port.x, port.y]));
+    }
+
+    #[test]
+    fn compound_connector_cycle_keeps_geometry_and_links_stable() {
+        let mut session = Session::new();
+        two_boxes(&mut session);
+        let wire = session.execute("connector.create", &json!({"start": [200, 180], "end": [300, 180]})).unwrap()["id"].as_u64().unwrap();
+        let original_points = session.execute("connector.get", &json!({"id": wire})).unwrap()["points"].clone();
+        session
+            .edit("Compound cycle fixture", |doc, _| {
+                let mut child = doc.remove(NodeId(wire))?;
+                let compound = doc.alloc_id();
+                Arc::make_mut(&mut child).extras_mut().connector.as_mut().unwrap().end = Some(Binding { object: compound, port: Port::Left });
+                doc.insert(
+                    Some(doc.layers[0].id),
+                    0,
+                    Node::new(compound, vectorcraft_doc::NodeKind::Compound { children: vec![child], rule: craft_geom::FillRule::NonZero }),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let before = session.execute("connector.get", &json!({"id": wire})).unwrap();
+        assert_eq!(before["points"], original_points, "a cycle retains its explicit endpoints");
+        for _ in 0..2 {
+            session.execute("shape.rectangle", &json!({"x": 400, "y": 300, "width": 10, "height": 10})).unwrap();
+            assert_eq!(session.execute("connector.get", &json!({"id": wire})).unwrap(), before);
+        }
     }
 }

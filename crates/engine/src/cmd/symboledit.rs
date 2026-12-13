@@ -180,10 +180,34 @@ fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance
     };
     let layer = d.add_layer(Some(name));
     let mut ids = Vec::with_capacity(parts.len());
-    for part in &parts {
-        let mut copy = d.reid(part);
+    let copies: Vec<_> = parts.iter().map(|part| d.reid(part)).collect();
+    let mut renamed = std::collections::HashMap::new();
+    let mut connectors = Vec::new();
+    let mut pairs: Vec<_> = parts.iter().zip(&copies).map(|(a, b)| (&**a, b)).collect();
+    while let Some((source, copy)) = pairs.pop() {
+        renamed.insert(source.id, copy.id);
+        if let Some(connector) = source.extras().connector {
+            connectors.push((copy.id, connector));
+        }
+        if let (Some(a), Some(b)) = (source.children(), copy.children()) {
+            pairs.extend(a.iter().zip(b).map(|(a, b)| (&**a, &**b)));
+        }
+    }
+    for mut copy in copies {
         copy.transform(xf, false);
         ids.push(d.insert(Some(layer), usize::MAX, copy)?);
+    }
+    d.connectors |= !connectors.is_empty();
+    for (id, mut connector) in connectors {
+        for binding in [&mut connector.start, &mut connector.end] {
+            *binding = binding.and_then(|mut b| {
+                b.object = *renamed.get(&b.object)?;
+                Some(b)
+            });
+        }
+        if let Some(node) = d.node_mut(id) {
+            node.extras_mut().connector = Some(connector);
+        }
     }
     // Copied type whose layout caches `reid` dropped has them again.
     super::typecmd::refresh_bounds_of(d, &ids);

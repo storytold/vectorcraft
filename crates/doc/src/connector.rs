@@ -63,7 +63,20 @@ struct PortFrame {
 
 impl PortFrame {
     fn new(doc: &Document, node: &Node, symbols: &SymbolBoxes) -> Option<Self> {
-        if node.extras().connector.is_some() || node.is_ruler_guide() {
+        if node.extras().connector.is_some()
+            || node.is_ruler_guide()
+            || matches!(node.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. })
+        {
+            return None;
+        }
+        // Compound and imported masks may have no path-level clipping flag.
+        if doc.ancestry(node.id).is_some_and(|chain| {
+            chain.windows(2).any(|pair| {
+                doc.node(pair[0]).is_some_and(|parent| {
+                    parent.clips() && parent.children().and_then(|children| children.first()).is_some_and(|mask| mask.id == pair[1])
+                })
+            })
+        }) {
             return None;
         }
         let live = node.live_shape();
@@ -84,8 +97,13 @@ impl PortFrame {
             }
             (NodeKind::SymbolInstance { symbol, xf }, _) => (symbols.art(symbol)?.geometric, *xf),
             (NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }, _) => {
-                let oriented = doc.oriented_bounds_with(&[node.id], false, symbols)?;
-                (oriented.rect, oriented.to_doc())
+                let xf = node.extras().port_frame.unwrap_or_else(|| crate::orient::OrientedBox { angle: node.bbox_angle, rect: Rect::ZERO }.to_doc());
+                let inverse = xf.inverse();
+                if !inverse.as_coeffs().into_iter().all(f64::is_finite) {
+                    return None;
+                }
+                let bounds = if xf == Affine::IDENTITY { node.geometric_bounds_with(symbols)? } else { node.bounds_in(symbols, inverse, false)? };
+                (bounds, xf)
             }
             _ => return None,
         };
@@ -124,7 +142,7 @@ impl Route {
             Self::Straight => path.line_to(b),
             Self::Curved => {
                 let extent = a.distance(b) / 3.0;
-                let side = if b.x >= a.x { Vec2::new(1.0, 0.0) } else { Vec2::new(-1.0, 0.0) };
+                let side = if b.x > a.x || (b.x == a.x && b.y >= a.y) { Vec2::new(1.0, 0.0) } else { Vec2::new(-1.0, 0.0) };
                 let a_dir = if a_dir == Vec2::ZERO { side } else { a_dir };
                 let b_dir = if b_dir == Vec2::ZERO { -side } else { b_dir };
                 path.curve_to(a + a_dir * extent, b + b_dir * extent, b);
@@ -216,6 +234,118 @@ mod tests {
             let (point, direction) = Binding { object, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).unwrap();
             assert!(point.distance(turn * Point::new(160.0, 80.0)) < 1e-9, "the side port turns around the object's center: {point:?}");
             assert!((direction - Vec2::new(0.6_f64.cos(), 0.6_f64.sin())).hypot() < 1e-9, "the direction follows the local right side");
+            doc.node_mut(object).unwrap().extras_mut().port_frame = None;
+            let legacy = Binding { object, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).unwrap();
+            assert!(legacy.0.distance(point) < 1e-9, "older files retain their rotated box frame");
+            assert!((legacy.1 - direction).hypot() < 1e-9);
+        }
+    }
+    #[test]
+    fn review_ports_reject_live_guides_and_clipping_paths() {
+        for live in [false, true] {
+            for flag in [0, 1, 2] {
+                let mut doc = Document::new(300.0, 300.0);
+                let id = insert_live(
+                    &mut doc,
+                    LiveShape::Rectangle {
+                        w: 40.0,
+                        h: 20.0,
+                        xf: Affine::IDENTITY,
+                        radii: [0.0; 4],
+                        kinds: Default::default(),
+                        radii_relative: false,
+                    },
+                );
+                if let NodeKind::Path { live: shape, guide, clipping, .. } = &mut doc.node_mut(id).unwrap().kind {
+                    if !live {
+                        *shape = None;
+                    }
+                    *guide = flag == 1;
+                    *clipping = flag == 2;
+                }
+                assert_eq!(Binding { object: id, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).is_some(), flag == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn review_plain_ports_preserve_reflected_local_sides_and_roundtrip() {
+        for compound in [false, true] {
+            for scale in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0), (2.0, 0.5)] {
+                let mut doc = Document::new(500.0, 500.0);
+                let path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(80.0, 60.0, 120.0, 100.0)), Appearance::default_art());
+                let mut node = if compound {
+                    Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![std::sync::Arc::new(path)], rule: craft_geom::FillRule::NonZero })
+                } else {
+                    path
+                };
+                let xf = Affine::translate((220.0, 180.0))
+                    * Affine::rotate(0.4)
+                    * Affine::new([scale.0, 0.0, 0.3, scale.1, 0.0, 0.0])
+                    * Affine::translate((-100.0, -80.0));
+                node.transform(xf, false);
+                let id = doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+                let saved = serde_json::to_value(&doc).unwrap();
+                let doc: Document = serde_json::from_value(saved).unwrap();
+                for (port, point) in [(Port::Right, Point::new(120.0, 80.0)), (Port::Top, Point::new(100.0, 60.0))] {
+                    let (actual, direction) = Binding { object: id, port }.resolve(&doc, &doc.symbol_boxes()).unwrap();
+                    assert!(actual.distance(xf * point) < 1e-8, "{compound} {scale:?} {port:?}: {actual:?}");
+                    let expected = xf * (point + port.direction()) - xf * point;
+                    assert!((direction - expected / expected.hypot()).hypot() < 1e-8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review_curved_route_reverses_control_points_for_vertical_ends() {
+        for b in [Point::new(10.0, 90.0), Point::new(40.0, 90.0), Point::new(-40.0, 90.0)] {
+            let a = Point::new(10.0, 10.0);
+            let forward = Route::Curved.path(a, b, Vec2::ZERO, Vec2::ZERO);
+            let reverse = Route::Curved.path(b, a, Vec2::ZERO, Vec2::ZERO);
+            let f = &forward.subpaths[0].anchors;
+            let r = &reverse.subpaths[0].anchors;
+            assert_eq!(f[0].h_out, r[1].h_in);
+            assert_eq!(f[1].h_in, r[0].h_out);
+        }
+    }
+
+    #[test]
+    fn collapsed_plain_port_frame_is_rejected_without_nonfinite_coordinates() {
+        let mut doc = Document::new(300.0, 300.0);
+        let mut node = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(40.0, 60.0, 160.0, 100.0)), Appearance::default_art());
+        node.transform(Affine::scale_non_uniform(-1.0, 1.0), false);
+        node.transform(Affine::scale_non_uniform(0.0, 1.0), false);
+        let id = doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        assert!(Binding { object: id, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).is_none());
+    }
+
+    #[test]
+    fn clipping_container_masks_have_no_ports_even_without_path_flags() {
+        use std::sync::Arc;
+        for compound in [false, true] {
+            let mut doc = Document::new(300.0, 300.0);
+            let path = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(40.0, 60.0, 160.0, 100.0)), Appearance::default_art());
+            let member_id = path.id;
+            let mask = if compound {
+                Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![Arc::new(path)], rule: craft_geom::FillRule::NonZero })
+            } else {
+                path
+            };
+            let mask_id = mask.id;
+            let art = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(40.0, 60.0, 160.0, 100.0)), Appearance::default_art());
+            let art_id = art.id;
+            let group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+            let group_id = doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+            let binding = Binding { object: mask_id, port: Port::Right };
+            assert!(binding.resolve(&doc, &doc.symbol_boxes()).is_some());
+            doc.node_mut(group_id).unwrap().set_clips(true);
+            assert!(binding.resolve(&doc, &doc.symbol_boxes()).is_none());
+            assert!(
+                Binding { object: member_id, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).is_none(),
+                "mask members are excluded in isolation too"
+            );
+            assert!(Binding { object: art_id, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).is_some());
         }
     }
 }

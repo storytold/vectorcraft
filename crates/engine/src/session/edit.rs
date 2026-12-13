@@ -240,8 +240,17 @@ impl Session {
                     }
                     // Symbol editing: the symbol follows its art on the editing layer, before
                     // inline graphics follow their symbols.
-                    let mut symbol_synced =
-                        if st.doc.symbol_edit.is_some() { cmd::symboledit::sync(&before, Arc::make_mut(&mut st.doc)) } else { Ok(()) };
+                    let mut symbol_synced = if st.doc.symbol_edit.is_some() {
+                        // Store internal routes before instance bounds and inline graphics follow the symbol.
+                        let refreshed = if (shaper_changed || dim_changed) && bound_art_changed(&st.doc, &bound_art) {
+                            refresh_connectors_after_art(&mut st.doc, &mut st.selection)
+                        } else {
+                            Ok(())
+                        };
+                        refreshed.and_then(|()| cmd::symboledit::sync(&before, Arc::make_mut(&mut st.doc)))
+                    } else {
+                        Ok(())
+                    };
                     // Inline graphics in text follow their symbols.
                     let measured = cmd::inline::refresh(st.inline_resolved.as_ref(), &before, Arc::make_mut(&mut st.doc));
                     let mut resolved = measured.map(|m| (st.doc.clone(), m));
@@ -289,7 +298,11 @@ impl Session {
                     let synced_art = symbol_synced.and_then(|()| {
                         // Final symbol art, Shaper fills and Dimension lines can move ports.
                         if st.doc.symbol_edit.is_some() || ((shaper_changed || dim_changed) && bound_art_changed(&st.doc, &bound_art)) {
+                            let before_route = st.doc.clone();
                             refresh_connectors_after_art(&mut st.doc, &mut st.selection)?;
+                            if st.doc.symbol_edit.is_some() {
+                                cmd::symboledit::sync(&before_route, Arc::make_mut(&mut st.doc))?;
+                            }
                         }
                         Ok(())
                     });
