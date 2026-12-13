@@ -83,6 +83,81 @@ fn may_hold_outline(colors: &[Option<[u8; 3]>], field: &[f32], (w, h): (usize, u
     !(corners.iter().all(|&n| field[n] > 0.0) && near.all(|n| colors[n] == Some(c)))
 }
 
+/// Colors whose overlapping cut may be positive here. If the cut is positive, the difference
+/// between this dot's distance and the nearest dot's distance is less than twice OVERLAP,
+/// since the distance between the two dots is at most the sum of their distances to this node.
+struct ColorCandidates {
+    /// Node ranges in one shared color buffer, including the end of the last node.
+    starts: Vec<usize>,
+    colors: Vec<[u8; 3]>,
+}
+
+impl ColorCandidates {
+    fn new(nodes: usize) -> Self {
+        let mut starts = Vec::with_capacity(nodes + 1);
+        starts.push(0);
+        Self { starts, colors: Vec::new() }
+    }
+
+    /// Append one node without allocating scratch storage or a separate color vector.
+    fn push(&mut self, dots: impl IntoIterator<Item = ([u8; 3], f64)>, nearest: f64) {
+        let start = self.colors.len();
+        let farthest = nearest.sqrt() + 2.0 * OVERLAP;
+        for (color, distance) in dots {
+            if distance.sqrt() <= farthest && !self.colors[start..].contains(&color) {
+                self.colors.push(color);
+            }
+        }
+        self.starts.push(self.colors.len());
+    }
+
+    fn at(&self, n: usize) -> &[[u8; 3]] {
+        &self.colors[self.starts[n]..self.starts[n + 1]]
+    }
+}
+
+/// A piece is single-colored only if no overlapping cut of another color reaches its ink.
+fn piece_colors(pieces: &[u32], candidates: &ColorCandidates) -> BTreeMap<u32, Option<[u8; 3]>> {
+    let mut colors: BTreeMap<u32, Option<[u8; 3]>> = BTreeMap::new();
+    for (n, &piece) in pieces.iter().enumerate().filter(|p| *p.1 != 0) {
+        for &c in candidates.at(n) {
+            colors.entry(piece).and_modify(|one| *one = one.filter(|one| *one == c)).or_insert(Some(c));
+        }
+    }
+    colors
+}
+
+/// Every positive corner of a cut contributes all its adjacent squares, even when the
+/// nearest-dot labels around it never name that color.
+fn color_outline_squares(
+    colors: &[Option<[u8; 3]>],
+    candidates: &ColorCandidates,
+    field: &[f32],
+    (w, h): (usize, usize),
+    mixed: impl Fn(usize) -> bool,
+) -> BTreeMap<[u8; 3], Vec<(usize, usize)>> {
+    let mut squares: BTreeMap<[u8; 3], Vec<(usize, usize)>> = BTreeMap::new();
+    let mut seen: Vec<[u8; 3]> = vec![];
+    for j in 0..h - 1 {
+        for i in 0..w - 1 {
+            if ![j * w + i, j * w + i + 1, (j + 1) * w + i, (j + 1) * w + i + 1].iter().any(|&n| mixed(n)) {
+                continue;
+            }
+            seen.clear();
+            let corners = [j * w + i, j * w + i + 1, (j + 1) * w + i, (j + 1) * w + i + 1];
+            for c in corners.iter().filter(|&&n| field[n] > 0.0).flat_map(|&n| candidates.at(n).iter().copied()) {
+                if !seen.contains(&c) {
+                    seen.push(c);
+                    if may_hold_outline(colors, field, (w, h), (i, j), c) {
+                        squares.entry(c).or_default().push((i, j));
+                    }
+                }
+            }
+        }
+    }
+    squares
+}
+
 /// The ink of one screen.
 pub(super) struct Ink {
     /// Each piece of ink with its holes and, with the colors asked for, its color as
@@ -559,6 +634,22 @@ pub(super) struct Screen<'a> {
     pub colors: bool,
 }
 
+/// The whole cells enumerated for the art, including the padding used by the field.
+fn cell_bounds(bounds: Rect, cell: f64) -> (i64, i64, i64, i64) {
+    let whole = |v: f64| v.clamp(-1e15, 1e15) as i64;
+    let from = |v: f64| whole((v / cell - 0.9).floor());
+    let to = |v: f64| whole((v / cell + 0.9).ceil());
+    let (x0, y0) = (from(bounds.x0), from(bounds.y0));
+    let count = |lo: i64, hi: i64| (hi - lo).max(1);
+    (x0, y0, count(x0, to(bounds.x1)), count(y0, to(bounds.y1)))
+}
+
+/// The cells scattered for the art, including the surrounding dots read by the field.
+pub(super) fn cell_count(bounds: Rect, cell: f64) -> f64 {
+    let (_, _, nx, ny) = cell_bounds(bounds, cell);
+    (nx as f64 + 2.0 * AROUND as f64) * (ny as f64 + 2.0 * AROUND as f64)
+}
+
 impl Screen<'_> {
     /// The ink of the art `samples` show over `bounds`.
     pub fn ink(&self, samples: &Samples, bounds: Rect) -> Ink {
@@ -566,12 +657,9 @@ impl Screen<'_> {
         // Whole cells, so the nodes have the same places whatever the bounds. Nothing reaches two
         // cells past the bounds ([`super::reach`]).
         // (The limit is past [`FARTHEST`], for bounds nothing was planned for.)
-        let whole = |v: f64| v.clamp(-1e15, 1e15) as i64;
-        let from = |v: f64| whole((v / cell - 0.9).floor());
-        let to = |v: f64| whole((v / cell + 0.9).ceil());
-        let (x0, y0) = (from(bounds.x0), from(bounds.y0));
-        let count = |lo: i64, hi: i64| usize::try_from(hi - lo).unwrap_or(0).max(1);
-        let (nx, ny) = (count(x0, to(bounds.x1)), count(y0, to(bounds.y1)));
+        let (x0, y0, nx, ny) = cell_bounds(bounds, cell);
+        let count = |n: i64| usize::try_from(n).unwrap_or(0).max(1);
+        let (nx, ny) = (count(nx), count(ny));
         let around = AROUND as i64;
         let dots = scatter(self.seed, self.channel, (x0 - around, y0 - around), (nx + 2 * AROUND, ny + 2 * AROUND));
         let tones = Tones::new(samples, cell, self.channel, (x0, y0), (nx, ny), self.outline);
@@ -989,18 +1077,21 @@ impl InkMap<'_> {
             self.dots.around(p.0, p.1, 2).filter(|&n| !self.dots.dots[n].bridge && of(n)).map(|n| (away(n, p), n)).min_by(|a, b| a.0.total_cmp(&b.0))
         };
         // The color of the nearest dot by node, for the nodes in or next to ink.
-        let colors: Vec<Option<[u8; 3]>> = (0..w * h)
-            .map(|n| {
-                let by_ink = next_to(n, (w, h)).any(|k| field[k] > 0.0);
-                by_ink.then(|| nearest(place(n % w, n / w), &|_| true)).flatten().map(|(_, dot)| color[dot])
-            })
-            .collect();
-        // The pieces of one color, and the colors of the others.
-        let mut of_piece: BTreeMap<u32, Option<[u8; 3]>> = BTreeMap::new();
-        for (n, &piece) in pieces.iter().enumerate().filter(|p| *p.1 != 0) {
-            let Some(c) = colors[n] else { continue };
-            of_piece.entry(piece).and_modify(|one| *one = one.filter(|one| *one == c)).or_insert(Some(c));
+        let mut colors = Vec::with_capacity(w * h);
+        let mut candidates = ColorCandidates::new(w * h);
+        for n in 0..w * h {
+            let p = place(n % w, n / w);
+            let closest = next_to(n, (w, h)).any(|k| field[k] > 0.0).then(|| nearest(p, &|_| true)).flatten();
+            if let Some((distance, dot)) = closest {
+                colors.push(Some(color[dot]));
+                let dots = self.dots.around(p.0, p.1, 2).filter(|&k| !self.dots.dots[k].bridge).map(|k| (color[k], away(k, p)));
+                candidates.push(dots, distance);
+            } else {
+                colors.push(None);
+                candidates.push(std::iter::empty(), 0.0);
+            }
         }
+        let of_piece = piece_colors(&pieces, &candidates);
         let mut shapes: BTreeMap<([u8; 3], u32), BezPath> = BTreeMap::new();
         let mut count = 0;
         let mut add = |color: [u8; 3], o: vectorcraft_trace::LevelOutline| {
@@ -1017,27 +1108,7 @@ impl InkMap<'_> {
                 add(*color, o);
             }
         }
-        // The squares each color of the other pieces may have an outline in: those with the color
-        // at a corner or one node away.
-        let mut squares: BTreeMap<[u8; 3], Vec<(usize, usize)>> = BTreeMap::new();
-        for j in 0..h - 1 {
-            for i in 0..w - 1 {
-                let mixed = |n: &usize| matches!(of_piece.get(&pieces[*n]), Some(None));
-                if ![j * w + i, j * w + i + 1, (j + 1) * w + i, (j + 1) * w + i + 1].iter().any(mixed) {
-                    continue;
-                }
-                let mut seen: Vec<[u8; 3]> = vec![];
-                let near = (j.saturating_sub(1)..(j + 3).min(h)).flat_map(|j| (i.saturating_sub(1)..(i + 3).min(w)).map(move |i| j * w + i));
-                for c in near.filter_map(|n| colors[n]) {
-                    if !seen.contains(&c) {
-                        seen.push(c);
-                        if may_hold_outline(&colors, field, (w, h), (i, j), c) {
-                            squares.entry(c).or_default().push((i, j));
-                        }
-                    }
-                }
-            }
-        }
+        let squares = color_outline_squares(&colors, &candidates, field, (w, h), |n| matches!(of_piece.get(&pieces[n]), Some(None)));
         for (c, squares) in squares {
             // How far node `i`, `j` is inside the area nearer to a dot of this color than to
             // another, in cells, and [`OVERLAP`].
@@ -1530,6 +1601,91 @@ mod tests {
         let far = Rect::new(1e13, 0.0, 1e13 + 40.0, 40.0);
         assert!(screen(50.0, 0).plan(far).is_none());
         assert!(Halftone { screening: Screening::Am, ..screen(50.0, 0) }.plan(far).is_some());
+    }
+
+    #[test]
+    fn color_candidate_storage_stays_compact_for_dark_art() {
+        let nodes = 4096;
+        for dots in [vec![], vec![([2, 3, 4], 0.0)], vec![([2, 3, 4], 0.0), ([4, 3, 2], 0.001), ([2, 3, 4], 0.0)]] {
+            let mut candidates = ColorCandidates::new(nodes);
+            for _ in 0..nodes {
+                candidates.push(dots.iter().copied(), 0.0);
+            }
+            for n in 0..nodes {
+                assert_eq!(candidates.at(n).len(), dots.len().min(2));
+            }
+            let bytes = candidates.starts.capacity() * std::mem::size_of::<usize>() + candidates.colors.capacity() * std::mem::size_of::<[u8; 3]>();
+            assert!(bytes < nodes * std::mem::size_of::<Vec<[u8; 3]>>(), "{bytes} bytes for {nodes} nodes");
+        }
+    }
+
+    #[test]
+    fn an_overlapping_color_without_nearest_labels_keeps_its_closed_outline() {
+        use craft_geom::kurbo::Shape;
+        let red = [204, 0, 0];
+        let blue = [0, 34, 255];
+        let other = [(-0.08, 0.0), (0.08, 0.0), (0.0, -0.08), (0.0, 0.08)];
+        let at = |i: usize| (i as f64 - 1.5) / NODES as f64;
+        let distances = |i: usize, j: usize| {
+            let (x, y) = (at(i), at(j));
+            let mut dots = vec![(red, x * x + y * y)];
+            dots.extend(other.map(|(a, b)| (blue, (x - a).powi(2) + (y - b).powi(2))));
+            dots
+        };
+        let mut candidates = ColorCandidates::new(16);
+        for n in 0..16 {
+            let dots = distances(n % 4, n / 4);
+            let nearest = dots.iter().min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
+            assert_eq!(nearest.0, blue, "no node has a red nearest-dot label");
+            candidates.push(dots.iter().copied(), nearest.1);
+        }
+        let field = [1.0; 16];
+        let pieces = [1; 16];
+        let of_piece = piece_colors(&pieces, &candidates);
+        assert_eq!(of_piece.get(&1), Some(&None), "the second color prevents the single-color shortcut");
+        let mut one = ColorCandidates::new(1);
+        one.push([(blue, 0.0)], 0.0);
+        assert_eq!(piece_colors(&[1], &one).get(&1), Some(&Some(blue)));
+        assert!(piece_colors(&[0], &one).is_empty());
+        let by_color = color_outline_squares(&[Some(blue); 16], &candidates, &field, (4, 4), |n| of_piece.get(&pieces[n]) == Some(&None));
+        let squares = by_color.get(&red).cloned().unwrap_or_default();
+        let cut = |i: usize, j: usize| {
+            let dots = distances(i, j);
+            let nearest_other = dots.iter().skip(1).map(|d| d.1).min_by(f64::total_cmp).unwrap();
+            ((nearest_other - dots[0].1) / (2.0 * 0.08) + OVERLAP) as f32
+        };
+        let level = Level::new(&field, 4, 4).unwrap();
+        let selected = level.outlines_cut(&squares, &cut, 0.01);
+        let all: Vec<_> = (0..9).map(|n| (n % 3, n / 3)).collect();
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].path.area().abs() > 0.0);
+        assert_eq!(selected, level.outlines_cut(&all, &cut, 0.01));
+        let mut separated = ColorCandidates::new(2);
+        separated.push([(red, 0.0), (blue, 1.0)], 0.0);
+        separated.push([], 0.0);
+        assert_eq!(separated.at(0), &[red]);
+        assert!(separated.at(1).is_empty());
+        assert!(color_outline_squares(&[Some(blue); 16], &candidates, &field, (4, 4), |_| false).is_empty());
+        assert!(color_outline_squares(&[Some(blue); 16], &candidates, &[-1.0; 16], (4, 4), |_| true).is_empty());
+    }
+
+    #[test]
+    fn scattered_plan_counts_padded_cells_on_long_thin_art() {
+        let h = Halftone { frequency: 35.0, ..screen(50.0, 0) };
+        for b in [Rect::new(0.0, 0.0, 1.0, 1000.0), Rect::new(-1000.0, -1.0, 0.0, 0.0)] {
+            assert!(h.plan(b).is_some(), "{b:?}");
+            assert!(Halftone { screening: Screening::Am, ..h.clone() }.plan(b).is_none());
+        }
+        let unit = Halftone { frequency: 72.0, ..h.clone() };
+        assert!(unit.plan(Rect::new(0.0, 0.0, 300.0, 300.0)).is_some());
+        assert!(
+            unit.plan(Rect::new(0.0, 0.0, 2.0 * f64::from(u32::MAX), 1.0)).is_none(),
+            "counts wider than usize on 32-bit targets still exceed the limit"
+        );
+        assert!(unit.plan(Rect::new(0.0, 0.0, 310.0, 310.0)).is_none(), "padding counts toward the limit");
+        assert!(h.plan(Rect::new(0.0, 0.0, 1000.0, 1000.0)).is_none());
+        assert!(h.plan(Rect::new(0.0, 0.0, 0.0, 1000.0)).is_none());
+        assert!(h.plan(Rect::new(0.0, 0.0, f64::INFINITY, 1000.0)).is_none());
     }
 
     #[test]

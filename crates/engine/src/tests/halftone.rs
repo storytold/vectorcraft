@@ -234,7 +234,9 @@ fn halftone_takes_scattered_screening_and_refuses_bad_values() {
         assert!(s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": bad})).is_err(), "{bad}");
         assert_eq!(s.doc().unwrap().doc, before, "{bad} changed the document");
         s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"screening": "scattered"}})).unwrap();
+        let applied = s.doc().unwrap().doc.clone();
         assert!(s.execute("effect.setParams", &json!({"index": 0, "params": bad})).is_err(), "{bad}");
+        assert_eq!(s.doc().unwrap().doc, applied, "{bad} changed the effect");
         assert_eq!(node(&s, id).appearance.effects[0].params["screening"], json!("scattered"));
     }
 }

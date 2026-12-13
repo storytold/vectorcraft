@@ -6,7 +6,7 @@
 //! one); the outline then has corners where the two meet.
 
 use craft_geom::{BezPath, Point};
-use kurbo::Vec2;
+use kurbo::{CubicBez, ParamCurveNearest, Vec2};
 
 use crate::logo::{fit_cubics, loop_area2, loop_edges};
 use crate::parallel_map;
@@ -292,7 +292,15 @@ fn fit_run(p: &[Point], dirs: &[Vec2], tol: f64, path: &mut BezPath) {
         // Too few points to fit: the arc of that turn and chord.
         let turn = d0.cross(d1).atan2(d0.dot(d1)).abs().clamp(1e-6, 3.0);
         let handle = 4.0 / 3.0 * (turn / 4.0).tan() * from.distance(to) / (2.0 * (turn / 2.0).sin());
-        path.curve_to(from + d0 * handle, to - d1 * handle, to);
+        let curve = CubicBez::new(from, from + d0 * handle, to - d1 * handle, to);
+        // Keep a compact arc only when it also fits the middle crossing. Otherwise both halves
+        // end on that crossing, including short runs reached by the recursive fallback.
+        if p.len() == 3 && curve.nearest(p[1], 1e-6).distance_sq > tol * tol {
+            fit_run(&p[..=1], &dirs[..=1], tol, path);
+            fit_run(&p[1..], &dirs[1..], tol, path);
+            return;
+        }
+        path.curve_to(curve.p1, curve.p2, to);
         return;
     }
     let fitted = fit_cubics(p, d0, -d1, tol);
@@ -309,6 +317,29 @@ fn fit_run(p: &[Point], dirs: &[Vec2], tol: f64, path: &mut BezPath) {
 
 /// Appends `p` (from the current point on) as lines, leaving out the points within `tol` of them.
 fn straight(p: &[Point], tol: f64, path: &mut BezPath) {
+    if p.len() > 3 && p.first() == p.last() {
+        let mut simplified = BezPath::new();
+        simplified.move_to(p[0]);
+        straight_run(p, tol, &mut simplified);
+        let points: Vec<Point> = simplified
+            .elements()
+            .iter()
+            .filter_map(|e| match e {
+                craft_geom::kurbo::PathEl::MoveTo(p) | craft_geom::kurbo::PathEl::LineTo(p) => Some(*p),
+                _ => None,
+            })
+            .collect();
+        if loop_area2(&points) == 0.0 && loop_area2(p) != 0.0 {
+            p.iter().skip(1).for_each(|&q| path.line_to(q));
+        } else {
+            path.extend(simplified.elements().iter().skip(1).copied());
+        }
+        return;
+    }
+    straight_run(p, tol, path);
+}
+
+fn straight_run(p: &[Point], tol: f64, path: &mut BezPath) {
     let (Some(&a), Some(&b)) = (p.first(), p.last()) else { return };
     // The farthest point from the line (from `a`, when the run is closed).
     let chord = b - a;
@@ -316,8 +347,8 @@ fn straight(p: &[Point], tol: f64, path: &mut BezPath) {
     let far = (1..p.len().saturating_sub(1)).map(|i| (i, off(p[i]))).max_by(|x, y| x.1.total_cmp(&y.1));
     match far {
         Some((i, d)) if d > tol => {
-            straight(&p[..=i], tol, path);
-            straight(&p[i..], tol, path);
+            straight_run(&p[..=i], tol, path);
+            straight_run(&p[i..], tol, path);
         }
         _ => path.line_to(b),
     }
@@ -422,6 +453,49 @@ mod tests {
         let out = Level::new(&f, 3, 4).unwrap().outlines_cut(&squares, &cut, 0.1);
         assert!(!out.is_empty());
         assert!(x_most.into_inner() < 3 && y_most.into_inner() < 4);
+    }
+
+    #[test]
+    fn a_small_closed_cut_keeps_its_area() {
+        let field = [1.0; 9];
+        let squares = [(0, 0), (1, 0), (0, 1), (1, 1)];
+        let cut = |x, y| if (x, y) == (1, 1) { 0.01 } else { -1.0 };
+        let level = Level::new(&field, 3, 3).unwrap();
+        let original = level.outlines_cut(&squares, &cut, 0.0);
+        let simplified = level.outlines_cut(&squares, &cut, 0.12);
+        assert_eq!(simplified.len(), 1);
+        assert!(simplified[0].path.area().abs() > 0.0);
+        assert_eq!(simplified[0].path.area(), original[0].path.area());
+        assert!(level.outlines_cut(&squares, &|_, _| -1.0, 0.12).is_empty());
+        // Open straight sides still simplify.
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        straight(&[(0.0, 0.0), (0.5, 0.01), (1.0, 0.0)].map(Point::from), 0.12, &mut line);
+        assert_eq!(curves(&line), 1);
+        // A large closed ring keeps its area while redundant points are removed.
+        let ring = [(0.0, 0.0), (1.0, 0.01), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0), (0.0, 0.0)].map(Point::from);
+        let mut path = BezPath::new();
+        path.move_to(ring[0]);
+        straight(&ring, 0.12, &mut path);
+        path.close_path();
+        assert!(path.area().abs() > 3.0 && curves(&path) < ring.len() - 1);
+    }
+
+    #[test]
+    fn a_three_point_run_passes_through_its_middle_crossing() {
+        let p = [(0.0, 0.0), (0.5, 0.4), (1.0, 0.0)].map(Point::from);
+        let dirs = [Vec2::new(1.0, 0.0); 3];
+        for via_smooth in [false, true] {
+            let mut path = BezPath::new();
+            path.move_to(p[0]);
+            if via_smooth {
+                smooth(&p, &dirs, 1, 0.01, &mut path);
+            } else {
+                fit_run(&p, &dirs, 0.01, &mut path);
+            }
+            assert!(path.elements().iter().any(|e| matches!(e, PathEl::CurveTo(_, _, q) if q.distance(p[1]) < 0.01)), "{path:?}");
+            assert!(path.control_box().is_finite());
+        }
     }
 
     #[test]

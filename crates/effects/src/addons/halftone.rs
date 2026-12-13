@@ -37,6 +37,8 @@ pub const HALFTONE: &str = "addon.color.halftone";
 pub const MAX_CELLS: f64 = 100_000.0;
 /// Most pixels the tone is sampled from.
 pub const MAX_SAMPLE_PIXELS: f64 = 16.0e6;
+/// Sampling stays below the renderer's 32,768-pixel side limit, with room for rounding.
+const MAX_SAMPLE_SIDE: f64 = 32_766.0;
 /// AM omits cell tones below this; shared corners can still contribute ink.
 /// Hybrid snaps highlights before this cutoff.
 const MIN_TONE: f64 = 0.01;
@@ -967,23 +969,31 @@ impl Halftone {
     }
 
     /// Where the art over `bounds` is sampled and at how many pixels per point: about four pixels per
-    /// cell, at most [`MAX_SAMPLE_PIXELS`]. `None` when `bounds` have no area or the grid turned by
-    /// the screen angle would have more than [`MAX_CELLS`] cells, or when they are
-    /// [`Self::too_far`].
+    /// cell, at most [`MAX_SAMPLE_PIXELS`] pixels in total and within the renderer's side limit,
+    /// including padding. `None` when `bounds` have no area, the screen would have more than
+    /// [`MAX_CELLS`] cells, or they are [`Self::too_far`]. Scattered counts its
+    /// padded whole cells; the other screenings use the largest rotated-grid estimate.
     pub fn plan(&self, bounds: Rect) -> Option<(Rect, f64)> {
         let cell = self.cell();
         if !(bounds.width() > 0.0 && bounds.height() > 0.0 && bounds.area().is_finite()) {
             return None;
         }
-        // The grid turned by the screen angle covers at most (w + h)² / 2.
-        if (bounds.width() + bounds.height()).powi(2) / 2.0 / (cell * cell) > MAX_CELLS {
+        let cells = if matches!(self.screening, Screening::Scattered { .. }) {
+            scattered::cell_count(bounds, cell)
+        } else {
+            // The grid turned by the screen angle covers at most (w + h)² / 2.
+            (bounds.width() + bounds.height()).powi(2) / 2.0 / (cell * cell)
+        };
+        if cells > MAX_CELLS {
             return None;
         }
         if self.too_far(bounds) {
             return None;
         }
-        let scale = (4.0 / cell).min((MAX_SAMPLE_PIXELS / bounds.area()).sqrt()).clamp(0.01, 16.0);
-        Some((bounds.inflate(cell, cell), scale))
+        let region = bounds.inflate(cell, cell);
+        let scale =
+            (4.0 / cell).clamp(0.01, 16.0).min((MAX_SAMPLE_PIXELS / region.area()).sqrt()).min(MAX_SAMPLE_SIDE / region.width().max(region.height()));
+        Some((region, scale))
     }
 
     /// The screens, bottom to top.
@@ -1031,8 +1041,8 @@ impl Halftone {
         (layers, count)
     }
 
-    /// [`Self::layers`] with [`Screening::Scattered`], the screens made side by side, two at a time
-    /// in large art, where each takes up to about 100 MB.
+    /// [`Self::layers`] with [`Screening::Scattered`], with at most two screens made at once for
+    /// large art, and up to four otherwise.
     fn scattered_layers(
         &self,
         samples: &Samples,
