@@ -182,6 +182,9 @@ Open **OpenType features** in **Create Font** or pass a `features` object to
 the saved rules for the operation. Use `{}` to export without the features
 and use the artboard widths or fitted margins. Copy `glyphMetrics` into
 the override to keep the saved advances and bearings.
+When calling `document.setFontSettings`, include the existing
+`features.glyphMetrics` to retain imported advances and bearings.
+Omitting `features` or `glyphMetrics` clears those saved values.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
 one script and direction. Use the NFC spelling when the font maps all
 characters in the normalized sequence. Map each source and
