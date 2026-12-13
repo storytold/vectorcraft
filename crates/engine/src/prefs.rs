@@ -171,6 +171,10 @@ pub struct Prefs {
     pub type_selection_by_path_only: bool,
     pub font_names_in_english: bool,
     pub auto_size_area_type: bool,
+    /// Keep Point Type in Place When Changing Alignment (VectorCraft's own, off by default): the
+    /// alignment buttons and shortcuts and the Paragraph panel's Reset Panel move point type so its
+    /// longest line stays where it is (`text.setStyle`'s `keepPosition`); off, it stays on its anchor.
+    pub keep_point_type_in_place: bool,
     pub font_preview: bool,
     /// Type › Show samples on white: the font menus draw each family's sample in dark type on a
     /// white area in every brightness (off by default).
@@ -676,6 +680,7 @@ impl Default for Prefs {
             type_selection_by_path_only: false,
             font_names_in_english: true,
             auto_size_area_type: false,
+            keep_point_type_in_place: false,
             font_preview: true,
             font_samples_on_white: false,
             font_preview_size: s("medium"),

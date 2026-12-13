@@ -108,7 +108,9 @@ winit = { version = "0.30", default-features = false, features = ["wayland-csd-a
 # Copy holds the CLIPBOARD selection with text, SVG, PDF and PNG, and Paste reads SVG and PDF
 # (src/clipboard/x11.rs).
 x11rb = { version = "0.13", default-features = false, features = ["randr", "xinput"] }
-craft = { workspace = true, features = ["wayland"] }
+# `tablet-egui` and `tablet-wayland`: a pen's pressure, tilt, rotation, wheel, eraser end, moves and presses on a
+# native Wayland window, through the compositor's tablet v2 protocol (src/tablet.rs).
+craft = { workspace = true, features = ["wayland", "tablet-egui", "tablet-wayland"] }
 
 # Asks the Wayland compositor which GPU it draws with (linux-dmabuf feedback, src/compositor_gpu.rs),
 # so Automatic draws on that one, and copies and pastes text, SVG, PDF and PNG through the compositor's

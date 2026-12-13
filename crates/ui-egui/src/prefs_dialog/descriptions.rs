@@ -107,6 +107,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "autoSizeAreaType",
         "New area type starts with Auto Size on, so a rectangular frame of horizontal type grows or shrinks in height to fit its text.",
     ),
+    (
+        "keepPointTypeInPlace",
+        "Alignment buttons and shortcuts leave the longest line of point type where it is; off, the lines move about the point the type was placed at.",
+    ),
     ("fontPreview", "Font lists and the Type › Font menu show a sample of each font beside its name."),
     (
         "fontSamplesOnWhite",
