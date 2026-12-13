@@ -612,7 +612,6 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if let Err(e) = result {
             s.error = e;
             s.preview = None;
-            s.spacing = None;
         }
     }
     s.open = open;
