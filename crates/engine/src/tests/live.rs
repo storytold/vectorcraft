@@ -490,6 +490,39 @@ fn blend_expand_to_a_point_gives_plain_stroked_steps_without_the_points_fill() {
 }
 
 #[test]
+fn a_live_blend_from_a_stroked_circle_to_a_point_draws_rings_up_to_the_point() {
+    // A 200 pt unfilled circle with a black stroke, blended in 9 steps to a filled point with no
+    // stroke at (400, 100): the steps nearest the point stay rings with no fill.
+    let mut s = session();
+    let circle = id_of(&s.execute("shape.ellipse", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [circle.0], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [circle.0], "color": "#000000"})).unwrap();
+    let point = id_of(&s.execute("path.create", &json!({"d": "M400 100"})).unwrap());
+    fill(&mut s, point, "#000000");
+    s.execute("paint.setStroke", &json!({"ids": [point.0], "none": true})).unwrap();
+    sel(&mut s, &[circle, point]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 9})).unwrap());
+    let all = steps_of(&s, g);
+    assert_eq!(all.len(), 11, "two keys and nine steps");
+    for (i, step) in all[1..10].iter().enumerate() {
+        assert!(!step.appearance.has_drawn_fill(), "step {i} has no fill: {:?}", step.appearance.items);
+        assert!(step.appearance.has_drawn_stroke(), "step {i} draws the circle's stroke");
+    }
+    // The step nearest the point, at t 0.9, is a ring of radius 10 centered at (370, 100), clear of
+    // the other rings: its outline is drawn and its middle stays empty.
+    let img = render(&s, Rect::new(0.0, 0.0, 420.0, 200.0));
+    let ink = |x: u32, y: u32| {
+        let p = img.pixel(x, y);
+        u32::from(255 - p[0]) * u32::from(p[3]) / 255
+    };
+    // The outline is sampled where the ring crosses each axis; a 1 pt stroke covers two pixels.
+    for ((x0, y0), (x1, y1)) in [((370, 89), (370, 90)), ((370, 109), (370, 110)), ((379, 100), (380, 100)), ((359, 100), (360, 100))] {
+        assert!(ink(x0, y0).max(ink(x1, y1)) > 60, "the ring nearest the point draws its outline at ({x1}, {y1})");
+    }
+    assert!(ink(370, 100) < 40, "the middle of the ring nearest the point is not filled: {:?}", img.pixel(370, 100));
+}
+
+#[test]
 fn blend_to_a_point_still_interpolates_paints_both_keys_have() {
     let mut s = session();
     let (shape, point) = shape_and_point(&mut s, 0.0, "#ff0000", Some("#ff0000"), false);
