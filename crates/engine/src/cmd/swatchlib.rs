@@ -386,8 +386,7 @@ impl<L: LibraryFile> Libraries<L> {
             let path = std::path::Path::new(&dir).join(&file).to_string_lossy().to_string();
             // The app's own folder, under a name made safe: no root applies.
             crate::file_access::unconfined(|| create_dir(&dir).and_then(|()| write_file(&path, bytes)))?;
-            self.saved_as
-                .insert(format!("user/{file}").to_lowercase(), SavedAs { name: name.to_string(), hash: Sha256::digest(bytes).into() });
+            self.saved_as.insert(format!("user/{file}").to_lowercase(), SavedAs { name: name.to_string(), hash: Sha256::digest(bytes).into() });
             self.rescan();
             // The folder is the app's own: a confined request sees the file only inside its read roots.
             if readable(&path) {
