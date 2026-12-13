@@ -185,6 +185,7 @@ impl VectorcraftApp {
                 committed_preview: false,
                 value_keys: vec![],
                 value_said: None,
+                contour_edit: None,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,
@@ -280,6 +281,8 @@ impl VectorcraftApp {
             held: Default::default(),
             document_setup_source: None,
             edit_scopes: Default::default(),
+            open_preview: None,
+            settled_previews: Default::default(),
             command_dialog: Default::default(),
             effect_dialogs: Default::default(),
             three_d_dialog: None,
@@ -909,6 +912,7 @@ impl VectorcraftApp {
         // storytold/craft-libs#4891 and #5291 (`dialogs::shell_words`).
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
+        crate::font_studio::show(self, &ctx);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);

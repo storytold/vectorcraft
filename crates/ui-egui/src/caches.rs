@@ -206,6 +206,8 @@ pub struct CanvasCache {
     pub(crate) value_keys: Vec<canvas::value_box::ValueKey>,
     /// What a screen reader was last told of the value box.
     pub(crate) value_said: Option<canvas::value_box::Said>,
+    /// What the Contour bar's Distance edit in progress began with; `None` outside one.
+    pub(crate) contour_edit: Option<canvas::contour_bar::DistanceEdit>,
     /// Window › Arrange › Tile: the renders the panes of the other documents draw.
     pub panes: canvas::Panes,
     /// Window › Arrange › Float in Window: what the floating document windows keep between frames.

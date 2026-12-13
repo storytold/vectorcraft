@@ -135,6 +135,7 @@ impl<'a> Reader<'a> {
         if m == "BeginArtStyleList" {
             let section = self.section("EndArtStyleList")?;
             self.style_list = crate::import::ai::style::art_style_list(section);
+            self.style_list_filled = Some(section.iter().any(|b| !b.is_ascii_whitespace()));
             return Ok(());
         }
         if m == "BeginPalette" {
