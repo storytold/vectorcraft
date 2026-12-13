@@ -481,12 +481,25 @@ fn row_buffer<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R
 /// [`crate::MAX_RASTER_ALLOC`]. The decoder may then decode no more than those samples, and read no
 /// strip or tile of more compressed bytes than the file holds (nor more than its own limit of
 /// 128 MiB).
+#[cfg(test)]
 fn with_room<R: std::io::Read + std::io::Seek>(
+    d: tiff::decoder::Decoder<R>,
+    file: usize,
+    n: usize,
+    per: usize,
+    bits: u8,
+) -> Option<tiff::decoder::Decoder<R>> {
+    with_output_room(d, file, n, per, bits, 4)
+}
+
+/// Reserve room for decoded samples and either RGBA (four bytes) or inks plus alpha (five).
+fn with_output_room<R: std::io::Read + std::io::Seek>(
     mut d: tiff::decoder::Decoder<R>,
     file: usize,
     n: usize,
     per: usize,
     bits: u8,
+    output: u64,
 ) -> Option<tiff::decoder::Decoder<R>> {
     if per > MAX_EXTRA_SAMPLES_PIXEL {
         return None;
@@ -494,7 +507,7 @@ fn with_room<R: std::io::Read + std::io::Seek>(
     let row = row_buffer(&mut d)?;
     let need = n.checked_mul(per)?.checked_mul(usize::from(bits.div_ceil(8)))?;
     let copies = if per > 1 && planar(&mut d) { 2 } else { 1 };
-    let peak = u64::try_from(need).ok()?.checked_mul(copies)?.checked_add(u64::try_from(n).ok()?.checked_mul(4)?)?.checked_add(row)?;
+    let peak = u64::try_from(need).ok()?.checked_mul(copies)?.checked_add(u64::try_from(n).ok()?.checked_mul(output)?)?.checked_add(row)?;
     if peak > crate::MAX_RASTER_ALLOC {
         return None;
     }
@@ -559,7 +572,7 @@ fn read_samples_at_depth<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder
     decode_samples(d, n, per)
 }
 
-/// [`read_samples_at_depth`] without its checks, for a decoder that [`with_room`] made. Its tags
+/// [`read_samples_at_depth`] without its checks, for a decoder that [`with_output_room`] made. Its tags
 /// can't be read once its limits are set: the decoder holds a tag's values to its decoding limit.
 fn decode_samples<R: std::io::Read + std::io::Seek>(d: &mut tiff::decoder::Decoder<R>, n: usize, per: usize) -> Option<Samples> {
     let mut buf = tiff::decoder::DecodingResult::U8(Vec::new());
@@ -878,7 +891,7 @@ impl ImageBlob {
     /// on it, clipped to the image, as C, M, Y and K bytes. `None` outside the image and for images
     /// [`Self::cmyk`] doesn't read. The inks of the last CMYK image are kept for the next sample
     /// (the Eyedropper samples one image click after click), as [`Self::sample_object`] keeps its
-    /// pixels.
+    /// pixels. Associated alpha is divided out before the inks are cached.
     pub fn sample_cmyk_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
         thread_local! {
             static LAST: std::cell::RefCell<Option<(String, Arc<Inks>)>> = const { std::cell::RefCell::new(None) };
@@ -890,7 +903,10 @@ impl ImageBlob {
         let inks = LAST.with_borrow_mut(|last| match last {
             Some((k, inks)) if *k == key => Some(inks.clone()),
             _ => {
-                let inks = Arc::new(self.cmyk()?);
+                let inks = Arc::new(match extra_samples_tiff_inks(&self.bytes).ok()? {
+                    Some((inks, _)) => inks,
+                    None => self.cmyk()?,
+                });
                 *last = Some((key, inks.clone()));
                 Some(inks)
             }
@@ -1010,6 +1026,28 @@ pub fn turned_cmyk(bytes: &[u8], orientation: image::metadata::Orientation, ppi:
 /// reads each strip or tile into and the RGBA pixels, take more than [`crate::MAX_RASTER_ALLOC`];
 /// those are refused from the file's tags, before any decoding.
 pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3]) -> Option<image::RgbaImage> {
+    let (w, h, rgba, _) = extra_samples_tiff_pixels(bytes, rgb, false)?;
+    image::RgbaImage::from_raw(w, h, rgba)
+}
+
+/// CMYK TIFF extra samples decoded as straight 8-bit inks and a separate alpha plane.
+/// Uses the same alpha selection, unpremultiplication and allocation limits as the RGBA reader.
+/// Returns `Ok(None)` for images without CMYK alpha and an error when named alpha cannot be read.
+pub fn extra_samples_tiff_inks(bytes: &[u8]) -> Result<Option<(Inks, Vec<u8>)>, &'static str> {
+    let Some(mut d) = tiff_decoder(bytes) else { return Ok(None) };
+    let extras = extra_samples(&mut d);
+    let cmyk = d.find_tag_unsigned::<u16>(tiff::tags::Tag::PhotometricInterpretation).ok().flatten() == Some(5);
+    let alpha = extras.iter().any(|e| matches!(e, 1 | 2)) || (extras.is_empty() && matches!(d.colortype(), Ok(tiff::ColorType::CMYKA(_))));
+    if !cmyk || !alpha {
+        return Ok(None);
+    }
+    let (w, h, inks, alpha) = extra_samples_tiff_pixels(bytes, |_| [0.0; 3], true).ok_or("could not decode CMYK alpha samples")?;
+    Ok(Some((Inks::new(w, h, inks).ok_or("invalid CMYK alpha dimensions")?, alpha)))
+}
+
+type ExtraPixels = (u32, u32, Vec<u8>, Vec<u8>);
+
+fn extra_samples_tiff_pixels(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3], keep_inks: bool) -> Option<ExtraPixels> {
     use tiff::tags::Tag;
     let mut d = tiff_decoder(bytes)?;
     // The decoder gives no color type to a CMYK file that has six or more samples besides the
@@ -1032,6 +1070,7 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
         _ => return None,
     };
     let n = usize::try_from(pixels(w, h)?).ok()?;
+    let output = if keep_inks { 5 } else { 4 };
     // The decoder gives a CMYK pixel its inks and at most one extra sample, and doesn't read
     // white-is-zero gray with extra samples: those are read as black-is-zero gray, every sample.
     let given = kind.map_or(0, |k| usize::from(k.num_samples()));
@@ -1039,12 +1078,16 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
         let mut d = tiff::decoder::Decoder::new(as_black_is_zero(bytes)?).ok()?;
         let tiff::ColorType::Multiband { bit_depth: bits @ (8 | 16), num_samples } = d.colortype().ok()? else { return None };
         let samples = usize::from(num_samples);
-        (decode_samples(&mut with_room(d, bytes.len(), n, samples, bits)?, n, samples)?, samples)
+        (decode_samples(&mut with_output_room(d, bytes.len(), n, samples, bits, output)?, n, samples)?, samples)
     } else {
-        (decode_samples(&mut with_room(d, bytes.len(), n, given, kind?.bit_depth())?, n, given)?, given)
+        (decode_samples(&mut with_output_room(d, bytes.len(), n, given, kind?.bit_depth(), output)?, n, given)?, given)
     };
     // (the alpha's sample in a pixel, is it associated?), when the pixel has that sample.
-    let alpha = alpha.map(|(i, associated)| (colour + i, associated)).filter(|(at, _)| *at < samples);
+    let alpha = alpha.map(|(i, associated)| (colour + i, associated));
+    if keep_inks && alpha.is_some_and(|(at, _)| at >= samples) {
+        return None;
+    }
+    let alpha = alpha.filter(|(at, _)| *at < samples);
     // Sample `i` of the image, 0..1.
     let level_at = |i: usize| match &data {
         Samples::Eight(v) => v.get(i).map(|&s| f32::from(s) / 255.0),
@@ -1056,6 +1099,7 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
         Samples::Sixteen(v) => v.get(i).map(|&s| u8::try_from((u32::from(s) + 128) / 257).unwrap_or(u8::MAX)),
     };
     let mut out = Vec::with_capacity(n.checked_mul(4)?);
+    let mut alphas = Vec::with_capacity(if keep_inks { n } else { 0 });
     for first in (0..n).map(|p| p * samples) {
         let (opacity, a) = match alpha {
             Some((at, _)) => (byte_at(first + at).unwrap_or(u8::MAX), level_at(first + at).unwrap_or(1.0)),
@@ -1070,6 +1114,11 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
                 _ => v,
             }
         };
+        if keep_inks {
+            out.extend([level(0), level(1), level(2), level(3)].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
+            alphas.push(opacity);
+            continue;
+        }
         let [r, g, b] = match colour {
             4 => rgb([level(0), level(1), level(2), level(3)]),
             _ if photometric == Some(0) => [1.0 - level(0); 3],
@@ -1078,7 +1127,7 @@ pub fn extra_samples_tiff_rgba(bytes: &[u8], rgb: impl Fn([f32; 4]) -> [f32; 3])
         out.extend([r, g, b].map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8));
         out.push(opacity);
     }
-    image::RgbaImage::from_raw(w, h, out)
+    Some((w, h, out, alphas))
 }
 
 /// Why a TIFF compressed with CCITT Group 3 wasn't read ([`group3_tiff_rgba`]).
@@ -1325,6 +1374,11 @@ mod tests {
         // Associated: cyan 128 at an alpha of 256 (half cyan); K 255 at an alpha of 511 (about half K).
         let premultiplied = [128, 0, 0, 0, 256, 0, 0, 0, 255, 511];
         assert_eq!(read(1, &premultiplied), [128, 255, 255, 1, 128, 128, 128, 2], "divided by the 16-bit alpha");
+        let (associated, alpha) = extra_samples_tiff_inks(&extra_tiff::<Cmyka16>(1, &premultiplied)).unwrap().unwrap();
+        let (straight, straight_alpha) = extra_samples_tiff_inks(&extra_tiff::<Cmyka16>(2, &premultiplied)).unwrap().unwrap();
+        assert!(associated.data[0] > straight.data[0] && associated.data[7] > straight.data[7], "inks are divided by alpha before rounding");
+        assert_eq!(alpha, straight_alpha, "association changes inks, not opacity");
+        assert_eq!(alpha, read(1, &premultiplied).chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>());
     }
 
     /// 16-bit gray with alpha converts at 16 bits as well.
@@ -1682,6 +1736,17 @@ mod tests {
         assert!(with_room(decoder, planar.len(), n, half, 8).is_none(), "one plane per sample: refused");
     }
 
+    #[test]
+    fn cmyk_alpha_plane_counts_in_the_decode_allowance() {
+        let width = u32::try_from(crate::MAX_RASTER_ALLOC / 12 + 1).unwrap();
+        let bytes = cmyk_header(width, 7, 8, &[0, 2, 0]);
+        let decoder = || tiff::decoder::Decoder::new(as_black_is_zero(&bytes).unwrap()).unwrap();
+        let n = width as usize;
+        assert!(with_output_room(decoder(), bytes.len(), n, 7, 8, 4).is_some(), "samples and four output channels fit");
+        assert!(with_output_room(decoder(), bytes.len(), n, 7, 8, 5).is_none(), "the additional alpha plane crosses the allowance");
+        assert!(extra_samples_tiff_inks(&bytes).is_err(), "refused from the header without allocating the declared samples");
+    }
+
     /// Patched bytes read the same whole, a byte at a time and after a seek into a patch.
     #[test]
     fn patched_bytes_read_with_their_patches() {
@@ -1706,6 +1771,12 @@ mod tests {
         let mut b = [9; 3];
         from.read_exact(&mut b).unwrap();
         assert_eq!(b, [0, 16, 17], "the second byte of the first patch, then the file");
+    }
+
+    #[test]
+    fn cmyk_alpha_must_name_a_sample_the_pixel_has() {
+        let bytes = extras_tiff::<Cmyk6x8>(&[0, 0, 2], &[0, 0, 0, 255, 9, 255]);
+        assert!(extra_samples_tiff_inks(&bytes).is_err(), "a named alpha beyond the pixel cannot become opaque");
     }
 
     /// A grayscale TIFF whose alpha follows another extra sample reads that alpha.

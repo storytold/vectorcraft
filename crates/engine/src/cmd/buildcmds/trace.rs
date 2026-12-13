@@ -1006,13 +1006,15 @@ struct ShownRaster {
     exceeded: bool,
 }
 
-/// The opaque raster CMYK inks `inks` show as through `shown`, fitted within `max_pixels`, and,
+/// The raster that CMYK `inks` with optional `alpha` show as through `shown`, fitted within `max_pixels`, and,
 /// with `count`, how many source pixels hold each ink amount, up to `cap` distinct amounts.
 /// Above it the counts are discarded and traced colors use document conversion. Runs of one
 /// ink amount convert once. Polls `steps` every 256 pixels and stops when it refuses more work.
-/// Reduction keeps at most 1024 columns of color sums, independent of image width; images that fit skip them.
+/// Fully transparent pixels do not contribute matching inks. Reduction weights colors by alpha.
+/// Reduction keeps at most 24 KiB of color sums, independent of image width; images that fit skip them.
 fn shown_raster(
     inks: &Inks,
+    alpha: Option<&[u8]>,
     shown: &ShownInks,
     mut count: bool,
     cap: usize,
@@ -1026,7 +1028,7 @@ fn shown_raster(
     SHOWN_RGBA_BYTES.with(|n| n.set(n.get().max(rgba.capacity())));
     let mut counts: HashMap<[u8; 4], u32> = HashMap::new();
     let mut last: Option<([u8; 4], [u8; 3])> = None;
-    let mut convert = |i: usize, p: [u8; 4]| -> Result<[u8; 3]> {
+    let mut convert = |i: usize, p: [u8; 4], a: u8| -> Result<[u8; 3]> {
         if i.is_multiple_of(256) && !steps(0, 0) {
             return Err(EngineError::Cancelled);
         }
@@ -1040,7 +1042,7 @@ fn shown_raster(
                 v
             }
         };
-        if count {
+        if count && a != 0 {
             if !counts.contains_key(&p) && counts.len() == cap {
                 counts = HashMap::new();
                 count = false;
@@ -1054,33 +1056,38 @@ fn shown_raster(
     let pixels = inks.data.as_chunks::<4>().0;
     if (width, height) == (inks.width, inks.height) {
         for (i, &p) in pixels.iter().enumerate() {
-            let [r, g, b] = convert(i, p)?;
-            rgba.extend_from_slice(&[r, g, b, 255]);
+            let a = alpha.map_or(255, |alpha| alpha[i]);
+            let [r, g, b] = convert(i, p, a)?;
+            rgba.extend_from_slice(&[r, g, b, a]);
         }
     } else {
         // The same whole-pixel spans as box_reduced: every source pixel belongs to one output pixel.
         let boundary = |i: u32, n: u32, of: u32| (u64::from(i) * u64::from(of) / u64::from(n)) as usize;
-        const COLUMNS: usize = 1024;
-        let mut sums = vec![[0u64; 3]; (width as usize).min(COLUMNS)];
+        const COLUMNS: usize = 24 * 1024 / std::mem::size_of::<[u64; 7]>();
+        let mut sums = vec![[0u64; 7]; (width as usize).min(COLUMNS)];
         #[cfg(test)]
-        SHOWN_SCRATCH_BYTES.with(|n| n.set(n.get().max(sums.capacity() * std::mem::size_of::<[u64; 3]>())));
+        SHOWN_SCRATCH_BYTES.with(|n| n.set(n.get().max(sums.capacity() * std::mem::size_of::<[u64; 7]>())));
         let mut i = 0usize;
         for ty in 0..height {
             let rows = boundary(ty, height, inks.height)..boundary(ty + 1, height, inks.height);
             for start in (0..width as usize).step_by(COLUMNS) {
                 let len = sums.len().min(width as usize - start);
                 let sums = &mut sums[..len];
-                sums.fill([0; 3]);
+                sums.fill([0; 7]);
                 for sy in rows.clone() {
                     for (dx, sum) in sums.iter_mut().enumerate() {
                         let tx = (start + dx) as u32;
                         let cols = boundary(tx, width, inks.width)..boundary(tx + 1, width, inks.width);
                         for sx in cols {
-                            let rgb = convert(i, pixels[sy * inks.width as usize + sx])?;
+                            let at = sy * inks.width as usize + sx;
+                            let a = u64::from(alpha.map_or(255, |alpha| alpha[at]));
+                            let rgb = convert(i, pixels[at], a as u8)?;
                             i += 1;
-                            for (s, v) in sum.iter_mut().zip(rgb) {
-                                *s += u64::from(v);
+                            for (k, v) in rgb.into_iter().enumerate() {
+                                sum[k] += u64::from(v) * a;
+                                sum[4 + k] += u64::from(v);
                             }
+                            sum[3] += a;
                         }
                     }
                 }
@@ -1088,8 +1095,9 @@ fn shown_raster(
                     let tx = (start + dx) as u32;
                     let cols = boundary(tx + 1, width, inks.width) - boundary(tx, width, inks.width);
                     let n = (rows.len() * cols) as u64;
-                    let rgb = sum.map(|v| ((v + n / 2) / n) as u8);
-                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                    let mean = |v: u64, n: u64| ((v + n / 2) / n) as u8;
+                    let rgb: [u8; 3] = std::array::from_fn(|k| if sum[3] == 0 { mean(sum[4 + k], n) } else { mean(sum[k], sum[3]) });
+                    rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], mean(sum[3], n)]);
                 }
             }
         }
@@ -1358,7 +1366,11 @@ fn trace_with_limits(
         }
         #[cfg(test)]
         CMYK_DECODES.with(|n| n.set(n.get() + 1));
-        if let Some(inks) = c.blob.cmyk() {
+        let decoded = vectorcraft_doc::cmyk::extra_samples_tiff_inks(&c.blob.bytes)
+            .map_err(|e| EngineError::Other(e.into()))?
+            .map(|(inks, alpha)| (inks, Some(alpha)))
+            .or_else(|| c.blob.cmyk().map(|inks| (inks, None)));
+        if let Some((inks, alpha)) = decoded {
             let pixels = u64::from(inks.width) * u64::from(inks.height);
             if pixels > max_source {
                 let e = tr::TraceError::TooLarge { width: inks.width, height: inks.height, max: max_source >> 20 };
@@ -1373,8 +1385,8 @@ fn trace_with_limits(
             params.to_mut().swatches = inputs.colors.iter().map(|color| shown.color_rgb8(&cms, color)).collect();
             // Without gradients, every library-palette paint comes from a swatch, not source inks.
             let count = c.keep_inks && !embedded && (params.palette != tr::Palette::DocumentLibrary || params.gradients);
-            let raster = shown_raster(&inks, &shown, count, cap, max_pixels, steps)?;
-            // Matching counts include every source pixel; conversion allocated only the fitted RGBA buffer.
+            let raster = shown_raster(&inks, alpha.as_deref(), &shown, count, cap, max_pixels, steps)?;
+            // Matching counts exclude fully transparent source pixels; RGBA storage is fitted to the trace limit.
             drop(inks);
             if pixels > max_pixels {
                 if !steps(0, 0) {
@@ -2414,8 +2426,7 @@ mod cmyk_tests {
     }
 
     /// Synthetic six-channel TIFF: four inks, an unused sample, then named alpha.
-    #[test]
-    fn ignore_samples_reject_transparent_cmyk_pixels() {
+    fn alpha_tiff(width: u32, height: u32, associated: bool, data: &[u8]) -> ImageBlob {
         struct CmykExtraAlpha;
         impl tiff::encoder::colortype::ColorType for CmykExtraAlpha {
             type Inner = u8;
@@ -2429,11 +2440,16 @@ mod cmyk_tests {
         let mut file = std::io::Cursor::new(Vec::new());
         {
             let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
-            let mut image = encoder.new_image::<CmykExtraAlpha>(3, 1).unwrap();
-            image.encoder().write_tag(tiff::tags::Tag::ExtraSamples, &[0u16, 2][..]).unwrap();
-            image.write_data(&[255, 0, 0, 0, 9, 0, 255, 0, 0, 0, 9, 128, 255, 0, 0, 0, 9, 255]).unwrap();
+            let mut image = encoder.new_image::<CmykExtraAlpha>(width, height).unwrap();
+            image.encoder().write_tag(tiff::tags::Tag::ExtraSamples, &[0u16, if associated { 1 } else { 2 }][..]).unwrap();
+            image.write_data(data).unwrap();
         }
-        let blob = ImageBlob::new("image/tiff", file.into_inner());
+        ImageBlob::new("image/tiff", file.into_inner())
+    }
+
+    #[test]
+    fn ignore_samples_reject_transparent_cmyk_pixels() {
+        let blob = alpha_tiff(3, 1, false, &[255, 0, 0, 0, 9, 0, 255, 0, 0, 0, 9, 128, 255, 0, 0, 0, 9, 255]);
         assert!(blob.cmyk().is_some(), "the fixture exercises ink sampling");
         let mut s = session(true);
         let id = place(&mut s, blob, 3, 1);
@@ -2443,6 +2459,63 @@ mod cmyk_tests {
             assert_eq!(s.trace_ignore_sample(id, Point::new(x, 0.0)), Some(shown));
         }
         assert_eq!(s.trace_ignore_sample(id, Point::new(3.0, 0.0)), None);
+    }
+
+    #[test]
+    fn cmyk_alpha_survives_tracing_reduction_and_ink_matching() {
+        for associated in [false, true] {
+            let mut s = session(true);
+            let data: Vec<_> = (0..32 * 16).flat_map(|i| if i % 32 < 16 { [255, 0, 0, 0, 9, 0] } else { [0, 0, 0, 255, 9, 255] }).collect();
+            let blob = alpha_tiff(32, 16, associated, &data);
+            place(&mut s, blob, 32, 16);
+            let prepared = prepare(
+                &s,
+                "imageTrace.make",
+                &json!({"params": {
+                    "mode": "color", "palette": "limited", "colors": 2, "noise": 1, "ignoreWhite": false
+                }}),
+            )
+            .unwrap();
+            for limit in [tr::MAX_PIXELS, 128] {
+                let traced =
+                    trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, tr::MAX_SOURCE_PIXELS, limit, &|_, _| true).unwrap();
+                assert!(!traced.res.paths.is_empty(), "opaque black survives");
+                assert!(!traced.inks.is_empty(), "opaque source inks are retained");
+                assert!(traced.inks.values().all(|ink| *ink == [0, 0, 0, 255]), "clear cyan supplies neither paths nor matching inks");
+                assert_eq!(traced.res.paths.len(), 1, "only the opaque region is traced");
+            }
+            let blob = alpha_tiff(3, 1, associated, &[255, 0, 0, 0, 9, 0, 0, 0, 0, 128, 9, 128, 0, 0, 0, 255, 9, 255]);
+            let (inks, alpha) = vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).unwrap().unwrap();
+            assert_eq!(inks.data[7], if associated { 255 } else { 128 }, "associated inks are straightened");
+            assert_eq!(blob.sample_cmyk_object(1.0, 0.0, (3, 1), 1).unwrap(), inks.data[4..8], "sampling uses the same straight inks");
+            let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
+            let full = shown_raster(&inks, Some(&alpha), &shown, true, MAX_MATCH_INKS, tr::MAX_PIXELS, &|_, _| true).unwrap();
+            assert_eq!(full.raster.rgba.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>(), alpha);
+            let fitted = shown_raster(&inks, Some(&alpha), &shown, true, MAX_MATCH_INKS, 1, &|_, _| true).unwrap();
+            assert_eq!(fitted.raster, tr::Raster::fitted(&full.raster, 1), "reduction weights colors by alpha");
+            assert_eq!(fitted.counts, full.counts);
+            assert!(!full.counts.contains_key(&[255, 0, 0, 0]));
+            assert!(matches!(shown_raster(&inks, Some(&alpha), &shown, true, MAX_MATCH_INKS, 1, &|_, _| false), Err(EngineError::Cancelled)));
+        }
+        let blob = alpha_tiff(1, 1, false, &[0, 0, 0, 255, 9, 255]);
+        let mut broken = blob.bytes.as_ref().clone();
+        let ifd = u32::from_le_bytes(broken[4..8].try_into().unwrap()) as usize;
+        let entries = u16::from_le_bytes(broken[ifd..ifd + 2].try_into().unwrap()) as usize;
+        let offset = (0..entries).map(|i| ifd + 2 + i * 12).find(|&e| u16::from_le_bytes(broken[e..e + 2].try_into().unwrap()) == 273).unwrap();
+        let missing = u32::try_from(broken.len()).unwrap() + 1024;
+        broken[offset + 8..offset + 12].copy_from_slice(&missing.to_le_bytes());
+        assert!(vectorcraft_doc::cmyk::extra_samples_tiff_inks(&broken).is_err(), "unreadable named alpha cannot silently become opaque");
+        let mut s = session(true);
+        place(&mut s, ImageBlob::new("image/tiff", broken), 1, 1);
+        let prepared = prepare(&s, "imageTrace.make", &json!({})).unwrap();
+        assert!(trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).is_err(), "tracing also refuses unreadable alpha");
+    }
+
+    #[test]
+    fn proof_setup_refusals_preserve_parent_registry_generation() {
+        let before = vectorcraft_color::cms::profiles_generation();
+        crate::tests::colormgmt::proof_setup_files_refuse_what_they_cannot_use();
+        assert_eq!(vectorcraft_color::cms::profiles_generation(), before, "proof setup tests must not mutate the parent registry");
     }
 
     #[test]
@@ -2586,7 +2659,7 @@ mod cmyk_tests {
         let inks = Inks::new(64, 32, vec![80; 64 * 32 * 4]).unwrap();
         let calls = std::cell::Cell::new(0);
         let before = SHOWN_PIXELS.with(std::cell::Cell::get);
-        let result = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, tr::MAX_PIXELS, &|_, _| {
+        let result = shown_raster(&inks, None, &shown, true, MAX_MATCH_INKS, tr::MAX_PIXELS, &|_, _| {
             calls.set(calls.get() + 1);
             calls.get() < 2
         });
@@ -2730,11 +2803,11 @@ mod cmyk_tests {
         let s = session(true);
         let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
         let inks = Inks::new(4, 1, vec![0, 0, 0, 0, 0, 0, 0, 80, 0, 0, 0, 160, 0, 0, 0, 80]).unwrap();
-        let ShownRaster { counts, exceeded, .. } = shown_raster(&inks, &shown, true, 3, tr::MAX_PIXELS, &|_, _| true).unwrap();
+        let ShownRaster { counts, exceeded, .. } = shown_raster(&inks, None, &shown, true, 3, tr::MAX_PIXELS, &|_, _| true).unwrap();
         assert!(!exceeded);
         assert_eq!(counts.len(), 3);
         assert_eq!(counts[&[0, 0, 0, 80]], 2);
-        let ShownRaster { raster, counts, exceeded } = shown_raster(&inks, &shown, true, 2, tr::MAX_PIXELS, &|_, _| true).unwrap();
+        let ShownRaster { raster, counts, exceeded } = shown_raster(&inks, None, &shown, true, 2, tr::MAX_PIXELS, &|_, _| true).unwrap();
         assert!(exceeded);
         assert!(counts.is_empty(), "exceeding the cap disables matching for the rest of the raster");
         let found = nearest_inks(counts, &shown, [[128; 3]], &|_, _| true).unwrap();
@@ -3009,13 +3082,13 @@ mod cmyk_tests {
             let data = (0..width * height).flat_map(|i| palette[((i / 3 + i / width) as usize) % palette.len()]).collect();
             let inks = Inks::new(width, height, data).unwrap();
             SHOWN_SCRATCH_BYTES.with(|n| n.set(0));
-            let full = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, u64::MAX, &|_, _| true).unwrap();
+            let full = shown_raster(&inks, None, &shown, true, MAX_MATCH_INKS, u64::MAX, &|_, _| true).unwrap();
             assert_eq!(SHOWN_SCRATCH_BYTES.with(std::cell::Cell::get), 0, "images that fit allocate no downsampling scratch");
             for max_pixels in [1, 7, 23] {
                 let expected = tr::Raster::fitted(&full.raster, max_pixels);
                 SHOWN_RGBA_BYTES.with(|n| n.set(0));
                 SHOWN_SCRATCH_BYTES.with(|n| n.set(0));
-                let fitted = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, max_pixels, &|_, _| true).unwrap();
+                let fitted = shown_raster(&inks, None, &shown, true, MAX_MATCH_INKS, max_pixels, &|_, _| true).unwrap();
                 assert_eq!(fitted.raster, expected, "{width} × {height}, limit {max_pixels}");
                 assert_eq!(fitted.counts, full.counts, "every source pixel contributes to matching");
                 assert_eq!(fitted.exceeded, full.exceeded);
@@ -3032,15 +3105,15 @@ mod cmyk_tests {
         let s = session(true);
         let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
         let inks = Inks::new(16_385, 2, (0..32_770u32).flat_map(|i| [i as u8, (i / 17) as u8, 0, 0]).collect()).unwrap();
-        let full = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, u64::MAX, &|_, _| true).unwrap();
+        let full = shown_raster(&inks, None, &shown, true, MAX_MATCH_INKS, u64::MAX, &|_, _| true).unwrap();
         SHOWN_SCRATCH_BYTES.with(|n| n.set(0));
-        let fitted = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, 16_384, &|_, _| true).unwrap();
+        let fitted = shown_raster(&inks, None, &shown, true, MAX_MATCH_INKS, 16_384, &|_, _| true).unwrap();
         assert_eq!(fitted.raster, tr::Raster::fitted(&full.raster, 16_384));
         assert_eq!(fitted.counts, full.counts);
         assert!(SHOWN_SCRATCH_BYTES.with(std::cell::Cell::get) <= 32 * 1024, "scratch stays bounded across wide rows");
         let calls = std::cell::Cell::new(0);
         let before = SHOWN_PIXELS.with(std::cell::Cell::get);
-        let result = shown_raster(&inks, &shown, true, MAX_MATCH_INKS, 16_384, &|_, _| {
+        let result = shown_raster(&inks, None, &shown, true, MAX_MATCH_INKS, 16_384, &|_, _| {
             calls.set(calls.get() + 1);
             calls.get() < 2
         });
