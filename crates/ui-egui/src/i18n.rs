@@ -585,8 +585,9 @@ fn script_file_message(lang: Lang, text: &str) -> Option<String> {
         return None;
     }
     for key in ["path", "_1"] {
-        if let Some(template) = i18n().get(lang, "@msg", &format!("{reason}: {{{key}}}")) {
-            return Some(fmt_plain(template, &[(key, path)]));
+        let placeholder = format!("{{{key}}}");
+        if let Some(template) = i18n().get(lang, "@msg", &format!("{reason}: {placeholder}")) {
+            return Some(template.replace(&placeholder, path));
         }
     }
     i18n().message_exact(lang, reason).map(|shown| format!("{shown}: {path}"))

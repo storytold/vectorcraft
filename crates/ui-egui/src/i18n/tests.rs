@@ -3133,6 +3133,10 @@ fn swedish_file_progress_and_errors_keep_user_names() {
             .unwrap_or_else(|| format!("{}: {path}", message(language, denial)));
         assert_eq!(message(language, &denial_with_path), expected);
     }
+    let isolated = "Proof \u{2068}draft\u{2069}.svg";
+    let german = lang("de");
+    let german_denial = i18n().get(german, "@msg", "Script file access denied: {path}").expect("the German diagnostic takes a path");
+    assert_eq!(message(german, &format!("{denial}: {isolated}")), german_denial.replace("{path}", isolated));
     let arabic = lang("ar");
     let existing = i18n().get(arabic, "@msg", "Script file access denied: {_1} isn't valid text").expect("the existing diagnostic is translated");
     assert_eq!(message(arabic, &format!("{denial}: {path}")), fmt(existing, &[("_1", "report")]));
