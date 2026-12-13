@@ -513,12 +513,13 @@ struct World {
 
 /// The choices outside the documents that a script's commands can change: the preferences, the
 /// global edit options, the Select Similar Objects attribute, the recent URLs, the chosen gradient stop, freeform point and appearance
-/// item, the Eyedropper's sample, the envelope defaults, the Caps Lock state and whether Overprint
-/// Preview turns on when the run ends.
+/// item, the Eyedropper's sample, the envelope defaults, the Caps Lock state, whether `view.capsLock` set it, and
+/// whether Overprint Preview turns on when the run ends.
 #[derive(Clone)]
 struct Choices {
     prefs: crate::Prefs,
     caps_lock: bool,
+    caps_lock_set: bool,
     overprint_after_run: bool,
     eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
     global_edit_options: cmd::globaledit::Options,
@@ -536,6 +537,7 @@ impl Choices {
         Self {
             prefs: s.prefs.clone(),
             caps_lock: s.caps_lock,
+            caps_lock_set: s.caps_lock_set,
             overprint_after_run: s.overprint_after_run,
             eyedropper_sample: s.eyedropper_sample.clone(),
             global_edit_options: s.global_edit_options.clone(),
@@ -552,6 +554,7 @@ impl Choices {
     fn put(self, s: &mut Session) {
         s.prefs = self.prefs;
         s.caps_lock = self.caps_lock;
+        s.caps_lock_set = self.caps_lock_set;
         s.overprint_after_run = self.overprint_after_run;
         s.eyedropper_sample = self.eyedropper_sample;
         s.global_edit_options = self.global_edit_options;
@@ -568,6 +571,7 @@ impl Choices {
         use std::mem::swap;
         swap(&mut self.prefs, &mut s.prefs);
         swap(&mut self.caps_lock, &mut s.caps_lock);
+        swap(&mut self.caps_lock_set, &mut s.caps_lock_set);
         swap(&mut self.overprint_after_run, &mut s.overprint_after_run);
         swap(&mut self.eyedropper_sample, &mut s.eyedropper_sample);
         swap(&mut self.global_edit_options, &mut s.global_edit_options);
@@ -2835,6 +2839,7 @@ impl Session {
         if self.caps_lock == job.world.start_caps_lock {
             self.caps_lock = job.world.choices.caps_lock;
         }
+        self.caps_lock_set |= job.world.choices.caps_lock_set;
         note_ids(self);
         raise_ids(self);
         // The selected gradient stop, midpoint and freeform point before the run: Undo of the run's step puts them back.
