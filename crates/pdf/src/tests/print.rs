@@ -45,6 +45,23 @@ fn settings(v: serde_json::Value) -> PrintSettings {
     serde_json::from_value(v).unwrap()
 }
 
+#[test]
+fn canceled_print_returns_no_pdf_and_the_next_print_succeeds() {
+    let d = doc(100.0, 100.0, &[(Rect::new(10.0, 10.0, 90.0, 90.0), rgb(1.0, 0.0, 0.0))]);
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    let result = vectorcraft_doc::cancel::scope(&token, None, || print(&d, &PrintOptions::default()));
+    assert!(matches!(result, Err(PdfError::Cancelled)));
+    let plans = [false, true].map(|postscript| {
+        let opts = PrintOptions { postscript, ..Default::default() };
+        let result = vectorcraft_doc::cancel::scope(&token, None, || plan(&d, &opts));
+        matches!(result, Err(PdfError::Cancelled))
+    });
+    assert_eq!(plans, [true, true]);
+    let report = print(&d, &PrintOptions::default()).unwrap();
+    assert!(!report.bytes.is_empty());
+}
+
 fn job(d: &Document, v: serde_json::Value) -> PrintReport {
     let opts = PrintOptions { settings: settings(v), created: Some(1_791_200_000), uncompressed: true, ..Default::default() };
     print(d, &opts).unwrap()
