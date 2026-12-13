@@ -1,10 +1,12 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::connector::{Binding, Connector, Route};
-use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, NodeId, Selection};
+use vectorcraft_doc::dependencies::dependency_order;
+use vectorcraft_doc::{Appearance, Arrowhead, Document, Node, NodeId, Selection, SymbolBoxes};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or};
 
@@ -102,20 +104,50 @@ pub(crate) fn refresh(doc: &mut Arc<Document>, prior_edit: Option<(&Document, &S
     if !doc.connectors {
         return None;
     }
-    let mut pending = Vec::new();
-    let mut any = false;
-    let boxes = doc.symbol_boxes();
+    let mut routes = Vec::new();
+    let mut groups = Vec::new();
     doc.walk(|node| {
-        let Some(mut connector) = node.extras().connector else { return };
-        let Some(path) = node.path_data() else {
-            pending.push((node.id, None));
-            return;
-        };
-        let Some([a, b]) = ends(path) else {
-            pending.push((node.id, None));
-            return;
-        };
-        any = true;
+        if let Some(connector) = node.extras().connector {
+            routes.push((node, PreparedRoute::new(node, connector, prior_edit)));
+        }
+        if let Some(group) = node.extras().objects_on_path.as_deref()
+            && node.children().is_some_and(|children| children.iter().any(|child| child.id == group.path))
+        {
+            groups.push((node.id, group.path));
+        }
+    });
+    let any = routes.iter().any(|(_, route)| route.connector.is_some());
+    if let Some(order) = PlacementOrder::new(doc, &routes, groups) {
+        let routes: Vec<_> = routes.into_iter().map(|(_, route)| route).collect();
+        return order.refresh(doc, &routes, selection);
+    }
+    let boxes = doc.symbol_boxes();
+    let pending: Vec<_> = routes.iter().filter_map(|(node, route)| route.change(node, doc, &boxes, false).map(|change| (node.id, change))).collect();
+    drop(boxes);
+    if pending.is_empty() {
+        if doc.connectors != any {
+            Arc::make_mut(doc).connectors = any;
+        }
+        return None;
+    }
+    let before_route = doc.clone();
+    let doc = Arc::make_mut(doc);
+    doc.connectors = any;
+    for (id, change) in pending {
+        change.apply(doc, id, selection);
+    }
+    Some(before_route)
+}
+
+struct PreparedRoute {
+    id: NodeId,
+    connector: Option<Connector>,
+}
+
+impl PreparedRoute {
+    fn new(node: &Node, mut connector: Connector, prior_edit: Option<(&Document, &Selection)>) -> Self {
+        let Some([a, b]) = node.path_data().and_then(ends) else { return Self { id: node.id, connector: None } };
+        // Detect a drag before moving path members. Their automatic motion does not detach a port.
         if let Some((before, selected)) = prior_edit
             && let Some(old) = before.node(node.id)
             && old.extras().connector == Some(connector)
@@ -130,31 +162,37 @@ pub(crate) fn refresh(doc: &mut Arc<Document>, prior_edit: Option<(&Document, &S
                 connector.end = None;
             }
         }
-        let start = connector.start.and_then(|b| b.resolve(doc, &boxes));
-        let end = connector.end.and_then(|b| b.resolve(doc, &boxes));
+        Self { id: node.id, connector: Some(connector) }
+    }
+
+    fn change(&self, node: &Node, doc: &Document, boxes: &SymbolBoxes, cyclic: bool) -> Option<RouteChange> {
+        let Some(mut connector) = self.connector else { return Some(RouteChange { connector: None, path: None }) };
+        let path = node.path_data()?;
+        let [a, b] = ends(path)?;
+        let start = connector.start.and_then(|b| b.resolve(doc, boxes));
+        let end = connector.end.and_then(|b| b.resolve(doc, boxes));
         connector.start = connector.start.filter(|_| start.is_some());
         connector.end = connector.end.filter(|_| end.is_some());
         let (new_a, a_dir) = start.unwrap_or((a, Vec2::ZERO));
         let (new_b, b_dir) = end.unwrap_or((b, Vec2::ZERO));
-        let route = (start.is_some() || end.is_some()).then(|| connector.route.path(new_a, new_b, a_dir, b_dir));
-        if node.extras().connector != Some(connector) || route.as_ref().is_some_and(|p| p != path) {
-            pending.push((node.id, Some((connector, route))));
-        }
-    });
-    drop(boxes);
-    if pending.is_empty() {
-        if doc.connectors != any {
-            Arc::make_mut(doc).connectors = any;
-        }
-        return None;
+        // Old files and a newly attached object can form a cycle. Keep the explicit endpoints
+        // and stored links until an edit breaks the cycle. A repeated reroute can drift forever.
+        let path =
+            (!cyclic && (start.is_some() || end.is_some())).then(|| connector.route.path(new_a, new_b, a_dir, b_dir)).filter(|next| next != path);
+        (node.extras().connector != Some(connector) || path.is_some()).then_some(RouteChange { connector: Some(connector), path })
     }
-    let before_route = doc.clone();
-    let doc = Arc::make_mut(doc);
-    doc.connectors = any;
-    for (id, edit) in pending {
-        let Some(node) = doc.node_mut(id) else { continue };
-        node.extras_mut().connector = edit.as_ref().map(|(c, _)| *c);
-        if let Some((_, Some(new))) = edit
+}
+
+struct RouteChange {
+    connector: Option<Connector>,
+    path: Option<PathData>,
+}
+
+impl RouteChange {
+    fn apply(self, doc: &mut Document, id: NodeId, selection: &mut Selection) {
+        let Some(node) = doc.node_mut(id) else { return };
+        node.extras_mut().connector = self.connector;
+        if let Some(new) = self.path
             && let Some(path) = node.path_data_mut()
         {
             if let (Some(old_last), Some(new_last)) = (last_anchor(path), last_anchor(&new))
@@ -172,7 +210,89 @@ pub(crate) fn refresh(doc: &mut Arc<Document>, prior_edit: Option<(&Document, &S
             *path = new;
         }
     }
-    Some(before_route)
+}
+
+struct PlacementOrder {
+    groups: Vec<(NodeId, usize)>,
+    steps: Vec<usize>,
+    cyclic: Vec<bool>,
+    waiting_for_placement: Vec<bool>,
+}
+
+impl PlacementOrder {
+    fn new(doc: &Document, routes: &[(&Node, PreparedRoute)], groups: Vec<(NodeId, NodeId)>) -> Option<Self> {
+        if groups.is_empty() {
+            return None;
+        }
+        let route_by_id: HashMap<_, _> =
+            routes.iter().enumerate().filter(|(_, (_, route))| route.connector.is_some()).map(|(i, (_, route))| (route.id, i)).collect();
+        let groups: Vec<_> = groups.into_iter().filter_map(|(group, path)| Some((group, *route_by_id.get(&path)?))).collect();
+        if groups.is_empty() {
+            return None;
+        }
+        let placement_by_id: HashMap<_, _> =
+            groups.iter().enumerate().map(|(i, &(group, guide))| (group, (routes.len() + i, routes[guide].1.id))).collect();
+        let mut dependencies = vec![Vec::new(); routes.len() + groups.len()];
+        let mut ancestry = HashMap::new();
+        for (i, (_, route)) in routes.iter().enumerate() {
+            let Some(spec) = route.connector else { continue };
+            // A route waits for the path placement that moves it or either of its bound shapes.
+            let nodes = [Some(route.id), spec.start.map(|binding| binding.object), spec.end.map(|binding| binding.object)];
+            for id in nodes.into_iter().flatten() {
+                let ancestors = ancestry.entry(id).or_insert_with(|| doc.ancestry(id).unwrap_or_default());
+                for pair in ancestors.windows(2) {
+                    if let Some(&(placement, path)) = placement_by_id.get(&pair[0])
+                        && path != pair[1]
+                    {
+                        dependencies[i].push(placement);
+                    }
+                }
+            }
+            dependencies[i].sort_unstable();
+            dependencies[i].dedup();
+        }
+        for (i, &(_, guide)) in groups.iter().enumerate() {
+            dependencies[routes.len() + i].push(guide);
+        }
+        let waiting_for_placement = dependencies[..routes.len()].iter().map(|after| !after.is_empty()).collect();
+        let (steps, cyclic) = dependency_order(&dependencies);
+        Some(Self { groups, steps, cyclic, waiting_for_placement })
+    }
+
+    fn refresh(self, doc: &mut Arc<Document>, routes: &[PreparedRoute], selection: &mut Selection) -> Option<Arc<Document>> {
+        let mut before_route = None;
+        let mut rerouted = vec![false; routes.len()];
+        let mut ready: Vec<_> = {
+            let boxes = doc.symbol_boxes();
+            routes
+                .iter()
+                .zip(&self.waiting_for_placement)
+                .map(|(route, &waiting)| if waiting { None } else { doc.node(route.id).and_then(|node| route.change(node, doc, &boxes, false)) })
+                .collect()
+        };
+        for step in self.steps {
+            if let Some(route) = routes.get(step) {
+                let change = if self.waiting_for_placement[step] {
+                    doc.node(route.id).and_then(|node| route.change(node, doc, &doc.symbol_boxes(), self.cyclic[step]))
+                } else {
+                    ready[step].take()
+                };
+                if let Some(change) = change {
+                    before_route.get_or_insert_with(|| doc.clone());
+                    rerouted[step] = change.path.is_some();
+                    change.apply(Arc::make_mut(doc), route.id, selection);
+                }
+            } else {
+                let (group, guide) = self.groups[step - routes.len()];
+                if rerouted[guide] {
+                    let doc = Arc::make_mut(doc);
+                    let placed = super::objects_on_path::place_groups(doc, &[group]);
+                    super::keep_aligned_in(doc, &placed);
+                }
+            }
+        }
+        before_route
+    }
 }
 
 fn last_anchor(path: &PathData) -> Option<usize> {
@@ -327,15 +447,50 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_member_port_updates_the_next_two_connectors_in_order() {
+        let mut session = Session::new();
+        let (_, target) = two_boxes(&mut session);
+        let guide =
+            session.execute("connector.create", &json!({"start": [100, 270], "end": {"object": target, "port": "right"}})).unwrap()["id"].clone();
+        let rect = |session: &mut Session, x: i64| {
+            session.execute("shape.rectangle", &json!({"x": x, "y": 320, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap()
+        };
+        let first = rect(&mut session, 90);
+        let port_shape = rect(&mut session, 280);
+        let same_group = rect(&mut session, 305);
+        session.execute("select.set", &json!({"ids": [port_shape, same_group]})).unwrap();
+        let nested = session.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        session.execute("object.objectsOnPath.attach", &json!({"path": guide, "ids": [first, nested], "pivot": 4, "rotate": 0})).unwrap();
+        let next =
+            session.execute("connector.create", &json!({"start": [320, 270], "end": {"object": port_shape, "port": "right"}})).unwrap()["id"].clone();
+        let [_, end_member] = attach_members(&mut session, &next);
+        let last =
+            session.execute("connector.create", &json!({"start": [320, 220], "end": {"object": end_member, "port": "right"}})).unwrap()["id"].clone();
+        let initial = session.execute("connector.get", &json!({"id": last})).unwrap();
+        let origin = initial["points"][1][0].as_f64().unwrap();
+
+        session.execute("object.move", &json!({"ids": [target], "dx": 20, "dy": 0})).unwrap();
+        for (connector, member) in [(&next, NodeId(port_shape)), (&last, end_member)] {
+            let center = member_center(&session, member);
+            let wire = session.execute("connector.get", &json!({"id": connector})).unwrap();
+            assert_eq!(wire["points"][1], json!([center.x + 10.0, center.y]));
+        }
+        let moved = session.execute("connector.get", &json!({"id": last})).unwrap();
+        assert_eq!(moved["points"][1][0].as_f64().unwrap(), origin + 20.0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute("connector.get", &json!({"id": last})).unwrap(), initial);
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(session.execute("connector.get", &json!({"id": last})).unwrap(), moved);
+    }
+
+    #[test]
     fn a_connector_bound_to_its_own_path_member_does_not_drift_on_unrelated_edits() {
         let mut session = Session::new();
         let (unrelated, _) = two_boxes(&mut session);
         let right = session.execute("shape.rectangle", &json!({"x": 390, "y": 260, "width": 20, "height": 20})).unwrap()["id"].clone();
         let left = session.execute("shape.rectangle", &json!({"x": 90, "y": 250, "width": 20, "height": 20})).unwrap()["id"].clone();
-        let wire = session
-            .execute("connector.create", &json!({"start": [100, 270], "end": {"object": right, "port": "right"}}))
-            .unwrap()["id"]
-            .clone();
+        let wire =
+            session.execute("connector.create", &json!({"start": [100, 270], "end": {"object": right, "port": "right"}})).unwrap()["id"].clone();
         session.execute("object.objectsOnPath.attach", &json!({"path": wire, "ids": [left, right], "pivot": 4, "rotate": 0})).unwrap();
         let query = json!({"id": wire});
         let previous = session.execute("connector.get", &query).unwrap();
@@ -347,6 +502,10 @@ mod tests {
             assert_eq!(session.execute("connector.get", &query).unwrap(), previous);
             assert_eq!(member_center(&session, member), center);
         }
+        session.execute("object.objectsOnPath.detach", &json!({"member": right})).unwrap();
+        let restored = session.execute("connector.get", &query).unwrap();
+        assert_eq!(restored["end"], previous["end"]);
+        assert_eq!(restored["points"][1], json!([center.x + 10.0, center.y]));
     }
 
     #[test]
