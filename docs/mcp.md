@@ -9379,6 +9379,10 @@ at the back in Minus Front, or a line in front in Minus Back), the error says so
 the objects stops with an error and leaves the art unchanged when the paths are too many or too complex to map.
 This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
 they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
+When the selected shapes exceed that budget together, as thousands of expanded blend steps stacked on one another do,
+Unite combines them in runs of up to 64 neighboring shapes and then combines the runs; an object that exceeds the budget
+on its own stops Unite with an error. The other Shape Modes, and the Pathfinders on closed shapes, stop with an error
+that ends "select fewer objects" and leave the art unchanged.
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```

@@ -723,6 +723,31 @@ fn pf_options(s: &mut Session, p: &Value, id: &str) -> Result<PathfinderOptions>
     Ok(options)
 }
 
+/// Most neighboring shapes [`unite_in_runs`] unites in one sweep once the whole stack is too
+/// complex for one.
+const UNITE_RUN: usize = 64;
+
+/// What [`unite_in_runs`] refits each run's union and unites a group among other objects at (pt),
+/// a thousandth of the smallest Pathfinder Options › Precision.
+const UNITE_RUN_PRECISION: f64 = 0.000_001;
+
+/// The union of `paths` (back to front), refit to `precision`. When their segments overlap too
+/// often for one sweep ([`po::PathOpsError::TooComplex`]), as thousands of blend steps stacked on
+/// one another do, the paths are united in runs of at most [`UNITE_RUN`] neighbors, and the runs'
+/// unions are united in the same way. The runs are refit to [`UNITE_RUN_PRECISION`], so a sliver
+/// or a thin bridge that only the final union joins to other art is kept; only the final union
+/// drops pieces thinner than `precision`. A path or run that is too complex on its own is an error.
+fn unite_in_runs(paths: &[(&PathData, FillRule)], precision: f64) -> std::result::Result<PathData, po::PathOpsError> {
+    match po::try_unite_all_with(paths, precision) {
+        Err(po::PathOpsError::TooComplex) if paths.len() > 1 => {}
+        united => return united,
+    }
+    let run = paths.len().div_ceil(2).min(UNITE_RUN);
+    let runs = paths.chunks(run).map(|r| unite_in_runs(r, UNITE_RUN_PRECISION)).collect::<std::result::Result<Vec<_>, _>>()?;
+    let refs: Vec<(&PathData, FillRule)> = runs.iter().filter(|p| !p.is_empty()).map(|p| (p, FillRule::NonZero)).collect();
+    if refs.len() < paths.len() { unite_in_runs(&refs, precision) } else { po::try_unite_all_with(&refs, precision) }
+}
+
 /// Runs `op` on the selection. A step that shares the name of the operation's Pathfinder effect
 /// (Outline, Divide, Minus Back…) keeps that effect's id, so History names it as the effect.
 fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
@@ -819,8 +844,10 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 let top = *top;
                 no_area = no_area || parts.iter().any(|(_, p, r)| has_open_subpath_without_area(p, *r));
                 let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, p, r)| (p, *r)).collect();
+                // The group's union is refit to `UNITE_RUN_PRECISION`; the Shape Mode refits its
+                // result to the precision.
                 push(
-                    po::try_unite_all_with(&refs, options.precision).map_err(|e| EngineError::Other(e.to_string()))?,
+                    unite_in_runs(&refs, UNITE_RUN_PRECISION).map_err(|e| EngineError::Other(e.to_string()))?,
                     FillRule::NonZero,
                     style_of(top),
                     name,
@@ -845,8 +872,16 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         if shapes.iter().any(|s| s.path.subpaths.iter().any(|sp| sp.anchors.iter().any(|a| !(a.p.x.is_finite() && a.p.y.is_finite())))) {
             return Err(EngineError::Other("paths contain invalid coordinates".into()));
         }
-        let mut results = po::try_pathfinder_with(op, &shapes, options.precision)
-            .map_err(|e| EngineError::Other(format!("{label}: {e} to cut with the open paths; select fewer paths")))?;
+        let mut results = if op == PathfinderOp::Unite {
+            let refs: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
+            let united = unite_in_runs(&refs, options.precision).map_err(|e| EngineError::Other(format!("{label}: {e}")))?;
+            // The union keeps the front-most shape's style, as `po::pathfinder_with` does.
+            let key = shapes.last().map_or(0, |s| s.key);
+            vec![po::Shape::new(united, FillRule::NonZero, key)]
+        } else {
+            po::try_pathfinder_with(op, &shapes, options.precision)
+                .map_err(|e| EngineError::Other(format!("{label}: {e} to cut with the open paths; select fewer paths")))?
+        };
         if options.remove_unpainted && matches!(op, PathfinderOp::Divide | PathfinderOp::Outline) {
             // Pathfinder Options › Divide and Outline Will Remove Unpainted Artwork: the pieces
             // of objects with no fill (or only hidden ones) go.
@@ -859,6 +894,14 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
             }
         }
         if results.iter().all(|r| r.path.is_empty()) {
+            // The other operations, Divide with open paths aside, build one planar map of every
+            // shape (closed), which gives no pieces when the shapes are too complex for it.
+            if op != PathfinderOp::Unite && !(op == PathfinderOp::Divide && po::has_open_path(&shapes)) {
+                let refs: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
+                if let Err(e @ po::PathOpsError::TooComplex) = po::try_boolean_n(&refs, |_| false) {
+                    return Err(EngineError::Other(format!("{label}: {e}; select fewer objects")));
+                }
+            }
             // The lines left the result empty when the other shapes give a result without them, or
             // when nothing else is selected. A closed shape without area stays among the others.
             let lines_emptied = no_area && {

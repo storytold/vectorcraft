@@ -364,6 +364,127 @@ fn unite_with_group() {
     assert!((area_of(&s, r[0]) - (100.0 + 100.0 + 200.0 - 25.0 - 25.0)).abs() < 1.0);
 }
 
+/// 1,600 squares of side 100 around (200, 200), each turned 0.02° further than the one behind it,
+/// as a blend of a turning square expands into: their edges overlap too often for one sweep.
+fn turned_square_stack(s: &mut Session) -> Vec<NodeId> {
+    let ids: Vec<NodeId> = (0..1_600).map(|_| rect(s, 0.0, 0.0, 1.0, 1.0)).collect();
+    s.edit("turned squares", |d, _| {
+        for (i, id) in ids.iter().enumerate() {
+            let a = (i as f64 * 0.02).to_radians();
+            let corners: Vec<Point> = [(-50.0, -50.0), (50.0, -50.0), (50.0, 50.0), (-50.0, 50.0)]
+                .iter()
+                .map(|&(x, y)| Point::new(200.0 + x * a.cos() - y * a.sin(), 200.0 + x * a.sin() + y * a.cos()))
+                .collect();
+            let NodeKind::Path { path, .. } = &mut d.node_mut(*id).unwrap().kind else { panic!("expected a path") };
+            *path = PathData::new(vec![SubPath::polyline(&corners, true)]);
+        }
+        Ok(())
+    })
+    .unwrap();
+    ids
+}
+
+/// Unite combines a stack whose edges overlap too often for one sweep (as 2,000 blend steps
+/// expanded on top of one another do) into one outline, run by run, instead of giving no result.
+/// Two strips thinner than the precision, one behind the stack and one in front of it so they fall
+/// in different runs, share an edge and are kept as the one strip thicker than it they make.
+#[test]
+fn unite_combines_a_stack_too_complex_for_one_sweep() {
+    let mut s = session();
+    let back = rect(&mut s, 500.0, 500.0, 100.0, 0.008);
+    let stack = turned_square_stack(&mut s);
+    let front = rect(&mut s, 500.0, 500.008, 100.0, 0.008);
+    let paths: Vec<(PathData, FillRule)> = stack.iter().map(|id| path_of(&s, *id)).collect();
+    let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
+    assert!(
+        matches!(craft_pathops::try_unite_all_with(&refs, craft_pathops::DEFAULT_PRECISION), Err(craft_pathops::PathOpsError::TooComplex)),
+        "one sweep must refuse the stack"
+    );
+    let outline = stack.iter().map(|id| bounds(&s, *id)).reduce(|a, b| a.union(b)).unwrap();
+    let mut selected = vec![back.0];
+    selected.extend(stack.iter().map(|i| i.0));
+    selected.push(front.0);
+    s.execute("select.set", &json!({ "ids": selected })).unwrap();
+    let r = ids(&s.execute("object.pathfinder.unite", &json!({})).unwrap());
+    assert_eq!(r.len(), 1);
+    let (path, rule) = path_of(&s, r[0]);
+    assert_eq!(path.subpaths.len(), 2, "the stack's outline and the strip");
+    let expected = outline.union(Rect::new(500.0, 500.0, 600.0, 500.016));
+    assert!(close(bounds(&s, r[0]), expected, 0.05), "{:?} vs {expected:?}", bounds(&s, r[0]));
+    let area = craft_pathops::area(&path, rule) - 1.6;
+    assert!(area > 10_000.0 && area < outline.area(), "{area}");
+    assert!(stack.iter().all(|id| s.doc().unwrap().doc.node(*id).is_none()));
+
+    // The same stack as a group, among other objects, acts as one shape the same way.
+    let mut s = session();
+    let stack = turned_square_stack(&mut s);
+    s.execute("select.set", &json!({"ids": stack.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let apart = rect(&mut s, 500.0, 500.0, 10.0, 10.0);
+    s.execute("select.set", &json!({"ids": [g, apart.0]})).unwrap();
+    let r = ids(&s.execute("object.pathfinder.unite", &json!({})).unwrap());
+    let (path, rule) = path_of(&s, r[0]);
+    assert_eq!(path.subpaths.len(), 2, "the stack's outline and the square apart");
+    assert!((craft_pathops::area(&path, rule) - area - 100.0).abs() < 1.0);
+}
+
+/// Unite keeps the thicker strip a thin strip in a complex group and an adjoining object make together.
+#[test]
+fn unite_keeps_a_strip_that_a_group_and_another_object_make_together() {
+    let mut s = session();
+    let back = rect(&mut s, 500.0, 500.0, 100.0, 0.008);
+    let stack = turned_square_stack(&mut s);
+    let mut selected = vec![back.0];
+    selected.extend(stack.iter().map(|i| i.0));
+    s.execute("select.set", &json!({"ids": selected})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let front = rect(&mut s, 500.0, 500.008, 100.0, 0.008);
+    s.execute("select.set", &json!({"ids": [g, front.0]})).unwrap();
+    let r = ids(&s.execute("object.pathfinder.unite", &json!({})).unwrap());
+    let (path, _) = path_of(&s, r[0]);
+    assert_eq!(path.subpaths.len(), 2, "the stack's outline and the strip");
+    assert!(bounds(&s, r[0]).y1 > 500.012);
+}
+
+/// The Shape Modes that build one planar map of every shape say the stack is too complex, and
+/// leave the art and the undo history as they were, instead of reporting an empty result.
+#[test]
+fn shape_modes_refuse_a_stack_too_complex_for_their_map() {
+    let mut s = session();
+    let stack = turned_square_stack(&mut s);
+    s.execute("select.set", &json!({"ids": stack.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.minusFront", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("too often to combine; select fewer objects"), "{e}");
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// One path too complex to unite on its own is an error that says so.
+#[test]
+fn unite_reports_one_path_too_complex_to_combine() {
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 1.0, 1.0);
+    // 3,000 chords through one center: every pair of their bounds overlaps there.
+    let star: Vec<Point> = (0..3_000)
+        .map(|i| {
+            let a = i as f64 * std::f64::consts::PI * (1.0 + 1.0 / 3_000.0);
+            Point::new(200.0 + 100.0 * a.cos(), 200.0 + 100.0 * a.sin())
+        })
+        .collect();
+    s.edit("star", |d, _| {
+        let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected a path") };
+        *path = PathData::new(vec![SubPath::polyline(&star, true)]);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Unite: the shapes cross themselves and each other too often to combine"), "{e}");
+    assert!(s.doc().unwrap().doc.node(id).is_some());
+}
+
 fn name_sources(s: &mut Session, a: NodeId, b: NodeId, names: [Option<&str>; 2]) {
     s.edit("Name sources", |d, _| {
         for (id, name) in [(a, names[0]), (b, names[1])] {
