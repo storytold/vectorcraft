@@ -1767,6 +1767,46 @@ fn marquee_selects_type_it_touches() {
     assert_eq!(a, vec![Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": rect.0, "anchors": [[0, 1]]}], "mode": "set"}))]);
 }
 
+/// A Direct Selection marquee that reaches only a linked PDF page selects the page whole and says
+/// once, in the status bar, why it picks no anchor points; one that also picks a path's anchors
+/// says nothing, and so does Group Selection's marquee.
+#[test]
+fn a_marquee_over_only_a_linked_page_says_why_it_picks_no_anchors() {
+    let (mut d, rect) = doc_with_rect();
+    let page = add_linked_page(&mut d, Rect::new(300.0, 100.0, 400.0, 200.0), "/art/reference.pdf");
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 365.0));
+    let (s, p) = (Selection::default(), paint());
+    let cx = cx(&d, &s, &p);
+    let marquee = |t: &mut DirectSelectionTool, from: (f64, f64), to: (f64, f64)| {
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, from.0, from.1));
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, to.0, to.1));
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Up, to.0, to.1))
+    };
+    // From the empty canvas above the page into it.
+    let a = marquee(&mut DirectSelectionTool::new(false), (280.0, 80.0), (350.0, 150.0));
+    assert_eq!(
+        a,
+        vec![
+            Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": page.0, "anchors": []}], "mode": "set"})),
+            Action::Status(crate::xform::LINKED_PAGE.into())
+        ]
+    );
+    // From below the rectangle, across its bottom-right corner and into the page.
+    let a = marquee(&mut DirectSelectionTool::new(false), (150.0, 250.0), (350.0, 150.0));
+    assert!(!a.iter().any(|x| matches!(x, Action::Status(_))), "{a:?}");
+    assert!(matches!(&a[0], Action::Exec(_, v) if v["items"][0]["id"] == rect.0), "{a:?}");
+    let a = marquee(&mut DirectSelectionTool::new(true), (280.0, 80.0), (350.0, 150.0));
+    assert!(!a.iter().any(|x| matches!(x, Action::Status(_))), "{a:?}");
+    let a = marquee(&mut DirectSelectionTool::new(false), (280.0, 80.0), (375.0, 150.0));
+    assert_eq!(
+        a,
+        vec![
+            Action::Exec("select.anchorsMany".into(), json!({"items": [{"id": page.0, "anchors": []}], "mode": "set"})),
+            Action::Exec("guide.select".into(), json!({"indexes": [0], "toggle": true}))
+        ]
+    );
+}
+
 /// A Direct Selection marquee across a member of an Intertwine group selects the member's anchors,
 /// as in a plain group, and not the Intertwine group whole; a Group Selection marquee selects the
 /// member whole.
@@ -3605,4 +3645,25 @@ fn the_highlighted_anchor_of_two_selected_groups_is_the_one_a_press_takes() {
         assert_eq!(pressed, Some(front_path), "a press takes the front anchor (selected {order:?})");
         assert_eq!(hovered_anchor(&c, corner), Some((front_path, corner)), "the front anchor is highlighted (selected {order:?})");
     }
+}
+
+/// Retained spine picks do not hide a notice for this gesture's page-only hits.
+#[test]
+fn linked_page_notice_uses_current_spine_hits() {
+    let (mut d, blend) = blend_doc_with_three_spine_points();
+    add_linked_page(&mut d, Rect::new(300.0, 100.0, 400.0, 200.0), "/art/page.pdf");
+    let mut selection = Selection::default();
+    selection.set([blend]);
+    let paint = paint();
+    let cx = cx(&d, &selection, &paint);
+    let mut tool = DirectSelectionTool::new(false);
+    let shift = Mods { shift: true, ..Mods::default() };
+    tool.spine = Some((blend, 1));
+    let actions = spine_marquee(&mut tool, &cx, (280.0, 80.0), (350.0, 150.0), shift);
+    assert!(actions.contains(&Action::Status(crate::xform::LINKED_PAGE.into())));
+    assert_eq!(tool.spine, Some((blend, 1)));
+    let actions = spine_marquee(&mut tool, &cx, (280.0, 80.0), (150.0, 320.0), shift);
+    assert!(!actions.iter().any(|a| matches!(a, Action::Status(_))));
+    let actions = spine_marquee(&mut tool, &cx, (450.0, 80.0), (480.0, 150.0), shift);
+    assert!(!actions.iter().any(|a| matches!(a, Action::Status(_))));
 }

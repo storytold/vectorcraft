@@ -125,7 +125,7 @@ use std::sync::{Arc, Weak};
 
 use craft::behavior::edit_history::{EditHistory, Step};
 use craft::behavior::{ColumnKey, ColumnWidth, EditEvent, IconId, Mixed, Selection, SelectionChange, keyed};
-use craft::color_ui::ui::{ChannelRow, ChannelUnit, ColorPanelMode, DiscRadius, patch_at};
+use craft::color_ui::ui::{ChannelRow, ChannelRule, ChannelUnit, ColorPanelMode, DiscRadius, patch_at};
 use craft::theme::variant::Tone;
 use craft::theme::{ModelValues, Rgba, Srgba};
 use craft::ui::buttons::{IconButton, ToggleButton};
@@ -166,7 +166,7 @@ use crate::VectorcraftApp;
 use crate::panels::color::{color_of_values, working_rgb};
 use crate::panels::library_panel;
 use crate::panels::swatches::{DOCUMENT_SWATCHES, colour_libraries, limit_key};
-use crate::panels::{c32, srgba, whole_steps};
+use crate::panels::{c32, ink_steps, srgba, whole_steps};
 
 /// The dialog kind of Recolor Artwork.
 pub const KIND: &str = "recolor";
@@ -3204,6 +3204,12 @@ fn global_sliders(ui: &mut Ui, d: &mut Fields, sample: Color) {
     }
 }
 
+/// The rule of a `mode` slider over `lo..=hi`: CMYK percents take the scope's ink decimals, the other channels whole
+/// steps.
+fn slider_rule(ui: &Ui, mode: ColorPanelMode, lo: f64, hi: f64) -> ChannelRule {
+    if mode == ColorPanelMode::CmykSliders { ink_steps(ui, lo..=hi) } else { whole_steps(lo..=hi) }
+}
+
 /// The color sliders, two to a line: they edit row `row`'s new color (the others keep theirs) in
 /// the mode of [`mode_menu`], or its tint of a spot color of the library. Without a row they are
 /// disabled. Returns true when they changed a row.
@@ -3218,7 +3224,7 @@ fn sliders(ui: &mut Ui, feed: &Feed, d: &mut Fields, rows: &mut [Value], row: Op
                 Row::new().show(ui, |ui, _| {
                     for &(name, lo, hi, unit) in pair {
                         // A disabled row edits nothing: its output has no edit to read.
-                        let _ = ChannelRow::new(name, Bind::given(lo), whole_steps(lo..=hi)).short(name).unit(unit).show(ui);
+                        let _ = ChannelRow::new(name, Bind::given(lo), slider_rule(ui, mode, lo, hi)).short(name).unit(unit).show(ui);
                     }
                 });
             }
@@ -3253,7 +3259,7 @@ fn sliders(ui: &mut Ui, feed: &Feed, d: &mut Fields, rows: &mut [Value], row: Op
                 for (k, &(name, lo, hi, unit)) in pair.iter().enumerate() {
                     let n = line * 2 + k;
                     let value = f64::from(comps.get(n).copied().unwrap_or(0.0));
-                    let Some(out) = ChannelRow::new(name, Bind::given(value), whole_steps(lo..=hi))
+                    let Some(out) = ChannelRow::new(name, Bind::given(value), slider_rule(ui, mode, lo, hi))
                         .short(name)
                         .unit(unit)
                         .track(track(mode, &comps, n, lo, hi))

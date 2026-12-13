@@ -15,7 +15,10 @@ use vectorcraft_tools::builder::is_live_paint;
 
 use super::appearance::{ItemTarget, edit_items, item_target, targets_contents};
 use super::paint::{live_paint_parts_skipped, painted};
-use super::{CommandSpec, Result, Session, always, appearance_owner, bad, bool_or, cmd, has_doc, index_opt, ok, str_param};
+use super::{
+    CommandSpec, Result, Session, always, appearance_owner, bad, check_numbers, check_switches, cmd, has_doc, index_opt, ok, str_param, switch_or,
+    text_param,
+};
 use crate::DocState;
 use crate::inspect::{ALIGNS, CAPS, JOINS, StrokeMixed, node_stroke, scale_layer, text_strokes};
 
@@ -130,9 +133,10 @@ pub(crate) struct StrokeChange {
     align: Option<StrokeAlign>,
 }
 
-/// The value param `key` names in `table` (see [`crate::inspect::CAPS`]); `None` when absent.
+/// The value param `key` names in `table` (see [`crate::inspect::CAPS`]); `None` when absent, an error
+/// when it is not a string or names nothing there.
 fn named<T: Copy>(table: &[(T, &str)], p: &Value, key: &str, cmd: &str) -> Result<Option<T>> {
-    let Some(s) = str_param(p, key) else { return Ok(None) };
+    let Some(s) = text_param(p, key, cmd)? else { return Ok(None) };
     let s = if key == "cap" && s == "projecting" { "square" } else { s };
     match table.iter().find(|(_, n)| *n == s) {
         Some((v, _)) => Ok(Some(*v)),
@@ -141,7 +145,10 @@ fn named<T: Copy>(table: &[(T, &str)], p: &Value, key: &str, cmd: &str) -> Resul
 }
 
 impl StrokeChange {
+    /// Reads `p`, the params of `cmd`. A value of the wrong type is an error, so `cmd` changes nothing.
     pub(crate) fn parse(p: &Value, cmd: &str) -> Result<Self> {
+        check_numbers(p, &["weight", "miterLimit", "dashOffset"], cmd)?;
+        check_switches(p, &["alignDashes"], cmd)?;
         let num = |k: &str| p.get(k).and_then(Value::as_f64);
         let dash = match p.get("dash") {
             None => None,
@@ -346,13 +353,13 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let (sa, ea) = (arrow("startArrow")?, arrow("endArrow")?);
-    let arrow_align = match str_param(p, "arrowAlign") {
+    let arrow_align = match text_param(p, "arrowAlign", C)? {
         None => None,
         Some("extend") => Some(ArrowAlign::Extend),
         Some("tip") => Some(ArrowAlign::Tip),
         Some(o) => return Err(bad(C, format!("arrowAlign must be extend|tip, got {o}"))),
     };
-    let profile = match str_param(p, "profile") {
+    let profile = match text_param(p, "profile", C)? {
         None => None,
         Some(id) => Some(s.resolve_profile(id).ok_or_else(|| bad(C, format!("unknown profile {id} (see stroke.widthProfile.list)")))?),
     };
@@ -837,13 +844,13 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
             Some((f(0).ok_or_else(|| bad(C, "bad arrowScale"))?, f(1).ok_or_else(|| bad(C, "bad arrowScale"))?))
         }
     };
-    let flip = match str_param(p, "flipProfile") {
+    let flip = match text_param(p, "flipProfile", C)? {
         None => None,
         Some("along") => Some(true),
         Some("across") => Some(false),
         Some(o) => return Err(bad(C, format!("flipProfile must be along|across, got {o}"))),
     };
-    let swap = bool_or(p, "swapArrows", false);
+    let swap = switch_or(p, "swapArrows", false, C)?;
     let brush = match p.get("brush") {
         None => None,
         Some(Value::Null) => Some(None),
@@ -855,7 +862,7 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // As stroke.set: the stroke the Live Paint Bucket paints with changes; the selection keeps its own.
     // A brush still goes to the selection, and new art has no brush for `defaultsOnly` to set.
-    if brush.is_some() && super::switch_or(p, "defaultsOnly", false, C)? {
+    if brush.is_some() && switch_or(p, "defaultsOnly", false, C)? {
         return Err(bad(C, "`defaultsOnly` cannot be combined with `brush`"));
     }
     let bucket_p = if brush.is_none() { super::paint::tool_color_params(s, p, C, true)? } else { None };
@@ -1027,7 +1034,7 @@ fn set_profile_order(s: &mut Session, order: Vec<String>) {
 fn profile_add(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.widthProfile.add";
     let profile = s.profile_to_add().map_err(|e| bad(C, e))?;
-    let name = match str_param(p, "name").map(str::trim) {
+    let name = match text_param(p, "name", C)?.map(str::trim) {
         None => s.next_profile_name(),
         Some("") => return Err(bad(C, "the name is empty")),
         Some(n) if s.profile_name_taken(n) => return Err(bad(C, format!("a profile is already called {n}"))),
@@ -1039,7 +1046,7 @@ fn profile_add(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn profile_delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.widthProfile.delete";
-    let name = match str_param(p, "name") {
+    let name = match text_param(p, "name", C)? {
         Some(n) => n.to_string(),
         None => {
             let shown = s.shown_stroke().and_then(|st| st.profile);

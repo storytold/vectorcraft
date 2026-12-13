@@ -3085,10 +3085,69 @@ fn the_control_bar_leaves_members_out_in_its_priority_order() {
     select(&mut bar, json!([rect]));
     let [x, y, w, h] = BAR_FIELDS;
     let seen = control_bar_widths(&mut bar, &["Horizontal Align Left", x, y, w, h]);
-    assert!(seen.iter().all(|s| s[2..].iter().all(|f| *f == s[1])), "the four fields show or go together");
+    assert_eq!(seen.len(), 226);
     assert!(seen.iter().any(|s| s[0] && s[1]), "a wide bar shows the fields and the Align buttons");
-    assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows the Align buttons without the fields");
+    assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows the Align buttons without X and Y");
+    assert!(seen.iter().all(|s| !s[0] || s[3] && s[4]), "the Align buttons leave before Width and Height");
     left_first(&mut bar, "a rectangle", x, "Opacity:");
+}
+
+#[test]
+fn the_control_bar_keeps_size_and_aspect_lock_when_position_does_not_fit() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.ui_scaling = 1.25;
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("window.workspace", json!({"name": "Touch"})).unwrap();
+    let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [rect]})).unwrap();
+    let mut bar = control_shown(app);
+    let [x, y, w, h] = BAR_FIELDS;
+    let lock = "Maintain aspect ratio";
+    let reference = "Reference point";
+    for units in ["Points", "Millimeters"] {
+        bar.app().run("document.setUnits", json!({"units": units})).unwrap();
+        // The reported window was 1026 pixels wide at 125% UI scaling.
+        bar.room(egui::vec2(1026.0 / 1.25, 300.0)).settle();
+        assert!([w, lock, h].into_iter().all(|name| bar.find(name).is_some()), "{units}: dimensions at the reported width: {:?}", bar.names());
+        let seen = control_bar_widths(&mut bar, &[x, y, w, lock, h, reference]);
+        assert_eq!(seen.len(), 226);
+        assert!(seen.iter().any(|s| s[5]), "{units}: a wide bar shows the reference point");
+        assert!(seen.iter().all(|s| s[0] == s[1]), "{units}: X and Y fit together");
+        assert!(seen.iter().all(|s| s[2] == s[3] && s[2] == s[4]), "{units}: Width, Height and the lock fit together");
+        assert!(seen.iter().all(|s| !s[0] || s[2]), "{units}: X and Y only fit with the size");
+        assert!(seen.iter().all(|s| !s[5] || s[0]), "{units}: the reference point leaves before X and Y");
+        assert!(seen.iter().any(|s| s[2] && !s[0]), "{units}: some width keeps size without the position");
+    }
+
+    bar.app().run("document.setUnits", json!({"units": "Points"})).unwrap();
+    bar.app().run("prefs.set", json!({"key": "constrainProportions", "value": false})).unwrap();
+    bar.room(egui::vec2(1026.0 / 1.25, 300.0)).settle();
+    let width = [Role::SPIN_BUTTON, Role::TEXT_INPUT]
+        .into_iter()
+        .flat_map(|role| bar.fixture.by_role(role))
+        .find(|t| bar.tree().name_of(t.node) == Some(w))
+        .expect("the Width input");
+    bar.click(lock).settle();
+    assert!(bar.app().session.prefs.constrain_proportions, "the lock enables proportional resizing");
+    bar.fixture.click(&width).key(egui::Key::A, egui::Modifiers::COMMAND).type_text("60");
+    bar.run_fired();
+    assert_eq!(bar.fixture.target(width.node).unwrap().rect, width.rect, "typing a value keeps the editing field in place");
+    bar.key(egui::Key::Enter).settle();
+    let bounds = bar.app().selection_box().unwrap().rect;
+    assert!((bounds.width() - 60.0).abs() < 0.01, "Width changed to 60 points");
+    assert!((bounds.height() - 40.0).abs() < 0.01, "Height kept the original proportions");
+    assert!(bar.shows("Transform"), "the popover link is still available");
+
+    let from = caption(&bar, w).expect("the Width caption").rect.center();
+    let by = egui::vec2(24.0, 0.0);
+    bar.fixture.drag_hold_at(from, by);
+    bar.run_fired();
+    assert_eq!(bar.fixture.target(width.node).unwrap().rect, width.rect, "scrubbing keeps the Width field in place");
+    bar.fixture.release_at(from + by);
+    bar.run_fired();
+    let scrubbed = bar.app().selection_box().unwrap().rect;
+    assert!((scrubbed.width() - bounds.width()).abs() > 0.01, "dragging the Width caption resized the object");
 }
 
 /// At every width the Control bar shows a shape tool's number fields on its one line, each label beside its box, or
@@ -4274,8 +4333,8 @@ fn properties_paint_chips_close_their_popover_on_a_second_click() {
 
 /// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
 /// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1720 points it
-/// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points the fields leave and
-/// every node the bar keeps lies inside it.
+/// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points every node the bar
+/// keeps lies inside it.
 #[test]
 fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -4302,7 +4361,6 @@ fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
     assert!(bar.texts().iter().any(|t| t.text == tip), "the tooltip reads {tip}: {:?}", bar.texts());
     bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
     bar.room(egui::vec2(1000.0, 300.0)).settle();
-    assert!([x, y, w, h].iter().all(|field| bar.find(field).is_none()), "1000: the fields leave: {:?}", bar.names());
     for key in bar.tree().keys() {
         if let Some(t) = bar.fixture.target(key) {
             let name = bar.tree().name_of(key);

@@ -298,6 +298,8 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
 /// component bits, since its midtones are tints in that model.
 type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
 
+type SharedImageKey = (String, u32, u32, Option<String>);
+
 struct Writer<'a> {
     doc: &'a Document,
     opts: &'a ExportOptions,
@@ -365,9 +367,8 @@ struct Writer<'a> {
     inline_graphic: bool,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
-    /// Images written once in the defs and drawn with `<use>`, by key and size: the pieces an
-    /// envelope cuts a distorted image into share its pixels.
-    shared_images: HashMap<(String, u32, u32), String>,
+    /// Image definitions shared by pixel key, dimensions, and the exported link, if any.
+    shared_images: HashMap<SharedImageKey, String>,
     /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB.
     colorized_counts: HashMap<ColorizedKey, usize>,
     colorized_hrefs: HashMap<ColorizedKey, String>,

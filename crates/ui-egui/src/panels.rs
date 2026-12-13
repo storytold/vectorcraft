@@ -62,6 +62,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use craft::behavior::{CancelReason, EditEvent, IconId, Mixed, Selection};
+use craft::color_ui::GrayModel;
 use craft::color_ui::ui::{ChannelRule, HarmonyCommand};
 use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, Well};
 use craft::keymap::CommandRef;
@@ -1568,6 +1569,16 @@ pub(crate) fn srgba(c: &Color) -> Srgba {
 pub(crate) fn whole_steps(range: std::ops::RangeInclusive<f64>) -> ChannelRule {
     let mut rule = ChannelRule::ALPHA;
     rule.range = range;
+    rule
+}
+
+/// A CMYK ink percent row's rule over `range`: [`whole_steps`], showing and taking the decimals that the scope's
+/// `InkDecimals` gives an ink percent. The decimals come from the framework's rule for the Grayscale K, an ink percent
+/// like C, M, Y and K, so rows the app builds itself read the same setting as the Color panel's.
+pub(crate) fn ink_steps(ui: &Ui, range: std::ops::RangeInclusive<f64>) -> ChannelRule {
+    use craft::theme::ColorModel as _;
+    let mut rule = whole_steps(range);
+    rule.typed_decimals = GrayModel.channels().first().and_then(|k| ChannelRule::in_scope(ui, &GrayModel, k).typed_decimals);
     rule
 }
 

@@ -3034,6 +3034,35 @@ pub fn touched_by_path(doc: &Document, points: &[Point], opt: PathTouchOptions) 
     )
 }
 
+/// Individual leaf objects reached by the filled, closed even-odd loop `points`. Retains the
+/// loop's region and every ancestor clipping constraint through the final object test.
+/// Visibility, isolation and guide eligibility follow [`touched_by_path`].
+pub fn touched_by_loop(doc: &Document, points: &[Point], opt: PathTouchOptions) -> Vec<NodeId> {
+    let Some(&first) = points.first().filter(|_| points.len() >= 3) else { return Vec::new() };
+    let mut path = BezPath::new();
+    path.move_to(first);
+    for &p in &points[1..] {
+        path.line_to(p);
+    }
+    path.close_path();
+    let bounds = path.bounding_box();
+    let Some(probe) = probe_in_regions(&[(path, FillRule::EvenOdd)], &Probe::Rect(bounds)) else { return Vec::new() };
+    marquee_with(
+        doc,
+        probe,
+        opt.scope,
+        true,
+        Rules {
+            painted_rects: false,
+            whole_compounds: true,
+            skip_guides: opt.skip_guides,
+            ignore_fills: opt.ignore_fills,
+            type_path_only: opt.type_path_only,
+        },
+        opt.outline,
+    )
+}
+
 type ProbeRegions = Rc<Vec<(BezPath, FillRule)>>;
 
 /// What a marquee or drag path probes: an axis-aligned rectangle ([`Probe::Rect`]), or a list of
@@ -3997,6 +4026,17 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                     }
                 };
                 frame_hit || !outline && painted_touches(n, s, probe, rules.ignore_fills)
+            }
+            // Retain the exact placed frame alongside every loop and clipping constraint.
+            NodeKind::PlacedDocument(p) if matches!(probe, Probe::ClippedRect { .. }) => {
+                let corners = p.corners();
+                let mut frame = BezPath::new();
+                frame.move_to(corners[0]);
+                for &corner in &corners[1..] {
+                    frame.line_to(corner);
+                }
+                frame.close_path();
+                probe_in_regions(&[(frame, FillRule::NonZero)], probe).is_some_and(|p| p.clipped_boundary().is_some())
             }
             NodeKind::Text(t) => {
                 !outline && !rules.type_path_only && type_path_touches(n, s, probe, rules.ignore_fills)
