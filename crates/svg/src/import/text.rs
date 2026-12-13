@@ -1227,7 +1227,7 @@ impl Ctx {
         TEXT_PATH_READS.set(TEXT_PATH_READS.get() + 1);
         let mut author_length = None;
         let mut bp = match tp.attribute("path") {
-            Some(d) => BezPath::from_svg(d).ok()?,
+            Some(d) => crate::parse_svg_path(d).ok()?,
             None => {
                 let id = href(tp)?.trim().strip_prefix('#')?;
                 let el = self.element(xml, id)?;
@@ -1235,7 +1235,7 @@ impl Ctx {
                     "path" => el.attribute("d")?.to_string(),
                     _ => self.shape_path(el)?,
                 };
-                let mut bp = BezPath::from_svg(&d).ok()?;
+                let mut bp = crate::parse_svg_path(&d).ok()?;
                 bp.apply_affine(parse_transform(el.attribute("transform")));
                 author_length =
                     el.attribute("pathLength").and_then(|v| v.trim().parse::<f64>().ok()).filter(|l| l.is_finite() && *l >= 0.0).map(f64::abs);
