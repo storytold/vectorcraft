@@ -156,8 +156,12 @@ pub(crate) fn container_result_pieces<'a>(n: &Node, items: &'a [Arc<Node>]) -> i
 /// Can `n`, a generated or retained member, draw anything Rasterize and exports measure? Paths
 /// and compound paths need painted items or effects that can produce paint. A visible painted
 /// item's effects can paint even with no stroke width, as Rasterize's white background does.
-/// Containers need an appearance that can paint or painted descendants; clipping geometry stays.
+/// Containers need an appearance that can paint or painted descendants. Zero object opacity
+/// omits output paint; clipping geometry and viewport bounds are measured separately.
 pub(crate) fn result_piece_paints(n: &Node) -> bool {
+    if n.opacity <= 0.0 {
+        return false;
+    }
     let paints = |e: &vectorcraft_doc::Effect| e.visible && !crate::effects::is_geometry_only(&e.id);
     match &n.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {

@@ -569,14 +569,26 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 let shown = on_members(symbols, n, n, &[], &MemberLookup::default(), &mut Members::new(), keep);
                 let mask = n.children().and_then(|children| children.first());
                 crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(shown, |acc, c| {
-                    // Retained masks keep their contour measure and their painted effects.
+                    // Retained masks keep their contour measure and their painted effects and descendants.
                     // Other retained artwork is still measured as one object.
                     let b = if mask.is_some_and(|mask| Arc::ptr_eq(mask, c)) {
-                        piece_bounds(c, keep, &mut |p| {
-                            // Contour nodes are temporary; the original mask can reuse its cache entry.
-                            let held = std::ptr::eq(p, &**c).then_some(c);
-                            drawn_bounds_with(symbols, p, held, renderer.as_deref_mut())
-                        })
+                        let contours = crate::effects::clip_outline(c).and_then(|(outline, _)| {
+                            let mask = Node::path(c.id, craft_geom::PathData::from_bezpath(&outline), Default::default());
+                            let stroke = c.appearance.outset();
+                            piece_bounds(&mask, keep, &mut |p| p.geometric_bounds_with(symbols).map(|b| b.inflate(stroke, stroke)))
+                        });
+                        let raster = |e: &vectorcraft_doc::Effect| e.visible && !crate::effects::is_geometry_only(&e.id);
+                        let paints_effects = c.appearance.effects.iter().any(raster)
+                            || c.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(raster));
+                        // Container paint includes descendant strokes and effects even when its own
+                        // appearance is empty. As for other retained containers, omit blank descendants.
+                        let painted = if paints_effects || matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+                            let painted = crate::bounds::painted_result_held(symbols.document(), c, renderer.as_deref_mut());
+                            drawn_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut()).and_then(&mut *keep)
+                        } else {
+                            None
+                        };
+                        craft_geom::union_opt(contours, painted)
                     } else if retained.contains(&Arc::as_ptr(c)) {
                         let painted = crate::bounds::painted_result_held(symbols.document(), c, renderer.as_deref_mut());
                         drawn_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut()).and_then(&mut *keep)

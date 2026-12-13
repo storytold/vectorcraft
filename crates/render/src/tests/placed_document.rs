@@ -23,6 +23,8 @@ use crate::*;
 /// A file starting with `cmyk-gray` reads as CMYK Gray art, translucent with `-half`;
 /// `cmyk-inks` reads as a CMYK fill whose display conversion depends on the working space.
 /// A file starting with `torn` reads as a 400×300 page with a Torn Edges rectangle.
+/// A file starting with `nested-extent` places a tall file under a prepared resource key;
+/// the `symbol` suffix wraps it in a symbol and the `bad` suffix makes the inner file unreadable.
 /// A file starting with `blank-result` returns a moved Divide result with one painted piece.
 fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)> {
     if bytes.starts_with(b"blank-result") {
@@ -40,6 +42,17 @@ fn blue_page(p: &PlacedDocument, bytes: &[u8]) -> Option<(Document, Node, Rect)>
             params: serde_json::json!({"moveV": 1}),
             visible: true,
         });
+        return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+    }
+    if bytes.starts_with(b"nested-extent") {
+        let mut d = Document::new(40.0, 20.0);
+        let inner = if bytes.ends_with(b"bad") { b"bad".as_slice() } else { b"tall".as_slice() };
+        d.images.insert("inner-extent".into(), ImageBlob::new("application/json", inner.to_vec()));
+        let mut art = placed_node(2, "inner-extent", 40.0, 20.0, Affine::IDENTITY);
+        if bytes.ends_with(b"symbol") {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nested extent".into(), art: Arc::new(art) });
+            art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Nested extent".into(), xf: Affine::IDENTITY });
+        }
         return Some((d, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
     }
     if bytes.starts_with(b"bad") {
@@ -2114,4 +2127,75 @@ fn exhausted_placed_output_budget_stops_recursive_files() {
         bounds.width() <= d.artboards[0].rect.width() && bounds.height() <= d.artboards[0].rect.height(),
         "smaller nested pages stay inside the document: {bounds:?}"
     );
+}
+
+#[test]
+fn raster_only_placed_output_measures_loaded_art_at_each_budget() {
+    let _serial = serial();
+    for (bytes, rasterized) in [
+        (b"tall".as_slice(), false),
+        (b"tall-clipped".as_slice(), false),
+        (b"bad".as_slice(), false),
+        (b"tall".as_slice(), true),
+        (b"nested-extent".as_slice(), true),
+        (b"bad".as_slice(), true),
+    ] {
+        let d = doc_with(&format!("raster-only-extent-{}-{rasterized}", String::from_utf8_lossy(bytes)), bytes);
+        let prepared = d.with_placed_art();
+        let mut top = (**d.layers[0].children().unwrap().first().unwrap()).clone();
+        top.appearance.effects.push(vectorcraft_doc::Effect {
+            id: if rasterized { "rasterize" } else { "stylize.dropShadow" }.into(),
+            params: if rasterized {
+                serde_json::json!({"background": "white"})
+            } else {
+                serde_json::json!({"x": 0, "y": 20, "blur": 0, "opacity": 100})
+            },
+            visible: true,
+        });
+        let symbols = prepared.symbol_boxes();
+        let source = if let NodeKind::PlacedDocument(p) = &top.kind { p.art(&top) } else { unreachable!() };
+        let expected = source.iter().fold(None, |acc, art| craft_geom::union_opt(acc, crate::effect_bounds(&symbols, art)));
+        for budget in [0, 1, 2] {
+            let bounds = crate::fx::effect_cull_bounds_with_budget(&symbols, &top, budget).unwrap();
+            if let Some(paint) = expected {
+                assert!(
+                    bounds.y1 >= paint.y1 + if rasterized { 0.0 } else { 20.0 },
+                    "loaded art and its raster effect fit at budget {budget}, rasterized {rasterized}: {bounds:?}, {paint:?}"
+                );
+            } else {
+                assert!(bounds.union(top.geometric_bounds().unwrap()) == bounds, "unavailable files keep their frame");
+            }
+        }
+    }
+}
+
+#[test]
+fn exhausted_nested_placements_keep_prepared_read_keys() {
+    let _serial = serial();
+    for bytes in [b"nested-extent".as_slice(), b"nested-extent-symbol", b"nested-extent-bad"] {
+        let d = doc_with(&format!("nested-output-{}", String::from_utf8_lossy(bytes)), bytes);
+        let prepared = d.with_placed_art();
+        let symbols = prepared.symbol_boxes();
+        let top = d.layers[0].children().unwrap().first().unwrap();
+        let precise = crate::fx::effect_cull_bounds_with_budget(&symbols, top, 3).unwrap();
+        assert_eq!(
+            precise.y1 > top.geometric_bounds().unwrap().y1,
+            !bytes.ends_with(b"bad"),
+            "only loaded nested paint reaches past the outer frame"
+        );
+        for budget in [0, 1, 2] {
+            let bounds = crate::fx::effect_cull_bounds_with_budget(&symbols, top, budget).unwrap();
+            assert!(bounds.union(precise) == bounds, "exhausted nested bounds keep prepared paint at budget {budget}: {bounds:?}, {precise:?}");
+        }
+        let moved = Affine::translate((0.0, 100.0));
+        let mut last = (**top).clone();
+        last.id = NodeId(9201);
+        last.transform(moved, true);
+        let mut placements = vec![top.clone(); 257];
+        placements.push(Arc::new(last));
+        let many = Node::group(NodeId(9200), placements);
+        let bounds = crate::fx::effect_cull_bounds_with_budget(&symbols, &many, 256).unwrap();
+        let last_paint = moved.transform_rect_bbox(precise);
+        assert!(bounds.union(last_paint) == bounds, "the last placement's distinct paint survives the exhausted shared budget");
+    }
 }

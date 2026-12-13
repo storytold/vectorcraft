@@ -9,6 +9,16 @@ use vectorcraft_doc::symbol_overrides::dynamic_art;
 /// Maximum external art placements expanded for one output measurement before conservative fallback.
 const OUTPUT_PLACEMENTS: usize = 256;
 
+#[derive(PartialEq, Eq, Hash)]
+struct PlacedExtentKey {
+    source: usize,
+    // Selects the prepared resource prefix, including nested placed-file reads.
+    placement: String,
+    depth: usize,
+    after_reshape: bool,
+    brush: bool,
+}
+
 struct PlacedExtent {
     source: Arc<vectorcraft_doc::placed_document::ReadDocument>,
     bounds: Option<Rect>,
@@ -21,6 +31,7 @@ struct SymbolExtentKey {
     // Unmodified instances share source bounds; overrides keep their authored instance key.
     instance: Option<vectorcraft_doc::NodeId>,
     placed_depth: usize,
+    placed_prefix: String,
     after_reshape: bool,
     brush: bool,
 }
@@ -33,13 +44,20 @@ struct SymbolExtent {
 struct OutputWork {
     remaining: std::cell::Cell<usize>,
     depth: std::cell::Cell<usize>,
-    placed: std::cell::RefCell<std::collections::HashMap<(usize, usize, bool, bool), PlacedExtent>>,
+    placed_prefix: std::cell::RefCell<String>,
+    placed: std::cell::RefCell<std::collections::HashMap<PlacedExtentKey, PlacedExtent>>,
     symbols: std::cell::RefCell<std::collections::HashMap<SymbolExtentKey, SymbolExtent>>,
 }
 
 impl OutputWork {
     fn new(remaining: usize) -> Self {
-        Self { remaining: std::cell::Cell::new(remaining), depth: std::cell::Cell::new(0), placed: Default::default(), symbols: Default::default() }
+        Self {
+            remaining: std::cell::Cell::new(remaining),
+            depth: std::cell::Cell::new(0),
+            placed_prefix: Default::default(),
+            placed: Default::default(),
+            symbols: Default::default(),
+        }
     }
 }
 
@@ -898,7 +916,17 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
                         crate::bounds::retain_painted_results(symbols.document(), &source, &mut art);
                         inner(&art)
                     }
-                    None => cull_bounds_in(symbols, n, after_reshape, brush, false, work),
+                    None => {
+                        // Keep loaded paint as well as the blank geometry that sizes a generated image.
+                        // Disabling output traversal alone would leave nested placements at their frames.
+                        let needs_geometry = crate::bounds::needs_result_source(n);
+                        let bounds = source.iter().fold(None, |acc, c| {
+                            let paint = inner(c);
+                            let geometry = needs_geometry.then(|| cull_bounds_in(symbols, c, after_reshape, false, false, work)).flatten();
+                            craft_geom::union_opt(acc, craft_geom::union_opt(paint, geometry))
+                        })?;
+                        Some(with_own_raster_reach(symbols, n, bounds))
+                    }
                 }
             } else {
                 source.iter().fold(None, |acc, c| craft_geom::union_opt(acc, inner(c)))
@@ -988,14 +1016,20 @@ fn placed_fallback_bounds(
     if depth >= vectorcraft_doc::placed_document::MAX_DEPTH {
         return fallback();
     }
-    let Some(read) = vectorcraft_doc::placed_document::read_cached(p) else { return fallback() };
+    let prepared = vectorcraft_doc::PlacedDocument { key: format!("{}{}", work.placed_prefix.borrow(), p.key), ..p.clone() };
+    let Some(read) = vectorcraft_doc::placed_document::read_cached(&prepared) else { return fallback() };
     let Some(map) = p.art_xf(read.frame) else { return fallback() };
-    let key = (Arc::as_ptr(&read) as usize, depth, after_reshape, brush);
+    let key = PlacedExtentKey { source: Arc::as_ptr(&read) as usize, placement: prepared.key.clone(), depth, after_reshape, brush };
     let cached = work.placed.borrow().get(&key).filter(|entry| Arc::ptr_eq(&entry.source, &read)).map(|entry| entry.bounds);
     let extent = cached.unwrap_or_else(|| {
         work.depth.set(depth + 1);
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
+        // Native art keeps its own symbols and fonts. Only nested file lookups use the
+        // resource prefix under which export preparation read those files.
+        let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, prepared.key);
+        let previous = work.placed_prefix.replace(prefix);
         let b = cull_bounds_in(&read.doc.symbol_boxes(), &read.art, after_reshape, brush, false, work);
+        work.placed_prefix.replace(previous);
         work.depth.set(depth);
         work.placed.borrow_mut().insert(key, PlacedExtent { source: read.clone(), bounds: b });
         b
@@ -1023,6 +1057,7 @@ fn symbol_fallback_bounds(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, 
                 source: Arc::as_ptr(source),
                 instance: (!n.extras().symbol_overrides.is_empty()).then_some(n.id),
                 placed_depth: work.depth.get(),
+                placed_prefix: work.placed_prefix.borrow().clone(),
                 after_reshape,
                 brush,
             };
