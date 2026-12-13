@@ -2022,33 +2022,55 @@ fn unchanged_picker_ok_tracks_group_name_reuse_in_one_edit() {
 /// Runs a generated plug-in and confirms the dialog to cover rollback end to end.
 #[test]
 fn unchanged_picker_ok_keeps_its_link_after_a_failed_plugin_call() {
+    check_picker_link_after_plugin_call(true);
+}
+
+/// A rejected status must not reach the fixture's intentional trap.
+#[test]
+fn rejected_swatch_delete_does_not_reach_the_rollback_fixture_trap() {
+    check_picker_link_after_plugin_call(false);
+}
+
+fn check_picker_link_after_plugin_call(delete: bool) {
     use vectorcraft_plugins::wat as tpl;
 
     let (mut app, ctx) = app_with_ink(true);
     app.session.allow_plugin_grants_from_requests();
-    let plugin = "test.picker.rollback";
+    let plugin = if delete { "test.picker.rollback" } else { "test.picker.rejected" };
     let grant = json!(["doc.read", "doc.write", "commands"]);
     let manifest = json!({"id": plugin, "name": "Picker rollback", "kind": "filter", "api": 2,
         "permissions": grant, "commandAllowlist": ["swatch.delete"]});
     let args = r#"{"name":"Ink"}"#;
-    let imports = format!(
-        r#"(import "env" "vc_call" (func $call (param i32 i32 i32 i32) (result i32)))
-        (data (i32.const 8192) "swatch.delete") (data (i32.const 8448) "{}")"#,
-        tpl::string(args)
-    );
+    let imports = if delete {
+        format!(
+            r#"(import "env" "vc_call" (func $call (param i32 i32 i32 i32) (result i32)))
+            (data (i32.const 8192) "swatch.delete") (data (i32.const 8448) "{}")"#,
+            tpl::string(args)
+        )
+    } else {
+        // A real failed call overrides any later trap in the reported error. Return its status
+        // from a local stub so this case observes whether the fixture itself reaches the trap.
+        format!("(func $call (param i32 i32 i32 i32) (result i32) i32.const {})", vectorcraft_plugins::host::CALL_BAD_JSON)
+    };
     let first = format!(
         "(if (i32.eq (call $call (i32.const 8192) (i32.const 13) (i32.const 8448) (i32.const {})) (i32.const {})) (then unreachable))",
         args.len(),
         vectorcraft_plugins::host::CALL_OK
     );
-    let wasm = wat::parse_str(tpl::with_imports(&manifest.to_string(), &imports, &first, "{}")).unwrap();
+    let run = format!("{first} {}", tpl::ECHO);
+    let wasm = wat::parse_str(tpl::module(&manifest.to_string(), &run, &imports, 1)).unwrap();
     app.session.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
     app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
     let expected = paint_of(&app, false);
     app.run("ui.colorPicker", json!({})).unwrap();
     frame(&mut app, &ctx);
-    let error = app.session.execute("plugin.run", &json!({"id": plugin})).unwrap_err().to_string();
-    assert!(error.contains("unreachable"), "expected the intentional trap after deletion: {error}");
+    let result = app.session.execute("plugin.run", &json!({"id": plugin}));
+    if delete {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("unreachable"), "expected the intentional trap after deletion: {error}");
+    } else {
+        assert!(result.is_ok(), "a rejected call must return before the intentional trap: {result:?}");
+    }
     assert!(app.session.doc().unwrap().doc.swatch("Ink").is_some());
     ok(&mut app, &ctx);
     assert_eq!(paint_of(&app, false), expected);
@@ -2103,7 +2125,7 @@ fn unchanged_picker_ok_tracks_script_swatch_history() {
         for redo in [false, true] {
             let (mut app, ctx) = app_with_ink(true);
             app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
-            let original = *app.session.doc().unwrap().selection.objects.iter().next().unwrap();
+            let original = *app.session.doc().unwrap().selection.objects.first().unwrap();
             let opened = paint_of(&app, false);
             app.run("ui.colorPicker", json!({})).unwrap();
             frame(&mut app, &ctx);

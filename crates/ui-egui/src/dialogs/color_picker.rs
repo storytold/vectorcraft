@@ -247,9 +247,9 @@ fn gradient_defaults_only(app: &VectorcraftApp, stroke: bool, owner: Option<(Nod
     owner.is_none() && !app.session.active().is_some_and(|st| st.selection.symbol_part.is_some())
 }
 
-/// What the fill or stroke proxy opens on, its starting colour, and what OK does with that colour
+/// What the fill or stroke proxy opens on, its starting color, and what OK does with that color
 /// unchanged: when the proxy holds a gradient, the active stop (or freeform point) so picking a
-/// colour edits that stop instead of replacing the gradient with a solid colour. `paint` stands for
+/// color edits that stop instead of replacing the gradient with a solid color. `paint` stands for
 /// the proxy's paint (the fill of the selected characters). A freeform gradient on no object
 /// (the default for new art) has stops to edit and no points.
 fn proxy_target(app: &VectorcraftApp, stroke: bool, paint: Option<Paint>) -> (Target, Color, Unchanged) {
@@ -936,7 +936,7 @@ fn current_paint(app: &VectorcraftApp, paint: &Paint, deleted: bool) -> Paint {
     }
 }
 
-/// OK: apply the colour to the target, keeping the live preview as one undo step. With the colour
+/// OK: apply the color to the target, keeping the live preview as one undo step. With the color
 /// it opened with, see [`Unchanged`]: a shown preview is rolled back as by Cancel.
 fn commit(app: &mut VectorcraftApp, open: &Open, preview: LivePreview, picked: &PickedColor) -> Result<(), String> {
     if open.keeps(picked) {

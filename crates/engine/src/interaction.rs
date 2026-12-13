@@ -5,7 +5,7 @@ use super::{Affine, Arc, Document, NodeId, Selection, Value};
 pub struct Interaction {
     pub label: String,
     pub(crate) swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
-    /// Already delivered edits, a suffix of `swatch_edits` following the tentative preview.
+    /// Identity edits already sent to subscribers, including any preview prefix needed by later commands.
     pub(crate) delivered_swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
     /// The built-in effect the last preview applied or edited ([`crate::Session::edit_effect`]):
     /// the step the interaction records keeps it when `label` is the effect's name.
