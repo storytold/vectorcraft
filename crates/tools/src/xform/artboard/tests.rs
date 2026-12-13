@@ -1224,3 +1224,110 @@ fn isolated_mark_descendants_preserve_move_ownership_and_snap_targets() {
         }
     }
 }
+
+#[test]
+fn double_click_on_unmatched_thin_art_opens_artboard_options() {
+    for bounds in [Rect::new(100.0, 100.0, 100.5, 200.0), Rect::new(100.0, 100.0, 200.0, 100.5)] {
+        let (mut d, id) = doc_with_rect();
+        let mut appearance = vectorcraft_doc::Appearance::default_art();
+        appearance.stroke_mut().unwrap().paint = vectorcraft_color::Paint::None;
+        *d.node_mut(id).unwrap() = vectorcraft_doc::Node::path(id, craft_geom::shapes::rectangle(bounds), appearance);
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&d, &s, &p);
+        let at = bounds.center();
+        let mut t = ArtboardTool::default();
+        assert!(object_art(&c, at, false).is_some(), "the thin art is editable and hit");
+        assert_eq!(art_press(&c, at), None, "no board matches and the art cannot fit");
+        assert!(t.pointer(&c, &ev(PointerKind::Down, at.x, at.y)).is_empty());
+        assert!(t.pointer(&c, &ev(PointerKind::Up, at.x, at.y)).is_empty(), "the first click fits no board");
+        let actions = t.pointer(&c, &ev(PointerKind::DoubleClick, at.x, at.y));
+        assert!(matches!(actions.as_slice(), [Action::Dialog(id, _)] if id == "artboardOptions"), "{bounds:?}: {actions:?}");
+    }
+}
+
+#[test]
+fn double_click_suppression_follows_art_press_for_locks_and_isolation() {
+    for matched in [false, true] {
+        for locked in [false, true] {
+            for scoped in [None, Some(true), Some(false)] {
+                let (mut d, id) = doc_with_rect();
+                let layer = d.layers[0].id;
+                let outside = d.alloc_id();
+                d.insert(Some(layer), 1, vectorcraft_doc::Node::group(outside, vec![])).unwrap();
+                if matched {
+                    d.artboards[0].rect = d.bounds_of(&[id], true).unwrap();
+                }
+                d.node_mut(id).unwrap().locked = locked;
+                let (s, p) = (Selection::default(), paint());
+                let isolation = scoped.map(|inside| if inside { layer } else { outside });
+                let c = ToolContext { isolation, ..cx(&d, &s, &p) };
+                let mut t = ArtboardTool::default();
+                let at = Point::new(150.0, 150.0);
+                let suppress = scoped != Some(false) && (matched || !locked);
+                let press = art_press(&c, at);
+                assert_eq!(press.is_some(), suppress, "matched={matched}, locked={locked}, scoped={scoped:?}");
+                t.pointer(&c, &ev(PointerKind::Down, at.x, at.y));
+                let first = t.pointer(&c, &ev(PointerKind::Up, at.x, at.y));
+                assert_eq!(first.iter().any(|a| matches!(a, Action::Exec(id, _) if id == "artboard.new")), matches!(press, Some(ArtPress::Fit(_))));
+                let actions = t.pointer(&c, &ev(PointerKind::DoubleClick, at.x, at.y));
+                assert_eq!(actions.is_empty(), suppress, "matched={matched}, locked={locked}, scoped={scoped:?}: {actions:?}");
+                if !suppress {
+                    assert!(matches!(actions.as_slice(), [Action::Dialog(id, _)] if id == "artboardOptions"), "{actions:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn thin_art_matches_existing_boards_but_cannot_fit_a_new_board() {
+    let (mut d, id) = doc_with_rect();
+    let bounds = Rect::new(100.0, 100.0, 100.5, 200.0);
+    let mut appearance = vectorcraft_doc::Appearance::default_art();
+    appearance.stroke_mut().unwrap().paint = vectorcraft_color::Paint::None;
+    *d.node_mut(id).unwrap() = vectorcraft_doc::Node::path(id, craft_geom::shapes::rectangle(bounds), appearance);
+    d.artboards[0].rect = bounds;
+    let mut overlap = d.artboards[0].clone();
+    overlap.rect = Rect::new(90.0, 90.0, 150.0, 210.0);
+    d.artboards.push(overlap);
+    let (s, p) = (Selection::default(), paint());
+    let at = Point::new(100.25, 150.0);
+    assert_eq!(art_press(&cx(&d, &s, &p), at), Some(ArtPress::Board(0, id)));
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 50.0, 50.0);
+    assert_eq!(art_press(&cx(&d, &s, &p), at), None, "thin art cannot fit a new board");
+}
+
+#[test]
+fn visible_art_matching_respects_isolation_and_keeps_locked_inside_art() {
+    use vectorcraft_doc::{Appearance, Node};
+    let (mut d, inside) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let node = d.remove(inside).unwrap();
+    let group = d.alloc_id();
+    d.insert(Some(layer), 0, Node::group(group, vec![node])).unwrap();
+    let outside = d.alloc_id();
+    let bounds = Rect::new(130.0, 130.0, 170.0, 170.0);
+    d.insert(Some(layer), 1, Node::path(outside, craft_geom::shapes::rectangle(bounds), Appearance::default_art())).unwrap();
+    d.artboards[0].rect = bounds;
+    let (s, p) = (Selection::default(), paint());
+    let at = Point::new(150.0, 150.0);
+    let c = ToolContext { isolation: Some(group), ..cx(&d, &s, &p) };
+    assert_eq!(
+        art_press(&c, at),
+        Some(ArtPress::Fit(d.bounds_of(&[inside], true).unwrap())),
+        "outside overlay must fall through to scoped editable art"
+    );
+    // A locked visible object inside isolation remains eligible for board matching.
+    d.remove(outside).unwrap();
+    d.artboards[0].rect = d.bounds_of(&[inside], true).unwrap();
+    d.node_mut(inside).unwrap().locked = true;
+    for scope in [group, inside] {
+        let c = ToolContext { isolation: Some(scope), ..cx(&d, &s, &p) };
+        assert_eq!(art_press(&c, at), Some(ArtPress::Board(0, inside)));
+    }
+    d.node_mut(inside).unwrap().visible = false;
+    d.insert(Some(layer), 1, Node::path(outside, craft_geom::shapes::rectangle(bounds), Appearance::default_art())).unwrap();
+    d.artboards[0].rect = bounds;
+    let c = ToolContext { isolation: Some(group), ..cx(&d, &s, &p) };
+    assert_eq!(art_press(&c, at), None, "outside art cannot supply a match when the scope has no visible art");
+}

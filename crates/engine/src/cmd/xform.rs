@@ -685,11 +685,14 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Each artboard takes its art once and its own eligible screen print marks group.
     let mut arts = super::panelcmds::artboards_art(s, &indices, move_art, locked_art, !copy)?;
-    if let Some(value) = p.get("matchedArt") {
+    if move_art
+        && !copy
+        && let Some(value) = p.get("matchedArt")
+    {
         let id = NodeId(value.as_u64().ok_or_else(|| bad("artboard.move", "matchedArt must be an object id"))?);
         let d = &s.doc()?.doc;
         let n = d.node(id).ok_or_else(|| bad("artboard.move", "matchedArt must name existing artwork"))?;
-        if n.is_layer() {
+        if n.is_layer() || n.is_ruler_guide() {
             return Err(bad("artboard.move", "matchedArt must name artwork"));
         }
         let locks = d.locked_artboards_except(indices[0]);
@@ -698,7 +701,7 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
             && (locked_art || !locks.holds_id(id))
             // Managed members travel only through the group collected for its owner above.
             && d.screen_print_marks_owner(id).is_none();
-        if move_art && !copy && eligible && !arts.iter().any(|(_, art)| art.iter().any(|other| d.ancestry(id).is_some_and(|a| a.contains(other)))) {
+        if eligible && !arts.iter().any(|(_, art)| art.iter().any(|other| d.ancestry(id).is_some_and(|a| a.contains(other)))) {
             // An object already carried directly or through an ancestor must move only once.
             if let Some((_, art)) = arts.first_mut() {
                 art.push(id);

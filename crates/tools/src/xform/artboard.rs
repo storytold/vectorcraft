@@ -346,20 +346,21 @@ fn create_artboard(r: Rect) -> Vec<Action> {
 /// on the object to count as a click on that artboard.
 const SAME_AS_ARTBOARD_PX: f64 = 1.0;
 
-/// The object under the pointer and its bounds, large enough to be an artboard.
+/// The object under the pointer and its finite visible bounds within the isolation scope.
 /// Read-only discovery includes locked art for targeting
-/// existing boards; fitting and double-click suppression use editable art only.
+/// existing boards; fitting uses editable art only.
 fn object_art(cx: &ToolContext, p: Point, read_only: bool) -> Option<(NodeId, Rect)> {
     let hit = if read_only {
         vectorcraft_doc::hit::hit_test_visible(cx.doc, p, cx.hit_options())
     } else {
         vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options())
     };
-    let id = hit?.top_object(cx.isolation);
-    cx.doc
-        .bounds_of(&[id], true)
-        .filter(|r| r.width() >= MIN_SIDE && r.height() >= MIN_SIDE && [r.x0, r.y0, r.x1, r.y1].iter().all(|n| n.is_finite()))
-        .map(|r| (id, r))
+    let hit = hit?;
+    if cx.isolation.is_some_and(|scope| hit.leaf != scope && !hit.ancestry.contains(&scope)) {
+        return None;
+    }
+    let id = hit.top_object(cx.isolation);
+    cx.doc.bounds_of(&[id], true).filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|n| n.is_finite())).map(|r| (id, r))
 }
 
 /// What a plain press on art under `p` stands for.
@@ -387,7 +388,9 @@ fn art_press(cx: &ToolContext, p: Point) -> Option<ArtPress> {
     {
         return Some(ArtPress::Board(i, id));
     }
-    object_art(cx, p, false).map(|(id, r)| board_for(r).map_or(ArtPress::Fit(r), |i| ArtPress::Board(i, id)))
+    object_art(cx, p, false).and_then(|(id, r)| {
+        board_for(r).map(|i| ArtPress::Board(i, id)).or_else(|| (r.width() >= MIN_SIDE && r.height() >= MIN_SIDE).then_some(ArtPress::Fit(r)))
+    })
 }
 
 /// `r` grown about `anchor` until both sides are at least [`MIN_SIDE`], by one factor, so a
@@ -700,10 +703,10 @@ impl Tool for ArtboardTool {
             }
             (PointerKind::DoubleClick, _) => {
                 self.end_drag();
-                // Fitting already happened on the first click. On an object this gesture does not
-                // open Artboard Options; a handle, a modifier, or empty artboard space still does.
+                // The first click fitted a board or targeted an existing one. Use the same
+                // decision here so art too thin to fit still opens Artboard Options.
                 let on_handle = self.active_rect(cx).and_then(|r| hit_handle(r, p, cx.tol(5.0))).is_some();
-                if m == Mods::default() && !on_handle && object_art(cx, p, false).is_some() {
+                if m == Mods::default() && !on_handle && art_press(cx, p).is_some() {
                     return vec![];
                 }
                 match cx.doc.artboards.get(self.active) {

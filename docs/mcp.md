@@ -13162,7 +13162,9 @@ selected and can go with another unlocked artboard if it meets the ownership and
 `artboard.move {moveArt: true, matchedArt: id}` also carries the named artwork with the first artboard,
 subject to the same lock and visibility rules. The Artboard tool uses this for artwork whose visible bounds match
 the pressed artboard within one screen pixel. Managed screen print marks, including matched descendants, move only
-as a group with their recorded owner. The parameter has no effect with `copy` or without `moveArt`.
+as a group with their recorded owner. An active `matchedArt` must name existing artwork, excluding layers and ruler guides.
+The parameter has no effect with `copy` or without `moveArt`. The journal retains it for same-document replay;
+recorded Actions omit it and collect artwork geometrically in the playback document.
 `artboard.move {copy: true, moveArt: true}` is the Artboard tool's Alt-drag. `artboard.duplicate` and `artboard.move`
 also move the pattern tiles of the copies when `patterns` is true (default: prefs `transformPatternTiles`);
 `edit.paste` leaves the tiles of a pasted artboard's art where they were.

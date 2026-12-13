@@ -533,3 +533,67 @@ fn matched_mark_descendants_move_only_with_their_managed_group() {
         }
     }
 }
+
+#[test]
+fn matched_art_is_ignored_when_copying_or_moving_only_the_board() {
+    for (move_art, copy) in [(false, false), (false, true), (true, true)] {
+        for value in [json!(999999999), json!("bad"), json!(null)] {
+            let (mut s, id) = inset_match(0.5);
+            let before = s.doc().unwrap().doc.bounds_of(&[id], true);
+            let board = s.doc().unwrap().doc.artboards[1].rect;
+            let result = s.execute("artboard.move", &json!({"index": 1, "dx": 200, "moveArt": move_art, "copy": copy, "matchedArt": value})).unwrap();
+            assert_eq!(s.doc().unwrap().doc.bounds_of(&[id], true), before);
+            let moved = result["index"].as_u64().unwrap() as usize;
+            assert_eq!(s.doc().unwrap().doc.artboards[moved].rect, board + craft_geom::Vec2::new(200.0, 0.0));
+        }
+    }
+}
+
+#[test]
+fn matched_art_rejects_ruler_guides_without_blocking_attached_guide_moves() {
+    let (mut s, _) = inset_match(0.5);
+    for attached in [false, true] {
+        let mut params = json!({"vertical": true, "pos": 150});
+        if attached {
+            params["artboard"] = json!(1);
+        }
+        s.execute("guide.add", &params).unwrap();
+        let guide = s.doc().unwrap().doc.ruler_guides().last().unwrap().id.unwrap().0;
+        let before = json!(s.doc().unwrap().doc);
+        assert!(s.execute("artboard.move", &json!({"index": 1, "dx": 200, "moveArt": true, "matchedArt": guide})).is_err());
+        assert_eq!(json!(s.doc().unwrap().doc), before, "a rejected guide leaves the document intact");
+    }
+    let before = s.doc().unwrap().doc.ruler_guides();
+    s.execute("artboard.move", &json!({"index": 1, "dx": 200, "moveArt": true})).unwrap();
+    let after = s.doc().unwrap().doc.ruler_guides();
+    assert_eq!(after[0], before[0], "global guides remain stationary");
+    assert_ne!(after[1], before[1], "attached guides follow their board");
+}
+
+#[test]
+fn matched_art_stays_in_the_journal_but_not_in_reusable_actions() {
+    for batch in [false, true] {
+        let (mut s, id) = inset_match(0.5);
+        let start = s.journal.len();
+        let params = json!({"index": 1, "dx": 200, "moveArt": true, "matchedArt": id.0});
+        if batch {
+            s.execute("command.batch", &json!({"commands": [{"command": "artboard.move", "params": params}]})).unwrap();
+        } else {
+            s.execute("artboard.move", &params).unwrap();
+        }
+        let journal = serde_json::to_value(s.journal.since(start)).unwrap();
+        assert!(journal.to_string().contains("matchedArt"), "same-document replay keeps its artwork id");
+        let action = s.journal_for_action(start);
+        assert!(!serde_json::to_string(&action).unwrap().contains("matchedArt"));
+        let (mut playback, playback_art) = inset_match(0.5);
+        // The same id can name unrelated art in the playback document.
+        let d = std::sync::Arc::make_mut(&mut playback.doc_mut().unwrap().doc);
+        d.node_mut(playback_art).unwrap().transform(craft_geom::Affine::translate((1000.0, 1000.0)), vectorcraft_doc::Scaling::default());
+        let before = d.bounds_of(&[playback_art], true);
+        for (command, params) in action {
+            playback.execute(&command, &params).unwrap();
+        }
+        assert_eq!(playback.doc().unwrap().doc.bounds_of(&[playback_art], true), before);
+        assert_eq!(playback.doc().unwrap().doc.artboards[1].rect, s.doc().unwrap().doc.artboards[1].rect);
+    }
+}
