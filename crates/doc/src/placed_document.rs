@@ -572,7 +572,7 @@ pub(crate) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
 
 /// `n`'s references to images, symbols, patterns and placed files prefixed with `prefix`. Colours
 /// keep their swatch links (a spot colour stays a plate, one with the parent's spot of that name).
-fn rename(n: &mut Node, prefix: &str) {
+pub fn rename(n: &mut Node, prefix: &str) {
     let paint = |p: &mut Paint| {
         if let Paint::Pattern { pattern, .. } = p {
             *pattern = format!("{prefix}{pattern}");
@@ -658,7 +658,8 @@ impl Document {
             let inner = std::iter::once(&e.art)
                 .chain(e.doc.symbols.iter().map(|s| &s.art))
                 .chain(e.doc.graph_designs.iter().map(|g| &g.art))
-                .chain(e.doc.patterns.iter().flat_map(|p| &p.art));
+                .chain(e.doc.patterns.iter().flat_map(|p| &p.art))
+                .chain(e.doc.mounted_art.iter().map(|(n, _)| n));
             for root in inner.filter(|_| reads < MAX_PLACED_READS) {
                 walk_all(root, &mut |n| {
                     if let NodeKind::PlacedDocument(q) = &n.kind {
@@ -711,7 +712,7 @@ fn add_resources(d: &mut Document, src: &Document, prefix: &str) {
     for (k, b) in &src.images {
         d.images.entry(format!("{prefix}{k}")).or_insert_with(|| b.clone());
     }
-    for w in &src.swatches {
+    for w in src.swatches_iter() {
         if d.swatch(&w.name).is_none() {
             d.swatches.push(w.clone());
         }
