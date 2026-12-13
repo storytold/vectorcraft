@@ -7373,7 +7373,8 @@ already walks Image Trace. Short agent entry points:
   matches each swatch by the color it shows as through the profile the image is shown with. The paths keep the
   swatch's own paint. Ignore Color samples the same colors the CMYK trace uses and rejects fully transparent pixels.
   CMYK raster conversion preserves source alpha through fitting and excludes fully transparent pixels from source-ink
-  matching.
+  matching. The canvas preserves the same alpha in display colors and ink planes, including reduced images.
+  The Eyedropper continues to sample stored ink amounts; Image Trace samples straight inks when alpha is associated.
   Fitting a CMYK image to the tracing pixel limit uses at most 24 KiB of column sums, regardless of image width.
   `imageTrace.setView {view: "split", split?}` is VectorCraft's own view: the window shows the source image on the part of
   the image left of a divider across it and the tracing result everywhere else. `split` (0 to 1, default 0.5) is the fraction of the source

@@ -1087,24 +1087,42 @@ impl ImageBlob {
     /// on it, clipped to the image, as C, M, Y and K bytes. `None` outside the image and for images
     /// [`Self::cmyk`] doesn't read. The inks of the last CMYK image are kept for the next sample
     /// (the Eyedropper samples one image click after click), as [`Self::sample_object`] keeps its
-    /// pixels. Associated alpha is divided out before the inks are cached.
+    /// pixels. These are the stored inks, including when alpha is associated.
     pub fn sample_cmyk_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
+        self.sample_cmyk_with_alpha(x, y, object, size, false)
+    }
+
+    /// Like [`Self::sample_cmyk_object`], with associated alpha divided out for Image Trace.
+    /// This cache is separate from the stored-ink cache used by the Eyedropper.
+    pub fn sample_straight_cmyk_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
+        self.sample_cmyk_with_alpha(x, y, object, size, true)
+    }
+
+    fn sample_cmyk_with_alpha(&self, x: f64, y: f64, object: (u32, u32), size: u32, straight: bool) -> Option<[u8; 4]> {
+        type CachedInks = Option<(String, Arc<Inks>)>;
         thread_local! {
-            static LAST: std::cell::RefCell<Option<(String, Arc<Inks>)>> = const { std::cell::RefCell::new(None) };
+            static LAST: std::cell::RefCell<[CachedInks; 2]> = const { std::cell::RefCell::new([None, None]) };
         }
-        if !self.is_cmyk() {
+        if !x.is_finite() || !y.is_finite() || !self.is_cmyk() {
             return None;
         }
         let key = self.content_key();
-        let inks = LAST.with_borrow_mut(|last| match last {
-            Some((k, inks)) if *k == key => Some(inks.clone()),
-            _ => {
-                let inks = Arc::new(match extra_samples_tiff_inks(&self.bytes).ok()? {
-                    Some((inks, _)) => inks,
-                    None => self.cmyk()?,
-                });
-                *last = Some((key, inks.clone()));
-                Some(inks)
+        let inks = LAST.with_borrow_mut(|cache| {
+            let last = &mut cache[usize::from(straight)];
+            match last {
+                Some((k, inks)) if *k == key => Some(inks.clone()),
+                _ => {
+                    let inks = Arc::new(if straight {
+                        match extra_samples_tiff_inks(&self.bytes).ok()? {
+                            Some((inks, _)) => inks,
+                            None => self.cmyk()?,
+                        }
+                    } else {
+                        self.cmyk()?
+                    });
+                    *last = Some((key, inks.clone()));
+                    Some(inks)
+                }
             }
         })?;
         let k = |n: u32, of: u32| n as f64 / of.max(1) as f64;
@@ -2514,6 +2532,29 @@ mod tests {
         let mut png = Vec::new();
         image::RgbaImage::new(2, 2).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         assert_eq!(ImageBlob::png(png).header_size(), None, "not a JPEG or TIFF");
+    }
+
+    #[test]
+    fn stored_and_straight_cmyk_samples_keep_separate_caches() {
+        for extra in [1, 2] {
+            let bytes = extras_tiff::<Cmyk6x8>(&[0, extra], &[0, 0, 0, 128, 9, 128]);
+            let blob = ImageBlob::new("image/tiff", bytes);
+            for _ in 0..2 {
+                assert_eq!(blob.sample_cmyk_object(0.0, 0.0, (1, 1), 1), Some([0, 0, 0, 128]));
+                assert_eq!(blob.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), Some([0, 0, 0, if extra == 1 { 255 } else { 128 }]));
+                assert_eq!(blob.sample_cmyk_object(1.0, 0.0, (1, 1), 1), None);
+                assert_eq!(blob.sample_straight_cmyk_object(f64::NAN, 0.0, (1, 1), 1), None);
+            }
+        }
+        let opaque = ImageBlob::cmyk_tiff(&inks()).unwrap();
+        assert_eq!(opaque.sample_straight_cmyk_object(0.0, 0.0, (3, 2), 1), opaque.sample_cmyk_object(0.0, 0.0, (3, 2), 1));
+        let bytes = extras_tiff::<Cmyk6x8>(&[0, 0, 2], &[0, 0, 0, 128, 9, 128]);
+        let missing_alpha = ImageBlob::new("image/tiff", bytes);
+        assert!(extra_samples_tiff_inks(&missing_alpha.bytes).is_err());
+        assert_eq!(missing_alpha.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), None);
+        let broken = ImageBlob::new("image/tiff", b"broken".to_vec());
+        assert_eq!(broken.sample_straight_cmyk_object(0.0, 0.0, (1, 1), 1), None);
+        assert_eq!(broken.sample_cmyk_object(0.0, 0.0, (1, 1), 1), None);
     }
 
     #[test]

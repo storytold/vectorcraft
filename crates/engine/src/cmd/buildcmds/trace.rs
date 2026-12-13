@@ -141,7 +141,7 @@ impl Session {
         if a == 0 {
             return None;
         }
-        if let Some(inks) = blob.sample_cmyk_object(pixel.x, pixel.y, object, 1) {
+        if let Some(inks) = blob.sample_straight_cmyk_object(pixel.x, pixel.y, object, 1) {
             let source = CmykSource::new(d, node, blob, false);
             return Some(source.sample_shown(inks));
         }
@@ -871,8 +871,8 @@ struct CmykSource {
     /// The image object shows its inks through the CMYK profile its file embeds
     /// ([`vectorcraft_doc::NodeExtras::embedded_profile`]).
     embedded: bool,
-    /// The document is CMYK, the trace is in Color mode and the inks show through the document's
-    /// CMYK profile: each traced color is filled with the image's own inks that show closest to it
+    /// The document is CMYK and the trace is in Color mode. When `shown_cms` selects the
+    /// document's CMYK profile, each traced color can keep the image's own closest shown inks
     /// ([`nearest_inks`]).
     keep_inks: bool,
 }
@@ -2487,8 +2487,10 @@ mod cmyk_tests {
             let blob = alpha_tiff(3, 1, associated, &[255, 0, 0, 0, 9, 0, 0, 0, 0, 128, 9, 128, 0, 0, 0, 255, 9, 255]);
             let (inks, alpha) = vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).unwrap().unwrap();
             assert_eq!(inks.data[7], if associated { 255 } else { 128 }, "associated inks are straightened");
-            assert_eq!(blob.sample_cmyk_object(1.0, 0.0, (3, 1), 1).unwrap(), inks.data[4..8], "sampling uses the same straight inks");
+            assert_eq!(blob.sample_straight_cmyk_object(1.0, 0.0, (3, 1), 1).unwrap(), inks.data[4..8], "sampling uses the same straight inks");
             let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
+            let sample_id = place(&mut s, blob, 3, 1);
+            assert_eq!(s.trace_ignore_sample(sample_id, Point::new(1.0, 0.0)), Some(shown.rgb8(inks.data[4..8].try_into().unwrap())));
             let full = shown_raster(&inks, Some(&alpha), &shown, true, MAX_MATCH_INKS, tr::MAX_PIXELS, &|_, _| true).unwrap();
             assert_eq!(full.raster.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect::<Vec<_>>(), alpha);
             let fitted = shown_raster(&inks, Some(&alpha), &shown, true, MAX_MATCH_INKS, 1, &|_, _| true).unwrap();
