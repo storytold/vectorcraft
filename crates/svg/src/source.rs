@@ -7,6 +7,7 @@ use craft_svg::tree::usvg::roxmltree::{Document, Node, ParsingOptions};
 use vectorcraft_doc::NodeId;
 
 pub const MAX_BYTES: usize = 1024 * 1024;
+pub const DECIMALS: u8 = 7;
 const KEY: &str = "data-vc-source-node";
 const EDITABLE: [&str; 3] = ["id", "class", "d"];
 
@@ -14,14 +15,26 @@ pub struct SourceEdit {
     pub node: NodeId,
     pub id: Option<String>,
     pub class: Option<Vec<String>>,
-    pub path: Option<PathData>,
+    pub path: Option<SourcePathEdit>,
+}
+
+pub struct SourcePathEdit {
+    pub path: PathData,
+    original: String,
+}
+
+impl SourcePathEdit {
+    /// SVG projection may write the result of an effect instead of the native path's points.
+    pub fn matches_native(&self, path: &PathData) -> bool {
+        self.original == crate::export::source_path_data(path)
+    }
 }
 
 fn parse(text: &str) -> Result<Document<'_>, String> {
     if text.len() > MAX_BYTES {
         return Err("SVG Source is limited to 1 MiB".into());
     }
-    let options = ParsingOptions { nodes_limit: 60_000, ..Default::default() };
+    let options = ParsingOptions { allow_dtd: false, nodes_limit: 60_000, ..Default::default() };
     let xml = Document::parse_with_options(text, options).map_err(|e| e.to_string())?;
     let name = xml.root_element().tag_name();
     if name.name() != "svg" || name.namespace() != Some("http://www.w3.org/2000/svg") {
@@ -34,8 +47,7 @@ fn key(node: Node<'_, '_>) -> Option<NodeId> {
     node.attribute(KEY)?.parse().ok().map(NodeId)
 }
 
-fn payload_text<'a>(node: Node<'a, '_>) -> impl Iterator<Item = &'a str> {
-    let include_space = node.ancestors().any(|e| e.is_element() && matches!(e.tag_name().name(), "text" | "tspan" | "textPath"));
+fn payload_text<'a>(node: Node<'a, '_>, include_space: bool) -> impl Iterator<Item = &'a str> {
     node.children().filter(|n| n.is_text()).filter_map(|n| n.text()).filter(move |t| include_space || !t.trim().is_empty())
 }
 
@@ -64,19 +76,23 @@ pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
         }
     }
     let mut all_ids = HashSet::new();
+    let mut parents = HashMap::new();
     let mut after = new.descendants().filter(|n| n.is_element());
     let mut changes = Vec::new();
     for a in old.descendants().filter(|n| n.is_element()) {
         let Some(b) = after.next() else { return Err("Adding or removing SVG elements is unavailable in SVG Source".into()) };
         let edit_key = key(a).filter(|id| keys.get(id) == Some(&1));
+        let parent = a.parent_element().and_then(|parent| parents.get(&parent.id())).copied();
+        let include_space = parent.is_some_and(|(_, include_space)| include_space) || matches!(a.tag_name().name(), "text" | "tspan" | "textPath");
         if a.tag_name() != b.tag_name()
-            || a.ancestors().count() != b.ancestors().count()
+            || parent.map(|(id, _)| id) != b.parent_element().map(|parent| parent.id())
             || a.attribute(KEY) != b.attribute(KEY)
-            || !payload_text(a).eq(payload_text(b))
+            || !payload_text(a, include_space).eq(payload_text(b, include_space))
             || other_attrs(a, edit_key.is_some()) != other_attrs(b, edit_key.is_some())
         {
             return Err("SVG Source can edit the ID, classes, and path data on existing objects".into());
         }
+        parents.insert(a.id(), (b.id(), include_space));
         if let Some(id) = b.attribute("id")
             && !all_ids.insert(id)
         {
@@ -93,13 +109,13 @@ pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
             return Err("SVG Source supports up to 128 classes per object, each up to 256 bytes".into());
         }
         let path = different("d")
-            .map(|value| -> Result<PathData, String> {
+            .map(|value| -> Result<SourcePathEdit, String> {
                 let bezier = BezPath::from_svg(value).map_err(|e| format!("Invalid SVG path: {e}"))?;
                 let path = PathData::from_bezpath(&bezier);
                 if a.tag_name().name() != "path" || path.is_empty() {
                     return Err("Enter a nonempty path description in the d attribute".into());
                 }
-                Ok(path)
+                Ok(SourcePathEdit { path, original: a.attribute("d").unwrap_or_default().to_owned() })
             })
             .transpose()?;
         if id.is_some() || class.is_some() || path.is_some() {
@@ -130,5 +146,23 @@ mod tests {
         assert!(changes(SOURCE, &next.replace("node=\"42\"", "node=\"43\"")).is_err());
         assert!(changes(SOURCE, &next.replace("L20 15", "Lbad")).is_err());
         assert!(changes(SOURCE, &next.replace("id=\"icon\"", "id=\"icon\" opacity=\"0.5\"")).is_err());
+    }
+
+    #[test]
+    fn path_edits_require_the_original_native_geometry() {
+        let edits = changes(SOURCE, &SOURCE.replace("L10 10", "L20 15")).unwrap();
+        let edit = edits[0].path.as_ref().unwrap();
+        let path = |text| PathData::from_bezpath(&BezPath::from_svg(text).unwrap());
+        assert!(edit.matches_native(&path("M0 0 L10 10")));
+        assert!(!edit.matches_native(&path("M0 0 L5 5")));
+    }
+
+    #[test]
+    fn formatting_is_ignored_except_where_text_whitespace_is_visible() {
+        let original = r#"<svg xmlns="http://www.w3.org/2000/svg"><g><text><tspan> a</tspan></text></g></svg>"#;
+        let formatted = original.replace("<g>", "\n <g>").replace("<text>", "<!-- group --> <text>");
+        assert!(changes(original, &formatted).unwrap().is_empty());
+        assert!(changes(original, &formatted.replace("> a<", ">a<")).is_err());
+        assert!(changes(original, &formatted.replace("<g>", "<g/>").replace("</g>", "")).is_err());
     }
 }

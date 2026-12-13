@@ -407,9 +407,12 @@ impl Writer<'_> {
     }
 
     pub(super) fn path_d(&self, p: &PathData, m: Affine) -> String {
+        Self::write_path_data(p, m, self.opts.decimals)
+    }
+
+    pub(super) fn write_path_data(p: &PathData, m: Affine, dec: u8) -> String {
         let mut s = String::new();
         // Each point as "x y", appended in place (no string per number or per point).
-        let dec = self.opts.decimals;
         let pt = |s: &mut String, p: Point| {
             let p = m * p;
             crate::push_num(s, p.x, dec);

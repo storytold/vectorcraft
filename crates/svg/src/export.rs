@@ -39,6 +39,10 @@ use text::FontUse;
 
 const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
 
+pub(crate) fn source_path_data(path: &PathData) -> String {
+    Writer::write_path_data(path, Affine::IDENTITY, crate::source::DECIMALS)
+}
+
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
     vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native))
 }

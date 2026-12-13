@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_svg::source::{MAX_BYTES, changes};
+use vectorcraft_svg::source::{DECIMALS, MAX_BYTES, changes};
 use vectorcraft_svg::{ExportOptions, ImageMode};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
@@ -24,7 +24,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn encode(st: &crate::DocState, cmd: &str) -> Result<String> {
-    let opts = ExportOptions { artboard: None, editor_markers: true, decimals: 7, images: ImageMode::Link, ..Default::default() };
+    let opts = ExportOptions { artboard: None, editor_markers: true, decimals: DECIMALS, images: ImageMode::Link, ..Default::default() };
     let params = json!({"svg":{"images":"link"}});
     super::fileio::check_linked_scripts(cmd, "svg", st, &params)?;
     super::fileio::check_linked_images(cmd, "svg", st, &st.doc, &params)?;
@@ -55,10 +55,11 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let editable = st.doc.editable();
     for change in &edits {
         let node = st.doc.node(change.node).filter(|n| editable(n.id)).ok_or_else(|| bad(EDIT, "An edited SVG object is locked or hidden"))?;
-        if change.path.is_some()
-            && (!matches!(&node.kind, NodeKind::Path { live: None, guide: false, clipping: false, .. }) || !node.appearance.effects.is_empty())
+        if let Some(edit) = &change.path
+            && (!matches!(&node.kind, NodeKind::Path { path, live: None, guide: false, clipping: false, .. } if edit.matches_native(path))
+                || !node.appearance.effects.is_empty())
         {
-            return Err(bad(EDIT, "Path data can be edited only on ordinary paths without live effects"));
+            return Err(bad(EDIT, "Path data can be edited only on ordinary paths that show their native geometry"));
         }
     }
     let count = edits.len();
@@ -68,7 +69,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             let node = doc.node_mut(edit.node).ok_or_else(|| bad(EDIT, "An edited object disappeared"))?;
             if let Some(path) = edit.path {
                 let slot = node.path_data_mut().ok_or_else(|| bad(EDIT, "The edited object is not a path"))?;
-                *slot = path;
+                *slot = path.path;
                 selection.anchors.remove(&edit.node);
                 selection.segments.remove(&edit.node);
             }
