@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use craft_geom::{PathData, Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
@@ -95,10 +97,10 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Keep updates in the same history step as the edit that moved a bound object. An ordinary
 /// anchor edit can detach one end; unrelated edits leave the connector's geometry alone.
-/// Returns whether a connector's binding or path changed.
-pub(crate) fn refresh(doc: &mut Document, prior_edit: Option<(&Document, &Selection)>, selection: &mut Selection) -> bool {
+/// Returns the document before rerouting so that dependent art can follow the changed paths.
+pub(crate) fn refresh(doc: &mut Arc<Document>, prior_edit: Option<(&Document, &Selection)>, selection: &mut Selection) -> Option<Arc<Document>> {
     if !doc.connectors {
-        return false;
+        return None;
     }
     let mut pending = Vec::new();
     let mut any = false;
@@ -140,8 +142,15 @@ pub(crate) fn refresh(doc: &mut Document, prior_edit: Option<(&Document, &Select
         }
     });
     drop(boxes);
+    if pending.is_empty() {
+        if doc.connectors != any {
+            Arc::make_mut(doc).connectors = any;
+        }
+        return None;
+    }
+    let before_route = doc.clone();
+    let doc = Arc::make_mut(doc);
     doc.connectors = any;
-    let changed = !pending.is_empty();
     for (id, edit) in pending {
         let Some(node) = doc.node_mut(id) else { continue };
         node.extras_mut().connector = edit.as_ref().map(|(c, _)| *c);
@@ -163,7 +172,7 @@ pub(crate) fn refresh(doc: &mut Document, prior_edit: Option<(&Document, &Select
             *path = new;
         }
     }
-    changed
+    Some(before_route)
 }
 
 fn last_anchor(path: &PathData) -> Option<usize> {
@@ -254,10 +263,48 @@ mod tests {
         assert_eq!(session.execute("connector.get", &query).unwrap()["points"], json!([[110.0, 160.0], [408.0, 262.0]]));
     }
 
+    fn attach_members(session: &mut Session, path: &Value) -> [NodeId; 2] {
+        let members = [90, 280].map(|x| {
+            let id = session.execute("shape.rectangle", &json!({"x": x, "y": 320, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+            NodeId(id)
+        });
+        session.execute("object.objectsOnPath.attach", &json!({"path": path, "ids": members.map(|id| id.0)})).unwrap();
+        members
+    }
+
+    fn member_center(session: &Session, id: NodeId) -> Point {
+        session.doc().unwrap().doc.bounds_of(&[id], false).unwrap().center()
+    }
+
     #[test]
-    fn a_connector_follows_a_symbol_port_while_the_symbol_is_being_edited() {
+    fn objects_on_a_connector_follow_an_ordinary_port_move() {
+        let mut session = Session::new();
+        let (_, target) = two_boxes(&mut session);
+        let path = session
+            .execute("connector.create", &json!({"start": [100, 270], "end": {"object": target, "port": "right"}}))
+            .unwrap()["id"]
+            .clone();
+        let [first, last] = attach_members(&mut session, &path);
+        assert_eq!(member_center(&session, last), Point::new(400.0, 270.0));
+
+        session.execute("object.move", &json!({"ids": [target], "dx": 20, "dy": 0})).unwrap();
+        assert_eq!(member_center(&session, first), Point::new(100.0, 270.0));
+        assert_eq!(member_center(&session, last), Point::new(420.0, 270.0));
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(member_center(&session, last), Point::new(400.0, 270.0));
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(member_center(&session, last), Point::new(420.0, 270.0));
+    }
+
+    #[test]
+    fn dependent_art_follows_a_connector_while_its_symbol_is_being_edited() {
         let mut session = Session::new();
         session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let text = session
+            .execute("text.create", &json!({"x": 32, "y": 28, "text": "words ".repeat(250), "size": 14, "area": {"width": 450, "height": 300}}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
         let shape = session.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 40, "height": 40})).unwrap()["id"].clone();
         session.execute("symbol.new", &json!({"name": "Source", "ids": [shape]})).unwrap();
         let instance = session.execute("symbol.place", &json!({"name": "Source", "x": 290, "y": 210})).unwrap()["id"].as_u64().unwrap();
@@ -266,14 +313,25 @@ mod tests {
         let query = json!({"id": id});
         let source = json!({"source": {"kind": "extent", "node": id}, "options": {"units": "pt"}});
         let dimension = session.execute("dimension.create", &source).unwrap()["id"].as_u64().unwrap();
+        let [_, last] = attach_members(&mut session, &id);
+        let elbow = session.execute("connector.create", &json!({"start": [90, 60], "end": binding, "route": "elbow"})).unwrap()["id"].clone();
+        session.execute("object.textWrap.make", &json!({"ids": [elbow], "offset": 6})).unwrap();
         let measure = |session: &Session| {
             let doc = &session.doc().unwrap().doc;
             doc.node(NodeId(dimension)).unwrap().extras().dimension.as_deref().unwrap().b
         };
+        let wrap = |session: &Session| {
+            let node = session.doc().unwrap().doc.node(NodeId(text)).unwrap();
+            let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected area text") };
+            text.wrap.clone()
+        };
         let before_measure = measure(&session);
         assert_eq!(before_measure, Point::new(310.0, 210.0));
+        assert_eq!(member_center(&session, last), before_measure);
         session.execute("symbol.edit", &json!({"id": instance})).unwrap();
         let before = session.execute("connector.get", &query).unwrap()["points"][1].clone();
+        let before_wrap = wrap(&session);
+        assert!(!before_wrap.is_empty());
         let doc = &session.doc().unwrap().doc;
         let editing = doc.symbol_edit.as_ref().unwrap().layer;
         let art = doc.node(editing).unwrap().children().unwrap()[0].id;
@@ -285,8 +343,17 @@ mod tests {
         assert_ne!(expected, before);
         assert_eq!(session.execute("connector.get", &query).unwrap()["points"][1], expected);
         assert_eq!(measure(&session), port, "the dimension follows the updated connector in the same edit");
+        assert_eq!(member_center(&session, last), port);
+        let widened_wrap = wrap(&session);
+        assert!(widened_wrap != before_wrap && !widened_wrap.is_empty());
         session.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(session.execute("connector.get", &query).unwrap()["points"][1], before);
         assert_eq!(measure(&session), before_measure);
+        assert_eq!(member_center(&session, last), before_measure);
+        assert_eq!(wrap(&session), before_wrap);
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(measure(&session), port);
+        assert_eq!(member_center(&session, last), port);
+        assert_eq!(wrap(&session), widened_wrap);
     }
 }

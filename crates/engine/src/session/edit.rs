@@ -85,8 +85,12 @@ impl Session {
             let placed = cmd::objects_on_path::refresh(&before, doc);
             // Pixel-aligned members that placing moved go back on the pixel grid.
             cmd::keep_aligned_in(doc, &placed);
-            cmd::connector::refresh(doc, Some((&before, &before_sel)), &mut st.selection);
-            dim_changed = cmd::dimension::refresh(&before, doc)?;
+            if let Some(before_route) = cmd::connector::refresh(&mut st.doc, Some((&before, &before_sel)), &mut st.selection) {
+                let doc = Arc::make_mut(&mut st.doc);
+                let placed = cmd::objects_on_path::refresh(&before_route, doc);
+                cmd::keep_aligned_in(doc, &placed);
+            }
+            dim_changed = cmd::dimension::refresh(&before, Arc::make_mut(&mut st.doc))?;
             Ok(v)
         }) {
             Ok(v) => match cmd::shaper::refresh(&before, Arc::make_mut(&mut st.doc)) {
@@ -147,15 +151,18 @@ impl Session {
                         }
                     }
                     let synced_art = symbol_synced.and_then(|()| {
-                        // Instances show the final edited symbol. Dimensions compare the connector
-                        // with its geometry just before this reroute to keep their links and gap.
-                        if st.doc.connectors && st.doc.symbol_edit.is_some() {
-                            let before_route = st.doc.dimensions.then(|| st.doc.clone());
+                        // Instances show the final edited symbol. Art that uses a connector as
+                        // a path, measured object or wrap outline follows its final geometry.
+                        if st.doc.symbol_edit.is_some()
+                            && let Some(before_route) = cmd::connector::refresh(&mut st.doc, None, &mut st.selection)
+                        {
                             let doc = Arc::make_mut(&mut st.doc);
-                            if cmd::connector::refresh(doc, None, &mut st.selection)
-                                && let Some(before_route) = before_route
-                            {
-                                cmd::dimension::refresh(&before_route, doc)?;
+                            let placed = cmd::objects_on_path::refresh(&before_route, doc);
+                            cmd::keep_aligned_in(doc, &placed);
+                            cmd::dimension::refresh(&before_route, doc)?;
+                            cmd::textwrap::refresh(&before_route, doc);
+                            if !doc.text_threads.is_empty() {
+                                cmd::threads::reflow(&before_route, doc);
                             }
                         }
                         Ok(())
