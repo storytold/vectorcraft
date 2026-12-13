@@ -793,14 +793,22 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub status_notes: Option<(String, Vec<String>)>,
+    /// An export status and the error from trying to open its location, translated separately.
+    #[serde(skip)]
+    pub status_reveal_error: Option<(String, String)>,
     /// What the startup scripts' round under way left out ([`crate::script_runs`]): the runs that
     /// could not start and the notes on the Startup Scripts folder, shown again when its last run
     /// ends. Not saved.
     #[serde(skip)]
     pub startup_notes: Vec<String>,
-    /// The status text a plug-in wrote, with the app's words before and after it: while the status
-    /// is these three together, the status bar translates the app's words and shows the plug-in's
-    /// as they are ([`crate::plugin_runs::show_notice`]). Not saved.
+    /// Literal startup-script names and authored errors, by position in `startup_notes`.
+    #[serde(skip)]
+    pub(crate) startup_note_text: Vec<Option<crate::script_runs::StartupNoteText>>,
+    /// Startup text for the notes currently shown by the status bar.
+    #[serde(skip)]
+    pub(crate) status_startup_note_text: Vec<Option<crate::script_runs::StartupNoteText>>,
+    /// Literal text with the app's words before and after it. While the status is these three
+    /// together, translate only the app's words. Used for plug-in notices and script names. Not saved.
     #[serde(skip)]
     pub status_kept: Option<(String, String, String)>,
     /// The status and structured plug-in event failure translated when shown. Not saved.
@@ -1484,6 +1492,18 @@ pub fn sanitize_toolbar_pos(toolbar_pos: &mut Option<[f32; 2]>) {
 }
 
 impl UiState {
+    pub(crate) fn insert_note_slot(&mut self, index: usize) {
+        if index < self.status_startup_note_text.len() {
+            self.status_startup_note_text.insert(index, None);
+        }
+    }
+
+    pub(crate) fn remove_note_slot(&mut self, index: usize) {
+        if index < self.status_startup_note_text.len() {
+            self.status_startup_note_text.remove(index);
+        }
+    }
+
     /// Clear transient state after loading saved preferences.
     pub fn sanitized(mut self) -> Self {
         self.tools_drawer = false;
@@ -1626,7 +1646,10 @@ impl Default for UiState {
             last_find: None,
             find_action: None,
             status_notes: None,
+            status_reveal_error: None,
             startup_notes: Vec::new(),
+            startup_note_text: Vec::new(),
+            status_startup_note_text: Vec::new(),
             status_kept: None,
             status_plugin_event: None,
             palette_open: false,
