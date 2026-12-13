@@ -515,12 +515,18 @@ fn placing_an_svg_ignores_display_none_elements_for_bounds() {
     let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 200" width="100" height="200">
   <defs>
     <rect id="chip" width="20" height="20" fill="green"/>
+    <clipPath id="huge-clip">
+      <rect x="0" y="0" width="1000" height="1000"/>
+    </clipPath>
   </defs>
   <rect width="100" height="200" fill="red"/>
   <use href="#chip" x="10" y="10"/>
   <rect x="0" y="900" width="600" height="400" fill="blue" style="display:none"/>
   <g>
     <rect x="500" y="0" width="300" height="300" fill="yellow" display="none"/>
+  </g>
+  <g clip-path="url(#huge-clip)">
+    <rect x="0" y="0" width="1000" height="1000" fill="purple" style="display:none"/>
   </g>
 </svg>"##;
     let path = dir.file("hid.svg");
@@ -540,4 +546,9 @@ fn placing_an_svg_ignores_display_none_elements_for_bounds() {
     let fitted = s.execute("file.place", &json!({"path": path, "rect": [0, 0, 50, 100]})).unwrap();
     assert!((fitted["width"].as_f64().unwrap() - 50.0).abs() < 1e-3, "{fitted}");
     assert!((fitted["height"].as_f64().unwrap() - 100.0).abs() < 1e-3, "{fitted}");
+
+    // `crop: "crop"` still frames the placed art by its viewBox.
+    let cropped = s.execute("file.place", &json!({"path": path, "crop": "crop"})).unwrap();
+    assert!((cropped["width"].as_f64().unwrap() - 100.0).abs() < 1e-3, "{cropped}");
+    assert!((cropped["height"].as_f64().unwrap() - 200.0).abs() < 1e-3, "{cropped}");
 }

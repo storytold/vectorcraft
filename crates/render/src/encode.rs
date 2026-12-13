@@ -322,6 +322,17 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
             .iter()
             .skip(usize::from(n.extras().shaper.is_some()))
             .fold(None, |acc, c| craft_geom::union_opt(acc, drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()))),
+        NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } if !fx::has_object_fx(n) => {
+            let (clip, rest) = children.split_first()?;
+            let paint = clip.clip_paint();
+            if paint.fill.is_none()
+                && paint.stroke.is_none()
+                && !rest.iter().any(|c| drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()).is_some())
+            {
+                return None;
+            }
+            crate::bounds::effect_bounds_with(symbols, n, held, renderer)
+        }
         _ => match (without_undrawn(n), held, renderer) {
             // A new object, measured once a pass by the one it was made from.
             (Some(kept), Some(a), Some(r)) => {
