@@ -4139,7 +4139,11 @@ through `$`:
   read as the grid snaps them.
   Setting `closed` to true on a path with no points gives it an empty closed subpath. When the points are written,
   selected anchors and segments that the path no longer has are deselected, and the path is deselected when none of
-  its selected anchors is left or it has no points. `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
+  its selected anchors is left or it has no points. `path.setAnchors` does the same, run on its own or played again
+  from an action, and refuses new geometry whose bounds reach more than 4000000 points from the origin on either
+  axis, whether or not the path is selected. With Global Edit on, the change is passed on to the other
+  members from what is still selected after the lost points are deselected.
+  `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
   selected, except that a selected segment that starts or ends at the removed point is deselected, and so is its other
   anchor unless another selected segment still uses it. When every anchor left is selected and no segment is, the
   path is selected as a whole. On a path aligned to the pixel grid, or in an object that is, which is written at each
