@@ -858,3 +858,39 @@ fn an_alt_click_on_a_locked_artboards_add_button_does_not_duplicate_it() {
     let a = t.pointer(&c, &ev(PointerKind::Down, left.x, left.y));
     assert_eq!(a, vec![Action::Exec("artboard.new".into(), json!({"beside": 0, "side": "left"})), Action::Notify("created".into())]);
 }
+
+/// Artboards share the axis-distance grid reach with selection moves, including copies.
+#[test]
+fn a_proximity_grid_shift_artboard_move_uses_axis_distance() {
+    let mut d = two_boards();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, force_snap_to_grid: false, ..cx(&d, &s, &p) };
+    for copy in [false, true] {
+        let mut t = ArtboardTool::default();
+        let r = d.artboards[1].rect;
+        for (delta, want) in [
+            (Vec2::new(18.5, 18.5), (20.0, 20.0)),
+            (Vec2::new(-18.5, 18.5), (-20.0, 20.0)),
+            (Vec2::new(18.0, 18.0), (20.0, 20.0)),
+            (Vec2::new(17.9, 17.9), (17.9, 17.9)),
+            (Vec2::new(8.0, 8.0), (8.0, 8.0)),
+            (Vec2::new(0.0, 18.5), (0.0, 20.0)),
+            (Vec2::ZERO, (0.0, 0.0)),
+        ] {
+            let m = t.snap_move_along(&c, r, delta, copy);
+            assert!(near((m.x, m.y), want), "{delta:?}, copy {copy}: {m:?}, expected {want:?}");
+        }
+        // A nearer intersection along the drag is ineligible when its axis is out of reach.
+        let delta = Vec2::new(197.9, 18.5);
+        let m = t.snap_move_along(&c, r, delta, copy);
+        assert!((m.y - 20.0).abs() < 1e-9, "the eligible y gridline wins: {m:?}");
+        assert!((m.x * delta.y - m.y * delta.x).abs() < 1e-9, "the move stays on its line: {m:?}");
+        let zoomed = ToolContext { zoom: 2.0, ..c };
+        let m = t.snap_move_along(&zoomed, r, Vec2::new(18.5, 18.5), copy);
+        assert!(near((m.x, m.y), (18.5, 18.5)), "outside the zoomed reach: {m:?}");
+        let forced = ToolContext { force_snap_to_grid: true, ..zoomed };
+        let m = t.snap_move_along(&forced, r, Vec2::new(8.0, 8.0), copy);
+        assert!(near((m.x, m.y), (0.0, 0.0)), "forced mode keeps reaching across the cell: {m:?}");
+    }
+}

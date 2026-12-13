@@ -613,7 +613,7 @@ pub fn envelope_grid(rows: u32, cols: u32, points: &[Point], handles: &[[Vec2; 4
         smooth = smooth_handles(rows, cols, points);
         &smooth
     };
-    let points = points.iter().zip(handles).map(|(p, h)| MeshPoint { p: *p, color: Color::BLACK, opacity: 1.0, handles: *h }).collect();
+    let points = points.iter().zip(handles).map(|(p, h)| MeshPoint::new(*p, Color::BLACK, 1.0, *h)).collect();
     Some(GradientMesh { rows, cols, points })
 }
 
