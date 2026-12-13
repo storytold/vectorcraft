@@ -193,12 +193,9 @@ impl Features {
     }
 
     pub(crate) fn metric_contour_glyphs(&self) -> Result<std::collections::BTreeSet<char>, String> {
-        Ok(self
-            .metric_masters()?
-            .into_iter()
-            .filter(|(base, _)| self.glyph_metrics.contains_key(base))
-            .flat_map(|(base, master)| [base, master])
-            .collect())
+        let masters = self.metric_masters()?;
+        let measured = self.glyph_metrics.keys().copied();
+        Ok(measured.clone().chain(measured.filter_map(|ch| masters.get(&ch).copied())).collect())
     }
 
     pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str, auto_space: bool) -> Result<(), String> {
