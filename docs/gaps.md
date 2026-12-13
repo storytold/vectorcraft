@@ -340,6 +340,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-11-04):** a large font library no longer keeps the window from opening (#5483). The menu bar's Type › Font, drawn in the first frame, waited for the scan of every installed font; when that took longer than the 20 s first-frame watchdog (thousands of fonts on a slow disk, or with each file checked by antivirus) the app took the graphics adapter for hung and started again without it until none was left. The menu now lists the fonts already loaded until the scan ends, then all of them (`the_menu_family_list_now_does_not_wait_for_the_scan`; checked on Linux with 3,923 extra font files, each open delayed 8 ms: the window opened in 1.5 s, where it never did before). Estimate unchanged.
 - **Done (2026-10-29):** the Linux Flatpak on GNOME no longer reconnects to the compositor and logs a warning every 250 ms when arboard has neither data-control nor X11 (267k warnings in 18 h filled the 16 MB log in 3 h): a clipboard that can't be opened is retried with a wait growing to a minute and logged once. Copy and Paste of text with other apps work there through the core Wayland protocol.
 - **Unconfirmed (2026-11-13):** pictures and SVG on the clipboard of the Flatpak on GNOME. Copy there offers the PNG as `image/png`, the SVG as `image/svg+xml` (with Include SVG Code on) and the text, all from one Copy; Paste takes SVG, then text, then the PNG (blank text, or text that only names a picture, gives way to the PNG), and the Paste menu item is enabled by the types offered. A read takes 64 MiB at most (`clipboard::wayland` tests; not yet run in the Flatpak on a GNOME session).
+- **Done (2026-12-12):** a launch after a panic says so. The panic hook appends each panic with its backtrace to `logs/crash-<day>.log`; the next launch finds the entries no earlier launch reported (where they end is kept in `logs/crash-reported.txt`), says in the status bar that an earlier session recorded an internal error, and Help › Copy Troubleshooting Info copies those entries and this session's after the platform and graphics summary (`crash_notice` tests). A native crash that ends the process without a panic (SEH, signals, minidumps) is still not recorded.
 - **Missing:** the app not starting or staying in the background on some Windows 11 machines (#858, #964 fixed
   2026-10-10, #620, #818), macOS paste from other apps (#954), a
   web-free crash/hang reporter, a field record.
@@ -730,9 +731,10 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   Headless menu tests cover the hierarchy, clicks and painted checkmarks. Public reference:
   [snapping and alignment](https://www.adobe.com/learn/illustrator/web/snapping-for-perfect-alignment).
 - **Implemented:** Snap to Grid shows dotted alignment marks during supported move, resize, and drawing gestures
-  when Smart Guides › Alignment Guides is on. The canvas announces changes to the snapped axes.
-- **Missing:** forced snapping to the grid throughout the snapping enhancements (29.8.1) and limiting snapping to
-  the active artboard or to isolated objects; floating-panel parity is unverified (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
+  when Smart Guides › Alignment Guides is on. The canvas announces changes to the snapped axes. Force Snap to Grid
+  chooses between the nearest gridline and gridlines within two screen pixels.
+- **Missing:** limiting snapping to the active artboard or to isolated objects. Floating-panel parity is unverified
+  (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
   Tangent and Snap to Perpendicular are done. Not yet checked: snapping to the endpoints, midpoints and centers of
   rotated objects and the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991). Also missing:
   managing artboards from the canvas other than locking and unlocking them from the Artboard tool's right-click

@@ -756,6 +756,11 @@ fn grid_feedback_marks_reached_axes_and_the_alignment_switch_only_hides_the_mark
     assert!(matches!(one_axis.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 40.0 && b.x == 40.0));
     let off = ToolContext { alignment_guides: false, ..c };
     assert_eq!(snap_draw(&off, point, &[]), (snapped, vec![]));
+
+    let near = ToolContext { force_snap_to_grid: false, ..c };
+    let (snapped, marks) = snap_draw(&near, Point::new(39.0, 52.0), &[]);
+    assert_eq!(snapped, Point::new(40.0, 52.0));
+    assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 40.0 && b.x == 40.0));
 }
 
 #[test]
@@ -781,6 +786,14 @@ fn a_vertical_path_resize_marks_the_horizontal_gridline_only() {
     let (snapped, marks) = PointSnap::scaling(&c, Targets::default).snap_scale(&c, &bounds, Handle::Bottom, scale, false, false);
     assert!(((snapped * Handle::Bottom.pos(bounds.rect)).y - 20.0).abs() < 1e-8);
     assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.y == 20.0 && b.y == 20.0 && a.x < b.x));
+
+    let near = ToolContext { force_snap_to_grid: false, ..c };
+    let between = Affine::scale_non_uniform(1.0, 2.0);
+    assert_eq!(
+        PointSnap::scaling(&near, Targets::default).snap_scale(&near, &bounds, Handle::Bottom, between, false, false),
+        (between, vec![]),
+        "an edge outside the snap tolerance stays between gridlines without a mark"
+    );
 }
 
 #[test]
@@ -813,6 +826,34 @@ fn the_grid_mark_prefers_the_visible_edge_when_both_edges_align() {
     let c = ToolContext { snap_to_grid: true, alignment_guides: true, screen: Some(screen), ..cx(&doc, &selection, &paint) };
     let marks = grid_move_guides(&c, Rect::new(40.0, 201.0, 240.0, 401.0), Point::new(150.0, 350.0));
     assert!(matches!(marks.as_slice(), [Overlay::GridSnapGuide { a, b, .. }] if a.x == 240.0 && b.x == 240.0));
+}
+
+#[test]
+fn proximity_grid_snapping_keeps_a_constant_screen_distance_as_the_view_zooms() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let normal = ToolContext { snap_to_grid: true, force_snap_to_grid: false, zoom: 1.0, ..cx(&d, &s, &p) };
+    let point = Point::new(101.5, 109.0);
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.hover(&normal, point, &[], None), Point::new(100.0, 109.0), "only the near axis is pulled");
+    let zoomed = ToolContext { zoom: 2.0, ..normal };
+    assert_eq!(snap.hover(&zoomed, point, &[], None), point, "the same point is outside the on-screen tolerance after zooming in");
+}
+
+#[test]
+fn changing_grid_force_invalidates_a_stationary_hover() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let forced = ToolContext { snap_to_grid: true, force_snap_to_grid: true, ..cx(&d, &s, &p) };
+    let near = ToolContext { snap_to_grid: true, force_snap_to_grid: false, ..cx(&d, &s, &p) };
+    let pointer = Point::new(108.0, 108.0);
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.hover(&forced, pointer, &[], None), Point::new(100.0, 100.0));
+    assert!(!snap.is_current(&near, &[]), "the cached hover must be refreshed without pointer movement");
+    assert!(super::SnapSettings::of(&forced) != super::SnapSettings::of(&near));
+    assert_eq!(snap.hover(&near, pointer, &[], None), pointer);
 }
 
 /// A document holding point type `text` at (100, 300), 60 pt, turned `angle` radians about

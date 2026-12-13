@@ -709,6 +709,7 @@ pub(crate) mod testutil {
             smart_guides: true,
             guides: true,
             snap_to_grid: false,
+            force_snap_to_grid: true,
             show_bbox: true,
             snap_to_pixel: false,
             pixel_snap: crate::PixelSnap::default(),
