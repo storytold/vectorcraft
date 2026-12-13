@@ -1809,9 +1809,15 @@ fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
 
 /// The file the document was read from and what reading it left out, when a write to that file
 /// needs `acknowledgeLoss` and `p` does not have it ([`overwrite_losses`]).
-pub(crate) fn lossy_source(st: &crate::DocState, p: &Value) -> Option<(String, Vec<String>)> {
+pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<(String, Vec<String>)> {
     let source = st.imported_from.as_deref().filter(|_| !st.import_losses.is_empty())?;
     (!bool_or(p, "acknowledgeLoss", false)).then(|| (source.to_string(), st.import_losses.clone()))
+}
+
+/// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: its
+/// losses when `target` is its file. Checks a write after the document may have closed.
+pub fn source_overwrite_losses<'a>(source: &'a (String, Vec<String>), target: &str) -> Option<&'a [String]> {
+    same_file(&source.0, target).then_some(source.1.as_slice())
 }
 
 /// None of the files `targets` (every file a save writes, before any is written) is the

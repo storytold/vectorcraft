@@ -1180,6 +1180,10 @@ pub struct UiState {
     /// The open Fill/Stroke chip popover of the Control bar or the Properties panel. Not saved.
     #[serde(skip)]
     pub paint_popover: Option<crate::panels::PaintPopover>,
+    /// The largest size the open Fill/Stroke chip popover's body has taken, and the Color Mixer view it was taken
+    /// with. Not saved.
+    #[serde(skip)]
+    pub(crate) paint_popover_size: (crate::panels::color::PopupView, crate::panels::HeldSize),
     /// The Image Trace panel's shown settings and preset picker. Not saved.
     #[serde(skip)]
     pub(crate) image_trace_panel: crate::panels::image_trace::ImageTraceUi,
@@ -1731,6 +1735,7 @@ impl Default for UiState {
             transform_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             paint_popover: None,
+            paint_popover_size: Default::default(),
             image_trace_panel: Default::default(),
             asset_export_panel: Default::default(),
             pattern_options_panel: Default::default(),
