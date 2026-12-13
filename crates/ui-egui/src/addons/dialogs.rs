@@ -230,11 +230,18 @@ fn pump_commit(app: &mut VectorcraftApp) {
         let mut preview = mem::take(&mut app.addon_dialogs.preview);
         let label = vectorcraft_engine::find_command(spec.command).map_or(spec.command, |command| command.label);
         let answer = match params {
-            Ok(params) => preview.run(app, *previewing, label, spec.command, params),
+            Ok(params) => {
+                // Other dialogs remember parameter errors. Edit Points Only clears its command error after a successful preview below.
+                if spec.command != super::select::points_only::COMMAND {
+                    clear_preview_error(app);
+                }
+                preview.run(app, *previewing, label, spec.command, params)
+            }
             Err(error) => {
                 preview.cancel(app);
                 preview = LivePreview::default();
                 app.status(error.clone());
+                app.addon_dialogs.preview_error = Some((app.ui.status_sets, app.ui.status.clone()));
                 Some(Err(error.clone()))
             }
         };
@@ -280,7 +287,7 @@ fn pump_commit(app: &mut VectorcraftApp) {
                 };
                 if let Err(error) = answer {
                     app.status(error);
-                } else if spec.command == super::select::points_only::COMMAND {
+                } else {
                     clear_preview_error(app);
                 }
             }
