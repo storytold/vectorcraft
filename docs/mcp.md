@@ -1276,7 +1276,10 @@ compound shape). Objects in a compound take and show paint the same way: the pai
 of the outermost compound path or compound shape around them, and `paint.proxies`, `color.contrast` and the Stroke panel read them, not the paint such an object
 keeps and never draws. A selected group with a stroke row of its own takes `stroke.set`, `stroke.weightUp`,
 `stroke.weightDown` and `stroke.setAdvanced` (without `brush`) on that row, which the Stroke panel shows; with
-`target: "contents"`, `stroke.set` and `stroke.setAdvanced` edit the objects in the group. Without a new paint, `objects` counts only the targets that took the opacity. `paint.proxies` answers it as `fillOpacity` and `strokeOpacity`, from the first selected object that has
+`target: "contents"`, `stroke.set` and `stroke.setAdvanced` edit the objects in the group. A stroke option of the wrong
+type, such as `"cap": false` or `"flipProfile": 42`, is refused with an error that names it, in `stroke.set`,
+`stroke.setAdvanced` and the `strokeOptions` of `text.setRangeStyle`, and nothing changes; `null` is a value only for
+`dash`, `startArrow`, `endArrow` and the `brush` of `stroke.setAdvanced`. Without a new paint, `objects` counts only the targets that took the opacity. `paint.proxies` answers it as `fillOpacity` and `strokeOpacity`, from the first selected object that has
 that row (a selected object in a compound answers with the compound's row, which the commands edit, and a
 selected Live Paint group answers with its faces' fills and its edges' strokes). With a layer targeted, it reads the layer's visible, unlocked art, as the commands do. It answers null with nothing selected, for an object selected in a symbol instance, while the Live Paint Bucket paints (it is the active tool, or a Cmd+click or an Eyedropper pick works for it),
 while the Type tool has characters selected, and when only type characters (which have no opacity of their own) or objects without that
@@ -1656,8 +1659,10 @@ a script does the same with those commands.
 ```
 
 SVG Options: `export` to SVG takes them in `options`, flat or as `{"svg": {…}}`: `styling` (`presentation`,
-`style`, `entities`, `css`), `outlineText`, `images` (`embed`, or `link`: embedded images are written next to the
-SVG, or returned as `linked`), `objectIds` (`layerNames`, `minimal`, `unique`), `decimals` (1–7), `minify`,
+`style`, `entities`, `css`), `outlineText`, `images` (`embed` or `link`, which preserves source files for warped
+pieces that use their original pixels and writes embedded or generated image data next to the SVG or returns it as
+`linked`),
+`objectIds` (`layerNames`, `minimal`, `unique`), `decimals` (1–7), `minify`,
 `responsive`, `units` (`document`, `px`, `pt`, `mm`, `cm` or `in`: overrides the document unit for `width` and
 `height`; `document` follows the document unit, where a document in points writes bare numbers unless it was opened
 from an SVG whose root `width` is in `pt` (native saves keep this; with Preserve Editing, a point-sized root
@@ -1710,8 +1715,11 @@ that plain read restores them (at most 10,000 valid guides, each on the first ma
 on the default layer). Pixel documents with no retained guides omit the element when the root reopens in pixels.
 A single-artboard export omits guides on other artboards; an all-art export keeps them but restores artboard
 guides as canvas guides when the document has multiple artboards. Root transforms apply to settings and page
-bounds; transforms on child art groups do not. Transformed guides that are diagonal or collapsed are omitted
-with a warning. Guides outside the editable coordinate range are omitted, and collapsed or out-of-range page bounds are ignored.
+bounds; transforms on child art groups do not. A vertical or horizontal guide that a root transform makes diagonal,
+and any guide it collapses, is omitted with a warning. An angled guide is written with `orientation="angled"`, its
+`position` square to its line and its `angle`, and reopens at the angle the root transform gives its line. Guides
+outside the editable coordinate range are omitted (an angled guide past the limit by rounding only is kept at the
+limit), and collapsed or out-of-range page bounds are ignored.
 No other option writes this element.
 
 Saving beyond `save_file` goes through `run_command`: `file.saveAs {path?, format?, options?, svg?}` (the document takes
@@ -3107,6 +3115,10 @@ JSON Schema defines one, and the command receives `2`. An `x-lenient` parameter'
 and the engine also passes a value of another type to the command. The command's `params` text equals the text the
 schema writes, and a test checks that they are the same.
 
+In the desktop app, a `view.capsLock` call with `on` outside a preview sets the Caps Lock state until the host's
+Caps Lock state changes, even if the call runs before the first canvas pass. If no such call has set the state
+before that pass, the app takes the host's state on that pass. Omit `on` to read the current state.
+
 The `engine.commands` list and the `command_list` and `list_commands` tools also give such a command an `inputSchema`
 field: the same schema in the form of an MCP tool's `inputSchema`
 (https://modelcontextprotocol.io/specification/2025-06-18/schema), whose root `type` is always `"object"`
@@ -4245,7 +4257,7 @@ through `$`:
   a control character (also at either end), throws too, and each checked name is sent without the spaces around it.
   `PPDName` takes only `""`. A listed option that is not mapped, or a value that is not mapped such as
   `PrintingBounds.ARTWORKBOUNDS`, `INRIPSEPARATION`, `PSLEVEL1` or a scale above 1000 with `fitToPage` not true,
-  throws an error that says it is not available yet. Paper `width` and `height` take 0 (not assigned) or 72 to
+  throws an error that says it is not available yet. Paper `width` and `height` take 0 (not assigned) or 3 to
   14,400 pt. Each value is checked when it is assigned: a wrong type, a number that is not finite or is
   out of range, a string longer than 4,096 bytes, an option object of the wrong class or from an earlier run, and a
   path given as a string all throw. A run makes at most 256 option objects. Each warning `file.print` gives goes to
@@ -6872,7 +6884,33 @@ already walks Image Trace. Short agent entry points:
 - Brushes: `brush.list`, `brush.get {name}`, `brush.apply {name, ids?}`, `brush.new {type, name?, params?, ids?}`,
   `brush.setCurrent {name}`, `brush.options {name, params?, newName?}`, `brush.delete {name} | {names}`,
   `brush.duplicate {name, newName?} | {names}`, `brush.freehand {…path.freehand params, brush?}`,
-  `object.expandBrush {ids?}`, `brush.objectOptions {ids?, params?, reset?}`. `brush.freehand` draws the plain path when `brush` is left out or null. It refuses a
+  `object.expandBrush {ids?}`, `brush.objectOptions {ids?, params?, reset?}`. `brush.apply`, `brush.remove`,
+  `brush.objectOptions` and `object.expandBrush` change paths, compound paths and compound shapes. An object in a
+  compound path or compound shape, at any depth, stands for the outermost compound it is in, whose stroke is the one
+  drawn. For `brush.apply`, `brush.remove` and `brush.objectOptions`, the reply’s `ids` name that compound.
+  For `object.expandBrush`, the originals are removed and the reply’s `ids` name the replacement groups; use those
+  returned group IDs for later commands. The Brushes panel and Brush Options read the compound's brush for it.
+  Expanding a brushed compound shape makes the brush art around the area its members make, and the group that replaces
+  the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
+  that row is hidden. Hidden rows stay hidden. A shape too complex to evaluate
+  is refused with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound
+  shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
+  turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects
+  on other paint rows and the supported object-level effects do not trigger this refusal.
+  Visible painted brush rows must all be above or all below the other painting rows. The generated
+  brush art keeps that order around one editable compound shape. Interleaved paint is refused before
+  any artwork, selection or history changes because preserving it would require splitting the editable
+  shape. Hidden and unpainted rows do not affect this order check.
+  A target that names a brush missing from the document library is refused before any artwork,
+  selection or undo history changes; the error names the missing brush. Hidden objects stay hidden
+  after expansion. Object transparency and the opacity mask apply once to the whole replacement group.
+  Each expanded stroke row composites its opacity and blend once over all its pieces,
+  preserving each piece's own transparency and isolating its blending from the artwork below the row.
+  Rows at full opacity with Normal blend keep their existing structure.
+  Remove Brush Stroke and Expand Brush Strokes inspect all resolved targets and stroke rows, including
+  rows below a plain top stroke. Layer targeting uses selected visible, unlocked objects for these actions and
+  Brush Options and Options of Selected Object. Remove also accepts hidden brush rows; Expand requires a visible brush row.
+  `brush.freehand` draws the plain path when `brush` is left out or null. It refuses a
   `brush` that is not a string with "`brush` must be a string", a name that no brush in the document has (an empty
   name included) with "no brush named `<name>`", a `style` other than "pencil" or "brush", a `brush` for a path
   with no stroke (a continued or redrawn path without one, or a new filled "pencil" path while the stroke is None)

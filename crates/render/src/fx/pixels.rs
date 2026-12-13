@@ -21,6 +21,17 @@ pub(super) enum FilterReach {
 const WIDE_DRAG_SHADOW_PIXEL_BUDGET: f64 = 500_000.0;
 const WIDE_DRAG_SHADOW_MIN_SIGMA: f64 = 64.0;
 
+#[cfg(test)]
+thread_local! {
+    static STROKE_ROW_OUTLINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many stroke rows built a separate outline for their raster effects on this thread.
+#[cfg(test)]
+pub(super) fn stroke_row_outlines() -> usize {
+    STROKE_ROW_OUTLINES.get()
+}
+
 /// A hash of the names of `doc`'s swatches and patterns, of the paints and spot flags of its global
 /// swatches, and of the Spot Colors option those colors depend on.
 pub(crate) fn paint_names(doc: &Document) -> u64 {
@@ -1084,27 +1095,31 @@ impl Renderer {
                 self.paint_item(ctx, f, n, item, ig, rule, ib);
                 continue;
             }
-            // The item's silhouette: its fill area, or the outline of its stroke.
-            let outline = match item {
+            // Clipping effects use the item's silhouette. Rasterize also measures it for its image.
+            let rasterizes = rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_)));
+            let clips = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. } | RasterFx::Feather { .. }));
+            let outline = (rasterizes || clips).then(|| match item {
                 AppearanceItem::Fill(_) => ig.clone(),
                 AppearanceItem::Stroke(st) => {
+                    #[cfg(test)]
+                    STROKE_ROW_OUTLINES.set(STROKE_ROW_OUTLINES.get() + 1);
                     let st = &*f.stroke(st);
                     let w = effects::stroke::aligned_width(st, effects::stroke::is_closed(ig));
                     crate::stroke::outline(&effects::stroke::stroke_pieces(ig, st).line, st, w, f.px * 0.25)
                 }
-            };
+            });
             let outset = n.appearance.outset();
             let orule = if item.is_fill() { rule } else { FillRule::NonZero };
             // Each item's shadows get their own cache slots.
             // Rasterize makes its image over the item's silhouette.
-            let bounds = rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_))).then(|| outline.bounding_box());
+            let bounds = outline.as_ref().filter(|_| rasterizes).map(Shape::bounding_box);
             let content = Content {
                 node: n,
                 owner: None,
                 cache: Some((j + 1) << 8),
                 reach: ib.inflate(outset, outset),
                 object: ib.inflate(outset, outset),
-                outline: Some((&outline, orule)),
+                outline: outline.as_ref().map(|g| (g, orule)),
                 bounds,
                 kept: None,
             };

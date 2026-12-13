@@ -456,6 +456,8 @@ pub(crate) struct FxGeom {
     /// The node with its gradients moved along with its effects, when they move.
     pub(super) carried: Option<Arc<Node>>,
     pub(super) items: Vec<Option<ItemGeom>>,
+    /// Painted bounds for the document raster resolution, measured when object filters need them.
+    pub(super) painted_bounds: Option<(u64, Option<Rect>)>,
     pub(crate) stamp: u64,
 }
 

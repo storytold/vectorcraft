@@ -105,6 +105,58 @@ fn a_ppd_page_size_is_the_paper_and_its_imageable_area_the_edges() {
 }
 
 #[test]
+fn label_paper_under_an_inch_previews_from_the_settings_and_from_a_ppd() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
+    let mut s = session();
+    let size = |v: &Value| (v["sheets"][0]["width"].as_f64().unwrap(), v["sheets"][0]["height"].as_f64().unwrap());
+    // A custom paper of 70 × 50 pt.
+    let v = s.execute("print.preview", &json!({"settings": {"media": "custom", "width": 70, "height": 50, "autoRotate": false}})).unwrap();
+    assert_eq!(size(&v), (70.0, 50.0));
+    let e = s.execute("print.preview", &json!({"settings": {"media": "custom", "width": 2, "height": 50}})).unwrap_err().to_string();
+    assert!(e.contains("width"), "{e}");
+    // A PPD whose only size is 25 mm label stock: print.ppd lists it, and it becomes the paper.
+    let text = "*PPD-Adobe: \"4.3\"\n*NickName: \"Label Printer\"\n*DefaultPageSize: L25\n\
+         *PageSize L25/25 mm Label: \"<</PageSize[70.87 70.87]>>setpagedevice\"\n*PaperDimension L25/25 mm Label: \"70.87 70.87\"\n";
+    let path = temp_file(&dir, "label.ppd", text.as_bytes());
+    let listed = s.execute("print.ppd", &json!({"path": path})).unwrap();
+    assert_eq!(listed["pageSizes"][0]["name"], "L25", "{listed}");
+    let v = s.execute("print.preview", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false}})).unwrap();
+    assert_eq!(size(&v), (70.87, 70.87));
+}
+
+#[test]
+fn ppd_preview_refuses_zero_and_subpoint_room_but_keeps_margin_fallback() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
+    let mut s = session();
+    for side in [70, 612] {
+        for area in ["35 0 35 70", "0 35 70 35", "35 35 35 35", "35 0 35.5 70", "0 35 70 35.5"] {
+            let text = format!("*PPD-Adobe: \"4.3\"\n*PageSize Test: \"/PageSize[{side} {side}]\"\n*ImageableArea Test: \"{area}\"\n");
+            let path = temp_file(&dir, "no-room.ppd", text.as_bytes());
+            for orientation in ["portrait", "landscape"] {
+                let settings = json!({"ppd": {"path": path}, "autoRotate": false, "orientation": orientation, "margin": 5});
+                let error = s.execute("print.preview", &json!({"settings": settings})).unwrap_err().to_string();
+                assert!(error.contains("the PPD's imageable area leaves no room"), "{side}, {area}, {orientation}: {error}");
+            }
+        }
+    }
+    // Missing, inverted, nonfinite and out-of-paper areas still use the configured margin.
+    // A valid area with room replaces that margin.
+    for (area, expected) in [
+        ("", vec![5.0, 5.0, 65.0, 65.0]),
+        ("*ImageableArea Test: \"35 0 34 70\"\n", vec![5.0, 5.0, 65.0, 65.0]),
+        ("*ImageableArea Test: \"0 35 70 34\"\n", vec![5.0, 5.0, 65.0, 65.0]),
+        ("*ImageableArea Test: \"NaN 0 70 70\"\n", vec![5.0, 5.0, 65.0, 65.0]),
+        ("*ImageableArea Test: \"0 0 71 70\"\n", vec![5.0, 5.0, 65.0, 65.0]),
+        ("*ImageableArea Test: \"1 2 67 66\"\n", vec![1.0, 4.0, 67.0, 68.0]),
+    ] {
+        let text = format!("*PPD-Adobe: \"4.3\"\n*PageSize Test: \"/PageSize[70 70]\"\n{area}");
+        let path = temp_file(&dir, "room.ppd", text.as_bytes());
+        let v = s.execute("print.preview", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false, "margin": 5}})).unwrap();
+        assert_eq!(nums(&v["sheets"][0]["imageable"]), expected, "{area}");
+    }
+}
+
+#[test]
 fn the_tiling_pages_follow_the_ppd_edges() {
     let dir = vectorcraft_testkit::TempDir::new("printppd");
     let mut s = session();
