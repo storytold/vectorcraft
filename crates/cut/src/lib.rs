@@ -29,9 +29,10 @@
 //! [`gcc`] has the commands that write a GCC cutter's panel settings and the queries that read
 //! them, its model name and its media size back, with the parsers of the replies.
 //!
-//! [`send`] sends a program to a connected cutter through a [`send::Port`]; `device` (the
-//! `device` feature, desktop only) opens the USB, serial, network and file ports. Nothing else here
-//! reads or writes files or talks to a device.
+//! [`send`] sends a program to a connected cutter through a [`send::Port`], and [`panel`] reads and
+//! writes a GCC cutter's panel settings through one; `device` (the `device` feature, desktop only)
+//! opens the USB, serial, network and file ports. Nothing else here reads or writes files or talks
+//! to a device.
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
 
@@ -43,6 +44,7 @@ mod layout;
 mod machines;
 pub mod marks;
 mod order;
+pub mod panel;
 pub mod send;
 
 #[cfg(test)]

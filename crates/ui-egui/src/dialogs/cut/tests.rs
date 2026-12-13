@@ -1087,3 +1087,161 @@ fn the_preview_media_reaches_the_travel_from_hp_gl_s_origin() {
     let (_, length) = media_extent_mm(&preview, &[]);
     assert!((length - 27.5).abs() < 1e-9, "{length}");
 }
+
+/// Reads one query, up to its CR LF, from a fake cutter's side of the connection.
+fn query(cutter: &mut std::net::TcpStream) -> Vec<u8> {
+    use std::io::Read as _;
+    let mut got = Vec::new();
+    let mut byte = [0u8];
+    while !got.ends_with(b"\r\n") {
+        if cutter.read(&mut byte).unwrap() == 0 {
+            break;
+        }
+        got.push(byte[0]);
+    }
+    got
+}
+
+/// Cut over a GCC machine, set to send to `listener`.
+fn gcc_over_network(listener: &std::net::TcpListener) -> (std::rc::Rc<std::cell::RefCell<VectorcraftApp>>, craft::ui::testing::Fixture) {
+    let (app, mut fixture) = clickable();
+    let ctx = fixture.ctx().clone();
+    let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+    set("machine", json!("gcc-jaguar-v-61"));
+    set("connection", json!("network"));
+    set("address", json!(listener.local_addr().unwrap().to_string()));
+    fixture.settle();
+    (app, fixture)
+}
+
+#[test]
+fn the_cutter_panel_rows_show_for_a_gcc_machine_only() {
+    let (app, mut fixture) = clickable();
+    assert!(fixture.by_label("Read Panel Settings").is_none(), "the first machine is not a GCC one");
+    let ctx = fixture.ctx().clone();
+    with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), "machine", json!("gcc-rx-ii-61"))).unwrap();
+    fixture.settle();
+    assert!(fixture.by_label("Read Panel Settings").is_some());
+    assert!(fixture.by_label("Write Panel Settings").is_some());
+}
+
+#[test]
+fn read_panel_settings_fills_the_rows_with_what_the_cutter_reports() {
+    use std::io::Write as _;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (app, mut fixture) = gcc_over_network(&listener);
+    let cutter = std::thread::spawn(move || {
+        let (mut cutter, _) = listener.accept().unwrap();
+        let mut asked = Vec::new();
+        for reply in [&b"0,1,Jaguar V 61\r\n"[..], b"1,30,120,500,3,1,0,0\r\n", b"0,0,40000,24400\r\n"] {
+            asked.push(query(&mut cutter));
+            cutter.write_all(reply).unwrap();
+        }
+        asked
+    });
+    click(&mut fixture, "Read Panel Settings");
+    wait_for_panel(&mut app.borrow_mut());
+    fixture.settle();
+    let asked = cutter.join().unwrap();
+    assert_eq!(asked, [b"\x1b.R4:\r\n".to_vec(), b"\x1b.R1:\r\n".to_vec(), b"OH;\r\n".to_vec()]);
+    let f = fields(&app.borrow());
+    assert_eq!(f.text("panelBladeOffset"), Some("500"));
+    assert_eq!(f.number("panelForce"), Some(120.0));
+    assert_eq!((f.number("panelQuality"), f.number("panelSmoothing"), f.number("panelAutoUnroll")), (Some(3.0), Some(1.0), Some(0.0)));
+    let state = reply(&app.borrow(), PANEL);
+    assert_eq!(state["ok"], true, "{state}");
+    assert_eq!(panel_text(&state), "Read the panel settings of the Jaguar V 61. Media loaded: 610 × 1000 mm.");
+    assert!(fixture.by_label("Read Panel Settings").is_some(), "the buttons are back once the read ends");
+}
+
+#[test]
+fn write_panel_settings_sends_the_rows_and_they_are_not_remembered() {
+    use std::io::Read as _;
+    use vectorcraft_cut::gcc::{BladeOffset, PanelSettings, Series, panel_settings};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (app, mut fixture) = gcc_over_network(&listener);
+    let ctx = fixture.ctx().clone();
+    let set = |key: &str, value: Value| with(&app.borrow(), |h| h.set_json_field(&ctx, dialog_id(KIND), key, value)).unwrap();
+    set("panelBladeOffset", json!("250"));
+    set("panelForce", json!(150));
+    set("panelSmoothing", json!(1));
+    fixture.settle();
+    let cutter = std::thread::spawn(move || {
+        let (mut cutter, _) = listener.accept().unwrap();
+        let mut got = Vec::new();
+        cutter.read_to_end(&mut got).unwrap();
+        got
+    });
+    click(&mut fixture, "Write Panel Settings");
+    wait_for_panel(&mut app.borrow_mut());
+    fixture.settle();
+    let expected = PanelSettings { blade_offset: Some(BladeOffset::Mm0_25), force_g: Some(150), smoothing: Some(1), ..PanelSettings::default() };
+    assert_eq!(cutter.join().unwrap(), panel_settings(Series::JaguarV, &expected).unwrap());
+    let state = reply(&app.borrow(), PANEL);
+    assert_eq!(state["ok"], true, "{state}");
+    assert_eq!(panel_text(&state), "Wrote the panel settings to the cutter.");
+    // A Dry Run remembers the settings; the panel's are left out.
+    click(&mut fixture, "Dry Run");
+    fixture.settle();
+    let saved = app.borrow().ui.cut.to_string();
+    assert!(!saved.contains("panel"), "{saved}");
+}
+
+#[test]
+fn a_panel_request_is_refused_before_anything_is_opened() {
+    let mut app = opened();
+    let refused = |app: &mut VectorcraftApp, action| {
+        panel_pressed(app, action);
+        assert!(app.cut_dialog.as_ref().unwrap().panel.is_none(), "nothing was started");
+        reply(app, PANEL)["message"].as_str().unwrap_or_default().to_string()
+    };
+    assert!(refused(&mut app, PANEL_READ).contains("GCC machine"));
+    set(&mut app, "machine", json!("gcc-expert-ii-24"));
+    set(&mut app, "connection", json!("file"));
+    set(&mut app, "devicePath", json!("unused.plt"));
+    assert!(refused(&mut app, PANEL_READ).contains("not a file"));
+    // Nothing set is nothing to write, and 400 g is past the Expert II's 350 g.
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1"));
+    assert_eq!(refused(&mut app, PANEL_WRITE), "no panel setting to write");
+    set(&mut app, "panelForce", json!(400));
+    assert!(refused(&mut app, PANEL_WRITE).contains("400 g"));
+    set(&mut app, "panelForce", json!(12.5));
+    assert!(refused(&mut app, PANEL_WRITE).contains("whole number"));
+    // As while a control or MCP request is answered.
+    set(&mut app, "panelForce", json!(100));
+    app.ui.answering_control = true;
+    assert_eq!(refused(&mut app, PANEL_WRITE), PANEL_BY_PERSON);
+    app.ui.answering_control = false;
+}
+
+#[test]
+fn send_waits_while_the_panel_is_being_read() {
+    use std::sync::mpsc;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (app, mut fixture) = gcc_over_network(&listener);
+    let (asked, release) = (mpsc::channel(), mpsc::channel::<()>());
+    let (tell_asked, hold) = (asked.0, release.1);
+    let cutter = std::thread::spawn(move || {
+        let (mut cutter, _) = listener.accept().unwrap();
+        tell_asked.send(query(&mut cutter)).unwrap();
+        // Held until the test has pressed Send; closing then ends the read with no answer.
+        let _ = hold.recv();
+    });
+    click(&mut fixture, "Read Panel Settings");
+    // The handshake: the read has connected and asked its first question.
+    assert_eq!(asked.1.recv().unwrap(), b"\x1b.R4:\r\n");
+    send_pressed(&mut app.borrow_mut());
+    assert!(app.borrow().cut_dialog.as_ref().unwrap().sending.is_none(), "no send was started");
+    assert_eq!(reply(&app.borrow(), SENT)["message"], SEND_WHILE_PANEL);
+    drop(release.0);
+    cutter.join().unwrap();
+    wait_for_panel(&mut app.borrow_mut());
+    fixture.settle();
+    let state = reply(&app.borrow(), PANEL);
+    assert_eq!(state["ok"], false, "{state}");
+    assert_eq!(state["message"], "the cutter did not answer the model name query");
+}
