@@ -19,7 +19,7 @@ use craft::ui::contract::{Bind, DropPlace, ListDrag, MemoProps, PopupKind, Selec
 use craft::ui::contract::{Entry, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::layout_components::Stack;
 use craft::ui::menu::{Menu, MenuItem};
-use craft::ui::patterns::presets::{PresetEvent, PresetView, ThumbInfo};
+use craft::ui::patterns::presets::{PresetEvent, PresetState, PresetView, ThumbInfo};
 use craft::ui::primitives::{ContentPainterCx, Glyph, IconSpec, PaintShape, StrokeWidth};
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::{FooterAction, FooterBar, FooterOutput};
@@ -42,7 +42,7 @@ mod libraries;
 
 #[cfg(test)]
 use actions::{deletable, delete, mergeable, new_swatch, selected_group};
-pub(crate) use actions::{menu_rows, menu_states, run};
+pub(crate) use actions::{menu_rows, menu_states, popup_menu_rows, run};
 pub(crate) use dnd::{HeldRows, follow_drag};
 use index::{IndexCache, SwatchIndex};
 pub(crate) use libraries::{
@@ -223,7 +223,29 @@ impl Model {
     }
 }
 
-/// The browser settings and selection shared with the paint chip popover, without its document caches.
+/// The Swatches panel's settings in a Fill/Stroke chip pop-up ([`super::popup_view`]): its view, open groups, find
+/// field, search text and Show Swatch Kinds filter. The selection is the panel's, which the commands act on.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PopupView {
+    view: View,
+    applied: Option<View>,
+    browser: PresetState<SwatchKey>,
+    kind: Kind,
+    show_find: bool,
+}
+
+impl PopupView {
+    /// Exchanges the settings with the panel's, its `view` and those of its `model`.
+    pub(crate) fn exchange(&mut self, view: &mut View, model: &mut Model) {
+        std::mem::swap(&mut self.view, view);
+        std::mem::swap(&mut self.applied, &mut model.view);
+        std::mem::swap(&mut self.browser, &mut model.state.browser);
+        std::mem::swap(&mut self.kind, &mut model.kind);
+        std::mem::swap(&mut self.show_find, &mut model.show_find);
+    }
+}
+
+/// The panel's browser settings and the selection, which a paint chip popover can change, without its document caches.
 #[derive(MemoProps)]
 pub(crate) struct BodyInputs {
     view: PresetView,
@@ -1123,7 +1145,8 @@ const KEEPS_GROUPS: &[&str] = &[
 
 /// The panel in a Fill/Stroke chip popover (the Control bar's and Properties'): the same body, under the popover's own
 /// scope so it can be open beside the panel. The grid is [`POPOVER_COLUMNS`] swatches wide, so the popover is as tall
-/// as its swatches at that width and scrolls only when they need more room than the window has.
+/// as its swatches at that width and scrolls only when they need more room than the window has. The caller puts the
+/// pop-ups' settings in place ([`super::popup_view::show`]).
 pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     body(app, ui, POPOVER_COLUMNS);
 }
