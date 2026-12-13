@@ -22,16 +22,12 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::dialog_id;
-use craft::ui::display::{Picture, PictureSize};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{
     CustomContext, DialogFields, FieldValue, HostedPropertiesDialog, Param, ParamKind, PropertiesDialog, PropertiesTab, PropertyRow,
 };
 use craft::ui::pickers::Select;
-use craft::ui::primitives::Checker;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
-use craft::ui::style::DataColor;
 use craft::ui::text::{HexField, LinkMode, LinkedFields, LinkedLayout};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::Color;
@@ -476,11 +472,8 @@ fn entries_value(pair: [Color; 2]) -> FieldValue {
 fn grid_preview_row(setup: DocSetup, display: Display) -> Param {
     Param::custom("gridPreview", "", move |ui, fields, _| {
         let (size, colors) = preview_grid(&json_map(fields), &setup);
-        let [light, dark] = colors.map(|c| DataColor(crate::display_profile::color32(display.as_deref(), crate::panels::c32(&c))));
-        let checker = Checker::new().size(size.cell()).colors(light, dark);
-        Picture::painter(tl!("Transparency Grid"), ThumbAspect::new(14, 9), move |cx, rect| cx.checker_with(&checker, rect, egui::CornerRadius::ZERO))
-            .extent(PictureSize::Sample(ThumbSize::Medium))
-            .show(ui)
+        let colors = colors.map(|c| crate::display_profile::color32(display.as_deref(), crate::panels::c32(&c)));
+        crate::canvas::transparency_grid_preview(tl!("Transparency Grid"), size, colors).show(ui)
     })
 }
 
