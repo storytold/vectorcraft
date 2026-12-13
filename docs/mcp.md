@@ -834,6 +834,12 @@ The wheel scrolls and zooms the view, and a middle-button drag or a drag with Sp
 canvas do not reach the tools or sample a color.
 `ui.colorPanel {"recentColors": false}` unchecks the panel menu's Show Recent Colors, which hides the Color panel's
 Recent Colors row, and `true` shows it again; applied colors still join the list while it is hidden.
+`ui.colorPanel {"popup": true, "options": false}` hides the options in the pop-ups that show the Color panel: the Color
+Mixer of the Fill and Stroke chips (Control bar and Properties panel) and the gradient stop's. With `popup` true,
+`options` and `recentColors` set and answer the pop-ups' own choices, which start shown; without it, or with `false`,
+they are the Color panel's. The gradient stop's pop-up has no Recent Colors row, so `recentColors` does not change it.
+`mode` and `rgbPercent` are the same for both. The menu commands `colorPanel.toggleOptions`
+and `colorPanel.showRecentColors` take `popup` too.
 `ui.colorPanel {"rgbPercent": true}` shows the Color panel's RGB fields in percent, as a double-click right of an RGB
 field does, and `false` shows them from 0 to 255 again. `ui.colorRgbPercent` (Toggle RGB Percent in the command
 palette and Keyboard Shortcuts) switches between the two and answers true when the fields show in percent.
@@ -1941,7 +1947,7 @@ unknown label is refused. The `warnings` of the result name the first three such
 Opening a PDF (or `.ai`) imports every page as an artboard and layer; `document.open` takes `pages` ("2-3, 5", 1-based),
 `cropTo` (`bounding` (the art's bounds), `art`, `crop` (default), `trim`, `bleed`, `media`: the box each artboard gets;
 with `trim` the bleed box round it becomes the document's bleed and the artboards are 36 pt apart plus that bleed on both sides, and a PDF-compatible file whose first PDF page's `PieceInfo` holds a key, in `PieceInfo` itself or in a dictionary nested in it up to four dictionaries deep counting `PieceInfo`, that starts with `AIPrivateData` or `AIPDFPrivateData` opens on its trim boxes when `cropTo` and `crop` are omitted and its pages are imported (restoring its editing copy uses the artboards that copy holds instead); when its pages are imported as editable art instead of from an editing copy (for example with a `pages` range or `editingData: false`), the default still gives the
-trim boxes, and a `crop` the caller names (`cropTo: "crop"`, or its alias `crop: "crop"`) gives its crop boxes, which take in whatever part of the bleed the file's crop box covers: all of it, part of it or none, depending on where the crop box and the bleed lie) and `password` for an encrypted file. For a `.ai` file with an intact Preserve Editing copy, `document.open` with only `cropTo: "crop"` restores the embedded document. `document.pdfInfo` reads a file without opening it: the page count, each page's
+trim boxes, and a `crop` the caller names (`cropTo: "crop"`, or its alias `crop: "crop"`) gives its crop boxes, which take in whatever part of the bleed the file's crop box covers: all of it, part of it or none, depending on where the crop box and the bleed lie) and `password` for an encrypted file. An explicit Crop Box on a PDF-compatible `.ai` uses the PDF page sizes. It can keep editable layers and the native artboard arrangement when the artboard sizes match those pages. An `.ai` saved without PDF compatibility can still open from its editing data. `document.pdfInfo` reads a file without opening it: the page count, each page's
 size and boxes, `needsPassword`, and with `thumbnail: n` a PNG of page n. It reads a PostScript file (an EPS, a `.ps`
 file, a `.ai` in PostScript form) as one page the size of its bounding box (a US Letter page without one), with an
 empty `boxes`, and `thumbnail: 1` shows what that page prints. A page whose `UserUnit` (PDF 1.6) is above 1
@@ -3425,7 +3431,8 @@ through `$`:
   100), `blendingMode` (the object's own blend mode as a `BlendModes` value such as `"BlendModes.MULTIPLY"`
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), set with `object.setProps`; `COLORBLEND` and `SATURATIONBLEND` are the Color and Saturation modes, and any other value
   throws `blendingMode needs a BlendModes value`), `position`, `left`, `top`, `width`, `height`, `geometricBounds`, `visibleBounds`, `controlBounds` (the
-  visible bounds with the anchors and direction handles of the shown paths in the item; a clip group or clipping
+  visible bounds with the anchors and direction handles of the shown paths in the item, and of every path of a
+  compound path, hidden ones included, since the compound path draws them; a clip group or clipping
   layer takes in only its clipping path's, and the source art a Shaper Group or a tracing keeps is left out; in a
   document in the back, type
   not measured yet is measured first, as the switch to that document would measure it; a valid
@@ -4140,7 +4147,11 @@ through `$`:
   read as the grid snaps them.
   Setting `closed` to true on a path with no points gives it an empty closed subpath. When the points are written,
   selected anchors and segments that the path no longer has are deselected, and the path is deselected when none of
-  its selected anchors is left or it has no points. `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
+  its selected anchors is left or it has no points. `path.setAnchors` does the same, run on its own or played again
+  from an action, and refuses new geometry whose bounds reach more than 4000000 points from the origin on either
+  axis, whether or not the path is selected. With Global Edit on, the change is passed on to the other
+  members from what is still selected after the lost points are deselected.
+  `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
   selected, except that a selected segment that starts or ends at the removed point is deselected, and so is its other
   anchor unless another selected segment still uses it. When every anchor left is selected and no segment is, the
   path is selected as a whole. On a path aligned to the pixel grid, or in an object that is, which is written at each
@@ -8804,14 +8815,18 @@ cut edges and a hard, unblurred cast shadow. The colors and shadow offsets are V
 `graphicStyle.saveLibrary {path?, names?, name?, user?}` writes the document's styles as a `.vcstyles` library (JSON:
 the styles unlinked from swatches, with their opacity, blend mode, isolate and knockout, and the patterns they paint
 with); without `path` it returns `{data}`, and `user: true` saves into the user library folder of the desktop app
-(category `user`, User Defined). `graphicStyle.loadLibrary {path? | data? | dataBase64?, name?}` loads a `.vcstyles`
+(category `user`, User Defined). A style whose pattern tile contains an image or placed document causes the library
+save to stop before writing. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
+`graphicStyle.loadLibrary {path? | data? | dataBase64?, name?}` loads a `.vcstyles`
 file, or another document's graphic styles, as a library to add from (a `.ai` or EPS whose editing data holds graphic
 styles and no layers gives the styles of its style list, in that order); a file in the user library folder, or a file
 with the same extension and bytes as one there, loads as that User Defined library. A `.ai` or EPS style that paints a
 fill or stroke with one of the file's gradients by name loads with that gradient at the style's angle. The style stores
 only the gradient's name and angle, so the gradient is fitted to the bounds of each object the style is applied to; this
 placement is VectorCraft's own rule. A style that names a gradient the file doesn't define, or paints with a pattern, is
-left out.
+left out. A `.ai` or EPS whose style list names styles none of which can be read (for example when its art style section
+has an unbalanced `(`) is refused with an error that carries the file's import notes, and no library is listed; File ›
+Open still opens such a file with the default graphic styles and a note saying the listed ones couldn't be read.
 
 ## Symbol libraries
 
@@ -10170,6 +10185,20 @@ moves that point alone as the focal point, with or without Shift (Shift keeps th
 focal points stay highlighted where it left them; Escape during a drag puts the path back and keeps them, and
 switching to another tool clears them.
 
+In isolation mode, `path.knife`, `path.eraseRegion`, `path.eraseSegments`, `path.smoothRegion`, `path.joinScrub`,
+`path.blob`'s merge, `symbol.adjust` and `symbol.spray` with `alt` target geometry within the isolated object, and so
+do `object.liquify` and `shaper.scribble` without ids (`shaper.scribble` uses two or more selected objects as-is,
+bypassing isolation even when those objects are outside the isolated group; in Construction mode or with an original source isolated, a scribble replaces the enclosing Shaper Group
+and leaves source isolation). Shaper refuses isolated compound members; isolate the whole compound before scribbling.
+The tools that run these commands follow the same rule, and so do the Width, Mesh, Live Paint Bucket and Corner
+tools, the Extend Path tool, the Slide Anchor tool and the Shared Edge tool. The editing layer of an opacity mask, a
+pattern or a symbol counts as the isolated object. Width edits also require the shared stroke owner to be within isolation.
+For the Live Paint Bucket, this scope applies to painting existing faces and edges. Without a group,
+`livePaint.fill` can convert selected artwork outside isolation into a Live Paint group.
+When Knife cuts a compound member with a supported bounds-fitted gradient, it may update the enclosing compound's
+stored gradient fit to preserve its appearance.
+Splitting the isolated root path into sibling pieces ends that path’s isolation so all selected pieces remain editable.
+
 `path.freehand`, `brush.freehand`, `path.knife`, `path.eraseRegion`, `path.eraseSegments`, `path.smoothRegion`,
 `path.joinScrub` and `path.blob` refuse a pen `pressure` outside 0 to 1, a `tiltX` or `tiltY` outside -90 to 90, a
 `rotation` outside 0 to 360 and a stylus `wheel` outside 0 to 1 with an error such as
@@ -10604,8 +10633,9 @@ Every switch is on by default, and the tool draws as it did before the options e
 The Curvature tool edits any selected path, whatever drew it, keeping its shape except where edited (#798). Each edit
 is one undo step and leaves the anchor it edited direct-selected (the tool's current point):
 `path.curvatureEdit {id, subpath?, op, …}` answers `{anchor}`. `op: "move"` with `anchor`, `x`, `y` moves a point and
-re-curves only its two segments: a smooth point takes the tool's handles (along the circle through it and its neighbours; the one handle into
-the curve at an end), and the neighbours' handles keep their directions (their lengths scale with the chord), so the segments beyond don't change.
+curves its adjacent segments. The Curvature tool also passes `reflow: true` when dragging an existing path point. This turns
+the handles of the neighboring smooth points, so the curve adapts past them while their positions stay fixed.
+The default command and edits to live shapes keep the neighboring handle directions and the segments beyond them.
 `op: "insert"` with `segment`, `t` adds a smooth point there without changing the shape (with `x`, `y` it is then
 moved there: the tool's click-and-drag on a segment). `op: "extend"` with `x`, `y` goes on from the `end` (default)
 or the `start` of an open subpath (the new end curves into the path unless `corner` is true), and `op: "close"` closes it from that end; `from` says how the old end bends into
@@ -11737,6 +11767,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   handle or segment for Direct Selection, the Anchor Point, Add and Delete Anchor Point and Scissors tools, and the
   Pen with Alt. A handle shorter than that leaves its anchor to be picked when pressed nearer the anchor.
 - `objectSelectionByPathOnly`: a click inside a filled path or compound path doesn't select it, one on its path does.
+  In a live compound shape, a click on a member's path inside the shape's area hits that member, and a click
+  inside the area elsewhere hits nothing.
 - `selectInsideUnfilledShapes` (off by default): off, a selection tool click or drag inside a closed path with no fill
   that hits nothing else there (its stroke, other art, a selected object's center point) starts a marquee, as it does
   on empty canvas. On, with `objectSelectionByPathOnly` off, a selection tool click
@@ -11955,6 +11987,8 @@ the dialog or after it closes.
 
 `gridlineEvery` (72 pt by default) and `gridSubdivisions` (8 by default) set the document grid that View › Show Grid
 draws, and View › Snap to Grid snaps to its subdivisions. Changing either sets the grid of every open document.
+Smart Guides preferences › Force Snap to Grid (`forceSnapToGrid`, on by default) pulls to the nearest grid line
+at any distance. Turn it off to leave edits free until they come within two pixels on screen of a grid line.
 `file.new` gives a new document that grid, and `document.open`, `file.newFromTemplate` and `file.revert` give it to
 every document they read except a native file and the native document that an SVG, PDF, `.ai` or EPS file carries
 (`restored: true`), which keep the grid they were saved with.
@@ -12155,6 +12189,15 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   dimmed, the press runs what the same chord without Shift is bound to.
 - `missingGlyphProtection` (on by default): `text.setStyle` and `text.setRangeStyle` changing the font leave the
   characters the new font has no glyph for in the font that had one.
+- `keepPointTypeInPlace` (off by default): Preferences › Type › Keep Point Type in Place When Changing Alignment. On,
+  the alignment buttons of the Paragraph panel, the Control bar and the Properties panel, the alignment shortcuts
+  (`type.alignLeft`, `type.alignCenter`, `type.alignRight`, `type.justifyLeft` and `type.justifyAll`) and Reset Panel
+  send `text.setStyle {justify, keepPosition: true}`, with a Type tool editing the text too, so the longest line of
+  point type stays where it is. Off, the lines move about the point the type was placed at. It is VectorCraft's own
+  option. `text.setStyle` does not read it: give `keepPosition` yourself. A paragraph style that sets an alignment
+  leaves the object on its anchor. Reset Panel keeps the text in place when it sets the alignment; the other
+  formatting it takes off, such as the direction, indents, a list marker or tab stops, moves the text as it does with
+  the preference off.
 - `typeSelectionByPathOnly` (off by default): on, the Selection tools (`pointer_gesture` with `selection`, and the
   mouse) pick type on its type path only — the baseline of each of its lines (a vertical column's centre line), area
   type's frame, type on a path's path — within `selectionTolerance`; a click among the glyphs, between the lines or
@@ -13868,6 +13911,8 @@ clip?}` decides how a relinked or updated file takes an image's place (default `
 bounds; `clip` puts it in a clip group of the old bounds when it is larger).
 MCP clients must reopen the Placement Options dialog (`ui.placementOptionsDialog`) before confirming again after
 Undo, Redo, a canceled edit that put back an earlier state, or a revert in the document where it opened.
+`ui.dialog.confirm` refuses an `align` outside the integer range 0 to 8 and leaves the dialog open unless `preserve` is
+`bounds`, in which case OK omits that `align` from `links.placementOptions` and keeps the saved alignment.
 The UI commands `links.editOriginal` and
 `links.reveal` open the linked file in its app or show it in its folder (desktop). Edit Original runs only from the app's window,
 except for a placed document, which opens in a tab. With the preference `editOriginalSystemDefaults` (Preferences ›
@@ -16408,6 +16453,16 @@ paragraph styles carry the set, and Reset Panel sets Line-end Punctuation Half W
 the type is left as it was. One undo step. `.ai` editing data does not hold the set: a save reports a paragraph with
 any set other than None or Line-end Punctuation Half Width as left out, and the paragraph reads back without it.
 
+With East Asian options shown, **Before Latin Text** and **After Latin Text** independently set the gap at a
+Japanese–Latin boundary. The values are percentages of the adjacent Japanese character's em, from 0 to 100.
+The controls also apply to Latin digits. In vertical text, tate-chu-yoko blocks, including grouped digits,
+keep both surrounding gaps unchanged. **Use Mojikumi Preset Spacing** clears both overrides. Choosing a different
+Mojikumi Set changes its punctuation rules and the spacing on sides that follow the preset.
+
+`text.setFormat` accepts `mojikumiBeforeRoman` and `mojikumiAfterRoman`. Give a percentage to override that side,
+or `"preset"` to restore the set's value for that side. Omit either key to keep its current setting. An invalid
+value rejects the edit. The overrides apply to the targeted paragraphs and are saved in VectorCraft documents.
+
 ```json
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"mojikumi":"yakumonoHankaku"}}}
 ```
@@ -17640,6 +17695,18 @@ stops, the command changes nothing and records no undo step. `text.tabs.set` rej
 holds at least that many, so stops can be removed from a paragraph that holds more. It sorts the stops by position and
 keeps the first of stops at one position.
 
+`text.setStyle {justify, keepPosition: true}` also moves point type so the longest of all its lines stays where it is,
+the last of them when several are equally long; by default the object stays on its anchor and its lines move. Type with
+one line does not move at all. With a range, the object moves only when its longest line is in a paragraph the command
+aligns; otherwise the other paragraphs move about the anchor. The move follows turned, scaled and vertical type, and
+gradients and patterns placed on the characters stay with them; one that paints characters of one style over several
+lines stays with the longest of those lines, and the others can shift against it. The leader of a tab repeats on a grid
+measured from the anchor, so its characters can shift by less than one repeat. A justified alignment aligns point
+type to its side, so `justifyAll` keeps it as `left` does. A size, font or other character attribute in the same call
+changes the type about its anchor first, as it does without `keepPosition`, and the alignment then keeps the line that
+gives. Area type and type on a path are aligned and do not move. The alignment and the move are one undo step, and there
+is none when every paragraph already has the alignment. A `keepPosition` that is text or a number fails.
+
 `text.setFormat {paragraphIndents: [{id, start, leftIndent?, firstLineIndent?}…]}` gives each paragraph indents of its
 own in one call: each entry names one paragraph of a type object by the byte `start` where the paragraph begins, and
 sets its `leftIndent`, its `firstLineIndent` or both, in points from -1296 to 1296. The call takes no other key, and
@@ -18321,6 +18388,14 @@ The Pencil's, the Paintbrush's and the Smooth tool's `fidelity` is in screen pix
 at any zoom. The Smooth tool's `fidelity` (0.05 to 100 px, 2.5 by default) and `smoothness` (0 to 100, 50 by default)
 are also the ones an Alt smoothing drag with the Pencil, Paintbrush or Blob Brush uses. The Blob Brush's `fidelity` is
 in points.
+
+Where the pointer wobbles right after the press or at the end of a freehand stroke, the Pencil and the Paintbrush send
+that end as one straight stretch, so the line keeps pointing where the stroke was heading and still starts and ends
+where the pointer did, or on the end of the path it continues, connects to or closes. The stretch is five times the
+tool's `fidelity` and from 8 to 16 px on screen (at most a quarter of a small stroke's size), and up to three times as
+long where the stroke is nearly straight before it. An end wobbles when a step within 8 to 16 px of it turns more than
+60° from the way the stretch goes, so a corner that close to an end goes too. These are VectorCraft's own values.
+`path.freehand` itself fits the points it is given.
 
 `tool.options {tool}` opens what double-clicking the tool's button opens (its params doc lists every tool), in the
 desktop app. A missing or null `tool` is an error, and so is a `tool` that is not a string. The Flare tool's are its Flare Tool Options (dialog `flareOptions`): `diameter` and `pathLength` (pt),
@@ -19136,7 +19211,7 @@ right/left/down/up; none stored means the smooth mesh through the points, as old
 shows its mesh; the Mesh tool and Direct Selection drag its points and the clicked point's handles, and the Mesh tool
 adds a row and a column where it clicks inside. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
 the mesh's outline (within a millionth of a point) on any side without `tolerance`; a point outside needs `tolerance`. `object.mesh.addLine` at a point that is already a mesh
-point adds no line and records no undo step unless its `color` changes a gradient mesh's point (a mesh envelope's points
+point adds no line and records no undo step unless its `color` or `swatch` changes a gradient mesh's point (a mesh envelope's points
 have no color). `press_key` Escape during a drag of a point or handle of a mesh
 envelope or a gradient mesh cancels it: the point goes back and no undo step is added.
 
@@ -19191,7 +19266,8 @@ bar shows the first picked point's opacity.
 
 A solid color dragged from the Color or Swatches panel or a Fill proxy and dropped on a selected gradient mesh, while the
 Fill proxy is active, recolors the mesh point under the pointer (within 5 screen pixels), else the four points around the
-patch there, as `object.mesh.setPointColor {id, points, color, keepModel: true}`. With a gradient mesh selected and a
+patch there, as `object.mesh.setPointColor {id, points, color, keepModel: true}` (with `swatch` and `tint` instead for a
+color linked to a swatch of the document). With a gradient mesh selected and a
 solid fill color set, a plain Eyedropper click does the same with the fill color: on a point of any selected mesh, or
 inside a patch of the selected mesh the click hits. A gradient, a pattern, a fill of None, a stroke proxy or a mesh that
 is not selected keeps the earlier behavior (the whole object takes the paint, and the Eyedropper copies the appearance),
@@ -19201,7 +19277,14 @@ the 5-pixel reach is VectorCraft's own.
 
 `object.mesh.movePoints {id, points: [index…], dx, dy}` (or `{items: [{id, points}…], dx, dy}` over several meshes)
 moves points by (dx, dy), their handles with them; `object.mesh.setPointColor` takes `points` or `items` the same
-way to colour or fade several points at once. An index out of range, an index that is not a whole number ≥ 0, or a
+way to colour or fade several points at once. `object.mesh.setPointColor` and `object.mesh.addLine` take a color swatch
+by `swatch` instead of `color`, at `tint` % of a global or spot one; a swatch that does not exist, and a `tint` without
+`swatch`, are refused. Points colored from a global or spot swatch (by these commands, by `paint.setFill` on picked
+points, or by `object.mesh.create` on an object filled with it) stay linked to it: an edit of the swatch recolors them
+at their tint, separations print a spot ink's tints on its plate, and new lines between them take the tint between.
+Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading supports at most
+32 total colorants, including process inks. PDF export warns when inks cannot share that space or when expansion of a
+translucent mesh, or another mesh that cannot be written as a smooth shading, drops spot ink from mixed areas. A plain color drops the link. An index out of range, an index that is not a whole number ≥ 0, or a
 move past the coordinate range fails and changes nothing. A call that changes no point (no points named, a move by
 (0, 0), the colour a point already has) changes nothing and records no undo step.
 

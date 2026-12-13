@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach more than 4000000 points from the origin on either axis is an error; with Global Edit on, the change is passed on from what is still selected after that",
             has_doc,
             set_anchors
         ),
@@ -1051,12 +1051,38 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect::<Result<Vec<_>>>()?,
     );
-    s.edit("Reshape", |d, _| {
+    s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
         *path_mut(d, id)? = data;
         super::object::resnap(d, id);
+        if let Some(path) = d.node(id).and_then(Node::path_data) {
+            forget_lost_points(sel, id, &path.subpaths);
+        }
         Ok(())
     })?;
     ok()
+}
+
+/// Takes the anchors, segments and key anchor of path `id` that its new subpaths `subs` no longer
+/// have out of the selection, and deselects the path when none of its selected anchors is left or
+/// it has no points.
+pub(crate) fn forget_lost_points(sel: &mut Selection, id: NodeId, subs: &[SubPath]) {
+    if let Some(anchors) = sel.anchors.get_mut(&id) {
+        anchors.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.anchors.len()));
+    }
+    if let Some(segments) = sel.segments.get_mut(&id) {
+        segments.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.segment_count()));
+        if segments.is_empty() {
+            sel.segments.remove(&id);
+        }
+    }
+    if sel.key_anchor.is_some_and(|(key, (s, i))| key == id && !subs.get(s).is_some_and(|sp| i < sp.anchors.len())) {
+        sel.key_anchor = None;
+    }
+    if (sel.contains(id) || sel.anchors.contains_key(&id) || sel.segments.contains_key(&id))
+        && (sel.anchors.get(&id).is_some_and(BTreeSet::is_empty) || subs.iter().all(|sp| sp.anchors.is_empty()))
+    {
+        sel.remove(id);
+    }
 }
 
 /// The compound path enclosing `id`, or `id` itself if it is not inside a compound path.

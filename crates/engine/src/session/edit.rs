@@ -5,6 +5,7 @@ use super::{
     doc_sane, objects_in_range,
 };
 use crate::doc_state::{kept_from, objects_only};
+use vectorcraft_doc::NodeId;
 
 #[cfg(test)]
 thread_local! {
@@ -91,19 +92,34 @@ impl Session {
         to: &str,
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), f))
+        self.revealing(|s| s.edit_unwatched(label, Some((from, to)), true, &[], f))
     }
 
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, None, f))
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], f))
+    }
+
+    /// [`Session::edit`], with Global Edit passing the change on from the selection `f` leaves only,
+    /// not from objects `f` took out of it, and with the objects `check_ids` checked for in-range
+    /// geometry after the edit whether or not they stay selected. The undo step keeps the selection
+    /// from before the edit.
+    pub(crate) fn edit_with_trimmed_selection<T>(
+        &mut self,
+        label: &str,
+        check_ids: &[NodeId],
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<T> {
+        self.revealing(|s| s.edit_unwatched(label, None, false, check_ids, f))
     }
 
     fn edit_unwatched<T>(
         &mut self,
         label: &str,
         rename: Option<(&str, &str)>,
+        propagate_from_before: bool,
+        check_ids: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<T> {
         if self.script_running() {
@@ -134,7 +150,8 @@ impl Session {
         let result = match f(doc, &mut st.selection).and_then(|v| {
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
-                spread = cmd::globaledit::propagate(&before, doc, ge, [&before_sel.objects, &st.selection.objects]);
+                let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
+                spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects]);
             }
             // Pixel-aligned objects the edit changed go back on the pixel grid.
             cmd::refresh_pixel_aligned(&before, doc);
@@ -217,7 +234,7 @@ impl Session {
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.
                         Err(EngineError::Other(TOO_DEEP.into()))
-                    } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread) {
+                    } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread) && objects_in_range(&st.doc, check_ids) {
                         Ok(v)
                     } else {
                         Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()))
@@ -811,6 +828,7 @@ impl Session {
             preview: None,
             tool: false,
             dialog: false,
+            dialog_preview: false,
             tool_joined: false,
             paint,
             used_defaults_only: false,
@@ -826,6 +844,7 @@ impl Session {
             layer_rows: st.layer_rows.clone(),
             variables_highlight: st.variables_highlight.clone(),
             isolation: st.isolation,
+            isolation_changes: st.isolation_changes,
             perspective_again: None,
             plane_placed: false,
             copies: None,
@@ -868,6 +887,7 @@ impl Session {
             let freed_ids = undone.peek_next_id() > it.doc.peek_next_id();
             let discarded = !Arc::ptr_eq(&undone, &it.doc);
             let isolation = it.isolation;
+            let isolation_changes = it.isolation_changes;
             // A batch, or a preview that changed the new-art paints (a pattern rename), started from
             // the paints the interaction began with.
             it.used_defaults_only |= cmd::asks_defaults_only(params);
@@ -899,9 +919,9 @@ impl Session {
             // Guides locked and slices locked or hidden during the interaction stay deselected,
             // even when the preview fails.
             deselect_hidden(&menu, &st.doc, &mut st.selection);
-            // The previous preview's end of isolation mode, when it removed the isolated object, is
-            // undone with it.
-            st.restore_isolation(isolation, &undone);
+            // Restore scope with the previous preview, including an edit-driven exit whose root
+            // survived as a cut piece or a Shaper source.
+            st.restore_isolation(isolation, &undone, isolation_changes);
             cmd::globaledit::follow_history(st);
             (paint, restore_paint, inherited, last_preview_paint, st.uid, freed_ids, discarded)
         };

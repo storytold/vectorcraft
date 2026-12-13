@@ -246,6 +246,7 @@ fn settle(app: &mut VectorcraftApp) {
         app.dock_rt.raise = None;
     }
     app.dock_rt.rail_models.retain(|panel, _| layout.contains(panel));
+    crate::panels::properties::cancel_inactive_focus(app);
 }
 
 /// Do the panels show: neither Tab nor Shift+Tab hides them in the main window, as its shell's
@@ -590,7 +591,7 @@ fn restore_hidden_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value, 
 }
 
 /// The tab in front of the group that holds `panel` in a dock column collapsed to icons.
-fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String> {
+pub(crate) fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String> {
     dock_columns(layout)
         .into_iter()
         .filter(|column| column.iconic)

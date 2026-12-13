@@ -3304,6 +3304,9 @@ thread_local! {
     pub(crate) static TEST_GROWTH_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the data a run may pass to and from commands in place of [`MAX_BRIDGE_BYTES`].
     pub(crate) static TEST_BRIDGE_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: the bytes the offset tables of the text frames' indexes may hold in a run, in place
+    /// of 64 MiB.
+    pub(crate) static TEST_INDEX_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: the swatch, symbol, style and brush objects a run may hold, in place of 100,000.
     pub(crate) static TEST_MAX_SLOTS: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: how many times the object model worked out where the points of each subpath of a

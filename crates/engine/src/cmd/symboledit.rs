@@ -244,6 +244,8 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
         }
     }
     leave_editing(s, &se)?;
+    let st = s.doc_mut()?;
+    st.choose_isolation(st.isolation);
     Ok(json!({ "name": se.symbol }))
 }
 
@@ -270,7 +272,7 @@ pub(crate) struct Return {
 /// Isolate the editing layer `layer` and draw into it.
 fn show_editing(s: &mut Session, layer: NodeId) -> Result<()> {
     let st = s.doc_mut()?;
-    st.isolation = Some(layer);
+    st.choose_isolation(Some(layer));
     st.active_layer = Some(layer);
     st.revision += 1;
     Ok(())

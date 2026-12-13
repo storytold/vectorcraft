@@ -98,6 +98,7 @@ mod interactivity;
 mod interpolate_handles;
 mod intertwine;
 mod isolation_removed;
+mod isolation_scope;
 mod journal;
 mod keep_handle_angles;
 mod keyanchor;
@@ -5313,6 +5314,27 @@ fn path_commands_reject_bad_anchors_before_modifying_geometry() {
     assert_eq!(s.doc().unwrap().history.undo.len(), history);
     s.execute("path.setAnchors", &json!({"id": a.0, "subpaths": [{"anchors": [{"x": 0, "y": 0}, {"x": 30, "y": 40}], "closed": false}]})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().anchor_count(), 2);
+}
+
+/// `path.setAnchors` refuses points past the canvas whether the path is selected, unselected, or
+/// selected only by anchors that the new points no longer have.
+#[test]
+fn set_anchors_refuses_points_past_the_canvas_on_any_path() {
+    let far = json!([{"anchors": [{"x": 0, "y": 0}, {"x": 5.0e6, "y": 0}], "closed": false}]);
+    for selection in ["none", "whole", "lost anchor"] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0, 20.0, 50.0, 30.0);
+        match selection {
+            "none" => s.execute("select.none", &json!({})).unwrap(),
+            "lost anchor" => s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 3]], "mode": "set"})).unwrap(),
+            _ => Value::Null,
+        };
+        let points = s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().subpaths.clone();
+        let history = s.doc().unwrap().history.undo.len();
+        assert!(s.execute("path.setAnchors", &json!({"id": a.0, "subpaths": far})).is_err(), "{selection}");
+        assert_eq!(s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().subpaths, points, "{selection}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), history, "{selection}");
+    }
 }
 
 /// #1163: `file.list` lists a folder's files and folders by name, held to the automation read root
