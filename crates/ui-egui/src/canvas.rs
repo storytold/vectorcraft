@@ -45,6 +45,7 @@ pub(crate) mod selection;
 mod selection_widgets;
 pub(crate) mod task_bar;
 mod tool_adapter;
+pub(crate) mod value_box;
 mod widgets;
 
 pub(crate) use artboards::shows_transparency_grid;

@@ -299,6 +299,14 @@ impl Headless {
         let key = s(p, "key").ok_or("missing `key`")?;
         let b = |n: &str| opt_bool(p, n).map(|on| on.unwrap_or(false));
         let mods = Mods { shift: b("shift")?, alt: b("alt")?, cmd: b("cmd")?, ctrl: b("ctrl")?, ..Mods::default() };
+        // A character an open on-canvas value box takes (a digit, a decimal sign, a unit's letter)
+        // is typed in it, ahead of what the key does otherwise.
+        if key.chars().count() == 1 && !(mods.cmd || mods.ctrl || mods.alt) && self.session.tool_value_box_takes(key) {
+            let mut out = vec![];
+            let reqs = self.session.tool_typed_text(key, self.view).map_err(|e| e.to_string())?;
+            self.apply_ui_requests(reqs, &mut out)?;
+            return Ok(json!({"handledBy": "tool", "requests": out}));
+        }
         // A letter reaches the tool only when the tool claims it without Cmd, Ctrl or Alt (E while
         // a selection marquee is dragged); otherwise it is a shortcut.
         let mut tk = tool_key(key);

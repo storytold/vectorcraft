@@ -44,6 +44,8 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
             ToolMarks { common: Common::new(), overlays: list, options }.show_at(ui, rect);
         });
     }
+    // Over the marks, which run through it.
+    super::value_box::show(ui, rect, overlays);
     ui.push_id("tool-tips", |ui| {
         HoverTips { common: Common::new(), lists, quiet }.show_at(ui, rect);
     });
@@ -62,6 +64,7 @@ fn is_control(o: &Overlay) -> bool {
         | Overlay::Handle { .. }
         | Overlay::Label { .. }
         | Overlay::Measure { .. }
+        | Overlay::ValueBox { .. }
         | Overlay::Highlight { .. }
         | Overlay::Swatch { .. }
         | Overlay::GridLine { .. }
@@ -275,6 +278,7 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
             | Overlay::SharedPath { .. }
             | Overlay::Outlines { .. }
             | Overlay::Distance { .. }
+            | Overlay::ValueBox { .. }
             | Overlay::HoverText { .. } => {}
         }
     }

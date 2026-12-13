@@ -664,6 +664,7 @@ impl Session {
             preview_memo: Some(&self.preview_memo),
             unit,
             stroke_unit,
+            bare_numbers_are_points: self.prefs.numbers_without_units_are_points,
             paste_plain_text: self.prefs.paste_text_formatting == "plain",
             typed_from_keyboard: self.keyboard_text,
             slices_hidden: self.menu.slices_hidden,
@@ -1442,6 +1443,18 @@ impl Session {
     /// Whether the active tool currently owns keyboard text input, as the Type tool does while editing.
     pub fn tool_wants_text(&self) -> bool {
         self.tool.wants_text()
+    }
+
+    /// Whether the active tool's on-canvas value box is open (see `Tool::value_box_open`): typed
+    /// digits then go to [`Self::tool_typed_text`].
+    pub fn tool_value_box_open(&self) -> bool {
+        self.tool.value_box_open()
+    }
+
+    /// Whether the active tool's open value box takes a character of `text` (see
+    /// `Tool::value_box_takes`).
+    pub fn tool_value_box_takes(&self, text: &str) -> bool {
+        self.tool.value_box_takes(text)
     }
 
     /// IME marked text for the active tool (see `Tool::ime_preedit`; `active_chars` counts

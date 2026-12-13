@@ -24,6 +24,23 @@ fn click(h: &mut Headless, tool: &str, x: f64, y: f64) {
     ok(h, "pointer_gesture", json!({"tool": tool, "events": [{"kind": "down", "x": x, "y": y}, {"kind": "up", "x": x, "y": y}]}));
 }
 
+/// `press_key` types a size in the Circle tool's value box after its first point: the digits, the decimal sign and the
+/// letters of a unit go to the box, and Enter draws the circle. With the box closed a letter is a shortcut again.
+#[test]
+fn press_key_types_the_circle_tool_s_size() {
+    let mut h = session();
+    click(&mut h, "circle", 100.0, 100.0);
+    for key in ["1", ".", "5", "i", "n"] {
+        assert_eq!(ok(&mut h, "press_key", json!({"key": key}))["handledBy"], "tool", "{key}");
+    }
+    ok(&mut h, "press_key", json!({"key": "Enter"}));
+    let st = h.session.doc().unwrap();
+    let id = *st.selection.objects.first().expect("a circle is drawn and selected");
+    let b = st.doc.bounds_of(&[id], false).unwrap();
+    assert!((b.width() - 108.0).abs() < 1e-9 && (b.x0 - 100.0).abs() < 1e-9, "{b:?}");
+    assert_eq!(ok(&mut h, "press_key", json!({"key": "n"}))["handledBy"], "tool.select");
+}
+
 fn session() -> Headless {
     let mut h = Headless::new();
     h.call("engine.execute", json!({"command": "file.new", "params": {"width": 400, "height": 400}})).unwrap();

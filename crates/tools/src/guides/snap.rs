@@ -541,6 +541,16 @@ impl DrawSnap {
         cx.smart_guides && !cx.snaps_to_pixel(*op) && !cx.snap_to_grid && t.snap_hit(p, from, cx.tol(*tol)).2
     }
 
+    /// Whether the last hover, press or drag at `p` landed on a target, including Snap to Point,
+    /// pixels and the grid. Shift's angle constraint alone does not count as a target.
+    pub(crate) fn lands_on_snap_target(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> bool {
+        let Some((_, snap)) = &self.targets else { return false };
+        if cx.snaps_to_pixel(snap.op) || cx.snap_to_grid {
+            return true;
+        }
+        snap.targets.as_ref().is_some_and(|(t, tol)| t.snap_hit(p, from, cx.tol(*tol)).2)
+    }
+
     /// The guides of the last snap.
     pub fn guides(&self) -> &[Overlay] {
         &self.guides
