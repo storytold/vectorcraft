@@ -396,6 +396,46 @@ fn invalid_path_options_leave_the_layout_and_history_unchanged() {
 }
 
 #[test]
+fn radial_geometries_generate_live_nondegenerate_layouts() {
+    let mut s = session();
+    shapes(&mut s);
+    let r = id_of(&s.execute("object.repeater.make", &json!({"clipped": false})).unwrap());
+    let transforms = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &d.node(r).unwrap().kind else { panic!("a Repeat") };
+        spec.transforms(Some(d))
+    };
+    let mut layouts = vec![transforms(&s)];
+    let before = undo_steps(&s);
+    for geometry in ["concentric", "spiral", "offsetSpiral", "polygonalSpiral", "swirlingLines", "sunflower"] {
+        s.execute(
+            "object.repeater.options",
+            &json!({
+                "geometry": geometry,
+                "pathOptions": {"spacing": 7.5, "rotateByPath": true},
+                "radialOptions": {"innerRadius": 4, "shape": "square", "gap": 9, "fixedRings": 3, "sideShape": "curved"}
+            }),
+        )
+        .unwrap();
+        let copies = transforms(&s);
+        assert!(copies.len() > 3, "{geometry} has visible copies");
+        assert_eq!(info(&mut s)["copies"], json!(copies.len()));
+        assert_ne!(layouts.last(), Some(&copies), "{geometry} uses a different layout");
+        layouts.push(copies);
+    }
+    assert_eq!(undo_steps(&s), before + 6);
+    let sunflower = transforms(&s);
+    s.execute("object.repeater.options", &json!({"radialOptions": {"density": 2.5}})).unwrap();
+    assert_ne!(transforms(&s), sunflower, "density changes the sunflower spacing");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(transforms(&s), sunflower);
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let mut opened = Session::new();
+    opened.execute("document.open", &json!({"name": "radial.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    assert_eq!(transforms(&opened), sunflower);
+}
+
+#[test]
 fn release_gives_back_the_shapes_and_the_boundary() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);

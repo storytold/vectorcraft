@@ -9343,6 +9343,23 @@ The optional `pathOptions` object updates individual fields and leaves the other
 
 Clipped Content clips generated path copies against the boundary. The options and active geometry
 are saved in the document, with each edit undoable.
+
+Radial `geometry` values are `concentric`, `spiral`, `offsetSpiral`, `polygonalSpiral`, `swirlingLines`,
+and `sunflower`. They use `angle` for rotation and `pathOptions` for copy size, placement, tangent
+rotation, and spacing. The `radialOptions` object accepts partial updates.
+
+- `innerRadius` and `gap` are in points. With `pathOptions.fixedSegmentGap` off, the gap between
+  rings or turns also includes the copy height.
+- Concentric rings accept `fixedRings` (zero means automatic), `ringShift` in degrees per ring,
+  and `insertCenter` for a copy at a zero inner radius.
+- Spirals accept `decay` from −4 to 4 and `clockwise`. Offset Spiral also accepts a circle,
+  square, or triangle `shape`, `innerTurns`, and `reversed`.
+- Polygonal Spiral accepts `sides` from 3 to 128, a straight or curved `sideShape`, `bending`
+  and `corner` as percentages of a side, and `spinning` in degrees.
+- Swirling Lines uses `arms`, `twirl` in degrees, and `stretch` from −4 to 4.
+- Sunflower uses `density` from 0.125 to 8 and `absoluteSpacing` to use the copy spacing
+  directly in points. A nonzero `pathOptions.fixedCount` sets the total number of points.
+
 `object.repeat.options` and the Radial, Grid and Mirror commands refuse a selected Repeater.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing

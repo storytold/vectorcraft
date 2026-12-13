@@ -16,9 +16,11 @@ use serde::{Deserialize, Serialize};
 
 mod backdrop;
 mod path_layout;
+mod radial_layout;
 
 pub use backdrop::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterBackdrop};
-pub use path_layout::{GuideShape, PathMode, RepeaterGeometry, RepeaterPath};
+pub use path_layout::{GuideShape, PathMode, RepeaterPath};
+pub use radial_layout::{RepeaterRadial, SpiralShape, SpiralSide};
 
 fn hundred() -> f64 {
     100.0
@@ -37,6 +39,30 @@ const MAX_REPEATER_WORK: usize = 1_000_000;
 
 /// The largest shift in either direction, in percent of the step.
 pub const MAX_REPEATER_SHIFT: f64 = 1000.0;
+
+/// The geometry that places a Repeater's copies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RepeaterGeometry {
+    #[default]
+    Grid,
+    AlongPath,
+    OffsetPath,
+    ZigZag,
+    Waves,
+    Concentric,
+    Spiral,
+    OffsetSpiral,
+    PolygonalSpiral,
+    SwirlingLines,
+    Sunflower,
+}
+
+impl RepeaterGeometry {
+    pub fn is_radial(self) -> bool {
+        matches!(self, Self::Concentric | Self::Spiral | Self::OffsetSpiral | Self::PolygonalSpiral | Self::SwirlingLines | Self::Sunflower)
+    }
+}
 
 /// Which alternate copies are flipped. Rows and columns are counted from the cell at the
 /// boundary's center, so the flips stay symmetric about it.
@@ -65,6 +91,8 @@ pub struct RepeaterGrid {
     pub geometry: RepeaterGeometry,
     #[serde(default, skip_serializing_if = "RepeaterPath::is_default")]
     pub path_options: Box<RepeaterPath>,
+    #[serde(default, skip_serializing_if = "RepeaterRadial::is_default")]
+    pub radial_options: Box<RepeaterRadial>,
     /// The orientation already applied to the source by transforms of the whole Repeater.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub guide_art_angle: f64,
@@ -119,6 +147,7 @@ impl RepeaterGrid {
         Self {
             geometry: RepeaterGeometry::Grid,
             path_options: Box::default(),
+            radial_options: Box::default(),
             guide_art_angle: 0.0,
             extent_w: w,
             extent_h: h,
@@ -154,6 +183,7 @@ impl RepeaterGrid {
             && (0.0..=1000.0).contains(&self.content)
             && self.backdrop.valid()
             && self.path_options.valid()
+            && self.radial_options.valid()
             && self.guide_art_angle.is_finite()
     }
 
@@ -175,6 +205,10 @@ impl RepeaterGrid {
         let uses_artwork_thickness = match self.geometry {
             RepeaterGeometry::OffsetPath => path.fixed_stripes == 0,
             RepeaterGeometry::Waves | RepeaterGeometry::ZigZag => path.fixed_segments == 0 && !path.fixed_segment_gap,
+            RepeaterGeometry::Concentric | RepeaterGeometry::Spiral | RepeaterGeometry::OffsetSpiral | RepeaterGeometry::PolygonalSpiral => {
+                !path.fixed_segment_gap
+            }
+            RepeaterGeometry::Sunflower => path.fixed_count == 0 && !self.radial_options.absolute_spacing,
             _ => false,
         };
         let angle = if path.rotate_by_path && uses_artwork_thickness { self.guide_art_angle } else { self.angle };
@@ -210,6 +244,11 @@ impl RepeaterGrid {
             p.amplitude = (p.amplitude * sy).clamp(0.0, 1e6);
             let min_gap = if p.fixed_segment_gap { 0.001 } else { 0.0 };
             p.gap = (p.gap * sy).clamp(min_gap, 1e6);
+            if self.geometry.is_radial() {
+                let radius_scale = (sx * sy).sqrt();
+                self.radial_options.inner_radius = (self.radial_options.inner_radius * radius_scale).clamp(0.0, 1e6);
+                self.radial_options.gap = (self.radial_options.gap * radius_scale).clamp(0.001, 1e6);
+            }
         }
         // The across axis sets the angle, so a reflection reverses the remaining down axis.
         if reflected {
@@ -775,10 +814,9 @@ fn guide_instances(
     let doc_to_guide = frame.inverse();
     let handedness = if grid.reverse_rows { -1.0 } else { 1.0 };
     let local_to_guide = Affine::scale_non_uniform(1.0, handedness);
-    let guide = local_to_guide * local.clone();
     let mut work_left = MAX_REPEATER_WORK;
     let mut result = vec![];
-    p.visit(grid.geometry, &guide, bounds, source.height(), &mut work_left, |place, work| {
+    let instance = |place: crate::repeater_path::PathPlacement, work: &mut usize| {
         *work = work.checked_sub(1)?;
         let at = local_to_guide * place.at;
         let center = frame * at;
@@ -791,11 +829,42 @@ fn guide_instances(
         }
         let overlaps = || grid.clipped && index.overlaps((doc_to_guide * transform * source_to_doc).transform_rect_bbox(source));
         if !around_boundary && !on_boundary(at, work)? && !overlaps() {
-            return Some(true);
+            return Some(None);
         }
-        result.push(RepeatInstance { transform, color });
+        Some(Some(RepeatInstance { transform, color }))
+    };
+    let mut visit = |place, work: &mut usize| {
+        result.extend(instance(place, work)?);
         Some(result.len() < MAX_REPEATER_CELLS)
-    })?;
+    };
+    if grid.geometry == RepeaterGeometry::Sunflower {
+        let mut exhausted = false;
+        let places = grid.radial_options.sunflower_placements(bounds, p, source.height(), |place| {
+            if exhausted {
+                return false;
+            }
+            match instance(place, &mut work_left) {
+                Some(candidate) => candidate.is_some(),
+                None => {
+                    exhausted = true;
+                    false
+                }
+            }
+        });
+        if exhausted {
+            return None;
+        }
+        for place in places {
+            if !visit(place, &mut work_left)? {
+                break;
+            }
+        }
+    } else if grid.geometry.is_radial() {
+        grid.radial_options.visit(grid.geometry, bounds, p, source.height(), &mut work_left, visit)?;
+    } else {
+        let guide = local_to_guide * local.clone();
+        p.visit(grid.geometry, &guide, bounds, source.height(), &mut work_left, visit)?;
+    }
     Some(result)
 }
 
@@ -975,6 +1044,53 @@ mod tests {
         assert!(!whole.is_empty());
         assert_eq!(clipped.len(), 12);
         assert!(clipped.len() > whole.len());
+    }
+
+    #[test]
+    fn radial_guide_clipping_reaches_copies_after_a_long_rejected_prefix() {
+        let source = Rect::new(-5.0, -5.0, 5.0, 5.0);
+        let edge = 950.0;
+        let mut boundary = square(Rect::new(edge, -2.0, 1000.0, 2.0));
+        boundary.extend(square(Rect::new(-1000.0, 1.0, -999.0, 2.0)));
+        let mut grid = RepeaterGrid { geometry: RepeaterGeometry::SwirlingLines, clipped: false, ..RepeaterGrid::for_source(source) };
+        grid.path_options.spacing = 0.009;
+        grid.radial_options.arms = 1;
+        grid.radial_options.twirl = 0.0;
+        assert!((edge - source.width() / 2.0) / grid.path_options.spacing > MAX_REPEATER_CELLS as f64);
+
+        let whole = checked_repeater_transforms(&grid, source, &boundary, FillRule::NonZero).unwrap();
+        grid.clipped = true;
+        let clipped = checked_repeater_transforms(&grid, source, &boundary, FillRule::NonZero).unwrap();
+        assert!(!whole.is_empty());
+        assert!(clipped.len() > whole.len());
+        assert!((clipped[0] * source.center()).x < edge);
+        assert!((whole[0] * source.center()).x >= edge - 1e-6);
+    }
+
+    #[test]
+    fn sunflower_fills_the_fixed_count_inside_a_circle() {
+        let source = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let boundary = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
+        let mut grid = RepeaterGrid { geometry: RepeaterGeometry::Sunflower, clipped: false, ..RepeaterGrid::for_source(source) };
+        for (count, density) in [(2, 1.0), (24, 1.0), (1000, 8.0)] {
+            grid.path_options.fixed_count = count;
+            grid.radial_options.density = density;
+            let transforms = repeater_transforms(&grid, source, &boundary, FillRule::NonZero);
+            let placed = centers(&transforms, source);
+            assert_eq!(placed.len(), count as usize);
+            assert!(placed.iter().all(|p| inside(&boundary, FillRule::NonZero, *p)));
+        }
+    }
+
+    #[test]
+    fn clipped_sunflower_keeps_copies_overlapping_the_circle_from_outside() {
+        let source = Rect::new(0.0, 0.0, 40.0, 40.0);
+        let boundary = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0)).to_bezpath();
+        let mut grid = RepeaterGrid { geometry: RepeaterGeometry::Sunflower, ..RepeaterGrid::for_source(source) };
+        grid.path_options.fixed_count = 24;
+        let transforms = repeater_transforms(&grid, source, &boundary, FillRule::NonZero);
+        assert_eq!(transforms.len(), 24);
+        assert!(centers(&transforms, source).iter().any(|p| !inside(&boundary, FillRule::NonZero, *p)));
     }
 
     #[test]

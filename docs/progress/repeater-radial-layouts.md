@@ -1,0 +1,1 @@
+The Repeater can arrange copies as Concentric rings, Spiral, Offset Spiral, Polygonal Spiral, Swirling Lines, or Sunflower. Each geometry has its own controls for spacing, shape, and orientation in the Repeater panel. The settings remain live after saving and reopening the document.

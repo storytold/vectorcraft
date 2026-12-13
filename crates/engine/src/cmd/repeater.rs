@@ -12,8 +12,9 @@
 use std::sync::Arc;
 
 use craft_geom::Affine;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use vectorcraft_doc::repeater::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterGrid, RepeaterPath};
+use vectorcraft_doc::repeater::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterGrid, RepeaterPath, RepeaterRadial};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Shared};
 use vectorcraft_render::effects::addons::halftone::MAX_SAMPLE_PIXELS;
 
@@ -43,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater",
             ["Object", "Repeat"],
             None,
-            "{ids?: the shapes and the boundary (default: the selection; two or more objects), boundary?: id (the path or compound path the copies fill; default: the one among them with the largest bounds), geometry?: grid|alongPath|offsetPath|zigZag|waves (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool, fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, extentW?, extentH?: pt (the cell; default: the shapes' size, at least 1 pt wide and high), spaceX?, spaceY?: pt (the grid gap; default: a quarter of the cell), shiftX?, shiftY?: % (alternate row and column shift; -1000..1000, default 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool, clipped?: bool (true), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg (clamped to -360..360; 45)} make a Repeater that arranges copies of source artwork → {id}",
+            "{ids?: the shapes and the boundary (default: the selection; two or more objects), boundary?: id (the path or compound path the copies fill; default: the one among them with the largest bounds), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool, fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), extentW?, extentH?: pt (the cell; default: the shapes' size, at least 1 pt wide and high), spaceX?, spaceY?: pt (the grid gap; default: a quarter of the cell), shiftX?, shiftY?: % (alternate row and column shift; -1000..1000, default 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool, clipped?: bool (true), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg (clamped to -360..360; 45)} make a Repeater that arranges copies of source artwork → {id}",
             has_selection,
             make
         ),
@@ -52,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Options",
             [],
             None,
-            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation? (as object.repeater.make)} set the Repeater options as one undo step; pathOptions accepts partial updates; no undo step when nothing changes → {changed: count}",
+            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation? (as object.repeater.make)} set the Repeater options as one undo step; pathOptions and radialOptions accept partial updates; no undo step when nothing changes → {changed: count}",
             has_doc,
             options
         ),
@@ -61,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Info",
             [],
             None,
-            "{} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, extentW, extentH, spaceX, spaceY, shiftX, shiftY, content, angle, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]} for the selected Repeaters",
+            "{} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, extentW, extentH, spaceX, spaceY, shiftX, shiftY, content, angle, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]} for the selected Repeaters",
             has_doc,
             info
         ),
@@ -89,24 +90,35 @@ fn backdrop_mode(p: &Value, key: &str, current: BackdropMode, cmd: &str) -> Resu
     }
 }
 
-fn apply_path_options(p: &Value, grid: &mut RepeaterGrid, cmd: &str) -> Result<()> {
+fn merge_settings<T: DeserializeOwned>(current: Value, updates: &Value, name: &str, cmd: &str) -> Result<T> {
+    let changes = updates.as_object().ok_or_else(|| bad(cmd, format!("{name} must be an object")))?;
+    let Value::Object(mut current) = current else {
+        return Err(bad(cmd, format!("invalid stored {name}")));
+    };
+    for (key, value) in changes {
+        let saved = current.get_mut(key).ok_or_else(|| bad(cmd, format!("unknown {name} field {key}")))?;
+        *saved = value.clone();
+    }
+    serde_json::from_value(Value::Object(current)).map_err(|err| bad(cmd, format!("{name}: {err}")))
+}
+
+fn apply_layout_options(p: &Value, grid: &mut RepeaterGrid, cmd: &str) -> Result<()> {
     if let Some(v) = super::given(p, "geometry") {
         grid.geometry = serde_json::from_value(v.clone()).map_err(|err| bad(cmd, format!("geometry: {err}")))?;
     }
     if let Some(v) = super::given(p, "pathOptions") {
-        let changes = v.as_object().ok_or_else(|| bad(cmd, "pathOptions must be an object"))?;
-        let Value::Object(mut current) = json!(grid.path_options) else {
-            return Err(bad(cmd, "invalid stored path options"));
-        };
-        for (key, value) in changes {
-            let saved = current.get_mut(key).ok_or_else(|| bad(cmd, format!("unknown path option {key}")))?;
-            *saved = value.clone();
-        }
-        let path: RepeaterPath = serde_json::from_value(Value::Object(current)).map_err(|err| bad(cmd, format!("pathOptions: {err}")))?;
+        let path: RepeaterPath = merge_settings(json!(grid.path_options), v, "pathOptions", cmd)?;
         if !path.valid() {
             return Err(bad(cmd, "path options are out of range"));
         }
         *grid.path_options = path;
+    }
+    if let Some(v) = super::given(p, "radialOptions") {
+        let radial: RepeaterRadial = merge_settings(json!(grid.radial_options), v, "radialOptions", cmd)?;
+        if !radial.valid() {
+            return Err(bad(cmd, "radial options are out of range"));
+        }
+        *grid.radial_options = radial;
     }
     Ok(())
 }
@@ -243,7 +255,7 @@ fn apply(p: &Value, g: &mut RepeaterGrid, cmd: &str) -> Result<()> {
     check_numbers(p, &NUMBERS, cmd)?;
     check_switches(p, &SWITCHES, cmd)?;
     let mut n = g.clone();
-    apply_path_options(p, &mut n, cmd)?;
+    apply_layout_options(p, &mut n, cmd)?;
     let num = |key: &str, v: f64| number_or(p, key, v, cmd);
     n.extent_w = num("extentW", n.extent_w)?;
     n.extent_h = num("extentH", n.extent_h)?;
@@ -422,6 +434,7 @@ pub(crate) fn grid_json(g: &RepeaterGrid) -> Value {
     json!({
         "geometry": g.geometry,
         "pathOptions": g.path_options,
+        "radialOptions": g.radial_options,
         "extentW": g.extent_w,
         "extentH": g.extent_h,
         "spaceX": g.space_x,

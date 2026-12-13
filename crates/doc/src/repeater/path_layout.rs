@@ -6,17 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::repeater_path::{PathPlacement, PathSpacing, checked_path_placements, offset_guide, wave_guide};
 
-/// The geometry that places a Repeater's copies.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum RepeaterGeometry {
-    #[default]
-    Grid,
-    AlongPath,
-    OffsetPath,
-    ZigZag,
-    Waves,
-}
+use super::RepeaterGeometry;
 
 /// The guide shape before offsets or placement. Default means the boundary for Along Path
 /// and a horizontal line for Offset Path.
@@ -101,6 +91,15 @@ impl RepeaterPath {
             && self.fixed_segments <= 1024
     }
 
+    pub(super) fn spacing_mode(&self) -> PathSpacing {
+        match self.mode {
+            PathMode::Nodes => PathSpacing::Nodes { segment_centers: false },
+            PathMode::NodesAndSegments => PathSpacing::Nodes { segment_centers: true },
+            PathMode::Distance if self.fixed_count > 0 => PathSpacing::Count(self.fixed_count as usize),
+            PathMode::Distance => PathSpacing::Distance(self.spacing),
+        }
+    }
+
     pub(super) fn visit(
         &self,
         geometry: RepeaterGeometry,
@@ -110,12 +109,7 @@ impl RepeaterPath {
         work: &mut usize,
         mut place: impl FnMut(PathPlacement, &mut usize) -> Option<bool>,
     ) -> Option<()> {
-        let spacing = match self.mode {
-            PathMode::Nodes => PathSpacing::Nodes { segment_centers: false },
-            PathMode::NodesAndSegments => PathSpacing::Nodes { segment_centers: true },
-            PathMode::Distance if self.fixed_count > 0 => PathSpacing::Count(self.fixed_count as usize),
-            PathMode::Distance => PathSpacing::Distance(self.spacing),
-        };
+        let spacing = self.spacing_mode();
         let mut visit_guide = |guide: &BezPath, work: &mut usize| {
             *work = work.checked_sub(guide.elements().len())?;
             let limit = *work;
