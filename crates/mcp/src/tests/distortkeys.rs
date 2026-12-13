@@ -41,6 +41,40 @@ fn press_key_types_the_circle_tool_s_size() {
     assert_eq!(ok(&mut h, "press_key", json!({"key": "n"}))["handledBy"], "tool.select");
 }
 
+/// Shift keeps a digit out of the value box and uppercases letters for units and multiplication.
+#[test]
+fn press_key_types_only_letters_with_shift_in_the_circle_tool_s_size() {
+    let mut h = session();
+    click(&mut h, "circle", 100.0, 100.0);
+    let cells = |h: &mut Headless| {
+        h.session
+            .overlays(h.view)
+            .into_iter()
+            .find_map(|o| match o {
+                vectorcraft_tools::Overlay::ValueBox { cells, .. } => Some(cells),
+                _ => None,
+            })
+            .expect("the value box is open")
+    };
+    ok(&mut h, "press_key", json!({"key": "3", "mods": {"shift": true}}));
+    assert!(!cells(&mut h)[0].typed);
+    ok(&mut h, "press_key", json!({"key": "3"}));
+    for _ in 0..2 {
+        assert_eq!(ok(&mut h, "press_key", json!({"key": "m", "mods": {"shift": true}}))["handledBy"], "tool");
+    }
+    assert_eq!(cells(&mut h)[0].text, "3mm");
+    assert_eq!(h.session.tool_id(), "circle");
+
+    let mut h = session();
+    click(&mut h, "circle", 100.0, 100.0);
+    for key in ["2", "p"] {
+        ok(&mut h, "press_key", json!({"key": key}));
+    }
+    ok(&mut h, "press_key", json!({"key": "x", "mods": {"shift": true}}));
+    ok(&mut h, "press_key", json!({"key": "3"}));
+    assert_eq!(cells(&mut h)[0].text, "2pX3");
+}
+
 fn session() -> Headless {
     let mut h = Headless::new();
     h.call("engine.execute", json!({"command": "file.new", "params": {"width": 400, "height": 400}})).unwrap();

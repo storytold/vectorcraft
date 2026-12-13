@@ -10533,7 +10533,7 @@ no third point: a press on a second point dragged on moves that point. The box c
 placed or dragged on to a third, and the diameter shows by the pointer instead. The box sits inside the circle above
 the line between the points when it fits there, otherwise beside the pointer. A screen reader hears the active value
 when the box opens, when its text changes and when Tab changes it. In the headless server, `press_key` types in the
-box too; `shape.circleThroughPoints` with `diameter` and `angle` draws the same circle without the tool.
+box too (with `shift`, only a letter, in uppercase); `shape.circleThroughPoints` with `diameter` and `angle` draws the same circle without the tool.
 
 The tool's lengths are in the document's unit, which the rulers also show: Document Setup's Units, whatever Preferences
 › Units › General is, or the unit a workspace sets. With Video Rulers on the rulers count pixels, and the tool still
