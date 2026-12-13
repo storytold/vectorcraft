@@ -126,9 +126,13 @@ pub enum NodeKind {
     /// screen only. It is always a direct child of a layer or sublayer, above the layer's other
     /// children, and has no bounds.
     RulerGuide {
-        /// true: a vertical guide at x = `pos`; false: a horizontal one at y = `pos`.
+        /// true: a vertical guide at x = `pos`; false: a horizontal one at y = `pos`, or an angled
+        /// one ([`crate::Guide::angle`]).
         vertical: bool,
         pos: f64,
+        /// The angle of a guide that is not vertical, as [`crate::Guide::angle`].
+        #[serde(default, skip_serializing_if = "crate::guides::level")]
+        angle: f64,
         /// The [`crate::Artboard::id`] of the artboard it runs across; None: across the canvas.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artboard: Option<u32>,
@@ -229,6 +233,8 @@ mod kind_de {
         RulerGuide {
             vertical: bool,
             pos: f64,
+            #[serde(default)]
+            angle: f64,
             #[serde(default)]
             artboard: Option<u32>,
         },

@@ -6505,15 +6505,16 @@ artboard guide: it runs across that artboard only, moves with it (`artboard.move
 deleted with it (`artboard.delete`); without, or with null, a canvas guide runs across the whole canvas. An `artboard`
 that is not a whole number of 0 or more fails with "`artboard` must be a whole number", and an index past the last
 artboard with `no such artboard`; neither adds a guide. `guide.list` →
-`[{index, id, vertical, pos, selected, artboard?, layer?, hidden, locked, shown, editable}…]` (`artboard` only for
-artboard guides; `id` is the guide's node and `layer` the layer it is on; `hidden` and `locked` are its own state,
+`[{index, id, vertical, pos, angle?, selected, artboard?, layer?, hidden, locked, shown, editable}…]` (`artboard` only for
+artboard guides; `angle` only for an angled guide, in degrees counter-clockwise from horizontal, whose `pos` is its
+line's distance from the page origin measured square to the line; `id` is the guide's node and `layer` the layer it is on; `hidden` and `locked` are its own state,
 `shown` and `editable` also take its layer into account). `layer.setProps {ids: [id…], visible?, locked?}` hides or
 locks guides on their own, as the eye and lock on a guide's row in the Layers panel do; a hidden guide is not drawn
 and does not snap, and a locked one is drawn and snaps but can't be selected, moved or deleted.
 `guide.select {indexes: [index…], toggle?}` selects guides on their own (the art is deselected; `toggle` adds or
 removes them) → `{selected}`. `guide.move {index, pos}` puts one guide somewhere, `guide.move {dx?, dy?, copy?}`
-moves the selected ones (vertical guides by `dx`, horizontal ones by `dy`; `copy` leaves them and selects the
-moved copies), and `guide.remove {index?, indexes?}` deletes one guide, the guides `indexes` (not with `index`; an
+moves the selected ones (vertical guides by `dx`, horizontal ones by `dy`, angled ones by the part of the move
+square to their line; `copy` leaves them and selects the moved copies), and `guide.remove {index?, indexes?}` deletes one guide, the guides `indexes` (not with `index`; an
 index given twice counts once; a hidden or locked guide among them is an error and nothing is deleted) or the
 selected ones → `{count}`; each is one undo step. An `indexes` list of `guide.select`, `guide.remove` or
 `guide.setLayer` holds at most 10,000 entries; a longer one is an error. With guides selected, `edit.clear` (Delete) deletes them and `object.nudge` (the
@@ -6548,20 +6549,31 @@ Copy) and `object.transformAgain`, also when no object is selected, in one undo 
 guide transforms as the line `view.guides.release` makes of it, and the default origin is the center of the selected
 objects' box and those lines together. A guide that ends up vertical or horizontal stays a ruler guide at its new
 place: a turn of 180° keeps it, and a turn of 90° makes a horizontal guide vertical. A guide at any other angle
-becomes a guide path along its line, on the guide's layer, and is selected as one; the reply's `ids` list it after
-the transformed objects. Locked or hidden guides do not
+stays a ruler guide at that angle (`angle` in `guide.list`) and still runs edge to edge: a canvas guide across the
+whole canvas, an artboard guide across its artboard. An angled guide is drawn, picked, dragged (square to its line),
+marquee-selected and saved as the other guides are, and with Snap to Point it pulls a point onto its line.
+Align, Distribute, and slices use only vertical and horizontal guides. With only guides selected, the Transform and
+Properties panels' X and Y fields move only guides aligned with the edited axis. `object.align` refuses an angled guide
+when aligning to the key. `object.distribute` and `object.distributeSpacing` refuse an angled guide when distributing
+from the key with `spacing`. An angled artboard guide that a move
+takes off its artboard is not drawn and cannot be picked until it crosses the artboard again. With Snap to Point
+and Smart Guides off, a dragged selection's grabbed point lands on an angled guide near it. Locked or hidden guides do not
 transform, nor do guides when `ids` is given or `objects` is false. `object.rotate` with `absolute` and only ruler
 guides selected is an error, as guides have no bounding box angle.
 
-A guide path made this way gets its bounding box turned by the transform as any object's box is, starting from 0°
-for the guide as it stood. After a rotation the box lies along the line at the angle turned, so the Rotate field
-shows that angle and `object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the
-box angle, unchanged. `guideBox: false` on the transform leaves the path's box square to the page instead, and
-Transform Again repeats the value. `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
-`object.transform`, `object.setBounds`, and `object.transformAgain` when it repeats a transform kept as a matrix, note the
-`guideBox` value used in their journal entries, whatever is selected. A saved step without `guideBox`, recorded
-before guide paths' boxes turned, leaves the box square to the page, so a later absolute rotation in the same
-recording turns as it did when recorded.
+`guideLines: false` on the transform makes a guide turned to any other angle a guide path along its line instead,
+on the guide's layer, selected as one (an angled artboard guide off its artboard, which has no line to make a path
+of, stays a ruler guide); the reply's `ids` list it after the transformed objects. Such a guide path
+gets its bounding box turned by the transform as any object's box is, starting from 0° for the guide as it stood.
+After a rotation the box lies along the line at the angle turned, so the Rotate field shows that angle and
+`object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the box angle,
+unchanged. `guideBox: false` on the transform leaves the path's box square to the page instead. Transform Again
+repeats both values. `object.rotate`, `object.scale`, `object.reflect`, `object.shear`, `object.transform`,
+`object.setBounds`, and `object.transformAgain` when it repeats a transform kept as a matrix, note the `guideBox`
+and `guideLines` values used in their journal entries, whatever is selected. A saved step without `guideLines`,
+recorded before ruler guides could be angled, makes guide paths as it did when recorded, and one without
+`guideBox`, recorded before guide paths' boxes turned, leaves the box square to the page, so a later absolute
+rotation in the same recording turns as it did when recorded.
 
 With only ruler guides selected, the Transform panel and the Properties panel's Transform section show a Rotate
 field at 0°. A committed angle turns the selected guides by that angle about the center of their lines, as
