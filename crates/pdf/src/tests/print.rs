@@ -1508,3 +1508,57 @@ fn non_subset_font_choices_report_pdf_subset_output() {
         assert!(note(&plan.setting_notes).is_empty(), "{fonts}: {:?}", plan.setting_notes);
     }
 }
+
+#[test]
+fn ppd_region_fit_matches_square_paper_layout_and_rejects_blocked_area() {
+    let doc = Document::new(300.0, 200.0);
+    let region = Rect::new(0.0, 0.0, 300.0, 200.0);
+    for orientation in [Orientation::Portrait, Orientation::Landscape] {
+        for transverse in [false, true] {
+            let set = PrintSettings {
+                media: Media::Custom,
+                width: 600.0,
+                height: 600.0,
+                auto_rotate: false,
+                orientation,
+                transverse,
+                imageable: Some([10.0, 20.0, 30.0, 40.0]),
+                scaling: PrintScaling::Fit,
+                ..Default::default()
+            };
+            let scale = crate::print_region_scale(&doc, &set, region).unwrap();
+            let turned = (orientation == Orientation::Landscape) != transverse;
+            let width = if turned { 540.0 } else { 560.0 };
+            let height = if turned { 560.0 } else { 540.0 };
+            // Transverse turns the printable rectangle back into the artwork's coordinates.
+            let (w, h) = if transverse { (height, width) } else { (width, height) };
+            assert!((scale.0 - (w / 300.0_f64).min(h / 200.0_f64)).abs() < 1e-9);
+            let blocked = PrintSettings { imageable: Some([600.0; 4]), ..set };
+            assert!(crate::print_region_scale(&doc, &blocked, region).is_none());
+        }
+    }
+}
+
+#[test]
+fn ppd_square_layout_rotates_edges_for_orientation_and_transverse() {
+    let doc = Document::new(300.0, 200.0);
+    for (orientation, transverse, expected) in [
+        (Orientation::Portrait, false, [10.0, 20.0, 570.0, 560.0]),
+        (Orientation::Landscape, false, [40.0, 10.0, 580.0, 570.0]),
+        (Orientation::Portrait, true, [40.0, 10.0, 580.0, 570.0]),
+        (Orientation::Landscape, true, [10.0, 20.0, 570.0, 560.0]),
+    ] {
+        let set = PrintSettings {
+            media: Media::Custom,
+            width: 600.0,
+            height: 600.0,
+            auto_rotate: false,
+            orientation,
+            transverse,
+            imageable: Some([10.0, 20.0, 30.0, 40.0]),
+            ..Default::default()
+        };
+        let pv = crate::preview(&doc, &set).unwrap();
+        assert_eq!(pv.sheets[0].imageable, expected, "{orientation:?}, {transverse}");
+    }
+}

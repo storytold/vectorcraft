@@ -6,6 +6,7 @@ use super::{
 };
 
 mod id_styles;
+pub(super) use id_styles::root_geometry_style;
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]

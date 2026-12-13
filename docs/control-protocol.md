@@ -954,6 +954,8 @@ center and 8 the bottom right, and `clip`; `align` and `clip` take input only wh
 `ui.dialog.confirm` runs `links.placementOptions` with them as
 one undo step, on the images the dialog opened on even when the selection has changed since. After that document is
 reverted, or after an Undo or Redo in it, the confirm is refused and the dialog stays open; reopen it to continue.
+`ui.dialog.confirm` refuses an `align` outside the integer range 0 to 8 and leaves the dialog open unless `preserve` is
+`bounds`, in which case OK omits that `align` from `links.placementOptions` and keeps the saved alignment.
 
 Relink: the Links panel's Relink… button and flyout item (or `ui.relinkDialog {ids?}` for agents) open the `relink`
 dialog for the selected images and placed documents (fields `ids`, `links`: `[{name, ids}]`, one row per linked file,
