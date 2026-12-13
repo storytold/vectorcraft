@@ -1061,7 +1061,7 @@ fn check_cut_bounds(bounds_mm: &[f64; 4], options: &Options, limits: &Limits) ->
     match options.print_and_cut.map(|p| p.marks) {
         None => check_media(bounds_mm, limits)?,
         Some(marks) => {
-            // The toolpaths are measured from the first mark: on the page they lie that far on.
+            // The toolpaths are measured from the marks' origin: on the page they lie that far on.
             let (ox, oy) = marks.origin_mm();
             let on_page = [x0 + ox, y0 + oy, x1 + ox, y1 + oy];
             let inside = marks.inside();
