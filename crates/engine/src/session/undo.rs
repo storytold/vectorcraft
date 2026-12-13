@@ -284,6 +284,86 @@ impl Session {
         Some(UndoScope { uid, appearance_item, row_metadata, row_remaps, journal, joined, isolation, paint, color_mode_paints })
     }
 
+    /// Cancel a scope and replay paint/stroke commands as separate steps. `accept` must confirm
+    /// each command reproduced its original document effects. Any error or rejected effect restores
+    /// the documents, histories, journal and paint editing state, leaving the original scope open.
+    /// Other command kinds are refused because they may have effects outside this checkpoint.
+    /// With entries to replay, the scope's document must still be active. A joined scope refuses
+    /// rollback when its journal tail contains entries outside its enclosing group.
+    /// Returns true after every replay is accepted; false leaves the original scope open.
+    pub fn replay_paint_scope(
+        &mut self,
+        scope: UndoScope,
+        entries: &[crate::journal::JournalEntry],
+        mut accept: impl FnMut(usize, &Document, &Document) -> bool,
+    ) -> bool {
+        if entries.iter().any(|(id, _)| {
+            !matches!(
+                id.as_str(),
+                "paint.setFill"
+                    | "paint.setStroke"
+                    | "paint.swap"
+                    | "paint.default"
+                    | "paint.toggleActive"
+                    | "stroke.set"
+                    | "stroke.setAdvanced"
+                    | "stroke.weightUp"
+                    | "stroke.weightDown"
+            )
+        }) {
+            return false;
+        }
+        // A joined scope truncates its journal tail. Entries absent from its group's journal
+        // cannot be safely removed, including when there is nothing to replay.
+        if scope.joined.is_some()
+            && self
+                .docs
+                .iter()
+                .find(|st| st.uid == scope.uid)
+                .and_then(|st| st.undo_group.as_ref())
+                .is_none_or(|group| (scope.journal..self.journal.len()).any(|entry| group.journal.binary_search_by_key(&entry, |(n, _)| *n).is_err()))
+        {
+            return false;
+        }
+        if entries.is_empty() {
+            self.end_undo_scope(scope, true);
+            return true;
+        }
+        if self.active().is_none_or(|st| st.uid != scope.uid) {
+            return false;
+        }
+        let docs = self.docs.clone();
+        let journal = self.journal.clone();
+        let paint = self.paint.clone();
+        let remembered = (self.fill_active, self.last_solid, self.last_gradient.clone(), self.recent_colors.clone());
+        let pending_paint = self.pending_paint.clone();
+        let item = self.active_appearance_item.clone();
+        let marks = self.gradient_marks();
+        let menu = self.menu.clone();
+        let start = scope.journal;
+        self.end_undo_scope(scope, true);
+        // Entries left after rollback belong to other documents, or rollback could not take
+        // the scope back. Matching command text cannot establish which edits were removed.
+        let success = self.journal.since(start).is_empty()
+            && entries.iter().enumerate().all(|(i, (command, params))| {
+                let Some(before) = self.active().map(|st| st.doc.clone()) else { return false };
+                self.replay(command, params).is_ok() && self.active().is_some_and(|st| accept(i, &before, &st.doc))
+            });
+        if !success {
+            self.docs = docs;
+            self.journal = journal;
+            self.active_appearance_item = item;
+            self.put_gradient_marks(marks);
+            self.menu = menu;
+            self.histories_seen = None;
+            self.sync_front_profiles();
+        }
+        self.paint = paint;
+        self.pending_paint = pending_paint;
+        (self.fill_active, self.last_solid, self.last_gradient, self.recent_colors) = remembered;
+        success
+    }
+
     /// End `scope` in its own document, whichever document is active now; undo groups open in other
     /// documents stay open. The undo group the scope opened closes as [`Session::end_undo_group`]
     /// closes it. A scope that joined an open group leaves the group open; with `cancel`, it puts the
