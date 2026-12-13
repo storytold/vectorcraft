@@ -2579,7 +2579,7 @@ fn knife_alt_cuts_along_a_straight_line() {
     let a = t.pointer(&cx, &ev(PointerKind::Up, 250.0, 160.0, alt));
     assert_eq!(knife_points(&a), vec![(50.0, 150.0), (100.0, 120.0), (250.0, 160.0)]);
     assert!(
-        matches!(&a[..], [Action::Exec(_, params)] if params["fidelity"] == json!(fit_tolerance(&cx, CUT_FIDELITY_PX))),
+        matches!(&a[..], [Action::Exec(_, params)] if params["fidelity"] == json!(fit_tolerance(&cx, 1.0))),
         "a freehand cut asks for compact edges"
     );
     // Alt pressed after the drag moved: the cut follows the drag.
