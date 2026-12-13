@@ -1899,6 +1899,25 @@ fn expand_appearance_is_an_object_menu_item_only() {
     assert_eq!(paths, [vec!["Object".to_string()]]);
 }
 
+/// Object › Blend › Make… opens Blend Options first, so its menu item and its command (the Command palette and
+/// Keyboard Shortcuts row) end with "…" and Insert Menu Item does not list it as an action step. Blend Options…
+/// stays: Make needs two or more selected objects and always makes a blend, while Blend Options… edits the selected
+/// blends' options or, with no blend selected, the options new blends start with, without making a blend.
+#[test]
+fn blend_make_is_labeled_as_opening_a_dialog_and_blend_options_stays() {
+    let object = menu_nodes("Object");
+    let blend = submenu_nodes(&object, "Blend").expect("Object › Blend");
+    assert_eq!(ids_labelled(blend, "Make…"), ["object.blend.make"]);
+    assert_eq!(vectorcraft_engine::find_command("object.blend.make").map(|c| c.label), Some("Make…"), "the command label matches the menu item");
+    let palette = crate::palette::items();
+    let in_palette = palette.iter().any(|(label, id)| (label.as_str(), id.as_str()) == ("Object › Blend › Make…", "object.blend.make"));
+    assert!(in_palette, "in the command palette");
+    let steps = crate::menus::insertable_items(true, &crate::menus::Listed::default());
+    assert!(!steps.iter().any(|item| item.command == "object.blend.make"), "an item that asks for values first is not an action step");
+    assert!(steps.iter().any(|item| item.command == "object.blend.release"), "its submenu's other items still are");
+    assert_eq!(ids_labelled(blend, "Blend Options…"), ["object.blend.options"]);
+}
+
 /// Object › Distribute follows Object › Align and lists the Align panel's Distribute Objects and
 /// Distribute Spacing buttons, each item running the button's command: dimmed with nothing
 /// selected, spacing three objects evenly, and with a key object sending the Distribute Spacing value.

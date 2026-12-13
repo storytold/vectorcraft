@@ -63,8 +63,12 @@ pub(crate) struct Exporter<'a> {
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,
     /// While the pieces of a distorted image whose opacity mask is its own pixel grid are written:
-    /// its image key and the image written with the mask as its alpha, which each piece draws.
-    piece_image: Option<(String, Image)>,
+    /// its image key, the image written with the mask as its alpha, which each piece draws, and that
+    /// alpha.
+    piece_image: Option<images::PieceImage>,
+    /// Soft masks for seam checks on distorted images, keyed by the cached image. An opaque mask
+    /// has a `None` entry.
+    mask_alphas: HashMap<String, crate::images::WrittenAlpha>,
     /// While the pieces of a mesh-warped image are written: the size its pixels are resampled for
     /// ([`Exporter::warp_image_size`]).
     warp_size: Option<images::SharedSize>,

@@ -665,9 +665,9 @@ fn print_options_refuse_bad_values() {
         ("c.verticalScale = 20000;", "RangeError", "verticalScale must be from 1 to 10000"),
         ("c.verticalScale = 0;", "RangeError", "verticalScale must be from 1 to 10000"),
         ("m.trimMarksWeight = -1;", "RangeError", "trimMarksWeight must be from 0"),
-        ("o.paperOptions.width = 36;", "RangeError", "width must be 0 or from 72 to 14400"),
-        ("o.paperOptions.height = 71.9;", "RangeError", "height must be 0 or from 72 to 14400"),
-        ("o.paperOptions.width = 72; o.paperOptions.width = 0; o.paperOptions.width = 1;", "RangeError", "width must be 0 or from 72"),
+        ("o.paperOptions.width = 2;", "RangeError", "width must be 0 or from 3 to 14400"),
+        ("o.paperOptions.height = 2.9;", "RangeError", "height must be 0 or from 3 to 14400"),
+        ("o.paperOptions.width = 72; o.paperOptions.width = 0; o.paperOptions.width = 1;", "RangeError", "width must be 0 or from 3"),
         ("c.orientation = 'PrintOrientation.SIDEWAYS';", "TypeError", "orientation must be a PrintOrientation value"),
         ("c.orientation = 'PrintTiling.TILEFULLPAGES';", "TypeError", "orientation must be a PrintOrientation value"),
         ("j.file = 'C:/out.pdf';", "TypeError", "file must be a File"),
@@ -984,6 +984,8 @@ fn option_groups_print_what_their_settings_print() {
             json!({"marks": {"trim": true, "registration": true, "weight": 1.0}}),
         ),
         ("o.paperOptions.width = 400; o.paperOptions.height = 300;", json!({"media": "custom", "width": 400.0, "height": 300.0})),
+        // Label stock under an inch.
+        ("o.paperOptions.width = 70; o.paperOptions.height = 50;", json!({"media": "custom", "width": 70.0, "height": 50.0})),
         ("o.paperOptions.transverse = true;", json!({"transverse": true})),
         ("o.coordinateOptions.emulsion = true;", json!({"output": {"emulsion": "down"}})),
         ("o.postScriptOptions.negativePrinting = true;", json!({"output": {"image": "negative"}})),
@@ -1135,16 +1137,18 @@ fn print_refuses_profile_paper_and_blank_preset_names() {
     );
     let sizes = pages(&dir.join("x.pdf"));
     assert!(!sizes.is_empty() && sizes.iter().all(|&(w, h)| [(595.0, 842.0), (842.0, 595.0)].contains(&(w, h))), "A4: {sizes:?}");
-    // A custom paper takes the assigned size.
-    let custom = format!(
-        "Folder.userData; var o = new PrintOptions(), p = o.paperOptions; o.jobOptions.file = new File({});\n\
-         p.name = 'Custom'; p.width = 360; p.height = 504; o.coordinateOptions.orientation = PrintOrientation.PORTRAIT;\n\
-         app.activeDocument.print(o);",
-        quoted(&dir.join("custom.pdf"))
-    );
-    logged(&mut s, &base, &custom);
-    let sizes = pages(&dir.join("custom.pdf"));
-    assert!(!sizes.is_empty() && sizes.iter().all(|&size| size == (360.0, 504.0)), "custom: {sizes:?}");
+    // Custom paper takes the assigned size, including label stock under an inch.
+    for (width, height) in [(360, 504), (70, 50)] {
+        let custom = format!(
+            "Folder.userData; var o = new PrintOptions(), p = o.paperOptions; o.jobOptions.file = new File({});\n\
+             p.name = 'Custom'; p.width = {width}; p.height = {height}; o.coordinateOptions.orientation = PrintOrientation.PORTRAIT;\n\
+             app.activeDocument.print(o);",
+            quoted(&dir.join("custom.pdf"))
+        );
+        logged(&mut s, &base, &custom);
+        let sizes = pages(&dir.join("custom.pdf"));
+        assert!(!sizes.is_empty() && sizes.iter().all(|&size| size == (f64::from(width), f64::from(height))), "custom: {sizes:?}");
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 
