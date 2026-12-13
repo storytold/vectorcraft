@@ -190,15 +190,20 @@ fn a_graphtec_gpgl_job_sends_its_tool_condition_and_acceleration() {
 }
 
 #[test]
-fn fractional_tool_conditions_and_accelerations_are_refused() {
+fn fractional_values_for_whole_number_cut_settings_are_refused() {
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-fractional-tool");
-    for key in ["toolCondition", "toolAcceleration"] {
+    for key in ["toolCondition", "toolAcceleration", "toolForce", "toolSpeed", "toolDepth", "columns"] {
         let mut app = opened();
-        set(&mut app, "machine", json!("graphtec-ce8000-60"));
-        set(&mut app, "language", json!("gpgl"));
-        set(&mut app, "toolForce", json!(15));
-        set(&mut app, "toolAcceleration", json!(2));
-        set(&mut app, "toolCondition", json!(4));
+        if key == "toolDepth" {
+            set(&mut app, "machine", json!("silhouette-cameo-4"));
+            set(&mut app, "toolDepth", json!(6));
+        } else {
+            set(&mut app, "machine", json!("graphtec-ce8000-60"));
+            set(&mut app, "language", json!("gpgl"));
+            set(&mut app, "toolForce", json!(15));
+            set(&mut app, "toolAcceleration", json!(2));
+            set(&mut app, "toolCondition", json!(4));
+        }
         app.run("ui.cutDryRun", json!({})).unwrap();
         let file = dir.join(format!("{key}.gpgl"));
         set(&mut app, PATH, json!(file.to_string_lossy()));

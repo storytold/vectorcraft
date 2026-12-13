@@ -39,7 +39,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "images",
         ty: "string",
         default: "\"embed\"",
-        description: "embed (data: URIs) | link (linked images keep their file; embedded ones are written next to the SVG, or returned as `linked`)",
+        description: "embed (data: URIs) | link (images and warped pieces keep their source files when they reuse the original pixels. SVG writes embedded or generated image data next to the SVG or returns it as `linked`).",
     },
     FormatOption {
         name: "objectIds",
