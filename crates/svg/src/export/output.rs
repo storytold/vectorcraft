@@ -99,6 +99,16 @@ pub(crate) fn sanitize_id(name: &str) -> String {
     s
 }
 
+/// The name that supplies an object's SVG ID. An explicit clear hides the ID in the source
+/// editor, while a normal export can still use the Layers name.
+pub(crate) fn object_id_name(node: &Node, editor_markers: bool) -> Option<&str> {
+    let custom = node.extras().attrs.as_deref().and_then(|attrs| attrs.svg_id.as_deref());
+    if editor_markers && custom == Some("") {
+        return None;
+    }
+    custom.filter(|id| !id.is_empty()).or(node.name.as_deref()).filter(|name| !name.is_empty())
+}
+
 impl Writer<'_> {
     /// Writing the SVG Tiny 1.2 profile?
     pub(super) fn tiny(&self) -> bool {
@@ -177,11 +187,21 @@ impl Writer<'_> {
             if n.is_ruler_guide() || art.contains(&n.id) {
                 return;
             }
-            if let Some(name) = n.extras().attrs.as_deref().and_then(|a| a.svg_id.as_ref()).or(n.name.as_ref()).filter(|n| !n.is_empty()) {
+            if let Some(name) = object_id_name(n, self.opts.editor_markers) {
                 named.push((n.id, sanitize_id(name)));
             }
         });
+        // Reserve names from the last source ID edit before allocating new or renamed objects.
+        for (node, base) in &named {
+            if let Some(retained) = self.doc.svg_source_id(*node, base).map(sanitize_id) {
+                let id = self.unique_id(&retained);
+                self.names.insert(*node, id);
+            }
+        }
         for (id, base) in named {
+            if self.names.contains_key(&id) {
+                continue;
+            }
             let cand = self.unique_id(&base);
             self.names.insert(id, cand);
         }

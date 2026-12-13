@@ -320,6 +320,7 @@ fn body(doc: &Document, o: &SaveOptions) -> Result<Body, FormatError> {
     if version < LIVE_STAR_SINCE {
         d.live_stars_to_paths();
     }
+    d.prune_svg_source_ids();
     let v1 = if version == 1 {
         let mut v = serde_json::to_value(&d).map_err(encode_err)?;
         legacy::anchors_to_v1(&mut v);

@@ -976,14 +976,16 @@ impl Writer<'_> {
                 }
             }
             NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => {}
-            NodeKind::Path { path, rule, .. } => {
+            NodeKind::Path { path, rule, live, clipping, .. } => {
                 if path.is_empty() {
                     return;
                 }
                 let d = self.path_d(path, self.xf);
                 let dashed =
                     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.is_dashed())));
-                let basic = self.basic_shape(path, self.xf, dashed);
+                let editable = self.opts.editor_markers && live.is_none() && !clipping && n.appearance.effects.is_empty();
+                // A native path shown in SVG Source must keep an editable d attribute.
+                let basic = (!editable).then(|| self.basic_shape(path, self.xf, dashed)).flatten();
                 self.shape(n, &d, basic, &[path], *rule, export_shape_bounds(n));
             }
             NodeKind::Compound { children, rule } => {

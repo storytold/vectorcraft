@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
-use vectorcraft_svg::source::{DECIMALS, MAX_BYTES, changes};
+use vectorcraft_svg::source::{DECIMALS, MAX_BYTES, SourceChanges, changes_with_ids, retain_ids};
 use vectorcraft_svg::{ExportOptions, ImageMode};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
@@ -48,7 +48,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let source = p.get("source").and_then(Value::as_str).ok_or_else(|| bad(EDIT, "SVG Source must be text"))?;
     let old = encode(st, EDIT)?;
-    let edits = changes(&old, source).map_err(|e| bad(EDIT, e))?;
+    let SourceChanges { edits, ids } = changes_with_ids(&old, source).map_err(|e| bad(EDIT, e))?;
     if edits.is_empty() {
         return Ok(json!({"changed":0}));
     }
@@ -83,6 +83,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
                     attributes.classes = classes;
                 }
             }
+        }
+        if let Some(ids) = &ids {
+            retain_ids(doc, ids);
         }
         Ok(())
     })?;
@@ -156,6 +159,7 @@ mod tests {
         let path = original["source"].as_str().unwrap();
         let straight = path.replace("C20 10 30 50 50 10", "L50 10");
         assert_eq!(apply_source(&mut session, &original, straight)["changed"], 1);
+        assert!(vectorcraft_svg::export(&session.doc().unwrap().doc, &ExportOptions::default()).contains("<line "));
 
         let current = session.execute(QUERY, &json!({})).unwrap();
         let source = current["source"].as_str().unwrap();
@@ -174,10 +178,19 @@ mod tests {
         let mut session = editing_session();
         let renamed = add_named_path(&mut session, "C", None);
         let other = add_named_path(&mut session, "C", None);
+        let link = add_named_path(&mut session, "Link", None);
+        session
+            .edit("Link to the second path", |doc, _| {
+                doc.node_mut(other).unwrap().locked = true;
+                doc.node_mut(link).unwrap().edit_attrs(|attrs| attrs.url = "#C-2".into());
+                Ok(())
+            })
+            .unwrap();
         let original = session.execute(QUERY, &json!({})).unwrap();
         let source = original["source"].as_str().unwrap();
         assert!(marked_element(source, renamed).contains("id=\"C\""));
         assert!(marked_element(source, other).contains("id=\"C-2\""));
+        assert!(source.contains("xlink:href=\"#C-2\""));
 
         let draft = source.replacen("id=\"C\"", "id=\"D\"", 1);
         assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
@@ -185,8 +198,55 @@ mod tests {
         let source = current["source"].as_str().unwrap();
         assert!(marked_element(source, renamed).contains("id=\"D\""));
         assert!(marked_element(source, other).contains("id=\"C-2\""), "the untouched object's emitted ID is preserved");
+        assert!(source.contains("xlink:href=\"#C-2\""));
+        let doc = &session.doc().unwrap().doc;
+        assert!(doc.node(other).unwrap().extras().attrs.as_deref().and_then(|attrs| attrs.svg_id.as_ref()).is_none());
+        let exported = vectorcraft_svg::export(doc, &ExportOptions::default());
+        assert!(exported.contains("id=\"C-2\"") && exported.contains("xlink:href=\"#C-2\""));
         session.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], original["source"]);
+    }
+
+    #[test]
+    fn retained_projected_ids_survive_saving_and_do_not_follow_pasted_or_removed_nodes() {
+        let mut session = editing_session();
+        let renamed = add_named_path(&mut session, "C", None);
+        let retained = add_named_path(&mut session, "C", None);
+        assert!(serde_json::to_value(&*session.doc().unwrap().doc).unwrap().get("svg_source_ids").is_none());
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let draft = original["source"].as_str().unwrap().replacen("id=\"C\"", "id=\"D\"", 1);
+        assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
+        let saved = session.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap();
+
+        let mut reopened = Session::new();
+        reopened.execute("document.open", &json!({"name": "identity.vectorcraft", "dataBase64": saved["dataBase64"]})).unwrap();
+        let projected = reopened.execute(QUERY, &json!({})).unwrap();
+        let source = projected["source"].as_str().unwrap();
+        assert!(marked_element(source, renamed).contains("id=\"D\""));
+        assert!(marked_element(source, retained).contains("id=\"C-2\""), "the unchanged ID survives native save and reopen");
+
+        reopened.execute("select.set", &json!({"ids": [retained.0]})).unwrap();
+        reopened.execute("edit.copy", &json!({})).unwrap();
+        let pasted = reopened.execute("edit.paste", &json!({})).unwrap();
+        let copy = NodeId(pasted["ids"][0].as_u64().unwrap());
+        assert_ne!(copy, retained);
+        assert!(reopened.doc().unwrap().doc.svg_source_id(copy, "C").is_none());
+        let projected = reopened.execute(QUERY, &json!({})).unwrap();
+        let source = projected["source"].as_str().unwrap();
+        assert!(marked_element(source, retained).contains("id=\"C-2\""));
+        assert!(!marked_element(source, copy).contains("id=\"C-2\""), "the copied object allocates its own ID");
+
+        reopened.execute("select.set", &json!({"ids": [retained.0]})).unwrap();
+        reopened.execute("edit.clear", &json!({})).unwrap();
+        let new_path = add_named_path(&mut reopened, "C-2", None);
+        let projected = reopened.execute(QUERY, &json!({})).unwrap();
+        assert!(marked_element(projected["source"].as_str().unwrap(), new_path).contains("id=\"C-2\""));
+        let saved = reopened.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap();
+        reopened.execute("document.open", &json!({"name": "after-delete.vectorcraft", "dataBase64": saved["dataBase64"]})).unwrap();
+        assert!(reopened.doc().unwrap().doc.node(retained).is_none());
+        assert!(reopened.doc().unwrap().doc.svg_source_id(retained, "C").is_none(), "retained IDs for removed nodes are omitted when saving");
+        let projected = reopened.execute(QUERY, &json!({})).unwrap();
+        assert!(marked_element(projected["source"].as_str().unwrap(), new_path).contains("id=\"C-2\""));
     }
 
     #[test]
@@ -198,6 +258,9 @@ mod tests {
         assert!(source.contains("id=\"custom-id\""));
         let draft = source.replacen(" id=\"custom-id\"", "", 1);
         assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
+        let edited = session.execute(QUERY, &json!({})).unwrap();
+        let source = edited["source"].as_str().unwrap();
+        assert!(!source.contains("id=\"custom-id\"") && !source.contains("id=\"NamedPath\""));
         let doc = &session.doc().unwrap().doc;
         let exported = vectorcraft_svg::export(doc, &ExportOptions::default());
         assert!(exported.contains("id=\"NamedPath\""), "normal export falls back to the object name");

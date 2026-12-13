@@ -33,8 +33,8 @@ mod variables;
 
 use nodes::SymbolDef;
 pub(crate) use nodes::{MASK_FLAGS, Reuse};
-pub(crate) use output::sanitize_id;
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
+pub(crate) use output::{object_id_name, sanitize_id};
 use text::FontUse;
 
 const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";

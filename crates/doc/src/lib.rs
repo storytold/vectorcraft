@@ -182,6 +182,15 @@ pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, Svg
 pub use stored_art::{StoredPlace, StoredRoot};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
 
+/// The emitted identifier for a native object after an SVG Source ID edit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SvgSourceId {
+    pub node: NodeId,
+    /// The sanitized name or custom SVG ID used when this assignment was retained.
+    pub base: String,
+    pub id: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Document {
     pub version: u32,
@@ -350,6 +359,9 @@ pub struct Document {
     /// given) SVG export links with `<script>` elements, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub svg_scripts: Vec<String>,
+    /// Existing IDs the SVG Source draft kept, alongside the objects' name or custom ID inputs.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "document::read_svg_source_ids")]
+    svg_source_ids: Shared<Vec<SvgSourceId>>,
     /// Effect › SVG Filters: the SVG filters the document holds (at most [`SvgFilter::MAX`]), in
     /// the order the submenu lists them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

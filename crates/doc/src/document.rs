@@ -5,8 +5,18 @@ use super::limits::{DocError, FORMAT_VERSION, MAX_COORD, MAX_NEXT_ID};
 use super::units::{ColorMode, Unit};
 use super::{
     Arc, BTreeMap, ColorProfiles, DocMetadata, DocSetup, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind, PatternDef, Places, Point,
-    RasterEffectsSettings, Rect, Vec2,
+    RasterEffectsSettings, Rect, Shared, SvgSourceId, Vec2,
 };
+
+pub(super) fn read_svg_source_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Shared<Vec<SvgSourceId>>, D::Error> {
+    Ok(sorted_svg_source_ids(crate::node::counted_list(d)?))
+}
+
+fn sorted_svg_source_ids(mut ids: Vec<SvgSourceId>) -> Shared<Vec<SvgSourceId>> {
+    ids.sort_by_key(|entry| entry.node);
+    ids.dedup_by_key(|entry| entry.node);
+    ids.into()
+}
 
 impl Document {
     /// Is everything but the layers the same in `other`, as the next version of the document after
@@ -70,6 +80,7 @@ impl Document {
             print_setup,
             assets,
             svg_scripts,
+            svg_source_ids,
             svg_filters,
             puppet,
             new_art,
@@ -146,6 +157,7 @@ impl Document {
             && *print_setup == other.print_setup
             && *assets == other.assets
             && *svg_scripts == other.svg_scripts
+            && *svg_source_ids == other.svg_source_ids
             && *svg_filters == other.svg_filters
             && match (puppet, &other.puppet) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -154,6 +166,26 @@ impl Document {
             && *new_art == other.new_art
             && *dimensions == other.dimensions
             && *svg_size_in_points == other.svg_size_in_points
+    }
+
+    /// The retained ID for this node while its name or custom ID still yields `base`.
+    pub fn svg_source_id(&self, node: NodeId, base: &str) -> Option<&str> {
+        let index = self.svg_source_ids.binary_search_by_key(&node, |entry| entry.node).ok()?;
+        self.svg_source_ids.get(index).filter(|entry| entry.base == base).map(|entry| entry.id.as_str())
+    }
+
+    /// Keeps SVG Source's current ID assignments with the document and its Undo snapshot.
+    pub fn retain_svg_source_ids(&mut self, ids: Vec<SvgSourceId>) {
+        self.svg_source_ids = sorted_svg_source_ids(ids);
+    }
+
+    /// Omits removed objects' assignments when writing the native document.
+    pub fn prune_svg_source_ids(&mut self) {
+        let gone: std::collections::BTreeSet<_> =
+            self.svg_source_ids.iter().map(|entry| entry.node).filter(|node| self.node(*node).is_none()).collect();
+        if !gone.is_empty() {
+            self.svg_source_ids.retain(|entry| !gone.contains(&entry.node));
+        }
     }
 
     /// Document Raster Effects Settings › Resolution in ppi, 1 to 2400 (72 when the stored value
@@ -261,6 +293,7 @@ impl Document {
             print_setup: None,
             assets: vec![],
             svg_scripts: vec![],
+            svg_source_ids: Default::default(),
             svg_filters: vec![],
             puppet: None,
             new_art: Default::default(),

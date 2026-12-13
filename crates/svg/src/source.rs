@@ -6,7 +6,9 @@ use craft_geom::{BezPath, PathData, Point};
 use craft_svg::path_data::parse_path_with_quads;
 use craft_svg::prefix_path::parse_path_data_bounded;
 use craft_svg::tree::usvg::roxmltree::{Document, Node, ParsingOptions};
-use vectorcraft_doc::{MAX_COORD, NodeId};
+use vectorcraft_doc::{Document as NativeDocument, MAX_COORD, NodeId, SvgSourceId};
+
+use crate::export::{object_id_name, sanitize_id};
 
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const DECIMALS: u8 = 7;
@@ -19,6 +21,12 @@ pub struct SourceEdit {
     pub id: Option<String>,
     pub class: Option<Vec<String>>,
     pub path: Option<SourcePathEdit>,
+}
+
+pub struct SourceChanges {
+    pub edits: Vec<SourceEdit>,
+    /// The draft's emitted IDs, collected only after an ID change.
+    pub ids: Option<HashMap<NodeId, String>>,
 }
 
 pub struct SourcePathEdit {
@@ -84,6 +92,11 @@ fn parse_path(data: &str, remaining: &mut usize) -> Result<BezPath, String> {
 /// An edit may change the ID, CSS class list and path data of an existing object. Structure and
 /// other attributes must match the projection, so an unsupported edit cannot silently lose native art.
 pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
+    Ok(changes_with_ids(original, draft)?.edits)
+}
+
+/// Validates changes and retains the draft's projected IDs after an intentional ID edit.
+pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, String> {
     let old = parse(original)?;
     let new = parse(draft)?;
     let mut keys = HashMap::new();
@@ -151,7 +164,30 @@ pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
     if after.next().is_some() {
         return Err("Adding or removing SVG elements is unavailable in SVG Source".into());
     }
-    Ok(changes)
+    let ids = changes.iter().any(|edit| edit.id.is_some()).then(|| {
+        new.descendants()
+            .filter(|n| n.is_element())
+            .filter_map(|n| {
+                let node = key(n).filter(|id| keys.get(id) == Some(&1))?;
+                let id = n.attribute("id").filter(|id| !id.is_empty())?;
+                Some((node, id.to_owned()))
+            })
+            .collect()
+    });
+    Ok(SourceChanges { edits: changes, ids })
+}
+
+/// Records the emitted IDs with the name inputs that still own them after the edit.
+pub fn retain_ids(doc: &mut NativeDocument, ids: &HashMap<NodeId, String>) {
+    let mut retained = Vec::with_capacity(ids.len());
+    doc.walk(|node| {
+        if let Some(id) = ids.get(&node.id)
+            && let Some(base) = object_id_name(node, true)
+        {
+            retained.push(SvgSourceId { node: node.id, base: sanitize_id(base), id: id.clone() });
+        }
+    });
+    doc.retain_svg_source_ids(retained);
 }
 
 #[cfg(test)]
