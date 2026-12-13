@@ -11703,7 +11703,6 @@ file-filter	Applications	Program
 @msg	cannot delete property '{key}' of a typed array	det går inte att ta bort egenskapen '{key}' i en typad array
 @msg	cannot delete property '{key}': the proxy's deleteProperty trap returned false	det går inte att ta bort egenskapen '{key}': proxyns deleteProperty-trap returnerade false
 @msg	cannot destructure {what}	det går inte att destrukturera {what}
-@msg	Cannot duplicate {name} {_1}	Det går inte att duplicera {name} {_1}
 @msg	Cannot edit page item {_1}	Det går inte att redigera sidobjektet {_1}
 @msg	Cannot edit page item {_1}: it, or a layer or group it is in, is hidden or locked	Det går inte att redigera sidobjektet {_1}: det, eller ett lager eller en grupp som det ligger i, är dolt eller låst
 @msg	Cannot edit PathItem {_1}: guides are locked	Det går inte att redigera PathItem {_1}: stödlinjerna är låsta

@@ -553,6 +553,7 @@ pub fn message(lang: Lang, s: &str) -> String {
             (!value.strip_suffix(" files").is_some_and(|count| count.parse::<usize>().is_ok())).then(|| value.to_string())
         }
         "file" | "folder" | "fonts" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "title" | "workspace" => Some(value.to_string()),
+        "from" if m.english == "no preset named {from}" => Some(value.to_string()),
         "new" if m.english == "{what} named {new} already exists" => Some(value.to_string()),
         "paths" if m.english == "{e} (these files stay written: {paths})" => Some(value.to_string()),
         "value" if m.english == "script file is not UTF-8 text: {value}" => Some(value.to_string()),
@@ -676,29 +677,29 @@ fn liquify_skip_values(lang: Lang, s: &str, caps: &[(&str, &str)]) -> Option<(St
 
 /// The last answer of [`msg`] or [`msg_keeping`] for `key` in the current language: the status bar
 /// asks for the same message every frame. The memo holds every input the answer reads.
-fn remembered(key: &str, make: impl FnOnce(Lang) -> String) -> String {
-    static LAST: Mutex<Option<(Lang, String, String)>> = Mutex::new(None);
+fn remembered(key: &[&str], make: impl FnOnce(Lang) -> String) -> String {
+    static LAST: Mutex<Option<(Lang, Vec<String>, String)>> = Mutex::new(None);
     let lang = current();
     let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((l, k, out)) = last.as_ref()
         && *l == lang
-        && k == key
+        && k.iter().map(String::as_str).eq(key.iter().copied())
     {
         return out.clone();
     }
     let out = make(lang);
-    *last = Some((lang, key.to_string(), out.clone()));
+    *last = Some((lang, key.iter().map(|part| (*part).to_string()).collect(), out.clone()));
     out
 }
 
 /// [`message`] in the current language, remembering the last answer.
 pub fn msg(s: &str) -> String {
-    remembered(s, |lang| message(lang, s))
+    remembered(&[s], |lang| message(lang, s))
 }
 
 /// Translate an export status and its file-manager error with one status-bar cache entry.
 pub(crate) fn msg_with_reveal_error(status: &str, error: &str) -> String {
-    remembered(&format!("\u{F0001}{}:{status}{error}", status.len()), |lang| format!("{} ({})", message(lang, status), message(lang, error)))
+    remembered(&[status, error], |lang| format!("{} ({})", message(lang, status), message(lang, error)))
 }
 
 /// The message `before`, `kept` and `after` make, with `before` and `after` translated as
@@ -721,7 +722,7 @@ pub fn message_keeping(lang: Lang, before: &str, kept: &str, after: &str) -> Str
 /// [`message_keeping`] in the current language, remembering the last translation as [`msg`] does.
 pub fn msg_keeping(before: &str, kept: &str, after: &str) -> String {
     // U+FFFC cannot start a message, so the key never equals one [`msg`] remembers.
-    remembered(&format!("\u{FFFC}{before}\u{FFFC}{kept}\u{FFFC}{after}"), |lang| message_keeping(lang, before, kept, after))
+    remembered(&[before, kept, after], |lang| message_keeping(lang, before, kept, after))
 }
 
 /// Translate a thrown script error around its literal script name and error text.

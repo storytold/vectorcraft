@@ -3115,7 +3115,7 @@ fn swedish_file_progress_and_errors_keep_user_names() {
     assert_ne!(shown, status);
     assert!(shown.contains(specifier), "{shown}");
 
-    let plugin = "Cannot duplicate PathItem Demo";
+    let plugin = "Open a document before drawing a graph";
     let status = format!("Installed plug-in {plugin}");
     let shown = message(swedish, &status);
     assert_ne!(shown, status);
@@ -3126,18 +3126,22 @@ fn swedish_file_progress_and_errors_keep_user_names() {
     let shown = message(swedish, &status);
     assert_ne!(shown, status);
     assert!(shown.contains(font), "{shown}");
+
+    let preset = "Draft is not available";
+    let status = format!("no preset named {preset}");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(preset), "{shown}");
 }
 
 #[test]
 fn swedish_shape_errors_keep_the_schema_and_translate_the_reason() {
     let swedish = lang("sv");
-    for (status, schema) in [
-        ("`items` must be an array of {id, corners?}, not false", "{id, corners?}"),
-        ("`items` must be a list of {id, anchors?}, not false", "{id, anchors?}"),
-    ] {
-        let shown = message(swedish, status);
-        assert_ne!(shown, status);
-        assert!(shown.contains(schema) && shown.contains("false"), "{shown}");
+    for template in ["`items` must be an array of {{id, corners?}}, not {v}", "`items` must be a list of {{id, anchors?}}, not {v}"] {
+        let render = |line: &str| fmt(line, &[("v", "false")]).replace("{{", "{").replace("}}", "}");
+        let status = render(template);
+        let expected = render(i18n().get(swedish, "@msg", template).expect("shape error is translated"));
+        assert_eq!(message(swedish, &status), expected);
     }
 }
 

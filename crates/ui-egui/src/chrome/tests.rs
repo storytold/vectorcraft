@@ -900,10 +900,14 @@ fn swedish_script_status_keeps_the_name_and_translates_a_native_error() {
     assert!(app.ui.status.starts_with(name), "{}", app.ui.status);
 
     let previous = crate::i18n::current();
-    crate::i18n::set_current(crate::i18n::Lang::from_code("sv").expect("Swedish is bundled"));
+    let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    let sample = app.ui.status.replacen(name, "proof.js", 1);
+    let translated = crate::i18n::message(swedish, &sample);
+    assert_ne!(sample, translated);
+    crate::i18n::set_current(swedish);
     let shown = super::status_bar::status_message(&app);
     crate::i18n::set_current(previous);
-    assert!(shown.starts_with(name) && !shown.ends_with("(syntax)"), "{shown}");
+    assert_eq!(shown, translated.replacen("proof.js", name, 1));
 }
 
 /// A plug-in run's notice shows in the status bar after the plug-in's name once its output is
