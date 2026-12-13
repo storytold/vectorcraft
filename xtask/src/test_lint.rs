@@ -116,9 +116,11 @@
 //!   comparison only when the file's stamp changed, and Windows can give a file rewritten soon
 //!   after a save the same times and length.
 //!   The rule counts writes, time setters and helper calls in closures the function calls itself
-//!   or passes to `thread::scope`, `spawn`, `for_each`, `try_for_each` or `unwrap_or_else`.
+//!   or passes to a recognized standard thread function, scoped spawn, direct iterator consumer
+//!   or option/result constructor fallback. Unknown receivers are excluded.
 //!   An immediate or bound async closure call counts when its future is awaited directly or
-//!   passed directly to `block_on`. Synchronous callback runners do not poll async closures.
+//!   passed to `block_on`, including through simple local future bindings and aliases.
+//!   The same polling rules apply to async blocks. Synchronous callback runners do not poll async closures.
 //!   Changed-lines mode checks every line of the assignment
 //!   through its terminating `;` and the calls that lead to the rewrite.
 //!   It also checks closure execution sites, including async polling sites and the closures
@@ -8002,8 +8004,7 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
     while let Some(i) = pending.pop_first() {
         let (_, open, close, _) = fns[i];
         let called = calls[i].get_or_insert_with(|| {
-            // A call from a callback runs when the code under test calls the callback. A call from a
-            // closure the function runs also counts the places that run the closure.
+            // Follow helper calls only in reachable closures and retain the sites that execute them.
             let closures = closure_bodies(m, open, close);
             fns.iter()
                 .enumerate()
@@ -8088,7 +8089,14 @@ fn rewrite_is_timed(rewrite: &Rewrite, found: &[Rewrite], setters: &[TimeSetter]
             }
         }
     }
-    let mut since = vec![0];
+    // Renaming away vacates a path, and renaming onto it replaces its occupant.
+    // Ordinary in-place writes leave existing handles valid.
+    let mut since = found
+        .iter()
+        .filter(|r| r.rename && r.paths.iter().any(|p| p == path) && r.order < after)
+        .map(|r| r.order.clone())
+        .max()
+        .unwrap_or_else(|| vec![0]);
     let mut renames: Vec<_> = found.iter().filter(|r| r.rename && r.paths.len() == 2 && r.order > after).collect();
     renames.sort_by(|a, b| a.order.cmp(&b.order));
     for rename in renames {
@@ -8218,25 +8226,35 @@ fn resolved_path_state(m: &[u8], text: &[u8], open: usize, from: usize, to: usiz
     let mut path = path_text(&text[from..to]);
     let mut unchanged = true;
     while !path.is_empty() && path.bytes().all(is_ident) {
-        let Some(binding) = shadow_binding(body, &path, at).filter(|&b| body[b..].starts_with(b"let")) else { break };
-        let name = skip_ws(body, binding + 3);
-        let name = if body[name..].starts_with(b"mut ") { skip_ws(body, name + 3) } else { name };
-        let end = statement_end(body, name);
-        let Some(eq) = (name + path.len()..end).find(|&i| is_assignment(body, i)) else { break };
-        if body.get(name..name + path.len()) != Some(path.as_bytes()) || !is_assignment(body, eq) {
-            break;
-        }
-        let end = statement_end(body, eq + 1);
-        if end >= at {
-            break;
-        }
-        unchanged &= !words(body, path.as_bytes(), end + 1, at).into_iter().any(|write| {
+        let Some(binding) = shadow_binding(body, &path, at) else { break };
+        unchanged &= !words(body, path.as_bytes(), binding, at).into_iter().any(|write| {
             is_assignment(body, skip_ws(body, write + path.len()))
                 && !matches!(norm_words(&body[statement_start(body, 0, write)..write]).as_str(), "let" | "let mut")
                 && !body[..write].trim_ascii_end().ends_with(b".")
                 && !body[..write].trim_ascii_end().ends_with(b"::")
                 && shadow_binding(body, &path, write) == Some(binding)
         });
+        let identity = format!("@binding:{}:{path}", open + binding);
+        if !body[binding..].starts_with(b"let") {
+            path = identity;
+            break;
+        }
+        let name = skip_ws(body, binding + 3);
+        let name = if body[name..].starts_with(b"mut ") { skip_ws(body, name + 3) } else { name };
+        let end = statement_end(body, name);
+        let Some(eq) = (name + path.len()..end).find(|&i| is_assignment(body, i)) else {
+            path = identity;
+            break;
+        };
+        if body.get(name..name + path.len()) != Some(path.as_bytes()) || !is_assignment(body, eq) {
+            path = identity;
+            break;
+        }
+        let end = statement_end(body, eq + 1);
+        if end >= at {
+            path = identity;
+            break;
+        }
         path = path_text(&text[open + eq + 1..open + end]);
         at = binding;
     }
@@ -8258,6 +8276,83 @@ fn path_text(arg: &[u8]) -> String {
 /// Callees that run a closure passed to them before they return, or on a thread that the test
 /// starts. Lazy adapters such as `Iterator::map` are left out: they run nothing until consumed.
 const RUNS_CLOSURE: &[&[u8]] = &[b"scope", b"spawn", b"for_each", b"try_for_each", b"unwrap_or_else"];
+
+/// Recognize standard execution APIs from their path or a known receiver expression.
+/// Unknown receivers are left out because a same-named method may only store the callback.
+fn runs_callback_api(m: &[u8], open: usize, at: usize) -> bool {
+    let end = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
+    let callee = &m[at..end];
+    if !RUNS_CLOSURE.contains(&callee) {
+        return false;
+    }
+    let before = m[..at].trim_ascii_end();
+    if matches!(callee, b"spawn" | b"scope") {
+        if before.ends_with(b"::") {
+            let path_end = before.len() - 2;
+            let mut path_start = path_end;
+            let mut segment_end = path_end;
+            loop {
+                segment_end = m[..segment_end].trim_ascii_end().len();
+                let start = segment_end - m[..segment_end].iter().rev().take_while(|&&c| is_ident(c)).count();
+                // Whitespace separates tokens; only `::` connects path segments. These
+                // expression keywords can also precede an absolute path (`return ::std`).
+                if start == segment_end || NOT_PATH.contains(&&m[start..segment_end]) && !m[..start].ends_with(b"#") {
+                    break;
+                }
+                path_start = start;
+                let head = m[..start].trim_ascii_end();
+                if !head.ends_with(b"::") {
+                    break;
+                }
+                path_start = head.len() - 2;
+                segment_end = path_start;
+            }
+            let prefix = norm(&m[path_start..path_end]);
+            return matches!(prefix.as_str(), "std::thread" | "::std::thread") || (prefix == "thread" && std_thread_import(m));
+        }
+        if !before.ends_with(b".") {
+            return thread_import(m, std::str::from_utf8(callee).unwrap_or(""));
+        }
+        if callee != b"spawn" {
+            return false;
+        }
+        let dot = before.len() - 1;
+        let receiver_end = m[..dot].trim_ascii_end().len();
+        let receiver_start = receiver_end - m[..receiver_end].iter().rev().take_while(|&&c| is_ident(c)).count();
+        if m[..receiver_start].trim_ascii_end().ends_with(b".") {
+            return false;
+        }
+        let receiver = std::str::from_utf8(&m[receiver_start..receiver_end]).unwrap_or("");
+        let Some(binding) = shadow_binding(&m[open..], receiver, at - open).map(|b| b + open) else { return false };
+        if m[binding] != b'|' {
+            return false;
+        }
+        let head = m[..binding].trim_ascii_end();
+        // Capture mode does not change the identity of the enclosing scope call.
+        let head = head.strip_suffix(b"move").filter(|prefix| !prefix.last().copied().is_some_and(is_ident)).unwrap_or(head).trim_ascii_end();
+        let Some(paren) = head.len().checked_sub(1).filter(|&p| m[p] == b'(') else { return false };
+        let scope_end = m[..paren].trim_ascii_end().len();
+        let scope = scope_end - m[..scope_end].iter().rev().take_while(|&&c| is_ident(c)).count();
+        return &m[scope..scope_end] == b"scope" && runs_callback_api(m, open, scope);
+    }
+    if !before.ends_with(b".") {
+        return false;
+    }
+    let lead = m[statement_start(m, open, at)..before.len() - 1].trim_ascii_start();
+    let lead = lead.strip_prefix(b"return").filter(|rest| rest.first().is_some_and(u8::is_ascii_whitespace)).unwrap_or(lead);
+    let lead = norm(lead);
+    let receiver = ungroup(&lead[receiver_start(lead.as_bytes(), lead.len())..]);
+    match callee {
+        b"for_each" | b"try_for_each" => [".iter()", ".iter_mut()", ".into_iter()"].iter().any(|suffix| receiver.ends_with(suffix)),
+        b"unwrap_or_else" => {
+            receiver == "None"
+                || ["Some", "Ok", "Err"].iter().any(|name| {
+                    receiver.strip_prefix(name).is_some_and(|args| args.starts_with('(') && matching(args.as_bytes(), 0) == Some(args.len() - 1))
+                })
+        }
+        _ => false,
+    }
+}
 
 /// Where the closures around `at` and around each execution site run, or `None` when a closure
 /// around `at` does not run. [`closure_bodies`] supplies the reachable execution sites.
@@ -8302,9 +8397,8 @@ fn operation_orders(closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usi
     visit(closures, at, &mut Vec::new())
 }
 
-/// The bodies of the closures in `m[open..close]`, each with its reachable execution sites from
-/// [`runs_closure`]. The function repeatedly removes sites inside closures with no remaining
-/// execution sites. A closure with no remaining sites has `None`.
+/// Bodies of closures and async blocks in `m[open..close]`, with reachable call or polling sites.
+/// Repeatedly remove sites inside bodies with no remaining execution sites; those have `None`.
 fn closure_bodies(m: &[u8], open: usize, close: usize) -> Vec<(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)> {
     reachable_closures(m, open, close, false)
 }
@@ -8312,6 +8406,24 @@ fn closure_bodies(m: &[u8], open: usize, close: usize) -> Vec<(std::ops::RangeIn
 /// Execution ordering uses one offset per invocation; change gates retain every call and poll marker.
 fn reachable_closures(m: &[u8], open: usize, close: usize, execution: bool) -> Vec<(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)> {
     let mut closures = written_closures(m, open, close, execution);
+    // Async blocks are execution boundaries for direct operations and invocation sites alike.
+    for body in (open..close).filter(|&at| m[at] == b'{') {
+        let Some((kw, _)) = async_block_keyword(m, open, body) else { continue };
+        let Some(end) = matching(m, body) else { continue };
+        let polls = stamp_future_polls(m, open, close, kw, end + 1, 0);
+        let sites: Vec<_> = polls.into_iter().flat_map(|poll| if execution { vec![poll.at.max(end + 1)] } else { poll.gates }).collect();
+        closures.push((body..=end, (!sites.is_empty()).then_some(sites)));
+    }
+    if !execution {
+        // Change markers are evidence, not extra invocations. A declaration marker must
+        // not keep a body reachable after its actual polling site has been excluded.
+        let executed = reachable_closures(m, open, close, true);
+        for (body, runs) in &mut closures {
+            if executed.iter().any(|(other, sites)| other == body && sites.is_none()) {
+                *runs = None;
+            }
+        }
+    }
     loop {
         let next: Vec<_> = closures
             .iter()
@@ -8327,6 +8439,37 @@ fn reachable_closures(m: &[u8], open: usize, close: usize, execution: bool) -> V
         }
         closures = next;
     }
+}
+
+/// Follow directly polled futures and simple local transfers without treating an unknown
+/// consumer as a poll. Each transfer retains its binding and use as changed-line evidence.
+fn stamp_future_polls(m: &[u8], open: usize, close: usize, start: usize, end: usize, depth: usize) -> Vec<CallbackUse> {
+    let direct = polled_expression(m, open, start, end);
+    if !direct.is_empty() || depth >= 32 {
+        return direct;
+    }
+    let Some((bound, eq, until)) = words(m, b"let", open, start).into_iter().rev().find_map(|bound| {
+        let eq = let_pattern_end(m, bound + 3);
+        let until = statement_end(m, bound).min(close);
+        (eq < start && end <= until && ungrouped(&m[eq + 1..until]) == ungrouped(&m[start..end])).then_some((bound, eq, until))
+    }) else {
+        return vec![];
+    };
+    let pattern = norm_words(&m[bound + 3..annotation_start(m, bound + 3, eq)]);
+    let name = pattern.strip_prefix("mut ").unwrap_or(&pattern);
+    if name.is_empty() || !name.bytes().all(is_ident) {
+        return vec![];
+    }
+    closure_mentions(m, name, bound, until + 1, close)
+        .into_iter()
+        .flat_map(|at| {
+            let mut polls = stamp_future_polls(m, bound, close, at, at + name.len(), depth + 1);
+            for poll in &mut polls {
+                poll.gates.extend([bound, start, at]);
+            }
+            polls
+        })
+        .collect()
 }
 
 /// The bodies of written closures and the candidate execution sites from [`runs_closure`].
@@ -8354,7 +8497,7 @@ fn written_closures(m: &[u8], open: usize, close: usize, execution: bool) -> Vec
 /// Where the function `m[open..close]` runs the closure whose head (the text before its
 /// parameters, without `move` or `async`) ends at `head_end` and whose body ends at `end`: the
 /// immediate call, the callee in [`RUNS_CLOSURE`] it is passed to or the calls of the `let`
-/// binding that names it. Async calls also include the direct polling site.
+/// binding that names it. Async calls also include the reachable polling sites.
 fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize, asynchronous: bool, execution: bool) -> Option<Vec<usize>> {
     let head = m[open..head_end].trim_ascii_end();
     if head.ends_with(b"(") {
@@ -8372,7 +8515,7 @@ fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize
             let call_end = matching(m, call)? + 1;
             return closure_invocation_sites(m, open, call, paren, call_end, asynchronous, execution);
         }
-        return (!asynchronous && RUNS_CLOSURE.contains(&callee)).then(|| vec![open + before.len() - callee_len]);
+        return (!asynchronous && runs_callback_api(m, open, open + before.len() - callee_len)).then(|| vec![open + before.len() - callee_len]);
     }
     if head.ends_with(b"=") && is_assignment(m, open + head.len() - 1) {
         let at = open + head.len() - 1;
@@ -8400,26 +8543,46 @@ fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize
             .flatten()
             .collect();
         // `scope.spawn(put)`: the binding passed alone to a callee that runs it.
-        calls.extend(mentions.into_iter().filter_map(|at| {
-            let paren = m[..at].trim_ascii_end().len().checked_sub(1).filter(|&p| m[p] == b'(')?;
-            let before = m[..paren].trim_ascii_end();
-            let callee_len = before.iter().rev().take_while(|&&c| is_ident(c)).count();
-            let alone = matching(m, paren) == Some(skip_ws(m, at + name.len()));
-            (!asynchronous && alone && RUNS_CLOSURE.contains(&&before[before.len() - callee_len..])).then_some(before.len() - callee_len)
-        }));
+        calls.extend(
+            mentions
+                .into_iter()
+                .filter_map(|at| {
+                    let paren = m[..at].trim_ascii_end().len().checked_sub(1).filter(|&p| m[p] == b'(')?;
+                    let before = m[..paren].trim_ascii_end();
+                    let callee_len = before.iter().rev().take_while(|&&c| is_ident(c)).count();
+                    let next = skip_ws(m, at + name.len());
+                    let next = if m.get(next) == Some(&b',') { skip_ws(m, next + 1) } else { next };
+                    let alone = matching(m, paren) == Some(next);
+                    let callee = before.len() - callee_len;
+                    (!asynchronous && alone && runs_callback_api(m, open, callee)).then(|| if execution { vec![callee] } else { vec![callee, at] })
+                })
+                .flatten(),
+        );
         return (!calls.is_empty()).then_some(calls);
     }
     None
 }
 
-/// The call site and, for an async call, its direct polling site. An unpolled async call has no
+/// The call site and, for an async call, its polling sites. An unpolled async call has no
 /// execution sites.
 fn closure_invocation_sites(m: &[u8], from: usize, at: usize, start: usize, end: usize, asynchronous: bool, execution: bool) -> Option<Vec<usize>> {
     if asynchronous {
-        let poll = polled_expression(m, from, start, end).first()?.at;
-        Some(if execution { vec![poll] } else { vec![at, poll] })
+        let polls = stamp_future_polls(m, from, block_close(m, start), start, end, 0);
+        let sites: Vec<_> = polls
+            .into_iter()
+            .flat_map(|poll| {
+                if execution {
+                    vec![poll.at.max(end - 1)]
+                } else {
+                    let mut gates = poll.gates;
+                    gates.push(at);
+                    gates
+                }
+            })
+            .collect();
+        (!sites.is_empty()).then_some(sites)
     } else {
-        Some(vec![at])
+        Some(if execution { vec![end - 1] } else { vec![at] })
     }
 }
 
@@ -8480,7 +8643,25 @@ fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<TimeSet
                 return Some((None, at, at));
             }
             let bound = shadow_binding(&m[open..], receiver, at - open).map(|b| b + open);
-            let (path, opened_at) = bound.map_or((None, at), |b| (opened_path(m, text, open, b, statement_end(m, b)), b));
+            let (path, opened_at) = bound.map_or((None, at), |b| {
+                let writes: Vec<_> = words(m, receiver.as_bytes(), statement_end(m, b) + 1, at)
+                    .into_iter()
+                    .filter(|&write| {
+                        run_sites(&closures, write).is_some()
+                            && is_assignment(m, skip_ws(m, write + receiver.len()))
+                            && !matches!(norm_words(&m[statement_start(m, open, write)..write]).as_str(), "let" | "let mut")
+                            && !m[..write].trim_ascii_end().ends_with(b".")
+                            && shadow_binding(&m[open..], receiver, write - open) == Some(b - open)
+                    })
+                    .collect();
+                let Some(&write) = writes.last() else {
+                    return (opened_path(m, text, open, b, statement_end(m, b)), b);
+                };
+                let eq = skip_ws(m, write + receiver.len());
+                let path = assignment_reaches(m, write, at, &[]).then(|| opened_path(m, text, open, eq + 1, statement_end(m, write))).flatten();
+                // A changed handle with uncertain provenance must not activate the unknown-file fallback.
+                (Some(path.unwrap_or_else(|| format!("@handle:{write}"))), write)
+            });
             Some((path, at, opened_at))
         })
         .flat_map(|(path, at, opened_at)| {
@@ -18782,6 +18963,224 @@ mod tests {
     }
 
     #[test]
+    fn stamp_race_round5_move_scope_writes() {
+        for scope in ["std::thread::scope", "::std::thread::scope", "use std::thread; thread::scope", "use std::thread::scope; scope"] {
+            for spawn in
+                ["s.spawn(|| { fs::write(p, b); });", "s.spawn(move || { fs::write(p, b); });", "let put = || { fs::write(p, b); }; s.spawn(put);"]
+            {
+                let body = format!("{scope}(move |s| {{ {spawn} }});");
+                assert_eq!(stamp_review(&body), [(3, "stamp-race")], "{body}");
+                assert_eq!(stamp_review(&format!("{body} set_modified(p, later);")), []);
+            }
+        }
+        for body in [
+            "other::scope(move |s| { s.spawn(|| { fs::write(p, b); }); });",
+            "std::thread::scope(move |s| { let s = jobs; s.spawn(|| { fs::write(p, b); }); });",
+            "std::thread::scope(move |s| { jobs.s.spawn(|| { fs::write(p, b); }); });",
+            "std::thread::scope(move |s| { s.spawn(async || { fs::write(p, b); }); });",
+            "let unused = || { std::thread::scope(move |s| { s.spawn(|| { fs::write(p, b); }); }); };",
+        ] {
+            assert_eq!(stamp_review(body), [], "{body}");
+        }
+        let helper = "fn rewrite() { fs::write(p, b); }\n#[test]\nfn t() {\nstd::thread::scope(move |s| {\ns.spawn(|| { rewrite(); });\n});\napp.saves.held_from_thread = true;\n}";
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", helper, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+        assert_eq!(hits.len(), 1);
+        assert!(touches(&hits[0], Some(&[5].into_iter().collect())), "the scoped spawn activates the helper rewrite");
+    }
+
+    #[test]
+    fn stamp_race_round5_move_scope_setters() {
+        for spawn in [
+            "s.spawn(|| { set_modified(p, later); });",
+            "s.spawn(move || { set_modified(p, later); });",
+            "let stamp = || { set_modified(p, later); }; s.spawn(stamp);",
+        ] {
+            let body = format!("fs::write(p, b); std::thread::scope(move |s| {{ {spawn} }});");
+            assert_eq!(stamp_review(&body), [], "{body}");
+            assert_eq!(stamp_review(&body.replace("set_modified(p, later)", "set_modified(q, later)")), [(3, "stamp-race")]);
+        }
+    }
+
+    #[test]
+    fn stamp_race_round4_thread_path_boundaries() {
+        for path in ["std::thread", "::std::thread", "std :: thread", ":: std :: thread"] {
+            for prefix in ["return ", "break ", "match ", "if ", "while ", "in ", ""] {
+                for call in ["scope(|_| { fs::write(p, b); })", "spawn(|| { fs::write(p, b); })"] {
+                    let body = format!("{prefix}{path}::{call};");
+                    assert_eq!(stamp_review(&body), [(3, "stamp-race")], "{body}");
+                    assert_eq!(stamp_review(&body.replace("fs::write(p, b);", "fs::write(p, b); set_modified(p, later);")), []);
+                }
+            }
+        }
+        assert_eq!(stamp_review("use std::thread; return thread::scope(|s| { s.spawn(|| { fs::write(p, b); }); });"), [(3, "stamp-race")]);
+        assert_eq!(stamp_review("let put = || { fs::write(p, b); }; return std::thread::spawn(put);"), [(3, "stamp-race")]);
+        assert_eq!(stamp_review("fs::write(p, b); return std::thread::scope(|_| { set_modified(p, later); });"), []);
+        for path in ["other::std::thread", "other :: std :: thread", "mystd::thread", "thread", "r#return::std::thread"] {
+            assert_eq!(stamp_review(&format!("return {path}::scope(|_| {{ fs::write(p, b); }});")), [], "{path}");
+        }
+        let helper = "fn rewrite() { fs::write(p, b); }\n#[test]\nfn t() {\napp.saves.held_from_thread = true;\nreturn std::thread::scope(|_| { rewrite(); });\n}";
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", helper, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+        assert_eq!(hits.len(), 1);
+        assert!(touches(&hits[0], Some(&[5].into_iter().collect())), "the returned scope activates the helper rewrite");
+    }
+
+    #[test]
+    fn stamp_race_round3_bound_future() {
+        for poll in ["block_on(future);", "future.await;", "let alias = future; block_on(alias);"] {
+            let body = format!("let future = async {{ fs::write(p, b); }};\n{poll}");
+            assert_eq!(stamp_review(&body), [(3, "stamp-race")], "{poll}");
+            assert_eq!(stamp_review(&format!("{body} set_modified(p, later);")), []);
+            assert_eq!(stamp_review(&format!("let future = async {{ fs::write(p, b); }}; let unused = || {{ {poll} }};")), []);
+        }
+        assert_eq!(stamp_review("let future = async { fs::write(p, b); }; let future = other(); block_on(future);"), []);
+        assert_eq!(stamp_review("let future = async { fs::write(p, b); }; drop(future);"), []);
+        assert_eq!(stamp_review("let mut future = async { fs::write(p, b); }; future = other(); block_on(future);"), []);
+        let gates = "fn rewrite() { fs::write(p, b); }\n#[test]\nfn t() {\nlet future = async { rewrite(); };\nblock_on(future);\napp.saves.held_from_thread = true;\n}";
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", gates, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+        assert_eq!(hits.len(), 1);
+        assert!(touches(&hits[0], Some(&[5].into_iter().collect())), "the polling site activates a helper rewrite");
+
+        let helper = "fn rewrite() { fs::write(p, b); }\n#[test]\nfn t() { let future = async { rewrite(); }; let unused = || { block_on(future); }; app.saves.held_from_thread = true; }";
+        assert_eq!(only("stamp-race", helper), []);
+        assert_eq!(only("stamp-race", &helper.replace("let unused = || { block_on(future); };", "block_on(future);")), [(1, "stamp-race")]);
+        assert_eq!(stamp_review("let put = async || { fs::write(p, b); }; let future = put(); block_on(future);"), [(3, "stamp-race")]);
+        assert_eq!(stamp_review("fs::write(p, b); let future = async { set_modified(p, later); }; block_on(future);"), []);
+        assert_eq!(stamp_review("fs::write(p, b); let future = async { set_modified(p, later); };"), [(3, "stamp-race")]);
+    }
+
+    #[test]
+    fn stamp_race_round3_unreachable_handle_assignment() {
+        for assignment in [
+            "let unused = || { f = File::options().open(q).unwrap(); };",
+            "let unused = async { f = File::options().open(q).unwrap(); };",
+            "let change = || { f = File::options().open(q).unwrap(); }; let unused = || { change(); };",
+        ] {
+            let body = format!("fs::write(p, b);\nlet mut f = File::options().open(p).unwrap();\n{assignment}\nf.set_modified(later);");
+            assert_eq!(stamp_review(&body), [], "{assignment}");
+            assert_eq!(stamp_review(&body.replace("open(p)", "open(q)")), [(3, "stamp-race")]);
+        }
+        assert_eq!(
+            stamp_review(
+                "fs::write(p, b); let mut f = File::options().open(p).unwrap(); let change = || { f = File::options().open(q).unwrap(); }; change(); f.set_modified(later);"
+            ),
+            [(3, "stamp-race")]
+        );
+    }
+
+    #[test]
+    fn stamp_race_round3_constructor_receiver() {
+        for receiver in ["None", "Err(error)", "(None)"] {
+            for prefix in ["let value = ", "value = ", "return ", ""] {
+                let body = format!("{prefix}{receiver}.unwrap_or_else(|| {{ fs::write(p, b); fallback() }});");
+                assert_eq!(stamp_review(&body), [(3, "stamp-race")], "{body}");
+                let setter = format!("fs::write(p, b); {prefix}{receiver}.unwrap_or_else(|| {{ set_modified(p, later); fallback() }});");
+                assert_eq!(stamp_review(&setter), [], "{setter}");
+            }
+        }
+        assert_eq!(stamp_review("let value = NoneOther.unwrap_or_else(|| { fs::write(p, b); });"), []);
+        assert_eq!(stamp_review("let value = make().unwrap_or_else(|| { fs::write(p, b); });"), []);
+        assert_eq!(stamp_review("let put = || { fs::write(p, b); }; let value = None.unwrap_or_else(put);"), [(3, "stamp-race")]);
+    }
+
+    #[test]
+    fn stamp_race_round2_reused_path() {
+        let body = "fs::write(p, b);\nlet old = File::options().open(p).unwrap();\nfs::rename(p, a);\nfs::write(p, b);\nold.set_modified(later);\nfs::rename(p, z);";
+        assert_eq!(stamp_review(body), [(6, "stamp-race"), (8, "stamp-race")]);
+        assert_eq!(
+            stamp_review(&body.replace("old.set_modified", "let fresh = File::options().open(p).unwrap(); fresh.set_modified")),
+            [(3, "stamp-race"), (5, "stamp-race")]
+        );
+        assert_eq!(stamp_review("fs::write(p, b); let f = File::options().open(p).unwrap(); fs::write(p, b); f.set_modified(later);"), []);
+        assert_eq!(
+            stamp_review("let old = File::options().open(p).unwrap();\nfs::rename(q, p);\nfs::write(p, b);\nold.set_modified(later);"),
+            [(4, "stamp-race"), (5, "stamp-race")]
+        );
+    }
+
+    #[test]
+    fn stamp_race_round2_parameter_identity() {
+        let body = "let put = |p| { fs::write(p, b); };\nlet stamp = |p| { set_modified(p, later); };\nput(\"a\"); stamp(\"b\");";
+        assert_eq!(stamp_review(body), [(3, "stamp-race")]);
+        assert_eq!(
+            stamp_review("let p = make_path(); let put = || { fs::write(p, b); }; let stamp = || { set_modified(p, later); }; put(); stamp();"),
+            []
+        );
+        assert_eq!(stamp_review(&body.replace("stamp(\"b\");", "")), [(3, "stamp-race")]);
+        assert_eq!(stamp_review("let (p, _) = paths; fs::write(p, b); set_modified(p, later);"), []);
+        assert_eq!(stamp_review("let put = |mut p| { fs::write(p, b); p = q; set_modified(p, later); }; put(path);"), [(3, "stamp-race")]);
+        assert_eq!(stamp_review("let (p, _) = paths; fs::write(p, b); { let (p, _) = backups; set_modified(p, later); }"), [(3, "stamp-race")]);
+    }
+
+    #[test]
+    fn stamp_race_round2_async_blocks() {
+        let body = "let put = || { fs::write(p, b); };\nlet _future = async { put(); };";
+        assert_eq!(stamp_review(body), []);
+        assert_eq!(stamp_review(&body.replace("async { put(); }", "async { put(); }.await")), [(3, "stamp-race")]);
+        assert_eq!(stamp_review(&body.replace("async { put(); }", "async { let _nested = async { put(); }; }.await")), []);
+        assert_eq!(stamp_review("let _future = async { fs::write(p, b); };"), []);
+    }
+
+    #[test]
+    fn stamp_race_round2_execution_identity() {
+        for name in ["spawn", "scope", "for_each", "try_for_each", "unwrap_or_else"] {
+            assert_eq!(stamp_review(&format!("jobs.{name}(|| {{ fs::write(p, b); }});")), []);
+            assert_eq!(stamp_review(&format!("let put = || {{ fs::write(p, b); }}; jobs.{name}(put);")), []);
+        }
+        assert_eq!(stamp_review("std::thread::spawn(|| { fs::write(p, b); });"), [(3, "stamp-race")]);
+        assert_eq!(stamp_review("other::spawn(|| { fs::write(p, b); });"), []);
+        assert_eq!(stamp_review("use std::thread; thread::spawn(|| { fs::write(p, b); });"), [(3, "stamp-race")]);
+        assert_eq!(stamp_review("use std::thread::spawn; spawn(|| { fs::write(p, b); });"), [(3, "stamp-race")]);
+        assert_eq!(stamp_review("thread::spawn(|| { fs::write(p, b); });"), []);
+        assert_eq!(stamp_review("None.unwrap_or_else(|| { fs::write(p, b); });"), [(3, "stamp-race")]);
+        assert_eq!(stamp_review("paths.iter().try_for_each(|p| { fs::write(p, b); });"), [(3, "stamp-race")]);
+        assert_eq!(stamp_review("std::thread::scope(|s| { let s = jobs; s.spawn(|| { fs::write(p, b); }); });"), []);
+        assert_eq!(stamp_review("std::thread::scope(|s| { jobs.s.spawn(|| { fs::write(p, b); }); });"), []);
+    }
+
+    #[test]
+    fn stamp_race_round2_callback_comma() {
+        let body = "let put = || { fs::write(p, b); };\nstd::thread::spawn(put,);";
+        assert_eq!(stamp_review(body), [(3, "stamp-race")]);
+        assert_eq!(stamp_review(&body.replace("put,", "put")), [(3, "stamp-race")]);
+        assert_eq!(stamp_review(&body.replace("put,", "put, other")), []);
+    }
+
+    #[test]
+    fn stamp_race_round2_callback_gate() {
+        let src = "fn rewrite() { fs::write(p, b); }\n#[test]\nfn t() {\nlet put = || { rewrite(); };\npaths.iter().for_each(\nput\n);\napp.saves.held_from_thread = true;\n}";
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::StampRace).collect();
+        assert_eq!(hits.len(), 1);
+        assert!(touches(&hits[0], Some(&[6].into_iter().collect())));
+        assert!(touches(&hits[0], Some(&[5].into_iter().collect())));
+        assert!(!touches(&hits[0], Some(&[7].into_iter().collect())));
+    }
+
+    #[test]
+    fn stamp_race_round2_argument_order() {
+        let body = "let put = |_| { fs::write(p, b); };\nlet stamp = || { set_modified(p, later); };\nput(stamp());";
+        assert_eq!(stamp_review(body), [(3, "stamp-race")]);
+        assert_eq!(stamp_review(&body.replace("put(stamp());", "put(()); stamp();")), []);
+        assert_eq!(stamp_review(&body.replace("put(stamp());", "put(());")), [(3, "stamp-race")]);
+        let asynchronous = body.replace("let put = |_|", "let put = async |_| ");
+        assert_eq!(stamp_review(&asynchronous.replace("put(stamp());", "block_on(put(stamp()));")), [(3, "stamp-race")]);
+        assert_eq!(stamp_review(&asynchronous.replace("put(stamp());", "block_on(put(())); stamp();")), []);
+        assert_eq!(stamp_review(&asynchronous.replace("put(stamp());", "put(stamp()).await;")), [(3, "stamp-race")]);
+    }
+
+    #[test]
+    fn stamp_race_round2_handle_assignment() {
+        let body = "fs::write(p, b);\nlet mut f = File::options().open(p).unwrap();\nf = File::options().open(q).unwrap();\nf.set_modified(later);";
+        assert_eq!(stamp_review(body), [(3, "stamp-race")]);
+        assert_eq!(stamp_review(&body.replace("open(q)", "open(p)")), []);
+        assert_eq!(
+            stamp_review(&body.replace("f = File::options().open(q).unwrap();", "if cond { f = File::options().open(q).unwrap(); }")),
+            [(3, "stamp-race")]
+        );
+        assert_eq!(stamp_review(&body.replace("f = File::options().open(q).unwrap();", "f = unknown();")), [(3, "stamp-race")]);
+        assert_eq!(stamp_review(&body.replace("f = File::options().open(q).unwrap();", "")), []);
+    }
+
+    #[test]
     fn stamp_race_review_signature_gate() {
         let source = PUT_BACK_UNSET.replace("fn put_back(path: &str, bytes: &[u8]) {", "fn put_back(\npath: &str,\nbytes: &[u8],\n) {");
         let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &source, &ctx()).into_iter().filter(|h| h.rule == Rule::StampRace).collect();
@@ -18985,13 +19384,13 @@ set_modified(r#"a"b"#, later);"##;
     #[test]
     fn stamp_race_review_async_spawn() {
         for body in [
-            "thread::scope(|s| { s.spawn(async || { fs::write(p, b).unwrap(); }); });",
-            "let put = async || { fs::write(p, b).unwrap(); };\nthread::scope(|s| { s.spawn(put); });",
+            "std::thread::scope(|s| { s.spawn(async || { fs::write(p, b).unwrap(); }); });",
+            "let put = async || { fs::write(p, b).unwrap(); };\nstd::thread::scope(|s| { s.spawn(put); });",
         ] {
             assert_eq!(stamp_review(body), []);
             assert_eq!(stamp_review(&body.replace("async ", "")), [(3, "stamp-race")]);
         }
-        let body = "fs::write(p, b).unwrap();\nthread::scope(|s| { s.spawn(async || { set_modified(p, later); }); });";
+        let body = "fs::write(p, b).unwrap();\nstd::thread::scope(|s| { s.spawn(async || { set_modified(p, later); }); });";
         assert_eq!(stamp_review(body), [(3, "stamp-race")]);
         assert_eq!(stamp_review(&body.replace("async ", "")), []);
     }
