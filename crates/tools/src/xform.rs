@@ -26,8 +26,8 @@ pub use gradient::GradientTool;
 pub(crate) use measure::end_point as measure_end_point;
 pub use measure::{MeasureTool, measure};
 pub use transform::{TransformKind, TransformTool};
-pub(crate) use wand::lasso_select;
-pub use wand::{LassoTool, MagicWandTool};
+pub use wand::{LINKED_PAGE, LassoTool, MagicWandTool};
+pub(crate) use wand::{is_linked_page, lasso_select};
 
 /// Create a transform/utility tool by id (None = not one of ours).
 pub fn create(id: &str) -> Option<Box<dyn Tool>> {

@@ -1956,14 +1956,18 @@ fn a_fixed_eraser_drag_keeps_its_cut_shape_with_fewer_anchors() {
     };
     let open_cut = |s: &Session| -> Vec<PathData> { paths(s).into_iter().map(|(_, p)| p).filter(|p| !p.is_closed()).collect() };
     assert_eq!(open_cut(&sampled).len(), 2, "the sampled eraser splits the line in two");
-    assert_eq!(open_cut(&fitted), open_cut(&sampled), "the fitted region does not change the open outline cuts");
+    let cut_ends = |s: &Session| -> Vec<Point> { open_cut(s).iter().flat_map(|p| p.anchors().map(|(_, _, a)| a.p).collect::<Vec<_>>()).collect() };
+    let (from_samples, from_fit) = (cut_ends(&sampled), cut_ends(&fitted));
+    assert_eq!(from_samples.len(), from_fit.len(), "the fitted region splits the line in two as well");
+    assert!(from_samples.iter().zip(&from_fit).all(|(a, b)| a.distance(*b) < 1.0), "within a pixel: {from_samples:?} {from_fit:?}");
     let sampled = cut(&sampled);
     let result = cut(&fitted);
     assert!(sampled.anchor_count() > 100, "the original journal command keeps the sampled cutter");
     assert!(result.anchor_count() < sampled.anchor_count() / 4, "the fixed-tip gesture fits the curve");
     assert_eq!(result.bounds(), sampled.bounds(), "the source's outer edges keep their positions");
     let changed = boolean(&sampled, FillRule::NonZero, &result, FillRule::NonZero, BoolOp::Xor);
-    assert!(area(&changed) < 12.0, "the cut changed {} square points", area(&changed));
+    // The cut's two edges are over 110 pt long each.
+    assert!(area(&changed) < 110.0 * 2.0 / 4.0, "the cut's edges moved by a quarter of a pixel or more: {} square points", area(&changed));
     fitted.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(paths(&fitted), vec![(source, original), (source_line, original_line)], "undo restores the drawing");
 }
@@ -2018,7 +2022,7 @@ fn eraser_fidelity_fits_zero_variation_modes_as_fixed() {
 }
 
 #[test]
-fn eraser_fidelity_keeps_corners_loops_and_pressure_tips_sampled() {
+fn eraser_fidelity_fits_loops_and_keeps_corners_and_pressure_tips_sampled() {
     let corner = (0..90).map(|i| json!([140, 25 + i])).chain((0..90).map(|i| json!([140 + i, 115]))).collect::<Vec<_>>();
     let pressure = (0..90)
         .map(|i| {
@@ -2041,12 +2045,18 @@ fn eraser_fidelity_keeps_corners_loops_and_pressure_tips_sampled() {
         };
         let mut request = json!({"points": points, "size": 16, "sizeMode": mode, "sizeVariation": variation});
         let sampled = cut(&request);
-        if keeps_island {
-            assert_eq!(sampled.len(), 2, "the nearly closed sweep leaves an island");
-            assert!(sampled.iter().any(|(_, p)| p.subpaths.len() == 2), "the outer piece keeps its hole");
-        }
         request["fidelity"] = json!(0.03125);
-        assert_eq!(cut(&request), sampled, "{mode}: fidelity leaves the sampled cut unchanged");
+        let fitted = cut(&request);
+        if !keeps_island {
+            assert_eq!(fitted, sampled, "{mode}: fidelity leaves the sampled cut unchanged");
+            continue;
+        }
+        let anchors = |pieces: &[(NodeId, PathData)]| pieces.iter().map(|(_, p)| p.anchor_count()).sum::<usize>();
+        assert!(anchors(&fitted) < anchors(&sampled) / 4, "a drag that loops back is fitted too");
+        for pieces in [&sampled, &fitted] {
+            assert_eq!(pieces.len(), 2, "the nearly closed sweep leaves an island");
+            assert!(pieces.iter().any(|(_, p)| p.subpaths.len() == 2), "the outer piece keeps its hole");
+        }
     }
 }
 
@@ -2102,11 +2112,201 @@ fn eraser_refuses_out_of_range_fidelity_before_cutting() {
     let mut s = session();
     let id = rect(&mut s, 45.0, 55.0, 195.0, 165.0);
     let original = path(&s, id);
-    for fidelity in [json!(0), json!(-0.01), json!(0.1), json!("bad")] {
+    for fidelity in [json!(0), json!(-0.01), json!(4000), json!("bad")] {
         let error = s.execute("path.eraseRegion", &json!({"points": [[140, 35], [140, 245]], "fidelity": fidelity})).unwrap_err();
         assert!(error.to_string().contains("fidelity"), "{error}");
         assert_eq!(paths(&s), vec![(id, original.clone())], "a refused fidelity leaves the source untouched");
     }
+}
+
+/// How far `p` is from the drag through `points`.
+fn from_drag(points: &[(f64, f64)], p: Point) -> f64 {
+    let to_step = |w: &[(f64, f64)]| {
+        let (a, b) = (Point::from(w[0]), Point::from(w[1]));
+        let t = ((p - a).dot(b - a) / (b - a).hypot2()).clamp(0.0, 1.0);
+        p.distance(a.lerp(b, t))
+    };
+    points.windows(2).map(to_step).fold(f64::INFINITY, f64::min)
+}
+
+/// A pointer reports whole pixels, so a drag by hand zigzags about the line drawn. Its cut through filled and stroked
+/// art is smooth all the same, within about a pixel of the drag, and the cut strokes end on the edge of the cut fills.
+#[test]
+fn an_eraser_drag_in_whole_pixels_leaves_a_smooth_cut() {
+    const ZOOM: f64 = 3.5;
+    // Steps of 1 to 5 pixels along a slightly bent line.
+    let mut points: Vec<(f64, f64)> = vec![];
+    let mut x = 0.0_f64;
+    while x < 360.0 {
+        let y = 90.0 * x / 360.0 + 7.0 * (x / 40.0).sin();
+        points.push((415.0 + x.round() / ZOOM, 160.0 + y.round() / ZOOM));
+        x += 3.0 + 2.0 * (x / 11.0).sin();
+    }
+    let grid = || {
+        let mut s = session();
+        s.execute("shape.polarGrid", &json!({"x": 440, "y": 140, "width": 60, "height": 60, "concentric": 2, "radial": 10, "fill": true})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        s
+    };
+    let (mut sampled, mut by_hand) = (grid(), grid());
+    let drawing = paths(&by_hand);
+    sampled.execute("path.eraseRegion", &json!({"points": points, "size": 10})).unwrap();
+    let v = ViewInfo { zoom: ZOOM, ..view() };
+    by_hand.select_tool("eraser", v).unwrap();
+    for (i, &(x, y)) in points.iter().enumerate() {
+        by_hand.pointer(&PointerEvent::new(if i == 0 { PointerKind::Down } else { PointerKind::Drag }, x, y), v).unwrap();
+    }
+    let &(x, y) = points.last().unwrap();
+    by_hand.pointer(&PointerEvent::new(PointerKind::Up, x, y), v).unwrap();
+
+    let anchors = |s: &Session| paths(s).iter().map(|(_, p)| p.anchor_count()).sum::<usize>();
+    assert_eq!(paths(&by_hand).len(), paths(&sampled).len(), "both cuts leave the same pieces");
+    assert!(anchors(&by_hand) < anchors(&sampled) / 3, "{} anchors, {} from the samples", anchors(&by_hand), anchors(&sampled));
+    let pieces = paths(&by_hand);
+    let nearest = pieces.iter().flat_map(|(_, p)| p.anchors()).map(|(_, _, a)| from_drag(&points, a.p)).fold(f64::INFINITY, f64::min);
+    assert!((nearest - 5.0).abs() < 1.5 / ZOOM, "the 10 pt tip's edge is {nearest} pt from the drag");
+    // Each stroke that was cut ends where the disc's edge runs.
+    let rim: Vec<_> = pieces.iter().filter(|(_, p)| p.is_closed()).map(|(_, p)| p.clone()).collect();
+    let mut ends = 0;
+    for (_, p) in pieces.iter().filter(|(_, p)| !p.is_closed()) {
+        for end in [p.subpaths[0].anchors.first().unwrap().p, p.subpaths[0].anchors.last().unwrap().p] {
+            if (from_drag(&points, end) - 5.0).abs() < 1.5 / ZOOM {
+                let gap = rim.iter().filter_map(|r| r.nearest(end)).map(|n| n.3.distance(end)).fold(f64::INFINITY, f64::min);
+                assert!(gap < 0.05, "a stroke ends {gap} pt from the cut edge, at {end:?}");
+                ends += 1;
+            }
+        }
+    }
+    assert!(ends > 2, "the drag cuts the grid's dividers");
+    by_hand.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(paths(&by_hand), drawing, "one undo step restores the drawing");
+}
+
+/// The smooth cut keeps to the drag where a quick step meets short ones round a bend, where a curve through the points
+/// would bow out past it.
+#[test]
+fn a_smooth_eraser_cut_does_not_bow_out_at_an_uneven_bend() {
+    // Steps of 1.5 pt that zigzag by a pixel, one of 60 pt, then steps of 3 pt at a right angle to it.
+    let level = (0..60).map(|i| (60.0 + 1.5 * f64::from(i), 100.0 + f64::from(i % 2)));
+    let down = (0..30).map(|i| (210.0, 100.0 + 3.0 * f64::from(i)));
+    let points: Vec<(f64, f64)> = level.chain(down).collect();
+    let cut = |fidelity: serde_json::Value| {
+        let mut s = session();
+        rect(&mut s, 20.0, 40.0, 300.0, 250.0);
+        s.execute("path.eraseRegion", &json!({"points": points, "size": 10, "fidelity": fidelity})).unwrap();
+        paths(&s).remove(0).1
+    };
+    let (sampled, fitted) = (cut(serde_json::Value::Null), cut(json!(1)));
+    assert!(fitted.anchor_count() < sampled.anchor_count() / 2, "the cut is fitted: {} anchors", fitted.anchor_count());
+    let hole = fitted.subpaths.iter().min_by(|a, b| a.area().abs().total_cmp(&b.area().abs())).unwrap();
+    let edge = (0..hole.segment_count()).flat_map(|i| (0..8).map(move |k| kurbo::ParamCurve::eval(&hole.segment(i), f64::from(k) / 8.0)));
+    let off = edge.map(|p| (from_drag(&points, p) - 5.0).abs()).fold(0.0, f64::max);
+    assert!(off < 1.1, "the cut's edge is {off} pt from the 10 pt tip's");
+}
+
+#[test]
+fn a_smooth_eraser_cut_keeps_the_holes_of_the_sampled_one() {
+    let level = (0..=80).map(|i| (60.0 + 2.0 * f64::from(i), 100.0));
+    let turn = (1..=16).map(|i| {
+        let angle = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(i) / 16.0;
+        (220.0 + 4.8 * angle.cos(), 104.8 + 4.8 * angle.sin())
+    });
+    let back = (1..=80).map(|i| {
+        let x = 220.0 - 2.0 * f64::from(i);
+        (x, if (110.0..=160.0).contains(&x) { 110.3 } else { 109.6 })
+    });
+    let points: Vec<_> = level.chain(turn).chain(back).collect();
+    let cut = |request: &serde_json::Value| {
+        let mut s = session();
+        rect(&mut s, 20.0, 40.0, 260.0, 200.0);
+        line(&mut s, 135.0, 80.0, 135.0, 135.0);
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("path.eraseRegion", request).unwrap();
+        paths(&s)
+    };
+    let mut request = json!({"points": points, "size": 10});
+    let sampled = cut(&request);
+    let closed: Vec<_> = sampled.iter().filter(|(_, p)| p.is_closed()).collect();
+    assert!(closed.iter().map(|(_, p)| p.subpaths.len()).sum::<usize>() > 2, "the sampled cut leaves a sliver inside its hole");
+    assert!(sampled.iter().filter(|(_, p)| !p.is_closed()).count() > 1, "the sampled cut splits the crossing line");
+    request["fidelity"] = json!(1);
+    assert_eq!(cut(&request), sampled, "fitting must preserve the sliver and the crossing line's cut");
+}
+
+/// A small loop leaves a pinhole inside the sampled sweep, under the tip's path. Pinholes do not count as outlines,
+/// so the loop is fitted and erases a disc without a speck left in the middle.
+#[test]
+fn a_smooth_eraser_loop_leaves_no_speck_in_its_pinhole() {
+    let points: Vec<_> = (0..=96)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * f64::from(i) / 96.0;
+            (120.0 + 5.3 * angle.cos(), 120.0 + 5.3 * angle.sin())
+        })
+        .collect();
+    let cut = |request: &serde_json::Value| {
+        let mut s = session();
+        rect(&mut s, 60.0, 60.0, 120.0, 120.0);
+        s.execute("path.eraseRegion", request).unwrap();
+        paths(&s)
+    };
+    let mut request = json!({"points": points, "size": 10});
+    let sampled = cut(&request);
+    assert!(sampled.len() > 1, "the sampled loop leaves a speck in its pinhole: {} pieces", sampled.len());
+    request["fidelity"] = json!(1);
+    let fitted = cut(&request);
+    assert_eq!(fitted.len(), 1, "the fitted loop leaves the rectangle alone");
+    assert_eq!(fitted[0].1.subpaths.len(), 2, "the rectangle keeps its edge and one round hole");
+    let anchors = |pieces: &[(NodeId, PathData)]| pieces.iter().map(|(_, p)| p.anchor_count()).sum::<usize>();
+    assert!(anchors(&fitted) < anchors(&sampled), "the fitted hole has fewer anchors");
+}
+
+#[test]
+fn an_eraser_fit_that_takes_too_many_checks_keeps_the_samples() {
+    let points: Vec<_> = (0..300)
+        .map(|i| {
+            let y = 210.0 * f64::from(i) / 299.0;
+            (140.0 + 24.0 * (y / 33.0).sin(), 35.0 + y)
+        })
+        .collect();
+    let cut = |request: &serde_json::Value| {
+        let mut s = session();
+        rect(&mut s, 45.0, 55.0, 195.0, 165.0);
+        s.execute("path.eraseRegion", request).unwrap();
+        paths(&s)
+    };
+    let mut request = json!({"points": points, "size": 10});
+    let sampled = cut(&request);
+    request["fidelity"] = json!(0.03125);
+    let fitted = cut(&request);
+    let anchors = |pieces: &[(NodeId, PathData)]| pieces.iter().map(|(_, p)| p.anchor_count()).sum::<usize>();
+    assert!(anchors(&fitted) < anchors(&sampled) / 4, "the sweep fits within the check budget at ordinary fidelity");
+    request["fidelity"] = json!(0.002);
+    assert_eq!(cut(&request), sampled, "more than 65,536 checks keeps the sampled cut");
+}
+
+#[test]
+fn a_coarse_eraser_fidelity_stays_within_a_narrow_tip() {
+    let points: Vec<_> = (0..=240)
+        .map(|i| {
+            let x = 0.5 * f64::from(i);
+            (60.0 + x, 100.0 + 2.5 * (std::f64::consts::TAU * x / 20.0).sin())
+        })
+        .collect();
+    let cut = |request: &serde_json::Value| {
+        let mut s = session();
+        rect(&mut s, 20.0, 40.0, 220.0, 120.0);
+        s.execute("path.eraseRegion", request).unwrap();
+        paths(&s).remove(0).1
+    };
+    let mut request = json!({"points": points, "size": 2});
+    let sampled = cut(&request);
+    request["fidelity"] = json!(5);
+    let fitted = cut(&request);
+    assert!(fitted.anchor_count() < sampled.anchor_count() / 2, "the narrow tip's cut is fitted");
+    let hole = fitted.subpaths.iter().min_by(|a, b| a.area().abs().total_cmp(&b.area().abs())).unwrap();
+    let edge = (0..hole.segment_count()).flat_map(|i| (0..8).map(move |k| kurbo::ParamCurve::eval(&hole.segment(i), f64::from(k) / 8.0)));
+    let off = edge.map(|p| (from_drag(&points, p) - 1.0).abs()).fold(0.0, f64::max);
+    assert!(off < 0.8, "the cut's edge is {off} pt from the 2 pt tip's");
 }
 
 #[test]
