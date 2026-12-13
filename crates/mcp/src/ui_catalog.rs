@@ -1841,7 +1841,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.placementOptionsDialog",
         "Placement Options…",
         "",
-        "{ids?} open Placement Options for images `ids` (default: the selected ones; dialog `placementOptions`: preserve as in links.placementOptions, align as an index 0-8 row by row from the top left, clip; align and clip take input only while preserve is not bounds); OK runs links.placementOptions in the document it opened in, and refuses after that document is reverted or after an Undo, a Redo or a canceled edit that put back an earlier state there (reopen the dialog)",
+        "{ids?} open Placement Options for images `ids` (default: the selected ones; dialog `placementOptions`: preserve as in links.placementOptions, align as an index 0-8 row by row from the top left, clip; align and clip take input only while preserve is not bounds); OK runs links.placementOptions in the document it opened in, and refuses after that document is reverted or after an Undo, a Redo or a canceled edit that put back an earlier state there (reopen the dialog). OK refuses an `align` value that is not an integer from 0 to 8 and leaves the dialog open unless `preserve` is `bounds`. With `bounds`, OK omits an invalid `align` and keeps the saved alignment.",
     ),
     (
         "ui.relinkDialog",

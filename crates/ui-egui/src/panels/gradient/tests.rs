@@ -2495,6 +2495,7 @@ fn a_location_commit_with_a_lost_stop_leaves_its_joined_preview_open() {
 /// before that preview.
 fn released_into_a_joined_preview() -> (VectorcraftApp, Vec<GradientStop>) {
     let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("swatch.new", json!({"name": "Ink", "color": "#ff0000", "global": true})).unwrap();
     app.run("gradient.selectStop", json!({"index": 1})).unwrap();
     let before = fill(&app).gradient.stops;
     app.begin_interaction("Other edit").unwrap();
@@ -4323,4 +4324,64 @@ fn review_view_sync_keeps_location_restoration_notification() {
     assert!(app.ui.gradient_panel.location_restored, "view sync queues the restored selection announcement");
     app.sync_views();
     assert!(app.ui.gradient_panel.location_restored, "another sync does not consume the notification");
+}
+
+/// A Color Wheel opacity drag on the stop a Location gesture moved past its neighbor inside another edit's preview
+/// changes that stop on every update, and the panel's passes between the updates keep finding the changed stop.
+#[test]
+fn an_opacity_drag_in_a_joined_location_preview_keeps_changing_the_moved_stop() {
+    use crate::panels::color::{Target as ColorTarget, target_now};
+    let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.begin_interaction("Other edit").unwrap();
+    app.session.preview("paint.editGradient", &json!({"stroke": false, "stops": four_stops()})).unwrap();
+    apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+    assert_eq!(app.session.shown_stop(), Some(2), "the gray stop moved past its neighbor");
+    for opacity in [0.75, 0.5, 0.25] {
+        assert!(!end_lost_location_scrub(&mut app), "the panel's pass finds the moved stop before {opacity}");
+        let tgt = target_now(&app);
+        assert!(matches!(tgt, ColorTarget::Stop { index: 2, .. }), "the drag targets the moved stop before {opacity}");
+        crate::panels::color_wheel::apply_opacity(&mut app, &tgt, opacity, Live::Dragging);
+    }
+    let opacities: Vec<f32> = fill(&app).gradient.stops.iter().map(|s| s.opacity).collect();
+    assert_eq!(opacities, [1.0, 1.0, 0.25, 1.0], "only the moved stop takes the drag's opacities");
+    assert!(app.session.in_interaction(), "the other edit's preview stays open");
+}
+
+/// A hex value typed into the Color Wheel for the stop a released Location scrub moved inside another edit's preview
+/// recolors that stop and commits the preview, and the recolored stop is selected afterward.
+#[test]
+fn a_typed_hex_in_a_joined_location_preview_selects_the_recolored_stop() {
+    use crate::panels::color::{Target as ColorTarget, target_now};
+    let (mut app, _) = released_into_a_joined_preview();
+    let tgt = target_now(&app);
+    assert!(matches!(tgt, ColorTarget::Stop { index: 2, .. }), "the hex field edits the moved stop");
+    crate::panels::color_wheel::apply_typed(&mut app, &tgt, Color::from_hex("#ff0000").unwrap(), None);
+    end_lost_location_scrub(&mut app);
+    assert!(!app.session.in_interaction(), "the typed value commits the preview");
+    assert_eq!(hexes(&app), ["#ffffff", "#404040", "#ff0000", "#000000"], "only the moved stop takes the typed color");
+    assert_eq!(app.session.selected_stop(), Some(2), "the recolored stop is selected");
+}
+
+/// Picking a linked Document Colors tint for the stop a Location scrub moved commits the joined preview and keeps
+/// the recolored stop selected at that tint.
+#[test]
+fn a_linked_document_color_in_a_joined_location_preview_selects_the_recolored_stop() {
+    use crate::panels::color::{Target as ColorTarget, target_now};
+    use crate::panels::color_wheel::{Used, apply_used};
+    let (mut app, _) = released_into_a_joined_preview();
+    let tint = 0.5;
+    let color = app.session.active().unwrap().doc.tint_paint("Ink", tint).unwrap().color().unwrap();
+    let used = Used { color, hex: color.to_hex(), count: 1, link: Some(("Ink".into(), tint)) };
+    assert!(app.session.in_interaction(), "the Location scrub leaves the joined preview open");
+    let tgt = target_now(&app);
+    assert!(matches!(tgt, ColorTarget::Stop { index: 2, .. }), "the pick targets the moved stop");
+    apply_used(&mut app, &tgt, &used, false);
+    end_lost_location_scrub(&mut app);
+    assert!(!app.session.in_interaction(), "the pick commits the preview");
+    assert_eq!(hexes(&app), ["#ffffff", "#404040", used.hex.as_str(), "#000000"], "only the moved stop takes the picked color");
+    let stops = fill(&app).gradient.stops;
+    assert_eq!(stops[2].swatch.as_deref(), Some("Ink"), "the moved stop keeps the swatch link");
+    assert_eq!(stops[2].tint, tint, "the moved stop keeps the swatch tint");
+    assert_eq!(app.session.selected_stop(), Some(2), "the recolored stop is selected");
 }
