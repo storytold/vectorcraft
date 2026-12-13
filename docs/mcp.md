@@ -11953,6 +11953,8 @@ the dialog or after it closes.
 
 `gridlineEvery` (72 pt by default) and `gridSubdivisions` (8 by default) set the document grid that View › Show Grid
 draws, and View › Snap to Grid snaps to its subdivisions. Changing either sets the grid of every open document.
+Smart Guides preferences › Force Snap to Grid (`forceSnapToGrid`, on by default) pulls to the nearest grid line
+at any distance. Turn it off to leave edits free until they come within two pixels on screen of a grid line.
 `file.new` gives a new document that grid, and `document.open`, `file.newFromTemplate` and `file.revert` give it to
 every document they read except a native file and the native document that an SVG, PDF, `.ai` or EPS file carries
 (`restored: true`), which keep the grid they were saved with.
