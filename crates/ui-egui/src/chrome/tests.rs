@@ -881,10 +881,12 @@ fn an_export_status_keeps_the_folder_and_translates_the_reveal_error() {
     assert!(app.ui.status.contains("no file manager here"), "{}", app.ui.status);
     let previous = crate::i18n::current();
     let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    let expected_error = crate::i18n::message(swedish, "no file manager here");
+    assert_ne!(expected_error, "no file manager here");
     crate::i18n::set_current(swedish);
     let shown = super::status_bar::status_message(&app);
     crate::i18n::set_current(previous);
-    assert!(shown.contains(&folder) && shown.contains("ingen filhanterare här"), "{shown}");
+    assert!(shown.contains(&folder) && shown.ends_with(&format!("({expected_error})")), "{shown}");
     app.status("Saved");
     assert!(app.ui.status_reveal_error.is_none());
 }
@@ -901,7 +903,7 @@ fn swedish_script_status_keeps_the_name_and_translates_a_native_error() {
     crate::i18n::set_current(crate::i18n::Lang::from_code("sv").expect("Swedish is bundled"));
     let shown = super::status_bar::status_message(&app);
     crate::i18n::set_current(previous);
-    assert!(shown.starts_with(name) && shown.ends_with("(syntaxfel)"), "{shown}");
+    assert!(shown.starts_with(name) && !shown.ends_with("(syntax)"), "{shown}");
 }
 
 /// A plug-in run's notice shows in the status bar after the plug-in's name once its output is

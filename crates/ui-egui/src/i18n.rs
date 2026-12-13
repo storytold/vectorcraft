@@ -540,6 +540,7 @@ pub fn message(lang: Lang, s: &str) -> String {
                 | "Placing {_1}"
                 | "Packaging {_1}"
                 | "Installed plug-in {_1}"
+                | "the font {_1} is not available"
         ) =>
         {
             Some(value.to_string())
@@ -688,6 +689,11 @@ fn remembered(key: &str, make: impl FnOnce(Lang) -> String) -> String {
 /// [`message`] in the current language, remembering the last answer.
 pub fn msg(s: &str) -> String {
     remembered(s, |lang| message(lang, s))
+}
+
+/// Translate an export status and its file-manager error with one status-bar cache entry.
+pub(crate) fn msg_with_reveal_error(status: &str, error: &str) -> String {
+    remembered(&format!("\u{F0001}{}:{status}{error}", status.len()), |lang| format!("{} ({})", message(lang, status), message(lang, error)))
 }
 
 /// The message `before`, `kept` and `after` make, with `before` and `after` translated as

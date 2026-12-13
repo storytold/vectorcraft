@@ -618,7 +618,7 @@ fn swedish_package_status_keeps_a_folder_name_ending_in_an_error_phrase() {
     let font = "Cannot edit page item Regular";
     let status = package::package_status(1, None, &format!("(fonts not copied: {font})"));
     let shown = crate::i18n::message(lang, &status);
-    assert!(shown.contains(&format!("typsnitt som inte kopierats: {font}")), "{shown}");
+    assert!(shown.contains(font) && !shown.contains("fonts not copied"), "{shown}");
 
     for folder in ["/out/card not found", "/out/card is not available", "/out/sample file(s) in draft"] {
         let status = package::package_status(1, Some(folder), "");

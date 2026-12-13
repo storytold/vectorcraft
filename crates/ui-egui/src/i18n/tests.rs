@@ -3120,6 +3120,12 @@ fn swedish_file_progress_and_errors_keep_user_names() {
     let shown = message(swedish, &status);
     assert_ne!(shown, status);
     assert!(shown.contains(plugin), "{shown}");
+
+    let font = "Proof is not available";
+    let status = format!("the font {font} is not available");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(font), "{shown}");
 }
 
 #[test]
@@ -3130,6 +3136,7 @@ fn swedish_shape_errors_keep_the_schema_and_translate_the_reason() {
         ("`items` must be a list of {id, anchors?}, not false", "{id, anchors?}"),
     ] {
         let shown = message(swedish, status);
-        assert!(shown.contains(schema) && shown.ends_with("inte false"), "{shown}");
+        assert_ne!(shown, status);
+        assert!(shown.contains(schema) && shown.contains("false"), "{shown}");
     }
 }

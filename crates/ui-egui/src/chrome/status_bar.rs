@@ -883,7 +883,7 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     if let Some((base, error)) = &app.ui.status_reveal_error
         && status.strip_prefix(base).and_then(|tail| tail.strip_prefix(" (")).and_then(|tail| tail.strip_suffix(')')) == Some(error.as_str())
     {
-        return format!("{} ({})", crate::i18n::msg(base), crate::i18n::msg(error));
+        return crate::i18n::msg_with_reveal_error(base, error);
     }
     if let Some((original, notice)) = &app.ui.status_plugin_event
         && original == status
