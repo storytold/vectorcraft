@@ -801,6 +801,9 @@ pub struct UiState {
     /// ends. Not saved.
     #[serde(skip)]
     pub startup_notes: Vec<String>,
+    /// Literal startup-script names by their English note, kept while the round's notes can be shown.
+    #[serde(skip)]
+    pub startup_note_names: std::collections::HashMap<String, String>,
     /// Literal text with the app's words before and after it. While the status is these three
     /// together, translate only the app's words. Used for plug-in notices and script names. Not saved.
     #[serde(skip)]
@@ -1630,6 +1633,7 @@ impl Default for UiState {
             status_notes: None,
             status_reveal_error: None,
             startup_notes: Vec::new(),
+            startup_note_names: std::collections::HashMap::new(),
             status_kept: None,
             status_plugin_event: None,
             palette_open: false,

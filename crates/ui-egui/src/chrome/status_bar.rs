@@ -123,7 +123,7 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             let mut message = StatusMessage::new(status_message(app));
             let notes = status_notes(&app.ui);
             if !notes.is_empty() {
-                message = message.tooltip(listed_notes(notes, MAX_LISTED_NOTES));
+                message = message.tooltip(listed_notes(&app.ui, notes, MAX_LISTED_NOTES));
             }
             message.show(ui);
             // The desktop app marks the crash log entries reported once this notice was drawn.
@@ -911,7 +911,14 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     {
         return crate::i18n::msg_keeping(before, kept, after);
     }
+    if let Some(name) = startup_note_name(&app.ui, status) {
+        return crate::i18n::msg_keeping("", name, &status[name.len()..]);
+    }
     crate::i18n::msg(status)
+}
+
+fn startup_note_name<'a>(ui: &'a crate::state::UiState, status: &str) -> Option<&'a str> {
+    ui.startup_note_names.get(status).map(String::as_str)
 }
 
 /// Most notes the status message's hover and access information list.
@@ -927,10 +934,20 @@ fn status_notes(ui: &crate::state::UiState) -> &[String] {
 
 /// `notes` in the interface language, one to a line, the first `most` of them (at most
 /// [`MAX_LISTED_NOTES`]) and how many more.
-pub(super) fn listed_notes(notes: &[String], most: usize) -> String {
+pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: usize) -> String {
     let lang = crate::i18n::current();
     let most = most.min(MAX_LISTED_NOTES);
-    let mut lines: Vec<String> = notes.iter().take(most).map(|n| format!("• {}", crate::i18n::message(lang, n))).collect();
+    let mut lines: Vec<String> = notes
+        .iter()
+        .take(most)
+        .map(|note| {
+            let shown = match startup_note_name(ui, note) {
+                Some(name) => crate::i18n::message_keeping(lang, "", name, &note[name.len()..]),
+                None => crate::i18n::message(lang, note),
+            };
+            format!("• {shown}")
+        })
+        .collect();
     if notes.len() > most {
         lines.push(format!("… (+{})", notes.len() - most));
     }

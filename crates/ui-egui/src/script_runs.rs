@@ -176,13 +176,22 @@ pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), Window
 /// Shows each run `script.startup.run` queued that could not start ([`add_notes`]), and once the
 /// round has no run left, the round's notes again ([`end_round`]).
 fn startup_failures(app: &mut VectorcraftApp) {
-    let failures: Vec<String> = app.session.take_startup_failures().into_iter().map(|(name, error)| format!("{name}: {error}")).collect();
+    let failures: Vec<String> =
+        app.session.take_startup_failures().into_iter().map(|(name, error)| startup_failure_note(app, &name, &error)).collect();
     if app.session.script_running() {
         add_notes(app, failures);
     } else {
         app.ui.startup_notes.extend(failures);
         end_round(app);
     }
+}
+
+fn startup_failure_note(app: &mut VectorcraftApp, name: &str, error: &str) -> String {
+    let note = format!("{name}: {error}");
+    if !name.is_empty() {
+        app.ui.startup_note_names.insert(note.clone(), name.to_string());
+    }
+    note
 }
 
 /// Adds `notes` to those of the startup scripts' round under way and shows them all
@@ -311,11 +320,12 @@ pub(crate) fn run_chosen(app: &mut VectorcraftApp, params: Value) -> Result<Valu
 /// round's last run ends ([`end_round`]).
 pub(crate) fn reply_notes(app: &mut VectorcraftApp, reply: &Value) {
     app.ui.startup_notes.clear();
+    app.ui.startup_note_names.clear();
     let mut notes: Vec<String> = reply["failed"]
         .as_array()
         .into_iter()
         .flatten()
-        .map(|failed| format!("{}: {}", failed["name"].as_str().unwrap_or_default(), failed["error"].as_str().unwrap_or_default()))
+        .map(|failed| startup_failure_note(app, failed["name"].as_str().unwrap_or_default(), failed["error"].as_str().unwrap_or_default()))
         .collect();
     if reply["truncated"] == true {
         notes.push(STARTUP_TRUNCATED.to_string());
@@ -352,6 +362,11 @@ pub fn run_at_launch(app: &mut VectorcraftApp) {
 pub(crate) fn ended_with_error(app: &mut VectorcraftApp, startup: bool, error: String) {
     failed(app, error);
     if startup {
+        if let Some(name) = app.session.script_report().and_then(|r| r["name"].as_str()).filter(|name| !name.is_empty())
+            && app.ui.status.strip_prefix(name).is_some_and(|tail| tail.starts_with(": "))
+        {
+            app.ui.startup_note_names.insert(app.ui.status.clone(), name.to_string());
+        }
         app.ui.startup_notes.push(app.ui.status.clone());
     }
 }

@@ -911,6 +911,25 @@ fn swedish_script_status_keeps_the_name_and_translates_a_native_error() {
     assert_eq!(shown, translated.replacen("proof.js", name, 1));
 }
 
+#[test]
+fn swedish_startup_status_keeps_script_names_after_the_round() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let name = "script file read refused: demo.js";
+    let error = "line 1, column 1: SyntaxError (syntax)";
+    crate::script_runs::reply_notes(&mut app, &json!({"failed": [{"name": name, "error": error}], "truncated": true}));
+    assert!(app.ui.startup_notes.is_empty());
+    assert_eq!(app.ui.status, format!("{name}: {error}"));
+
+    let previous = crate::i18n::current();
+    crate::i18n::set_current(crate::i18n::Lang::from_code("sv").expect("Swedish is bundled"));
+    let shown = super::status_bar::status_message(&app);
+    let notes = &app.ui.status_notes.as_ref().unwrap().1;
+    let hover = super::status_bar::listed_notes(&app.ui, notes, 5);
+    crate::i18n::set_current(previous);
+    assert!(shown.starts_with(name) && shown != app.ui.status, "{shown}");
+    assert!(hover.contains(&format!("• {shown}")), "{hover}");
+}
+
 /// A plug-in run's notice shows in the status bar after the plug-in's name once its output is
 /// applied: the words around it are translated and the notice itself never is, even when it reads
 /// like one of the app's own messages. A run whose output is refused shows no notice, and the next
