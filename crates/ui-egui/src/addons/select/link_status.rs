@@ -4,6 +4,8 @@
 //! selected and what was left out. Everything goes through `addon.select.byLinkStatus`; the dialog
 //! lists what `links.list` reports.
 
+use std::sync::{Arc, Weak};
+
 use craft::behavior::{ColumnKey, ColumnWidth, EditEvent, keyed};
 use craft::i18n::Folder;
 use craft::i18n::matcher::Matcher;
@@ -29,6 +31,8 @@ use craft::ui::text::TextField;
 use egui::Ui;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use vectorcraft_doc::Document;
+use vectorcraft_engine::DocState;
 
 use super::{finished, label};
 use crate::VectorcraftApp;
@@ -91,11 +95,32 @@ pub(crate) fn states(app: &VectorcraftApp, states: &mut CommandStates) {
     }
 }
 
+/// The art and file locations the menu last read. Selection changes increment the session's
+/// revision without changing either. Holding a weak reference lets ordinary document edits make
+/// a new allocation and does not keep closed art alive.
+#[derive(Clone, Debug)]
+struct Source {
+    uid: u64,
+    art: Weak<Document>,
+    path: Option<String>,
+    links_from: Option<String>,
+}
+
+impl Source {
+    fn new(st: &DocState) -> Self {
+        Self { uid: st.uid, art: Arc::downgrade(&st.doc), path: st.path.clone(), links_from: st.links_from.clone() }
+    }
+
+    fn matches(&self, st: &DocState) -> bool {
+        self.uid == st.uid && self.art.as_ptr() == Arc::as_ptr(&st.doc) && self.path == st.path && self.links_from == st.links_from
+    }
+}
+
 /// Which statuses ([`STATUSES`] order) the active document's images and placed documents have,
-/// for the document and revision it was read for and when.
+/// with the source and time of the last scan.
 #[derive(Clone, Debug, Default)]
 pub struct Present {
-    key: Option<(u64, u64)>,
+    source: Option<Source>,
     at: f64,
     pub has: [bool; 4],
 }
@@ -122,20 +147,26 @@ fn command_status(row: &Value) -> &str {
 }
 
 /// Keep [`Present`] up to date: at once when another document comes to the front, at most every
-/// [`SETTLE`] seconds while its revision changes (a drag changes it every frame, and each look
+/// [`SETTLE`] seconds while its art or link base changes (a drag changes art every frame, and each look
 /// asks the file system about every linked file), and every [`RECHECK`] seconds while it has
 /// linked files.
 pub fn refresh(app: &mut VectorcraftApp, now: f64) {
-    let key = app.session.active().map(|st| (st.uid, st.revision));
+    let active = app.session.active();
     let p = &app.ui.link_statuses;
     let linked = p.has.iter().zip(STATUSES).any(|(on, (status, ..))| *on && status != "embedded");
-    let other_document = p.key.map(|k| k.0) != key.map(|k| k.0);
-    let due = if p.key == key { linked && now - p.at >= RECHECK } else { other_document || now - p.at >= SETTLE };
+    let other_document = p.source.as_ref().map(|source| source.uid) != active.map(|st| st.uid);
+    let same_source = match (&p.source, active) {
+        (Some(source), Some(st)) => source.matches(st),
+        (None, None) => true,
+        _ => false,
+    };
+    let due = if same_source { linked && now - p.at >= RECHECK } else { other_document || now - p.at >= SETTLE };
     if !due {
         return;
     }
-    let has = if key.is_some() { app.session.execute("links.list", &json!({})).map(|l| statuses_in(&l)).unwrap_or_default() } else { [false; 4] };
-    app.ui.link_statuses = Present { key, at: now, has };
+    let source = active.map(Source::new);
+    let has = if source.is_some() { app.session.execute("links.list", &json!({})).map(|l| statuses_in(&l)).unwrap_or_default() } else { [false; 4] };
+    app.ui.link_statuses = Present { source, at: now, has };
 }
 
 /// Is menu item `status` (a [`STATUSES`] value) on: does an image or placed document have it?
