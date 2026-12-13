@@ -97,8 +97,11 @@ impl Studio {
         letters.check_format(ext)?;
         let request = PickRequest::save("font").file_name(format!("{}-Regular.{ext}", self.family.trim())).filter("Font", &[ext]);
         if app.files_host().files().browser_saves() {
-            let bytes = export(&letters, &self.family, &self.pairs, ext)?;
-            file_asks::save(app, request, bytes, Owner::Document, |_, _| Ok(serde_json::Value::Null));
+            let (bytes, warnings) = vectorcraft_engine::font_export::export_with_warnings(&letters, &self.family, &self.pairs, ext)?;
+            file_asks::save(app, request, bytes, Owner::Free, move |app, _| {
+                show_export_warnings(app, warnings);
+                Ok(serde_json::Value::Null)
+            });
         } else {
             let mut params = serde_json::json!({"format":ext,"family":self.family,"sequence":self.sequence,"baseline":self.baseline.unwrap_or(800),"pairs":self.pairs});
             params["autoSpace"] = self.auto_space.into();
@@ -111,10 +114,22 @@ impl Studio {
                     return Err("The document changed. Export the font again.".into());
                 }
                 params["path"] = path.to_str().ok_or("Choose a Unicode file name.")?.into();
-                app.run("document.exportFont", params)
+                let result = app.run("document.exportFont", params)?;
+                if let Some(warnings) = result["warnings"].as_array() {
+                    show_export_warnings(app, warnings.iter().filter_map(serde_json::Value::as_str));
+                }
+                Ok(result)
             });
         }
         Ok(())
+    }
+}
+
+fn show_export_warnings<'a>(app: &mut VectorcraftApp, warnings: impl IntoIterator<Item = &'a str>) {
+    use vectorcraft_engine::cmd::toast::{Level, Toast};
+    let lang = app.ui_language();
+    for message in warnings {
+        app.session.toast(Toast::new(crate::i18n::tr(lang, message), Level::Warning));
     }
 }
 

@@ -16,6 +16,14 @@ impl Letters {
 }
 
 pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+    let (bytes, warnings) = export_with_warnings(letters, family, pairs, format)?;
+    if let Some(warning) = warnings.first() {
+        return Err((*warning).to_owned());
+    }
+    Ok(bytes)
+}
+
+pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<(Vec<u8>, Vec<&'static str>), String> {
     letters.check_format(format)?;
     let family = family.trim();
     for (&ch, (path, _)) in letters.iter() {
@@ -23,7 +31,8 @@ pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str)
             return Err(format!("Draw a closed path with a nonzero fill area on each mapped artboard.\n{ch}"));
         }
     }
-    match format {
+    let mut warnings = Vec::new();
+    let bytes = match format {
         "ttf" => compile(letters, family, pairs),
         "woff2" => crate::font_design::compile_woff2(letters, family, pairs),
         "woff" => woff(&compile(letters, family, pairs)?),
@@ -31,10 +40,11 @@ pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str)
         "otf" => crate::font_design::compile_otf(letters, family, pairs),
         "svg" | "ufoz" => {
             crate::font_design::validate_settings(letters, family, pairs)?;
-            source(letters, family, pairs, format)
+            source(letters, family, pairs, format, &mut warnings)
         }
         _ => Err("Unknown font format.".into()),
-    }
+    }?;
+    Ok((bytes, warnings))
 }
 
 fn woff(ttf: &[u8]) -> Result<Vec<u8>, String> {
@@ -237,7 +247,14 @@ fn glif(path: &BezPath) -> String {
     out
 }
 
-fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+fn ufo_windows_extents(letters: &Letters, ascent: i16, descent: i16) -> (f64, f64) {
+    letters.iter().fold((f64::from(ascent), -f64::from(descent)), |(above, below), (_, (path, _))| {
+        let bounds = cubic_path(path).control_box();
+        (above.max(bounds.y1.ceil()), below.max(-bounds.y0.floor()))
+    })
+}
+
+fn source(letters: &Letters, family: &str, pairs: &str, format: &str, warnings: &mut Vec<&'static str>) -> Result<Vec<u8>, String> {
     let metrics = letters.plan.font_metrics;
     let (ascent, descent) = metrics.vertical(letters.baseline);
     let space = metrics.space_advance;
@@ -274,16 +291,17 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     let plist = |body: &str| format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">{body}</plist>"#);
     put("metainfo.plist", plist("<dict><key>formatVersion</key><integer>3</integer></dict>"));
     put("layercontents.plist", plist("<array><array><string>public.default</string><string>glyphs</string></array></array>"));
-    let (win_ascent, win_descent) = letters.iter().fold((f64::from(ascent), -f64::from(descent)), |(above, below), (_, (path, _))| {
-        let bounds = cubic_path(path).control_box();
-        (above.max(bounds.y1.ceil()), below.max(-bounds.y0.floor()))
-    });
-    if win_ascent > f64::from(u16::MAX) || win_descent > f64::from(u16::MAX) {
-        return Err("Keep the glyphs within 65,535 units above or below the baseline for UFOZ export.".into());
-    }
+    let (win_ascent, win_descent) = ufo_windows_extents(letters, ascent, descent);
     let mut vertical_info = String::new();
-    for (key, value) in [("openTypeOS2WinAscent", win_ascent), ("openTypeOS2WinDescent", win_descent)] {
-        let _ = write!(vertical_info, "<key>{key}</key><integer>{}</integer>", value as u16);
+    for (key, value, warning) in [
+        ("openTypeOS2WinAscent", win_ascent, "UFOZ omits Windows ascent above 65,535 font units."),
+        ("openTypeOS2WinDescent", win_descent, "UFOZ omits Windows descent above 65,535 font units."),
+    ] {
+        if value <= f64::from(u16::MAX) {
+            let _ = write!(vertical_info, "<key>{key}</key><integer>{}</integer>", value as u16);
+        } else {
+            warnings.push(warning);
+        }
     }
     if metrics.has_typographic_override() {
         vertical_info.push_str("<key>openTypeOS2Selection</key><array><integer>7</integer></array>");
@@ -454,6 +472,17 @@ mod tests {
         let files = crate::cmd::fileio::zip::Archive::open(&ufo, 20).map_err(|error| format!("{error:?}"))?;
         let info = files.read("Metrics.ufo/fontinfo.plist", 8192).map_err(|error| format!("{error:?}"))?.ok_or("Missing font information.")?;
         assert!(String::from_utf8_lossy(&info).contains("<key>openTypeOS2WinAscent</key><integer>46667</integer>"));
+        let mut large = BezPath::new();
+        large.move_to((0., 0.));
+        large.quad_to((250., 110_000.), (500., 0.));
+        large.close_path();
+        let letters = Letters::from([('A', (large, 600))]);
+        let (ufo, warnings) = export_with_warnings(&letters, "Metrics", "", "ufoz")?;
+        let files = crate::cmd::fileio::zip::Archive::open(&ufo, 20).map_err(|error| format!("{error:?}"))?;
+        let info = files.read("Metrics.ufo/fontinfo.plist", 8192).map_err(|error| format!("{error:?}"))?.ok_or("Missing font information.")?;
+        assert!(!String::from_utf8_lossy(&info).contains("openTypeOS2WinAscent"));
+        assert_eq!(warnings, ["UFOZ omits Windows ascent above 65,535 font units."]);
+        assert!(export(&letters, "Metrics", "", "ufoz").is_err());
         Ok(())
     }
 

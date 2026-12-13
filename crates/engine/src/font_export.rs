@@ -182,6 +182,8 @@ pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Res
     crate::font_formats::export(letters, family, pairs, format)
 }
 
+pub use crate::font_formats::export_with_warnings;
+
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     output(session, p, "document.exportFont", false)
 }
@@ -271,18 +273,23 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         option("features").map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?.unwrap_or_default();
     let mut letters = letters;
     features.apply(&mut letters).map_err(|e| bad(cmd, e))?;
-    let bytes = if format == "png" {
+    let (bytes, warnings) = if format == "png" {
         let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
         let default: String = letters.keys().take(80).collect();
         let sample = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default);
-        proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?.encode_png().map_err(|e| bad(cmd, e.to_string()))?
+        let png = proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?.encode_png().map_err(|e| bad(cmd, e.to_string()))?;
+        (png, Vec::new())
     } else {
         if p.get("sample").is_some() {
             return Err(bad(cmd, "Only PNG proofs accept sample text."));
         }
-        export(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
+        export_with_warnings(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
-    fileio::write_or_return(path, &bytes, json!({"format":format,"glyphs":letters.len()}))
+    let mut result = json!({"format":format,"glyphs":letters.len()});
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    fileio::write_or_return(path, &bytes, result)
 }
 
 pub fn collect(doc: &Document, sequence: &str, baseline: u16) -> Result<Letters, String> {
