@@ -1239,6 +1239,8 @@ impl Texts {
         let on = |k: &str| !matches!(pick(k), Some(Val::Bool(false)));
         let font = num("0").and_then(|i| self.fonts.get(i as usize)).filter(|f| !f.name.is_empty());
         let size = num("1").filter(|v| *v > 0.0 && *v < 1e5).unwrap_or(12.0);
+        let language =
+            chain.iter().copied().chain([&self.defaults]).find_map(|style| style.get("38").and_then(Val::num).and_then(dictionary_language));
         // Key 5 of a paint names the art style that paints it ([`Self::with_paints`]).
         let styled = |k: &str| pick(k).and_then(|p| p.get("5")).and_then(Val::str).and_then(|name| self.paints.get(name)).cloned();
         Style {
@@ -1279,7 +1281,7 @@ impl Texts {
             },
             tate_chu_yoko: num("35") == Some(3.0),
             standard_vertical_roman: num("35") == Some(1.0),
-            language: num("38").and_then(dictionary_language),
+            language,
             aki_left: aki(pick("49")),
             aki_right: aki(pick("50")),
         }
@@ -2575,7 +2577,8 @@ mod tests {
     fn a_run_keeps_its_dictionary_language_and_named_style_default() {
         let doc = b"/DocumentResources << /FontSet << /Resources [ ] >> /TextFrameSet << /Resources [ ] >> \
             /StyleSheetSet << /Resources [ << /Resource << /Features << >> >> >> \
-            << /Resource << /Features << /Language 14 >> >> >> ] >> >> \
+            << /Resource << /Features << /Language 14 >> >> >> \
+            << /Resource << /Features << /Language 999 >> >> >> ] >> >> \
             /DocumentObjects << /TextObjects [ ] /OriginalNormalStyleFeatures << /Language 2 >> >>";
         let data = format!("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n", crate::ps::ascii85(doc));
         let texts = Texts::read(data.as_bytes()).unwrap();
@@ -2585,11 +2588,12 @@ mod tests {
         };
         assert_eq!(language(b"/6 << >>").as_deref(), Some("fr"), "the document default");
         assert_eq!(language(b"/5 1 /6 << >>").as_deref(), Some("en-GB"), "the named style");
+        assert_eq!(language(b"/5 2 /6 << >>").as_deref(), Some("fr"), "an invalid named style leaves the document default");
         assert_eq!(language(b"/5 1 /6 << /38 3 >>").as_deref(), Some("fr-CA"), "the run's own language");
         assert_eq!(language(b"/5 1 /6 << /38 0 >>").as_deref(), Some("en-US"), "an explicit English override");
         for bad in [&b"-1"[..], b"3.5", b"(3)", b"999", b"true"] {
             let run = [&b"/5 1 /6 << /38 "[..], bad, b" >>"].concat();
-            assert_eq!(language(&run), None, "{}", String::from_utf8_lossy(bad));
+            assert_eq!(language(&run).as_deref(), Some("en-GB"), "{}", String::from_utf8_lossy(bad));
         }
     }
 
