@@ -76,10 +76,14 @@ fn paints_copies_apart(a: &Appearance, rule: FillRule) -> bool {
 /// Is `n` a path or compound path with a visible Transform effect that makes copies? Expand
 /// Appearance makes each copy an object of its own ([`expand_outlined`]).
 pub fn has_transform_copies(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
-        && geometry_effects(n)
-            .iter()
-            .any(|e| e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0)
+    matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) && geometry_makes_copies(&n.appearance.effects)
+}
+
+/// Does a visible Transform in `effects` make geometry copies with Transform Objects on?
+pub fn geometry_makes_copies(effects: &[Effect]) -> bool {
+    effects
+        .iter()
+        .any(|e| e.visible && e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0)
 }
 
 /// Is `n` a path or compound path with a visible Transform effect whose Transform Patterns or
