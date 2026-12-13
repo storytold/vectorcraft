@@ -225,6 +225,24 @@ fn enter_draws_only_the_circle_shown() {
     assert_eq!(ends(&keys(&mut t, &cx, &["Enter"])).1, Point::new(300.0, 340.0));
 }
 
+/// Enter keeps the preview's pressed point when a move is too small to count as a drag.
+#[test]
+fn enter_after_a_small_move_draws_the_preview() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { zoom: 1.0, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    for centered in [false, true] {
+        let mut t = if centered { from_center() } else { CircleTool::default() };
+        assert!(click(&mut t, &cx, (100.0, 100.0)).is_empty());
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, (150.0, 100.0), Mods::default())).is_empty());
+        assert!(t.pointer(&cx, &ev(PointerKind::Drag, (150.0, 101.0), Mods::default())).is_empty());
+        let shown = preview(&t.overlays(&cx)).unwrap();
+        let (from, to) = ends(&keys(&mut t, &cx, &["Enter"]));
+        let (center, radius) = drawn_circle(&[from, to], centered, true).unwrap();
+        assert!(close(shown.center(), center) && (shown.width() - 2.0 * radius).abs() < 1e-9, "{centered}");
+    }
+}
+
 /// Enter during a held press near the first point draws nothing and keeps the first point.
 #[test]
 fn enter_during_a_press_on_the_first_point_draws_nothing() {

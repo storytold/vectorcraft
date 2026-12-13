@@ -427,7 +427,8 @@ impl CircleTool {
         if !shown || !self.value_box_open() {
             return None;
         }
-        let to = self.reaimed(cx).or(self.pointer).unwrap_or_else(|| self.second_at(cx, from, aim));
+        // The second point the preview shows, so the values measure the circle Enter draws.
+        let to = self.shown_points(cx).get(1).copied().or(self.pointer).unwrap_or_else(|| self.second_at(cx, from, aim));
         let radius = self.centered && self.options.center_radius;
         let (distance, angle, ..) = crate::xform::measure(from, to);
         let mut cells = self.values.shown(|cell| {
@@ -485,6 +486,14 @@ impl CircleTool {
             Some(Press::Third { .. }) => {}
         }
         out
+    }
+
+    /// The preview's points, including an option change since the pointer last moved.
+    fn shown_points(&self, cx: &ToolContext) -> Vec<Point> {
+        match self.reaimed(cx) {
+            Some(second) => self.first.into_iter().chain([second]).collect(),
+            None => self.points(),
+        }
     }
 
     /// The second point as the tool shows it: none for a press on the first point, nor for a
@@ -760,9 +769,7 @@ impl Tool for CircleTool {
             // The circle shown, with an option set since the pointer moved. None shows once the
             // pointer left the canvas with nothing typed.
             ToolKey::Enter if open => {
-                let on_first = matches!(self.press, Some(Press::Second { on_first: true, dragged: false, .. })) && !self.values.is_typed();
-                let aim = self.aim.filter(|_| self.pointer.is_some() && !on_first);
-                let second = self.reaimed(cx).or_else(|| self.first.zip(aim).map(|(a, aim)| self.second_at(cx, a, aim)));
+                let second = self.shown_points(cx).get(1).copied();
                 return self.draw_shown(second);
             }
             ToolKey::Tab if open => self.values.next(mods.shift),
@@ -839,10 +846,7 @@ impl Tool for CircleTool {
         // With an angle typed, what the pointer lines up with does not set the second point.
         let guides = if self.values.typed(cx, ANGLE) == Typed::Nothing { self.snap.guides() } else { &[] };
         let mut o = guides.to_vec();
-        let points: Vec<_> = match self.reaimed(cx) {
-            Some(second) => self.first.into_iter().chain([second]).collect(),
-            None => self.points(),
-        };
+        let points = self.shown_points(cx);
         let color = crate::draw2::FEEDBACK;
         let circle = drawn_circle(&points, self.centered, self.options.standard_anchors);
         let label = |p: Point, text: String| Overlay::Measure { p: p + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text };
