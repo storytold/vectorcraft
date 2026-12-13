@@ -560,6 +560,27 @@ mod tests {
         s.execute("select.set", &json!({ "ids": ids })).unwrap();
     }
 
+    /// Selecting compound members edits the opacity the compound draws, once for both selected paths.
+    #[test]
+    fn transparency_of_selected_members_lives_on_the_compound() {
+        for make in ["object.compoundPath.make", "object.compoundShape.make"] {
+            let (mut s, a, b) = session_with_two();
+            select(&mut s, &[a, b]);
+            let compound = s.execute(make, &json!({})).unwrap()["id"].as_u64().unwrap();
+            select(&mut s, &[a, b]);
+            s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+
+            let opacity = |s: &Session, id| s.doc().unwrap().doc.node(NodeId(id)).unwrap().opacity;
+            assert_eq!(opacity(&s, compound), 0.5, "{make}: the drawn compound takes the edit");
+            assert_eq!((opacity(&s, a), opacity(&s, b)), (1.0, 1.0), "{make}: both member paths keep their stored opacity");
+            let info = s.execute("transparency.info", &json!({})).unwrap();
+            assert_eq!(info["ids"], json!([compound]), "{make}: one target represents both selected paths");
+            assert_eq!(info["opacity"], json!(50.0), "{make}: the panel reads the drawn opacity");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(opacity(&s, compound), 1.0, "{make}: one Undo restores the compound");
+        }
+    }
+
     #[test]
     fn make_moves_top_object_into_mask() {
         let (mut s, a, b) = session_with_two();
