@@ -158,7 +158,7 @@ impl Studio {
         let request = if ext == "png" {
             PickRequest::save("font proof").file_name("font-proof.png").filter("PNG Image", &["png"])
         } else if ext == "csv" {
-            PickRequest::save("font spacing proof").file_name("font-spacing.csv").filter("CSV", &["csv"])
+            PickRequest::save("font spacing proof").file_name("font-spacing.csv").suggested_extension("csv").filter("CSV", &["csv"])
         } else {
             PickRequest::save("font").file_name(format!("{}-Regular.{ext}", self.family.trim())).filter("Font", &[ext])
         };
