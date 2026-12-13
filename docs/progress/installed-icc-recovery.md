@@ -1,0 +1,1 @@
+The desktop app and command-line app discover installed RGB and CMYK ICC profiles. The canvas retries unavailable profiles assigned to the active document or proof device. The web build and processes configured with automation roots disable discovery.
