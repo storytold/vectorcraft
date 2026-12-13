@@ -104,7 +104,8 @@ integers from 0 to 500 and defaults to 50. The original artwork stays in place.
 
 Use `document.suggestKerning` to read suggested adjustments without changing
 the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
-`autoSpace`, `margin` and `gap`. The target gap accepts integers from 0 to
+`autoSpace`, `margin`, `gap`, and `features`. An explicit `features`
+object replaces the saved rules for the suggestion. The target gap accepts integers from 0 to
 500 and defaults to 50. The result includes the existing and suggested
 pairs in `pairs` and lists skipped characters in `unmapped`. Review the pairs
 before passing them to `document.setFontSettings`. Wait for pending tool edits
@@ -146,10 +147,38 @@ filled area after rounding to font units.
    **SVG** for a legacy SVG font or **UFOZ** for an editable UFO 3 archive.
    The editor adds a space with a 300-unit advance.
 
+### Glyph components and accent anchors
+
+Draw reusable shapes on mapped artboards. Leave the mapped artboard for a
+composed character empty and enter a recipe under **Glyph components and
+anchors**. For example, `Á=A+´@300:720` places A at the origin and adds the
+acute accent with X and Y offsets of 300 and 720 font units. The composed
+glyph uses the first component's advance, including when automatic margins
+are enabled. Edits to either source artboard
+appear in the next preview and export.
+
+Use `A=top:300:700` as a base anchor and assign a matching `top` or
+`bottom` mark anchor to the accent artboard. For example, with `´=top:0:0`
+in **Mark anchors**, `Á=A+´@anchor` aligns the acute to A's top anchor.
+To position marks in text without a composed character, map the nonspacing
+combining mark itself, such as U+0301, and assign it a mark anchor. Export the
+positioning with TTF, OTF, WOFF, or WOFF2. Spacing accent glyphs keep
+their artboard advances when used as components.
+Automatic margins move anchors horizontally with their source outlines.
+
+Automation accepts `components`, `baseAnchors`, and `markAnchors` in
+`features`. Separate recipes or anchors with commas. Each field accepts
+up to 4,096 bytes. Each component recipe can use up to eight parts and
+eight levels of nesting. Kerning suggestions use the composed outlines
+when the sample contains a composed character. Suggestions skip attached
+combining marks. Manual kerning pairs can use glyphs without mark attachments.
+SVG and UFOZ can export the combined outlines
+when the font uses no mark positioning.
+
 ### OpenType features
 
 Open **OpenType features** in **Create Font** or pass a `features` object to
-`document.setFontSettings` or `document.exportFont`. An explicit object replaces
+`document.setFontSettings`, `document.suggestKerning`, or `document.exportFont`. An explicit object replaces
 the saved rules for the operation. Use `{}` to export without the features.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
 one script and direction. Use the NFC spelling when the font maps all

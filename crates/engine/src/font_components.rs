@@ -1,0 +1,350 @@
+use crate::font_design::Letters;
+use crate::font_opentype::rules;
+use craft_geom::{Affine, BezPath, FillRule, PathData};
+use std::collections::BTreeMap;
+use vectorcraft_text::retype::is_nonspacing_mark;
+use write_fonts::{
+    tables::{
+        gdef::Gdef,
+        gpos::{AnchorTable, BaseArray, BaseRecord, MarkArray, MarkBasePosFormat1, MarkRecord, PositionLookup},
+        layout::{ClassDef, Lookup, LookupFlag},
+    },
+    types::GlyphId16,
+};
+
+type Coordinate = [i16; 2];
+type Glyph = (BezPath, u16);
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum AnchorClass {
+    Top,
+    Bottom,
+}
+
+impl AnchorClass {
+    const ALL: [Self; 2] = [Self::Top, Self::Bottom];
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "top" => Some(Self::Top),
+            "bottom" => Some(Self::Bottom),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Anchors {
+    bases: BTreeMap<char, BTreeMap<AnchorClass, Coordinate>>,
+    marks: BTreeMap<char, (AnchorClass, Coordinate)>,
+}
+
+impl Anchors {
+    pub(crate) fn positions_marks(&self) -> bool {
+        !self.active_classes().is_empty()
+    }
+
+    pub(crate) fn positioned_scripts(&self) -> impl Iterator<Item = write_fonts::types::Tag> + '_ {
+        self.bases.keys().copied().map(crate::font_opentype::script_tag)
+    }
+
+    pub(crate) fn attaches(&self, ch: char) -> bool {
+        is_nonspacing_mark(ch) && self.marks.get(&ch).is_some_and(|(class, _)| self.bases.values().any(|points| points.contains_key(class)))
+    }
+
+    pub(crate) fn validate_export(&self) -> Result<(), String> {
+        for &ch in self.marks.keys() {
+            if is_nonspacing_mark(ch) && !self.attaches(ch) {
+                return Err(format!("Add a matching base anchor for this combining mark.\n{ch}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn active_classes(&self) -> Vec<AnchorClass> {
+        AnchorClass::ALL
+            .into_iter()
+            .filter(|class| {
+                self.bases.values().any(|points| points.contains_key(class))
+                    && self.marks.iter().any(|(&ch, (kind, _))| kind == class && is_nonspacing_mark(ch))
+            })
+            .collect()
+    }
+
+    fn placement(&self, base: char, mark: char) -> Option<Coordinate> {
+        let &(class, [mx, my]) = self.marks.get(&mark)?;
+        let &[x, y] = self.bases.get(&base)?.get(&class)?;
+        Some([x.checked_sub(mx)?, y.checked_sub(my)?])
+    }
+
+    pub(crate) fn positioning(&self, ids: &BTreeMap<char, u16>) -> Option<(PositionLookup, Gdef)> {
+        let active = self.active_classes();
+        if active.is_empty() {
+            return None;
+        }
+        let glyph_id = |ch: &char| GlyphId16::new(ids[ch]);
+        let anchor = |[x, y]: Coordinate| AnchorTable::format_1(x, y);
+        let mut marks = BTreeMap::new();
+        for (&ch, (class, point)) in &self.marks {
+            if is_nonspacing_mark(ch)
+                && let Some(index) = active.iter().position(|kind| kind == class)
+            {
+                marks.insert(ch, MarkRecord::new(index as u16, anchor(*point)));
+            }
+        }
+        let mark_ids: Vec<_> = marks.keys().map(glyph_id).collect();
+        let bases =
+            self.bases.values().map(|points| BaseRecord::new(active.iter().map(|class| points.get(class).copied().map(anchor)).collect())).collect();
+        let table = MarkBasePosFormat1::new(
+            mark_ids.iter().copied().collect(),
+            self.bases.keys().map(glyph_id).collect(),
+            MarkArray::new(marks.into_values().collect()),
+            BaseArray::new(bases),
+        );
+        let bases = self.bases.keys().map(|ch| (glyph_id(ch), 1));
+        let marks = ids.keys().filter(|&&ch| is_nonspacing_mark(ch) && !self.bases.contains_key(&ch)).map(|ch| (glyph_id(ch), 3));
+        let classes: ClassDef = bases.chain(marks).collect();
+        let lookup = PositionLookup::MarkToBase(Lookup::new(LookupFlag::empty(), vec![table]));
+        Some((lookup, Gdef::new(Some(classes), None, None, None)))
+    }
+}
+
+fn point(text: &str) -> Option<Coordinate> {
+    let (x, y) = text.split_once(':')?;
+    let bound = |value: &str| value.parse::<i16>().ok().filter(|v| (-16000..=16000).contains(v));
+    Some([bound(x)?, bound(y)?])
+}
+
+fn read_anchors(bases: &str, marks: &str, glyph: &impl Fn(&str) -> Result<char, String>) -> Result<Anchors, String> {
+    let mut anchors = Anchors::default();
+    let parse = |value: &str| {
+        let (class, position) = value.split_once(':')?;
+        Some((AnchorClass::parse(class)?, point(position)?))
+    };
+    for (ch, value) in rules(bases)? {
+        let ch = glyph(ch)?;
+        let (class, position) = parse(value).ok_or("Enter base anchors as A=top:300:700 or A=bottom:300:0.")?;
+        if anchors.bases.entry(ch).or_default().insert(class, position).is_some() {
+            return Err("Use one base anchor per glyph and position.".into());
+        }
+    }
+    for (ch, value) in rules(marks)? {
+        let ch = glyph(ch)?;
+        let (class, position) = parse(value).ok_or("Enter each mark anchor as a glyph, top or bottom, and two coordinates.")?;
+        if anchors.bases.contains_key(&ch) || anchors.marks.insert(ch, (class, position)).is_some() {
+            return Err("Use one mark anchor per mark glyph. Use different glyphs for base anchors.".into());
+        }
+    }
+    Ok(anchors)
+}
+
+fn component_depth(
+    ch: char,
+    composites: &BTreeMap<char, Vec<(char, Coordinate)>>,
+    depths: &mut BTreeMap<char, usize>,
+    level: usize,
+) -> Result<usize, String> {
+    let Some(parts) = composites.get(&ch) else { return Ok(0) };
+    let limit = "Use at most eight levels of glyph components without cycles.";
+    if level >= 8 {
+        return Err(limit.into());
+    }
+    if let Some(&depth) = depths.get(&ch) {
+        return if level + depth <= 8 { Ok(depth) } else { Err(limit.into()) };
+    }
+    let mut depth = 1;
+    for &(part, _) in parts {
+        depth = depth.max(1 + component_depth(part, composites, depths, level + 1)?);
+    }
+    depths.insert(ch, depth);
+    Ok(depth)
+}
+
+fn resolve(
+    ch: char,
+    inputs: &BTreeMap<char, Glyph>,
+    composites: &BTreeMap<char, Vec<(char, Coordinate)>>,
+    cache: &mut BTreeMap<char, Glyph>,
+    work: &mut usize,
+    anchors: &Anchors,
+) -> Result<(), String> {
+    if !composites.contains_key(&ch) || cache.contains_key(&ch) {
+        return Ok(());
+    }
+    if !inputs[&ch].0.is_empty() {
+        return Err(format!("Remove drawn outlines from the artboard that uses components.\n{ch}"));
+    }
+    let parts = &composites[&ch];
+    for (part, _) in parts {
+        resolve(*part, inputs, composites, cache, work, anchors)?;
+    }
+    let get = |part: &char| cache.get(part).unwrap_or(&inputs[part]);
+    let base = parts[0].0;
+    let advance = if anchors.attaches(ch) || anchors.attaches(base) { 0 } else { get(&base).1 };
+    let mut paths = Vec::new();
+    for (part, [x, y]) in parts {
+        let path = &get(part).0;
+        if path.is_empty() {
+            return Err(format!("Draw a closed outline for this component source.\n{part}"));
+        }
+        *work = work.checked_sub(path.elements().len()).ok_or("Use fewer or simpler glyph components.")?;
+        let moved = Affine::translate((f64::from(*x), f64::from(*y))) * path;
+        paths.push(PathData::from_bezpath(&moved));
+    }
+    let paths: Vec<_> = paths.iter().map(|path| (path, FillRule::NonZero)).collect();
+    let joined = craft_pathops::try_boolean_n(&paths, |inside| !inside.is_empty())
+        .map_err(|e| format!("Glyph components could not be joined.\n{ch}: {e:?}"))?
+        .to_bezpath();
+    if joined.elements().len() > 32000 {
+        return Err("Use at most 32,000 outline elements per composed glyph.".into());
+    }
+    cache.insert(ch, (joined, advance));
+    Ok(())
+}
+
+pub(crate) fn apply(
+    letters: &mut Letters,
+    components: &str,
+    bases: &str,
+    marks: &str,
+    sample: Option<&str>,
+    build_outlines: bool,
+) -> Result<Anchors, String> {
+    let glyph = |text: &str| {
+        let mut characters = text.trim().chars();
+        characters
+            .next()
+            .filter(|ch| characters.next().is_none() && letters.contains_key(ch))
+            .ok_or_else(|| format!("Use one mapped glyph character.\n{text}"))
+    };
+    let mut anchors = read_anchors(bases, marks, &glyph)?;
+    let move_anchor = |ch, point: &mut Coordinate| -> Result<(), String> {
+        if let Some(dx) = letters.fitted_offsets.get(&ch) {
+            let x = (f64::from(point[0]) + dx).round();
+            if !(f64::from(i16::MIN)..=f64::from(i16::MAX)).contains(&x) {
+                return Err("Keep anchors within the font coordinate range after fitting margins.".into());
+            }
+            point[0] = x as i16;
+        }
+        Ok(())
+    };
+    for (&ch, points) in &mut anchors.bases {
+        for point in points.values_mut() {
+            move_anchor(ch, point)?;
+        }
+    }
+    for (&ch, (_, point)) in &mut anchors.marks {
+        move_anchor(ch, point)?;
+    }
+    let mut composites = BTreeMap::new();
+    for (target, recipe) in rules(components)? {
+        let ch = glyph(target)?;
+        let mut parts: Vec<(char, Coordinate)> = Vec::new();
+        for spec in recipe.split('+') {
+            let (source, offset) = spec.split_once('@').map_or((spec, None), |(source, offset)| (source, Some(offset)));
+            let part = glyph(source)?;
+            let placement = match offset {
+                None => [0, 0],
+                Some("anchor") => {
+                    let (base, [x, y]) = parts.first().copied().ok_or("Start a component recipe with its base glyph.")?;
+                    let [mx, my] = anchors.placement(base, part).ok_or("Set matching base and mark anchors before attaching the accent.")?;
+                    [x.checked_add(mx).ok_or("Use a smaller component offset.")?, y.checked_add(my).ok_or("Use a smaller component offset.")?]
+                }
+                Some(value) => point(value).ok_or("Enter component offsets as x:y in font units.")?,
+            };
+            parts.push((part, placement));
+        }
+        if !(1..=8).contains(&parts.len()) || composites.insert(ch, parts).is_some() {
+            return Err("Use one recipe of up to eight components per glyph.".into());
+        }
+    }
+    let mut cache = BTreeMap::new();
+    let mut work = 200_000;
+    let mut depths = BTreeMap::new();
+    for &ch in composites.keys() {
+        component_depth(ch, &composites, &mut depths, 0)?;
+    }
+    if build_outlines {
+        for &ch in composites.keys().filter(|&&ch| sample.is_none_or(|sample| sample.contains(ch))) {
+            resolve(ch, &letters.glyphs, &composites, &mut cache, &mut work, &anchors)?;
+        }
+    }
+    letters.glyphs.extend(cache);
+    for &mark in anchors.marks.keys() {
+        if anchors.attaches(mark)
+            && let Some((_, advance)) = letters.glyphs.get_mut(&mark)
+        {
+            *advance = 0;
+        }
+    }
+    Ok(anchors)
+}
+
+pub(crate) fn include_sources(used: &mut std::collections::BTreeSet<char>, components: &str) -> Result<(), String> {
+    let rules = rules(components)?;
+    let mut pending: Vec<_> = used.iter().copied().collect();
+    while let Some(ch) = pending.pop() {
+        for (_, recipe) in rules.iter().filter(|(target, _)| target.trim().starts_with(ch) && target.trim().chars().count() == 1) {
+            for part in recipe.split('+') {
+                let source = part.split_once('@').map_or(part, |(source, _)| source);
+                if let Some(ch) = source.trim().chars().next()
+                    && used.insert(ch)
+                {
+                    pending.push(ch);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font_export::{Features, export};
+    use craft_geom::{Rect, Shape};
+
+    #[test]
+    fn components_inherit_base_advance_and_export_mark_positioning() -> Result<(), String> {
+        let base = Rect::new(10., 0., 400., 600.).to_path(0.1);
+        let accent = Rect::new(0., 0., 70., 90.).to_path(0.1);
+        let mut letters = Letters::from([('A', (base.clone(), 500)), ('B', (base, 500)), ('\u{300}', (accent, 100)), ('Á', (BezPath::new(), 900))]);
+        Features {
+            components: "Á=A+\u{300}@anchor".into(),
+            base_anchors: "A=bottom:300:650,B=bottom:260:-100".into(),
+            mark_anchors: "\u{300}=bottom:10:0".into(),
+            ..Default::default()
+        }
+        .apply(&mut letters)?;
+        assert_eq!((letters[&'Á'].0.bounding_box().y1, letters[&'Á'].1), (740., 500));
+        assert_eq!(letters[&'\u{300}'].1, 0);
+        assert!(export(&letters, "Proof", "", "svg").is_err());
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Proof", "AA -50", format)?;
+            let font = harfrust::FontRef::from_index(&bytes, 0).map_err(|e| e.to_string())?;
+            let data = harfrust::ShaperData::new(&font);
+            let shaper = data.shaper(&font).build();
+            for (text, x, y) in [("A\u{300}", -210, 650), ("B\u{300}", -250, -100)] {
+                let mut sample = harfrust::UnicodeBuffer::new();
+                sample.push_str(text);
+                sample.guess_segment_properties();
+                let shaped = shaper.shape(sample, harfrust::ShapeOptions::new());
+                assert_eq!(shaped.glyph_positions().len(), 2);
+                let mark = &shaped.glyph_positions()[1];
+                assert_eq!((mark.x_offset, mark.y_offset, mark.x_advance), (x, y, 0));
+            }
+        }
+        let base = Rect::new(10., 0., 400., 600.).to_path(0.1);
+        let accent = Rect::new(0., 0., 70., 90.).to_path(0.1);
+        let mut fitted = Letters::from([('A', (base, 500)), ('\u{300}', (accent, 100)), ('Á', (BezPath::new(), 900))]);
+        for ch in ['A', '\u{300}'] {
+            let glyph = fitted.glyphs.get_mut(&ch).unwrap();
+            fitted.fitted_offsets.insert(ch, 50. - glyph.0.bounding_box().x0);
+            *glyph = crate::font_spacing::spacing(&glyph.0, 50)?;
+        }
+        let anchors = apply(&mut fitted, "Á=A+\u{300}@anchor", "A=top:300:650", "\u{300}=top:10:0", None, true)?;
+        assert_eq!(anchors.placement('A', '\u{300}'), Some([280, 650]));
+        assert!(apply(&mut fitted, "Á=Á", "", "", Some("A"), true).is_err());
+        Ok(())
+    }
+}

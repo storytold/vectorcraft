@@ -71,7 +71,7 @@ impl Studio {
         if ext == "kern" {
             let params = serde_json::json!({
                 "sample": self.sample, "pairs": self.pairs, "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800),
-                "autoSpace": self.auto_space, "margin": self.margin, "gap": self.gap.unwrap_or(50)
+                "autoSpace": self.auto_space, "margin": self.margin, "gap": self.gap.unwrap_or(50), "features": self.features
             });
             let result = app.session.execute("document.suggestKerning", &params).map_err(|e| match e {
                 vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
@@ -157,6 +157,18 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
         ui.label(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order."));
         let mut changed = false;
+        ui.collapsing(tr("Glyph components and anchors"), |ui| {
+            for (caption, value) in [
+                ("Components (Á=A+´@300:720)", &mut s.features.components),
+                ("Base anchors (A=top:300:700)", &mut s.features.base_anchors),
+                ("Mark anchors (choose top or bottom)", &mut s.features.mark_anchors),
+            ] {
+                let label = ui.label(tr(caption));
+                changed |= ui.add(egui::TextEdit::multiline(value).desired_rows(2)).labelled_by(label.id).changed();
+            }
+            ui.label(tr("Use @anchor to align a mark to the first component's matching base anchor."));
+            ui.label(tr("Composed glyphs use the first component's advance, including when automatic margins are enabled."));
+        });
         for (label, field) in
             [("Family", &mut s.family), ("Characters", &mut s.sequence), ("Kerning (AV -60, To -30)", &mut s.pairs), ("Sample", &mut s.sample)]
         {

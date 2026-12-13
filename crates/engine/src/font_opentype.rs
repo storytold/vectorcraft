@@ -13,6 +13,12 @@ pub struct Features {
     pub preview_weight: u16,
     pub preview_alternate: u8,
     #[serde(skip_serializing_if = "String::is_empty")]
+    pub components: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base_anchors: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mark_anchors: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub small_caps: String,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub stylistic_sets: BTreeMap<u8, String>,
@@ -33,6 +39,9 @@ impl Default for Features {
             weight_masters: String::new(),
             preview_weight: 400,
             preview_alternate: 0,
+            components: String::new(),
+            base_anchors: String::new(),
+            mark_anchors: String::new(),
             small_caps: String::new(),
             stylistic_sets: BTreeMap::new(),
             fractions: String::new(),
@@ -44,6 +53,7 @@ impl Default for Features {
 
 #[derive(Default)]
 pub(crate) struct Plan {
+    pub anchors: crate::font_components::Anchors,
     pub ligatures: BTreeMap<Vec<char>, char>,
     pub alternates: BTreeMap<char, Vec<char>>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
@@ -85,7 +95,7 @@ impl Plan {
     }
 }
 
-fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
+pub(crate) fn rules(text: &str) -> Result<Vec<(&str, &str)>, String> {
     if text.len() > 4096 {
         return Err("Use at most 4,096 bytes per feature field.".into());
     }
@@ -123,6 +133,25 @@ impl Features {
     }
 
     pub fn apply(&self, letters: &mut Letters) -> Result<(), String> {
+        self.apply_features(letters, true)
+    }
+
+    pub(crate) fn validate_draft(&self, letters: &mut Letters) -> Result<(), String> {
+        self.apply_features(letters, false)
+    }
+
+    pub(crate) fn apply_spacing(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
+        letters.plan.anchors = self.component_plan(letters, Some(sample), true)?;
+        Ok(())
+    }
+
+    fn component_plan(&self, letters: &mut Letters, sample: Option<&str>, build: bool) -> Result<crate::font_components::Anchors, String> {
+        let anchors = crate::font_components::apply(letters, &self.components, &self.base_anchors, &self.mark_anchors, sample, build)?;
+        anchors.validate_export()?;
+        Ok(anchors)
+    }
+
+    fn apply_features(&self, letters: &mut Letters, build: bool) -> Result<(), String> {
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
         }
@@ -243,6 +272,7 @@ impl Features {
                 return Err("Use distinct contextual rules and mapped glyphs in one script.".into());
             }
         }
+        plan.anchors = self.component_plan(letters, None, build)?;
         letters.plan = plan;
         Ok(())
     }
@@ -277,7 +307,7 @@ fn weight_deltas(letters: &Letters, base: char, master: char) -> Result<Vec<Glyp
     }
     deltas.extend([
         GlyphDelta::required(0, 0),
-        GlyphDelta::required(*bw as i16 - *aw as i16, 0),
+        GlyphDelta::required(if letters.plan.anchors.attaches(base) { 0 } else { *bw as i16 - *aw as i16 }, 0),
         GlyphDelta::required(0, 0),
         GlyphDelta::required(0, 0),
     ]);
@@ -290,7 +320,9 @@ pub(crate) fn script_runs(text: &str, range: std::ops::Range<usize>, rtl: bool) 
     let mut runs = Vec::new();
     for (offset, ch) in text[range.clone()].char_indices() {
         let script = ch.script();
-        if matches!(script, WritingSystem::Common | WritingSystem::Inherited | WritingSystem::Unknown) {
+        if matches!(script, WritingSystem::Common | WritingSystem::Inherited | WritingSystem::Unknown)
+            || vectorcraft_text::retype::is_nonspacing_mark(ch)
+        {
             continue;
         }
         if current.is_some_and(|s| s != script) {
@@ -307,7 +339,7 @@ pub(crate) fn script_runs(text: &str, range: std::ops::Range<usize>, rtl: bool) 
     runs
 }
 
-fn script_tag(ch: char) -> Tag {
+pub(crate) fn script_tag(ch: char) -> Tag {
     let script = ch.script();
     let bytes = match script.short_name() {
         "Beng" => *b"bng2",
