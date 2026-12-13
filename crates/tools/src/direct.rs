@@ -34,6 +34,8 @@
 //! Both pick the key objects of a blend, and click or drag ruler guides ([`crate::rulerguide`]).
 //! A Cmd/Ctrl+Shift double-click with either one releases the ruler guide or guide path under the
 //! pointer ([`release_guide_at`]).
+//! Direct Selection also deletes a segment with Cmd/Ctrl+Alt-click and straightens it with
+//! Shift+Alt-click on a curve. Straight edges keep their Shift+Alt selection gesture.
 //! Direct Selection also edits a blend's spine: drag its points (Shift-click and, on a selected
 //! blend, the marquee pick several, which drag together; a key object on a point moves with it)
 //! and, once a point is clicked, its
@@ -64,7 +66,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use craft_geom::{Anchor, PathData, PathSeg, Point, Rect, Vec2};
+use craft_geom::{Anchor, BezPath, PathData, PathSeg, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::{Hit, HitKind, compound_part_at, hit_test, selected_hidden_at, symbol_part_at, symbol_part_outline_in_view};
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection, symbol_overrides};
@@ -120,6 +122,11 @@ struct HandlePress {
 #[derive(Clone, Debug)]
 enum State {
     Idle,
+    /// A modified press can edit a segment on a click or use ordinary selection on a drag.
+    SegmentEdit {
+        press: PointerEvent,
+        target: SegmentEdit,
+    },
     /// Dragging one of several picked direction handles: every picked handle moves by the same
     /// offset (`path.moveHandles`). `from` is where the pressed handle was, the point that snaps.
     Handles {
@@ -289,6 +296,7 @@ pub struct DirectSelectionTool {
     snapped: bool,
     /// The anchor under the pointer (Highlight anchors on mouse over): its path, where it is.
     hover: Option<(NodeId, Point)>,
+    segment_hover: Option<SegmentEdit>,
     guide: GuideEdit,
     /// The already selected anchor the press landed on: a click (no drag) selects it alone, as a
     /// drag moves every selected anchor with it.
@@ -324,6 +332,35 @@ pub struct DirectSelectionTool {
 }
 
 impl DirectSelectionTool {
+    fn segment_edit_at(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<SegmentEdit> {
+        let point = cx.point_tol();
+        if self.group
+            || self.cmd.lent
+            || SegmentOperation::from_mods(mods).is_none()
+            || hit_handle(cx, p, point).is_some()
+            || hit_anchor(cx, p, point).is_some()
+            || hit_center(cx, p, point).is_some()
+        {
+            return None;
+        }
+        // Match the controls that take Down before an ordinary path segment. This also
+        // keeps Cmd/Ctrl borrowing consistent with the preview.
+        let ev = PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(mods);
+        if CornerDrag::hit(cx, &ev, true).is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w))))
+            || (!over_path_type_anchor(cx, p) && BracketDrag::hit_any(cx, &ev).is_some())
+            || self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, point)).is_some()
+            || self.mesh.hit(cx, &cx.selection.objects, p).is_some()
+            || hit_spine_point(cx, p, point).is_some()
+            || hit_frame_edge(cx, p, cx.pick_tol()).is_some()
+            || hit_spine_segment(cx, p, cx.pick_tol()).is_some_and(|(_, _, _, straight)| !straight)
+            || crate::rulerguide::guide_at(cx, p).is_some()
+        {
+            return None;
+        }
+        let hit = hit_test(cx.doc, p, cx.selection_hit_options())?;
+        SegmentEdit::at(cx, &hit, p, mods)
+    }
+
     /// Whether a handle drag with `ev`'s modifiers mirrors the opposite handle: Cmd/Ctrl held
     /// without Alt, unless it is still the press that lent this tool for one gesture while another
     /// tool, such as the Pen, is chosen.
@@ -350,6 +387,7 @@ impl DirectSelectionTool {
             partial_grid: None,
             snapped: false,
             hover: None,
+            segment_hover: None,
             guide: GuideEdit::default(),
             click: None,
             click_segment: None,
@@ -450,7 +488,7 @@ impl DirectSelectionTool {
 /// Whether `id` may be picked while `scope` is isolated: it is that object, or it sits inside it.
 /// With no isolation, everything may be picked.
 pub(crate) fn in_scope(doc: &vectorcraft_doc::Document, scope: Option<NodeId>, id: NodeId) -> bool {
-    scope.is_none_or(|scope| doc.ancestry(id).is_some_and(|anc| anc.contains(&scope)))
+    crate::in_isolation(doc, scope, id)
 }
 
 /// Visit the nodes Direct Selection may pick. In isolation mode that is the isolated object and
@@ -961,6 +999,76 @@ struct SegmentHit {
     curved: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SegmentOperation {
+    Delete,
+    Straighten,
+}
+
+impl SegmentOperation {
+    fn from_mods(mods: Mods) -> Option<Self> {
+        match mods {
+            Mods { alt: true, cmd: true, shift: false, space: false, .. } => Some(Self::Delete),
+            Mods { alt: true, cmd: false, ctrl: false, shift: true, space: false } => Some(Self::Straighten),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SegmentEdit {
+    id: NodeId,
+    subpath: usize,
+    segment: usize,
+    operation: SegmentOperation,
+    revision: (u64, u64),
+}
+
+impl SegmentEdit {
+    fn at(cx: &ToolContext, h: &Hit, p: Point, mods: Mods) -> Option<Self> {
+        let operation = SegmentOperation::from_mods(mods)?;
+        if !matches!(h.kind, HitKind::Stroke | HitKind::Outline) {
+            return None;
+        }
+        let tol = cx.pick_tol();
+        let id = cx.doc.node(h.leaf).and_then(|node| compound_part_at(node, p, tol)).unwrap_or(h.leaf);
+        if !cx.doc.is_editable(id) || !matches!(cx.doc.node(id)?.kind, NodeKind::Path { .. }) {
+            return None;
+        }
+        let (_, subpath, segment, _) = crate::draw2::segment_in(cx, [id], p, tol)?;
+        // Straight edges keep the existing Shift+Alt selection gesture.
+        let sp = cx.doc.node(id)?.path_data()?.subpaths.get(subpath)?;
+        if operation == SegmentOperation::Straighten && sp.segment_is_line(segment) {
+            return None;
+        }
+        Some(Self { id, subpath, segment, operation, revision: cx.revision })
+    }
+
+    fn action(self) -> Action {
+        let operation = match self.operation {
+            SegmentOperation::Delete => "delete",
+            SegmentOperation::Straighten => "straighten",
+        };
+        Action::Exec("path.editSegment".into(), json!({"id": self.id.0, "subpath": self.subpath, "segment": self.segment, "operation": operation}))
+    }
+
+    fn overlay(self, cx: &ToolContext) -> Option<Overlay> {
+        if self.revision != cx.revision {
+            return None;
+        }
+        let sp = cx.doc.node(self.id)?.path_data()?.subpaths.get(self.subpath)?;
+        if self.segment >= sp.segment_count() {
+            return None;
+        }
+        let a = &sp.anchors[self.segment];
+        let b = &sp.anchors[(self.segment + 1) % sp.anchors.len()];
+        let mut path = BezPath::new();
+        path.move_to(a.p);
+        path.curve_to(a.h_out, b.h_in, b.p);
+        Some(Overlay::Path { path, color: cx.doc.layer_color(self.id), width: 2.5, dashed: false })
+    }
+}
+
 /// The group a Group Selection click on a selected object adds, given the object's `ancestry`
 /// (its layer and sublayers first, the object last). It walks up from the object and returns the
 /// first ancestor below the layer and its sublayers that is not yet selected. The walk stops at the
@@ -1062,9 +1170,10 @@ fn add_anchor_at(cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Action
 }
 
 impl Tool for DirectSelectionTool {
-    /// The pointer hovers nothing for the tool: no bracket is highlighted.
+    /// The pointer hovers nothing for the tool.
     fn hover_ended(&mut self, _cx: &ToolContext) {
         self.bracket_hover = None;
+        self.segment_hover = None;
     }
 
     fn id(&self) -> &'static str {
@@ -1101,8 +1210,12 @@ impl Tool for DirectSelectionTool {
     /// box the lent Selection tool shows still goes to that tool, and so does a press anywhere else,
     /// including one that a press of the tool gives to something it checks before the handles (a
     /// corner widget, a bracket of type on a path, a gradient mesh point).
+    /// Cmd/Ctrl+Alt keeps a press on a segment for deletion.
     fn keeps_cmd_press(&self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
-        if self.group || mods.alt || crate::select::bbox_handle_at(cx, p) {
+        if mods.alt {
+            return self.segment_edit_at(cx, p, mods).is_some();
+        }
+        if self.group || crate::select::bbox_handle_at(cx, p) {
             return false;
         }
         let point = cx.point_tol();
@@ -1216,9 +1329,11 @@ impl Tool for DirectSelectionTool {
             (PointerKind::DoubleClick, _) if !self.group => self.double_click(cx, ev, p),
             (PointerKind::Move, State::Idle) => {
                 self.hover = if self.group || !cx.highlight_anchors { None } else { hovered_anchor(cx, p) };
+                self.segment_hover = self.segment_edit_at(cx, p, ev.mods);
                 vec![]
             }
             (PointerKind::Down, _) => {
+                self.segment_hover = None;
                 // A press anywhere but on a handle lets the picked handles go.
                 let picks = self.picked_handles(cx);
                 self.handles.clear();
@@ -1301,7 +1416,7 @@ impl Tool for DirectSelectionTool {
                     return out;
                 }
                 if let Some(h) = hit_test(cx.doc, p, cx.selection_hit_options()) {
-                    return self.press_object(cx, ev, p, tol, h);
+                    return self.press_segment_or_object(cx, ev, tol, h);
                 }
                 if let Some(out) = self.press_hidden(cx, ev, p) {
                     return out;
@@ -1313,6 +1428,7 @@ impl Tool for DirectSelectionTool {
                 self.state = State::Marquee { start: p, cur: p, toggle: ev.mods.shift, enclosed: false, whole: ev.mods.alt };
                 vec![]
             }
+            (_, State::SegmentEdit { press, target }) => self.continue_segment_edit(cx, ev, press, target),
             (PointerKind::Drag, State::MoveAnchors { start, grab, began, segment }) => {
                 self.drag_move_anchors(cx, ev, p, (start, grab, began, segment))
             }
@@ -1474,6 +1590,9 @@ impl Tool for DirectSelectionTool {
                 }
                 if let Some((id, p)) = self.hover.filter(|_| matches!(self.state, State::Idle)) {
                     out.push(Overlay::Anchor { p, color: cx.doc.layer_color(id), filled: false, size: 8.0 });
+                }
+                if let Some(target) = self.segment_hover.filter(|_| matches!(self.state, State::Idle)).and_then(|target| target.overlay(cx)) {
+                    out.push(target);
                 }
                 out.extend(self.guide.overlays(cx));
                 out
@@ -1694,6 +1813,67 @@ impl DirectSelectionTool {
 mod tests;
 
 impl DirectSelectionTool {
+    /// Delay a modified segment click until release; other presses select normally.
+    fn press_segment_or_object(&mut self, cx: &ToolContext, ev: &PointerEvent, tol: f64, hit: Hit) -> Vec<Action> {
+        if !self.cmd.lent
+            && let Some(target) = SegmentEdit::at(cx, &hit, ev.pos, ev.mods)
+        {
+            self.state = State::SegmentEdit { press: *ev, target };
+            return vec![];
+        }
+        self.press_object(cx, ev, ev.pos, tol, hit)
+    }
+
+    /// Keep a modified press as a click until it moves beyond the normal drag threshold.
+    fn continue_segment_edit(&mut self, cx: &ToolContext, ev: &PointerEvent, press: PointerEvent, target: SegmentEdit) -> Vec<Action> {
+        // Segment indices and the fallback selection belong to the press snapshot.
+        if target.revision != cx.revision {
+            self.state = State::Idle;
+            return vec![];
+        }
+        let distance = ev.pos.distance(press.pos);
+        let threshold = cx.tol(3.0);
+        match ev.kind {
+            PointerKind::Drag if distance >= threshold => self.drag_pending_segment(cx, ev, press, target.operation),
+            PointerKind::Up => {
+                self.state = State::Idle;
+                if distance < threshold && SegmentOperation::from_mods(ev.mods) == Some(target.operation) { vec![target.action()] } else { vec![] }
+            }
+            _ => vec![],
+        }
+    }
+
+    /// A segment press that becomes a drag follows the underlying selection gesture, including
+    /// its first movement. Gather snap targets for the selection that the fallback press will set.
+    fn drag_pending_segment(&mut self, cx: &ToolContext, ev: &PointerEvent, press: PointerEvent, operation: SegmentOperation) -> Vec<Action> {
+        self.state = State::Idle;
+        let tol = cx.pick_tol();
+        let mut out = if operation == SegmentOperation::Delete {
+            self.press_group(cx, &press, press.pos, tol)
+        } else if let Some(hit) = hit_test(cx.doc, press.pos, cx.selection_hit_options()) {
+            self.press_object(cx, &press, press.pos, tol, hit)
+        } else {
+            vec![]
+        };
+        let State::MoveObject { start, grab, hold, edge, began, .. } = self.state else { return out };
+        let mut selection = cx.selection.clone();
+        for action in &out {
+            match action {
+                Action::Exec(cmd, args) if cmd == "select.set" => {
+                    let ids = args["ids"].as_array().into_iter().flatten().filter_map(|id| id.as_u64().map(NodeId));
+                    selection.set(ids);
+                }
+                Action::Exec(cmd, args) if cmd == "select.toggle" => {
+                    selection.toggle_all(args["id"].as_u64().map(NodeId));
+                }
+                _ => {}
+            }
+        }
+        let adjusted = ToolContext { selection: &selection, ..*cx };
+        out.extend(self.drag_move_object(&adjusted, ev, ev.pos, (start, grab, hold, edge, began)));
+        out
+    }
+
     /// A press where a clipping mask hides the art of a selected object (picked in the Layers
     /// panel, say) grabs the selection by it, as a press on its visible part does; `None`
     /// elsewhere, and with Shift (a marquee then adds to the selection).

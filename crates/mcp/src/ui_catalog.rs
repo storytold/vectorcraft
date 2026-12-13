@@ -123,6 +123,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("type.recentFont14", "Recent Font 14", "", "{} apply the 14. most recently used font"),
     ("type.recentFont15", "Recent Font 15", "", "{} apply the 15. most recently used font"),
     ("file.clearRecent", "Clear Recent Files", "", "{}"),
+    (
+        "type.createFont",
+        "Create Font…",
+        "",
+        "{} opens the font editor for character artboards. The editor previews text and exports TTF, OTF, WOFF, WOFF2, SVG and UFOZ files.",
+    ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
     (
         "ui.missingFontsDialog",
@@ -975,6 +981,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} → {current, units: the current workspace's units {stroke?, type?}, workspaces: every name, custom: the saved workspaces' records with their names}",
     ),
+    ("window.workspace.import", "Import Workspace…", "", "{path?} adds a saved workspace, keeping the current layout"),
+    ("window.workspace.export", "Export Workspace…", "", "{name, path?} writes a saved workspace file"),
     (
         "window.newWindow",
         "New Window",
@@ -1024,6 +1032,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} make the open document before the current one in tab order the current one, as a click on its tab does (before the first document it goes to the last, and from the Home screen to the last); each view window.newWindow opened is a step of its own; returns {index}, with `view` for a document with more than one view",
     ),
     ("tool.select", "Select Tool", "", "{tool: id} (see tools) → {tool}; a tool that cannot be chosen returns the error"),
+    (
+        "ui.transform.scalePercentage",
+        "Scale by Percentage…",
+        "",
+        "{} open the Scale dialog from the Transform panel using its current reference point → {dialog: object.scale}. Enter percentages; turn off Uniform to scale width and height separately. Requires a selection",
+    ),
     (
         "tool.selectLastSelection",
         "Select Last Selection Tool",
@@ -1202,7 +1216,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.brushOptions",
         "Brush Options…",
         "",
-        "{name?} (default: the selected path's brush, else the current brush) open its Brush Options, what double-clicking a brush in the Brushes panel opens (dialog `brushOptions`): Calligraphic (fields name, angle −180..180, roundness 0..100, size 0..1296 pt, angleMode/roundnessMode/sizeMode: fixed|random|pressure, angleVariation/roundnessVariation/sizeVariation), Bristle (fields name, shape, size, length, density, thickness, opacity, stiffness), Scatter (fields sizeMin/sizeMax/sizeMode, spacingMin/spacingMax/spacingMode, scatterMin/scatterMax/scatterMode, rotationMin/rotationMax/rotationMode with modes fixed|random|pressure, rotationRelativeTo: page|path, hueJitter 0..180°, saturationJitter 0..100%, brightnessJitter 0..100%), Art (fields width %, scaleMode: proportional|stretch|betweenGuides, guideStart/guideEnd % of the art length, direction: leftToRight|rightToLeft|topToBottom|bottomToTop, flipAlong, flipAcross) or Pattern (fields scale %, scaleMax %, scaleMode: fixed|pressure|tilt|bearing|rotation|stylusWheel, spacing %, fit: stretch|addSpace|approximate, flipAlong, flipAcross); Scatter, Art and Pattern also colorization: none|tints|tintsAndShades|hueShift, keyColor, and tips: true opens Colorization Tips (what each method does, beside a sample of the brush painted with it), as the Tips button beside Method does; OK runs brush.options only when its name or options changed; unchanged approval preserves the brush and adds no Undo",
+        "{name?} (default: the selected path's brush, else the current brush) open its Brush Options, what double-clicking a brush in the Brushes panel opens (dialog `brushOptions`): Calligraphic (fields name, angle −180..180, roundness 0..100, size 0..1296 pt, angleMode/roundnessMode/sizeMode: fixed|random|pressure, angleVariation/roundnessVariation/sizeVariation), Bristle (fields name, shape, size, length, density, thickness, opacity, stiffness), Scatter (fields sizeMin/sizeMax/sizeMode, spacingMin/spacingMax/spacingMode, scatterMin/scatterMax/scatterMode, rotationMin/rotationMax/rotationMode with modes fixed|random|pressure, rotationRelativeTo: page|path, hueJitter 0..180°, saturationJitter 0..100%, brightnessJitter 0..100%), Art (fields width %, scaleMode: proportional|stretch|betweenGuides, guideStart/guideEnd % of the art length, direction: leftToRight|rightToLeft|topToBottom|bottomToTop, flipAlong, flipAcross) or Pattern (fields scale %, scaleMax %, scaleMode: fixed|pressure|tilt|bearing|rotation|stylusWheel, spacing %, fit: stretch|addSpace|approximate, flipAlong, flipAcross); Scatter, Art and Pattern also colorization: none|tints|tintsAndShades|hueShift, keyColor, an eyedropper that samples the preview artwork in Hue Shift mode, and tips: true opens Colorization Tips (what each method does, beside a sample of the brush painted with it), as the Tips button beside Method does; OK runs brush.options only when its name or options changed; unchanged approval preserves the brush and adds no Undo",
     ),
     (
         "ui.brushObjectOptions",
@@ -1833,7 +1847,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.placementOptionsDialog",
         "Placement Options…",
         "",
-        "{ids?} open Placement Options for images `ids` (default: the selected ones; dialog `placementOptions`: preserve as in links.placementOptions, align as an index 0-8 row by row from the top left, clip; align and clip take input only while preserve is not bounds); OK runs links.placementOptions in the document it opened in, and refuses after that document is reverted or after an Undo, a Redo or a canceled edit that put back an earlier state there (reopen the dialog)",
+        "{ids?} open Placement Options for images `ids` (default: the selected ones; dialog `placementOptions`: preserve as in links.placementOptions, align as an index 0-8 row by row from the top left, clip; align and clip take input only while preserve is not bounds); OK runs links.placementOptions in the document it opened in, and refuses after that document is reverted or after an Undo, a Redo or a canceled edit that put back an earlier state there (reopen the dialog). OK refuses an `align` value that is not an integer from 0 to 8 and leaves the dialog open unless `preserve` is `bounds`. With `bounds`, OK omits an invalid `align` and keeps the saved alignment.",
     ),
     (
         "ui.relinkDialog",
@@ -2068,7 +2082,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.print",
         "Print…",
         "Cmd+P",
-        "{} open the Print dialog (listed last in ui.inspect's `dialogs`, with key null; fields: the print.setup settings, `preset` (setting it loads that print preset; Save Preset… saves them as one), `printer` (a print.printers name, or PDF File, with which Print saves the job as a PDF), `section` and `sheet`; on desktop, installed printers appear once the background lookup has returned and the dialog has applied the list; ui.dialog.set accepts a named printer once it appears in the list; PDF File is available at once; Print keeps the settings with the document and prints, Done (`choice`: done, then ui.dialog.confirm) only keeps them); with params {preset? (a print preset's name: its settings instead of the document's), settings? (over the document's or the preset's), printer? (print.printers name; \"\" the default), paper? (the printer driver's paper keyword, such as Letter or CR80: the queue is asked for that paper as the job's media on macOS and Linux; on Windows, with file output, with directPdf, or anything but a keyword it is an error; the Print dialog sends the driver's keyword for the Size chosen), toFile?, path?, format?: pdf|postscript, level?, flattenerPreset?, maxPages? (as engine file.print)} print without it: the print-ready PDF (engine file.print) goes to the printer, on macOS and Linux as one copy with the number of copies for the print queue to make (Windows and directPdf embed every copy) → {pages (every copy counted), printer, printed: true, copies?, collate? (given when the queue makes the copies), warnings}; with toFile, a path or no printing here (no print service) it is saved as a PDF at path (else a picked file, the web downloads it) → {path, pages, printed: false, warnings}; a PostScript file (format postscript, or a .ps path) is always saved that way; a job of more than maxPages pages is neither printed nor saved → {pages, format}",
+        "{} open the Print dialog (listed last in ui.inspect's `dialogs`, with key null; fields: the print.setup settings, `preset` (setting it loads that print preset; Save Preset… saves them as one), `printer` (a print.printers name, PDF File, with which Print saves the job as a PDF, or PostScript File, with which it saves a PostScript file at the Graphics language level and data format), `section` and `sheet`; on desktop, installed printers appear once the background lookup has returned and the dialog has applied the list; ui.dialog.set accepts a named printer once it appears in the list; PDF File and PostScript File are available at once; `ppd.path` (a .ppd file; Browse picks one) makes General › Media list the PPD's page sizes (`ppd.pageSize`); Print keeps the settings with the document and prints, Done (`choice`: done, then ui.dialog.confirm) only keeps them); with params {preset? (a print preset's name: its settings instead of the document's), settings? (over the document's or the preset's), printer? (print.printers name; \"\" the default), paper? (the printer driver's paper keyword, such as Letter or CR80: the queue is asked for that paper as the job's media on macOS and Linux; on Windows, with file output, with directPdf, or anything but a keyword it is an error; the Print dialog sends the driver's keyword for the Size chosen), toFile?, path?, format?: pdf|postscript, level?, dataFormat?, flattenerPreset?, maxPages? (as engine file.print)} print without it: the print-ready PDF (engine file.print) goes to the printer, on macOS and Linux as one copy with the number of copies for the print queue to make (Windows and directPdf embed every copy) → {pages (every copy counted), printer, printed: true, copies?, collate? (given when the queue makes the copies), warnings}; with toFile, a path or no printing here (no print service) it is saved as a PDF at path (else a picked file, the web downloads it) → {path, pages, printed: false, warnings}; a PostScript file (format postscript, or a .ps path) is always saved that way; a job of more than maxPages pages is neither printed nor saved → {pages, format}",
     ),
     (
         "print.printers",
@@ -2153,7 +2167,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "retype.cancelSearch",
         "Cancel Font Search",
         "",
-        "{} stop the search of the installed fonts that Type › Retype or the Retype panel's Find Matching Fonts runs in the background (its progress window's Cancel): it stops before its next file, and Retype changes nothing and the list stays as it was → {cancelled: n}",
+        "{} stop the image tracing or installed font search that Type › Retype or the Retype panel's Find Matching Fonts runs in the background (its progress window's Cancel): tracing stops at its next stage and font search before its next file; Retype changes nothing and the list stays as it was → {cancelled: n}",
     ),
     (
         "ui.runScript",

@@ -124,6 +124,7 @@ pub(crate) struct QuickAction {
 /// The panel for what is selected: the selection's kind as its heading, then its sections (Edit
 /// Artboards' with the Artboard tool, the document's with nothing selected).
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    super::transform::end_interrupted_rotate_preview(app, ui);
     let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet);
     let Some(key) = target_key(app) else {
         // The panel's own empty state, inside the roomy pad: the inspector's notice has no pad of its own.
@@ -262,13 +263,14 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
     if n_sel > 1 {
         section(tl!("Pathfinder")).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
-                for (icon, tip, op) in [
-                    ("squares-unite", tl!("Unite"), "unite"),
-                    ("squares-subtract", tl!("Minus Front"), "minusFront"),
-                    ("squares-intersect", tl!("Intersect"), "intersect"),
-                    ("squares-exclude", tl!("Exclude"), "exclude"),
+                for (icon, op) in [
+                    ("squares-unite", "unite"),
+                    ("squares-subtract", "minusFront"),
+                    ("squares-intersect", "intersect"),
+                    ("squares-exclude", "exclude"),
                 ] {
-                    IconButton::command(IconId::new(icon), CommandRef::new(format!("object.pathfinder.{op}"))).label(tip).show(ui);
+                    let name = super::pathfinder::operation_name(op).unwrap_or(op);
+                    IconButton::command(IconId::new(icon), CommandRef::new(format!("object.pathfinder.{op}"))).label(name).show(ui);
                 }
                 more_options(ui, "pathfinder", tl!("More Pathfinder options"));
             });

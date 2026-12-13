@@ -19,7 +19,9 @@ impl Session {
             && st.undo_group.is_none()
         {
             let isolation = st.isolation;
-            st.undo_group = Some(UndoGroup { first: None, journal: vec![], steps: vec![], label, paint, gradient_marks, isolation });
+            let isolation_changes = st.isolation_changes;
+            st.undo_group =
+                Some(UndoGroup { first: None, journal: vec![], steps: vec![], label, paint, gradient_marks, isolation, isolation_changes });
         }
     }
 
@@ -35,6 +37,7 @@ impl Session {
         for st in &mut self.docs {
             if !open.contains(&st.uid) && st.undo_group.is_none() {
                 let isolation = st.isolation;
+                let isolation_changes = st.isolation_changes;
                 st.undo_group = Some(UndoGroup {
                     first: None,
                     journal: vec![],
@@ -43,6 +46,7 @@ impl Session {
                     paint: paint.clone(),
                     gradient_marks,
                     isolation,
+                    isolation_changes,
                 });
             }
         }
@@ -148,7 +152,7 @@ impl Session {
                 st.selection = Arc::unwrap_or_clone(e.selection);
                 st.selections = st.selections.wrapping_add(1);
                 deselect_hidden(&self.menu, &st.doc, &mut st.selection);
-                st.restore_isolation(g.isolation, &undone);
+                st.restore_isolation(g.isolation, &undone, g.isolation_changes);
                 st.sync_new_art();
                 cmd::globaledit::follow_history(st);
                 st.drop_stale_variables_highlight();
@@ -277,11 +281,12 @@ impl Session {
         let paint = self.paint.clone();
         let joined = st.undo_group.as_ref().map(|g| (st.doc.clone(), st.selection.clone(), g.first.clone()));
         let isolation = st.isolation;
+        let isolation_changes = st.isolation_changes;
         if joined.is_none() {
             self.begin_undo_group();
         }
         let appearance_item = self.active_appearance_item.clone();
-        Some(UndoScope { uid, appearance_item, row_metadata, row_remaps, journal, joined, isolation, paint, color_mode_paints })
+        Some(UndoScope { uid, appearance_item, row_metadata, row_remaps, journal, joined, isolation, isolation_changes, paint, color_mode_paints })
     }
 
     /// Cancel a scope and replay paint/stroke commands as separate steps. `accept` must confirm
@@ -411,7 +416,7 @@ impl Session {
         let undone = std::mem::replace(&mut st.doc, doc);
         st.selection = selection;
         st.selections = st.selections.wrapping_add(1);
-        st.restore_isolation(scope.isolation, &undone);
+        st.restore_isolation(scope.isolation, &undone, scope.isolation_changes);
         cmd::globaledit::follow_history(st);
         st.drop_stale_variables_highlight();
         deselect_hidden(&menu, &st.doc, &mut st.selection);

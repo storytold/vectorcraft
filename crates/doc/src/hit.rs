@@ -530,10 +530,26 @@ fn plain<T>(mask: bool, f: impl FnOnce() -> T) -> T {
 /// art replaces as much other art as it needs room for, and art larger than [`LIVE_KEPT_SIZE`] is
 /// kept alone.
 fn drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Option<Rect>)> {
-    let f = DRAWN_ART.get()?;
-    if DRAWN_OFF.get() || !evaluates(n) || !draws_effects(symbols, n) {
+    if DRAWN_ART.get().is_none() || DRAWN_OFF.get() || !evaluates(n) || !draws_effects(symbols, n) {
         return None;
     }
+    evaluated_drawn(symbols, n)
+}
+
+/// The art compound shape `n` draws in Preview, its area painted by its own fills and strokes and
+/// with any geometry effects in it applied, as [`drawn`] evaluates and keeps it. Returns `None`
+/// in Outline mode, for other objects, while `n` or one of its direct members is isolated, when
+/// no evaluator is registered, or while a [`DrawnOff`] guard lives.
+fn compound_area(symbols: &SymbolBoxes, n: &Node, opt: HitOptions) -> Option<Rc<Vec<Node>>> {
+    if opt.outline || !n.is_compound_shape() || DRAWN_OFF.get() || edits_inside(n, opt.scope) {
+        return None;
+    }
+    evaluated_drawn(symbols, n).map(|(art, _)| art)
+}
+
+/// What the registered [`DrawnArt`] gives `n`, as [`drawn`] keeps it.
+fn evaluated_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Option<Rect>)> {
+    let f = DRAWN_ART.get()?;
     let doc = symbols.document();
     let inputs = live_inputs();
     let kept = DRAWN.with_borrow(|(kept, _)| kept.get(&n.id).filter(|e| e.of.is_of(doc, n, inputs)).map(|e| (e.of.art.clone(), e.reach)));
@@ -851,11 +867,11 @@ fn objects_at_repeated_after(doc: &Document, p: Point, opt: HitOptions, scope: O
 /// The most hits [`leaves_at`] lists.
 pub const MAX_LEAVES_AT: usize = 256;
 
-/// The hits under `p`, topmost first, at most [`MAX_LEAVES_AT`]: one for each object a click with
-/// Direct Selection picks there (a path, a compound path or an image, also inside a group), each
-/// found by a hit test ([`hit_test`]) that passes over the ones found before it. In isolation mode
-/// (`opt.scope`) only what is inside the isolated group or object is hit. Cmd/Ctrl-clicks with the
-/// Selection tool step through them (Select Behind).
+/// Returns up to [`MAX_LEAVES_AT`] hits under `p` for Select Behind, including individual members
+/// of groups and compound shapes. The single traversal keeps hits in stacking order, including
+/// unfilled interiors when enabled. When a container clips or draws its art with geometry effects,
+/// repeated hit tests find the remaining hits. In isolation mode (`opt.scope`), the search stays
+/// inside the isolated group or object.
 pub fn leaves_at(doc: &Document, p: Point, opt: HitOptions) -> Vec<Hit> {
     let _walk = ArtWalk::open();
     // A clipping mask, or a group drawn with its own geometry effects, hits by rules the single
@@ -884,9 +900,9 @@ fn leaves_at_repeated_after(doc: &Document, p: Point, opt: HitOptions, mut hits:
     hits
 }
 
-/// [`leaves_at`] in one traversal of the document, in the order repeated hit tests
-/// ([`hit_test_skipping`]) find them. `Err` with the hits found above it when a container under
-/// `p` clips or draws its art with its own geometry effects ([`leaves_in`]).
+/// Finds [`leaves_at`] hits in stacking order in one traversal of the document. Returns `Err`
+/// with the hits found above the first container that clips or draws its art with its own
+/// geometry effects ([`leaves_in`]).
 fn leaves_at_once(doc: &Document, p: Point, opt: HitOptions) -> Result<Vec<Hit>, Vec<Hit>> {
     let finish = |mut h: Hit| {
         h.contents_of = h.ancestry.iter().rev().copied().find(|a| doc.node(*a).is_some_and(edits_contents));
@@ -935,10 +951,10 @@ fn leaves_at_once(doc: &Document, p: Point, opt: HitOptions) -> Result<Vec<Hit>,
     Ok(hits.into_iter().map(finish).collect())
 }
 
-/// Every editable hit under `p` in `parent`, topmost first, added to `hits` up to
-/// [`MAX_LEAVES_AT`]: what [`hit_children`] finds first, then what it finds passing over each hit
-/// found before. `false` when `parent` or a container in it under `p` clips or draws its art with
-/// its own geometry effects, which [`hit_children`] hits by rules of their own.
+/// Adds editable hits under `p` in `parent` in stacking order up to [`MAX_LEAVES_AT`].
+/// A compound shape contributes member hits within its area, or a hit on the shape itself
+/// where no member hits. Returns `false` when `parent` or a container it visits clips or draws
+/// its art with its own geometry effects.
 fn leaves_in(
     parent: &Node,
     p: Point,
@@ -952,6 +968,11 @@ fn leaves_in(
     if parent.clips() || drawn_art(symbols, parent, opt.outline).is_some() {
         return false;
     }
+    let area = compound_area(symbols, parent, opt);
+    if area.as_deref().is_some_and(|art| !area_hits(art, p, opt, symbols)) {
+        return true;
+    }
+    let before = hits.len();
     for i in hit_order(parent, children, p) {
         if hits.len() >= MAX_LEAVES_AT {
             return true;
@@ -990,6 +1011,14 @@ fn leaves_in(
         if !whole {
             return false;
         }
+    }
+    if hits.len() == before
+        && hits.len() < MAX_LEAVES_AT
+        && let Some(art) = area.as_deref()
+        && !skip(parent.id)
+        && let Some(kind) = area_fallback_hit(parent, art, p, opt, symbols, true)
+    {
+        hits.push(Hit { leaf: parent.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 });
     }
     true
 }
@@ -1048,6 +1077,9 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
         return;
     }
     if parent.clips() && !edits_inside(parent, opt.scope) && children.first().is_some_and(|clip| !clip_contains(clip, p, opt.outline)) {
+        return;
+    }
+    if compound_area(symbols, parent, opt).as_deref().is_some_and(|art| !area_hits(art, p, opt, symbols)) {
         return;
     }
     for i in hit_order(parent, children, p) {
@@ -1276,6 +1308,22 @@ impl AncestorClips {
 
     pub fn contains(&self, p: Point) -> bool {
         self.0.iter().all(|clip| clip.contains(p))
+    }
+
+    /// The visible portions of a document-space line inside every ancestor mask.
+    /// Uses the same filled regions and boundary rules as path selection.
+    pub fn clip_line(&self, line: Line) -> Vec<Line> {
+        let probe = Probe::Path { segs: Rc::from(vec![(line.p0, line.p1)]), bounds: line.bounding_box() };
+        let clipped = self.0.iter().try_fold(probe, |probe, clip| {
+            if clip.parts.is_empty() {
+                return None;
+            }
+            clip.parts.iter().try_fold(probe, |probe, part| probe_in_regions(&part.regions, &probe))
+        });
+        match clipped {
+            Some(Probe::Path { segs, .. }) => segs.iter().map(|&(a, b)| Line::new(a, b)).collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// Whether an anchor is visible, including the effective boundaries of every mask.
@@ -1662,6 +1710,10 @@ fn hit_children(
     {
         return None;
     }
+    let area = compound_area(symbols, parent, opt);
+    if area.as_deref().is_some_and(|art| !area_hits(art, p, opt, symbols)) {
+        return None;
+    }
     for i in hit_order(parent, children, p) {
         let Some(c) = children.get(i) else { continue };
         if !may_hit(parent, i, c, p, opt, symbols, editable_only) || skip(c.id) {
@@ -1689,7 +1741,43 @@ fn hit_children(
         }
         chain.pop();
     }
-    None
+    let art = area.as_deref().filter(|_| !skip(parent.id))?;
+    let kind = area_fallback_hit(parent, art, p, opt, symbols, editable_only)?;
+    Some(Hit { leaf: parent.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 })
+}
+
+/// Tests whether `p` lies on or inside the evaluated compound area. With Path Only the whole area,
+/// filled or not, admits clicks on member paths; otherwise an unfilled area admits them only with
+/// [`HitOptions::unfilled_interiors`].
+fn area_hits(art: &[Node], p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+    let gate = HitOptions { path_only: false, unfilled_interiors: opt.unfilled_interiors || opt.path_only, ..opt };
+    area_hit(art, p, gate, symbols).is_some()
+}
+
+/// Returns the shape's own hit where no member hits. Members skipped by Select Behind can still
+/// prevent a hit on the shape itself.
+fn area_fallback_hit(parent: &Node, art: &[Node], p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> Option<HitKind> {
+    let kind = area_hit(art, p, opt, symbols)?;
+    let member_under = parent
+        .children()?
+        .iter()
+        .enumerate()
+        .any(|(i, c)| may_hit(parent, i, c, p, opt, symbols, editable_only) && object_hit(c, p, opt, symbols, editable_only));
+    (!member_under).then_some(kind)
+}
+
+/// What a click at `p` hits in `art`, the art compound shape [`compound_area`] gives: the kind of
+/// the topmost hit, whichever object of the art it is on. `None` when it hits none of it.
+fn area_hit(art: &[Node], p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
+    let _off = DrawnOff::set();
+    let mut kind = None;
+    art.iter().rev().any(|a| {
+        art_hit(a, p, opt, symbols, &mut |_, k| {
+            kind = Some(k);
+            true
+        })
+    });
+    kind
 }
 
 /// What a click at `p` hits in `art`, the art that group or layer `parent` draws with its own
