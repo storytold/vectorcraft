@@ -129,8 +129,7 @@ mod tests {
     fn suggestions_never_reverse_the_advance() {
         let left = Rect::new(10., 0., 50., 200.).to_path(0.1);
         let right = Rect::new(400., 0., 450., 200.).to_path(0.1);
-        let adjustment = pair_adjustment(&left, 500, &right, 40, &mut 500_000).ok().flatten().unwrap_or_default();
-        assert!(500 + i32::from(adjustment) > 0);
+        assert_eq!(pair_adjustment(&left, 500, &right, 40, &mut 500_000), Ok(Some(-499)));
     }
     #[test]
     fn staggered_serifs_only_face_the_opposite_stem() {

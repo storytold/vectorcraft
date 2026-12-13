@@ -152,7 +152,7 @@ fn checked_glyph(glyph: SimpleGlyph) -> Result<SimpleGlyph, String> {
 }
 
 fn has_rounded_fill(glyph: &SimpleGlyph) -> Result<bool, String> {
-    use craft_geom::{FillRule, PathData, Point};
+    use craft_geom::Point;
     let mut path = BezPath::new();
     for contour in &glyph.contours {
         let points: Vec<_> = contour.iter().map(|p| (Point::new(f64::from(p.x), f64::from(p.y)), p.on_curve)).collect();
@@ -177,10 +177,15 @@ fn has_rounded_fill(glyph: &SimpleGlyph) -> Result<bool, String> {
         }
         path.close_path();
     }
+    has_fill(&path)
+}
+
+pub(crate) fn has_fill(path: &BezPath) -> Result<bool, String> {
+    use craft_geom::{FillRule, PathData};
     if path.area().abs() > 0.001 {
         return Ok(true);
     }
-    let data = PathData::from_bezpath(&path);
+    let data = PathData::from_bezpath(path);
     let filled = craft_pathops::try_boolean_n(&[(&data, FillRule::NonZero)], |inside| !inside.is_empty())
         .map_err(|e| format!("The rounded outline could not be checked.\n{e:?}"))?;
     Ok(filled.to_bezpath().area() != 0.)

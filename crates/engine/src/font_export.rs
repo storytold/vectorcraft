@@ -160,14 +160,14 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
         return Err(bad(CMD, "Use an integer margin from 0 to 500."));
     }
     let st = session.doc()?;
-    let value = serde_json::to_value(&settings).map_err(|e| bad(CMD, e.to_string()))?;
+    let (mut letters, _) =
+        map_artboards(&st.doc.without_edit_modes(), &settings.sequence, settings.baseline, settings.auto_space, None).map_err(|e| bad(CMD, e))?;
+    settings.features.apply(&mut letters).map_err(|e| bad(CMD, e))?;
+    crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
     if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
         return Ok(json!({"changed":false}));
     }
-    let mut letters =
-        collect_spaced(&st.doc, &settings.sequence, settings.baseline, settings.auto_space, settings.margin).map_err(|e| bad(CMD, e))?;
-    settings.features.apply(&mut letters).map_err(|e| bad(CMD, e))?;
-    crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
+    let value = serde_json::to_value(&settings).map_err(|e| bad(CMD, e.to_string()))?;
     session.edit("Save Font Settings", move |doc, _| {
         doc.unknown.insert(KEY.into(), value);
         Ok(())
@@ -290,11 +290,15 @@ pub fn collect_spaced(doc: &Document, sequence: &str, baseline: u16, auto_space:
     collect_outlines(doc, sequence, baseline, auto_space, margin, None)
 }
 
-fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: bool, margin: u16, sample: Option<&str>) -> Result<Letters, String> {
-    if margin > 500 {
-        return Err("Use an integer margin from 0 to 500.".into());
-    }
-    let doc = &*doc.without_edit_modes();
+type GlyphBoard = (char, craft_geom::Rect, Affine);
+
+fn map_artboards(
+    doc: &Document,
+    sequence: &str,
+    baseline: u16,
+    auto_space: bool,
+    sample: Option<&str>,
+) -> Result<(Letters, Vec<GlyphBoard>), String> {
     if !sequence.is_empty() && sequence.chars().count() != doc.artboards.len() {
         return Err("Enter one character for each artboard, in artboard order.".into());
     }
@@ -345,6 +349,15 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
             }
         }
     }
+    Ok((letters, boards))
+}
+
+fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: bool, margin: u16, sample: Option<&str>) -> Result<Letters, String> {
+    if margin > 500 {
+        return Err("Use an integer margin from 0 to 500.".into());
+    }
+    let doc = &*doc.without_edit_modes();
+    let (mut letters, boards) = map_artboards(doc, sequence, baseline, auto_space, sample)?;
     let mut shapes = std::collections::BTreeMap::<char, Vec<(PathData, FillRule)>>::new();
     let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false)).collect();
     let symbols = doc.symbol_boxes();
@@ -486,6 +499,42 @@ mod tests {
         session.execute("document.exportFont", &params).map_err(|e| e.to_string())?;
         Ok(())
     }
+    #[test]
+    fn draft_settings_accept_an_open_path() -> Result<(), String> {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let mut path = BezPath::new();
+        path.move_to((10., 10.));
+        path.line_to((240., 60.));
+        path.line_to((150., 420.));
+        let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let settings = json!({"family":"Draft"});
+        session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        let before = session.journal.len();
+        let result = session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(result["changed"], false);
+        assert_eq!(session.journal.len(), before);
+        assert!(session.execute("document.exportFont", &json!({"format":"ttf"})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_settings_recheck_the_current_character_map() {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let settings = json!({"family":"Proof","features":{"alternates":"A=B"}});
+        doc.unknown.insert(KEY.into(), settings.clone());
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let before = session.journal.len();
+        assert!(session.execute("document.setFontSettings", &settings).is_err());
+        assert_eq!(session.journal.len(), before);
+    }
+
     #[test]
     fn proof_applies_indic_ligatures_and_isolates_direction_runs() -> Result<(), String> {
         let block = |w| (Rect::new(20., 0., w, 600.).to_path(0.1), 500);

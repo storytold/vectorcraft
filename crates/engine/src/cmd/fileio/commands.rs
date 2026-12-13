@@ -9,7 +9,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Font Settings",
             [],
             None,
-            "{family, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?} replaces the font settings in the document. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight and previewAlternate. The baseline defaults to 800 of 1,000 units. Omitted text fields default to empty strings. Set autoSpace to true to fit each advance to the outline plus a margin on each side (0 to 500 units, default 50).",
+            "{family, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?} checks the current artboard mapping and replaces the font settings in the document. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight and previewAlternate. The baseline defaults to 800 of 1,000 units. Omitted text fields default to empty strings. Set autoSpace to true to fit each advance to the outline plus a margin on each side (0 to 500 units, default 50).",
             has_doc,
             crate::font_export::save_settings
         ),
