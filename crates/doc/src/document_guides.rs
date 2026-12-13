@@ -284,6 +284,22 @@ impl Document {
         art
     }
 
+    /// Managed screen print marks on the first tagged top-level layer, with their recorded
+    /// artboard ids. Marks moved off that layer are ordinary artwork.
+    pub fn screen_print_marks_owners(&self) -> std::collections::HashMap<NodeId, u32> {
+        fn tag(n: &Node) -> Option<&str> {
+            n.extras().attrs.as_deref()?.data.iter().find(|(k, _)| k == "vc-screen-print-marks").map(|(_, v)| v.as_str())
+        }
+        self.layers
+            .iter()
+            .find(|l| tag(l) == Some("layer"))
+            .and_then(|l| l.children())
+            .into_iter()
+            .flatten()
+            .filter_map(|n| Some((n.id, tag(n)?.parse().ok()?)))
+            .collect()
+    }
+
     /// Put the ruler guide nodes a file holds where ruler guides go: directly in a layer or
     /// sublayer, above its art. A ruler guide below art in a layer moves up to the layer's other
     /// guides, keeping their order. A ruler guide anywhere else (at the top level, in a group or

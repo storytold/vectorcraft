@@ -460,3 +460,33 @@ fn matched_art_already_carried_by_a_selected_board_or_ancestor_moves_only_once()
         }
     }
 }
+
+#[test]
+fn matched_managed_marks_stay_snap_targets_until_their_owner_moves() {
+    for selected in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+        let marks = s.execute("addon.color.screenMarks", &json!({"positions": ["topLeft", "bottomRight"]})).unwrap();
+        let id = NodeId(marks["ids"][0].as_u64().unwrap());
+        let layer = NodeId(marks["layer"].as_u64().unwrap());
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.node_mut(layer).unwrap().locked = false;
+        let bounds = d.bounds_of(&[id], true).unwrap();
+        d.artboards[0].rect = Rect::new(1000.0, 1000.0, 1500.0, 1500.0);
+        let board = bounds.inflate(-0.75, -0.75);
+        s.execute("artboard.new", &json!({"x": board.x0, "y": board.y0, "width": board.width(), "height": board.height()})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        s.select_tool("artboard", ViewInfo::default()).unwrap();
+        s.set_tool_option("selected", &if selected { json!([1, 0]) } else { json!([1]) });
+        let view = ViewInfo { smart_guides: true, snap_to_point: false, ..ViewInfo::default() };
+        for (kind, x) in [(PointerKind::Down, 36.0), (PointerKind::Drag, 40.0), (PointerKind::Up, 40.0)] {
+            s.pointer(&PointerEvent::new(kind, x, 36.0), view).unwrap();
+        }
+        let d = &s.doc().unwrap().doc;
+        let dx = d.artboards[1].rect.x0 - board.x0;
+        assert_eq!((dx - 4.0).abs() < 1e-9, selected, "only stationary marks attract the board: {dx}");
+        assert_eq!(d.bounds_of(&[id], true), Some(if selected { bounds + craft_geom::Vec2::new(dx, 0.0) } else { bounds }));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(json!(s.doc().unwrap().doc), json!(before));
+    }
+}

@@ -602,6 +602,41 @@ fn scale_art_resizes_proportionally_without_snapping_to_its_art() {
     assert!((v["height"].as_f64().unwrap() - 113.0).abs() < 1e-9);
 }
 
+#[test]
+fn resize_snap_targets_follow_geometry_instead_of_managed_marks_ownership() {
+    for inside in [true, false] {
+        let mut widths = Vec::new();
+        for managed in [false, true] {
+            let mut d = two_boards();
+            d.artboards[1].id = d.artboards[0].id + 1;
+            let owner = d.artboards[usize::from(!inside)].id.to_string();
+            let layer = d.layers[0].id;
+            let id = d.alloc_id();
+            let x = if inside { 700.0 } else { 900.0 };
+            let art = craft_geom::shapes::rectangle(Rect::new(x, 50.0, x + 10.0, 60.0));
+            d.insert(Some(layer), 0, vectorcraft_doc::Node::path(id, art, vectorcraft_doc::Appearance::default_art())).unwrap();
+            if managed {
+                d.node_mut(layer).unwrap().edit_attrs(|a| a.data.push(("vc-screen-print-marks".into(), "layer".into())));
+                d.node_mut(id).unwrap().edit_attrs(|a| a.data.push(("vc-screen-print-marks".into(), owner)));
+            }
+            let (s, p) = (Selection::default(), paint());
+            let c = ToolContext { smart_guides: true, ..cx(&d, &s, &p) };
+            let mut t = ArtboardTool { active: 1, scale_art: true, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, 800.0, 100.0));
+            let params = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, x + 13.0, 100.0)));
+            let width = params["width"].as_f64().unwrap();
+            if inside {
+                assert!(width > x + 10.0 - 600.0, "art scaling with the board must not attract its handle: {params}");
+            } else {
+                assert!(width < x + 13.0 - 600.0, "stationary art outside the board must attract its handle: {params}");
+            }
+            widths.push(width);
+        }
+        assert_eq!(widths.len(), 2);
+        assert_eq!(widths[0], widths[1], "marks ownership must not change resize collection");
+    }
+}
+
 /// Over an artboard's right or bottom edge the cursor shows Move and a click selects that
 /// artboard, as on its left or top edge.
 #[test]
@@ -1051,5 +1086,85 @@ fn matched_art_is_excluded_from_move_snapping_but_remains_a_copy_target() {
         let params = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 154.0, 150.0).with_mods(alt)));
         assert_ne!(params["dx"], json!(4.0), "a copy can snap to the stationary original: {params}");
         assert!(params.get("matchedArt").is_none(), "Alt keeps the ordinary copy collection");
+    }
+}
+
+#[test]
+fn managed_marks_snap_only_when_their_owner_leaves_them_stationary() {
+    for (tag, managed, selected, locked, all, move_art) in [
+        ("1", true, false, false, false, true),
+        ("1", true, true, false, false, true),
+        ("1", true, true, true, false, true),
+        ("1", true, true, true, true, true),
+        ("1", true, true, false, false, false),
+        ("missing", true, false, false, false, true),
+        ("99999", true, false, false, false, true),
+        ("1", false, false, false, false, true),
+    ] {
+        let (mut d, id) = doc_with_rect();
+        let fill = d.bounds_of(&[id], true).unwrap();
+        let mut board = d.artboards[0].clone();
+        board.id = d.artboards[0].id + 1;
+        board.rect = fill.inflate(-0.75, -0.75);
+        d.artboards.push(board);
+        // The owner is far away: only the marks can pull this drag back.
+        d.artboards[0].rect = Rect::new(1000.0, 1000.0, 1500.0, 1500.0);
+        let owner = d.artboards[0].id.to_string();
+        let tag = if tag == "1" { &owner } else { tag };
+        let node = d.node_mut(id).unwrap();
+        node.edit_attrs(|a| a.data.push(("vc-screen-print-marks".into(), tag.into())));
+        let layer = d.layers[0].id;
+        if managed {
+            d.node_mut(layer).unwrap().edit_attrs(|a| a.data.push(("vc-screen-print-marks".into(), "layer".into())));
+        }
+        d.node_mut(layer).unwrap().locked = locked;
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { smart_guides: true, move_locked_with_artboard: all, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool { active: 1, others: if selected { vec![0] } else { vec![] }, move_art, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+        let params = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 154.0, 150.0)));
+        let has_owner = managed && tag == owner;
+        let carried = move_art && (!locked || all) && (!has_owner || selected);
+        assert_eq!(
+            params["dx"] == json!(4.0),
+            carried,
+            "managed={managed}, tag={tag}, selected={selected}, locked={locked}, all={all}, move_art={move_art}: {params}"
+        );
+        // Geometric ownership must follow the same owner rules without a matched-art override.
+        t.matched_art = None;
+        let moving = t.movable(&c, 1, selected);
+        t.begin_snapping(&c, 1, &moving, move_art, true);
+        let delta = t.snap_move(&c, d.artboards[1].rect, Vec2::new(4.0, 0.0), false);
+        assert_eq!(delta.x == 4.0, carried, "ordinary ownership: managed={managed}, tag={tag}, selected={selected}");
+        let alt = Mods { alt: true, ..Default::default() };
+        let params = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 154.0, 150.0).with_mods(alt)));
+        assert_ne!(params["dx"], json!(4.0), "copies can snap to original marks");
+    }
+}
+
+#[test]
+fn a_locked_board_keeps_managed_marks_as_snap_targets_when_their_owner_moves() {
+    for all in [false, true] {
+        let (mut d, id) = doc_with_rect();
+        let fill = d.bounds_of(&[id], true).unwrap();
+        let mut board = d.artboards[0].clone();
+        board.id += 1;
+        board.rect = fill.inflate(-0.75, -0.75);
+        d.artboards.push(board.clone());
+        board.id += 1;
+        board.rect = Rect::new(125.0, 125.0, 135.0, 135.0);
+        board.locked = true;
+        d.artboards.push(board);
+        d.artboards[0].rect = Rect::new(1000.0, 1000.0, 1500.0, 1500.0);
+        let owner = d.artboards[0].id.to_string();
+        d.node_mut(id).unwrap().edit_attrs(|a| a.data.push(("vc-screen-print-marks".into(), owner)));
+        let layer = d.layers[0].id;
+        d.node_mut(layer).unwrap().edit_attrs(|a| a.data.push(("vc-screen-print-marks".into(), "layer".into())));
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { smart_guides: true, move_locked_with_artboard: all, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool { active: 1, others: vec![0], ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+        let params = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 154.0, 150.0)));
+        assert_eq!(params["dx"] == json!(4.0), all, "only including protected artwork removes the stationary target: {params}");
     }
 }

@@ -203,18 +203,39 @@ impl ArtboardTool {
 
     /// Gather Smart Guide targets before the first preview. A move or resize excludes art carried
     /// by the artboards in `moving`. An Alt-drag copy keeps the originals as targets.
-    fn begin_snapping(&mut self, cx: &ToolContext, index: usize, moving: &[usize], art_moves: bool) {
+    fn begin_snapping(&mut self, cx: &ToolContext, index: usize, moving: &[usize], art_moves: bool, is_move: bool) {
         self.guides.clear();
         self.targets = cx.smart_guides.then(|| {
             let mut art: Vec<_> =
                 if art_moves { moving.iter().flat_map(|&i| cx.doc.art_moving_with(i, cx.move_locked_with_artboard)).collect() } else { vec![] };
-            if art_moves {
+            if art_moves && is_move {
                 art.extend(self.matched_art.filter(|id| {
                     cx.doc
                         .ancestry(*id)
                         .is_some_and(|a| a.iter().all(|id| cx.doc.node(*id).is_some_and(|n| n.rides_with_artboard(cx.move_locked_with_artboard))))
                         && (cx.move_locked_with_artboard || !cx.doc.locked_artboards_except(index).holds_id(*id))
                 }));
+            }
+            // Managed marks follow their recorded owner, even when another board contains or
+            // matches them. Keep stationary marks as targets and exclude marks carried outside
+            // the owner's bounds, using the owner's lock protection. Resizes instead scale
+            // geometrically collected art, regardless of marks ownership.
+            if art_moves && is_move {
+                let owners = cx.doc.screen_print_marks_owners();
+                art.retain(|id| owners.get(id).is_none_or(|owner| !cx.doc.artboards.iter().any(|a| a.id == *owner)));
+                for (id, owner) in owners {
+                    let owner = cx.doc.artboards.iter().position(|a| a.id == owner);
+                    let Some(owner) = owner else { continue };
+                    if moving.contains(&owner)
+                        && cx
+                            .doc
+                            .ancestry(id)
+                            .is_some_and(|a| a.iter().all(|id| cx.doc.node(*id).is_some_and(|n| n.rides_with_artboard(cx.move_locked_with_artboard))))
+                        && (cx.move_locked_with_artboard || !cx.doc.locked_artboards_except(owner).holds_id(id))
+                    {
+                        art.push(id);
+                    }
+                }
             }
             Targets::for_artboard(cx.doc, index, &art).styled(cx)
         });
@@ -533,7 +554,7 @@ impl Tool for ArtboardTool {
                         return out;
                     }
                     out.push(Action::Begin(label(m.alt).into()));
-                    self.begin_snapping(cx, index, &moving, self.move_art);
+                    self.begin_snapping(cx, index, &moving, self.move_art, true);
                 } else if m.alt != copy {
                     // Alt pressed or released mid-drag: start over as a copy or a move.
                     out.push(Action::Cancel);
@@ -563,7 +584,7 @@ impl Tool for ArtboardTool {
                 let mut out = vec![];
                 if !began {
                     out.push(Action::Begin("Resize Artboard".into()));
-                    self.begin_snapping(cx, index, &[index], self.scale_art);
+                    self.begin_snapping(cx, index, &[index], self.scale_art, false);
                 }
                 self.drag = Some(Drag::Resize { index, handle, rect, grab, began: true });
                 let proportional = m.shift || self.scale_art;
