@@ -9020,6 +9020,13 @@ fn the_canvas_measures_the_document_once_per_revision() {
         app_step(&mut app, &ctx, vec![]);
     }
     assert_eq!(measures() - before, 0, "frames that change nothing measure nothing");
+    app.session.execute("select.all", &json!({})).unwrap();
+    assert_eq!(app.session.active().unwrap().selection.len(), 20);
+    app_step(&mut app, &ctx, vec![]);
+    app.session.execute("select.none", &json!({})).unwrap();
+    assert!(app.session.active().unwrap().selection.is_empty());
+    app_step(&mut app, &ctx, vec![]);
+    assert_eq!(measures() - before, 0, "selection changes leave full drawing bounds cached");
     app.session.execute("shape.rectangle", &json!({"x": 500, "y": 400, "width": 10, "height": 10})).unwrap();
     for _ in 0..5 {
         app_step(&mut app, &ctx, vec![]);
