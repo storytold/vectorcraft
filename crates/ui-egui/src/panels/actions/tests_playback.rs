@@ -946,3 +946,33 @@ fn review_playback_rejects_malformed_outer_options_before_saving() {
         }
     }
 }
+
+/// Flattening a recorded batch must retain malformed step flags for preflight.
+#[test]
+fn malformed_step_options_survive_restrictive_batch_options() {
+    for (key, restrictive) in [("fileAccess", false), ("requireSavePath", true)] {
+        for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({})).unwrap();
+            let before = app.session.active().unwrap().doc.clone();
+            app.ui.actions.replace(ActionList::new());
+            push_set(
+                &mut app,
+                "Test",
+                vec![action(
+                    "Invalid",
+                    &[(
+                        "command.batch",
+                        json!({key: restrictive, "commands": [
+                            {"command": "shape.rectangle", "params": {"x": 0, "y": 0, "width": 20, "height": 20}, key: "invalid"},
+                            {"command": "shape.rectangle", "params": {"x": 30, "y": 0, "width": 20, "height": 20}}
+                        ]}),
+                    )],
+                )],
+            );
+            app.ui.action_playback.speed = speed;
+            assert!(play(&mut app, 0, 0).is_err(), "{key}: malformed step options must be refused");
+            assert_eq!(app.session.active().unwrap().doc, before, "preflight runs no drawing step");
+        }
+    }
+}

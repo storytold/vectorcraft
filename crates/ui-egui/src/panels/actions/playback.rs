@@ -30,9 +30,10 @@ fn playback_steps(action: &Action) -> Vec<PlayStep> {
                         if let Some(value) = step.params.get(key)
                             && (restrictive.is_some_and(|restricted| value.as_bool() == Some(restricted))
                                 || !(value.is_boolean() || (key == "fileAccess" && value.is_null())))
+                            && command.get(key).is_none_or(|value| value.is_boolean() || (key == "fileAccess" && value.is_null()))
                             && let Some(options) = command.as_object_mut()
                         {
-                            // Keep malformed batch options for preflight. Valid standalone paints remain a step option.
+                            // Keep malformed batch and step options for preflight. Valid standalone paints remain a step option.
                             options.insert(key.into(), value.clone());
                         }
                     }
