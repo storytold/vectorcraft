@@ -1,0 +1,258 @@
+//! Tests for reading and writing a GCC cutter's panel, with a port that records what it is given.
+
+use std::collections::VecDeque;
+
+use super::*;
+use crate::gcc::BladeOffset;
+
+/// What a [`Mock`] was given or did, in order.
+#[derive(Clone, Debug, PartialEq)]
+enum Event {
+    Wrote(Vec<u8>),
+    Discarded,
+    Closed,
+}
+
+/// A port that answers each query with the reads queued for it in `replies` (one inner list per
+/// query, each read bringing one piece), and nothing once they run out. `stale` arrives before the
+/// first query and is dropped by a discard.
+#[derive(Default)]
+struct Mock {
+    events: Vec<Event>,
+    replies: VecDeque<VecDeque<&'static [u8]>>,
+    current: VecDeque<&'static [u8]>,
+    stale: Option<&'static [u8]>,
+    files: bool,
+    reads: usize,
+    fail_close: bool,
+    cancel_on_discard: Option<std::sync::Arc<Control>>,
+    /// Cancels this control after the first read.
+    cancel_after_read: Option<std::sync::Arc<Control>>,
+}
+
+impl Mock {
+    fn answering(replies: &[&[&'static [u8]]]) -> Self {
+        Self { replies: replies.iter().map(|r| r.iter().copied().collect()).collect(), ..Self::default() }
+    }
+
+    fn wrote(&self) -> Vec<u8> {
+        self.events.iter().filter_map(|e| if let Event::Wrote(b) = e { Some(b.clone()) } else { None }).collect::<Vec<_>>().concat()
+    }
+}
+
+impl Port for &mut Mock {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        assert!(!self.events.contains(&Event::Closed), "written after the port closed");
+        self.events.push(Event::Wrote(bytes.to_vec()));
+        self.current = self.replies.pop_front().unwrap_or_default();
+        Ok(())
+    }
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reads += 1;
+        if let Some(control) = &self.cancel_after_read {
+            control.cancel();
+        }
+        let piece = match self.stale.take() {
+            Some(stale) => stale,
+            None => match self.current.pop_front() {
+                Some(piece) => piece,
+                None => return Ok(0),
+            },
+        };
+        let n = piece.len().min(buf.len());
+        buf[..n].copy_from_slice(&piece[..n]);
+        Ok(n)
+    }
+    fn discard_input(&mut self) -> io::Result<()> {
+        if let Some(control) = &self.cancel_on_discard {
+            control.cancel();
+        }
+        self.stale = None;
+        self.events.push(Event::Discarded);
+        Ok(())
+    }
+    fn answers(&self) -> bool {
+        !self.files
+    }
+    fn pause(&mut self) {}
+    fn close(&mut self) -> io::Result<()> {
+        self.events.push(Event::Closed);
+        if self.fail_close { Err(io::Error::other("close failed")) } else { Ok(()) }
+    }
+}
+
+const MODEL: &[u8] = b"0,1,Jaguar V 61\r\n";
+const CONDITIONS: &[u8] = b"1,30,95,275,3,1,0,0\r\n";
+const MEDIA: &[u8] = b"0,0,40000,24400\r\n";
+
+#[test]
+fn reading_asks_for_the_model_the_settings_and_the_media_in_turn() {
+    let mut mock = Mock::answering(&[&[MODEL], &[CONDITIONS], &[MEDIA]]);
+    let report = read(|| Ok(&mut mock), &Control::default()).unwrap();
+    assert_eq!(report.model.as_deref(), Some("Jaguar V 61"));
+    assert_eq!(report.conditions.force_g, 95);
+    assert_eq!(report.conditions.blade_offset, Some(BladeOffset::Mm0_275));
+    assert_eq!(report.media, Some(Media { length_mm: 1000.0, width_mm: 610.0 }));
+    assert!(report.unread.is_empty(), "{:?}", report.unread);
+    let expected = [
+        Event::Discarded,
+        Event::Wrote(Query::Model.bytes().to_vec()),
+        Event::Discarded,
+        Event::Wrote(Query::Conditions.bytes().to_vec()),
+        Event::Discarded,
+        Event::Wrote(Query::Media.bytes().to_vec()),
+        Event::Closed,
+    ];
+    assert_eq!(mock.events, expected);
+}
+
+#[test]
+fn a_reply_ends_at_its_lf_and_one_split_across_reads_is_joined() {
+    // The settings come in three pieces; nothing past the LF is read as part of the reply.
+    let mut mock = Mock::answering(&[&[MODEL], &[b"1,30,1", b"20,500,", b"3,1,0,0\r\nnot this"], &[MEDIA]]);
+    let report = read(|| Ok(&mut mock), &Control::default()).unwrap();
+    assert_eq!(report.conditions.force_g, 120);
+    assert_eq!(report.conditions.blade_offset, Some(BladeOffset::Mm0_5));
+    // Three reads for the settings, one each for the others: no read waits after a reply's LF.
+    assert_eq!(mock.reads, 5);
+}
+
+#[test]
+fn bytes_that_arrived_before_a_query_are_not_read_as_its_reply() {
+    let mut mock = Mock { stale: Some(b"9,9,Old Name\r\n"), ..Mock::answering(&[&[MODEL], &[CONDITIONS], &[MEDIA]]) };
+    let report = read(|| Ok(&mut mock), &Control::default()).unwrap();
+    assert_eq!(report.model.as_deref(), Some("Jaguar V 61"));
+}
+
+#[test]
+fn an_unreadable_model_or_media_is_listed_and_unreadable_settings_are_an_error() {
+    let mut mock = Mock::answering(&[&[b"0,1\r\n"], &[CONDITIONS], &[b"0,0,lots,24400\r\n"]]);
+    let report = read(|| Ok(&mut mock), &Control::default()).unwrap();
+    assert_eq!((report.model, report.media), (None, None));
+    assert_eq!(report.unread.len(), 2, "{:?}", report.unread);
+    assert!(report.unread[0].starts_with("model name: "), "{:?}", report.unread);
+    assert!(report.unread[1].starts_with("media size: "), "{:?}", report.unread);
+
+    let mut bad = Mock::answering(&[&[MODEL], &[b"1,30,heavy,275,3,1,0,0\r\n"]]);
+    assert!(matches!(read(|| Ok(&mut bad), &Control::default()), Err(PanelError::Invalid(_))));
+    assert_eq!(bad.events.last(), Some(&Event::Closed), "the port is closed after an error");
+}
+
+#[test]
+fn a_query_with_no_answer_names_the_query() {
+    let mut mock = Mock::answering(&[&[MODEL]]);
+    let err = read(|| Ok(&mut mock), &Control::default()).unwrap_err();
+    assert!(matches!(err, PanelError::NoAnswer("panel settings")), "{err}");
+    assert_eq!(err.to_string(), "the cutter did not answer the panel settings query");
+}
+
+#[test]
+fn a_file_cannot_answer_so_nothing_is_asked() {
+    let mut mock = Mock { files: true, ..Mock::default() };
+    assert!(matches!(read(|| Ok(&mut mock), &Control::default()), Err(PanelError::NoReplies)));
+    assert_eq!(mock.events, [Event::Closed]);
+}
+
+#[test]
+fn a_cancel_stops_reading_before_the_next_query() {
+    let control = std::sync::Arc::new(Control::default());
+    let mut mock = Mock { cancel_after_read: Some(std::sync::Arc::clone(&control)), ..Mock::answering(&[&[MODEL], &[CONDITIONS], &[MEDIA]]) };
+    assert!(matches!(read(|| Ok(&mut mock), &control), Err(PanelError::Canceled)));
+    assert_eq!(mock.wrote(), Query::Model.bytes(), "only the first query went out");
+
+    let canceled = Control::default();
+    canceled.cancel();
+    let mut opened = false;
+    let result = read(
+        || {
+            opened = true;
+            Ok(&mut mock)
+        },
+        &canceled,
+    );
+    assert!(matches!(result, Err(PanelError::Canceled)));
+    assert!(!opened, "a canceled read opens nothing");
+}
+
+#[test]
+fn writing_sends_the_panel_command_and_refuses_settings_before_opening() {
+    let settings = PanelSettings { blade_offset: Some(BladeOffset::Mm0_25), force_g: Some(150), ..PanelSettings::default() };
+    let mut mock = Mock::default();
+    write(|| Ok(&mut mock), Series::JaguarV, &settings, &Control::default()).unwrap();
+    assert_eq!(mock.wrote(), gcc::panel_settings(Series::JaguarV, &settings).unwrap());
+    assert_eq!(mock.events.last(), Some(&Event::Closed));
+
+    // 400 g is past the Expert II's 350 g, and no setting at all is nothing to write: neither opens
+    // the port.
+    for (series, refused) in
+        [(Series::ExpertII, PanelSettings { force_g: Some(400), ..PanelSettings::default() }), (Series::RxII, PanelSettings::default())]
+    {
+        let mut opened = false;
+        let result = write(
+            || {
+                opened = true;
+                Ok(&mut mock)
+            },
+            series,
+            &refused,
+            &Control::default(),
+        );
+        assert!(matches!(result, Err(PanelError::Invalid(_))), "{result:?}");
+        assert!(!opened);
+    }
+}
+
+#[test]
+fn cancellation_during_open_closes_without_writing() {
+    let settings = PanelSettings { force_g: Some(100), ..PanelSettings::default() };
+    for fail_close in [false, true] {
+        let control = Control::default();
+        let mut mock = Mock { fail_close, ..Mock::default() };
+        let result = write(
+            || {
+                control.cancel();
+                Ok(&mut mock)
+            },
+            Series::JaguarV,
+            &settings,
+            &control,
+        );
+        assert!(matches!(result, Err(PanelError::Canceled)), "{result:?}");
+        assert_eq!(mock.events, [Event::Closed]);
+    }
+    let mut mock = Mock { fail_close: true, ..Mock::default() };
+    assert!(matches!(write(|| Ok(&mut mock), Series::JaguarV, &settings, &Control::default()), Err(PanelError::Close(_))));
+    assert!(!mock.wrote().is_empty(), "an active request still writes");
+}
+
+#[test]
+fn cancellation_during_discard_closes_without_querying() {
+    let control = std::sync::Arc::new(Control::default());
+    let mut mock = Mock { cancel_on_discard: Some(control.clone()), ..Mock::default() };
+    assert!(matches!(read(|| Ok(&mut mock), &control), Err(PanelError::Canceled)));
+    assert_eq!(mock.events, [Event::Discarded, Event::Closed]);
+}
+
+#[test]
+fn unterminated_replies_are_rejected_before_parsing_numeric_prefixes() {
+    for prefix in [b"0,0,40000,24".as_slice(), &[b'1'; gcc::MAX_REPLY_LEN]] {
+        let mut mock = Mock::answering(&[&[MODEL], &[CONDITIONS], &[prefix]]);
+        let result = read(|| Ok(&mut mock), &Control::default());
+        assert!(matches!(result, Err(PanelError::Read(ref e)) if e.kind() == io::ErrorKind::InvalidData), "{result:?}");
+        assert_eq!(mock.events.last(), Some(&Event::Closed));
+    }
+}
+
+#[test]
+fn media_split_before_its_last_digits_and_a_reply_at_the_limit_are_complete() {
+    let mut mock = Mock::answering(&[&[MODEL], &[CONDITIONS], &[b"0,0,40000,24", b"400\r", b"\n"]]);
+    let report = read(|| Ok(&mut mock), &Control::default()).unwrap();
+    assert_eq!(report.media, Some(Media { length_mm: 1000.0, width_mm: 610.0 }));
+    const LIMIT: [u8; gcc::MAX_REPLY_LEN] = {
+        let mut bytes = [b'1'; gcc::MAX_REPLY_LEN];
+        bytes[gcc::MAX_REPLY_LEN - 1] = b'\n';
+        bytes
+    };
+    let mut mock = Mock::answering(&[&[&LIMIT]]);
+    assert_eq!(ask(&mut &mut mock, Query::Media, &Control::default()).unwrap(), LIMIT);
+}
