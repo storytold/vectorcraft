@@ -41,6 +41,7 @@ thread_local! {
     pub(crate) static SYMBOL_START: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Paired ink passes retried at the current sampling phase on this thread.
     static INK_RETRIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static FRAME_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -48,14 +49,38 @@ pub(crate) fn ink_retries() -> u64 {
     INK_RETRIES.get()
 }
 
+#[cfg(test)]
+pub(crate) fn frame_draws() -> u64 {
+    FRAME_DRAWS.get()
+}
+
 /// What [`Renderer::render_as`] returns: screen colors, ink amounts in the working CMYK space
 /// ([`Renderer::render_region_inks`]) or the black coverage of a CMYK document
-/// ([`Renderer::render_region_black_coverage`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FrameOutput {
+/// ([`Renderer::render_region_black_coverage`]). A sample collects the applicable ink buffers
+/// together with its display pixels.
+#[derive(Clone, Copy)]
+enum FrameOutput<'a> {
     Display,
     Inks,
     BlackCoverage,
+    Sample(&'a std::cell::RefCell<RegionPlanes>),
+}
+
+#[derive(Default)]
+struct RegionPlanes {
+    inks: Option<Vec<u8>>,
+    coverage: Option<Vec<u8>>,
+}
+
+/// Display pixels and optional CMYK buffers from the same region rendering. All buffers share
+/// the display frame's dimensions and row order.
+pub struct RegionSample {
+    /// RGBA display pixels and their frame dimensions.
+    pub display: Rendered,
+    /// Premultiplied working CMYK ink amounts, four bytes per pixel; absent for display-only views.
+    pub inks: Option<Vec<u8>>,
+    /// Rich-black eligibility, one byte per pixel; absent when the display skips that pass.
+    pub black_coverage: Option<Vec<u8>>,
 }
 
 impl Renderer {
@@ -223,7 +248,7 @@ impl Renderer {
         height: u32,
         view: Affine,
         opts: &RenderOptions,
-        output: FrameOutput,
+        output: FrameOutput<'_>,
         exact_pans: bool,
         cell: u32,
         patch: Option<&std::cell::Cell<bool>>,
@@ -239,6 +264,20 @@ impl Renderer {
                 let hairline = std::mem::replace(&mut self.hairline, f64::from(k));
                 let big: Rendered = self.render_as(doc, w * k, h * k, Affine::scale(f64::from(k)) * view, &hard, output, true, k, patch);
                 self.hairline = hairline;
+                if let FrameOutput::Sample(extra) = output {
+                    let mut extra = extra.borrow_mut();
+                    if let Some(inks) = &mut extra.inks {
+                        let mut small = vec![0; w as usize * h as usize * 4];
+                        downsample(inks, big.width as usize, k as usize, &mut small);
+                        *inks = small;
+                    }
+                    if let Some(coverage) = &mut extra.coverage {
+                        let rgba = coverage.iter().flat_map(|v| [*v; 4]).collect::<Vec<_>>();
+                        let mut small = vec![0; w as usize * h as usize * 4];
+                        downsample(&rgba, big.width as usize, k as usize, &mut small);
+                        *coverage = small.into_iter().step_by(4).collect();
+                    }
+                }
                 let mut pixels = P::blank(w as usize * h as usize);
                 downsample(&big.pixels, big.width as usize, k as usize, pixels.bytes_mut());
                 #[cfg(test)]
@@ -274,7 +313,7 @@ impl Renderer {
             None => (Ink::Display, None),
         };
         let symbols = doc.symbol_boxes().quick();
-        let display = output == FrameOutput::Display;
+        let display = matches!(output, FrameOutput::Display | FrameOutput::Sample(_));
         let plates = proof::plate_lut_kept(opts, doc, self.proof_plates.as_ref());
         self.proof_plates.clone_from(&plates);
         let hidden_inputs = Frame::hidden_inputs(opts);
@@ -308,7 +347,7 @@ impl Renderer {
         self.begin_frame();
         // View Opacity Mask: the mask's coverage in greyscale instead of the artwork.
         if let Some(m) = opts.mask_view.and_then(|id| doc.node(id)).and_then(|n| n.extras().mask.as_deref()) {
-            let pixels = if output == FrameOutput::BlackCoverage {
+            let pixels = if matches!(output, FrameOutput::BlackCoverage) {
                 P::blank(usize::from(w) * usize::from(h))
             } else {
                 P::from_bytes(
@@ -325,7 +364,7 @@ impl Renderer {
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
         let initial_budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-        let mut pixels = if output == FrameOutput::Inks || Self::blends_in_cmyk(doc, opts) {
+        let mut pixels = if matches!(output, FrameOutput::Inks) || Self::blends_in_cmyk(doc, opts) {
             // Blending in CMYK: one frame per ink plane, then their inks shown on screen (through a
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
             // are, images included).
@@ -357,7 +396,7 @@ impl Renderer {
             let deferred = self.stats.stacks_deferred;
             self.stats = stats;
             self.stats.stacks_deferred = deferred;
-            let pixels = if output == FrameOutput::Inks {
+            let pixels = if matches!(output, FrameOutput::Inks) {
                 ink::amounts(&cmy, &k)
             } else {
                 let rich = if ink::needs_black_coverage(opts) {
@@ -365,7 +404,10 @@ impl Renderer {
                 } else {
                     Vec::new()
                 };
-                if output == FrameOutput::BlackCoverage {
+                if let FrameOutput::Sample(extra) = output {
+                    *extra.borrow_mut() = RegionPlanes { inks: Some(ink::amounts(&cmy, &k)), coverage: (!rich.is_empty()).then(|| rich.clone()) };
+                }
+                if matches!(output, FrameOutput::BlackCoverage) {
                     // Store coverage in four bytes per pixel for the same downsampling as the frame.
                     for (i, pixel) in cmy.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         *pixel = [rich.get(i).copied().unwrap_or(0); 4];
@@ -379,7 +421,7 @@ impl Renderer {
             };
             drop((cmy, k));
             P::from_bytes(pixels)
-        } else if output == FrameOutput::BlackCoverage {
+        } else if matches!(output, FrameOutput::BlackCoverage) {
             P::blank(usize::from(w) * usize::from(h))
         } else {
             self.draw_frame(&frame, w, h)
@@ -540,6 +582,8 @@ impl Renderer {
     /// under them. The art blends only with itself, as it does on the canvas, where the paper is
     /// drawn apart from it: a Screen glow on the bare page stays visible on a white background (#6125).
     fn draw_frame<P: FramePixels>(&mut self, f: &Frame, w: u16, h: u16) -> P {
+        #[cfg(test)]
+        FRAME_DRAWS.set(FRAME_DRAWS.get().saturating_add(1));
         let (threads, opts) = (self.threads, f.opts);
         let kept = self.contexts.iter().position(|(t, c)| *t == threads && c.width() == w && c.height() == h);
         let mut ctx = match kept.map(|i| self.contexts.remove(i)) {
@@ -654,7 +698,7 @@ impl Renderer {
         self.region(doc, region, scale, opts, FrameOutput::Display)
     }
 
-    fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions, output: FrameOutput) -> Rendered<P> {
+    fn region<P: FramePixels>(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions, output: FrameOutput<'_>) -> Rendered<P> {
         let (w, h) = region_pixels(region, scale);
         let view = Affine::scale(scale) * Affine::translate((-region.x0, -region.y0));
         let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
@@ -668,6 +712,15 @@ impl Renderer {
     /// is drawn (no background) there is no ink. CMYK exports draw this.
     pub fn render_region_inks(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Vec<u8> {
         self.region(doc, region, scale, opts, FrameOutput::Inks).pixels
+    }
+
+    /// Render display pixels, ink amounts, and optional black coverage together, reusing each
+    /// plane draw. Non-CMYK and display-only views return no ink or coverage buffers.
+    pub fn render_region_sample(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> RegionSample {
+        let extra = std::cell::RefCell::new(RegionPlanes::default());
+        let display = self.region(doc, region, scale, opts, FrameOutput::Sample(&extra));
+        let RegionPlanes { inks, coverage } = extra.into_inner();
+        RegionSample { display, inks, black_coverage: coverage }
     }
 
     /// Render the premultiplied black coverage used to show rich black in a CMYK region.

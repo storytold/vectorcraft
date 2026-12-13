@@ -741,7 +741,9 @@ fn region_black_coverage_follows_the_screen_pass() {
     let on = RenderOptions { rich_black: true, ..Default::default() };
     let mut r = Renderer::new();
     let coverage = r.render_region_black_coverage(&d, region, 1.0, &on);
-    assert!(coverage[10 * 40 + 30] > coverage[10 * 40 + 10], "only vector black gets extra coverage");
+    assert_eq!(coverage.len(), 40 * 20);
+    assert_eq!(coverage[10 * 40 + 10], 0, "native image inks have no vector eligibility");
+    assert!(coverage[10 * 40 + 30] > 0, "vector black has coverage");
     for opts in [RenderOptions::default(), RenderOptions { mask_view: Some(id), ..on.clone() }] {
         let skipped = r.render_region_black_coverage(&d, region, 1.0, &opts);
         assert!(!skipped.is_empty());
@@ -753,4 +755,73 @@ fn region_black_coverage_follows_the_screen_pass() {
     assert!(!rgb.is_empty());
     assert_eq!(rgb.len(), coverage.len());
     assert!(rgb.iter().all(|v| *v == 0), "RGB does not use an ink coverage pass");
+}
+
+/// A bundled sample retains exactly the existing display, ink and eligibility results, including
+/// supersampling, transparent art, and views in which ink or coverage passes are skipped.
+#[test]
+fn region_sample_reuses_planes_without_changing_outputs() {
+    for mode in [ColorMode::Cmyk, ColorMode::Rgb] {
+        let mut d = doc(mode, None, Color::cmyk(0.0, 0.0, 0.0, 1.0), Blend::Normal, 0.5);
+        let image = black_image(&mut d);
+        add(&mut d, image);
+        let mut vector = rect(&mut d, Rect::new(10.0, 0.0, 20.0, 20.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let mask = rect(&mut d, Rect::new(10.0, 0.0, 20.0, 20.0), Color::WHITE);
+        vector.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let id = vector.id;
+        add(&mut d, vector);
+        let region = d.artboards[0].rect;
+        for opts in [
+            RenderOptions::default(),
+            RenderOptions { rich_black: true, ..Default::default() },
+            RenderOptions { supersample: true, ..Default::default() },
+            RenderOptions { rich_black: true, supersample: true, ..Default::default() },
+            RenderOptions { rich_black: true, mask_view: Some(id), ..Default::default() },
+            RenderOptions { outline: true, ..Default::default() },
+        ] {
+            let mut r = Renderer::new();
+            let before = crate::renderer::frame_draws();
+            let sample = r.render_region_sample(&d, region, 1.0, &opts);
+            let bundled = crate::renderer::frame_draws() - before;
+            let before = crate::renderer::frame_draws();
+            let display = r.render_region_with(&d, region, 1.0, &opts);
+            assert_eq!(sample.display.pixels, display.pixels);
+            if mode == ColorMode::Cmyk && !opts.outline && opts.mask_view.is_none() {
+                assert_eq!(sample.inks.unwrap(), r.render_region_inks(&d, region, 1.0, &opts));
+            } else {
+                assert!(sample.inks.is_none());
+            }
+            if mode == ColorMode::Cmyk && opts.rich_black && !opts.outline && opts.mask_view.is_none() {
+                assert_eq!(sample.black_coverage.unwrap(), r.render_region_black_coverage(&d, region, 1.0, &opts));
+                let separate = crate::renderer::frame_draws() - before;
+                assert!(bundled < separate, "bundled={bundled}, separate={separate}");
+            } else {
+                assert!(sample.black_coverage.is_none());
+            }
+        }
+        let opts = RenderOptions { hidden: d.layers.iter().map(|l| l.id).collect(), rich_black: true, ..Default::default() };
+        let empty = Renderer::new().render_region_sample(&d, region, 1.0, &opts);
+        assert!(!empty.display.pixels.is_empty());
+        assert!(empty.display.pixels.iter().all(|v| *v == 0));
+        if let Some(inks) = empty.inks {
+            assert_eq!(inks.len(), empty.display.pixels.len());
+            assert!(inks.iter().all(|v| *v == 0));
+        }
+        if let Some(coverage) = empty.black_coverage {
+            assert_eq!(coverage.len() * 4, empty.display.pixels.len());
+            assert!(coverage.iter().all(|v| *v == 0));
+        }
+    }
+}
+
+/// The public ink conversion agrees byte for byte with a rendered solid ink at off-grid values.
+#[test]
+fn display_inks_matches_canvas_between_table_nodes() {
+    let values = (0..=255).map(|k| [0.0, 0.0, 0.0, k as f32]).chain([[37.0, 123.0, 9.0, 71.0]]);
+    for values in values {
+        let inks = values.map(|v| v / 255.0);
+        let d = doc(ColorMode::Cmyk, Some(Color::cmyk(inks[0], inks[1], inks[2], inks[3])), Color::WHITE, Blend::Normal, 0.0);
+        let expected = display_inks(inks).map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        assert_eq!(&centre(&d)[..3], &expected);
+    }
 }

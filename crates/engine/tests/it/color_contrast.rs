@@ -165,3 +165,148 @@ fn cmyk_invisible_rows_respect_scope_and_explicit_parameters() {
         }
     }
 }
+
+/// Black eligibility hidden by colored inks must not reject a blend; a blend that removes
+/// those inks still has to reject differing visible black coverage.
+#[test]
+fn cmyk_coverage_variation_only_rejects_visible_differences() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    s.prefs.black_on_screen = "rich".into();
+    let inks = vectorcraft_doc::cmyk::Inks::new(200, 200, [0, 0, 0, 255].repeat(200 * 200)).unwrap();
+    let blob = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap();
+    let data = vectorcraft_format::base64_encode(&blob.bytes);
+    s.execute("file.place", &json!({"name": "black.tif", "dataBase64": data, "at": [100, 100], "link": false})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 100, "height": 200})).unwrap();
+    s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let full = json!({"x": 50, "y": 50, "width": 100, "height": 100});
+    s.execute("shape.rectangle", &full).unwrap();
+    s.execute("paint.setFill", &json!({"color": {"c": 50, "m": 0, "y": 0, "k": 0}})).unwrap();
+    s.execute("transparency.set", &json!({"blend": "multiply"})).unwrap();
+    s.execute("shape.rectangle", &full).unwrap();
+    s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 100, "y": 0, "k": 0}})).unwrap();
+    s.execute("transparency.set", &json!({"blend": "multiply"})).unwrap();
+    let colored = s.execute("color.contrast", &json!({})).unwrap();
+    assert!(colored["ratio"].as_f64().unwrap() > 1.0, "colored ink still contrasts: {colored}");
+    s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": 100}})).unwrap();
+    for opacity in [100.0, 99.9] {
+        s.execute("transparency.set", &json!({"blend": "screen", "opacity": opacity})).unwrap();
+        let err = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+        assert!(err.contains("not one color"), "visible pure-black differences at opacity={opacity}: {err}");
+    }
+    assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok());
+    let invisible = s.execute("color.contrast", &json!({"opacity": 0})).unwrap();
+    assert!((invisible["ratio"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+}
+
+/// Rounded ratings use the same off-grid ink conversion and sampled reference as the canvas.
+#[test]
+fn cmyk_rounded_rating_uses_canvas_conversion() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 20, "height": 20, "colorMode": "cmyk"})).unwrap();
+    s.prefs.black_on_screen = "accurate".into();
+    let back = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": 17.254902}})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    let front = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.fill_active = true;
+    let (_, backdrop) = vectorcraft_engine::cmd::contrast_measure(&s, &json!({})).unwrap();
+    let cms = vectorcraft_color::cms::active();
+    let region = craft_geom::Rect::new(9.5, 9.5, 10.5, 10.5);
+    let mut renderer = vectorcraft_render::Renderer::new();
+    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, ..Default::default() };
+    let hidden = vectorcraft_render::RenderOptions { hidden: [vectorcraft_doc::NodeId(front)].into_iter().collect(), ..opts.clone() };
+    let background = renderer.render_region_with(&s.doc().unwrap().doc, region, 4.0, &hidden).pixel(1, 1);
+    let rgb = |p: [u8; 4]| [p[0], p[1], p[2]].map(|v| f32::from(v) / 255.0);
+    for k in 0..=255 {
+        let color = vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, k as f32 / 255.0);
+        s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": f64::from(k) / 255.0}})).unwrap();
+        let painted = renderer.render_region_with(&s.doc().unwrap().doc, region, 4.0, &opts).pixel(1, 1);
+        let rounded = vectorcraft_color::wcag::contrast_ratio(rgb(painted), rgb(background));
+        let shown = backdrop.shown(&cms, &color);
+        let expected = backdrop.ratio(shown).min(rounded);
+        assert!(
+            (backdrop.rated(shown) - expected).abs() < 1e-6,
+            "K={k}, rated={}, expected={expected}, background={background:?}, back={back}",
+            backdrop.rated(shown)
+        );
+    }
+}
+
+/// A pin preview uses document ink conversion even when no selected paint can be measured.
+#[test]
+fn pinned_contrast_preview_follows_document_ink_mode() {
+    let cms = vectorcraft_color::cms::active();
+    let no_doc = Session::new();
+    assert!(no_doc.active().is_none());
+    let green = vectorcraft_color::Color::rgb(0.0, 1.0, 0.0);
+    assert_eq!(vectorcraft_engine::cmd::contrast_shown(&no_doc, &cms, &green), cms.display_rgb(&green));
+    for mode in ["rgb", "cmyk"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20, "colorMode": mode})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let region = craft_geom::Rect::new(9.5, 9.5, 10.5, 10.5);
+        for rich in [false, true] {
+            s.prefs.black_on_screen = if rich { "rich" } else { "accurate" }.into();
+            let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), rich_black: rich, skip_templates: true, ..Default::default() };
+            for (color, paint) in [
+                (vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 1.0), json!({"c": 0, "m": 0, "y": 0, "k": 100})),
+                (vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 0.5), json!({"c": 0, "m": 0, "y": 0, "k": 50})),
+                (green, json!("#00ff00")),
+                (vectorcraft_color::Color::rgb(0.2, 0.4, 0.6), json!("#336699")),
+            ] {
+                s.execute("paint.setFill", &json!({"color": paint})).unwrap();
+                let pixel = renderer.render_region_with(&s.doc().unwrap().doc, region, 4.0, &opts).pixel(1, 1);
+                let shown = vectorcraft_engine::cmd::contrast_shown(&s, &cms, &color);
+                for (channel, value) in shown.iter().enumerate() {
+                    assert!(
+                        (value - f32::from(pixel[channel]) / 255.0).abs() <= 2.0 / 255.0,
+                        "only channel rounding may differ: mode={mode}, rich={rich}, color={color:?}, preview={shown:?}, canvas={pixel:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// An offered correction must still be measurable when it reveals previously dormant coverage.
+#[test]
+fn cmyk_suggested_fixes_respect_black_coverage_uniformity() {
+    for k in (112u8..=168).step_by(4) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        s.prefs.black_on_screen = "rich".into();
+        s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        let inks = vectorcraft_doc::cmyk::Inks::new(100, 200, [0, 0, 0, k].repeat(100 * 200)).unwrap();
+        let blob = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap();
+        let data = vectorcraft_format::base64_encode(&blob.bytes);
+        s.execute("file.place", &json!({"name": "gray.tif", "dataBase64": data, "at": [50, 100], "link": false})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 0, "width": 100, "height": 200})).unwrap();
+        s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.execute("transparency.set", &json!({"opacity": f64::from(k) * 100.0 / 255.0})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+        s.execute("paint.setFill", &json!({"color": {"model": "gray", "k": 0.5}})).unwrap();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        s.fill_active = true;
+        s.execute("transparency.set", &json!({"opacity": 100, "blend": "overlay"})).unwrap();
+        let answer = s.execute("color.contrast", &json!({})).unwrap();
+        assert_eq!(answer["normalText"]["aa"], false, "the initial gray does not contrast: {answer}");
+        let fix = answer["fix"]["aa"].clone();
+        if fix.is_null() {
+            continue;
+        }
+        s.execute("paint.setFill", &json!({"color": fix})).unwrap();
+        s.fill_active = true;
+        let corrected = s.execute("color.contrast", &json!({}));
+        assert!(corrected.is_ok(), "K={k}: offered {fix}, but applying it failed: {corrected:?}");
+        assert_eq!(corrected.unwrap()["normalText"]["aa"], true, "K={k}: {fix}");
+    }
+}

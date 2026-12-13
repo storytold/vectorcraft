@@ -1077,6 +1077,8 @@ const PAPER: [f32; 3] = [1.0; 3];
 pub struct Backdrop {
     /// The background in display sRGB.
     against: [f32; 3],
+    /// Rounded background display average, independent of the measured color.
+    rounded_against: [f32; 3],
     /// The background cells and the levels the color is drawn through.
     cells: Vec<ContrastCell>,
     /// The background in working RGB, rounded to 8 bits, as the answer writes it.
@@ -1099,6 +1101,8 @@ pub struct Backdrop {
     inks: bool,
     /// Whether a zero-opacity level removes the entire selected contribution.
     invisible: bool,
+    /// Whether a blended sample must stay uniform when black coverage becomes visible.
+    check_black_coverage: bool,
 }
 
 /// One background cell and its levels. CMYK retains one cell per sampled pixel until display
@@ -1107,6 +1111,12 @@ pub struct Backdrop {
 struct ContrastCell {
     under: Planes,
     passes: Vec<Pass>,
+}
+
+/// A replay's display average and whether rich-black coverage makes it nonuniform.
+struct ContrastReplay {
+    display: [f32; 3],
+    mixed_black: bool,
 }
 
 fn average_display(colors: impl Iterator<Item = [f32; 3]>) -> [f32; 3] {
@@ -1199,15 +1209,22 @@ fn planes_of(cms: &vectorcraft_color::cms::Cms, rich_black: bool, inks: bool, c:
     ink_planes(inks, if c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0 { 0.0 } else { 1.0 })
 }
 
+#[cfg(test)]
+thread_local! {
+    static DISPLAY_CONVERSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The display sRGB the canvas shows for composited `planes`: in a CMYK document their inks
 /// through the color settings; with a rich black Appearance of Black, 100 % K alone shows darker
 /// by as much as the black coverage gray lets through, as the renderer composes the ink planes.
-fn planes_display(cms: &vectorcraft_color::cms::Cms, rich_black: bool, inks: bool, planes: Planes) -> [f32; 3] {
+fn planes_display(rich_black: bool, inks: bool, planes: Planes) -> [f32; 3] {
     if !inks {
         return planes[0];
     }
     let [c, m, y, k] = planes_cmyk(planes[0], planes[1][0]);
-    let rgb = cms.display_rgb(&Color::cmyk(c, m, y, k));
+    #[cfg(test)]
+    DISPLAY_CONVERSIONS.set(DISPLAY_CONVERSIONS.get().saturating_add(1));
+    let rgb = vectorcraft_render::display_inks([c, m, y, k]);
     if rich_black && c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0 { rgb.map(|v| v * planes[2][0].clamp(0.0, 1.0)) } else { rgb }
 }
 
@@ -1254,16 +1271,12 @@ impl Backdrop {
         if self.invisible {
             return self.against;
         }
-        average_display(self.cells.iter().map(|cell| {
-            let (color, alpha, _) = cell.passes.iter().fold((shown, 1.0f32, 1.0f32), |d, p| p.draw(d));
-            let front = if alpha >= 1.0 { color } else { over_planes(color, alpha, self.paper.unwrap_or(cell.under)) };
-            self.display(front)
-        }))
+        self.replay(shown, false).display
     }
 
     /// The display sRGB the canvas shows for composited `planes`.
     fn display(&self, planes: Planes) -> [f32; 3] {
-        planes_display(&vectorcraft_color::cms::active(), self.rich_black, self.inks, planes)
+        planes_display(self.rich_black, self.inks, planes)
     }
 
     /// The contrast ratio of `shown`, drawn as the measured color is drawn, against the background.
@@ -1271,32 +1284,60 @@ impl Backdrop {
         wcag::contrast_ratio(self.front(shown), self.against)
     }
 
-    /// [`Backdrop::ratio`] with every value rounded to 8 bits per channel: the color, the art
-    /// below each level, the background, the opacities, and the color and alpha each level gives.
-    fn ratio_at_eight_bits(&self, shown: Planes) -> f64 {
+    /// The ink or display planes of one cell after replay at the canvas's channel precision.
+    fn rounded_cell(&self, shown: Planes, cell: &ContrastCell) -> Planes {
         let eight = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
         let painted = |c: Planes| c.map(|p| p.map(eight));
-        let front = average_display(self.cells.iter().map(|cell| {
-            let (color, alpha, _) = cell.passes.iter().fold((painted(shown), 1.0f32, 1.0f32), |d, p| {
-                let (color, alpha, alone) = p.with(eight).draw(d);
-                (painted(color), eight(alpha), eight(alone))
-            });
-            let front = if alpha >= 1.0 { color } else { painted(over_planes(color, alpha, painted(self.paper.unwrap_or(cell.under)))) };
-            self.display(front).map(eight)
-        }));
-        let against = if self.inks {
-            average_display(self.cells.iter().map(|cell| self.display(painted(cell.under)).map(eight)))
-        } else {
-            self.against.map(eight)
-        };
-        wcag::contrast_ratio(front, against)
+        let (color, alpha, _) = cell.passes.iter().fold((painted(shown), 1.0f32, 1.0f32), |d, p| {
+            let (color, alpha, alone) = p.with(eight).draw(d);
+            (painted(color), eight(alpha), eight(alone))
+        });
+        if alpha >= 1.0 { color } else { painted(over_planes(color, alpha, painted(self.paper.unwrap_or(cell.under)))) }
     }
 
-    /// The ratio AA and AAA are rated on: the lower of [`Backdrop::ratio`] and
-    /// [`Backdrop::ratio_at_eight_bits`], so a color passes a level only when the canvas also
-    /// meets it with 8 bits per channel.
+    /// Replay once per cell, retaining the same coverage qualification for measurement, fixes,
+    /// and contour candidates. The display conversion also supplies the average, without a
+    /// second conversion of the foreground just to check coverage.
+    fn replay(&self, shown: Planes, rounded: bool) -> ContrastReplay {
+        let eight = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+        let mut first = None::<[f32; 3]>;
+        let (mut pure_black, mut mixed) = (false, false);
+        let display = average_display(self.cells.iter().map(|cell| {
+            let planes = if rounded {
+                self.rounded_cell(shown, cell)
+            } else {
+                let (color, alpha, _) = cell.passes.iter().fold((shown, 1.0f32, 1.0f32), |d, p| p.draw(d));
+                if alpha >= 1.0 { color } else { over_planes(color, alpha, self.paper.unwrap_or(cell.under)) }
+            };
+            let display = self.display(planes);
+            if self.check_black_coverage {
+                let [c, m, y, k] = planes_cmyk(planes[0], planes[1][0]);
+                pure_black |= c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0;
+                if let Some(first) = first {
+                    mixed |= display.iter().zip(first).any(|(a, b)| (a - b).abs() > 1.0 / 255.0);
+                } else {
+                    first = Some(display);
+                }
+            }
+            if rounded { display.map(eight) } else { display }
+        }));
+        ContrastReplay { display, mixed_black: pure_black && mixed }
+    }
+
+    /// The lower unrounded or 8-bit ratio used to grade AA and AAA. Zero means a blended
+    /// candidate makes black coverage visibly nonuniform, so it cannot be offered as a passing
+    /// correction or contour point. A measurement of that color reports an error instead.
     pub fn rated(&self, shown: Planes) -> f64 {
-        self.ratio(shown).min(self.ratio_at_eight_bits(shown))
+        if self.invisible {
+            return 1.0;
+        }
+        let (front, rounded) = (self.replay(shown, false), self.replay(shown, true));
+        if front.mixed_black || rounded.mixed_black {
+            return 0.0;
+        }
+        let eight = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+        let against = if self.inks { self.rounded_against } else { self.against.map(eight) };
+        wcag::contrast_ratio(front.display, self.against).min(wcag::contrast_ratio(rounded.display, against))
     }
 
     /// The background as `#rrggbb` in working RGB, the form a color param takes.
@@ -1315,10 +1356,13 @@ fn shown_rgb(cms: &vectorcraft_color::cms::Cms, rich_black: bool, c: &Color) -> 
     }
 }
 
-/// The display sRGB `color.contrast` measures a given color `c` as in session `s`, through `cms` and
-/// the on-screen Appearance of Black.
+/// The unrounded display sRGB `color.contrast` uses for a given color or background in session
+/// `s`, with its document color mode and on-screen Appearance of Black. CMYK documents separate
+/// the source color through `cms` and show the inks through the canvas conversion.
 pub fn contrast_shown(s: &Session, cms: &vectorcraft_color::cms::Cms, c: &Color) -> [f32; 3] {
-    shown_rgb(cms, s.prefs.black_on_screen == "rich", c)
+    let rich_black = s.prefs.black_on_screen == "rich";
+    let inks = s.active().is_some_and(|st| st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk);
+    planes_display(rich_black, inks, planes_of(cms, rich_black, inks, c))
 }
 
 /// Display sRGB `srgb` as a color in the model of `like`, as a pick on the Color Wheel stores it:
@@ -1447,18 +1491,22 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
     let mut uniform = true;
     // Keep sampled art separate from the paper so blend modes mix only with the art.
     let mut art = None;
+    let mut canvas_against = None;
     let paper_planes = if inks { ink_planes([0.0; 4], 1.0) } else { [PAPER; 3] };
     // CMYK retains each pixel's inks through composition and converts before averaging.
     let (against, backgrounds, written) = match p.get("against").filter(|_| !below) {
         None => {
             let sample = color_below(s, rich_black, None, &[], None).map_err(|e| bad(C, e))?;
             uniform &= sample.uniform;
+            if inks && sample.alpha >= 1.0 {
+                canvas_against = Some(sample.display);
+            }
             let backgrounds = if inks {
                 sample.pixels.iter().map(|(planes, alpha)| (over_planes(*planes, *alpha, paper_planes), 1.0)).collect::<Vec<_>>()
             } else {
                 vec![([wcag::over(sample.display, sample.alpha, PAPER); 3], 1.0)]
             };
-            let display = average_display(backgrounds.iter().map(|(planes, _)| planes_display(&cms, rich_black, inks, *planes)));
+            let display = average_display(backgrounds.iter().map(|(planes, _)| planes_display(rich_black, inks, *planes)));
             let working = to_8bit(cms.srgb_to_rgb(display));
             let against = cms.rgb_to_srgb(working.map(|v| f32::from(v) / 255.0));
             art = Some(if inks {
@@ -1475,7 +1523,7 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
             let color = color_value(v).ok_or_else(|| bad(C, format!("`{key}` must be a color or {}", "\"below\"")))?;
             // In a CMYK document the canvas shows an RGB or Lab color separated into inks.
             let under = planes_of(&cms, rich_black, inks, &color);
-            let shown = planes_display(&cms, rich_black, inks, under);
+            let shown = planes_display(rich_black, inks, under);
             (shown, vec![(under, 1.0)], to_8bit(cms.srgb_to_rgb(shown)))
         }
     };
@@ -1569,7 +1617,24 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
         Some(st) if !adjust.is_empty() => effects::addons::duotone::swatch_kinds(&st.doc),
         _ => HashMap::new(),
     };
-    Ok((color, Backdrop { against, cells, written, paper, stain, adjust, link, spots, rich_black, inks, invisible }))
+    let eight = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
+    let rounded_against = if inks {
+        canvas_against.unwrap_or_else(|| {
+            average_display(cells.iter().map(|cell| planes_display(rich_black, inks, cell.under.map(|p| p.map(eight))).map(eight)))
+        })
+    } else {
+        against.map(eight)
+    };
+    let check_black_coverage =
+        inks && rich_black && !invisible && cells.len() > 1 && steps.iter().any(|s| s.blend != BlendMode::Normal && s.opacity > 0.0);
+    let backdrop =
+        Backdrop { against, rounded_against, cells, written, paper, stain, adjust, link, spots, rich_black, inks, invisible, check_black_coverage };
+    // Use the candidate qualification here too: otherwise a suggested correction can be rejected
+    // when it is applied. Both precision replays can reveal previously dormant black coverage.
+    if check_black_coverage && color.is_some_and(|c| backdrop.rated(backdrop.shown_measured(&cms, &c)) == 0.0) {
+        return Err(bad(C, "the art behind the selection is not one color where it is read, and the color blends with it: give `against`"));
+    }
+    Ok((color, backdrop))
 }
 
 /// An object around the proxy's object: one in the document, or a group of the picked object's
@@ -2157,21 +2222,12 @@ fn color_below(s: &Session, rich_black: bool, hide: Option<&Part>, full: &[&Part
     let h = BELOW_SIDE / 2.0;
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
     // Template layers and guides are aids to drawing, not artwork: left out as exports leave them.
-    let opts = vectorcraft_render::RenderOptions {
-        background: None,
-        artboards: false,
-        hidden,
-        rich_black,
-        skip_templates: true,
-        ..Default::default()
-    };
+    let opts =
+        vectorcraft_render::RenderOptions { background: None, artboards: false, hidden, rich_black, skip_templates: true, ..Default::default() };
     let doc = copy.as_ref().unwrap_or(&st.doc);
     let mut renderer = vectorcraft_render::Renderer::new();
-    let img = renderer.render_region_with(doc, region, BELOW_SCALE, &opts);
-    // A CMYK document's art composites as ink planes: its ink amounts, premultiplied like the
-    // pixels' colors.
-    let inks = (doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).then(|| renderer.render_region_inks(doc, region, BELOW_SCALE, &opts));
-    let coverage_px = (rich_black && inks.is_some()).then(|| renderer.render_region_black_coverage(doc, region, BELOW_SCALE, &opts));
+    let sample = renderer.render_region_sample(doc, region, BELOW_SCALE, &opts);
+    let (img, inks, coverage_px) = (sample.display, sample.inks, sample.black_coverage);
     let px = img.pixels.as_chunks::<4>().0;
     let ink_px = inks.as_deref().map(|i| i.as_chunks::<4>().0);
     if px.is_empty() || ink_px.is_some_and(|i| i.len() != px.len()) || coverage_px.as_ref().is_some_and(|c| c.len() != px.len()) {
@@ -2179,11 +2235,9 @@ fn color_below(s: &Session, rich_black: bool, hide: Option<&Part>, full: &[&Part
         let planes = if inks.is_some() { ink_planes([0.0; 4], 1.0) } else { [display; 3] };
         return Ok(Sample { display, pixels: vec![(planes, alpha); px.len().max(1)], alpha, uniform: true });
     }
-    // The display, inks, and black coverage must each be uniform to within one byte value.
+    // Display and inks must be uniform to within one byte. Coverage remains per pixel for replay.
     let one = |px: &[[u8; 4]]| px.first().is_none_or(|first| px.iter().all(|p| p.iter().zip(first).all(|(a, b)| a.abs_diff(*b) <= 1)));
-    let uniform = one(px)
-        && ink_px.is_none_or(one)
-        && coverage_px.as_ref().is_none_or(|c| c.iter().min().zip(c.iter().max()).is_none_or(|(min, max)| max.abs_diff(*min) <= 1));
+    let uniform = one(px) && ink_px.is_none_or(one);
     // The pixels are premultiplied: the average is their sum over their alpha's.
     let sum = |px: &[[u8; 4]]| {
         let mut sum = [0.0f64; 4];
@@ -2271,4 +2325,29 @@ fn own_symbol(doc: &mut Document, inst: NodeId) -> Option<usize> {
         *symbol = name;
     }
     Some(doc.symbols.len() - 1)
+}
+
+#[cfg(test)]
+mod contrast_cache_tests {
+    use super::*;
+
+    /// Rating different picks converts their foregrounds, without converting the backdrop again.
+    #[test]
+    fn cmyk_ratings_reuse_the_background_display_average() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+        let (_, backdrop) = contrast_measure(&s, &json!({"color": "#ff00ff", "against": "#00ffff"})).unwrap();
+        let cms = vectorcraft_color::cms::active();
+        for color in [Color::WHITE, Color::BLACK, Color::cmyk(0.3, 0.7, 0.1, 0.2)] {
+            let shown = backdrop.shown(&cms, &color);
+            let before = DISPLAY_CONVERSIONS.get();
+            backdrop.front(shown);
+            let foreground = DISPLAY_CONVERSIONS.get() - before;
+            let before = DISPLAY_CONVERSIONS.get();
+            assert!(backdrop.rated(shown).is_finite());
+            let rated = DISPLAY_CONVERSIONS.get() - before;
+            assert!(foreground > 0);
+            assert!(rated <= foreground * 2, "only the unrounded and rounded foregrounds convert: front={foreground}, rated={rated}");
+        }
+    }
 }
