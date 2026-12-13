@@ -274,11 +274,14 @@ pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::Opacit
     vectorcraft_doc::depth::with_deep_stack(|| {
         let mut s = Sampler {
             doc,
+            placed: &|_, _| None,
             opts,
             raster_sample: 1,
             symbol_nodes: doc.symbols.iter().map(|s| s.art.count()).sum(),
             work: MAX_WORK,
+            initial_hit: false,
             exhausted: false,
+            alpha: 1.0,
             patterns: 0,
         };
         let mut levels = (0..MAX_NESTING).map(|_| None).collect::<Vec<_>>();
