@@ -1213,6 +1213,40 @@ fn a_gpgl_force_past_what_silhouette_takes_is_refused() {
 }
 
 #[test]
+fn converted_forces_are_checked_against_the_target_generation() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    for generation in [Generation::Legacy, Generation::Cameo3, Generation::Cameo4] {
+        for force in [None, Some(20), Some(48)] {
+            let options = Options { tooling: Tooling { force, ..Tooling::default() }, machine: machine("graphtec-fc9000-100"), ..Options::default() };
+            let mut plan = plan(&[&line], &options).unwrap();
+            plan.language = Language::Silhouette(generation);
+            let result = program(&plan);
+            if force == Some(48) {
+                assert!(matches!(result, Err(Error::Invalid(m)) if m.contains("force 48")), "{generation:?}");
+            } else {
+                let lines = result.unwrap().0.transcript();
+                assert_eq!(lines.iter().any(|l| l.starts_with("FX20")), force.is_some(), "{lines:?}");
+            }
+        }
+    }
+    // A machine-specific range is retained only for the generation it was planned for.
+    let options = Options {
+        language: Language::Silhouette(Generation::Cameo4),
+        tooling: Tooling { tool: Tool::AutoBlade, force: Some(40), ..Tooling::default() },
+        machine: machine("silhouette-cameo-5"),
+        ..Options::default()
+    };
+    let mut plan = plan(&[&line], &options).unwrap();
+    assert!(program(&plan).is_ok());
+    // Changing an operation's force also requires validation, even in the same generation.
+    plan.job.operations[0].settings.force = Some(48);
+    assert!(matches!(program(&plan), Err(Error::Invalid(m)) if m.contains("force 48")));
+    plan.job.operations[0].settings.force = Some(40);
+    plan.language = Language::Silhouette(Generation::Legacy);
+    assert!(matches!(program(&plan), Err(Error::Invalid(m)) if m.contains("force 40")));
+}
+
+#[test]
 fn planning_a_silhouette_force_without_a_machine_checks_the_generation_range() {
     let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
     for generation in [Generation::Legacy, Generation::Cameo3, Generation::Cameo4] {

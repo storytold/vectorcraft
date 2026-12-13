@@ -349,8 +349,8 @@ pub struct Plan {
     pub speed_in_cm_s: bool,
     /// The job was planned for plain GP-GL, so its operations leave out the speed in `tooling`.
     pub speed_in_tooling: bool,
-    /// The job was planned for a machine, so its forces are within that machine's range.
-    pub force_for_machine: bool,
+    /// The generation and force validated against a machine's range when the job was planned.
+    pub validated_force: Option<(Generation, u32)>,
     /// Media millimeters to document points, for the first copy: other copies map beside the art.
     pub to_document: Affine,
     /// What the blade traces, in order, media mm: each path once per pass, with the overcut.
@@ -544,7 +544,10 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         tooling: *tooling,
         speed_in_cm_s: options.machine.is_some_and(|m| m.conditions.is_some()),
         speed_in_tooling: options.language == Language::Gpgl,
-        force_for_machine: options.machine.is_some(),
+        validated_force: match (options.language, options.machine, tooling.force) {
+            (Language::Silhouette(generation), Some(_), Some(force)) => Some((generation, force)),
+            _ => None,
+        },
         to_document,
         toolpaths,
         travel,
@@ -643,12 +646,12 @@ pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
                     )));
                 }
             }
-            // A force planned for plain GP-GL, or planned without a machine, is refused when a
-            // Silhouette machine of the generation does not take it. A plan made for this dialect
-            // and a machine had its force checked against that machine's range when it was planned.
+            // A machine-specific force applies only to the value and generation validated during
+            // planning. Other forces must fit every machine of the target generation, regardless
+            // of where the source language stores its speed.
             let strongest = silhouette_max_force(generation);
             let mut carried =
-                plan.job.operations.iter().filter_map(|o| o.settings.force).filter(|_| plan.speed_in_tooling || !plan.force_for_machine);
+                plan.job.operations.iter().filter_map(|o| o.settings.force).filter(|force| plan.validated_force != Some((generation, *force)));
             if let Some(force) = carried.find(|f| !(1..=strongest).contains(f)) {
                 return Err(Error::Invalid(format!("the force {force} is outside 1 to {strongest}, the forces {} takes", plan.language.name())));
             }

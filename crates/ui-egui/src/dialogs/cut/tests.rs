@@ -183,6 +183,9 @@ fn a_graphtec_gpgl_job_sends_its_tool_condition_and_acceleration() {
     set(&mut app, "language", json!("hpgl"));
     let dry = app.run("ui.cutDryRun", json!({})).unwrap();
     assert_eq!(dry["transcript"][0], "IN;", "{dry}");
+    for command in ["VS25;", "FS15;"] {
+        assert!(dry["transcript"].as_array().unwrap().contains(&json!(command)), "{dry}");
+    }
     assert!(!dry["transcript"].as_array().unwrap().iter().any(|line| line.as_str().is_some_and(|line| line.starts_with("AS"))), "{dry}");
 }
 
