@@ -1955,9 +1955,9 @@ fn retype_pieces(d: &Document, roots: &[NodeId], threshold: Option<u8>) -> Resul
                 match (threshold, MAX_PIECES.saturating_sub(pieces.len())) {
                     (None, _) => {}
                     // No letter would be taken: the image is not traced.
-                    (Some(_), 0) => {
+                    (Some(threshold), 0) => {
                         image::validate(d, n, img)?;
-                        truncated = true;
+                        truncated |= threshold != 0;
                     }
                     (Some(threshold), room) => pieces.extend(image::letters(d, n, img, threshold, room, &mut next_letter, &mut truncated)?),
                 }

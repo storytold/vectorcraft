@@ -16076,7 +16076,7 @@ installed fonts that are not loaded yet are searched for outlined shapes only; a
 with the fonts such a search loads. Families named in `fonts` can be loaded on demand and used for image letters.
 
 The image stays. The matched letters become point type just above it, one object per matched run of a row, filled
-with the mean color of the image's solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
+with the mean color of the retained letters' solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
 is not grayscale, which draws without it), with the image's opacity and blend mode. The image leaves the selection
 when any of its text became type. Letters that touch trace as one shape and stay in the image, as does light lettering
 on a dark background. An unmatched letter ends the current run, so one row can produce several objects.
@@ -16093,7 +16093,8 @@ from the remaining candidate regions may leave out extra rows while keeping punc
 Passing the ink-part limit truncates the image rather than failing. The cutoff search honors Cancel.
 If no text becomes type, the error reports when a processing limit omitted shapes or image parts.
 Image letters also share the command's 2,048-piece limit with selected outlines;
-that limit can stop within a row, even below 4,096 ink parts. Readable images past that limit are skipped, but missing
+that limit can stop within a row, even below 4,096 ink parts. An image skipped at threshold zero does not set
+`truncated`, because it cannot contribute ink. Readable images past that limit are skipped, but missing
 or unreadable image data still stops the command without changes. In the desktop app, image tracing runs in the
 background with Cancel, including with `installed: false`. Results apply only while the document and selection still
 match. Setting an image's text as new type, the trace settings, the grouping rules and the default tolerance are VectorCraft's own.

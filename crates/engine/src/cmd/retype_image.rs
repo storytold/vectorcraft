@@ -99,21 +99,22 @@ pub(super) fn letters(
     let sx = f64::from(img.width.max(1)) / f64::from(raster.width.max(1));
     let sy = f64::from(img.height.max(1)) / f64::from(raster.height.max(1));
     let xf = img.xf * Affine::scale_non_uniform(sx, sy);
+    let mut letters = reading_order(without_specks(grouped(parts)));
+    if letters.len() > room {
+        *truncated = true;
+        letters.truncate(room);
+    }
     let mut appearance = Appearance::default();
     // A colorized image shows its ink in the colorize color, unless its pixels do not take it (a
     // linked image showing a preview that is not grayscale), as the renderer draws it.
     let colorize = n.extras().colorize.as_deref().filter(|paint| paint.color().is_some() && blob.takes_colorize());
     appearance.set_fill(match colorize {
         Some(paint) => paint.clone(),
-        None => Paint::solid(ink_color(&raster, threshold)),
+        None => Paint::solid(ink_color(&raster, threshold, &letters)?),
     });
     let parent = d.parent_of(n.id);
     let mut out = vec![];
-    for (k, path) in reading_order(without_specks(grouped(parts))).into_iter().enumerate() {
-        if out.len() >= room {
-            *truncated = true;
-            break;
-        }
+    for (k, path) in letters.into_iter().enumerate() {
         out.push(Piece {
             id: NodeId(*next),
             parent,
@@ -134,35 +135,66 @@ pub(super) fn letters(
     Ok(out)
 }
 
-/// The mean color of `raster`'s solid ink: its opaque pixels darker than half `threshold`, or, when
-/// none is, darker than `threshold`, as the trace reads them (the pixels along a letter's edge
-/// are part paper). Black when it has no ink.
-fn ink_color(raster: &tr::Raster, threshold: u8) -> Color {
-    // Sums of red, green and blue, and the count: of the solid ink, then of all the ink.
+/// The mean color of the retained letters' opaque ink, preferring samples darker than half
+/// `threshold` to exclude pale edges. Discarded noise and omitted rows supply no samples.
+/// Black when the retained paths contain no ink sample.
+pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath]) -> Result<Color> {
     let mut solid = [0u64; 4];
     let mut all = [0u64; 4];
-    for &[r, g, b, a] in raster.rgba.as_chunks::<4>().0 {
-        let luma = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 + 500) / 1000;
-        if a < 128 || luma >= u32::from(threshold) {
-            continue;
-        }
-        let add = |s: &mut [u64; 4]| {
-            s[0] += u64::from(r);
-            s[1] += u64::from(g);
-            s[2] += u64::from(b);
-            s[3] += 1;
-        };
-        add(&mut all);
-        if luma < u32::from(threshold) / 2 {
-            add(&mut solid);
+    for path in letters {
+        vectorcraft_doc::cancel::check()?;
+        let b = path.bounding_box();
+        let mut lines = Vec::new();
+        let (mut start, mut at) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
+        kurbo::flatten(path.iter(), 0.1, |el| match el {
+            kurbo::PathEl::MoveTo(p) => (start, at) = (p, p),
+            kurbo::PathEl::LineTo(p) => {
+                lines.push((at, p));
+                at = p;
+            }
+            kurbo::PathEl::ClosePath => {
+                lines.push((at, start));
+                at = start;
+            }
+            _ => {}
+        });
+        // Scan spans once per row, rather than checking every curve for every pixel.
+        for y in b.y0.max(0.0) as u32..(b.y1.ceil().max(0.0) as u32).min(raster.height) {
+            vectorcraft_doc::cancel::check()?;
+            let cy = f64::from(y) + 0.5;
+            let mut xs: Vec<f64> =
+                lines.iter().filter(|(a, b)| (a.y <= cy) != (b.y <= cy)).map(|(a, b)| a.x + (cy - a.y) / (b.y - a.y) * (b.x - a.x)).collect();
+            xs.sort_by(f64::total_cmp);
+            for span in xs.chunks_exact(2) {
+                let from = (span[0] - 0.5).ceil().max(0.0) as u32;
+                let to = ((span[1] - 0.5).ceil().max(0.0) as u32).min(raster.width);
+                for x in from..to {
+                    let at = (y as usize * raster.width as usize + x as usize) * 4;
+                    let Some(&[r, g, b, a]) = raster.rgba.get(at..at + 4).and_then(|p| <&[u8; 4]>::try_from(p).ok()) else { continue };
+                    let luma = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114 + 500) / 1000;
+                    if a < 128 || luma >= u32::from(threshold) {
+                        continue;
+                    }
+                    let add = |s: &mut [u64; 4]| {
+                        s[0] += u64::from(r);
+                        s[1] += u64::from(g);
+                        s[2] += u64::from(b);
+                        s[3] += 1;
+                    };
+                    add(&mut all);
+                    if luma < u32::from(threshold) / 2 {
+                        add(&mut solid);
+                    }
+                }
+            }
         }
     }
     let [r, g, b, count] = if solid[3] > 0 { solid } else { all };
     if count == 0 {
-        return Color::rgb8(0, 0, 0);
+        return Ok(Color::rgb8(0, 0, 0));
     }
     let mean = |s: u64| u8::try_from((s + count / 2) / count).unwrap_or(u8::MAX);
-    Color::rgb8(mean(r), mean(g), mean(b))
+    Ok(Color::rgb8(mean(r), mean(g), mean(b)))
 }
 
 /// Whether part `small`'s box lies just above or below part `large`'s, over it: the dot of an i or
@@ -322,6 +354,42 @@ impl PartNeighbors {
             && (self.bounds.x0 - small.x1).max(small.x0 - self.bounds.x1) <= 2.0 * self.tallest
     }
 
+    fn stacked_reach(&self, small: Rect) -> (f64, f64) {
+        let mut reach = (small.y0, small.y1);
+        let mut pending = vec![self];
+        let mut visited = 0;
+        while let Some(node) = pending.pop() {
+            if visited == MAX_NEIGHBOR_NODES {
+                // Unvisited candidate regions conservatively bound every possible join.
+                for n in pending.into_iter().chain([node]) {
+                    reach.0 = reach.0.min(n.bounds.y0);
+                    reach.1 = reach.1.max(n.bounds.y1);
+                }
+                break;
+            }
+            visited += 1;
+            if node.tallest < 2.5 * small.height()
+                || node.bounds.x0 >= small.x1
+                || node.bounds.x1 <= small.x0
+                || node.bounds.y0 > small.y1 + 0.35 * node.tallest
+                || node.bounds.y1 < small.y0 - 0.35 * node.tallest
+            {
+                continue;
+            }
+            if let Some(children) = &node.children {
+                pending.extend(children.iter());
+            } else {
+                for &(_, large) in &node.boxes {
+                    if stacked(small, large).is_some() {
+                        reach.0 = reach.0.min(large.y0);
+                        reach.1 = reach.1.max(large.y1);
+                    }
+                }
+            }
+        }
+        reach
+    }
+
     pub(super) fn neighbor(&self, small: Rect) -> Neighbor {
         if !usable_box(small) || !self.could_neighbor(small) {
             return Neighbor::Exact(None);
@@ -390,7 +458,8 @@ pub(super) fn kept_parts(parts: Vec<BezPath>, max: usize) -> Result<(Vec<BezPath
                 Neighbor::Exact(o) => o.map_or(0.0, |o| o.height()),
                 Neighbor::Conservative(height) => height,
             };
-            (b.y0 - 0.35 * b.height(), (b.y0 + 1.2 * height).max(b.y1 + 0.35 * b.height()))
+            let (top, bottom) = neighbors.stacked_reach(b);
+            (top, bottom.max(b.y0 + 1.2 * height))
         } else {
             // Invalid geometry cannot supply context or safely define a row boundary.
             (f64::NEG_INFINITY, f64::INFINITY)

@@ -3695,3 +3695,173 @@ fn image_cutoff_spatial_fallback_keeps_punctuation_pairs_whole() {
     assert!(cut);
     assert_eq!(kept, vec![earlier], "the punctuation row must be omitted whole");
 }
+
+#[test]
+fn image_fill_ignores_discarded_dark_specks() {
+    for speck in [false, true] {
+        let mut s = session();
+        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+        let (png, _) = drawn(&outline_of(&s, g), 3.0, 20.0);
+        let mut raster = vectorcraft_trace::Raster::decode_to_fit(&png).unwrap();
+        for pixel in raster.rgba.chunks_exact_mut(4) {
+            for channel in &mut pixel[..3] {
+                *channel = 80 + (u16::from(*channel) * 175 / 255) as u8;
+            }
+        }
+        if speck {
+            raster.rgba[..4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+        placed_image(&mut s, &raster.encode_png());
+        let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+        assert_eq!(r["texts"], json!(["Type"]));
+        let t = text_of(&s, r["ids"][0].as_u64().unwrap());
+        let vectorcraft_color::Paint::Solid { color: vectorcraft_color::Color::Rgb { r, g, b }, .. } = t.first_style().fill else {
+            panic!("solid ink")
+        };
+        assert!([r, g, b].iter().all(|c| *c >= 79.0 / 255.0 && *c < 100.0 / 255.0), "retained gray ink: {r} {g} {b}, speck {speck}");
+    }
+}
+
+#[test]
+fn image_cutoff_keeps_close_separate_rows() {
+    use kurbo::{Rect, Shape};
+    let parts = (0..65)
+        .flat_map(|row| {
+            (0..64).map(move |col| Rect::new(col as f64 * 30.0, row as f64 * 32.0, col as f64 * 30.0 + 10.0, row as f64 * 32.0 + 20.0).to_path(0.1))
+        })
+        .collect();
+    let (kept, cut) = super::image::kept_parts(parts, 4096).unwrap();
+    assert!(cut);
+    assert_eq!(kept.len(), 4096);
+    assert!(kept.iter().all(|p| p.bounding_box().y0 < 64.0 * 32.0));
+}
+
+#[test]
+fn zero_threshold_does_not_truncate_images_past_the_piece_limit() {
+    for threshold in [0, 128] {
+        let mut s = session();
+        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "a", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
+        let path = outline_of(&s, g);
+        let (png, _) = drawn(&path, 3.0, 12.0);
+        let (img, _) = placed_image(&mut s, &png);
+        s.edit("test", |d, _| {
+            let parent = d.parent_of(NodeId(g));
+            for _ in 1..super::MAX_PIECES {
+                let id = d.alloc_id();
+                let (_, at, _) = d.position(NodeId(img)).unwrap();
+                d.insert(parent, at, vectorcraft_doc::Node::path(id, craft_geom::PathData::from_bezpath(&path), Default::default())).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.all", &json!({})).unwrap();
+        let roots = super::selected_roots(&s).unwrap();
+        let (pieces, truncated, _) = super::retype_pieces(&s.doc().unwrap().doc, &roots, Some(threshold)).unwrap();
+        assert_eq!(pieces.len(), super::MAX_PIECES);
+        assert_eq!(truncated, threshold != 0);
+        // An earlier outline omission still reports truncation at threshold zero.
+        let mut repeated = roots.clone();
+        repeated.insert(0, NodeId(g));
+        assert!(super::retype_pieces(&s.doc().unwrap().doc, &repeated, Some(threshold)).unwrap().1);
+        s.edit("test", |d, _| {
+            let NodeKind::Image(im) = &d.node(NodeId(img)).unwrap().kind else { panic!("image") };
+            d.images.remove(&im.key.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert!(super::retype_pieces(&s.doc().unwrap().doc, &roots, Some(threshold)).err().unwrap().to_string().contains("missing"));
+        s.edit("test", |d, _| {
+            let NodeKind::Image(im) = &d.node(NodeId(img)).unwrap().kind else { panic!("image") };
+            d.images.insert(im.key.clone(), vectorcraft_doc::ImageBlob::png(vec![0, 1, 2]));
+            Ok(())
+        })
+        .unwrap();
+        assert!(super::retype_pieces(&s.doc().unwrap().doc, &roots, Some(threshold)).err().unwrap().to_string().contains("could not decode image"));
+    }
+}
+
+#[test]
+fn image_cutoff_keeps_dots_above_and_below_their_stems() {
+    use kurbo::{Rect, Shape};
+    for below in [false, true] {
+        let earlier = Rect::new(0.0, -100.0, 10.0, -75.0).to_path(0.1);
+        let stem = Rect::new(0.0, 0.0, 10.0, 40.0).to_path(0.1);
+        let dot = if below { Rect::new(0.0, 50.0, 10.0, 60.0) } else { Rect::new(0.0, -20.0, 10.0, -10.0) }.to_path(0.1);
+        let parts = vec![earlier.clone(), stem, dot];
+        assert_eq!(super::image::grouped(parts.clone()).len(), 2);
+        let (kept, cut) = super::image::kept_parts(parts.clone(), 2).unwrap();
+        assert!(cut);
+        assert_eq!(kept, vec![earlier]);
+        assert_eq!(super::image::kept_parts(parts.clone(), 3).unwrap(), (parts, false));
+    }
+}
+
+#[test]
+fn image_fill_samples_only_opaque_retained_ink_and_honors_cancel() {
+    use kurbo::{Rect, Shape};
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::cancel::{self, CancelToken};
+    let mut ring = Rect::new(0.0, 0.0, 10.0, 10.0).to_path(0.1);
+    ring.extend(Rect::new(2.0, 2.0, 8.0, 8.0).to_path(0.1).iter());
+    let raster = vectorcraft_trace::Raster::from_fn(10, 10, |x, y| {
+        if (2..8).contains(&x) && (2..8).contains(&y) {
+            [0, 0, 0, 255]
+        } else if x == 0 {
+            [0, 0, 0, 0]
+        } else {
+            [80, 80, 80, 255]
+        }
+    });
+    assert_eq!(super::image::ink_color(&raster, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(80, 80, 80));
+    let dark = vectorcraft_trace::Raster::from_fn(10, 10, |x, _| if x < 2 { [20, 20, 20, 255] } else { [80, 80, 80, 255] });
+    assert_eq!(super::image::ink_color(&dark, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(20, 20, 20));
+    assert_eq!(super::image::ink_color(&raster, 0, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(0, 0, 0));
+    assert_eq!(super::image::ink_color(&raster, 128, &[]).unwrap(), Color::rgb8(0, 0, 0));
+    let mut missing_pixels = raster.clone();
+    missing_pixels.rgba.clear();
+    assert_eq!(super::image::ink_color(&missing_pixels, 128, std::slice::from_ref(&ring)).unwrap(), Color::rgb8(0, 0, 0));
+    let token = CancelToken::new();
+    token.cancel();
+    assert!(matches!(cancel::scope(&token, None, || super::image::ink_color(&raster, 128, &[ring])), Err(crate::EngineError::Cancelled)));
+}
+
+#[test]
+fn image_cutoff_stacked_fallback_keeps_a_dot_with_its_stems() {
+    use kurbo::{Rect, Shape};
+    let earlier = Rect::new(0.0, -100.0, 10.0, -75.0).to_path(0.1);
+    let mut parts = vec![earlier.clone()];
+    parts.extend((0..5000).map(|i| Rect::new(-1e12 - i as f64, 0.0, 1e12, 40.0).to_path(0.1)));
+    parts.push(Rect::new(0.0, 50.0, 10.0, 60.0).to_path(0.1));
+    let (kept, cut) = super::image::kept_parts(parts, 5001).unwrap();
+    assert!(cut);
+    assert_eq!(kept, vec![earlier]);
+}
+
+#[test]
+fn image_letter_room_excludes_omitted_ink_from_the_fill() {
+    use vectorcraft_color::{Color, Paint};
+    let mut s = session();
+    let raster = vectorcraft_trace::Raster::from_fn(100, 60, |x, y| {
+        if (10..50).contains(&y) && (10..30).contains(&x) {
+            [80, 80, 80, 255]
+        } else if (10..50).contains(&y) && (60..80).contains(&x) {
+            [0, 0, 0, 255]
+        } else {
+            [255, 255, 255, 255]
+        }
+    });
+    let (id, _) = placed_image(&mut s, &raster.encode_png());
+    let d = &s.doc().unwrap().doc;
+    let n = d.node(NodeId(id)).unwrap();
+    let NodeKind::Image(img) = &n.kind else { panic!("image") };
+    for room in [0, 1, 2, 3] {
+        let (mut next, mut cut) = (d.peek_next_id(), false);
+        let pieces = super::image::letters(d, n, img, 128, room, &mut next, &mut cut).unwrap();
+        assert_eq!(pieces.len(), room.min(2));
+        assert_eq!(cut, room < 2);
+        if let Some(first) = pieces.first() {
+            let gray = if room == 1 { 80 } else { 0 };
+            assert_eq!(first.appearance.fill_paint(), Paint::solid(Color::rgb8(gray, gray, gray)));
+        }
+    }
+}
