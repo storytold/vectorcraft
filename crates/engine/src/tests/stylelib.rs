@@ -382,6 +382,43 @@ fn save_and_load_round_trip_with_patterns_and_unlinked_swatches() {
 }
 
 #[test]
+fn a_plain_library_gives_its_new_pattern_fresh_ids_and_reuses_it_on_repeat() {
+    let mut source = session();
+    add_pattern(&mut source, "Dots", 4.0);
+    let tile = doc(&source).pattern("Dots").unwrap().art[0].clone();
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut source, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let saved = run(&mut source, "graphicStyle.saveLibrary", json!({"names": ["Dotted"]}));
+
+    let mut target = session();
+    let existing = rect(&mut target, 0.0, 0.0, 30.0, 30.0);
+    assert_eq!(existing, tile.id, "the source tile's ID must already belong to a canvas object");
+    add_pattern(&mut target, "Dots", 8.0);
+    let existing_tile = doc(&target).pattern("Dots").unwrap().art[0].id;
+    let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"data": saved["data"], "name": "dots.vcstyles"}));
+    let library = loaded["library"].clone();
+    let first = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library, "apply": true, "ids": [existing.0]}));
+    assert_eq!(first["applied"], "Dotted");
+    let imported = &doc(&target).pattern("Dots 2").unwrap().art[0];
+    assert_ne!(imported.id, existing, "the imported tile must receive a different ID from the canvas object");
+    assert_ne!(imported.id, existing_tile);
+    assert_eq!(imported.kind, tile.kind);
+    assert_eq!(doc(&target).pattern("Dots").unwrap().art[0].id, existing_tile);
+
+    let undo_after_add = undo_len(&target);
+    let repeat = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!(repeat["existing"], json!(["Dotted"]));
+    assert_eq!(repeat["added"], json!([]));
+    assert_eq!(undo_len(&target), undo_after_add);
+    run(&mut target, "edit.undo", json!({}));
+    assert!(doc(&target).graphic_style("Dotted").is_none());
+    assert!(doc(&target).pattern("Dots 2").is_none());
+    assert_eq!(doc(&target).pattern("Dots").unwrap().art[0].id, existing_tile);
+    assert!(doc(&target).node(existing).is_some());
+}
+
+#[test]
 fn user_libraries_and_other_documents_styles() {
     let dir = std::env::temp_dir().join(format!("vc-stylelib-user-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
