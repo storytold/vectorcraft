@@ -271,8 +271,8 @@ mod tests {
         let start = glyf.offset as usize + loca.get_raw(usize::from(b.0)).ok_or("Missing B outline")? as usize;
         for (offset, bearing) in [(0_i16, -140_i16), (60, -100)] {
             let composite = [-1_i16, bearing, 0, 200, 500, 0x0223, a as i16, 0, 0, 0x0003, c as i16, offset, 0];
-            for (pair, word) in bytes[start..start + composite.len() * 2].chunks_exact_mut(2).zip(composite) {
-                pair.copy_from_slice(&word.to_be_bytes());
+            for (pair, word) in bytes[start..start + composite.len() * 2].as_chunks_mut::<2>().0.iter_mut().zip(composite) {
+                *pair = word.to_be_bytes();
             }
             let doc = import(&bytes, "B")?;
             let features: Features = serde_json::from_value(doc.unknown[KEY]["features"].clone()).map_err(|e| e.to_string())?;
