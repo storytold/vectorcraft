@@ -172,8 +172,10 @@ of a line is clipped.
 
 Open **Spacing proof** to see the shaped glyphs in visual order beside the
 sample preview. Each table row shows the glyph's draw origin, advance before
-and after shaping, and left and right bearings in font units. For color
-glyphs, the bearings measure the combined visible color layers. **Gap before**
+and after shaping, and left and right bearings in font units. Monochrome
+glyphs use TrueType metrics, including off-curve points, so their bearings
+can differ from the fitted visible margins. Color glyphs use the combined
+visible layer bounds. **Gap before**
 shows an adjustment applied between shaping runs. For a ligature or mark,
 **Text** shows the part of the sample associated with that glyph.
 **Save spacing CSV** writes the table. Automation can set `format` to

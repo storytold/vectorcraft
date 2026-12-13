@@ -633,6 +633,7 @@ fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export
     ];
     let columns = headings.map(|(key, label, tip)| ColumnSpec::new(ColumnKey::new(key), tr(label), ColumnWidth::fill(1.0)).tip(tr(tip)));
     let keys: Vec<_> = (0..rows.len()).collect();
+    ui.label(tr("Monochrome bearings use TrueType metrics and can differ from visible margins. Color bearings use visible layer bounds."));
     if rows.iter().any(|row| row.estimated_bearings) {
         ui.label(tr("A tilde marks an estimated color bearing."));
     }
