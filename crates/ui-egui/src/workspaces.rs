@@ -580,6 +580,13 @@ pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
     if resolve(&ui.workspaces.set, &name).is_some_and(|w| Some(w.id.as_str()) != existing.as_deref()) {
         return Err(tl!("This workspace name is not available").into());
     }
+    // Preview the actual allocator rather than duplicating its slug and suffix rules.
+    let mut next = ui.workspaces.set.clone();
+    let id =
+        next.save(&name, DockWorkspace::clone(&ui.dock_workspace), chrome_of(&record(ui)), WorkspaceKeeps::NONE).map_err(|e| refusal(e, &name))?;
+    if resolve(&ui.workspaces.set, &id).is_some_and(|w| w.id != id) {
+        return Err(tl!("This workspace name is not available").into());
+    }
     // The workspace left keeps its toolbars and units, which the one saved starts with a copy of.
     if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
         keep_toolbars_and_units(ui);
@@ -648,18 +655,31 @@ fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, Stri
         return Err(tl!("The workspace file has no name").into());
     }
     let set = &mut ui.workspaces.set;
-    // Names are also lookup keys, so a renamed workspace's stable ID stays occupied.
-    let free = |name: &str| resolve(set, name).is_none() && set.check_name(name).is_ok_and(|(_, existing)| existing.is_none());
-    let name = if free(base) {
-        base.to_owned()
-    } else {
-        (2..).map(|n| format!("{base} {n}")).find(|name| free(name)).ok_or_else(|| tl!("No available workspace name").to_string())?
-    };
-    let current = set.current.clone();
-    let id = set.save(&name, file.layout, chrome_of(&file.record), WorkspaceKeeps::NONE).map_err(|e| refusal(e, &name))?;
-    set.current = current;
-    ui.workspaces.records.insert(id, file.record);
-    Ok(name)
+    // Each workspace reserves its name, title and ID, plus a name the generated ID might match.
+    // A finite search also returns an error if future name validation rejects every suffix.
+    let attempts = 4 * (set.builtin.len() + set.saved.len()) + 1;
+    for suffix in 1..=attempts {
+        let name = if suffix == 1 { base.to_owned() } else { format!("{base} {suffix}") };
+        match set.check_name(&name) {
+            Ok((_, None)) => {}
+            Ok((_, Some(_))) | Err(WorkspaceError::NameTaken) => continue,
+            Err(error) => return Err(refusal(error, &name)),
+        }
+        if resolve(set, &name).is_some() {
+            continue;
+        }
+        // Save on a copy so rejected IDs cannot change the current workspace or its records.
+        let mut next = set.clone();
+        let id = next.save(&name, file.layout.clone(), chrome_of(&file.record), WorkspaceKeeps::NONE).map_err(|e| refusal(e, &name))?;
+        if resolve(set, &id).is_some() {
+            continue;
+        }
+        next.current = set.current.clone();
+        *set = next;
+        ui.workspaces.records.insert(id, file.record);
+        return Ok(name);
+    }
+    Err(tl!("No available workspace name").into())
 }
 
 fn import_workspace(app: &mut VectorcraftApp, path: Option<String>) -> Result<Value, String> {
@@ -947,6 +967,9 @@ mod tests {
             import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&invalid_layout).unwrap()).unwrap_err(),
             "Invalid VectorCraft workspace layout"
         );
+        let mut wrong_format = serde_json::to_value(&file).unwrap();
+        wrong_format["format"] = json!("unsupported");
+        assert!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&wrong_format).unwrap()).is_err());
         let future = WorkspaceFile { version: 2, ..file };
         assert!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&future).unwrap()).is_err());
         assert!(import_workspace_bytes(&mut editor.ui, b"{}").is_err());
@@ -989,6 +1012,70 @@ mod tests {
     }
 
     #[test]
+    fn workspace_file_import_reserves_generated_ids_before_committing() {
+        let mut editor = app();
+        save_as(&mut editor.ui, "Seed").unwrap();
+        rename(&mut editor.ui, "Seed", "a-b").unwrap();
+        save_as(&mut editor.ui, "Second").unwrap();
+        rename(&mut editor.ui, "Second", "A-B-2").unwrap();
+        switch(&mut editor, "Essentials").unwrap();
+        let before = editor.ui.workspaces.clone();
+        let layout = editor.ui.dock_workspace.clone();
+        for (base, expected) in [("A B", "A B 3"), ("Fresh", "Fresh")] {
+            let file = WorkspaceFile {
+                format: WORKSPACE_FORMAT.into(),
+                version: 1,
+                name: base.into(),
+                layout: DockWorkspace::clone(&layout),
+                record: record(&editor.ui),
+            };
+            let name = import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&file).unwrap()).unwrap();
+            assert_eq!(name, expected);
+            let id = id_of(&editor.ui, &name);
+            assert_eq!(find(&editor.ui, &id).unwrap().name, name);
+            delete(&mut editor.ui, &id).unwrap();
+            assert_eq!(editor.ui.workspaces, before);
+            assert_eq!(editor.ui.dock_workspace, layout);
+        }
+    }
+
+    #[test]
+    fn workspace_name_save_refuses_generated_ids_that_match_other_names() {
+        let mut editor = app();
+        save_as(&mut editor.ui, "Seed").unwrap();
+        rename(&mut editor.ui, "Seed", "a-b").unwrap();
+        switch(&mut editor, "Essentials").unwrap();
+        let before = editor.ui.clone();
+        assert!(save_as(&mut editor.ui, "A B").is_err());
+        assert_eq!(editor.ui.workspaces, before.workspaces);
+        assert_eq!(editor.ui.dock_workspace, before.dock_workspace);
+        save_as(&mut editor.ui, "Fresh").unwrap();
+        let id = id_of(&editor.ui, "Fresh");
+        save_as(&mut editor.ui, "Fresh").unwrap();
+        assert_eq!(id_of(&editor.ui, "Fresh"), id);
+    }
+
+    #[test]
+    fn workspace_file_import_handles_long_and_empty_names() {
+        let mut editor = app();
+        let mut file = WorkspaceFile {
+            format: WORKSPACE_FORMAT.into(),
+            version: 1,
+            name: " ".into(),
+            layout: DockWorkspace::clone(&editor.ui.dock_workspace),
+            record: record(&editor.ui),
+        };
+        let before = editor.ui.workspaces.clone();
+        assert!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&file).unwrap()).is_err());
+        assert_eq!(editor.ui.workspaces, before);
+        file.name = "x".repeat(4096);
+        assert_eq!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&file).unwrap()).unwrap(), file.name);
+        assert_eq!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&file).unwrap()).unwrap(), format!("{} 2", file.name));
+        file.name = "Essentials".into();
+        assert_eq!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&file).unwrap()).unwrap(), "Essentials 2");
+    }
+
+    #[test]
     fn workspace_name_save_refuses_another_workspaces_id() {
         let mut editor = app();
         save_as(&mut editor.ui, "Studio").unwrap();
@@ -1016,6 +1103,55 @@ mod tests {
         assert_eq!(find(&editor.ui, "Studio").unwrap().name, "Studio");
         rename(&mut editor.ui, "Other", "Fresh").unwrap();
         assert_eq!(find(&editor.ui, "Fresh").unwrap().name, "Fresh");
+    }
+
+    #[test]
+    fn workspace_file_commands_round_trip_and_report_io_failures() {
+        let mut editor = app();
+        save_as(&mut editor.ui, "Studio").unwrap();
+        switch(&mut editor, "Essentials").unwrap();
+        let before = editor.ui.workspaces.clone();
+        let output = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let written = output.clone();
+        editor.services.write = Some(Box::new(move |_, bytes| {
+            *written.borrow_mut() = bytes.to_vec();
+            Ok(())
+        }));
+        let params = json!({"name": "Studio", "path": "test.vcworkspace"});
+        run_command(&mut editor, "window.workspace.export", &params).unwrap().unwrap();
+        let bytes = output.borrow().clone();
+        let file: WorkspaceFile = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file.name, "Studio");
+        let input = bytes.clone();
+        editor.services.read_head = Some(Box::new(move |_, limit| Ok(input.iter().copied().take(limit).collect())));
+        editor.services.read = Some(Box::new(|_| Err("whole-file read should not run".into())));
+        let imported = run_command(&mut editor, "window.workspace.import", &params).unwrap().unwrap();
+        assert_eq!(imported["workspace"], "Studio 2");
+        let id = id_of(&editor.ui, "Studio 2");
+        run_command(&mut editor, "window.workspace.export", &json!({"name": id, "path": "test.vcworkspace"})).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<WorkspaceFile>(&output.borrow()).unwrap().name, "Studio 2");
+        delete(&mut editor.ui, &id).unwrap();
+        assert_eq!(editor.ui.workspaces, before);
+
+        editor.services.read_head = None;
+        assert!(run_command(&mut editor, "window.workspace.import", &params).unwrap().unwrap_err().contains("whole-file"));
+        editor.services.read = Some(Box::new(move |_| Ok(bytes.clone())));
+        run_command(&mut editor, "window.workspace.import", &params).unwrap().unwrap();
+        delete(&mut editor.ui, "Studio 2").unwrap();
+        editor.services.read = None;
+        assert!(run_command(&mut editor, "window.workspace.import", &params).unwrap().is_err());
+        editor.services.read_head = Some(Box::new(|_, limit| Ok(vec![b' '; limit])));
+        assert!(run_command(&mut editor, "window.workspace.import", &params).unwrap().unwrap_err().contains("too large"));
+        editor.services.read_head = Some(Box::new(|_, _| Err("read failed".into())));
+        assert_eq!(run_command(&mut editor, "window.workspace.import", &params).unwrap().unwrap_err(), "read failed");
+        let saved_name = editor.ui.workspaces.set.saved[0].name.clone();
+        editor.ui.workspaces.set.saved[0].name = "x".repeat(WORKSPACE_FILE_LIMIT);
+        assert!(run_command(&mut editor, "window.workspace.export", &params).unwrap().unwrap_err().contains("too large"));
+        editor.ui.workspaces.set.saved[0].name = saved_name;
+        editor.services.write = Some(Box::new(|_, _| Err("write failed".into())));
+        assert_eq!(run_command(&mut editor, "window.workspace.export", &params).unwrap().unwrap_err(), "write failed");
+        assert!(run_command(&mut editor, "window.workspace.export", &json!({"name": "Essentials", "path": "test.vcworkspace"})).unwrap().is_err());
+        assert_eq!(editor.ui.workspaces, before);
     }
 
     #[test]
