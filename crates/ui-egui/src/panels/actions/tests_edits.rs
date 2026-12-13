@@ -1399,6 +1399,43 @@ fn a_plain_recording_adds_its_action_at_once_and_the_panel_can_stop_it() {
     assert!(panel.app().run(START_RECORDING, json!({"set": 1})).is_ok(), "the next recording starts");
 }
 
+/// Action Options… in an action row's right-click menu opens Action Options for that action, and its OK applies the
+/// name and function key; Set Options… in a set row's menu opens Set Options for that set.
+#[test]
+fn the_row_menus_open_action_options_and_set_options_for_their_row() {
+    use crate::tests::panel_harness::Panel;
+    let mut panel = Panel::new(app_with_sets(), super::show);
+    panel.secondary_click("Nudge Again");
+    panel.click_menu_item("Action Options…");
+    assert!(is_open::<SetOptionsDialog>(&panel.app()), "the action's menu opens Action Options");
+    let place = {
+        let app = panel.app();
+        (dialog_index::<SetOptionsDialog>(&app, "set"), dialog_index::<SetOptionsDialog>(&app, "action"))
+    };
+    assert_eq!(place, (Some(1), Some(1)), "for the action that was right-clicked");
+    set_dialog::<SetOptionsDialog>(&mut panel.app(), "name", json!("Push"));
+    set_dialog::<SetOptionsDialog>(&mut panel.app(), "key", json!(2));
+    confirm_dialog::<SetOptionsDialog>(&mut panel.app()).unwrap();
+    assert_eq!(action_names(&panel.app(), 1), ["Nudge", "Push"], "OK renames it");
+    assert_eq!(key_of(&panel.app(), 1, 1), Some((2, false, false)), "and gives it the function key");
+    panel.frame();
+    panel.secondary_click("Other");
+    panel.click_menu_item("Set Options…");
+    assert!(is_open::<SetOptionsDialog>(&panel.app()), "the set's menu opens Set Options");
+    assert_eq!(dialog_set::<SetOptionsDialog>(&panel.app()).as_deref(), Some("Other"), "for the set that was right-clicked");
+    assert_eq!(dialog_index::<SetOptionsDialog>(&panel.app(), "action"), None, "with no action");
+}
+
+/// Action Options… for an action the list no longer holds opens nothing and says so on the status line.
+#[test]
+fn action_options_for_a_missing_action_opens_nothing() {
+    let mut app = app_with_sets();
+    let missing = app.ui.actions.actions().len();
+    apply(&mut app, ActionsEvent::ActionOptions(missing));
+    assert!(!is_open::<SetOptionsDialog>(&app), "no dialog opens");
+    assert_eq!(app.ui.status, "no such action", "the refusal shows on the status line");
+}
+
 /// With no sets, Create New Action records a new Action 1 in a new Set 1, and the panel can stop it.
 #[test]
 fn create_new_action_with_no_sets_records_into_a_new_set() {
