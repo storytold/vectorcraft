@@ -2808,8 +2808,9 @@ them:
 ```
 
 In `file.exportForScreens` and `document.exportForScreens`, `name` sets the Filename Pattern for the export.
-For example, `"name": "<name>-####"` uses the item's name and a four-digit counter. Omit `name` or pass
-`"name": ""` to use the default names for the exported items.
+For example, `"name": "<name>-####"` uses the item's name and a four-digit counter. Pass
+`"name": ""` to use the default names for the exported items. Omitting `name` uses the pattern from
+`exportPreset` when the preset supplies one.
 
 `document.exportForScreens` and `file.exportForScreens` refuse a key the command doesn't take. In each row of `formats`
 and in the options `settings` gives a format, they refuse a key that no format takes, as `document.export` does, and an
