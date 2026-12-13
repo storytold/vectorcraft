@@ -881,12 +881,12 @@ pub(super) fn optical_hangs_rtl(line: &[(&SGlyph, f64)], share: fn(&SGlyph) -> f
     (left, right, left_glyphs, right_glyphs)
 }
 
-/// How much narrower a line whose last character is glyph `end - 1` is set: `line_end` of that
-/// glyph ([`break_line`]), at most its advance, and 0 when it is not finite.
+/// How much advance `line_end` removes at glyph `end - 1` ([`break_line`]), at most that glyph's
+/// advance, and 0 when it is not finite. A custom boundary rule can add space instead.
 fn line_end_credit(g: &[SGlyph], line_end: &[f64], end: usize) -> f64 {
     let Some(k) = end.checked_sub(1) else { return 0.0 };
     match (line_end.get(k), g.get(k)) {
-        (Some(&credit), Some(gl)) if credit.is_finite() && credit > 0.0 => credit.min(gl.adv.max(0.0)),
+        (Some(&credit), Some(gl)) if credit.is_finite() => credit.min(gl.adv.max(0.0)),
         _ => 0.0,
     }
 }

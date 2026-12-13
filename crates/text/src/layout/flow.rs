@@ -16,6 +16,8 @@ use crate::justify::is_format_control;
 use crate::shape::{keep_inseparable_pairs, keep_inseparable_sequences, keep_korean_words, repeat_base, repeated_char, shape_range};
 use std::cell::Cell;
 
+mod mojikumi;
+
 /// Does paragraph `para` push characters in (Kinsoku Shori Type Push In First or Push Out First,
 /// with kinsoku on)?
 fn pushes_in(para: &ParaStyle) -> bool {
@@ -313,6 +315,7 @@ fn prepare_paragraph<'a, 'text>(
     for (w, f) in wakan.iter_mut().zip(&flex) {
         *w *= f.scale;
     }
+    let mut custom_pairs = para.mojikumi_set.as_ref().map(|set| mojikumi::space_pairs(set, &mut sg, &compressed, &wakan));
     // Threaded text: a first paragraph that continues from the frame before has its first
     // line, first-line indent and list marker there.
     let continued = pi == 0 && t.first_para_continues;
@@ -326,6 +329,9 @@ fn prepare_paragraph<'a, 'text>(
         }
         if !wakan.is_empty() {
             wakan.splice(0..0, vec![0.0; marker]);
+        }
+        if let Some(pairs) = &mut custom_pairs {
+            pairs.splice(0..0, vec![0.0; marker]);
         }
     }
     // …and Auto Leading: characters whose leading is Auto take this paragraph's share of their size
@@ -351,8 +357,22 @@ fn prepare_paragraph<'a, 'text>(
     }
     // A line fits when it fits as it is set: with its last character narrowed by Mojikumi.
     let end_rules = rules.at_line_end(rtl);
-    let line_end =
-        if end_rules.trims_line_end() { (0..sg.len()).map(|k| line_end_trim(&sg, &compressed, &wakan, end_rules, k)).collect() } else { vec![] };
+    let line_end = if let (Some(set), Some(pairs)) = (&para.mojikumi_set, &custom_pairs) {
+        sg.iter()
+            .zip(pairs)
+            .enumerate()
+            .map(|(k, (glyph, &change))| {
+                let lost = compressed.get(k).copied().unwrap_or(false);
+                let wakan = wakan.get(k).copied().unwrap_or(0.0);
+                let trim = preset_end_trim(glyph, lost, wakan, end_rules, glyph.adv - change);
+                mojikumi::end_credit(set, glyph, lost, wakan, trim, change)
+            })
+            .collect()
+    } else if end_rules.trims_line_end() {
+        (0..sg.len()).map(|k| line_end_trim(&sg, &compressed, &wakan, end_rules, k)).collect()
+    } else {
+        vec![]
+    };
     let composed = compose_para(cx, &sg, &flex, &line_end, para, pen, rtl, continued);
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
     // Hyphen Limit counts the lines in a row that end with a hyphen.
@@ -728,11 +748,14 @@ fn run_paragraph_lines(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, t: &TextObject, mut 
 /// advance or a space that is not finite.
 pub(super) fn line_end_trim(sg: &[SGlyph], compressed: &[bool], wakan: &[f64], rules: MojikumiRules, k: usize) -> f64 {
     let Some(g) = sg.get(k) else { return 0.0 };
-    let lost = compressed.get(k).copied().unwrap_or(false);
+    preset_end_trim(g, compressed.get(k).copied().unwrap_or(false), wakan.get(k).copied().unwrap_or(0.0), rules, g.adv)
+}
+
+fn preset_end_trim(g: &SGlyph, lost: bool, wakan: f64, rules: MojikumiRules, advance: f64) -> f64 {
     let half = (!lost && rules.half_end).then(|| punct_half(g, Punct::Closing)).flatten();
     let half = half.or_else(|| (!lost && rules.dot_end).then(|| dot_quarter(g)).flatten());
-    let trim = half.unwrap_or(0.0) + wakan.get(k).copied().unwrap_or(0.0);
-    if trim.is_finite() && g.adv.is_finite() { trim.min(g.adv).max(0.0) } else { 0.0 }
+    let trim = half.unwrap_or(0.0) + wakan;
+    if trim.is_finite() && advance.is_finite() { trim.min(advance).max(0.0) } else { 0.0 }
 }
 
 /// The geometry of the line of `paragraph` from glyph `index`, placed at `position`: where it
@@ -751,10 +774,15 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &ParagraphData
     }
     let hyphen = (position.hyph && position.end > index).then(|| hyphen_glyph(&sg[position.end - 1]));
     let rules = MojikumiRules { wakan: !paragraph.wakan.is_empty(), ..MojikumiRules::of(para.mojikumi) }.at_line_end(paragraph.rtl);
-    let end_trim = trimmed
-        .checked_sub(1)
-        .filter(|&k| k >= index && rules.trims_line_end())
-        .map_or(0.0, |k| line_end_trim(sg, &paragraph.compressed, &paragraph.wakan, rules, k));
+    let end_trim = trimmed.checked_sub(1).filter(|&k| k >= index).map_or(0.0, |k| {
+        if para.mojikumi_set.is_some() {
+            paragraph.line_end.get(k).copied().unwrap_or(0.0)
+        } else if rules.trims_line_end() {
+            line_end_trim(sg, &paragraph.compressed, &paragraph.wakan, rules, k)
+        } else {
+            0.0
+        }
+    });
     let line_start = sg.get(index).map_or(paragraph.pr.start, |g| g.byte);
     let line_end = sg.get(position.end).map_or(paragraph.pr.end, |g| g.byte);
     let order = visual_order(paragraph.bidi.as_ref().filter(|_| !cx.vertical), paragraph.pr.start, line_start..line_end, &sg[index..position.end]);
