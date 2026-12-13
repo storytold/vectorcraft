@@ -227,12 +227,22 @@ impl Node {
         }
     }
 
-    /// The path whose anchors the anchor tools edit, in document space: a path's, or the path of
+    /// The path whose anchors the anchor tools edit, in document space: a path's, an area text frame's, or the path of
     /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt).
     pub fn anchor_path(&self) -> Option<std::borrow::Cow<'_, PathData>> {
+        let (path, xf) = self.anchor_path_local()?;
+        Some(if xf == Affine::IDENTITY { std::borrow::Cow::Borrowed(path) } else { std::borrow::Cow::Owned(path.transformed(xf)) })
+    }
+
+    /// Borrow the editable contour and its document transform. Hit tests can visit positions
+    /// without copying all anchors and handles merely to check an anchor's distance.
+    pub fn anchor_path_local(&self) -> Option<(&PathData, Affine)> {
         match &self.kind {
-            NodeKind::Path { path, .. } => Some(std::borrow::Cow::Borrowed(path)),
-            NodeKind::Text(t) if self.extras().perspective.is_none() => t.type_path().map(std::borrow::Cow::Owned),
+            NodeKind::Path { path, .. } => Some((path, Affine::IDENTITY)),
+            NodeKind::Text(t) if self.extras().perspective.is_none() => match &t.kind {
+                crate::TextKind::Area { frame } | crate::TextKind::OnPath { path: frame, .. } => Some((frame, t.xf)),
+                _ => None,
+            },
             _ => None,
         }
     }

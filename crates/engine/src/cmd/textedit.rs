@@ -1856,6 +1856,7 @@ fn create_in_path(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let kind = if on_path { TextKind::OnPath { path: path.clone(), start: 0.0, end: None } } else { TextKind::Area { frame: path.clone() } };
     let mut t = TextObject {
+        frame_corners: None,
         vertical: switch_or(p, "vertical", false, C)?,
         kind,
         xf: Affine::IDENTITY,
@@ -2182,6 +2183,7 @@ fn headline_tracking(t: &TextObject, target: f64) -> Option<f64> {
     let head = edit::slice_runs(&t.runs, 0, end);
     let measure = |tr: f64| {
         let mut h = TextObject {
+            frame_corners: None,
             vertical: t.vertical,
             kind: TextKind::Point,
             xf: Affine::IDENTITY,

@@ -680,6 +680,7 @@ pub(super) fn point_to_area(t: &mut TextObject) {
     let slack = size * 0.5 + trailing;
     let (sl, sr) = slack_sides(t.para_at(0).justify, lay.lines.first().is_some_and(|l| l.rtl), slack);
     let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0 - sl, top, b.x1 + sr, b.y1.max(top + 1.0)));
+    t.frame_corners = None;
     t.kind = TextKind::Area { frame: shapes::rectangle(frame) };
     refresh_bounds(t);
 }
@@ -860,6 +861,7 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             // Point type has no Dynamic Text: Block is turned off, keeping the sizes it set, so
             // converting back to area type does not turn it on again.
             t.dynamic_text = false;
+            t.frame_corners = None;
             t.kind = TextKind::Point;
             // The origin is in the area type's line space; point type's line space puts its own
             // origin there (vertical point type turns its lines about a different point).

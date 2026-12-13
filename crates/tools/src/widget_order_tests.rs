@@ -266,8 +266,8 @@ fn the_widgets_are_the_same_as_when_editability_came_first() {
     }
 }
 
-/// An object of another kind is not measured for the locked artboard, alone or with others; an
-/// object of the widget's kind still is, and its widget is left out.
+/// An object of another kind is not measured for the locked artboard, alone or with others;
+/// objects of each supported kind still are, and their widgets are left out.
 #[test]
 fn widgets_measure_no_art_for_objects_of_other_kinds() {
     let (doc, ids) = mixed(500);
@@ -276,8 +276,13 @@ fn widgets_measure_no_art_for_objects_of_other_kinds() {
     let others = [big, id("rectangle", true), id("area type", true), id("trace", true)];
     let mut measured = vec![];
     for (name, single, has, f) in SITES {
-        let several: Vec<NodeId> = others.iter().copied().filter(|o| *o != id(has, true)).collect();
-        for ids in [vec![big], several] {
+        let eligible = if name == "corners of any path" { vec![id("rectangle", true), id("area type", true)] } else { vec![id(has, true)] };
+        let several: Vec<NodeId> = others.iter().copied().filter(|o| !eligible.contains(o)).collect();
+        let mut samples = vec![several];
+        if !eligible.contains(&big) {
+            samples.push(vec![big]);
+        }
+        for ids in samples {
             if single && ids.len() != 1 {
                 continue;
             }
@@ -287,9 +292,11 @@ fn widgets_measure_no_art_for_objects_of_other_kinds() {
                 measured.push(format!("{name} of {ids:?}"));
             }
         }
-        let before = locked_artboard_measures();
-        std::hint::black_box(f(&doc, &selection(&[id(has, true)]), pointer(&doc, &[id(has, true)])));
-        assert!(locked_artboard_measures() > before, "{name} of a {has} on the locked artboard");
+        for id in &eligible {
+            let before = locked_artboard_measures();
+            std::hint::black_box(f(&doc, &selection(&[*id]), pointer(&doc, &[*id])));
+            assert!(locked_artboard_measures() > before, "{name} of a {:?} on the locked artboard", id);
+        }
     }
     assert_eq!(measured, Vec::<String>::new());
 }

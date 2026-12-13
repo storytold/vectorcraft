@@ -902,3 +902,73 @@ fn a_restored_member_leaves_the_same_paints_live_and_on_replay() {
     assert_eq!(s.doc().unwrap().selection, saved);
     assert_eq!(s.paint, before, "the replay leaves the same paints");
 }
+
+#[test]
+fn restoring_area_frame_anchor_selection_is_journaled_with_exact_references() {
+    let mut s = session();
+    let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 20, "text": "Frame", "area": {"width": 180, "height": 100}})).unwrap());
+    let count = s.doc().unwrap().doc.node(id).unwrap().anchor_path().unwrap().anchor_count();
+    let mut saved = Selection::default();
+    saved.set([id]);
+    saved.anchors.insert(id, [(0, 0), (0, count - 1)].into());
+    let other = rect(&mut s, 300.0, 300.0, 20.0, 20.0);
+    select(&mut s, &[other]);
+    let uid = s.doc().unwrap().uid;
+    let from = s.journal.len();
+
+    s.restore_selection(uid, saved.clone()).unwrap();
+    assert_eq!(s.doc().unwrap().selection, saved);
+    let steps = s.journal.since(from).to_vec();
+    assert_eq!(steps.iter().map(|(cmd, _)| cmd.as_str()).collect::<Vec<_>>(), ["select.set", "select.anchors"]);
+    assert_eq!(steps[1].1["anchors"], json!([[0, 0], [0, count - 1]]));
+
+    select(&mut s, &[other]);
+    for (cmd, params) in steps {
+        s.execute(&cmd, &params).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().selection, saved);
+}
+
+#[test]
+fn a_handle_edit_remaps_a_selected_open_endpoint_to_both_closed_corner_anchors() {
+    let mut s = session();
+    let id = id_of(&s.execute("text.create", &json!({"x": 20, "y": 20, "text": "Frame", "area": {"width": 180, "height": 100}})).unwrap());
+    let base = craft_geom::PathData::single(craft_geom::SubPath::polyline(
+        &[Point::new(50.0, 50.0), Point::new(150.0, 50.0), Point::new(150.0, 150.0), Point::new(50.0, 150.0)],
+        false,
+    ));
+    let live = vectorcraft_doc::LiveShape::Path {
+        base,
+        radii: vec![12.0, 12.0, 0.0, 0.0],
+        kinds: vec![craft_geom::shapes::CornerKind::Round; 4],
+        radii_relative: false,
+    };
+    let frame = live.to_path();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let node = doc.node_mut(id).unwrap();
+    let vectorcraft_doc::NodeKind::Text(text) = &mut node.kind else { panic!("area text fixture") };
+    text.kind = vectorcraft_doc::TextKind::Area { frame: frame.clone() };
+    text.frame_corners = Some(Box::new(live));
+    let live_before = vectorcraft_doc::LiveCorners::of(node).unwrap();
+    let edited_anchor = live_before.sources()[0].iter().position(|source| *source == 2).unwrap();
+    let handle = frame.subpaths[0].anchors[edited_anchor];
+    let at = handle.p + craft_geom::Vec2::new(0.0, 10.0);
+
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    s.execute(
+        "path.setHandle",
+        &json!({"id": id.0, "subpath": 0, "anchor": edited_anchor, "which": "out", "x": at.x, "y": at.y, "independent": true}),
+    )
+    .unwrap();
+
+    let st = s.doc().unwrap();
+    let live_after = vectorcraft_doc::LiveCorners::of(st.doc.node(id).unwrap()).unwrap();
+    let expected: std::collections::BTreeSet<_> = live_after
+        .sources()
+        .iter()
+        .enumerate()
+        .flat_map(|(si, sources)| sources.iter().enumerate().filter_map(move |(ai, source)| (*source == 0).then_some((si, ai))))
+        .collect();
+    assert_eq!(expected.len(), 2, "closing the frame cuts the selected open endpoint");
+    assert_eq!(st.selection.partial(id), Some(&expected));
+}

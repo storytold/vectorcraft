@@ -136,8 +136,16 @@ impl<'a> LiveCorners<'a> {
 
     /// The Live Corners of a path object.
     pub fn of(node: &'a Node) -> Option<Self> {
-        let NodeKind::Path { path, live, .. } = &node.kind else { return None };
-        Self::new(path, live.as_deref())
+        match &node.kind {
+            NodeKind::Path { path, live, .. } => Self::new(path, live.as_deref()),
+            NodeKind::Text(t) if node.extras().perspective.is_none() => {
+                let crate::TextKind::Area { frame } = &t.kind else { return None };
+                let mut corners = Self::new(frame, t.frame_corners.as_deref())?;
+                corners.xf = t.xf * corners.xf;
+                Some(corners)
+            }
+            _ => None,
+        }
     }
 
     /// The corner at anchor `index` of `base`.
@@ -150,15 +158,17 @@ impl<'a> LiveCorners<'a> {
         self.relative
     }
 
-    /// The radius corner `index` is stored at: document lengths, or a fraction in 0..1 when
-    /// [`LiveCorners::radii_relative`]. Dormant anchors use the reference length documented in
-    /// [`convert_radii_relative`], and their fractions can exceed 1.
+    /// The radius corner `index` is stored at: path lengths in document units, area-frame lengths
+    /// in text-local units, or a fraction in 0..1 when [`LiveCorners::radii_relative`]. Dormant
+    /// anchors use the reference length documented in [`convert_radii_relative`], and their
+    /// fractions can exceed 1.
     pub fn radius(&self, index: usize) -> f64 {
         self.radii.get(index).copied().unwrap_or(0.0)
     }
 
-    /// The radius corner `index` is drawn with, in document units: its own, no larger than its
-    /// neighbours leave room for (0 for an anchor that is no corner).
+    /// The radius corner `index` is drawn with, in path document units or area-frame text-local
+    /// units: its own, no larger than its neighbours leave room for (0 for an anchor that is no
+    /// corner).
     pub fn drawn_radius(&self, index: usize) -> f64 {
         self.corners.binary_search_by_key(&index, |c| c.index).ok().and_then(|i| self.drawn.get(i)).copied().unwrap_or(0.0)
     }
@@ -268,11 +278,18 @@ pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corne
         kind: Option<CornerKind>,
     ) {
         let corners_on_base = path_corners(base);
+        let dormant_scale = dormant_radius_scale(base);
         for k in corners {
             if let (Some(r), Some(slot)) = (radius, radii.get_mut(*k)) {
                 *slot = if relative {
-                    let max = corners_on_base.iter().find(|c| c.index == *k).map(|c| c.max_radius()).unwrap_or(0.0);
-                    if max > 1e-12 { (r / max).clamp(0.0, 1.0) } else { 0.0 }
+                    let max =
+                        corners_on_base.binary_search_by_key(k, |c| c.index).ok().map(|i| corners_on_base[i].max_radius()).unwrap_or(dormant_scale);
+                    if max > 1e-12 {
+                        let fraction = (r / max).max(0.0);
+                        if corners_on_base.binary_search_by_key(k, |c| c.index).is_ok() { fraction.min(1.0) } else { fraction }
+                    } else {
+                        0.0
+                    }
                 } else {
                     r.max(0.0)
                 };
@@ -406,14 +423,14 @@ pub fn edit_corner_anchors(
 }
 
 /// Whether `live` is a rectangle whose transform shears it or scales it unevenly.
-fn uneven_rectangle(live: &LiveShape) -> bool {
+pub(crate) fn uneven_rectangle(live: &LiveShape) -> bool {
     let LiveShape::Rectangle { xf, .. } = live else { return false };
     let [a, b, c, d, _, _] = xf.as_coeffs();
     let scale = (a * a + b * b).max(c * c + d * d).max(1e-12);
     ((a * a + b * b) - (c * c + d * d)).abs() > 1e-9 * scale || (a * c + b * d).abs() > 1e-9 * scale
 }
 
-/// Change the anchors of the uncut outline of a path with cut Live Corners and cut the corners
+/// Change the anchors of the uncut outline of a path with stored Live Corners and cut the corners
 /// again. `edit` gets the outline in document space and returns, for each of its anchors after
 /// the change, the index of the anchor before the change it is (`None` for an anchor it added).
 /// Each corner keeps its radius and kind, and an added anchor has none; relative radii keep their
@@ -431,9 +448,6 @@ fn rebuild_corner_outline(
     }
     let (mut base, lengths, kinds, relative) = {
         let lc = LiveCorners::new(path, live.as_deref())?;
-        if !lc.is_cut() {
-            return None;
-        }
         let base = lc.base.transformed(lc.xf);
         let mut radii = lc.radii.clone();
         radii.resize(base.anchor_count(), 0.0);
@@ -532,6 +546,7 @@ pub fn remove_corner_anchors(
     let (mut p, mut l) = (path.clone(), live.clone());
     rebuild_corner_outline(&mut p, &mut l, |base| {
         let mut from = vec![];
+        let mut keep = Vec::with_capacity(base.subpaths.len());
         let mut first = 0;
         for (si, sp) in base.subpaths.iter_mut().enumerate() {
             let n = sp.anchors.len();
@@ -542,17 +557,48 @@ pub fn remove_corner_anchors(
                     return None;
                 }
             }
-            if sp.anchors.len() >= 2 {
+            let retain = gone.is_empty() || sp.anchors.len() >= 2;
+            if retain {
                 from.extend((0..n).filter(|ai| gone.binary_search(ai).is_err()).map(|ai| Some(first + ai)));
             }
+            keep.push(retain);
             first += n;
         }
-        base.subpaths.retain(|sp| sp.anchors.len() >= 2);
+        base.subpaths = std::mem::take(&mut base.subpaths).into_iter().zip(keep).filter_map(|(sp, keep)| keep.then_some(sp)).collect();
         Some(from)
     })?;
     *path = p;
     *live = l;
     Some(())
+}
+
+/// Preserve endpoint ordinals within corners that retain their drawn endpoint count.
+/// A corner that splits or collapses selects all of its replacement endpoints.
+pub fn remap_drawn_refs(before: &[Vec<usize>], after: &[Vec<usize>], picked: &BTreeSet<AnchorRef>) -> BTreeSet<AnchorRef> {
+    fn index(layout: &[Vec<usize>]) -> std::collections::BTreeMap<usize, Vec<AnchorRef>> {
+        let mut index = std::collections::BTreeMap::<usize, Vec<AnchorRef>>::new();
+        for (si, row) in layout.iter().enumerate() {
+            for (ai, source) in row.iter().enumerate() {
+                index.entry(*source).or_default().push((si, ai));
+            }
+        }
+        index
+    }
+    let old = index(before);
+    let new = index(after);
+    let mut result = BTreeSet::new();
+    for reference in picked {
+        let Some(source) = before.get(reference.0).and_then(|row| row.get(reference.1)) else { continue };
+        let Some((old, new)) = old.get(source).zip(new.get(source)) else { continue };
+        if old.len() == new.len() {
+            if let Some(reference) = old.binary_search(reference).ok().and_then(|i| new.get(i)) {
+                result.insert(*reference);
+            }
+        } else {
+            result.extend(new.iter().copied());
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -566,6 +612,64 @@ mod tests {
 
     fn anchors(v: &[usize]) -> BTreeSet<AnchorRef> {
         v.iter().map(|ai| (0, *ai)).collect()
+    }
+
+    #[test]
+    fn remapping_preserves_one_endpoint_when_a_different_cut_collapses() {
+        let before = vec![vec![0, 1, 1, 2, 2, 3]];
+        let after = vec![vec![0, 1, 2, 2, 3]];
+        let picks = BTreeSet::from([(0, 4)]);
+        assert_eq!(remap_drawn_refs(&before, &after, &picks), BTreeSet::from([(0, 3)]));
+        let collapsing = BTreeSet::from([(0, 2)]);
+        assert_eq!(remap_drawn_refs(&before, &after, &collapsing), BTreeSet::from([(0, 1)]));
+    }
+
+    #[test]
+    fn dormant_corner_kinds_survive_topology_edits() {
+        let shape =
+            LiveShape::Rectangle { w: 100.0, h: 50.0, radii: [0.0; 4], kinds: [CornerKind::Chamfer; 4], radii_relative: false, xf: Affine::IDENTITY };
+        let mut path = shape.to_path();
+        let mut live = Some(Box::new(shape));
+        insert_corner_anchor(&mut path, &mut live, 0, 0, 0.5).unwrap();
+        let lc = LiveCorners::new(&path, live.as_deref()).unwrap();
+        assert_eq!(lc.kind(0), CornerKind::Chamfer);
+        assert_eq!(lc.kind(1), CornerKind::Round, "new anchors have the default kind");
+        assert_eq!(lc.kind(2), CornerKind::Chamfer);
+        remove_corner_anchors(&mut path, &mut live, &anchors(&[1]), |sp, gone| {
+            for &ai in gone.iter().rev() {
+                sp.anchors.remove(ai);
+            }
+        })
+        .unwrap();
+        let lc = LiveCorners::new(&path, live.as_deref()).unwrap();
+        assert!((0..4).all(|k| lc.kind(k) == CornerKind::Chamfer));
+    }
+
+    #[test]
+    fn removing_a_frame_anchor_keeps_an_untouched_closed_single_anchor_contour() {
+        let mut base = shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 60.0));
+        base.subpaths.push(SubPath::new(vec![craft_geom::Anchor::corner(Point::new(200.0, 200.0))], true));
+        let live = LiveShape::Path {
+            base: base.clone(),
+            radii: vec![0.0; base.anchor_count()],
+            kinds: vec![CornerKind::Chamfer; base.anchor_count()],
+            radii_relative: false,
+        };
+        let mut path = live.to_path();
+        let mut live = Some(Box::new(live));
+        remove_corner_anchors(&mut path, &mut live, &BTreeSet::from([(0, 0)]), |sp, gone| {
+            for &ai in gone.iter().rev() {
+                sp.anchors.remove(ai);
+            }
+        })
+        .unwrap();
+        assert_eq!(path.subpaths.len(), 2);
+        assert_eq!(path.subpaths[0].anchors.len(), 3, "the edited contour retains the area minimum");
+        assert_eq!(path.subpaths[1].anchors.len(), 1);
+        assert!(path.subpaths[1].closed);
+        let corners = LiveCorners::new(&path, live.as_deref()).unwrap();
+        assert_eq!(corners.sources().len(), 2);
+        assert_eq!(corners.kind(3), CornerKind::Chamfer, "the untouched contour keeps its source identity");
     }
 
     #[test]

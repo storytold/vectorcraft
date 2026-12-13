@@ -89,12 +89,18 @@ impl Session {
         // A document measured before the fonts changed (in another session, or brought back by a
         // canceled preview) is laid out in the fonts now before the command reads it.
         self.poll_fonts();
-        // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
-        // anything else that gives null where a value is optional is refused.
+        let corner_picks = matches!(id, "object.setLiveShape" | "command.batch").then(|| self.frame_corner_snapshot()).flatten();
         let r = self.revealing(|s| {
             let saved = s.replaying;
             cmd::reading_saved_step(saved, || s.execute_unwatched(id, params))
         });
+        if let Some(saved) = corner_picks {
+            if r.is_ok() {
+                self.restore_frame_corner_snapshot(saved);
+            } else if id == "command.batch" {
+                self.restore_cancelled_frame_corner_snapshot(saved);
+            }
+        }
         if let Some((uid, selections, summary)) = before
             && let Some(st) = self.document_mut(uid)
             && st.selections == selections
