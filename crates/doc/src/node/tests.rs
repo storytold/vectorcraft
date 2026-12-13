@@ -838,7 +838,7 @@ const GUIDE_LAYER_GUIDES: usize = GUIDE_CHAIN as usize + 2 + 1;
 fn guide_layers() -> (Node, Arc<Node>, Arc<Node>) {
     let rect = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
     let guide = |id: u64| {
-        let kind = NodeKind::RulerGuide { vertical: id.is_multiple_of(2), pos: id as f64, artboard: id.is_multiple_of(3).then_some(7) };
+        let kind = NodeKind::RulerGuide { vertical: id.is_multiple_of(2), pos: id as f64, angle: 0.0, artboard: id.is_multiple_of(3).then_some(7) };
         let mut g = Node::new(NodeId(id), kind);
         g.locked = id.is_multiple_of(5);
         Arc::new(g)
@@ -963,8 +963,8 @@ fn mapping_ruler_guide_positions_looks_at_each_child_of_nested_layers_once() {
     let held = super::ops::held_guides(&n, &pick).unwrap();
     assert_eq!(looked.get(), GUIDE_LAYER_CHILDREN, "each child of the layers is looked at once");
     let mut seen = vec![];
-    super::ops::map_held(&mut n, held, &mut |vertical, pos| {
-        seen.push((vertical, *pos));
+    super::ops::map_held(&mut n, held, &mut |vertical: &mut bool, pos: &mut f64, _: &mut f64| {
+        seen.push((*vertical, *pos));
         *pos = *pos * 2.0 + 1.0;
     });
     assert_eq!(looked.get(), GUIDE_LAYER_CHILDREN, "changing looks at nothing again");
