@@ -858,3 +858,28 @@ fn an_alt_click_on_a_locked_artboards_add_button_does_not_duplicate_it() {
     let a = t.pointer(&c, &ev(PointerKind::Down, left.x, left.y));
     assert_eq!(a, vec![Action::Exec("artboard.new".into(), json!({"beside": 0, "side": "left"})), Action::Notify("created".into())]);
 }
+
+/// The cursor over art whose bounds artboard 2 has names the artboard a press takes: artboard 2,
+/// even under a later artboard 3. Locked, it shows the arrow; unlocked, the move cursor.
+#[test]
+fn the_cursor_over_art_that_fills_an_artboard_follows_that_artboard() {
+    let (mut d, id) = doc_with_rect();
+    let fill = d.bounds_of(&[id], true).unwrap();
+    for (rect, name) in [(fill, "Artboard 2"), (Rect::new(120.0, 120.0, 400.0, 400.0), "Artboard 3")] {
+        let mut ab = d.artboards[0].clone();
+        ab.rect = rect;
+        ab.name = name.into();
+        d.artboards.push(ab);
+    }
+    d.artboards[1].locked = true;
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let t = ArtboardTool::default();
+    let on_art = Point::new(150.0, 150.0);
+    assert_eq!(t.cursor(&c, on_art, Mods::default()), Cursor::Arrow, "locked artboard 2 is what a press takes");
+    let alt = Mods { alt: true, ..Default::default() };
+    assert_eq!(t.cursor(&c, on_art, alt), Cursor::Move, "with Alt the press takes artboard 3, the topmost");
+    d.artboards[1].locked = false;
+    let c = cx(&d, &s, &p);
+    assert_eq!(t.cursor(&c, on_art, Mods::default()), Cursor::Move);
+}

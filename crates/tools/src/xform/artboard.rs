@@ -1,6 +1,8 @@
 //! Artboard tool (Shift+O).
 //!
-//! Click an object to create an artboard fitted to its visible bounds; drag still moves the
+//! Click an object to create an artboard fitted to its visible bounds, unless an artboard already
+//! has those bounds (then a click selects that artboard and a drag moves it, at any zoom, even
+//! under a later artboard that overlaps it); drag still moves the
 //! containing artboard or draws one on the pasteboard. The second click of a double-click on an
 //! object does not fit another artboard, and that double-click does not open Artboard Options.
 //! Double-click an empty part of an artboard to open Artboard Options. Click an empty
@@ -301,11 +303,35 @@ fn create_artboard(r: Rect) -> Vec<Action> {
     vec![Action::Exec("artboard.new".into(), rect_params(r)), Action::Notify("created".into())]
 }
 
+/// How near (screen pixels) each edge of an object's bounds must be to an artboard's for a click
+/// on the object to count as a click on that artboard.
+const SAME_AS_ARTBOARD_PX: f64 = 1.0;
+
 /// The visible bounds of the topmost object under `p`, when they are large enough to be an artboard.
-fn fittable_bounds(cx: &ToolContext, p: Point) -> Option<Rect> {
+fn object_bounds(cx: &ToolContext, p: Point) -> Option<Rect> {
     vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options())
         .and_then(|h| cx.doc.bounds_of(&[h.top_object(cx.isolation)], true))
         .filter(|r| r.width() >= MIN_SIDE && r.height() >= MIN_SIDE && [r.x0, r.y0, r.x1, r.y1].iter().all(|n| n.is_finite()))
+}
+
+/// What a plain press on art under `p` stands for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ArtPress {
+    /// Released as a click, it fits a new artboard to these bounds.
+    Fit(Rect),
+    /// An artboard already has the art's bounds (each edge within [`SAME_AS_ARTBOARD_PX`]), as an
+    /// opened PDF page's art does: the press is on that artboard (the topmost such one), which a
+    /// click selects and a drag moves, instead of a second artboard on top of it.
+    Board(usize),
+}
+
+/// The art under `p`, by [`object_bounds`]: the artboard that already has its bounds, or else
+/// the bounds a click fits a new artboard to.
+fn art_press(cx: &ToolContext, p: Point) -> Option<ArtPress> {
+    let r = object_bounds(cx, p)?;
+    let same = cx.tol(SAME_AS_ARTBOARD_PX);
+    let matches = |a: Rect| [(a.x0, r.x0), (a.y0, r.y0), (a.x1, r.x1), (a.y1, r.y1)].iter().all(|(u, v)| (u - v).abs() <= same);
+    Some(cx.doc.artboards.iter().rposition(|a| matches(a.rect)).map_or(ArtPress::Fit(r), ArtPress::Board))
 }
 
 /// `r` grown about `anchor` until both sides are at least [`MIN_SIDE`], by one factor, so a
@@ -412,10 +438,15 @@ impl Tool for ArtboardTool {
                     self.drag = Some(Drag::Resize { index: self.active, handle, rect: r, grab: handle.pos(r) - p, began: false });
                     return vec![];
                 }
+                let mut art_board = None;
                 if m == Mods::default() {
                     // Match Fit to Selected Art, and do not stretch zero-sized art to the
                     // artboard command's minimum side or pass non-finite bounds to it.
-                    self.click_art = fittable_bounds(cx, p).map(|r| (p, r));
+                    match art_press(cx, p) {
+                        Some(ArtPress::Fit(r)) => self.click_art = Some((p, r)),
+                        Some(ArtPress::Board(i)) => art_board = Some(i),
+                        None => {}
+                    }
                 }
                 if m.shift {
                     // Shift-drag inside an artboard draws a new one there, and a Shift-click
@@ -430,7 +461,7 @@ impl Tool for ArtboardTool {
                     }
                     return vec![];
                 }
-                if let Some(i) = cx.doc.artboard_at(p)
+                if let Some(i) = art_board.or_else(|| cx.doc.artboard_at(p))
                     && let Some(a) = cx.doc.artboards.get(i)
                 {
                     if !self.selected(cx).contains(&i) {
@@ -582,7 +613,7 @@ impl Tool for ArtboardTool {
                 // Fitting already happened on the first click. On an object this gesture does not
                 // open Artboard Options; a handle, a modifier, or empty artboard space still does.
                 let on_handle = self.active_rect(cx).and_then(|r| hit_handle(r, p, cx.tol(5.0))).is_some();
-                if m == Mods::default() && !on_handle && fittable_bounds(cx, p).is_some() {
+                if m == Mods::default() && !on_handle && object_bounds(cx, p).is_some() {
                     return vec![];
                 }
                 match cx.doc.artboards.get(self.active) {
@@ -763,9 +794,18 @@ impl Tool for ArtboardTool {
         if m.shift {
             return Cursor::Crosshair;
         }
-        // The artboard a press would move (the topmost under the pointer, as `artboard_at` finds
-        // it): a locked one shows the arrow.
-        match cx.doc.artboard_at(p).and_then(|i| cx.doc.artboards.get(i)) {
+        // The artboard a press would move (the one that has the bounds of the art under the
+        // pointer, else the topmost under the pointer, as `artboard_at` finds it): a locked one
+        // shows the arrow.
+        let art_board = if m == Mods::default() {
+            match art_press(cx, p) {
+                Some(ArtPress::Board(i)) => Some(i),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        match art_board.or_else(|| cx.doc.artboard_at(p)).and_then(|i| cx.doc.artboards.get(i)) {
             Some(a) if a.locked => Cursor::Arrow,
             Some(_) => Cursor::Move,
             None => Cursor::Crosshair,

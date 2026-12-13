@@ -1,4 +1,5 @@
 //! Artboard clicks fit the object without changing its art or selection, and are one undo step.
+//! A click on art whose bounds an artboard already has selects that artboard instead, at any zoom.
 //! The second click of a double-click on an object does not fit another artboard, and that
 //! double-click does not open Artboard Options. Empty artboard space still does.
 
@@ -152,13 +153,87 @@ fn locked_hidden_modifier_handle_and_drag_gestures_keep_their_existing_meaning()
 }
 
 #[test]
-fn a_second_single_click_on_the_same_object_fits_another_artboard() {
+fn a_second_single_click_on_the_same_object_selects_the_artboard_it_fitted() {
     let (mut s, _) = fixture(100.0, 100.0);
     pointer(&mut s, PointerKind::Down, 140.0, 125.0);
     pointer(&mut s, PointerKind::Up, 140.0, 125.0);
+    s.set_tool_option("active", &json!(0));
     pointer(&mut s, PointerKind::Down, 140.0, 125.0);
     pointer(&mut s, PointerKind::Up, 140.0, 125.0);
-    assert_eq!(s.doc().unwrap().doc.artboards.len(), 3, "each single click fits one artboard");
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 2, "no second artboard on top of the fitted one");
+    assert_eq!(s.tool_options()["active"], 1, "the click selects the artboard that has the object's bounds");
+}
+
+/// Artboard 2 at (600, 0)–(1100, 500) holds a group whose bounds are the artboard's own: 10 pt
+/// squares in its opposite corners and its middle, as an opened PDF page's art fills its page.
+fn page_filling_art() -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+    s.execute("artboard.new", &json!({"x": 600.0, "y": 0.0, "width": 500.0, "height": 500.0})).unwrap();
+    let mut ids = vec![];
+    for (x, y) in [(600.0, 0.0), (845.0, 245.0), (1090.0, 490.0)] {
+        ids.push(s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+    }
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    let group = s.doc().unwrap().selection.objects[0];
+    s.execute("select.none", &json!({})).unwrap();
+    s.select_tool("artboard", ViewInfo::default()).unwrap();
+    s.set_tool_option("active", &json!(0));
+    (s, group)
+}
+
+#[test]
+fn a_press_near_art_that_fills_an_artboard_moves_that_artboard_at_any_zoom() {
+    let board = Rect::new(600.0, 0.0, 1100.0, 500.0);
+    // 10 pt right of the middle square, far from the artboard's handles: within the pick tolerance
+    // at 14% zoom, not at 100%.
+    let (x, y) = (865.0, 250.0);
+    for zoom in [1.0, 0.14] {
+        let (mut s, group) = page_filling_art();
+        assert_eq!(s.doc().unwrap().doc.bounds_of(&[group], true), Some(board));
+        let view = ViewInfo { zoom, ..ViewInfo::default() };
+        let at = |kind, x, y| PointerEvent::new(kind, x, y);
+        let history = s.doc().unwrap().history.undo.len();
+        s.pointer(&at(PointerKind::Down, x, y), view).unwrap();
+        s.pointer(&at(PointerKind::Up, x, y), view).unwrap();
+        assert_eq!(s.doc().unwrap().doc.artboards.len(), 2, "zoom {zoom}: a click adds no artboard on top of artboard 2");
+        assert_eq!(s.doc().unwrap().history.undo.len(), history, "zoom {zoom}");
+        assert_eq!(s.tool_options()["active"], 1, "zoom {zoom}: the click selects artboard 2");
+        s.pointer(&at(PointerKind::Down, x, y), view).unwrap();
+        s.pointer(&at(PointerKind::Drag, x + 200.0, y), view).unwrap();
+        s.pointer(&at(PointerKind::Up, x + 200.0, y), view).unwrap();
+        let st = s.doc().unwrap();
+        let rects: Vec<_> = st.doc.artboards.iter().map(|a| a.rect).collect();
+        assert_eq!(rects, vec![Rect::new(0.0, 0.0, 500.0, 500.0), Rect::new(800.0, 0.0, 1300.0, 500.0)], "zoom {zoom}");
+        assert_eq!(st.doc.bounds_of(&[group], true), Some(Rect::new(800.0, 0.0, 1300.0, 500.0)), "zoom {zoom}: the art moves with it");
+    }
+}
+
+#[test]
+fn a_press_on_art_that_fills_an_artboard_takes_that_artboard_under_a_later_overlapping_one() {
+    let overlap = Rect::new(800.0, 200.0, 1000.0, 400.0);
+    for zoom in [1.0, 0.14] {
+        let (mut s, group) = page_filling_art();
+        s.execute("artboard.new", &json!({"x": overlap.x0, "y": overlap.y0, "width": overlap.width(), "height": overlap.height()})).unwrap();
+        s.set_tool_option("active", &json!(0));
+        let view = ViewInfo { zoom, ..ViewInfo::default() };
+        let at = |kind, x, y| PointerEvent::new(kind, x, y);
+        // On the middle square, inside both artboard 2 and the later artboard 3.
+        let (x, y) = (850.0, 250.0);
+        s.pointer(&at(PointerKind::Down, x, y), view).unwrap();
+        s.pointer(&at(PointerKind::Up, x, y), view).unwrap();
+        assert_eq!(s.doc().unwrap().doc.artboards.len(), 3, "zoom {zoom}");
+        assert_eq!(s.tool_options()["active"], 1, "zoom {zoom}: the click selects artboard 2, whose bounds the art has");
+        s.pointer(&at(PointerKind::Down, x, y), view).unwrap();
+        s.pointer(&at(PointerKind::Drag, x, y + 600.0), view).unwrap();
+        s.pointer(&at(PointerKind::Up, x, y + 600.0), view).unwrap();
+        let st = s.doc().unwrap();
+        assert_eq!(st.doc.artboards[1].rect, Rect::new(600.0, 600.0, 1100.0, 1100.0), "zoom {zoom}: artboard 2 moves");
+        assert_eq!(st.doc.artboards[2].rect, overlap, "zoom {zoom}: artboard 3 stays");
+        assert_eq!(st.doc.bounds_of(&[group], true), Some(Rect::new(600.0, 600.0, 1100.0, 1100.0)), "zoom {zoom}");
+    }
 }
 
 #[test]
@@ -192,14 +267,16 @@ fn a_double_click_on_an_object_fits_once_and_skips_options() {
 }
 
 #[test]
-fn without_the_canvas_flag_the_second_release_still_fits_another_artboard() {
+fn the_canvas_flag_suppresses_only_the_release_that_follows() {
     let (mut s, _) = fixture(100.0, 100.0);
-    let reqs = double_click(&mut s, 140.0, 125.0, false);
-    assert!(reqs.iter().all(|r| !is_dialog(r)), "{reqs:?}");
+    pointer(&mut s, PointerKind::Down, 140.0, 125.0);
+    s.set_tool_option("suppressFitClick", &json!(true));
+    pointer(&mut s, PointerKind::Up, 140.0, 125.0);
+    assert_eq!(s.doc().unwrap().doc.artboards.len(), 1, "the flagged release fits nothing");
+    pointer(&mut s, PointerKind::Down, 140.0, 125.0);
+    pointer(&mut s, PointerKind::Up, 140.0, 125.0);
     let fitted = Rect::new(95.0, 95.0, 205.0, 165.0);
-    let n = s.doc().unwrap().doc.artboards.iter().filter(|a| a.rect == fitted).count();
-    assert_eq!(n, 2, "each release fits until the canvas suppresses the second one");
-    assert!(s.doc().unwrap().doc.artboards.iter().any(|a| a.rect == Rect::new(0.0, 0.0, 500.0, 500.0)));
+    assert_eq!(s.doc().unwrap().doc.artboards.last().map(|a| a.rect), Some(fitted), "the next click fits again");
 }
 
 #[test]
