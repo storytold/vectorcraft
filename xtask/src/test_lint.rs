@@ -108,7 +108,7 @@
 //!   of the file it calls, that writes, renames, copies or creates a file in a statement of its
 //!   own and sets no file time (`set_modified`, `set_times`) on that file. It follows ordered
 //!   renames, excluding setters on the old destination and handles opened on that old file.
-//!   Empty `FileTimes` values and setters on builders do not count. It compares path arguments
+//!   Empty or access-time-only `FileTimes` values and setters on builders do not count. It compares path arguments
 //!   without a leading `&` and without trailing
 //!   calls to `as_path`, `as_ref`, `to_path_buf`, `clone` or `to_owned`. It resolves simple
 //!   local path aliases using the bindings in scope at each use. Reassigned paths have unknown
@@ -117,7 +117,9 @@
 //!   after a save the same times and length.
 //!   The rule counts writes, time setters and helper calls in closures the function calls itself
 //!   or passes to a recognized standard thread function, scoped spawn, direct iterator consumer
-//!   or option/result constructor fallback. Unknown receivers are excluded.
+//!   or `None`/`Err` constructor fallback. Unknown receivers and statically dead sites are excluded.
+//!   A worker rewrite needs a checked join or scope return before a parent setter can cover it.
+//!   Invocation expansion is bounded and reports incomplete analysis when exhausted.
 //!   An immediate or bound async closure call counts when its future is awaited directly or
 //!   passed to `block_on`, including through simple local future bindings and aliases.
 //!   The same polling rules apply to async blocks. Synchronous callback runners do not poll async closures.
@@ -8010,7 +8012,15 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
                 .enumerate()
                 .filter_map(|(j, &(name, ..))| {
                     let lines: BTreeSet<_> = local_fn_calls(m, name, open, close)
-                        .filter_map(|at| run_sites(&closures, at).map(|sites| sites.into_iter().chain([at])))
+                        .filter_map(|at| {
+                            run_sites(&closures, at).map(|sites| {
+                                sites
+                                    .into_iter()
+                                    .chain([at])
+                                    .flat_map(|site| callback_import_gates(m, site).into_iter().chain([site]))
+                                    .collect::<Vec<_>>()
+                            })
+                        })
                         .flatten()
                         .map(|at| file.lines.of(at))
                         .collect();
@@ -8029,37 +8039,84 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
         }
     }
     let mut rewrites = BTreeMap::<usize, BTreeSet<usize>>::new();
+    let mut incomplete_hits = Vec::new();
     for ((_, open, close, signature), gates) in fns.into_iter().zip(gates) {
         if gates.is_empty() {
             continue;
         }
         let setters = time_setters(m, &text, open, close);
+        let found = file_rewrites(m, &text, open, close);
+        let closures = closure_bodies(m, open, close);
+        let mut gates = gates;
+        for rewrite in &found {
+            for site in run_sites(&closures, rewrite.at).unwrap_or_default() {
+                gates.extend(callback_import_gates(m, site).into_iter().map(|at| file.lines.of(at)));
+            }
+        }
+        let incomplete =
+            setters.iter().any(|s| s.order == [usize::MAX] || s.opened_order == [usize::MAX] || s.path.as_deref() == Some(INCOMPLETE_PATH))
+                || found.iter().any(|r| r.order == [usize::MAX] || r.paths.iter().any(|path| path == INCOMPLETE_PATH));
+        if incomplete {
+            let mut hit = file.hit(
+                signature,
+                Rule::StampRace,
+                file.test_at(signature),
+                "closure execution analysis is incomplete: invocation limit reached".to_owned(),
+            );
+            hit.gates.extend(gates.iter().copied());
+            hit.gates.extend(file.lines.of(signature)..=file.lines.of(close));
+            incomplete_hits.push(hit);
+            continue;
+        }
         if setters.iter().any(|s| s.path.is_none()) {
             continue;
         }
-        let found = file_rewrites(m, &text, open, close);
         let body = file.lines.of(signature)..=file.lines.of(close);
         for rewrite in &found {
-            let timed = rewrite_is_timed(rewrite, &found, &setters);
+            let timed = rewrite_is_timed(m, open, close, rewrite, &found, &setters);
             if !timed {
                 rewrites.entry(rewrite.at).or_default().extend(gates.iter().copied().chain(body.clone()));
             }
         }
     }
-    rewrites
+    incomplete_hits
         .into_iter()
-        .map(|(at, gates)| {
+        .chain(rewrites.into_iter().map(|(at, gates)| {
             let note = "rewrites a file whose change a comparison thread is expected to see, without setting its time".to_owned();
             let mut hit = file.hit(at, Rule::StampRace, file.test_at(at), note);
             hit.gates.extend(gates);
             hit
-        })
+        }))
         .collect()
 }
 
 /// Match the replacement file through ordered renames. A handle keeps naming the file it
 /// opened, even after a rename replaces that path with a different file.
-fn rewrite_is_timed(rewrite: &Rewrite, found: &[Rewrite], setters: &[TimeSetter]) -> bool {
+fn rewrite_is_timed(m: &[u8], open: usize, close: usize, rewrite: &Rewrite, found: &[Rewrite], setters: &[TimeSetter]) -> bool {
+    setters.iter().any(|setter| {
+        // Compare in the innermost shared worker. Its completion against its own
+        // parent says nothing about the order of operations inside that worker.
+        let common = rewrite.raw_order.iter().zip(&setter.earliest_order).take_while(|(a, b)| a == b).count();
+        let within = rewrite.raw_order[..common]
+            .iter()
+            .rposition(|&at| m.get(at..at + 5) == Some(b"spawn") && runs_callback_api(m, open, at))
+            .map_or(&[][..], |index| &rewrite.raw_order[..=index]);
+        if within.is_empty() {
+            return rewrite_is_timed_by(rewrite, found, std::slice::from_ref(setter));
+        }
+        let relative = |r: &Rewrite| {
+            let (order, workers, unjoined) = worker_order_within(m, open, close, &r.raw_order, within);
+            Rewrite { order, workers, unjoined, ..r.clone() }
+        };
+        let found: Vec<_> = found.iter().map(relative).collect();
+        let (order, workers, unjoined) = worker_order_within(m, open, close, &setter.earliest_order, within);
+        let (opened_order, _, _) = worker_order_within(m, open, close, &setter.earliest_opened_order, within);
+        let setter = TimeSetter { order, workers, unjoined, opened_order, ..setter.clone() };
+        rewrite_is_timed_by(&relative(rewrite), &found, &[setter])
+    })
+}
+
+fn rewrite_is_timed_by(rewrite: &Rewrite, found: &[Rewrite], setters: &[TimeSetter]) -> bool {
     let Some(first) = rewrite.paths.first() else { return !setters.is_empty() };
     let (mut path, mut after) = (first.as_str(), rewrite.order.clone());
     if rewrite.rename {
@@ -8101,8 +8158,7 @@ fn rewrite_is_timed(rewrite: &Rewrite, found: &[Rewrite], setters: &[TimeSetter]
     renames.sort_by(|a, b| a.order.cmp(&b.order));
     for rename in renames {
         if rename.paths[0] == path {
-            if setters.iter().any(|s| s.path.as_deref() == Some(path) && s.order > after && s.opened_order >= since && s.opened_order < rename.order)
-            {
+            if setters.iter().any(|s| s.path.as_deref() == Some(path) && s.follows(rewrite, &after, &since) && s.opened_order < rename.order) {
                 return true;
             }
             path = &rename.paths[1];
@@ -8110,12 +8166,10 @@ fn rewrite_is_timed(rewrite: &Rewrite, found: &[Rewrite], setters: &[TimeSetter]
         } else if rename.paths[1] == path {
             // Another file replaced this one. Only a handle opened before that replacement
             // can still set the original file's time.
-            return setters
-                .iter()
-                .any(|s| s.path.as_deref() == Some(path) && s.order > after && s.opened_order >= since && s.opened_order < rename.order);
+            return setters.iter().any(|s| s.path.as_deref() == Some(path) && s.follows(rewrite, &after, &since) && s.opened_order < rename.order);
         }
     }
-    setters.iter().any(|s| s.path.as_deref() == Some(path) && s.order > after && s.opened_order >= since)
+    setters.iter().any(|s| s.path.as_deref() == Some(path) && s.follows(rewrite, &after, &since))
 }
 
 /// The inclusive spans of assignments to `held_from_thread` whose right-hand side is not exactly `false`.
@@ -8150,8 +8204,12 @@ fn local_fn_calls<'a>(m: &'a [u8], name: &[u8], open: usize, close: usize) -> im
 /// A call that writes, renames, copies or creates a file, with the paths it names as [`resolved_path`]:
 /// the file a write or create replaces, the destination of a copy, and the source and destination
 /// of a rename. `paths` is empty when the call's arguments cannot be read.
+#[derive(Clone)]
 struct Rewrite {
+    raw_order: Vec<usize>,
     at: usize,
+    workers: Vec<usize>,
+    unjoined: Vec<usize>,
     order: Vec<usize>,
     rename: bool,
     paths: Vec<String>,
@@ -8190,7 +8248,11 @@ fn file_rewrites(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<Rewrit
                 b"rename" => args.into_iter().take(2).collect(),
                 _ => args.into_iter().take(1).collect(),
             };
-            operation_orders(&closures, at).into_iter().map(move |order| Rewrite { at, order, rename: word == b"rename", paths: paths.clone() })
+            operation_orders(&closures, at).into_iter().map(move |order| {
+                let raw_order = order;
+                let (order, workers, unjoined) = worker_order(m, open, close, &raw_order);
+                Rewrite { at, raw_order, order, workers, unjoined, rename: word == b"rename", paths: paths.clone() }
+            })
         })
         .collect()
 }
@@ -8211,29 +8273,56 @@ fn call_paths(m: &[u8], text: &[u8], open: usize, end: usize) -> Vec<String> {
     split_args(m, paren + 1, close).into_iter().map(|(from, to)| resolved_path(m, text, open, from, to)).collect()
 }
 
+// A path identity cannot contain this unquoted marker. Propagate budget exhaustion
+// through path and timestamp-value resolution to the function's diagnostic.
+const INCOMPLETE_PATH: &str = "@incomplete-execution";
+
 /// The [`path_text`] of an argument after following plain local `let` bindings in scope.
 /// Each initializer resolves names at its own binding. A reassigned binding gets an opaque
 /// identity for this use, so its stale initializer cannot establish timestamp coverage.
 fn resolved_path(m: &[u8], text: &[u8], open: usize, from: usize, to: usize) -> String {
     let (path, unchanged) = resolved_path_state(m, text, open, from, to);
-    if unchanged { path } else { format!("@{from}") }
+    if unchanged || path == INCOMPLETE_PATH { path } else { format!("@{from}") }
 }
 
 /// Resolve the initializer and whether assignments before the use may have replaced its value.
 fn resolved_path_state(m: &[u8], text: &[u8], open: usize, from: usize, to: usize) -> (String, bool) {
-    let body = &m[open..];
+    let close = block_close(m, open + 1);
+    let body = &m[open..=close];
+    let closures = reachable_closures(m, open, close, true);
     let mut at = from - open;
     let mut path = path_text(&text[from..to]);
     let mut unchanged = true;
     while !path.is_empty() && path.bytes().all(is_ident) {
         let Some(binding) = shadow_binding(body, &path, at) else { break };
-        unchanged &= !words(body, path.as_bytes(), binding, at).into_iter().any(|write| {
-            is_assignment(body, skip_ws(body, write + path.len()))
-                && !matches!(norm_words(&body[statement_start(body, 0, write)..write]).as_str(), "let" | "let mut")
-                && !body[..write].trim_ascii_end().ends_with(b".")
-                && !body[..write].trim_ascii_end().ends_with(b"::")
-                && shadow_binding(body, &path, write) == Some(binding)
+        let uses = operation_orders(&closures, open + at);
+        if uses.iter().any(|order| order == &[usize::MAX]) {
+            return (INCOMPLETE_PATH.to_owned(), false);
+        }
+        let mut incomplete = false;
+        unchanged &= !words(body, path.as_bytes(), binding, body.len()).into_iter().any(|write| {
+            if !is_assignment(body, skip_ws(body, write + path.len()))
+                || matches!(norm_words(&body[statement_start(body, 0, write)..write]).as_str(), "let" | "let mut")
+                || body[..write].trim_ascii_end().ends_with(b".")
+                || body[..write].trim_ascii_end().ends_with(b"::")
+                || shadow_binding(body, &path, write) != Some(binding)
+            {
+                return false;
+            }
+            let absolute = open + write;
+            if run_sites(&closures, absolute).is_none() {
+                return false;
+            }
+            let orders = operation_orders(&closures, absolute);
+            if orders.iter().any(|order| order == &[usize::MAX]) {
+                incomplete = true;
+                return true;
+            }
+            orders.iter().any(|order| uses.iter().any(|use_order| order < use_order))
         });
+        if incomplete {
+            return (INCOMPLETE_PATH.to_owned(), false);
+        }
         let identity = format!("@binding:{}:{path}", open + binding);
         if !body[binding..].starts_with(b"let") {
             path = identity;
@@ -8316,24 +8405,7 @@ fn runs_callback_api(m: &[u8], open: usize, at: usize) -> bool {
         if callee != b"spawn" {
             return false;
         }
-        let dot = before.len() - 1;
-        let receiver_end = m[..dot].trim_ascii_end().len();
-        let receiver_start = receiver_end - m[..receiver_end].iter().rev().take_while(|&&c| is_ident(c)).count();
-        if m[..receiver_start].trim_ascii_end().ends_with(b".") {
-            return false;
-        }
-        let receiver = std::str::from_utf8(&m[receiver_start..receiver_end]).unwrap_or("");
-        let Some(binding) = shadow_binding(&m[open..], receiver, at - open).map(|b| b + open) else { return false };
-        if m[binding] != b'|' {
-            return false;
-        }
-        let head = m[..binding].trim_ascii_end();
-        // Capture mode does not change the identity of the enclosing scope call.
-        let head = head.strip_suffix(b"move").filter(|prefix| !prefix.last().copied().is_some_and(is_ident)).unwrap_or(head).trim_ascii_end();
-        let Some(paren) = head.len().checked_sub(1).filter(|&p| m[p] == b'(') else { return false };
-        let scope_end = m[..paren].trim_ascii_end().len();
-        let scope = scope_end - m[..scope_end].iter().rev().take_while(|&&c| is_ident(c)).count();
-        return &m[scope..scope_end] == b"scope" && runs_callback_api(m, open, scope);
+        return scoped_spawn_owner(m, open, at).is_some();
     }
     if !before.ends_with(b".") {
         return false;
@@ -8346,12 +8418,60 @@ fn runs_callback_api(m: &[u8], open: usize, at: usize) -> bool {
         b"for_each" | b"try_for_each" => [".iter()", ".iter_mut()", ".into_iter()"].iter().any(|suffix| receiver.ends_with(suffix)),
         b"unwrap_or_else" => {
             receiver == "None"
-                || ["Some", "Ok", "Err"].iter().any(|name| {
+                || ["Err"].iter().any(|name| {
                     receiver.strip_prefix(name).is_some_and(|args| args.starts_with('(') && matching(args.as_bytes(), 0) == Some(args.len() - 1))
                 })
         }
         _ => false,
     }
+}
+
+/// Resolve the specific scope parameter that owns a scoped spawn.
+fn scoped_spawn_owner(m: &[u8], open: usize, at: usize) -> Option<usize> {
+    let before = m[..at].trim_ascii_end();
+    let dot = before.len().checked_sub(1).filter(|&dot| m[dot] == b'.')?;
+    let receiver_end = m[..dot].trim_ascii_end().len();
+    let receiver_start = receiver_end - m[..receiver_end].iter().rev().take_while(|&&c| is_ident(c)).count();
+    if m[..receiver_start].trim_ascii_end().ends_with(b".") {
+        return None;
+    }
+    let receiver = std::str::from_utf8(&m[receiver_start..receiver_end]).unwrap_or("");
+    let binding = shadow_binding(&m[open..], receiver, at - open).map(|b| b + open)?;
+    if m[binding] != b'|' {
+        return None;
+    }
+    let head = m[..binding].trim_ascii_end();
+    // Capture mode does not change the identity of the enclosing scope call.
+    let head = head.strip_suffix(b"move").filter(|prefix| !prefix.last().copied().is_some_and(is_ident)).unwrap_or(head).trim_ascii_end();
+    let paren = head.len().checked_sub(1).filter(|&p| m[p] == b'(')?;
+    let scope_end = m[..paren].trim_ascii_end().len();
+    let scope = scope_end - m[..scope_end].iter().rev().take_while(|&&c| is_ident(c)).count();
+    (&m[scope..scope_end] == b"scope" && runs_callback_api(m, open, scope)).then_some(scope)
+}
+
+/// Imports that resolve an execution API contribute evidence without becoming invocations.
+fn callback_import_gates(m: &[u8], at: usize) -> Vec<usize> {
+    let before = m[..at].trim_ascii_end();
+    let prefix = norm(before);
+    let name_end = at + m[at..].iter().take_while(|&&c| is_ident(c)).count();
+    let name = std::str::from_utf8(&m[at..name_end]).unwrap_or("");
+    if !matches!(name, "scope" | "spawn") {
+        return vec![];
+    }
+    words(m, b"use", 0, m.len())
+        .into_iter()
+        .filter(|&u| {
+            let item = &m[u..statement_end(m, u)];
+            if prefix.ends_with("thread::") && !prefix.ends_with("std::thread::") {
+                std_thread_import(item)
+            } else if !before.ends_with(b"::") && !before.ends_with(b".") {
+                thread_import(item, name)
+            } else {
+                false
+            }
+        })
+        .flat_map(|u| u..=statement_end(m, u))
+        .collect()
 }
 
 /// Where the closures around `at` and around each execution site run, or `None` when a closure
@@ -8375,26 +8495,238 @@ fn run_sites(closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)],
 
 /// Instantiate an operation at every reachable invocation chain, from the outermost call.
 /// Each nested call keeps its position within its caller, regardless of declaration order.
+/// `[usize::MAX]` marks incomplete expansion; callers must report it before considering coverage.
 fn operation_orders(closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)], at: usize) -> Vec<Vec<usize>> {
-    fn visit(closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)], at: usize, active: &mut Vec<usize>) -> Vec<Vec<usize>> {
+    fn visit(
+        closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)],
+        at: usize,
+        active: &mut Vec<usize>,
+        budget: &mut usize,
+    ) -> Option<Vec<Vec<usize>>> {
+        *budget = budget.checked_sub(1)?;
+        if active.len() >= 64 {
+            return None;
+        }
         let enclosing =
             closures.iter().enumerate().filter(|(_, (body, _))| body.contains(&at)).min_by_key(|(_, (body, _))| body.end() - body.start());
-        let Some((index, (_, Some(sites)))) = enclosing else { return vec![vec![at]] };
-        // Recursive closure calls have no finite invocation chain.
+        let Some((index, (_, sites))) = enclosing else { return Some(vec![vec![at]]) };
+        let Some(sites) = sites else { return Some(vec![]) };
         if active.contains(&index) {
-            return vec![vec![at]];
+            return None;
         }
         active.push(index);
-        let mut orders: Vec<_> = sites.iter().flat_map(|&site| visit(closures, site, active)).collect();
+        let mut orders = Vec::new();
+        for &site in sites {
+            orders.extend(visit(closures, site, active, budget)?);
+        }
         active.pop();
         for order in &mut orders {
             order.push(at);
         }
         orders.sort();
         orders.dedup();
-        orders
+        Some(orders)
     }
-    visit(closures, at, &mut Vec::new())
+    visit(closures, at, &mut Vec::new(), &mut 1024).unwrap_or_else(|| vec![vec![usize::MAX]])
+}
+
+/// A checked join must run before leaving the worker's owning block. Standard assertions
+/// evaluate their checked operands on success; failure messages and debug assertions do not.
+fn worker_join_reaches(m: &[u8], open: usize, at: usize, to: usize) -> bool {
+    fn local_reaches(m: &[u8], open: usize, at: usize, to: usize) -> bool {
+        assignment_reaches(m, at, to, &[])
+            || macro_calls(m, open, to).iter().any(|assertion| {
+                matches!(assertion.name.as_str(), "assert" | "assert_eq" | "assert_ne")
+                    && assignment_reaches(m, assertion.at, to, &[])
+                    && assertion.args.iter().take(guard_arg_count(&assertion.name)).any(|&(from, end)| from <= at && at < end)
+                    && runs_with_assertion(m, assertion.at, statement_end(m, assertion.at).min(to), at)
+            })
+    }
+    let owner = (open..to).rev().find(|&body| m[body] == b'{' && matching(m, body) == Some(to)).unwrap_or(open);
+    let closures = reachable_closures(m, owner, to, true);
+    if !closures.iter().any(|(body, _)| body.contains(&at)) {
+        return local_reaches(m, owner, at, to);
+    }
+    operation_orders(&closures, at).into_iter().any(|order| {
+        order != [usize::MAX]
+            && order.iter().enumerate().all(|(index, &site)| {
+                // Spawning a joining callback does not wait for that callback to finish.
+                if m.get(site..site + 5) == Some(b"spawn") && runs_callback_api(m, open, site) {
+                    return false;
+                }
+                let body = closures.iter().filter(|(body, _)| body.contains(&site)).min_by_key(|(body, _)| body.end() - body.start());
+                let from = body.map_or(owner, |(body, _)| *body.start());
+                let until = if index == 0 { to } else { body.map_or(to, |(body, _)| *body.end()) };
+                // Invocation orders use the closing parenthesis as their completion offset.
+                // Reachability checks start at the call's opening parenthesis instead.
+                let site = if m.get(site) == Some(&b')') {
+                    enclosing_open(m, site).filter(|&paren| matching(m, paren) == Some(site)).unwrap_or(site)
+                } else {
+                    site
+                };
+                local_reaches(m, from, site, until) && runs_with_assertion(m, from, until, site)
+            })
+    })
+}
+
+/// Whether the boolean expression requires the join at `at` to succeed. Only required
+/// conjunctions and explicit boolean comparisons propagate success to a join predicate.
+fn join_success_condition(expr: &str, at: usize, value: bool, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let inner = unparenthesized(expr);
+    let removed = inner.as_ptr() as usize - expr.as_ptr() as usize;
+    let Some(at) = at.checked_sub(removed).filter(|&at| at < inner.len()) else { return false };
+    for (op, required) in [("||", false), ("&&", true)] {
+        let splits = top_level_at(inner, op);
+        if !splits.is_empty() {
+            if value != required {
+                return false;
+            }
+            let from = splits.iter().rev().find(|&&pos| pos < at).map_or(0, |pos| pos + 2);
+            let to = splits.iter().find(|&&pos| at < pos).copied().unwrap_or(inner.len());
+            return join_success_condition(&inner[from..to], at - from, value, depth + 1);
+        }
+    }
+    for (op, equal) in [("==", true), ("!=", false)] {
+        if let Some(&pos) = top_level_at(inner, op).first() {
+            let (operand, offset, expected) =
+                if at < pos { (&inner[..pos], 0, &inner[pos + 2..]) } else { (&inner[pos + 2..], pos + 2, &inner[..pos]) };
+            return matches!(expected, "true" | "false")
+                && join_success_condition(operand, at - offset, (expected == "true") == (value == equal), depth + 1);
+        }
+    }
+    if let Some(rest) = inner.strip_prefix('!') {
+        return at.checked_sub(1).is_some_and(|at| join_success_condition(rest, at, !value, depth + 1));
+    }
+    ["|", "&", "^", "+", "-", "!", "=", "<", ">"].iter().all(|op| top_level_at(&inner[..at], op).is_empty())
+        && matches!((&inner[at..], value), (".join().is_ok()", true) | (".join().is_err()", false))
+}
+
+/// Checked result consumption or an assertion that requires successful completion.
+fn checked_worker_join(m: &[u8], open: usize, close: usize, from: usize) -> Option<usize> {
+    let suffix = norm(&m[from..statement_end(m, from).min(block_close(m, from)).min(close)]);
+    if !suffix.starts_with(".join()") {
+        return None;
+    }
+    let join = skip_ws(m, skip_ws(m, from) + 1);
+    let joined = matching(m, skip_ws(m, join + 4))?;
+    let tail = skip_ws(m, joined + 1);
+    // The last byte of the checked expression stays in its execution body even for
+    // a closure without braces. A declaration's semicolon is outside that body.
+    let completed = if m.get(tail) == Some(&b'?') {
+        tail
+    } else if m.get(tail) == Some(&b'.') {
+        let method = skip_ws(m, tail + 1);
+        let end = method + m[method..].iter().take_while(|&&c| is_ident(c)).count();
+        matching(m, skip_ws(m, end))?
+    } else {
+        return None;
+    };
+    if suffix.starts_with(".join().unwrap()") || suffix.starts_with(".join().expect(") || suffix.starts_with(".join()?") {
+        return Some(completed);
+    }
+    macro_calls(m, open, close)
+        .iter()
+        .any(|assertion| {
+            let expected = match assertion.name.as_str() {
+                "assert" => true,
+                "assert_eq" | "assert_ne" => {
+                    let Some(&(start, end)) = assertion.args.iter().take(2).find(|&&(start, end)| !(start <= from && from < end)) else {
+                        return false;
+                    };
+                    let other = norm(&m[start..end]);
+                    if !matches!(other.as_str(), "true" | "false") {
+                        return false;
+                    }
+                    (other == "true") == (assertion.name == "assert_eq")
+                }
+                _ => return false,
+            };
+            assertion.args.iter().take(guard_arg_count(&assertion.name)).any(|&(start, end)| {
+                start <= from
+                    && from < end
+                    && join_success_condition(&norm(&m[start..end]), norm(&m[start..from]).len(), expected, 0)
+                    && worker_join_reaches(m, open, from, block_close(m, from))
+            })
+        })
+        .then_some(completed)
+}
+
+/// A worker becomes ordered against its parent only after a checked join or scope return.
+/// Unjoined workers retain their identity so their own later setters still cover writes.
+fn worker_order(m: &[u8], open: usize, close: usize, raw: &[usize]) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    worker_order_within(m, open, close, raw, &[])
+}
+
+/// Keep common worker ancestors in local execution order instead of projecting them
+/// onto completion. Descendant workers still require their own checked completion.
+fn worker_order_within(m: &[u8], open: usize, close: usize, raw: &[usize], within: &[usize]) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
+    if raw == [usize::MAX] {
+        return (raw.to_vec(), vec![], vec![]);
+    }
+    let mut outer_completion = None;
+    let mut workers = Vec::new();
+    let mut unjoined = Vec::new();
+    for (index, &at) in raw.iter().enumerate().take(raw.len().saturating_sub(1)) {
+        if within.starts_with(&raw[..=index]) || m.get(at..at + 5) != Some(b"spawn") || !runs_callback_api(m, open, at) {
+            continue;
+        }
+        workers.extend_from_slice(&raw[..=index]);
+        let paren = skip_ws(m, at + 5);
+        let Some(end) = matching(m, paren) else { continue };
+        let mut completed = checked_worker_join(m, open, close, end + 1);
+        let start = statement_start(m, open, at);
+        let lead = norm_words(&m[start..at]);
+        if let Some(binding) = lead.strip_prefix("let ").and_then(|lead| lead.split_once('=').map(|(name, _)| name.trim())) {
+            let name = binding.strip_prefix("mut ").unwrap_or(binding).split(':').next().unwrap_or("").trim();
+            for use_at in closure_mentions(m, name, skip_ws(m, start), end + 1, close) {
+                if let Some(joined) = checked_worker_join(m, open, close, use_at + name.len())
+                    && worker_join_reaches(m, open, use_at, block_close(m, at))
+                {
+                    completed = Some(joined);
+                    break;
+                }
+            }
+        }
+        // Only the owning scope joins its scoped workers. An ordinary spawn inside
+        // a scope remains detached, and a nested scope cannot join an outer worker.
+        if let Some(owner) = scoped_spawn_owner(m, open, at).filter(|owner| raw[..index].contains(owner))
+            && let Some(boundary) = matching(m, skip_ws(m, owner + 5))
+        {
+            completed = Some(completed.map_or(boundary, |join| join.min(boundary)));
+        }
+        if let Some(completed) = completed {
+            outer_completion.get_or_insert((index, completed));
+        } else {
+            unjoined.extend_from_slice(&raw[..=index]);
+        }
+    }
+    let order = if !unjoined.is_empty() {
+        // No enclosing synchronous callback can turn a detached worker into a completed
+        // operation. Keep the full invocation identity after the unordered marker.
+        std::iter::once(usize::MAX).chain(raw.iter().copied()).collect()
+    } else if let Some((index, completed)) = outer_completion {
+        let closures = reachable_closures(m, open, close, true);
+        let completion = operation_orders(&closures, completed).into_iter().find(|order| {
+            // A joining closure can add invocation levels inside the worker's caller.
+            // Shared caller levels must still identify the same invocation.
+            let shared = index.min(order.len().saturating_sub(1));
+            order == &[usize::MAX] || raw[..shared] == order[..shared]
+        });
+        match completion {
+            Some(order) if order == [usize::MAX] => order,
+            Some(mut order) => {
+                order.extend_from_slice(&raw[index + 1..]);
+                order
+            }
+            None => vec![usize::MAX],
+        }
+    } else {
+        raw.to_vec()
+    };
+    (order, workers, unjoined)
 }
 
 /// Bodies of closures and async blocks in `m[open..close]`, with reachable call or polling sites.
@@ -8406,6 +8738,13 @@ fn closure_bodies(m: &[u8], open: usize, close: usize) -> Vec<(std::ops::RangeIn
 /// Execution ordering uses one offset per invocation; change gates retain every call and poll marker.
 fn reachable_closures(m: &[u8], open: usize, close: usize, execution: bool) -> Vec<(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)> {
     let mut closures = written_closures(m, open, close, execution);
+    for body in (open..close).filter(|&at| m[at] == b'{') {
+        if never_runs_guard(&m[statement_start(m, open, body)..body])
+            && let Some(end) = matching(m, body)
+        {
+            closures.push((body..=end, None));
+        }
+    }
     // Async blocks are execution boundaries for direct operations and invocation sites alike.
     for body in (open..close).filter(|&at| m[at] == b'{') {
         let Some((kw, _)) = async_block_keyword(m, open, body) else { continue };
@@ -8448,15 +8787,24 @@ fn stamp_future_polls(m: &[u8], open: usize, close: usize, start: usize, end: us
     if !direct.is_empty() || depth >= 32 {
         return direct;
     }
-    let Some((bound, eq, until)) = words(m, b"let", open, start).into_iter().rev().find_map(|bound| {
+    let initializer = words(m, b"let", open, start).into_iter().rev().find_map(|bound| {
         let eq = let_pattern_end(m, bound + 3);
         let until = statement_end(m, bound).min(close);
-        (eq < start && end <= until && ungrouped(&m[eq + 1..until]) == ungrouped(&m[start..end])).then_some((bound, eq, until))
-    }) else {
-        return vec![];
-    };
-    let pattern = norm_words(&m[bound + 3..annotation_start(m, bound + 3, eq)]);
-    let name = pattern.strip_prefix("mut ").unwrap_or(&pattern);
+        (eq < start && end <= until && ungrouped(&m[eq + 1..until]) == ungrouped(&m[start..end])).then(|| {
+            let pattern = norm_words(&m[bound + 3..annotation_start(m, bound + 3, eq)]);
+            (bound, until, pattern.strip_prefix("mut ").unwrap_or(&pattern).to_owned())
+        })
+    });
+    let assignment = (open..start).rev().filter(|&eq| is_assignment(m, eq)).find_map(|eq| {
+        let (at, name, until) = callback_assignment(m, eq, close)?;
+        if !(end <= until && ungrouped(&m[eq + 1..until]) == ungrouped(&m[start..end])) {
+            return None;
+        }
+        let bound = shadow_binding(&m[open..], &name, at - open)? + open;
+        assignment_reaches(m, at, start, &[]).then_some((bound, until, name))
+    });
+    let Some((bound, until, name)) = initializer.or(assignment) else { return vec![] };
+    let name = name.as_str();
     if name.is_empty() || !name.bytes().all(is_ident) {
         return vec![];
     }
@@ -8587,10 +8935,30 @@ fn closure_invocation_sites(m: &[u8], from: usize, at: usize, start: usize, end:
 }
 
 /// A setter and the opening site of its handle, or the setter site for a path call.
+#[derive(Clone)]
 struct TimeSetter {
+    workers: Vec<usize>,
+    unjoined: Vec<usize>,
     path: Option<String>,
     order: Vec<usize>,
     opened_order: Vec<usize>,
+    earliest_order: Vec<usize>,
+    earliest_opened_order: Vec<usize>,
+}
+
+impl TimeSetter {
+    /// Completion gives an upper bound against the parent, not a lower bound. A setter
+    /// may run as soon as its worker is spawned. Distinct workers need rewrite completion
+    /// before that earliest execution, including when rename tracking follows an earlier write.
+    /// Within one worker, keep local order.
+    fn follows(&self, rewrite: &Rewrite, after: &[usize], since: &[usize]) -> bool {
+        let (order, opened) =
+            if self.workers == rewrite.workers { (&self.order, &self.opened_order) } else { (&self.earliest_order, &self.earliest_opened_order) };
+        (self.workers.is_empty() || rewrite.workers.is_empty() || self.workers == rewrite.workers || order > &rewrite.order)
+            && (self.unjoined.is_empty() || self.unjoined == rewrite.unjoined)
+            && order.as_slice() > after
+            && opened.as_slice() >= since
+    }
 }
 
 /// The member of a FileTimes expression, including grouped and absolute builder receivers.
@@ -8600,7 +8968,22 @@ fn file_times_member(value: &str) -> Option<&str> {
     ["FileTimes::", "fs::FileTimes::", "std::fs::FileTimes::"].into_iter().find_map(|prefix| value.strip_prefix(prefix))
 }
 
-/// File setters that can run, excluding FileTimes builders and provably empty arguments.
+/// A known builder chain without a modification timestamp. Calls in method arguments
+/// do not change which timestamps the outer builder carries.
+fn file_times_without_modified(value: &str) -> bool {
+    let Some(mut member) = file_times_member(value).and_then(|member| member.strip_prefix("new()")) else { return false };
+    loop {
+        member = member.trim_start_matches(')');
+        if member.is_empty() {
+            return true;
+        }
+        let Some(args) = member.strip_prefix(".set_accessed") else { return false };
+        let Some(end) = matching(args.as_bytes(), 0).filter(|_| args.starts_with('(')) else { return false };
+        member = &args[end + 1..];
+    }
+}
+
+/// File setters that can run, excluding FileTimes builders and arguments known to omit modification time.
 /// An unknown file path retains the function-wide fallback.
 fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<TimeSetter> {
     let closures = reachable_closures(m, open, close, true);
@@ -8612,12 +8995,15 @@ fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<TimeSet
             let start = statement_start(m, open, at);
             let lead = norm(&m[start..at]).replace('?', "");
             let args = call_paths(m, text, open, at + len);
+            if args.iter().any(|arg| arg == INCOMPLETE_PATH) {
+                return Some((Some(INCOMPLETE_PATH.to_owned()), at, at));
+            }
             let method = lead.ends_with('.');
             let prefix = lead.rsplit('=').next().unwrap_or(&lead);
             let qualified = matches!(prefix, "fs::" | "std::fs::" | "::std::fs::");
-            // Only an unchanged empty initializer proves that no timestamps are applied.
+            // Only an unchanged builder proves that no modification timestamp is applied.
             if len == "set_times".len()
-                && args.get(usize::from(!method)).is_some_and(|arg| file_times_member(arg) == Some("new()"))
+                && args.get(usize::from(!method)).is_some_and(|arg| file_times_without_modified(arg))
                 && matching(m, skip_ws(m, at + len))
                     .and_then(|close| split_args(m, skip_ws(m, at + len) + 1, close).get(usize::from(!method)).copied())
                     .is_some_and(|(from, to)| resolved_path_state(m, text, open, from, to).1)
@@ -8639,47 +9025,113 @@ fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<TimeSet
             if let Some(path) = opened_path(m, text, open, start, dot) {
                 return Some((Some(path), at, at));
             }
-            if receiver.is_empty() || !receiver.bytes().all(is_ident) {
-                return Some((None, at, at));
-            }
-            let bound = shadow_binding(&m[open..], receiver, at - open).map(|b| b + open);
-            let (path, opened_at) = bound.map_or((None, at), |b| {
-                let writes: Vec<_> = words(m, receiver.as_bytes(), statement_end(m, b) + 1, at)
-                    .into_iter()
-                    .filter(|&write| {
-                        run_sites(&closures, write).is_some()
-                            && is_assignment(m, skip_ws(m, write + receiver.len()))
-                            && !matches!(norm_words(&m[statement_start(m, open, write)..write]).as_str(), "let" | "let mut")
-                            && !m[..write].trim_ascii_end().ends_with(b".")
-                            && shadow_binding(&m[open..], receiver, write - open) == Some(b - open)
-                    })
-                    .collect();
-                let Some(&write) = writes.last() else {
-                    return (opened_path(m, text, open, b, statement_end(m, b)), b);
-                };
-                let eq = skip_ws(m, write + receiver.len());
-                let path = assignment_reaches(m, write, at, &[]).then(|| opened_path(m, text, open, eq + 1, statement_end(m, write))).flatten();
-                // A changed handle with uncertain provenance must not activate the unknown-file fallback.
-                (Some(path.unwrap_or_else(|| format!("@handle:{write}"))), write)
-            });
-            Some((path, at, opened_at))
+            Some((None, at, at))
         })
         .flat_map(|(path, at, opened_at)| {
-            let openings = operation_orders(&closures, opened_at);
-            operation_orders(&closures, at).into_iter().filter_map(move |order| {
-                // A captured handle belongs to the latest opening of this binding before
-                // this invocation, including when the enclosing closure runs repeatedly.
-                let opened_order = openings.iter().filter(|opening| **opening <= order).max()?.clone();
-                Some(TimeSetter { path: path.clone(), order, opened_order })
-            })
+            let paren = skip_ws(m, at + m[at..].iter().take_while(|&&c| is_ident(c)).count());
+            let effect = matching(m, paren).unwrap_or(at);
+            let orders = operation_orders(&closures, at);
+            let mut setters = Vec::new();
+            for mut order in orders {
+                if order == [usize::MAX] {
+                    setters.push(TimeSetter {
+                        path: Some("@incomplete".to_owned()),
+                        order,
+                        opened_order: vec![],
+                        workers: vec![],
+                        unjoined: vec![],
+                        earliest_order: vec![],
+                        earliest_opened_order: vec![],
+                    });
+                    continue;
+                }
+                let mut path = path.clone();
+                let mut opened_order =
+                    operation_orders(&closures, opened_at).into_iter().filter(|opening| opening <= &order).max().unwrap_or_else(|| vec![opened_at]);
+                if path.is_none() {
+                    let start = statement_start(m, open, at);
+                    let lead = norm(&m[start..at]).replace('?', "");
+                    let receiver = lead.strip_suffix('.').unwrap_or("");
+                    let receiver = &receiver[receiver_start(receiver.as_bytes(), receiver.len())..];
+                    if !receiver.is_empty()
+                        && receiver.bytes().all(is_ident)
+                        && let Some(bound) = shadow_binding(&m[open..], receiver, at - open).map(|b| b + open)
+                    {
+                        path = opened_path(m, text, open, bound, statement_end(m, bound));
+                        opened_order =
+                            operation_orders(&closures, bound).into_iter().filter(|opening| opening <= &order).max().unwrap_or_else(|| vec![bound]);
+                        let mut reaching = Vec::new();
+                        for write in words(m, receiver.as_bytes(), statement_end(m, bound) + 1, close) {
+                            if !is_assignment(m, skip_ws(m, write + receiver.len()))
+                                || matches!(norm_words(&m[statement_start(m, open, write)..write]).as_str(), "let" | "let mut")
+                                || m[..write].trim_ascii_end().ends_with(b".")
+                                || shadow_binding(&m[open..], receiver, write - open) != Some(bound - open)
+                                || run_sites(&closures, write).is_none()
+                            {
+                                continue;
+                            }
+                            for assignment in operation_orders(&closures, write) {
+                                if assignment == [usize::MAX] {
+                                    order = vec![usize::MAX];
+                                    break;
+                                }
+                                if assignment < order {
+                                    reaching.push((assignment, write));
+                                }
+                            }
+                        }
+                        if let Some((assignment, write)) = reaching.into_iter().max_by(|a, b| a.0.cmp(&b.0)) {
+                            let eq = skip_ws(m, write + receiver.len());
+                            // Every invocation between the assignment and this setter
+                            // must be definite, as must the assignment within its body.
+                            let shared = assignment.iter().zip(&order).take_while(|(a, b)| a == b).count();
+                            let target = assignment.iter().enumerate().skip(shared).all(|(index, &site)| {
+                                let to = if index == shared {
+                                    order.get(index).copied().unwrap_or(at)
+                                } else {
+                                    closures
+                                        .iter()
+                                        .filter(|(body, _)| body.contains(&site))
+                                        .min_by_key(|(body, _)| body.end() - body.start())
+                                        .map_or(at, |(body, _)| *body.end())
+                                };
+                                let from = closures
+                                    .iter()
+                                    .filter(|(body, _)| body.contains(&site))
+                                    .min_by_key(|(body, _)| body.end() - body.start())
+                                    .map_or(open, |(body, _)| *body.start());
+                                runs_with_assertion(m, from, to, site)
+                            });
+                            path = Some(if target {
+                                opened_path(m, text, open, eq + 1, statement_end(m, write)).unwrap_or_else(|| format!("@handle:{write}"))
+                            } else {
+                                format!("@handle:{write}")
+                            });
+                            opened_order = assignment;
+                        }
+                    }
+                }
+                if let Some(last) = order.last_mut().filter(|last| **last != usize::MAX) {
+                    *last = effect;
+                }
+                let earliest_order = order.clone();
+                let earliest_opened_order = opened_order.clone();
+                let (order, workers, unjoined) = worker_order(m, open, close, &order);
+                let (opened_order, _, _) = worker_order(m, open, close, &opened_order);
+                setters.push(TimeSetter { path, order, opened_order, workers, unjoined, earliest_order, earliest_opened_order });
+            }
+            setters
         })
         .collect()
 }
 
-/// The [`resolved_path`] of the first argument to the last `.open(…)` or `File::create(…)`
+/// The [`resolved_path`] of the first argument to the last `.open(…)`, `File::open(…)` or `File::create(…)`
 /// in `m[from..to]` in the function starting at `open`.
 fn opened_path(m: &[u8], text: &[u8], open: usize, from: usize, to: usize) -> Option<String> {
-    let opens = words(m, b"open", from, to).into_iter().filter(|&at| m[..at].trim_ascii_end().ends_with(b".")).map(|at| at + b"open".len());
+    let opens = words(m, b"open", from, to)
+        .into_iter()
+        .filter(|&at| m[..at].trim_ascii_end().ends_with(b".") || norm(&m[from..at]).ends_with("File::"))
+        .map(|at| at + b"open".len());
     let creates = words(m, b"create", from, to).into_iter().filter(|&at| norm(&m[from..at]).ends_with("File::")).map(|at| at + b"create".len());
     let end = opens.chain(creates).max()?;
     call_paths(m, text, open, end).into_iter().next()
@@ -18960,6 +19412,435 @@ mod tests {
 
     fn stamp_review(body: &str) -> Vec<(usize, &'static str)> {
         only("stamp-race", &format!("#[test]\nfn t() {{\n{body}\napp.saves.held_from_thread = true;\nassert!(save(&mut app));\n}}\n"))
+    }
+
+    #[test]
+    fn stamp_race_current_unused_time_assignment() {
+        let base = "let mut times = FileTimes::new(); let update = || { times = times.set_modified(later); }; fs::write(p, b); f.set_times(times);";
+        assert!(!stamp_review(base).is_empty());
+        assert!(stamp_review(&base.replace("fs::write", "update(); fs::write")).is_empty());
+        assert!(stamp_review(&base.replace("let update = ||", "let update = async ||").replace("fs::write", "update().await; fs::write")).is_empty());
+        assert!(!stamp_review(&format!("{base} update();")).is_empty());
+        assert!(!stamp_review(&base.replace("let update = ||", "let update = async ||").replace("fs::write", "update(); fs::write")).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_current_import_gate() {
+        let src = "use std::thread;\nuse std::collections::BTreeMap;\nfn rewrite() { fs::write(p, b); }\n#[test]\nfn t() {\nthread::scope(|_| rewrite());\napp.saves.held_from_thread = true;\n}";
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::StampRace).collect();
+        assert_eq!(hits.len(), 1);
+        assert!(touches(&hits[0], Some(&[1].into_iter().collect())));
+        assert!(!touches(&hits[0], Some(&[2].into_iter().collect())));
+        assert!(only("stamp-race", &src.replace("use std::thread;", "use crate::jobs as thread;")).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_current_fallback_constructor() {
+        for (ctor, runs) in [("Some(())", false), ("Ok(())", false), ("None", true), ("Err(())", true), ("unknown", false)] {
+            for bound in [false, true] {
+                let callback = if bound { "stamp" } else { "|| { set_modified(p, later); }" };
+                let body = format!("fs::write(p, b); let stamp = || {{ set_modified(p, later); }}; {ctor}.unwrap_or_else({callback});");
+                assert_eq!(stamp_review(&body).is_empty(), runs, "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_race_current_dead_sites() {
+        for (guard, runs) in [("false", false), ("(false)", false), ("flag", true), ("true", true)] {
+            assert_eq!(stamp_review(&format!("let put = || {{ fs::write(p, b); }}; if {guard} {{ put(); }}")).is_empty(), !runs);
+            assert_eq!(stamp_review(&format!("let future = async {{ fs::write(p, b); }}; if {guard} {{ future.await; }}")).is_empty(), !runs);
+        }
+        assert!(!stamp_review("fs::write(p, b); let stamp = || { set_modified(p, later); }; if false { stamp(); }").is_empty());
+    }
+
+    #[test]
+    fn stamp_race_current_assigned_future() {
+        let base = "let future; future = async { fs::write(p, b); };";
+        assert!(!stamp_review(&format!("{base} future.await;")).is_empty());
+        assert!(!stamp_review(&format!("{base} block_on(future);")).is_empty());
+        assert!(stamp_review(base).is_empty());
+        assert!(stamp_review(&format!("{base} future = other(); future.await;")).is_empty());
+        assert!(stamp_review(&format!("{base} let future = other(); future.await;")).is_empty());
+        assert!(stamp_review(&format!("{base} drop(future);")).is_empty());
+        let src =
+            "#[test]\nasync fn t() {\nlet future;\nfuture = async {\nfs::write(p, b);\n};\nfuture.await;\napp.saves.held_from_thread = true;\n}";
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", src, &ctx()).into_iter().filter(|h| h.rule == Rule::StampRace).collect();
+        assert_eq!(hits.len(), 1);
+        for line in [4, 7] {
+            assert!(touches(&hits[0], Some(&[line].into_iter().collect())));
+        }
+    }
+
+    #[test]
+    fn stamp_race_current_guarded_handle_updates() {
+        for method in ["set_modified(later)", "set_times(FileTimes::new().set_modified(later))"] {
+            for (setup, call) in [
+                ("let update = || { f = File::open(p).unwrap(); };", "update();"),
+                ("let update = async || { f = File::open(p).unwrap(); };", "update().await;"),
+                ("let update = || { f = File::open(p).unwrap(); }; let run = || { update(); };", "run();"),
+            ] {
+                for (invoke, covered) in [(call.to_owned(), true), (format!("if flag {{ {call} }}"), false)] {
+                    let body = format!("let mut f = File::open(q).unwrap(); {setup} {invoke} fs::write(p, b); f.{method};");
+                    assert_eq!(stamp_review(&body).is_empty(), covered, "{body}");
+                }
+            }
+        }
+        let body = "let mut f = File::open(q).unwrap(); let update = || { if flag { f = File::open(p).unwrap(); } }; update(); fs::write(p, b); f.set_modified(later);";
+        assert!(!stamp_review(body).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_current_nested_handle_guards() {
+        for (setup, invoke, covered) in [
+            ("let update = || { f = File::open(p).unwrap(); }; let run = || { if flag { update(); } };", "run();", false),
+            ("let update = async || { f = File::open(p).unwrap(); }; let future = update();", "if flag { future.await; }", false),
+            ("let update = || { f = File::open(p).unwrap(); }; let run = || { update(); };", "if flag { run(); }", false),
+            ("let update = || { f = File::open(p).unwrap(); fs::write(p, b); f.set_modified(later); };", "if flag { update(); }", true),
+        ] {
+            let tail = if covered { "" } else { "fs::write(p, b); f.set_modified(later);" };
+            let body = format!("let mut f = File::open(q).unwrap(); {setup} {invoke} {tail}");
+            assert_eq!(stamp_review(&body).is_empty(), covered, "{body}");
+        }
+    }
+
+    #[test]
+    fn stamp_race_current_nested_worker_completion() {
+        for outer_join in [".join().unwrap()", ""] {
+            for spawn in ["std::thread::spawn", "s.spawn"] {
+                for join in [".join().unwrap()", ".join().expect(\"worker\")", ".join()?"] {
+                    for setter in ["set_modified(p, later);", "let f = File::open(p).unwrap(); f.set_modified(later);"] {
+                        let body = format!(
+                            "std::thread::scope(|s| {{ {spawn}(|| {{ let inner = {spawn}(|| {{ fs::write(p, b); }}); inner{join}; {setter} }}){outer_join}; }});"
+                        );
+                        assert!(stamp_review(&body).is_empty(), "{body}");
+                        let unchecked = body.replace(&format!("inner{join}"), "inner.join()");
+                        if spawn == "std::thread::spawn" {
+                            assert!(!stamp_review(&unchecked).is_empty(), "{unchecked}");
+                        }
+                        let racing = body.replace(&format!("inner{join}; {setter}"), &format!("{setter} inner{join};"));
+                        assert!(!stamp_review(&racing).is_empty(), "{racing}");
+                    }
+                }
+            }
+        }
+        let body = "std::thread::spawn(|| { std::thread::spawn(|| { std::thread::spawn(|| { fs::write(p, b); }).join().unwrap(); set_modified(p, later); }).join().unwrap(); }).join().unwrap();";
+        assert!(stamp_review(body).is_empty());
+    }
+
+    #[test]
+    fn stamp_race_current_nested_worker_paths() {
+        for rewrite in ["fs::write(p, b);", "fs::copy(q, p);", "File::create(p);", "fs::rename(q, p);"] {
+            for setter in ["set_modified(p, later);", "let f = File::open(p).unwrap(); f.set_modified(later);"] {
+                let body = format!(
+                    "std::thread::spawn(|| {{ let put = || {{ {rewrite} }}; std::thread::spawn(put).join().unwrap(); {setter} }}).join().unwrap();"
+                );
+                assert!(stamp_review(&body).is_empty(), "{body}");
+                let body = format!("std::thread::spawn(|| {{ {rewrite} std::thread::spawn(|| {{ {setter} }}).join().unwrap(); }}).join().unwrap();");
+                assert!(stamp_review(&body).is_empty(), "{body}");
+            }
+        }
+        for (operations, covered) in [
+            ("let inner = std::thread::spawn(|| { set_modified(p, later); }); fs::write(p, b); inner.join().unwrap();", false),
+            ("let f = File::open(p).unwrap(); std::thread::spawn(|| { fs::rename(q, p); }).join().unwrap(); f.set_modified(later);", false),
+            ("std::thread::spawn(|| { fs::write(p, b); }).join().unwrap(); fs::rename(p, q); set_modified(q, later);", true),
+            (
+                "std::thread::spawn(|| { fs::write(p, b); }).join().unwrap(); std::thread::spawn(|| { set_modified(p, later); }).join().unwrap();",
+                true,
+            ),
+        ] {
+            let body = format!("std::thread::spawn(|| {{ {operations} }}).join().unwrap();");
+            assert_eq!(stamp_review(&body).is_empty(), covered, "{body}");
+        }
+    }
+
+    #[test]
+    fn stamp_race_current_sequential_spawn_completion() {
+        assert!(
+            stamp_review(
+                "std::thread::spawn(|| { fs::write(p, b); }).join().unwrap(); std::thread::spawn(|| { set_modified(p, later); }).join().unwrap();"
+            )
+            .is_empty()
+        );
+        for spawn in ["std::thread::spawn", "s.spawn"] {
+            for (put, stamp) in [("|| { fs::write(p, b); }", "|| { set_modified(p, later); }"), ("put", "stamp")] {
+                for join in [".join().unwrap()", ".join().expect(\"worker\")", ".join()?"] {
+                    let prefix = "let put = || { fs::write(p, b); }; let stamp = || { set_modified(p, later); };";
+                    let body = format!("std::thread::scope(|s| {{ {prefix} {spawn}({put}){join}; {spawn}({stamp}).join().unwrap(); }});");
+                    assert!(stamp_review(&body).is_empty(), "{body}");
+                    let body = body.replace(join, ".join()");
+                    assert!(!stamp_review(&body).is_empty(), "{body}");
+                }
+            }
+        }
+        for rewrite in ["fs::write(p, b);", "fs::copy(q, p);", "File::create(p);", "fs::rename(q, p);"] {
+            for setter in ["set_modified(p, later);", "let f = File::options().open(p).unwrap(); f.set_modified(later);"] {
+                let body = format!("std::thread::spawn(|| {{ {rewrite} }}).join().unwrap(); std::thread::spawn(|| {{ {setter} }}).join().unwrap();");
+                assert!(stamp_review(&body).is_empty(), "{body}");
+                let body = format!(
+                    "let a = std::thread::spawn(|| {{ {rewrite} }}); let b = std::thread::spawn(|| {{ {setter} }}); a.join().unwrap(); b.join().unwrap();"
+                );
+                assert!(!stamp_review(&body).is_empty(), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_race_current_spawn_completion() {
+        assert!(
+            !stamp_review("let worker = std::thread::spawn(|| { set_modified(p, later); }); fs::write(p, b); worker.join().unwrap();").is_empty()
+        );
+        for setter in ["set_modified(p, later);", "let f = File::options().open(p).unwrap(); f.set_modified(later);"] {
+            let body = format!("let worker = std::thread::spawn(|| {{ {setter} }}); fs::rename(q, p); worker.join().unwrap();");
+            assert!(!stamp_review(&body).is_empty(), "{body}");
+            let body = format!("fs::rename(q, p); std::thread::spawn(|| {{ {setter} }}).join().unwrap();");
+            assert!(stamp_review(&body).is_empty(), "{body}");
+        }
+        for callback in ["|| { set_modified(p, later); }", "stamp"] {
+            let prefix = "let stamp = || { set_modified(p, later); };";
+            for (spawn, join) in [
+                (format!("let worker = std::thread::spawn({callback});"), "worker.join().unwrap();"),
+                (format!("let worker = s.spawn({callback});"), "worker.join().unwrap();"),
+                (format!("s.spawn({callback});"), ""),
+            ] {
+                for rewrite in ["fs::write(p, b);", "fs::copy(q, p);", "File::create(p);"] {
+                    let racing = format!("{prefix} {spawn} {rewrite} {join}");
+                    let ordered = format!("{prefix} {rewrite} {spawn} {join}");
+                    let after_join = format!("{prefix} {spawn} {join} {rewrite}");
+                    for (body, covered) in [(racing, false), (ordered, true), (after_join, false)] {
+                        let body = format!("std::thread::scope(|s| {{ {body} }});");
+                        assert_eq!(stamp_review(&body).is_empty(), covered, "{body}");
+                    }
+                }
+            }
+        }
+        for callback in ["|| { fs::write(p, b); }", "put"] {
+            let prefix = "let put = || { fs::write(p, b); };";
+            let base = format!("{prefix} let worker = std::thread::spawn({callback});");
+            assert!(!stamp_review(&format!("{base} set_modified(p, later);")).is_empty());
+            assert!(stamp_review(&format!("{base} worker.join().unwrap(); set_modified(p, later);")).is_empty());
+            assert!(!stamp_review(&format!("{base} set_modified(p, later); worker.join().unwrap();")).is_empty());
+            assert!(!stamp_review(&format!("{base} let _ = worker.join(); set_modified(p, later);")).is_empty());
+        }
+        assert!(!stamp_review("let a = std::thread::spawn(|| { fs::write(p, b); }); let b = std::thread::spawn(|| { set_modified(p, later); }); a.join().unwrap(); b.join().unwrap();").is_empty());
+        assert!(stamp_review("std::thread::spawn(|| { fs::write(p, b); }).join().unwrap(); set_modified(p, later);").is_empty());
+        assert!(!stamp_review("std::thread::scope(|_| { std::thread::spawn(|| { fs::write(p, b); }); }); set_modified(p, later);").is_empty());
+        assert!(
+            !stamp_review("std::thread::scope(|s| { std::thread::scope(|_| { s.spawn(|| { fs::write(p, b); }); }); set_modified(p, later); });")
+                .is_empty()
+        );
+        assert!(
+            stamp_review(
+                "std::thread::scope(|s| { let worker = s.spawn(|| { fs::write(p, b); }); worker.join().unwrap(); set_modified(p, later); });"
+            )
+            .is_empty()
+        );
+        assert!(stamp_review("std::thread::spawn(|| { fs::write(p, b); set_modified(p, later); });").is_empty());
+        assert!(stamp_review("std::thread::scope(|s| { s.spawn(|| { fs::write(p, b); }); }); set_modified(p, later);").is_empty());
+        assert!(!stamp_review("std::thread::scope(|s| { s.spawn(|| { fs::write(p, b); }); set_modified(p, later); });").is_empty());
+    }
+
+    #[test]
+    fn stamp_race_current_question_mark_handles() {
+        for method in ["set_modified(later)", "set_times(FileTimes::new().set_modified(later))"] {
+            for opening in ["File::open(q)", "File::options().open(q)"] {
+                let body = format!("let f = {opening}; fs::write(p, b); f?.{method}?;");
+                assert!(!stamp_review(&body).is_empty(), "{body}");
+                let body = body.replace("open(q)", "open(p)");
+                assert!(stamp_review(&body).is_empty(), "{body}");
+            }
+            let body = format!("let mut f = File::open(p); f = File::open(q); fs::write(p, b); f?.{method}?;");
+            assert!(!stamp_review(&body).is_empty(), "{body}");
+            assert!(stamp_review(&body.replace("open(q)", "open(p)")).is_empty());
+        }
+    }
+
+    #[test]
+    fn stamp_race_join_through_invoked_closures() {
+        let spawn = "let worker = std::thread::spawn(|| { fs::write(p, b); });";
+        for join in ["worker.join().unwrap()", "worker.join().expect(\"worker\")", "worker.join()?", "assert!(worker.join().is_ok())"] {
+            for callback in [format!("|| {{ {join}; }}"), format!("|| {join}")] {
+                let base = format!("{spawn} let finish = {callback};");
+                for call in ["finish();", "let complete = || { finish(); }; complete();"] {
+                    let body = format!("{base} {call} set_modified(p, later);");
+                    assert!(stamp_review(&body).is_empty(), "{body}");
+                    let body = format!("let run = || {{ {body} }}; run();");
+                    assert!(stamp_review(&body).is_empty(), "{body}");
+                }
+                for call in [
+                    "",
+                    "if ready { finish(); }",
+                    "if false { finish(); }",
+                    "let unused = || { finish(); };",
+                    "let complete = || { if ready { finish(); } }; complete();",
+                    "std::thread::spawn(finish);",
+                ] {
+                    let body = format!("{base} {call} set_modified(p, later);");
+                    assert!(!stamp_review(&body).is_empty(), "{body}");
+                }
+                let body = format!("{base} set_modified(p, later); finish();");
+                assert!(!stamp_review(&body).is_empty(), "{body}");
+            }
+            let body = format!("{spawn} let finish = || {{ if ready {{ {join}; }} }}; finish(); set_modified(p, later);");
+            assert!(!stamp_review(&body).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn stamp_race_tail_join_execution_context() {
+        for join in [".join().unwrap()", ".join().expect(\"worker\")", ".join()?"] {
+            let tail = format!("std::thread::spawn(|| {{ fs::write(p, b); }}){join}");
+            let body = format!("let put = || {tail}; set_modified(p, later); put();");
+            assert!(!stamp_review(&body).is_empty(), "{body}");
+            let body = format!("let put = || {tail}; put(); set_modified(p, later);");
+            assert!(stamp_review(&body).is_empty(), "{body}");
+            for tail in [
+                format!("std::thread::spawn(|| {{ fs::write(p, b); }}){join}"),
+                format!("let worker = std::thread::spawn(|| {{ fs::write(p, b); }}); worker{join}"),
+            ] {
+                for body in [
+                    format!("let put = || {{ {tail} }}; set_modified(p, later); put();"),
+                    format!("let put = || {{ {tail} }}; put(); set_modified(p, later); put();"),
+                    format!("set_modified(p, later); (|| {{ {tail} }})();"),
+                ] {
+                    assert!(!stamp_review(&body).is_empty(), "{body}");
+                }
+                let body = format!("let put = || {{ {tail} }}; put(); set_modified(p, later);");
+                assert!(stamp_review(&body).is_empty(), "{body}");
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_race_success_asserted_joins() {
+        for worker in ["worker", "std::thread::spawn(|| { fs::write(p, b); })"] {
+            let spawn = if worker == "worker" { "let worker = std::thread::spawn(|| { fs::write(p, b); });" } else { "" };
+            for assertion in [
+                format!("assert!({worker}.join().is_ok());"),
+                format!("assert!((({worker}.join().is_ok())) && ready);"),
+                format!("assert!(ready && {worker}.join().is_ok());"),
+                format!("assert!(!{worker}.join().is_err());"),
+                format!("assert_eq!({worker}.join().is_ok(), true);"),
+                format!("assert_eq!(false, {worker}.join().is_err());"),
+                format!("assert_ne!({worker}.join().is_err(), true);"),
+            ] {
+                let body = format!("{spawn} {assertion} set_modified(p, later);");
+                assert!(stamp_review(&body).is_empty(), "{body}");
+                let conditional_join = assertion.replace(worker, "worker");
+                let body =
+                    format!("let worker = std::thread::spawn(|| {{ fs::write(p, b); }}); if ready {{ {conditional_join} }} set_modified(p, later);");
+                assert!(!stamp_review(&body).is_empty(), "{body}");
+            }
+        }
+        let spawn = "let worker = std::thread::spawn(|| { fs::write(p, b); });";
+        for assertion in [
+            "assert!(ready || worker.join().is_ok());",
+            "assert!(!worker.join().is_ok());",
+            "assert!(worker.join().is_err());",
+            "assert_eq!(worker.join().is_ok(), false);",
+            "assert_ne!(worker.join().is_ok(), true);",
+            "assert_eq!(ready && worker.join().is_ok(), false);",
+            "assert!(ready, \"{:?}\", worker.join().is_ok());",
+            "debug_assert!(worker.join().is_ok());",
+            "let _ = worker.join().is_ok();",
+        ] {
+            let body = format!("{spawn} {assertion} set_modified(p, later);");
+            assert!(!stamp_review(&body).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn stamp_race_current_asserted_joins() {
+        let spawn = "let worker = std::thread::spawn(|| { fs::write(p, b); });";
+        for join in [
+            "assert_eq!(worker.join().unwrap(), expected);",
+            r#"assert_eq!(expected, worker.join().expect("worker"));"#,
+            "assert_ne!(worker.join().unwrap(), unexpected);",
+            "assert_eq!(worker.join()?, expected);",
+            "assert!(ready && worker.join().unwrap());",
+            "assert!(worker.join().unwrap());",
+            "assert!(worker.join().unwrap() && ready);",
+            "assert_eq!((worker.join().unwrap()), expected);",
+        ] {
+            let body = format!("{spawn} {join} set_modified(p, later);");
+            assert!(stamp_review(&body).is_empty(), "{body}");
+            let body = format!("{spawn} if ready {{ {join} }} set_modified(p, later);");
+            assert!(!stamp_review(&body).is_empty(), "{body}");
+        }
+        for join in [
+            "assert!(ready || worker.join().unwrap());",
+            "assert_eq!(ready && worker.join().unwrap(), expected);",
+            r#"assert!(ready, "{:?}", worker.join().unwrap());"#,
+            r#"assert_eq!(ready, true, "{:?}", worker.join().unwrap());"#,
+            "assert_eq!(worker.join(), expected);",
+            "stringify!(worker.join().unwrap());",
+            "debug_assert!(worker.join().unwrap());",
+            "assert_eq!((|| worker.join().unwrap()), expected);",
+        ] {
+            let body = format!("{spawn} {join} set_modified(p, later);");
+            assert!(!stamp_review(&body).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn stamp_race_current_access_only() {
+        for builder in [
+            "FileTimes::new().set_accessed(earlier)",
+            "FileTimes::new()",
+            "FileTimes::new().set_accessed({ let _ = FileTimes::new().set_modified(later); earlier })",
+            "(FileTimes::new()).set_accessed(earlier)",
+        ] {
+            for arg in [builder.to_owned(), "times".to_owned()] {
+                let body = format!("let times = {builder}; fs::write(p, b); File::options().open(p).unwrap().set_times({arg});");
+                assert!(!stamp_review(&body).is_empty(), "{body}");
+            }
+        }
+        for builder in ["FileTimes::new().set_modified(later)", "FileTimes::new().set_accessed(earlier).set_modified(later)", "unknown"] {
+            assert!(stamp_review(&format!("fs::write(p, b); File::options().open(p).unwrap().set_times({builder});")).is_empty());
+        }
+    }
+
+    #[test]
+    fn stamp_race_current_repeated_handle_assignment() {
+        let body = "let mut f = File::options().open(p).unwrap(); let stamp = || { f.set_modified(later); f = File::options().open(q).unwrap(); }; let put = || { fs::write(p, b); }; stamp(); put(); stamp();";
+        assert!(!stamp_review(body).is_empty());
+        assert!(stamp_review(&body.replace("f = File::options().open(q).unwrap();", "")).is_empty());
+        assert!(stamp_review(&body.replace("open(q)", "open(p)")).is_empty());
+        assert!(
+            !stamp_review(&body.replace("f = File::options().open(q).unwrap();", "if flag { f = File::options().open(q).unwrap(); }")).is_empty()
+        );
+    }
+
+    #[test]
+    fn stamp_race_current_setter_arguments() {
+        assert!(stamp_review("let f = File::options().open(p).unwrap(); f.set_modified({ fs::write(p, b); later });").is_empty());
+        assert!(stamp_review("let f = File::options().open(p).unwrap(); f.set_times({ fs::write(p, b); times });").is_empty());
+        assert!(!stamp_review("let f = File::options().open(p).unwrap(); f.set_modified({ fs::rename(q, p); later });").is_empty());
+        assert!(!stamp_review("let f = File::options().open(q).unwrap(); f.set_modified({ fs::write(p, b); later });").is_empty());
+        assert!(!stamp_review("File::options().open(p).unwrap().set_modified({ fs::rename(q, p); later });").is_empty());
+    }
+
+    #[test]
+    fn stamp_race_current_order_budget() {
+        let mut body = "let c0 = || { fs::write(p, b); };".to_owned();
+        for i in 1..=12 {
+            body.push_str(&format!("let c{i} = || {{ c{}(); c{}(); }};", i - 1, i - 1));
+        }
+        body.push_str("c12(); set_modified(p, later);");
+        let src = format!("#[test]\nfn t() {{ {body} app.saves.held_from_thread = true; }}");
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &src, &ctx()).into_iter().filter(|h| h.rule == Rule::StampRace).collect();
+        assert!(hits.iter().any(|h| h.note.contains("incomplete")));
+        for (prefix, leaf, tail) in [
+            ("fs::write(p, b);", "set_modified(p, later);", ""),
+            ("let mut times = FileTimes::new(); fs::write(p, b);", "times = FileTimes::new().set_modified(later);", "f.set_times(times);"),
+        ] {
+            let expanded = body.replace("fs::write(p, b);", leaf);
+            let source = format!("#[test] fn t() {{ {prefix} {expanded} {tail} app.saves.held_from_thread = true; }}");
+            let hits = lint_file("crates/x/src/tests.rs", &source, &ctx());
+            assert!(hits.iter().any(|h| h.rule == Rule::StampRace && h.note.contains("incomplete")));
+        }
+        assert!(stamp_review("let put = || { fs::write(p, b); }; put(); set_modified(p, later); put(); set_modified(p, later);").is_empty());
+        assert!(!stamp_review("let put = || { fs::write(p, b); }; put(); set_modified(p, later); put();").is_empty());
     }
 
     #[test]
