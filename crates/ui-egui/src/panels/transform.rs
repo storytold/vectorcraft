@@ -53,6 +53,7 @@ const HIDE_OPTIONS_KEY: &str = "xf-hide-options";
 const HIDE_OPTIONS: &str = "ui.transform.hideOptions";
 const SHOW_ON_SHAPE_CREATION: &str = "ui.transform.showOnShapeCreation";
 const FLIP_HORIZONTAL: &str = "ui.transform.flipHorizontal";
+pub const SCALE_PERCENTAGE: &str = "ui.transform.scalePercentage";
 const FLIP_VERTICAL: &str = "ui.transform.flipVertical";
 const SCALE_STROKES: &str = "ui.transform.scaleStrokes";
 const TYPE_GLYPH_BOUNDS: &str = "ui.transform.typeGlyphBounds";
@@ -184,7 +185,7 @@ pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference
     PanelReference { index, point: q, shift: q - bx.reference_point(index) }
 }
 
-/// The page point the selection's reference is at, as the `origin` param of the rotations, shears and
+/// The page point the selection's reference is at, as the `origin` param of scaling, rotations, shears and
 /// reflections; `Null` with nothing selected.
 pub(crate) fn reference_origin(app: &mut VectorcraftApp) -> Value {
     app.selection_box().map_or(Value::Null, |b| panel_reference(app, &b).origin())
@@ -822,14 +823,14 @@ pub fn show_on_shape_creation(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// The panel menu's rows: Hide Options, Show on Shape Creation, the flips, what the panel scales and measures, what it
-/// transforms, and Use Registration Point for Symbol.
+/// The panel menu's rows, including percentage scaling, flips, and the panel's transform preferences.
 pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
     let row = |id: &str| PanelRow::Command(CommandRef::new(id));
     let mut rows = vec![
         row(HIDE_OPTIONS),
         row(SHOW_ON_SHAPE_CREATION),
         PanelRow::Separator,
+        row(SCALE_PERCENTAGE),
         row(FLIP_HORIZONTAL),
         row(FLIP_VERTICAL),
         PanelRow::Separator,
@@ -852,6 +853,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let title = if part_hidden(app, HIDE_OPTIONS_KEY) { tl!("Show Options") } else { tl!("Hide Options") };
     set(HIDE_OPTIONS, CommandState::new().title(title));
     set(SHOW_ON_SHAPE_CREATION, CommandState::new().title(tl!("Show on Shape Creation")).checked(prefs.show_on_shape_creation));
+    set(SCALE_PERCENTAGE, CommandState::new().title(tl!("Scale by Percentage…")).enabled(has));
     set(FLIP_HORIZONTAL, CommandState::new().title(tl!("Flip Horizontal")).enabled(has));
     set(FLIP_VERTICAL, CommandState::new().title(tl!("Flip Vertical")).enabled(has));
     set(SCALE_STROKES, CommandState::new().title(tl!("Scale Strokes & Effects")).checked(prefs.scale_strokes));
@@ -898,6 +900,16 @@ fn menu_command(app: &mut VectorcraftApp, id: &str) -> Option<Result<Value, Stri
             let hidden = part_hidden(app, HIDE_OPTIONS_KEY);
             set_part_hidden(app, HIDE_OPTIONS_KEY, !hidden);
             Ok(Value::Null)
+        }
+        SCALE_PERCENTAGE => {
+            if app.ui_ctx.is_none() {
+                return Some(Err(tl!("No window").to_string()));
+            }
+            if app.selection_box().is_none() {
+                return Some(Err(tl!("Nothing selected").to_string()));
+            }
+            crate::dialogs::transform::open_with_origin(app, crate::dialogs::transform::Kind::Scale, |app| Some(reference_origin(app)));
+            Ok(json!({"dialog": "object.scale"}))
         }
         // The flips mirror across the panel's reference point, as its flip buttons do.
         FLIP_HORIZONTAL | FLIP_VERTICAL => {
