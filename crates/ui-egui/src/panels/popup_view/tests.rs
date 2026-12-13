@@ -74,6 +74,34 @@ fn a_panic_in_a_popup_restores_the_docked_panels_options() {
     popup_view::with(&mut app, |app| assert!(app.ui.paragraph_hide_options, "the popup keeps its last options"));
 }
 
+/// Showing Font Height and Snap to Glyph in one Character view does not change the other view or enable snapping.
+#[test]
+fn character_pop_up_keeps_its_font_height_and_glyph_sections() {
+    let mut app = app_with_rect();
+    let options = ["fontHeight", "snapToGlyph"];
+    let shown = |app: &VectorcraftApp| [app.ui.character_font_height, app.ui.snap_to_glyph_options, app.ui.snap_to_glyph_reveal];
+    let toggle = |app: &mut VectorcraftApp| {
+        for option in options {
+            app.run("ui.character.show", json!({"option": option})).unwrap();
+        }
+    };
+    toggle(&mut app);
+    assert_eq!(shown(&app), [true, true, true]);
+    popup_view::with(&mut app, |app| {
+        assert_eq!(shown(app), [false, false, false], "the docked Character sections do not leak into the pop-up");
+        toggle(app);
+        assert_eq!(shown(app), [true, true, true]);
+        app.ui.snap_to_glyph_reveal = false;
+    });
+    assert_eq!(shown(&app), [true, true, true], "the docked reveal is still pending");
+    toggle(&mut app);
+    assert_eq!(shown(&app), [false, false, false]);
+    popup_view::with(&mut app, |app| {
+        assert_eq!(shown(app), [true, true, false], "the pop-up remembers its own sections");
+        assert!(!app.ui.view.snap_to_glyph);
+    });
+}
+
 /// Hide Options in a panel's menu leaves the options of that panel's Control bar pop-up, which has no Show Options,
 /// in place, and hides them in the panel.
 #[test]

@@ -25,6 +25,9 @@ use crate::{UiState, VectorcraftApp};
 pub(crate) struct PopupViews {
     hidden_parts: BTreeSet<&'static str>,
     hide_character_options: bool,
+    character_font_height: bool,
+    snap_to_glyph_options: bool,
+    snap_to_glyph_reveal: bool,
     hide_paragraph_options: bool,
     hide_transparency_thumbs: bool,
     hide_transparency_options: bool,
@@ -38,6 +41,9 @@ fn exchange(ui: &mut UiState) {
     let popup = &mut ui.popup_views;
     swap(&mut popup.hidden_parts, &mut ui.hidden_parts);
     swap(&mut popup.hide_character_options, &mut ui.character_hide_options);
+    swap(&mut popup.character_font_height, &mut ui.character_font_height);
+    swap(&mut popup.snap_to_glyph_options, &mut ui.snap_to_glyph_options);
+    swap(&mut popup.snap_to_glyph_reveal, &mut ui.snap_to_glyph_reveal);
     swap(&mut popup.hide_paragraph_options, &mut ui.paragraph_hide_options);
     swap(&mut popup.hide_transparency_thumbs, &mut ui.transparency_panel.hide_thumbs);
     swap(&mut popup.hide_transparency_options, &mut ui.transparency_panel.hide_options);
