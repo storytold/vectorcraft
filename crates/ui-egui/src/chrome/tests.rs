@@ -4402,15 +4402,13 @@ fn check_paint_chips_toggle(draw: impl FnMut(&mut crate::VectorcraftApp, &mut eg
         bar.click(other).advance(1.0).settle();
         assert!(paint_chip_popover(&bar, other).is_none(), "{place} {other}: a second click closes the moved popover");
     }
-    // The mixer adds a Panel menu button of its own beside the ones the bar or panel already shows.
-    let menus = |bar: &Shown| bar.tree().keys().into_iter().filter(|k| bar.tree().name_of(*k) == Some("Panel menu")).count();
-    let closed = menus(&bar);
-    let mixer_menu = |bar: &Shown| menus(bar) > closed;
+    // The swatches have a footer with Show Swatch Kinds; the mixer has none.
+    let swatches = |bar: &Shown| bar.find("Show Swatch Kinds").is_some();
     bar.click("Fill").settle();
-    assert!(!mixer_menu(&bar), "{place}: a plain click opens the swatches");
+    assert!(swatches(&bar), "{place}: a plain click opens the swatches");
     bar.fixture.hold(egui::Modifiers::SHIFT);
     bar.click("Fill").settle();
-    assert!(paint_chip_popover(&bar, "Fill").is_some() && mixer_menu(&bar), "{place}: a Shift-click switches the open popover to the mixer");
+    assert!(paint_chip_popover(&bar, "Fill").is_some() && !swatches(&bar), "{place}: a Shift-click switches the open popover to the mixer");
     bar.click("Fill").advance(1.0).settle();
     bar.fixture.hold(egui::Modifiers::NONE);
     assert!(paint_chip_popover(&bar, "Fill").is_none(), "{place}: a second Shift-click closes the mixer");

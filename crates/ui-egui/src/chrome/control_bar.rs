@@ -317,7 +317,7 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
             open = !open;
         }
         Popover::new(tl!("Transparency"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
-            Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| crate::panels::transparency::show(app, ui));
+            Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| crate::panels::popup_view::show(app, ui, crate::panels::transparency::show));
         });
         ui.data_mut(|d| d.insert_temp(open_id, open));
     });
@@ -336,7 +336,7 @@ fn style_group(app: &mut VectorcraftApp, ui: &mut Ui) {
         Popover::new(tl!("Graphic Styles"), Bind::kept()).collection_body().overlay(|overlay| overlay.opened_by(&link, Trigger::Click)).show(
             ui,
             |ui, _| {
-                ui.allocate_ui(vec2(PANEL_POPOVER_W, tall), |ui| crate::panels::graphic_styles::show(app, ui));
+                ui.allocate_ui(vec2(PANEL_POPOVER_W, tall), |ui| crate::panels::graphic_styles::popover(app, ui));
             },
         );
         crate::panels::graphic_styles::style_picker(app, ui);
