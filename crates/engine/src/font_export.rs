@@ -173,26 +173,53 @@ impl ttf_parser::OutlineBuilder for Pen {
     }
 }
 
-pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+fn proof_face<'a>(bytes: &'a [u8], letters: &Letters, features: &Features) -> Result<ttf_parser::Face<'a>, String> {
     let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
     if !letters.plan.masters.is_empty() {
         face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(features.preview_weight)).ok_or("The weight axis is missing.")?;
     }
-    let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
-    image.fill(tiny_skia::Color::WHITE);
-    let mut x = 0.;
-    let mut left = 0.0_f32;
-    let mut positions = Vec::new();
-    let bounds = face.global_bounding_box();
-    let mut top = f32::from(bounds.y_max.max(face.ascender()));
-    let mut bottom = f32::from(bounds.y_min.min(face.descender()));
+    Ok(face)
+}
+
+struct Placement<'a> {
+    glyph: ttf_parser::GlyphId,
+    cluster: &'a str,
+    x: i32,
+    y: i32,
+    advance: i32,
+    nominal_advance: u16,
+    gap_before: i16,
+}
+
+#[derive(Default)]
+struct ProofMetrics(std::collections::BTreeMap<u32, i32>);
+
+impl harfrust::font::FontFuncs for ProofMetrics {
+    fn advance_width(&mut self, builtin: &harfrust::font::BuiltinFontFuncs<'_>, glyph: harfrust::GlyphId) -> i32 {
+        let advance = builtin.advance_width(glyph);
+        self.0.insert(glyph.to_u32(), advance);
+        advance
+    }
+}
+
+fn proof_layers<'a>(letters: &'a Letters, face: &ttf_parser::Face<'_>) -> std::collections::BTreeMap<u16, &'a [(char, [u8; 3])]> {
+    letters.plan.layers.iter().filter_map(|(ch, colors)| Some((face.glyph_index(*ch)?.0, colors.as_slice()))).collect()
+}
+
+fn shape_proof(
+    bytes: &[u8],
+    sample: &str,
+    face: &ttf_parser::Face<'_>,
+    features: &Features,
+    mut visit: impl FnMut(Placement<'_>) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut x = 0;
     let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
     let data = harfrust::ShaperData::new(&hb);
-    let weight = harfrust::ShaperInstance::from_variations(&hb, [(harfrust::Tag::new(b"wght"), f32::from(features.preview_weight))]);
+    let coords = face.variation_coordinates().iter().map(|coordinate| harfrust::NormalizedCoord::from_bits(coordinate.get()));
+    let weight = harfrust::ShaperInstance::from_coords(&hb, coords);
     let shaper = data.shaper(&hb).instance(Some(&weight)).build();
     let text: String = sample.chars().take(80).collect();
-    let layers: std::collections::BTreeMap<_, _> =
-        letters.plan.layers.iter().filter_map(|(ch, colors)| Some((face.glyph_index(*ch)?.0, colors))).collect();
     let bidi = unicode_bidi::BidiInfo::new(&text, None);
     for paragraph in &bidi.paragraphs {
         let mut previous = None;
@@ -211,42 +238,77 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
             buffer.set_direction(if levels[range.start].is_rtl() { harfrust::Direction::RightToLeft } else { harfrust::Direction::LeftToRight });
             buffer.guess_segment_properties();
             let options = [harfrust::Feature::new(harfrust::Tag::new(b"salt"), u32::from(features.preview_alternate), ..)];
-            let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options));
-            if let (Some(left_id), Some(first)) = (previous, shaped.glyph_infos().first())
+            let mut metrics = ProofMetrics::default();
+            let shaped = shaper.shape(buffer, harfrust::ShapeOptions::new().features(&options).font_funcs(Some(&mut metrics)));
+            let gap_before = if let (Some(left_id), Some(first)) = (previous, shaped.glyph_infos().first())
                 && let Some(kern) = face.tables().kern.and_then(|k| k.subtables.into_iter().next())
                 && let Some(amount) = kern.glyphs_kerning(left_id, ttf_parser::GlyphId(first.glyph_id as u16))
             {
-                x += f32::from(amount);
-            }
+                amount
+            } else {
+                0
+            };
+            x += i32::from(gap_before);
             previous = shaped.glyph_infos().last().map(|g| ttf_parser::GlyphId(g.glyph_id as u16));
-            for (info, pos) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
+            for (index, (info, pos)) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()).enumerate() {
                 let id = ttf_parser::GlyphId(info.glyph_id as u16);
+                let end = shaped.glyph_infos().iter().map(|g| g.cluster).filter(|&offset| offset > info.cluster).min();
+                let cluster = run.get(info.cluster as usize..end.map_or(run.len(), |n| n as usize)).unwrap_or(run);
                 if id.0 == 0 {
-                    let end = shaped.glyph_infos().iter().map(|g| g.cluster).filter(|&offset| offset > info.cluster).min();
-                    let cluster = run.get(info.cluster as usize..end.map_or(run.len(), |n| n as usize)).unwrap_or(run);
                     return Err(format!("The font cannot display this part of the sample.\n{cluster}"));
                 }
-                let origin = x + pos.x_offset as f32;
-                let offset = pos.y_offset as f32;
-                let mut place = |glyph, color| {
-                    if let Some(b) = face.glyph_bounding_box(glyph) {
-                        left = left.min(origin + f32::from(b.x_min));
-                        top = top.max(offset + f32::from(b.y_max));
-                        bottom = bottom.min(offset + f32::from(b.y_min));
-                    }
-                    positions.push((glyph, origin, offset, color));
-                };
-                if let Some(colors) = layers.get(&id.0) {
-                    for (layer, color) in colors.iter() {
-                        place(face.glyph_index(*layer).ok_or("A color layer is missing.")?, *color);
-                    }
-                } else {
-                    place(id, [0, 0, 0]);
-                }
-                x += pos.x_advance as f32;
+                let nominal_advance = metrics
+                    .0
+                    .get(&info.glyph_id)
+                    .and_then(|&width| u16::try_from(width).ok())
+                    .or_else(|| face.glyph_hor_advance(id))
+                    .ok_or("The glyph has no horizontal advance.")?;
+                visit(Placement {
+                    glyph: id,
+                    cluster,
+                    x: x + pos.x_offset,
+                    y: pos.y_offset,
+                    advance: pos.x_advance,
+                    nominal_advance,
+                    gap_before: if index == 0 { gap_before } else { 0 },
+                })?;
+                x += pos.x_advance;
             }
         }
     }
+    Ok(())
+}
+
+pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
+    let face = proof_face(bytes, letters, features)?;
+    let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
+    image.fill(tiny_skia::Color::WHITE);
+    let mut left = 0.0_f32;
+    let mut positions = Vec::new();
+    let bounds = face.global_bounding_box();
+    let mut top = f32::from(bounds.y_max.max(face.ascender()));
+    let mut bottom = f32::from(bounds.y_min.min(face.descender()));
+    let layers = proof_layers(letters, &face);
+    shape_proof(bytes, sample, &face, features, |placement| {
+        let origin = placement.x as f32;
+        let offset = placement.y as f32;
+        let mut place = |glyph, color| {
+            if let Some(b) = face.glyph_bounding_box(glyph) {
+                left = left.min(origin + f32::from(b.x_min));
+                top = top.max(offset + f32::from(b.y_max));
+                bottom = bottom.min(offset + f32::from(b.y_min));
+            }
+            positions.push((glyph, origin, offset, color));
+        };
+        if let Some(colors) = layers.get(&placement.glyph.0) {
+            for (layer, color) in colors.iter() {
+                place(face.glyph_index(*layer).ok_or("A color layer is missing.")?, *color);
+            }
+        } else {
+            place(placement.glyph, [0, 0, 0]);
+        }
+        Ok(())
+    })?;
     let scale = 140. / (top - bottom);
     for (id, position, offset, [r, g, b]) in positions {
         let x = 12. + (position - left) * scale;
@@ -260,6 +322,104 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
         }
     }
     Ok(image)
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpacingGlyph {
+    pub line: usize,
+    pub text: String,
+    pub glyph_id: u16,
+    pub origin: i32,
+    pub advance: u16,
+    pub shaped_advance: i32,
+    pub gap_before: i16,
+    pub left_bearing: i32,
+    pub right_bearing: i32,
+}
+
+pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<Vec<SpacingGlyph>, String> {
+    let face = proof_face(bytes, letters, features)?;
+    let layers = proof_layers(letters, &face);
+    let default_face = if face.is_variable() && face.tables().hvar.is_none() {
+        let mut defaults = features.clone();
+        defaults.preview_weight = 400;
+        Some(proof_face(bytes, letters, &defaults)?)
+    } else {
+        None
+    };
+    let lines: Vec<_> = sample.split('\n').take(21).map(|line| line.trim_end_matches('\r')).collect();
+    if lines.len() > 20 || lines.iter().any(|line| line.chars().take(81).count() > 80) {
+        return Err("Use 1 to 20 proof lines of up to 80 characters each.".into());
+    }
+    let mut rows = Vec::new();
+    let mut layer_bounds = std::collections::BTreeMap::new();
+    for (index, line) in lines.into_iter().enumerate() {
+        shape_proof(bytes, line, &face, features, |placement| {
+            let glyph = placement.glyph;
+            let advance = placement.nominal_advance;
+            let mut left = i32::from(face.glyph_hor_side_bearing(glyph).ok_or("The glyph has no left side bearing.")?);
+            let bounds = face.glyph_bounding_box(glyph);
+            if let (Some(bounds), Some(default)) = (bounds, default_face.as_ref().and_then(|face| face.glyph_bounding_box(glyph))) {
+                left += i32::from(bounds.x_min) - i32::from(default.x_min);
+            }
+            let mut width = bounds.map_or(0, |b| i32::from(b.x_max) - i32::from(b.x_min));
+            if let Some(colors) = layers.get(&glyph.0) {
+                let mut visible = None::<(i32, i32)>;
+                for (ch, _) in colors.iter() {
+                    let layer = face.glyph_index(*ch).ok_or("A color layer is missing.")?;
+                    let bounds = layer_bounds.entry(layer.0).or_insert_with(|| {
+                        let mut pen = Pen(tiny_skia::PathBuilder::new());
+                        face.outline_glyph(layer, &mut pen)?;
+                        let bounds = pen.0.finish()?.compute_tight_bounds()?;
+                        (bounds.width() > 0. && bounds.height() > 0.).then(|| (bounds.left().round() as i32, bounds.right().round() as i32))
+                    });
+                    if let Some((left, right)) = *bounds {
+                        let (min, max) = visible.unwrap_or((left, right));
+                        visible = Some((min.min(left), max.max(right)));
+                    }
+                }
+                let (min, max) = visible.unwrap_or_default();
+                left = min;
+                width = max - left;
+            }
+            rows.push(SpacingGlyph {
+                line: index + 1,
+                text: placement.cluster.to_owned(),
+                glyph_id: glyph.0,
+                origin: placement.x,
+                advance,
+                shaped_advance: placement.advance,
+                gap_before: placement.gap_before,
+                left_bearing: left,
+                right_bearing: i32::from(advance) - left - width,
+            });
+            Ok(())
+        })?;
+    }
+    Ok(rows)
+}
+
+pub fn spacing_csv(rows: &[SpacingGlyph]) -> Vec<u8> {
+    use std::fmt::Write as _;
+    let mut output = String::from("\u{feff}Line,Text,Glyph ID,Origin,Advance,Shaped advance,Gap before,Left bearing,Right bearing,Code points\r\n");
+    for row in rows {
+        let protected;
+        let text = if row.text.trim_start().starts_with(['=', '+', '-', '@']) || row.text.starts_with(['\t', '\r', '\n']) {
+            protected = format!("'{}", row.text);
+            &protected
+        } else {
+            &row.text
+        };
+        let text = crate::cmd::csv_escape(text);
+        let codes = row.text.chars().map(|ch| format!("U+{:04X}", u32::from(ch))).collect::<Vec<_>>().join(" ");
+        let _ = write!(
+            output,
+            "{},{text},{},{},{},{},{},{},{},{codes}\r\n",
+            row.line, row.glyph_id, row.origin, row.advance, row.shaped_advance, row.gap_before, row.left_bearing, row.right_bearing,
+        );
+    }
+    output.into_bytes()
 }
 
 pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
@@ -428,14 +588,23 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         option("features").map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?.unwrap_or_default();
     let mut letters = letters;
     features.apply(&mut letters).map_err(|e| bad(cmd, e))?;
-    let bytes = if format == "png" {
+    let bytes = if matches!(format, "png" | "csv") {
         let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
         let default: String = letters.keys().take(80).collect();
-        let sample = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default);
-        proof_sample(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?.encode_png().map_err(|e| bad(cmd, e.to_string()))?
+        let requested_sample = text("sample")?;
+        let sample = if format == "csv" && p.get("sample").is_some() {
+            requested_sample.unwrap_or(&default)
+        } else {
+            requested_sample.filter(|s| !s.is_empty()).unwrap_or(&default)
+        };
+        if format == "csv" {
+            spacing_csv(&spacing_proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?)
+        } else {
+            proof_sample(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?.encode_png().map_err(|e| bad(cmd, e.to_string()))?
+        }
     } else {
         if p.get("sample").is_some() {
-            return Err(bad(cmd, "Only PNG proofs accept sample text."));
+            return Err(bad(cmd, "Only PNG and CSV proofs accept sample text."));
         }
         export(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
@@ -597,6 +766,55 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spacing_proof_matches_the_compiled_kerning() -> Result<(), String> {
+        let glyph = craft_geom::Rect::new(30., 0., 380., 600.).to_path(0.1);
+        let letters = Letters::from([('A', (glyph, 500))]);
+        let bytes = export(&letters, "Proof", "AA -60", "ttf")?;
+        let rows = spacing_proof(&bytes, "AA\nA", &letters, &Features::default())?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[0].advance, rows[0].shaped_advance, rows[1].origin), (500, 440, 440));
+        assert_eq!((rows[0].left_bearing, rows[0].right_bearing), (30, 120));
+        assert_eq!((rows[2].line, rows[2].origin), (2, 0));
+        let csv = String::from_utf8(spacing_csv(&rows)).map_err(|e| e.to_string())?;
+        assert!(csv.starts_with('\u{feff}'));
+        assert!(csv.contains(",0,500,440,0,30,120,U+0041\r\n"));
+        Ok(())
+    }
+
+    #[test]
+    fn spacing_proof_uses_variable_weight_bearings() -> Result<(), String> {
+        let regular = craft_geom::Rect::new(30., 0., 380., 600.).to_path(0.1);
+        let heavy = craft_geom::Rect::new(90., 0., 550., 600.).to_path(0.1);
+        let mut letters = Letters::from([('A', (regular, 500)), ('B', (heavy, 650))]);
+        let features = Features { weight_masters: "A=B".into(), preview_weight: 900, ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let rows = spacing_proof(&bytes, "A", &letters, &features)?;
+        assert_eq!((rows[0].advance, rows[0].left_bearing, rows[0].right_bearing), (650, 90, 100));
+        for preview_weight in [401, 501, 751, 899] {
+            let rows = spacing_proof(&bytes, "A", &letters, &Features { preview_weight, ..features.clone() })?;
+            assert_eq!(i32::from(rows[0].advance), rows[0].shaped_advance);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spacing_proof_measures_the_visible_color_outline() -> Result<(), String> {
+        let base = craft_geom::Rect::new(20., 0., 200., 600.).to_path(0.1);
+        let mut color = BezPath::new();
+        color.move_to((20., 0.));
+        color.quad_to((800., 300.), (20., 600.));
+        color.close_path();
+        let mut letters = Letters::from([('A', (base, 500)), ('B', (color, 500))]);
+        let features = Features { layers: "A=B#FF0000".into(), ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let rows = spacing_proof(&bytes, "A", &letters, &features)?;
+        assert_eq!((rows[0].left_bearing, rows[0].right_bearing), (20, 90));
+        Ok(())
+    }
 
     #[test]
     fn proof_sheet_keeps_each_sample_on_its_own_row() -> Result<(), String> {

@@ -2,11 +2,15 @@ use crate::{
     VectorcraftApp,
     file_asks::{self, Owner},
 };
+use craft::behavior::{ColumnKey, ColumnWidth, keyed};
 use craft::host::PickRequest;
 use craft::theme::variant::Tone;
-use craft::ui::contract::{Bind, Entry, Politeness, Show as _};
+use craft::ui::contract::{Bind, ColumnSpec, Entry, Politeness, Props as _, Scroll, SelectMode, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::layout_components::Stack;
+use craft::ui::list::ListRow;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
+use craft::ui::table::Table;
 #[cfg(test)]
 use vectorcraft_engine::font_export::Letters;
 use vectorcraft_engine::font_export::{Features, KEY, MAX_KERNING_PAIRS, collect_spaced, export, glyph_artboards, glyph_coverage, kerning_pairs};
@@ -42,6 +46,8 @@ pub(crate) struct Studio {
     error: String,
     #[serde(skip)]
     preview: Option<Vec<std::sync::Arc<egui::ColorImage>>>,
+    #[serde(skip)]
+    spacing: Option<Vec<vectorcraft_engine::font_export::SpacingGlyph>>,
     #[serde(skip)]
     mapped: String,
     #[serde(skip)]
@@ -105,6 +111,7 @@ impl Studio {
             if pairs != self.pairs {
                 self.pairs = pairs.to_owned();
                 self.preview = None;
+                self.spacing = None;
                 self.checked_format = None;
             }
             return Ok(());
@@ -120,6 +127,7 @@ impl Studio {
             if pairs != self.pairs {
                 self.pairs = pairs.to_owned();
                 self.preview = None;
+                self.spacing = None;
                 self.checked_format = None;
             }
             return Ok(());
@@ -129,11 +137,14 @@ impl Studio {
         self.features.apply(&mut letters)?;
         vectorcraft_engine::font_export::validate(&letters, &self.family, &self.pairs)?;
         self.mapped = letters.keys().take(80).collect();
-        if ext.is_empty() {
+        if ext.is_empty() || ext == "spacing" {
             let bytes = export(&letters, &self.family, &self.pairs, "ttf")?;
             let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
             let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, &letters, &self.features)?;
             let width = image.width() as usize;
+            if ext == "spacing" {
+                self.spacing = Some(vectorcraft_engine::font_export::spacing_proof(&bytes, sample, &letters, &self.features)?);
+            }
             self.preview =
                 Some(image.data().chunks(width * 180 * 4).map(|row| egui::ColorImage::from_rgba_premultiplied([width, 180], row).into()).collect());
             return Ok(());
@@ -146,15 +157,22 @@ impl Studio {
         letters.check_format(ext)?;
         let request = if ext == "png" {
             PickRequest::save("font proof").file_name("font-proof.png").filter("PNG Image", &["png"])
+        } else if ext == "csv" {
+            PickRequest::save("font spacing proof").file_name("font-spacing.csv").filter("CSV", &["csv"])
         } else {
             PickRequest::save("font").file_name(format!("{}-Regular.{ext}", self.family.trim())).filter("Font", &[ext])
         };
         if app.files_host().files().browser_saves() {
-            let bytes = if ext == "png" {
+            let bytes = if matches!(ext, "png" | "csv") {
                 let bytes = export(&letters, &self.family, &self.pairs, "ttf")?;
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
-                let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, &letters, &self.features)?;
-                image.encode_png().map_err(|e| e.to_string())?
+                if ext == "csv" {
+                    let rows = vectorcraft_engine::font_export::spacing_proof(&bytes, sample, &letters, &self.features)?;
+                    vectorcraft_engine::font_export::spacing_csv(&rows)
+                } else {
+                    let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, &letters, &self.features)?;
+                    image.encode_png().map_err(|e| e.to_string())?
+                }
             } else {
                 export(&letters, &self.family, &self.pairs, ext)?
             };
@@ -164,8 +182,9 @@ impl Studio {
             params["autoSpace"] = self.auto_space.into();
             params["margin"] = self.margin.into();
             params["features"] = serde_json::to_value(&self.features).map_err(|e| e.to_string())?;
-            if ext == "png" {
-                params["sample"] = self.sample.clone().into();
+            if matches!(ext, "png" | "csv") {
+                let sample = if ext == "csv" && self.sample.is_empty() { &self.mapped } else { &self.sample };
+                params["sample"] = sample.clone().into();
             }
             let revision = app.session.active().map(|st| st.revision);
             file_asks::ask(app, request, Owner::Document, move |app, picked| {
@@ -362,6 +381,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             && app.session.documents().iter().any(|doc| doc.uid == uid)
         {
             s.preview = None;
+            s.spacing = None;
             app.ui.font_drafts.insert(uid, s);
         }
         s = app.ui.font_drafts.remove(&st.uid).unwrap_or_default();
@@ -375,6 +395,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if s.revision != st.revision {
         s.revision = st.revision;
         s.preview = None;
+        s.spacing = None;
         s.mapped.clear();
         s.checked_format = None;
     }
@@ -448,6 +469,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if changed {
             s.suggestion = None;
             s.preview = None;
+            s.spacing = None;
             s.error.clear();
             s.mapped.clear();
             s.checked_format = None;
@@ -458,6 +480,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             }
             if ui.button(tr("Preview")).clicked() {
                 action = Some("");
+            }
+            if ui.button(tr("Spacing proof")).clicked() {
+                action = Some("spacing");
             }
             if ui.button(tr("Validate TTF")).clicked() {
                 action = Some("validate");
@@ -489,6 +514,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 let texture = ctx.load_texture_cached("font-proof", id, image.clone(), egui::TextureOptions::LINEAR);
                 let alt = format!("{} {}", tr("Font preview"), line.trim_end_matches('\r').chars().take(80).collect::<String>());
                 ui.add(egui::Image::new((texture.id(), egui::vec2(420., 90.))).alt_text(alt));
+            }
+        }
+        if let Some(rows) = &s.spacing {
+            Notice::new(Tone::Good, tr("Spacing proof ready.")).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+            show_spacing_table(ui, rows, lang);
+            if ui.button(tr("Save spacing CSV")).clicked() {
+                action = Some("csv");
             }
         }
         if let Some((added, missing, full)) = &s.suggestion {
@@ -580,10 +612,57 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         if let Err(e) = result {
             s.error = e;
             s.preview = None;
+            s.spacing = None;
         }
     }
     s.open = open;
     app.ui.font_studio = Some(s);
+}
+
+fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export::SpacingGlyph], lang: crate::i18n::Lang) {
+    let tr = |text| crate::i18n::tr(lang, text);
+    let headings = [
+        ("line", "Line", "Line"),
+        ("text", "Text", "Sample text"),
+        ("gid", "Glyph", "Glyph ID"),
+        ("origin", "Origin", "Draw origin"),
+        ("advance", "Advance", "Original advance"),
+        ("shaped", "Shaped", "Shaped advance"),
+        ("gap", "Before", "Gap before"),
+        ("left", "Left", "Left bearing"),
+        ("right", "Right", "Right bearing"),
+    ];
+    let columns = headings.map(|(key, label, tip)| ColumnSpec::new(ColumnKey::new(key), tr(label), ColumnWidth::fill(1.0)).tip(tr(tip)));
+    let keys: Vec<_> = (0..rows.len()).collect();
+    ui.allocate_ui(egui::vec2(ui.available_width(), 180.), |ui| {
+        Stack::new().fill().scroll(Scroll::both()).show(ui, |ui, _| {
+            ui.set_min_width(720.);
+            Table::<usize>::new(tr("Spacing in font units"), columns.to_vec())
+                .id(ui.scope_id().with("font-spacing-proof"))
+                .select(SelectMode::Single)
+                .show_items(ui, &keyed(&keys, |key| *key), &mut |key, cells| {
+                    let row = &rows[*key];
+                    let values = [
+                        row.line.to_string(),
+                        row.text.clone(),
+                        row.glyph_id.to_string(),
+                        row.origin.to_string(),
+                        row.advance.to_string(),
+                        row.shaped_advance.to_string(),
+                        row.gap_before.to_string(),
+                        row.left_bearing.to_string(),
+                        row.right_bearing.to_string(),
+                    ];
+                    let label = format!("{} {}", tr("Glyph"), row.glyph_id);
+                    let mut entry = ListRow::new(label).cells(cells.cells());
+                    for ((key, _, _), value) in headings.into_iter().zip(values) {
+                        let column = ColumnKey::new(key);
+                        entry = entry.cell(column.clone(), value.clone()).cell_tip(column, value);
+                    }
+                    entry
+                });
+        });
+    });
 }
 
 #[cfg(test)]

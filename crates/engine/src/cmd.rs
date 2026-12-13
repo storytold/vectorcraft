@@ -123,6 +123,7 @@ pub mod toast;
 pub(crate) mod typecmd;
 mod typemenu;
 mod variablecmds;
+pub(crate) use variablecmds::csv_escape;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
