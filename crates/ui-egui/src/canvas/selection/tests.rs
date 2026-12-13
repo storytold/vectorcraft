@@ -780,7 +780,7 @@ const NO_KEYS: Mods = Mods { shift: false, alt: false, cmd: false, ctrl: false, 
 fn outline_box(app: &mut VectorcraftApp, at: Point, held: Mods) -> Option<craft_geom::Rect> {
     let view = app.view_info();
     let tool = app.session.hover_tool_at(Some(at), &held, view);
-    hover_target(app, tool, at, held, 1.0, true).map(|h| h.path.bounding_box())
+    hover_target(app, tool, at, held, 1.0, true).map(|(h, _)| h.path.bounding_box())
 }
 
 /// Whether two boxes agree to within a point.
@@ -941,13 +941,107 @@ fn eyedropper_hover_object_follows_the_stop_a_preview_shows() {
     let over = Point::new(150.0, 150.0);
     let hovered = |app: &mut VectorcraftApp| {
         let view = app.view_info();
-        eyedropper_hover_object(app, over, NO_KEYS, view)
+        hover_object_at(app, over, NO_KEYS, view).map(|t| t.id)
     };
     app.session.begin_interaction("Gradient").unwrap();
     assert_eq!(hovered(&mut app), Some(source), "the click samples the rectangle into the stop");
     assert!(app.session.preview_stop(None));
     assert_eq!(app.session.selected_stop(), Some(1), "the selected stop stays");
     assert_eq!(hovered(&mut app), None, "with no stop shown the click switches back");
+}
+
+thread_local! {
+    /// How many times the canvas looked for a tool's hover object ([`hover_object_at`]).
+    pub(super) static HOVERS_FOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Two horizontal lines, 100 points apart, none selected, with the Type tool chosen: the upper line and the lower one.
+fn two_lines() -> (VectorcraftApp, NodeId, NodeId) {
+    let mut app = blank();
+    let mut line = |y: u32| id_of(&app.run("path.create", json!({"d": format!("M100 {y} L300 {y}")})).unwrap());
+    let ids = (line(100), line(200));
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("type");
+    (app, ids.0, ids.1)
+}
+
+/// The Type tools outline the path their click would use whatever Smart Guides, Object Highlighting and the snapping
+/// options say, also when it is selected and while the view moves, with an arrow to the pointer's side when the type
+/// goes along it. The outline follows the tool the keys held switch to, and choosing another tool.
+#[test]
+fn type_tools_outline_the_path_the_click_uses_without_smart_guides() {
+    let (mut app, upper, _) = two_lines();
+    app.ui.view.smart_guides = false;
+    app.ui.view.snap_to_grid = true;
+    app.session.prefs.object_highlighting = false;
+    let shown = |app: &mut VectorcraftApp, at: (f64, f64), held: Mods| {
+        let view = app.view_info();
+        let tool = app.session.hover_tool_at(Some(at.into()), &held, view);
+        let (h, arrow) = hover_target(app, tool, at.into(), held, 1.0, false)?;
+        Some((h.path.bounding_box(), arrow.map(|a| a.bounding_box().center().y)))
+    };
+    let (above, below) = ((200.0, 98.0), (200.0, 102.0));
+    for selected in [false, true] {
+        app.run("select.set", json!({"ids": if selected { vec![upper.0] } else { vec![] }})).unwrap();
+        let (outline, arrow) = shown(&mut app, above, NO_KEYS).expect("the upper line");
+        assert!(same_box(Some(outline), rect(100.0, 100.0, 300.0, 100.0)), "{outline:?}");
+        assert!(arrow.unwrap() < 100.0, "the arrow points up");
+        assert!(shown(&mut app, below, NO_KEYS).unwrap().1.unwrap() > 100.0, "the arrow points down");
+    }
+    let (outline, _) = shown(&mut app, (200.0, 198.0), NO_KEYS).expect("the lower line");
+    assert!(same_box(Some(outline), rect(100.0, 200.0, 300.0, 200.0)), "{outline:?}");
+    assert!(shown(&mut app, (200.0, 150.0), NO_KEYS).is_none(), "the click there makes point type");
+    assert!(shown(&mut app, above, held(false, false, false, true)).is_none(), "Space pans the view");
+    // Area Type has no use for an open path; Alt makes it Type on a Path, and choosing that tool does too.
+    app.select_tool("areaType");
+    assert!(shown(&mut app, above, NO_KEYS).is_none());
+    assert!(shown(&mut app, above, held(false, true, false, false)).is_some());
+    assert!(shown(&mut app, above, NO_KEYS).is_none());
+    app.select_tool("typeOnPath");
+    assert!(shown(&mut app, above, NO_KEYS).is_some(), "the tool changed and the pointer did not move");
+}
+
+/// On the canvas, the outline shows with the pointer near a path, is found once while the pointer rests and again after
+/// an edit, and goes when the pointer leaves the path or the canvas.
+#[test]
+fn the_type_hover_outline_follows_the_pointer_and_the_document() {
+    let (mut app, upper, _) = two_lines();
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let color = c32(app.session.active().unwrap().doc.layer_color(upper));
+    // How many lines a frame paints in the layer's color.
+    let lines = |out: &egui::FullOutput| {
+        let shapes = crate::tests::labels::flat_painted_shapes(&out.shapes);
+        let drawn = |s: &egui::Shape| match s {
+            egui::Shape::Path(p) => p.stroke.color == egui::epaint::ColorMode::Solid(color),
+            egui::Shape::LineSegment { stroke, .. } => stroke.color == color,
+            _ => false,
+        };
+        shapes.iter().filter(|s| drawn(s)).count()
+    };
+    let hover = |app: &mut VectorcraftApp, at: (f64, f64)| {
+        let at = app.canvas_view().unwrap().to_screen(at.into());
+        canvas_frame(app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        lines(&canvas_frame(app, &ctx, vec![]))
+    };
+    assert_eq!(hover(&mut app, (200.0, 150.0)), 0, "away from the paths");
+    assert!(hover(&mut app, (200.0, 98.0)) > 0, "near the upper line");
+    let found = |app: &mut VectorcraftApp| {
+        let before = HOVERS_FOUND.with(std::cell::Cell::get);
+        for _ in 0..5 {
+            canvas_frame(app, &ctx, vec![]);
+        }
+        HOVERS_FOUND.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(found(&mut app), 0, "the pointer rests");
+    app.session.prefs.type_selection_by_path_only ^= true;
+    assert_eq!(found(&mut app), 1, "what a click hits changed");
+    app.run("object.hide", json!({"ids": [upper.0]})).unwrap();
+    assert_eq!(found(&mut app), 1, "the document changed");
+    assert_eq!(lines(&canvas_frame(&mut app, &ctx, vec![])), 0, "the path under the pointer is hidden");
+    assert!(hover(&mut app, (200.0, 198.0)) > 0, "near the lower line");
+    canvas_frame(&mut app, &ctx, vec![egui::Event::PointerGone]);
+    assert_eq!(lines(&canvas_frame(&mut app, &ctx, vec![])), 0, "the pointer left the canvas");
 }
 
 #[test]
