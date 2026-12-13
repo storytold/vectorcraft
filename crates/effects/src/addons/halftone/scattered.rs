@@ -1424,6 +1424,29 @@ mod tests {
         }
     }
 
+    /// Large scattered art keeps all four inks in paint order and counts dots from both screen pairs.
+    #[test]
+    fn large_cmyk_art_keeps_all_four_scattered_screens() {
+        let cmyk = Halftone { frequency: 288.0, mono: false, ..screen(0.0, 4) };
+        let bounds = Rect::new(0.0, 0.0, 25.01, 25.01);
+        assert!(bounds.area() > 10_000.0 * cmyk.cell().powi(2));
+        let (region, scale) = cmyk.plan(bounds).unwrap();
+        let (w, hh) = ((region.width() * scale).round() as usize, (region.height() * scale).round() as usize);
+        let s = Samples::new([90u8; 4].repeat(w * hh), (w, hh), region, scale, false, false).unwrap();
+        let (layers, count) = cmyk.layers(&s, bounds, None);
+        let inks: Vec<_> = layers.iter().map(|l| l.1).collect();
+        assert_eq!(
+            inks,
+            vec![Color::cmyk(0.0, 0.0, 1.0, 0.0), Color::cmyk(0.0, 1.0, 0.0, 0.0), Color::cmyk(1.0, 0.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0)]
+        );
+        assert!(layers.iter().all(|l| !l.0.is_empty()));
+        let counts = [2, 1, 0, 3].map(|channel| {
+            Screen { cell: cmyk.cell(), channel, radii: &Radii::of(0.0), seed: 4, outline: None, colors: false }.ink(&s, bounds).count
+        });
+        assert!(counts.iter().all(|&count| count > 0));
+        assert_eq!(count, counts.iter().sum::<usize>());
+    }
+
     #[test]
     fn ink_stays_within_two_cells_of_the_bounds() {
         for invert in [false, true] {
