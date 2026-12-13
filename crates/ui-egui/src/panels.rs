@@ -1175,7 +1175,7 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
         // for another panel, or on the other chip, switches to that one.
         let wanted = PaintPopover { chip, view };
         if app.ui.paint_popover.is_none_or(|p| p.chip != chip) {
-            app.ui.paint_popover_size = Default::default();
+            app.ui.paint_popover_size = (app.ui.color_popup, HeldSize::default());
         }
         if app.ui.paint_popover == Some(wanted) {
             app.ui.paint_popover = None;
@@ -1236,8 +1236,11 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Colors let the mixer's height follow its content again.
     let (sized_for, mut size) = app.ui.paint_popover_size;
     let popup_view = app.ui.color_popup;
-    if sized_for != popup_view {
+    if mixer && sized_for != popup_view {
         size.restart_height();
+    }
+    if !mixer {
+        size.settling = false;
     }
     held_size(ui, &mut size, |ui| match view {
         ChipView::Mixer => {
@@ -1246,8 +1249,9 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
         ChipView::Gradient => gradient::show(app, ui),
         ChipView::Swatches => swatches::popover(app, ui),
     });
-    // An option picked during this pass resets the held height in the next pass.
-    app.ui.paint_popover_size = (popup_view, size);
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        app.ui.paint_popover_size = (if mixer { popup_view } else { sized_for }, size);
+    }
 }
 
 /// The largest size a popover body has taken, with an option to let its height settle again.

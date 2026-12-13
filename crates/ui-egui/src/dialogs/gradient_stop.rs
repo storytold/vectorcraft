@@ -26,7 +26,7 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::overlay::Anchor as OverlayAnchor;
-use craft::ui::contract::{Bind, Entry, PopupKind, Scroll, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, Entry, LeastWidth, PopupKind, Scroll, Show as _, ShowContainer as _, Trigger};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
@@ -577,10 +577,9 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
                 let size = measure::run(&ctx, || {
                     let mut child = ui.new_child(egui::UiBuilder::new().id_salt("hidden gradient stop view").sizing_pass().invisible());
                     show_view(&mut child, feed, &mut hidden_tab, &mut hidden_panel, &mut Filed::default(), true);
-                    child.min_rect().height()
+                    child.min_rect().size()
                 });
-                // Only the height counts: the swatches take the whole width an unplaced child offers.
-                HeldSize::with_minimum(egui::vec2(0.0, size))
+                HeldSize::with_minimum(size)
             }
         };
         outside = held_size(ui, &mut size, |ui| show_view(ui, feed, tab, panel, filed, false));
@@ -640,9 +639,13 @@ fn show_view(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelStat
                 }
                 filed.color_picker |= Button::new(tl!("Color Picker...")).show(ui).clicked();
             }
-            // A long swatch list scrolls inside the view.
+            // The grid wraps at the same width when measured or shown, and a long list scrolls.
             Tab::Swatches => {
-                Stack::new().scroll(Scroll::vertical()).room_height(SWATCHES_ROOM).show(ui, |ui, _| swatches(ui, feed, filed));
+                Stack::new()
+                    .width(LeastWidth::Points(POPOVER_WIDTH))
+                    .scroll(Scroll::vertical())
+                    .room_height(SWATCHES_ROOM)
+                    .show(ui, |ui, _| swatches(ui, feed, filed));
             }
         }
     });
@@ -716,8 +719,11 @@ fn percent_field(ui: &mut Ui, label: String, value: f64) -> Option<f64> {
 /// The most height the Swatches view's tiles take before they scroll, in points: VectorCraft's own value.
 const SWATCHES_ROOM: f32 = 240.0;
 
+/// The Swatches view's width and the popover's estimated width before it has been drawn.
+const POPOVER_WIDTH: u16 = 272;
+
 /// The popover's size before it has been drawn, for placing it.
-const POPOVER_SIZE: egui::Vec2 = vec2(272.0, 360.0);
+const POPOVER_SIZE: egui::Vec2 = vec2(POPOVER_WIDTH as f32, 360.0);
 
 /// The selected art's box on the screen, `quad` taking a document box to its corners on the screen.
 fn selection_on_screen(app: &VectorcraftApp, quad: impl Fn(Rect) -> [Pos2; 4]) -> Option<egui::Rect> {
@@ -1254,6 +1260,39 @@ mod tests {
                 assert!(
                     (before.min - after.min).length() < 0.5 && (before.max - after.max).length() < 0.5,
                     "Color moves the {name}: {before:?} -> {after:?}"
+                );
+            }
+        }
+    }
+
+    /// A popover opened on the Color view in a document with many swatches keeps its size, and the Opacity field its
+    /// place, the first time it changes to the Swatches view.
+    #[test]
+    fn the_popover_keeps_its_size_on_the_first_switch_from_color_to_swatches() {
+        let mut app = app();
+        for i in 0..40 {
+            app.run("swatch.new", json!({"name": format!("Test Swatch {i}"), "color": "#008080"})).unwrap();
+        }
+        let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+            app.dialogs().unwrap().with(|host| host.run(ui));
+            host::pump(app, ui.ctx());
+        });
+        panel.room(vec2(1000.0, 900.0));
+        open_popover(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        assert!(panel.shows("Color Picker..."));
+        let color = [panel.rect("Gradient stop"), panel.rect("Opacity")];
+
+        set(&panel.app(), "tab", json!("swatches")).unwrap();
+        for _ in 0..2 {
+            panel.frame();
+            assert!(!panel.shows("Color Picker..."));
+            let swatches = [panel.rect("Gradient stop"), panel.rect("Opacity")];
+            for (name, (before, after)) in ["popover", "Opacity"].into_iter().zip(color.into_iter().zip(swatches)) {
+                assert!(
+                    (before.min - after.min).length() < 0.5 && (before.max - after.max).length() < 0.5,
+                    "Swatches moves the {name}: {before:?} -> {after:?}"
                 );
             }
         }
