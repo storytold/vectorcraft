@@ -819,6 +819,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Separations Preview", "separations"),
                 panel("Stroke", "stroke"),
                 panel("SVG Interactivity", crate::panels::svg_interactivity::ID),
+                panel("SVG Source", crate::panels::svg_source::ID),
                 panel("Swatch Strip", crate::panels::swatch_strip::ID),
                 panel("Swatches", "swatches"),
                 panel("Symbols", "symbols"),

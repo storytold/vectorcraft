@@ -1,0 +1,134 @@
+//! Map edits of a live SVG projection back to the native nodes that produced it.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use craft_geom::{BezPath, PathData};
+use craft_svg::tree::usvg::roxmltree::{Document, Node, ParsingOptions};
+use vectorcraft_doc::NodeId;
+
+pub const MAX_BYTES: usize = 1024 * 1024;
+const KEY: &str = "data-vc-source-node";
+const EDITABLE: [&str; 3] = ["id", "class", "d"];
+
+pub struct SourceEdit {
+    pub node: NodeId,
+    pub id: Option<String>,
+    pub class: Option<Vec<String>>,
+    pub path: Option<PathData>,
+}
+
+fn parse(text: &str) -> Result<Document<'_>, String> {
+    if text.len() > MAX_BYTES {
+        return Err("SVG Source is limited to 1 MiB".into());
+    }
+    let options = ParsingOptions { nodes_limit: 60_000, ..Default::default() };
+    let xml = Document::parse_with_options(text, options).map_err(|e| e.to_string())?;
+    let name = xml.root_element().tag_name();
+    if name.name() != "svg" || name.namespace() != Some("http://www.w3.org/2000/svg") {
+        return Err("Expected an SVG document".into());
+    }
+    Ok(xml)
+}
+
+fn key(node: Node<'_, '_>) -> Option<NodeId> {
+    node.attribute(KEY)?.parse().ok().map(NodeId)
+}
+
+fn payload_text<'a>(node: Node<'a, '_>) -> impl Iterator<Item = &'a str> {
+    let include_space = node.ancestors().any(|e| e.is_element() && matches!(e.tag_name().name(), "text" | "tspan" | "textPath"));
+    node.children().filter(|n| n.is_text()).filter_map(|n| n.text()).filter(move |t| include_space || !t.trim().is_empty())
+}
+
+fn other_attrs<'a, 'input>(node: Node<'a, 'input>, editable: bool) -> BTreeMap<(Option<&'a str>, &'a str), &'a str> {
+    node.attributes()
+        .filter(|a| !editable || a.namespace().is_some() || !EDITABLE.contains(&a.name()))
+        .map(|a| ((a.namespace(), a.name()), a.value()))
+        .collect()
+}
+
+fn valid_id(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// An edit may change the ID, CSS class list and path data of an existing object. Structure and
+/// other attributes must match the projection, so an unsupported edit cannot silently lose native art.
+pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
+    let old = parse(original)?;
+    let new = parse(draft)?;
+    let mut keys = HashMap::new();
+    for n in old.descendants().filter(|n| n.is_element()) {
+        if let Some(key) = key(n) {
+            *keys.entry(key).or_insert(0_u32) += 1;
+        }
+    }
+    let mut all_ids = HashSet::new();
+    let mut after = new.descendants().filter(|n| n.is_element());
+    let mut changes = Vec::new();
+    for a in old.descendants().filter(|n| n.is_element()) {
+        let Some(b) = after.next() else { return Err("Adding or removing SVG elements is unavailable in SVG Source".into()) };
+        let edit_key = key(a).filter(|id| keys.get(id) == Some(&1));
+        if a.tag_name() != b.tag_name()
+            || a.ancestors().count() != b.ancestors().count()
+            || a.attribute(KEY) != b.attribute(KEY)
+            || !payload_text(a).eq(payload_text(b))
+            || other_attrs(a, edit_key.is_some()) != other_attrs(b, edit_key.is_some())
+        {
+            return Err("SVG Source can edit the ID, classes, and path data on existing objects".into());
+        }
+        if let Some(id) = b.attribute("id")
+            && !all_ids.insert(id)
+        {
+            return Err("SVG element IDs must be unique".into());
+        }
+        let Some(node) = edit_key else { continue };
+        let different = |name| (a.attribute(name) != b.attribute(name)).then(|| b.attribute(name).unwrap_or_default());
+        let id = different("id").map(str::to_owned);
+        if id.as_ref().is_some_and(|id| !id.is_empty() && (id.len() > 256 || !valid_id(id))) {
+            return Err("Use an SVG ID beginning with a letter or underscore, with letters, numbers, periods, hyphens or underscores".into());
+        }
+        let class = different("class").map(|classes| classes.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>());
+        if class.as_ref().is_some_and(|classes| classes.len() > 128 || classes.iter().any(|c| c.len() > 256)) {
+            return Err("SVG Source supports up to 128 classes per object, each up to 256 bytes".into());
+        }
+        let path = different("d")
+            .map(|value| -> Result<PathData, String> {
+                let bezier = BezPath::from_svg(value).map_err(|e| format!("Invalid SVG path: {e}"))?;
+                let path = PathData::from_bezpath(&bezier);
+                if a.tag_name().name() != "path" || path.is_empty() {
+                    return Err("Enter a nonempty path description in the d attribute".into());
+                }
+                Ok(path)
+            })
+            .transpose()?;
+        if id.is_some() || class.is_some() || path.is_some() {
+            changes.push(SourceEdit { node, id, class, path });
+        }
+    }
+    if after.next().is_some() {
+        return Err("Adding or removing SVG elements is unavailable in SVG Source".into());
+    }
+    Ok(changes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SOURCE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg"><path data-vc-source-node="42" id="mark" d="M0 0 L10 10"/></svg>"#;
+
+    #[test]
+    fn only_supported_attributes_are_changed() {
+        let next = SOURCE.replace("id=\"mark\"", "id=\"icon\" class=\"brand primary\"").replace("L10 10", "L20 15");
+        let edits = changes(SOURCE, &next).unwrap();
+        let [edit] = edits.as_slice() else { panic!("expected exactly one edit") };
+        assert_eq!(edit.node, NodeId(42));
+        assert_eq!(edit.id.as_deref(), Some("icon"));
+        assert_eq!(edit.class.as_deref(), Some(["brand".to_owned(), "primary".to_owned()].as_slice()));
+        assert!(edit.path.is_some());
+        assert!(changes(SOURCE, &next.replace("node=\"42\"", "node=\"43\"")).is_err());
+        assert!(changes(SOURCE, &next.replace("L20 15", "Lbad")).is_err());
+        assert!(changes(SOURCE, &next.replace("id=\"icon\"", "id=\"icon\" opacity=\"0.5\"")).is_err());
+    }
+}

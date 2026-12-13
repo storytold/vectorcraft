@@ -103,6 +103,7 @@ mod style;
 pub use style::styled_node;
 pub mod stylelib;
 mod svgfilter;
+mod svg_source;
 pub use svgfilter::MAX_IMPORT_BYTES as MAX_SVG_FILTER_IMPORT_BYTES;
 mod swatch;
 pub mod swatchlib;
@@ -394,6 +395,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(packs::specs());
         v.extend(svgfilter::specs());
+        v.extend(svg_source::specs());
         v.extend(newart::specs());
         v.extend(colortheme::specs());
         v.extend(fileio::pdf::specs());

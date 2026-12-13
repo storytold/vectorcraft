@@ -20314,6 +20314,16 @@ Swatch choice lists the document's global and spot swatches.
 {"name":"run_command","arguments":{"command":"addon.color.randomFill","params":{"scheme":"tint","swatch":"Ink","min":20,"max":80,"seed":7}}}
 ```
 
+### SVG Source
+
+Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, or ordinary path `d`
+attribute update the canvas after a brief pause. Invalid XML, an unsupported edit, or a change to the drawing
+while a draft is open leaves the artwork as it was. Refresh reloads the canvas version.
+
+`document.svgSource` returns `{uid, revision, source}`. `document.editSvgSource` accepts the same keys with edited
+source and applies supported changes in one undo step. Use the `data-vc-source-node` markers as supplied so the
+editor can identify the original objects. The editor accepts up to 1 MiB of SVG source.
+
 ### Selection Tools
 
 Selection Tools is a built-in add-on: its commands are `addon.select.*`, and in the desktop app it lives in Object ›
