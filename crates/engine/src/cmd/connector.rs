@@ -170,6 +170,7 @@ fn last_anchor(path: &PathData) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vectorcraft_doc::connector::Port;
 
     #[test]
     fn a_connector_follows_its_bound_port_and_undo_restores_both() {
