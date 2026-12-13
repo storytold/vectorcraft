@@ -588,7 +588,16 @@ impl LayerRows {
     fn guide_info(&self, i: usize) -> LayerInfo {
         let g = self.ruler.get(i);
         let vertical = g.is_some_and(|g| g.vertical);
-        let name = format!("<{}>", if vertical { tl!("Vertical Guide") } else { tl!("Horizontal Guide") });
+        let name = format!(
+            "<{}>",
+            if g.is_some_and(|g| g.slant().is_some()) {
+                tl!("Angled Guide")
+            } else if vertical {
+                tl!("Vertical Guide")
+            } else {
+                tl!("Horizontal Guide")
+            }
+        );
         let mut info = LayerInfo::new(name, LayerKind::Guide);
         let node = g.and_then(|g| g.id).and_then(|id| self.doc.node(id));
         info.visible = node.is_none_or(|n| n.visible);

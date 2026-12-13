@@ -81,6 +81,105 @@ Effect ids from `effect.list` / `apply_effect` / `vectorcraft://effect/{id}` (fo
 
 A release `vectorcraft-cli` on `PATH` can lag the checkout. Prefer `cargo install --path apps/vectorcraft-cli --locked` and put `$CARGO_HOME/bin` first in the MCP client's environment, or set the client's `command` to that binary's absolute path (#6460).
 
+## Create a font from artboards
+
+In an open window, `type.createFont` with `{}` opens **Type > Create Font**.
+Use `document.exportFont` to export without opening the editor. For example,
+`{"format":"otf","family":"Poster","sequence":"AV","pairs":"AV -60"}`
+returns the font in `dataBase64` for a two-artboard document. Include `path`
+to write a file instead. The destination must differ from every open drawing.
+Set `acknowledgeLoss` to `true` only if you intend
+to overwrite a source file after a lossy import. The command accepts `ttf`, `otf`, `woff`, `woff2`,
+`svg` and `ufoz` as the format. It uses saved values for omitted `family`,
+`sequence`, `pairs`, `baseline`, `autoSpace` and `margin` settings. Supply a family if none is saved.
+Use `"format":"png"` with optional `sample` text for an 840 by 180 pixel
+proof. The proof shows up to 80 characters and clips text at the right edge.
+
+Use `document.setFontSettings` with `family` and optional `sequence`, `pairs`,
+`sample`, `baseline`, `autoSpace` and `margin` to replace the document settings.
+Omitted text fields default to empty strings. The baseline defaults to 800.
+By default, `autoSpace` is false. Set it to true to use the outline width
+rounded up to a whole unit plus `margin` on each side. The margin accepts
+integers from 0 to 500 and defaults to 50. The original artwork stays in place.
+
+Use `document.suggestKerning` to read suggested adjustments without changing
+the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
+`autoSpace`, `margin` and `gap`. The target gap accepts integers from 0 to
+500 and defaults to 50. The result includes the existing and suggested
+pairs in `pairs` and lists skipped characters in `unmapped`. Review the pairs
+before passing them to `document.setFontSettings`. Wait for pending tool edits
+to finish before requesting suggestions. You can save spacing settings while
+glyphs are blank or paths are open. Saving rechecks the current artboard
+mapping even when the settings match the saved values. Suggestions check
+the advances of sampled glyphs
+and stop at 10,920 total pairs. The result sets `atCapacity` to true at
+that limit. Export checks every mapped glyph. Fully
+transparent gradients contribute no ink. TrueType outlines must retain a
+filled area after rounding to font units.
+
+1. Draw each character with closed, filled paths on a separate artboard. Expand strokes
+   and live objects and convert text to outlines first. Expand group and layer
+   appearances and flatten clipping masks before exporting.
+   The editor uses the fill outline and ignores any stroke on a filled path.
+   The editor combines overlapping filled outlines. It uses the center of each
+   path or compound path's bounds to assign it to an artboard. If that center
+   also lies on another artboard, move the artboards apart before exporting.
+2. Name each artboard with one character or a Unicode value such as `U+0041`.
+   The editor skips other names. To override the names, enter one character
+   per artboard in **Characters**, in artboard order.
+3. Enter a family name. Each artboard scales to 1,000 units high. The baseline
+   starts 800 units below the top. The artboard width sets the advance.
+   Move artwork horizontally to adjust the side bearings, or select
+   **Fit margins to visible outlines** and adjust **Margin on each side**.
+   TrueType metrics include curve control points, so the reported side
+   bearings can differ from the visible margins in TTF, WOFF and WOFF2.
+4. Enter optional kerning pairs such as `AV -60, To -30`. Enter sample text
+   and click **Preview** to see the compiled outlines and pair adjustments.
+   **Suggest Kerning** estimates adjustments for adjacent glyphs in the first
+   80 sample characters using **Target gap**. Suggestions require a
+   left-to-right sample. An empty sample uses the mapped
+   characters in Unicode order. The editor keeps existing pairs. Remove a pair
+   before requesting a new suggestion for it.
+5. Click **Save Settings**, then save the native document to keep the settings
+   with the artwork. Under **Export**, choose **TTF** for TrueType outlines,
+   **OTF** for cubic CFF outlines, **WOFF** or **WOFF2** for web fonts,
+   **SVG** for a legacy SVG font or **UFOZ** for an editable UFO 3 archive.
+   The editor adds a space with a 300-unit advance.
+
+### OpenType features
+
+Open **OpenType features** in **Create Font** or pass a `features` object to
+`document.setFontSettings` or `document.exportFont`. An explicit object replaces
+the saved rules for the operation. Use `{}` to export without the features.
+Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
+one script and direction. Use the NFC spelling when the font maps all
+characters in the normalized sequence. Map each source and
+replacement character to a separate artboard. You can
+name helper artboards with private-use values such as `U+E000` and enter the
+corresponding character in a rule. Helper characters remain mapped in the font.
+Separate rules with commas. The characters `,` and `=` delimit rules.
+Kerning suggestions use the original sample characters. To measure a pair
+with a ligature or alternate, enter the replacement character in the sample.
+
+| Field | Example | Effect |
+| --- | --- | --- |
+| `ligatures` | `fi=ﬁ,ffi=ﬃ` | The font substitutes a glyph for 2 to 32 characters. Longer matches take priority. Scripts that disable `liga`, including Devanagari and Khmer, use required ligatures (`rlig`). |
+| `alternates` | `A=BC` | The `salt` feature offers B and C as alternate forms of A. |
+| `layers` | `A=B#FF0000+C#0066FF` | COLR and CPAL draw B in red and then C in blue. The A outline is the monochrome fallback. |
+| `weightMasters` | `A=B,V=W` | The `wght` axis interpolates from the original glyph at 400 to the second drawing at 900. |
+
+For color layers, align the artboards and keep automatic margins off to
+preserve offsets. For variable weights, match contour order, winding, point
+order and curve types across the two drawings. The converted TrueType
+outlines must have matching point counts and types. Unpaired glyphs stay
+fixed. Use TTF, WOFF or WOFF2 for variable weights. Static OTF also supports
+ligatures, alternates and color. SVG and UFOZ require empty feature rules.
+
+Set `previewWeight` from 400 to 900 and `previewAlternate` from 0 to 32 for the
+editor preview or PNG proof. The defaults are 400 and 0. Zero keeps the
+original glyph. Applications that use the exported font control these
+settings independently.
+
 ## Missing-link canvas markers
 
 Use `run_command` with these engine commands (the `command_run` alias takes the same calls with `id` in place of `command`):
@@ -1494,12 +1593,22 @@ proxy's object drawn through an opacity mask that is not disabled, its own or th
 around it, since the mask sets how much of the color shows at each point; and with `"below"`, a color drawn with a
 blend mode other than Normal (its row's, the object's, or a group's or layer's) while the art read behind it (a 1 pt
 square at the center, as each level reads it) is not one color, since the mode mixes the color with each part of
-that art in its own way. `against` in the
-answer is the background as a working RGB `#rrggbb`, the form `against` takes; the sampled background is rounded to 8
-bits, so giving it back answers the same ratio, except when `opacity` is omitted and a group or layer around the
-object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
+that art in its own way; and with `"below"`, art drawn after the topmost selected object (for a picked object of a
+dynamic symbol instance, also the objects drawn after it in the instance's art) that draws on that square. A clipping
+path's stroke draws after the clipped artwork, so that artwork can be the background when measuring the stroke;
+when measuring the clipping path's fill, the clipped artwork draws over it. `against` in the
+answer is the background as a working RGB `#rrggbb`, the form `against` takes. In an RGB document, the sampled
+background is rounded to 8 bits before measurement, so giving it back answers the same ratio, except when `opacity`
+is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
 measured row is translucent or blends over rows below it: there `"below"` reads the art below each such level without
 the paper, and a given background includes the paper and stands for that art.
+In a CMYK document the color, the background and the art below each level composite as inks, as the canvas draws
+the document: each blend mode and opacity applies to the C, M and Y inks and to K. Sampled pixels retain their
+inks through each level and convert to display colors before averaging. The returned hex rounds that average
+in working RGB; the ratio uses the display average before that rounding. Giving back the hex can answer another
+ratio, since it loses the individual pixels and is separated into inks again.
+A zero-opacity object, group, or layer in a CMYK document leaves a 1:1 ratio even when an inner blend
+would otherwise fail the uniformity check. A zero-opacity appearance row still includes surviving lower paint.
 Headless MCP answers it too. The answer also has `for` (the category `for` names: `normalText`, the default,
 `largeText` or `graphics`) and `fix: {aa, aaa}` (no `aaa` for graphics): for each level of that category, the closest
 color that meets it when drawn the same way, in the model of the measured color, as the Color Wheel stores a pick. The
@@ -1574,8 +1683,16 @@ opacity masks (those stay on the page). `hiddenLayers: true` keeps hidden layers
 them out, and they reopen hidden. An object's own data (`object.setProps {data: {pivot: "100,180"}}`) is written as
 `data-*` attributes (`data-pivot="100,180"`), and an SVG's `data-*` attributes come in as it. Attributes in other applications' XML namespaces
 (`plotter:pen="2"`) come in on their objects too and are written back, each namespace declared once on the root. A `preserveEditing` SVG carries the native document (CDATA in `<metadata>`) and a hash of the
-markup around it: if another app changed the SVG since, `document.open` reads it as plain SVG and says so in
-`warnings`.
+markup around it: if edits outside metadata invalidate that hash, `document.open` reads it as plain SVG and says so in
+`warnings`. Metadata-only edits keep matching, readable native data in use without a stale-data warning. Such an
+SVG also keeps the document's units and ruler guides in a `<vectorcraft:settings>` element of `<metadata>`, and
+that plain read restores them (at most 10,000 valid guides, each on the first matching layer depth first, else
+on the default layer). Pixel documents with no retained guides omit the element when the root reopens in pixels.
+A single-artboard export omits guides on other artboards; an all-art export keeps them but restores artboard
+guides as canvas guides when the document has multiple artboards. Root transforms apply to settings and page
+bounds; transforms on child art groups do not. Transformed guides that are diagonal or collapsed are omitted
+with a warning. Guides outside the editable coordinate range are omitted, and collapsed or out-of-range page bounds are ignored.
+No other option writes this element.
 
 Saving beyond `save_file` goes through `run_command`: `file.saveAs {path?, format?, options?, svg?}` (the document takes
 on the new file and format; for `format: "ait"`, or a `.ait` path without `format`, it fails with an error that names
@@ -1860,8 +1977,18 @@ and `flattener` options over it (as `object.flattenTransparency` takes them); im
 transparency and rasterized areas are clipped to their regions, with no alpha (`clipComplexRegions` and `preserveAlpha`
 given in `flattener` are not used). Layers the file leaves out (non-printing ones, unless
 `includeNonPrinting` or `createLayers` is set) are left out of the flattening. A file that would still have transparency fails the
-export. PDF/X-1a and PDF/X-3 files are PDF 1.3 files too. In the Save PDF dialog, the Custom… button beside Flattener
-preset sets `flattener` (`ui.savePdfDialog` keeps a `flattener` it is given, and refuses one it can't read). PDF
+export. PDF/X-1a and PDF/X-3 files are PDF 1.3 files too. Linear and radial gradients that transparency reaches stay smooth
+shadings where the flattener keeps them as gradients. Colors are checked at sample points along each span, and stops
+are added until the sampled colors are within 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
+in a blend mode other than Normal, Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where
+two gradients, a dithered, conic, diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp
+blends beneath them from rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
+different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
+A region whose composited colors do not change along the gradient becomes a
+flat color. When a gradient or mesh still goes into an image within an exported page, a second warning
+says "gradients or meshes that meet transparency are written as images: see the flattener preset".
+In the Save PDF dialog, the Custom… button beside Flattener preset sets `flattener` (`ui.savePdfDialog` keeps a
+`flattener` it is given, and refuses one it can't read). PDF
 presets (`pdf.preset.save`) keep `flattenerPreset` but not `flattener`.
 In PDF/A-2b files, `.ai` saves and files written with `longPagesInPoints: false`, a page with a side longer than
 14,400 pt is written with a `UserUnit` (PDF 1.6): its longer side divided by 14,400,
@@ -6388,15 +6515,16 @@ artboard guide: it runs across that artboard only, moves with it (`artboard.move
 deleted with it (`artboard.delete`); without, or with null, a canvas guide runs across the whole canvas. An `artboard`
 that is not a whole number of 0 or more fails with "`artboard` must be a whole number", and an index past the last
 artboard with `no such artboard`; neither adds a guide. `guide.list` →
-`[{index, id, vertical, pos, selected, artboard?, layer?, hidden, locked, shown, editable}…]` (`artboard` only for
-artboard guides; `id` is the guide's node and `layer` the layer it is on; `hidden` and `locked` are its own state,
+`[{index, id, vertical, pos, angle?, selected, artboard?, layer?, hidden, locked, shown, editable}…]` (`artboard` only for
+artboard guides; `angle` only for an angled guide, in degrees counter-clockwise from horizontal, whose `pos` is its
+line's distance from the page origin measured square to the line; `id` is the guide's node and `layer` the layer it is on; `hidden` and `locked` are its own state,
 `shown` and `editable` also take its layer into account). `layer.setProps {ids: [id…], visible?, locked?}` hides or
 locks guides on their own, as the eye and lock on a guide's row in the Layers panel do; a hidden guide is not drawn
 and does not snap, and a locked one is drawn and snaps but can't be selected, moved or deleted.
 `guide.select {indexes: [index…], toggle?}` selects guides on their own (the art is deselected; `toggle` adds or
 removes them) → `{selected}`. `guide.move {index, pos}` puts one guide somewhere, `guide.move {dx?, dy?, copy?}`
-moves the selected ones (vertical guides by `dx`, horizontal ones by `dy`; `copy` leaves them and selects the
-moved copies), and `guide.remove {index?, indexes?}` deletes one guide, the guides `indexes` (not with `index`; an
+moves the selected ones (vertical guides by `dx`, horizontal ones by `dy`, angled ones by the part of the move
+square to their line; `copy` leaves them and selects the moved copies), and `guide.remove {index?, indexes?}` deletes one guide, the guides `indexes` (not with `index`; an
 index given twice counts once; a hidden or locked guide among them is an error and nothing is deleted) or the
 selected ones → `{count}`; each is one undo step. An `indexes` list of `guide.select`, `guide.remove` or
 `guide.setLayer` holds at most 10,000 entries; a longer one is an error. With guides selected, `edit.clear` (Delete) deletes them and `object.nudge` (the
@@ -6431,20 +6559,31 @@ Copy) and `object.transformAgain`, also when no object is selected, in one undo 
 guide transforms as the line `view.guides.release` makes of it, and the default origin is the center of the selected
 objects' box and those lines together. A guide that ends up vertical or horizontal stays a ruler guide at its new
 place: a turn of 180° keeps it, and a turn of 90° makes a horizontal guide vertical. A guide at any other angle
-becomes a guide path along its line, on the guide's layer, and is selected as one; the reply's `ids` list it after
-the transformed objects. Locked or hidden guides do not
+stays a ruler guide at that angle (`angle` in `guide.list`) and still runs edge to edge: a canvas guide across the
+whole canvas, an artboard guide across its artboard. An angled guide is drawn, picked, dragged (square to its line),
+marquee-selected and saved as the other guides are, and with Snap to Point it pulls a point onto its line.
+Align, Distribute, and slices use only vertical and horizontal guides. With only guides selected, the Transform and
+Properties panels' X and Y fields move only guides aligned with the edited axis. `object.align` refuses an angled guide
+when aligning to the key. `object.distribute` and `object.distributeSpacing` refuse an angled guide when distributing
+from the key with `spacing`. An angled artboard guide that a move
+takes off its artboard is not drawn and cannot be picked until it crosses the artboard again. With Snap to Point
+and Smart Guides off, a dragged selection's grabbed point lands on an angled guide near it. Locked or hidden guides do not
 transform, nor do guides when `ids` is given or `objects` is false. `object.rotate` with `absolute` and only ruler
 guides selected is an error, as guides have no bounding box angle.
 
-A guide path made this way gets its bounding box turned by the transform as any object's box is, starting from 0°
-for the guide as it stood. After a rotation the box lies along the line at the angle turned, so the Rotate field
-shows that angle and `object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the
-box angle, unchanged. `guideBox: false` on the transform leaves the path's box square to the page instead, and
-Transform Again repeats the value. `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
-`object.transform`, `object.setBounds`, and `object.transformAgain` when it repeats a transform kept as a matrix, note the
-`guideBox` value used in their journal entries, whatever is selected. A saved step without `guideBox`, recorded
-before guide paths' boxes turned, leaves the box square to the page, so a later absolute rotation in the same
-recording turns as it did when recorded.
+`guideLines: false` on the transform makes a guide turned to any other angle a guide path along its line instead,
+on the guide's layer, selected as one (an angled artboard guide off its artboard, which has no line to make a path
+of, stays a ruler guide); the reply's `ids` list it after the transformed objects. Such a guide path
+gets its bounding box turned by the transform as any object's box is, starting from 0° for the guide as it stood.
+After a rotation the box lies along the line at the angle turned, so the Rotate field shows that angle and
+`object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the box angle,
+unchanged. `guideBox: false` on the transform leaves the path's box square to the page instead. Transform Again
+repeats both values. `object.rotate`, `object.scale`, `object.reflect`, `object.shear`, `object.transform`,
+`object.setBounds`, and `object.transformAgain` when it repeats a transform kept as a matrix, note the `guideBox`
+and `guideLines` values used in their journal entries, whatever is selected. A saved step without `guideLines`,
+recorded before ruler guides could be angled, makes guide paths as it did when recorded, and one without
+`guideBox`, recorded before guide paths' boxes turned, leaves the box square to the page, so a later absolute
+rotation in the same recording turns as it did when recorded.
 
 With only ruler guides selected, the Transform panel and the Properties panel's Transform section show a Rotate
 field at 0°. A committed angle turns the selected guides by that angle about the center of their lines, as
@@ -9074,6 +9213,15 @@ which one is inside a clip group or clipping layer form one group, with transpar
 transparency stay as they are. Each other group becomes one group of atomic regions: paths filled with the flat colour the art showed there (over
 white, which blend modes do not read; over nothing, keeping alpha, with `preserveAlpha: true`), plus one image where gradients, patterns, images,
 opacity masks or raster effects reach (clipped to those regions with `clipComplexRegions`, a rectangle without).
+A region where one linear or radial gradient fill (not dithered) is the only such art is a path filled with that
+gradient instead: same geometry, with stops of the colors the art shows along it. Colors are checked at sample points
+along each span, and stops are added until the sampled colors are within 1/255 of the art's, color weighted by alpha.
+Gradient regions stay in the image when visible art in the region contributes in a blend mode other than Normal,
+Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where two gradients, a dithered, conic,
+diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp blends beneath them from
+rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
+different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
+A region whose composited colors do not change along the gradient becomes a flat color.
 The image leaves out the part of such art that the clipping path of a clip group or clipping layer hides, so art under
 the hidden part of a cropped picture stays as it is. Transparent art that such a clipping path hides entirely is
 removed. A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
@@ -10263,7 +10411,11 @@ pen pressed less than fully anywhere; otherwise they keep the size.
 `path.eraseRegion {rect: [x, y, width, height]}` takes a rectangle in place of `points` and erases everything inside
 it from the paths (selected, or all), as an Alt-drag with the Eraser does ([Eraser tool
 reference](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=133)).
-Closed shapes lose the rectangle's area, and open paths are cut where they cross its edges. The tip's size, angle,
+Closed shapes and filled open paths lose the rectangle's area, and other open paths are cut where they cross its
+edges. A cut open path with a painted stroke stays open along the longest straight run of an implicit closing edge,
+unless an explicit segment overlaps that edge. Other closing runs take the stroke. A member of a compound path with a
+painted stroke, a path in a group or layer with a painted stroke, and a stroked path with any subpath enclosing no area
+or with a canceling combined fill are cut where they cross the edges. The tip's size, angle,
 roundness and variations do not apply. A width or height of 0 or less, a value that is not a finite number, or
 `points` and `rect` together is refused, and when nothing is erased no undo step is added. In the desktop app an
 Alt-drag with the Eraser draws the marquee from the press point to the pointer, Alt+Shift keeps it square on its
@@ -14171,7 +14323,18 @@ Colorized grayscale and 1-bit images use their process or spot ink; the flattene
 
 PostScript has no transparency: it is flattened first with `flattenerPreset` (`high`, `medium` (default), `low` or a
 saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (those of
-`object.flattenTransparency`); a warning says so. EPS Options' Custom… button sets every `flattener` option.
+`object.flattenTransparency`); a warning says so. EPS flattens over white and does not use `preserveAlpha`.
+Kept linear and radial gradients are smooth shadings at PostScript Level 3 and bands with `compatibleGradients` or
+Level 2. Colors are checked at sample points along each span, and stops are added until the sampled colors are within
+1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes
+in a blend mode other than Normal, Multiply, Screen or Exclusion, when more than 256 stops would be needed, or where
+two gradients, a dithered, conic, diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp
+blends beneath them from rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
+different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
+A region whose composited colors do not change along the gradient becomes a
+flat color. When a gradient or mesh still goes into an image within an exported page, a second warning
+says "gradients or meshes that meet transparency are written as images: see the flattener preset". EPS
+Options' Custom… button sets every `flattener` option.
 `previewFormat` adds a TIFF preview behind a binary header (`tiffColor` (default), transparent unless
 `transparentPreview: false`, or 1-bit `tiffBw`; `none` writes plain PostScript),
 `thumbnails` a PNG thumbnail in comments, and the native document always rides along in the trailer's comments (with
@@ -14268,8 +14431,20 @@ documents every field:
   unplaced, because placing its art would take the printed art past 16,000,000 objects or draw it deeper than 128
   levels, is judged by its symbol's own art instead. Only the printed copy is marked: the document and its own overprint settings do not change. Composite
   output ignores the option, and the Print dialog's Overprint Black checkbox is disabled unless Mode is Separations.
-- `graphics: {autoFlatness, flatness, fonts}` and `color: {intent, preserveNumbers}` (the intent colours separate
-  with; without preserveNumbers CMYK colours are separated again).
+- `graphics: {autoFlatness, flatness, fonts, postscript: "3"|"2", dataFormat: ascii|binary}` (the last two are the
+  language level and image data of a PostScript file) and `color: {intent, preserveNumbers}` (the intent colors
+  separate with; without preserveNumbers CMYK colors are separated again).
+- `ppd: {path, pageSize}` prints with a PostScript Printer Description (`.ppd`, at most 4 MB): the page size
+  `pageSize` names (a `*PageSize` keyword; empty: the PPD's `*DefaultPageSize`) is the paper instead of `media`, and
+  that size's `*ImageableArea` gives the edges the device can't print on each side instead of `margin`; `margin`
+  applies to a size without one. A PPD whose `*LanguageLevel` is below 3 prints PostScript at level 2, and
+  `file.print` refuses an explicit `level: 3` with it. `print.ppd {path}` → `{nickname, languageLevel,
+  resolution, defaultPageSize, pageSizes: [{name, label, width, height, edges}]}` lists what a PPD offers, and
+  `print.preview` answers `ppd` with the size it used and each sheet's `imageable` area on the page. The PPD syntax is
+  described at https://www.cups.org/doc/spec-ppd.html. The web build reads no files by path, so its Print dialog has
+  no PPD row and clears saved desktop PPD paths while keeping the other print settings. With a PPD, the Print
+  dialog asks a print queue for the driver's paper of the PPD page size, either way
+  up and to within half a point, and asks for no paper when the driver lists none.
 
 Halftone screens and a fixed flatness are not written to the PDF (the output device's apply): the warnings say so,
 as they do for art larger than the imageable area. Type in a font family that isn't available prints in the fallback
@@ -14291,10 +14466,15 @@ fit. Each kind keeps the order it is given in.
 ```
 
 Print to a PostScript file: `file.print {format: "postscript"}` (the default for a `.ps` path) writes the same job as
-PostScript, `level: 3` (default) or `2`, answering `format: "postscript"` (`"pdf"` otherwise; in the app the job is
-saved, not sent to a printer). The file follows the
-DSC: `%%Pages` is the page count (copies included), each `%%Page` sets its paper size, separations name their ink
-(`%%PlateColor`) and set its halftone screen (`frequency`, `angle`, a round dot), a fixed flatness is written
+PostScript, `level: 3` or `2` (default: the settings' `graphics.postscript`, or `2` with a PPD below level 3),
+answering `format: "postscript"` (`"pdf"` otherwise; in the app, PostScript File in the Printer list saves the job).
+`dataFormat: ascii|binary` (default: the settings' `graphics.dataFormat`, `ascii`) sends image data as ASCII85 text
+or as binary blocks.
+Binary output uses a `SubFileDecode` filter of the exact length inside `%%BeginData: <n> Binary Bytes` …
+`%%EndData` and reports when reused Level 2 images stay in ASCII85. The header says `%%DocumentData: Binary`
+when the file contains binary blocks. The file follows the DSC: `%%Pages` is the page count (copies included),
+each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) and set its halftone screen
+(`frequency`, `angle`, a round dot), a fixed flatness is written
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning.
 
@@ -14314,6 +14494,8 @@ others as outlines, and `none` or `complete` adds a note saying so.
 
 ```json
 {"name":"run_command","arguments":{"command":"file.print","params":{"path":"/tmp/job.ps","level":2,"settings":{"output":{"mode":"separations"}}}}}
+{"name":"run_command","arguments":{"command":"print.ppd","params":{"path":"/tmp/imagesetter.ppd"}}}
+{"name":"run_command","arguments":{"command":"file.print","params":{"path":"/tmp/job.ps","settings":{"ppd":{"path":"/tmp/imagesetter.ppd","pageSize":"A4"},"graphics":{"dataFormat":"binary"}}}}}
 ```
 
 ## Data Recovery
@@ -15769,6 +15951,23 @@ stays selected when a frame added before the edited frame takes all of its text.
 {"name":"press_key","arguments":{"key":"A","mods":{"cmd":true}}}
 ```
 
+## Copying type
+
+Copy and Cut in the Type tool keep the characters' styles, the attributes of the paragraphs they are in (indents,
+spacing, tab stops, lists, alignment and the rest) and the ruby whose base characters are all selected. Sizes, indents
+and spacing are copied as the document shows them, so text copied from a type object scaled to 200% pastes at twice its
+stored size into an unscaled one. Pasted into type being edited, each paragraph keeps its own attributes unless it
+joins text of the paragraph it is pasted into: that paragraph's attributes then apply to the first pasted paragraph
+when text stands before the caret, and to the last when text stands after it. A final pasted paragraph break leaves the
+following paragraph with the destination's attributes. Reflow of threaded text carries ruby with its base characters,
+keeping each base together across frame boundaries. Converting a frame recovers only text beyond its rendered boundary;
+ruby spanning that cut is omitted from recovered overflow. Extracted visible art keeps readings over its visible base
+characters. On the canvas, Paste makes point type. Paste Without Formatting, and a
+paste after something else was copied, take the surrounding text's formatting.
+
+`text.editRange` takes the same: `paras`, one saved paragraph style object for each paragraph the new text is in, and
+`ruby`, the object's whole ruby after the edit. Without them, the paragraphs and ruby of the object follow the edit.
+
 ## Empty point type
 
 Point type the Type tool places with a click and leaves empty is discarded when editing ends: Escape, another tool,
@@ -16102,7 +16301,8 @@ matches in other fonts than that of the line before it, is also compared with th
 line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits. A
 shape with an exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an
 unmatched shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
-selection order, then the runs of groups of the compound paths. Glyphs close only to the shapes and runs past that
+selection order, then the runs of groups of the compound paths. With letters of a selected image, the outlines and the
+letters each keep up to 512 of them when both have more, and either takes the room the other leaves. Glyphs close only to the shapes and runs past that
 limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
 in proportion are indexed. These limits apply to each set of up to 96 fonts compared and to each installed font read
@@ -16111,6 +16311,67 @@ found, and the limits start again for that match.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retype","params":{"tolerance":0.02}}}
+```
+
+`type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
+applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
+255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves. The ink parts are
+then grouped into letters:
+
+- A part at most 0.4 times as tall as another part, overlapping it across by half the narrower width and at most 0.35
+  of the taller part's height above or below it, joins the nearest such part: the dot of an i or a j, an accent, the
+  dots of an umlaut.
+- A part whose bottom is within half its height of the bottom of a part beside it that is more than twice as tall (a
+  period, a comma, the dot of a ! or a ?) joins only a part above it, never a letter of the row below.
+- A small mark beside a letter more than twice its height joins a part of about its size under it when the two span
+  at most 1.2 of that letter's height (the dots of a colon, the dot and comma of a semicolon, the bars of an equals
+  sign), or a mark of about its size just right of it and level with it, above the middle of that letter (the strokes
+  of a double quotation mark). For quotation strokes entirely above lowercase letters, a letter below
+  can supply the context when it is taller, its top is below the stroke centers, the gap is at most half
+  its height, and it is within its height across from them. The stroke size, alignment and gap checks still apply.
+- A letter less than 0.3 of the median height both ways is a speck of ink and is dropped, unless a larger letter, or
+  two other letters as small (a row of small print), lie within two median heights of it. The median is taken over the
+  letters at least 0.3 as tall as the tallest.
+
+Letters are read in rows from the top, each row from the left. A letter joins the current row when it shares at least
+half the height of the lower of it and the row, so an apostrophe or a quotation mark stays in its row. A row of
+marks just above the next row (at most half as many as its letters, each shorter than it, centered above its top and within
+its width widened by its height on each side, and at most half its height above it) joins that row, so an apostrophe raised over lowercase letters reads in its place. Each letter is
+matched whole with `tolerance` (default 0.03 for an image's letters, while outlines selected with the image keep the
+exact default), the same up to uniform scale, rotation and move, as outlines are. It takes the glyphs near matching
+finds within the tolerance (within the limits above), even when one glyph fits exactly, and the glyphs around it decide
+which it is. A glyph must also paint the area the letter's ink paints under the even-odd rule, checked at twice the
+letter's leftover distance from the glyph (at most the tolerance), so a glyph that would fill a white counter is not
+taken. Letters that the fonts compared first do not match are compared with the other loaded fonts, 96 at a time. The
+installed fonts that are not loaded yet are searched for outlined shapes only; an image's letters are also compared
+with the fonts such a search loads. Families named in `fonts` can be loaded on demand and used for image letters.
+
+The image stays. The matched letters become point type just above it, one object per matched run of a row, filled
+with the mean color of the retained letters' solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
+is not grayscale, which draws without it), with the image's opacity and blend mode. The image leaves the selection
+when any of its text became type. Letters that touch trace as one shape and stay in the image, as does light lettering
+on a dark background. An unmatched letter ends the current run, so one row can produce several objects.
+`imageLettersUnmatched` counts only letters that entered matching and did not become type; letters omitted by either
+processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
+An image that is not editable (including through hidden or locked groups and layers), a distorted image, an image
+with its own opacity mask or effects, and an image in a clipped or masked group or layer or a group or layer with
+effects are not read: `imagesNotRead` lists them, and when nothing else is selected the command stops with an error
+that says so. At most 4,096 ink parts of one image are grouped;
+past that, whole rows from the bottom are left out and `truncated` is set. The row cutoff follows nearby stacked parts, punctuation pairs and the lower letters that supply raised-mark
+context. Parts sharing a taller letter's reading row do not use raised-mark context from the row below. Baseline punctuation does not extend a row downward. It can leave out extra rows to keep related parts together.
+A spatial index bounds each context lookup. When a lookup reaches its fixed work limit, a conservative reach
+from the remaining candidate regions may leave out extra rows while keeping punctuation pairs whole.
+Passing the ink-part limit truncates the image rather than failing. The cutoff search honors Cancel.
+If no text becomes type, the error reports when a processing limit omitted shapes or image parts.
+Image letters also share the command's 2,048-piece limit with selected outlines;
+that limit can stop within a row, even below 4,096 ink parts. An image skipped at threshold zero does not set
+`truncated`, because it cannot contribute ink. Readable images past that limit are skipped, but missing
+or unreadable image data still stops the command without changes. In the desktop app, image tracing runs in the
+background with Cancel, including with `installed: false`. Results apply only while the document and selection still
+match. Setting an image's text as new type, the trace settings, the grouping rules and the default tolerance are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"type.retype","params":{"threshold":140}}}
 ```
 
 `type.createOutlines` (Type › Create Outlines) and `effect.expandAppearance` (when it outlines type, as Expand
@@ -16267,7 +16528,8 @@ from the documented Illustrator Add, Delete and Change actions.
 `text.spelling.importDictionary {path? | data? | dataBase64?, preview?}` takes exactly
 one source. Each nonblank line must contain one valid custom word. A leading UTF-8
 BOM and CRLF line endings are accepted; words are normalized and deduplicated.
-An invalid line rejects the whole import. `preview: true` returns `{words}` without
+An invalid line rejects the whole import, and the error gives that line's number
+in the text, counting blank lines. `preview: true` returns `{words}` without
 changing the dictionary; otherwise the command merges and saves once and returns
 `{words, added}`. Input is limited to 1,000,000 bytes and 10,000 nonblank lines.
 
@@ -17449,8 +17711,9 @@ cancel) stops the search between files and leaves the document as it was; the fo
 loaded. In the app, Type › Retype and Find Matching Fonts (the Retype panel's button, or `retype.find` run from a
 menu or the command palette) search on a thread of their own: the
 status bar shows "Finding matching fonts…", and a progress window with Cancel (also Esc) opens when the search takes
-longer than 0.4 seconds. Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, after which Retype changes nothing
-and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts the
+longer than 0.4 seconds. Selected images are traced on that thread too, including with `installed: false`.
+Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage or font search
+before its next file, after which Retype changes nothing and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts the
 search found, without reading the installed fonts again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
 again. `retype.find {installed: false}` lists the loaded fonts only. The control channel and scripts run the commands
 at once.
@@ -18241,7 +18504,9 @@ effects keep their colours.
 `object.vectorHalftone` turns the selection into vector dots, lines or shapes sized by its
 tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening` and `minDot` work as in the live effect, and an unknown screening or a `minDot` outside 1 to 20 is refused. An image in the
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
-`warning` that Flatten Transparency gives:
+`warning` that Flatten Transparency gives. Object › Vector Halftone's dialog opens with the values of its last OK that
+applied, Keep Original and the values of rows its choices hid (Shape and Angle under a named style, Color under CMYK)
+included, until the app quits; Cancel and a failed OK keep the earlier values:
 
 ```json
 {"name":"run_command","arguments":{"command":"object.vectorHalftone","params":{"shape":"circle","frequency":25,"angle":45,"mode":"cmyk"}}}
@@ -20433,7 +20698,9 @@ status message. Messages from other commands stay displayed.
 `addon.color.halftone` (Effect › Color Effects › Vector Halftone…, also in Object › Plug-ins › Color Effects) draws its
 object as vector halftone dots sized by the object's tone, the dots `object.vectorHalftone` makes, and keeps them in step
 as the art or the settings change. It goes on through `effect.apply` like any other effect; its dialog has the fields of
-Object › Vector Halftone without Keep Original, and the Appearance panel reopens it.
+Object › Vector Halftone without Keep Original and with Dot Color from Art, and the Appearance panel reopens it. A new
+effect's dialog opens with the values of its last OK that applied, hidden rows' values included, until the app quits;
+editing an applied effect shows that effect's values.
 
 | Parameter | Values (default) | Does |
 |---|---|---|
