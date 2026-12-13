@@ -1,11 +1,16 @@
 //! The Fill/Stroke chips (Control bar, Properties), their swatch and mixer popovers, the Transform
 //! link and the Recolor quick action (M3.51).
 
+use craft::color_ui::ui::{ColorPanelCommand, ColorPanelMode};
+use craft::keymap::CommandRef;
+use craft::ui::contract::{LeastWidth, Role, ShowContainer as _};
+use craft::ui::layout_components::{Row, Stack};
 use egui::{Key, Modifiers, Pos2};
 use serde_json::json;
 use vectorcraft_engine::Session;
 
 use super::panel_harness::{Panel, ROOM};
+use crate::panels::color::PopupView;
 use crate::{VectorcraftApp, chrome, panels};
 
 fn app() -> VectorcraftApp {
@@ -126,6 +131,104 @@ fn a_solid_fills_chip_opens_the_swatches() {
     assert!(panel.shows(RED));
     panel.click("Gradient");
     assert_eq!(fill_hex(&panel.app()), "#336699", "showing the Gradient panel changes no paint");
+}
+
+/// The Fill and Stroke chips above the docked Color panel.
+fn chips_and_color_panel(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    Row::new().show(ui, |ui, _| {
+        panels::paint_chip(app, ui, false);
+        panels::paint_chip(app, ui, true);
+    });
+    Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| panels::color::show(app, ui));
+}
+
+/// [`chips_and_color_panel`] on an RGB fill with recent colors, the Fill chip's Color Mixer open.
+fn mixer_beside_the_color_panel() -> Panel {
+    let mut app = app();
+    app.run("paint.setStroke", json!({"color": "#993366", "keepModel": true})).unwrap();
+    app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+    let mut panel = Panel::new(app, chips_and_color_panel);
+    open_mixer(&mut panel, "Fill");
+    panel
+}
+
+/// Shift-clicks the chip named `chip`, which opens its Color Mixer. The chips come before the Color panel's wells of
+/// the same names.
+fn open_mixer(panel: &mut Panel, chip: &str) {
+    panel.click_role_with(chip, Role::COLOR_WELL, Modifiers::SHIFT);
+    assert!(panel.shows("Panel menu") && panel.shows_role(chip, Role::DIALOG), "the {chip} chip's Color Mixer is open");
+}
+
+/// How many Color panels show their options, and how many show Recent Colors.
+fn options_and_recents(panel: &Panel) -> (usize, usize) {
+    (panel.count_named("Red units"), panel.count_named("Recent Colors"))
+}
+
+/// Picks `item`, a plain, checked or radio row, in the menu of the open Color Mixer.
+fn pick_in_mixer_menu(panel: &mut Panel, item: &str) {
+    panel.click("Panel menu");
+    let role = [Role::MENU_ITEM, Role::MENU_ITEM_CHECK_BOX, Role::MENU_ITEM_RADIO].into_iter().find(|role| panel.shows_role(item, *role));
+    panel.click_role(item, role.unwrap_or_else(|| panic!("the menu has no {item:?}")));
+}
+
+/// Hide Options and Show Recent Colors picked in the Color Mixer's menu change the mixer alone, the menu's title
+/// follows the mixer, and the Stroke chip's mixer shows the same view.
+#[test]
+fn the_color_mixers_view_is_its_own() {
+    let mut panel = mixer_beside_the_color_panel();
+    let one_recent = options_and_recents(&panel).1 / 2;
+    assert_eq!(options_and_recents(&panel), (2, 2 * one_recent));
+    assert!(one_recent > 0, "both show Recent Colors");
+    pick_in_mixer_menu(&mut panel, "Show Recent Colors");
+    assert_eq!(options_and_recents(&panel), (2, one_recent), "one row of the two is left");
+    pick_in_mixer_menu(&mut panel, "Show Recent Colors");
+    pick_in_mixer_menu(&mut panel, "Hide Options");
+    assert_eq!(options_and_recents(&panel), (1, one_recent), "the mixer is compact");
+    {
+        let app = panel.app();
+        assert!(!app.ui.color_panel.hide_options && app.ui.color_panel.recent_colors, "the Color panel keeps its view");
+        assert!(app.ui.color_popup.hide_options && app.ui.color_popup.recent_colors);
+    }
+    panel.key(Key::Escape, Modifiers::NONE);
+    open_mixer(&mut panel, "Stroke");
+    assert_eq!(options_and_recents(&panel).0, 1, "the Stroke chip's mixer is compact too");
+    pick_in_mixer_menu(&mut panel, "Show Options");
+    assert_eq!(options_and_recents(&panel), (2, 2 * one_recent));
+}
+
+/// The Color panel's own menu commands leave the Color Mixer's view alone, and the color mode picked in the mixer is
+/// the mode of both.
+#[test]
+fn the_color_panels_view_leaves_the_mixers_alone() {
+    let mut panel = mixer_beside_the_color_panel();
+    let hide = CommandRef::from(ColorPanelCommand::ToggleOptions);
+    let recent = CommandRef::from(ColorPanelCommand::ShowRecentColors);
+    panel.app().run(&hide.id, hide.params.clone()).unwrap();
+    panel.app().run(&recent.id, recent.params.clone()).unwrap();
+    panel.frame();
+    assert_eq!(options_and_recents(&panel).0, 1, "the Color panel is compact, the mixer is not");
+    {
+        let app = panel.app();
+        assert!(app.ui.color_panel.hide_options && !app.ui.color_panel.recent_colors);
+        assert_eq!(app.ui.color_popup, PopupView::default());
+    }
+    panel.app().run(&hide.id, hide.params).unwrap();
+    pick_in_mixer_menu(&mut panel, "HSB Sliders");
+    assert_eq!(panel.app().ui.color_panel.mode, ColorPanelMode::HsbSliders);
+    assert_eq!(options_and_recents(&panel).0, 0, "neither shows the RGB rows");
+}
+
+/// Hiding the Color Mixer's options keeps the pop-up's width, so its buttons stay under the pointer.
+#[test]
+fn the_color_mixer_keeps_its_width_when_its_options_hide() {
+    let mut panel = mixer_beside_the_color_panel();
+    let frame = |panel: &Panel| panel.rect_role("Fill", Role::DIALOG);
+    let (shown, menu) = (frame(&panel), panel.rect("Panel menu"));
+    pick_in_mixer_menu(&mut panel, "Hide Options");
+    let hidden = frame(&panel);
+    assert!((hidden.width() - shown.width()).abs() < 0.5, "{} then {}", shown.width(), hidden.width());
+    assert!(hidden.height() < shown.height(), "the options are hidden");
+    assert!((panel.rect("Panel menu").min - menu.min).length() < 0.5, "the menu button did not move");
 }
 
 #[test]

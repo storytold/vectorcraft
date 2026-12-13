@@ -71,8 +71,8 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
 use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchRows, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, Props as _, Show as _, ShowCollection as _,
-    ShowContainer as _, Sizing, SpaceAction, Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, Props as _, Show as _,
+    ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
@@ -1200,9 +1200,10 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
 
 /// The body of a Fill/Stroke chip popover: a Swatches / Color Mixer / Gradient toggle above that panel's body.
 /// The mixer is the Color panel, so its menu comes along: the color modes (Grayscale, RGB, HSB,
-/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). The mixer edits the gradient stop selected in the
-/// Gradient view, and a double-click on a stop there opens its color. The Swatches body has a menu for the view of the
-/// pop-up, and the Gradient body shows its options and presets whatever the panel hides ([`popup_view`]).
+/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). The mixer is a dock column wide and keeps its own
+/// Hide Options and Show Recent Colors ([`color::Place`]). It edits the gradient stop selected in the Gradient view,
+/// and a double-click on a stop there opens its color. Swatches keeps its own view, and the Gradient pop-up always
+/// shows its options and presets ([`popup_view`]).
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
     let mut picked = None;
@@ -1218,7 +1219,7 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
         match view {
-            ChipView::Mixer => popup_view::menu_button(ui, || color::menu_rows(app)),
+            ChipView::Mixer => popup_view::menu_button(ui, color::popup_menu_rows),
             ChipView::Swatches => popup_view::menu_button(ui, swatches::popup_menu_rows),
             ChipView::Gradient => {}
         }
@@ -1228,7 +1229,9 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     Divider::horizontal().show(ui);
     match view {
-        ChipView::Mixer => color::show(app, ui),
+        ChipView::Mixer => {
+            Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| color::show_popup(app, ui));
+        }
         ChipView::Gradient => popup_view::show(app, ui, gradient::show),
         ChipView::Swatches => popup_view::show(app, ui, swatches::popover),
     }

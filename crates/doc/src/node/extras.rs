@@ -9,6 +9,9 @@ use craft_geom::Point;
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeExtras {
+    /// Source inks of an expanded mesh piece that lost its swatch link. Export diagnostics
+    /// retain these through geometry changes; documents do not save them.
+    pub mesh_ink_sources: crate::PaintSources,
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
@@ -105,6 +108,14 @@ pub struct NodeExtras {
     /// are applied, one path or compound path per fill and stroke: as the clipping path of a clip group it paints
     /// those pieces as the path paints its fills and strokes ([`Node::clip_paint`]).
     pub clip_pieces: bool,
+    /// As a group made the clipping path of a clip group by Object › Clipping Mask › Make: it clips
+    /// to where all of its visible members overlap, not to their union ([`Node::clip_parts`]).
+    /// Groups without it, such as imported ones, clip to their union.
+    pub clip_intersect: bool,
+    /// Marks a clip group made by Object › Clipping Mask › Make as eligible for Release to take
+    /// apart and put its members back where it was. Groups with settings of their own, or without
+    /// this mark (such as imported ones), stay as plain groups after Release.
+    pub clip_wrapper: bool,
     /// As an image after Perspective Distort or Free Distort, where its pixel rectangle's corners
     /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
@@ -122,6 +133,7 @@ pub struct NodeExtras {
 
 /// No extras: what [`Node::extras`] gives for a node without any.
 pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
+    mesh_ink_sources: None,
     mask: None,
     trace: None,
     wrap: None,
@@ -153,6 +165,8 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     color_mask: None,
     warp_piece: false,
     clip_pieces: false,
+    clip_intersect: false,
+    clip_wrapper: false,
     image_quad: None,
     embedded_profile: false,
     generated: None,

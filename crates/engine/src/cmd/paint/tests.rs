@@ -11,7 +11,7 @@ use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeId, NodeKind};
 
-use super::{live_paint_covered, painted, picked_colors, proxy_paint, same_in_proxy};
+use super::{live_paint_covered, painted, picked_paints, proxy_paint, same_in_proxy};
 use crate::{DocState, Session};
 
 thread_local! {
@@ -59,9 +59,9 @@ fn walked(st: &DocState, item: Option<usize>, points: &[(NodeId, Vec<usize>)]) -
         } else {
             &fills
         };
-        let mut paints = set.iter().flat_map(|n| match picked_colors(n, if stroke || item.is_some() { &[] } else { points }) {
+        let mut paints = set.iter().flat_map(|n| match picked_paints(n, if stroke || item.is_some() { &[] } else { points }) {
             c if c.is_empty() => vec![proxy_paint(n, stroke, item)],
-            c => c.into_iter().map(Paint::solid).collect(),
+            c => c,
         });
         let Some(p0) = paints.next() else { return false };
         paints.any(|p| !same_in_proxy(&p0, &p))
