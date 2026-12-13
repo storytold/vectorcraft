@@ -148,8 +148,8 @@ fn question_key(q: &ProfileQuestion) -> Value {
 fn open_dialog(name: &str, q: &ProfileQuestion) -> ProfileMismatchDialog {
     let (mode, kind) = if q.model_label() == "CMYK" { (ProfileMode::Cmyk, ProfileKind::Cmyk) } else { (ProfileMode::Rgb, ProfileKind::Rgb) };
     let missing = q.issue.id() == "missing";
-    let question =
-        if missing { PromptQuestion::missing(&q.working) } else { PromptQuestion::mismatch(q.profile.as_deref().unwrap_or_default(), &q.working) };
+    let name_on_file = crate::panels::separations::profile_label(q.profile.as_deref().unwrap_or_default());
+    let question = if missing { PromptQuestion::missing(&q.working) } else { PromptQuestion::mismatch(&name_on_file, &q.working) };
     let mut dialog = ProfileMismatchDialog::new(name, mode, question).rememberable(false);
     if let Some((_, action)) = ACTIONS.iter().find(|(id, _)| *id == q.default.id()) {
         dialog = dialog.action(*action);
@@ -358,6 +358,21 @@ fn picked<'a>(choice: &'a Value, model: &str) -> &'a str {
     choice.as_str().or_else(|| choice.get(model).and_then(Value::as_str)).unwrap_or_default()
 }
 
+fn paste_profile_note(mismatch: &Value, model: &str) -> String {
+    use crate::panels::separations::profile_label;
+    let from = profile_label(mismatch["clipboard"].as_str().unwrap_or_default());
+    let to = profile_label(mismatch["document"].as_str().unwrap_or_default());
+    let from_id = mismatch["clipboardProfileId"].as_str();
+    let to_id = mismatch["documentProfileId"].as_str();
+    if from == to && from_id.is_some() && to_id.is_some() && from_id != to_id {
+        let text = tl!("The {model} profiles share the name “{name}” but contain different ICC data.");
+        crate::i18n::fmt(text, &[("model", model), ("name", &from)])
+    } else {
+        let text = tl!("The pasted colors come from a document whose {model} profile is “{from}”; this document's is “{to}”.");
+        crate::i18n::fmt(text, &[("model", model), ("from", &from), ("to", &to)])
+    }
+}
+
 /// The paste question about `mismatches`: a line and a pair of choices for each model, each
 /// starting on its model's policy. Colors whose profile is not available can only keep their numbers.
 fn paste_dialog(ctx: &egui::Context, mismatches: &[Value]) -> HostedParamDialog {
@@ -367,9 +382,7 @@ fn paste_dialog(ctx: &egui::Context, mismatches: &[Value]) -> HostedParamDialog 
     for m in mismatches {
         let id = m["model"].as_str().unwrap_or_default();
         let model = id.to_ascii_uppercase();
-        let (from, to) = (m["clipboard"].as_str().unwrap_or_default(), m["document"].as_str().unwrap_or_default());
-        let text = tl!("The pasted colors come from a document whose {model} profile is “{from}”; this document's is “{to}”.");
-        let note = crate::i18n::fmt(text, &[("model", model.as_str()), ("from", from), ("to", to)]);
+        let note = paste_profile_note(m, &model);
         let blocked: Vec<&str> = PASTE_CHOICES.iter().map(|(value, _)| *value).filter(|value| !allowed(m, value)).collect();
         let kind = ParamKind::radio(options.clone(), Some(picked(&start, id).to_string()));
         params.push(Param::read_only_text(format!("{id}Note"), model.clone(), note));
@@ -444,7 +457,8 @@ fn paste_confirm(app: &mut VectorcraftApp, ask: PasteAsk, choice: Value) -> Resu
 }
 
 /// Do the profiles paste `command` with `params` would bring differ from `asked`, the ones the
-/// question was about? A paste that no longer brings any asks nothing.
+/// question was about? The query includes resolved profile identities so replacing the bytes
+/// under the same name also asks again. A paste that no longer brings any asks nothing.
 pub(crate) fn paste_changed(app: &mut VectorcraftApp, command: &str, params: &Value, asked: &[Value]) -> bool {
     paste_mismatches(app, command, params).is_some_and(|now| !now.is_empty() && now != asked)
 }

@@ -1746,16 +1746,68 @@ Convert to Grayscale before the switch would give); other colors convert as usua
 colors that changed in the art, symbols, graph designs and pattern tiles; it does not count the colors of graphic
 styles and brushes.
 `edit.colorSettings`, `file.documentColorMode`, `color.convert`, `color.gamutCheck`, `color.loadProfile`,
-`color.removeProfile`, `color.installedProfiles`, `view.proofSetup`, `view.proofSetup.save`, `view.proofColors`, `view.overprintPreview`,
-`view.separationsPreview` and `swatch.setSpot` reject a param of the wrong type, such as `"bpc": "no"`, `"on": 1`,
-`"to": 5` or `"colors": "#fff"`, and change nothing. Omitting a param or giving null keeps its default.
-`color.installedProfiles {kind?, rescan?}` returns `{profiles: [{name, kind, path}], folders, warnings}` for
-the folders the host configures for ICC discovery. Set `kind` to `rgb` or `cmyk` to filter the profiles.
-Set `rescan: true` to read the folders again. Document-carried ICC profiles use document identities and appear
-only in selections for the document that carries them.
+`color.removeProfile`, `color.installedProfiles`, `view.proofSetup`, `view.proofSetup.save`, `view.proofColors`,
+`view.overprintPreview`, `view.separationsPreview` and `swatch.setSpot` reject a param of the wrong type, such as
+`"bpc": "no"`, `"on": 1`, `"to": 5` or `"colors": "#fff"`, and change nothing. Omitting an optional parameter that defines
+a default, or giving it null, keeps that default. Required parameters must still be provided.
+The desktop app and vectorcraft-cli also list the RGB and CMYK ICC profiles installed in the operating system (#11164):
+`color.installedProfiles {kind?, rescan?}` returns them as `{profiles: [{name, kind, path}], folders, warnings}`. The
+folders read are `System32\spool\drivers\color` on Windows, the system, computer and user ColorSync `Profiles` folders
+on macOS, and `/usr/share/color/icc`, `/usr/local/share/color/icc`, `~/.local/share/icc` and `~/.color/icc` on Linux,
+with subfolders down to 3 levels, at most 100,000 directory entries, 1,000 profile candidates and at most
+32 MB per file. On Windows, a scan makes at most 2,000 file identity probes and reports when it reaches that limit.
+The scan walks the folders in path order. At the profile candidate limit it stops admitting new files or stems
+but continues within the directory entry budget to recover admitted files through readable aliases.
+The scan stops opening subfolders and later roots when it spends its directory entry budget. It still checks
+profile files already collected within that budget. The warning says whether the scan encountered a skipped entry
+or left directories unread. Reaching the profile candidate limit warns of possible omissions. A successful read
+or parse rejection applies to all aliases of the same `.icc` or `.icm` file. If a path cannot be read, the scan can
+try another alias within the limits. Described profiles count once and undescribed profiles count once per distinct
+file stem. Each name keeps the earliest eligible path seen for the file. VectorCraft skips directory symlinks
+inside scanned folders. It skips missing scan folders without a warning. It also skips dangling
+`.icc` or `.icm` symlinks without a warning when their metadata lookup returns `NotFound`. Other scan errors
+appear in `warnings` with the affected path. If the scan tries to read a profile file and fails, it leaves out that
+file unless a setting has already used its profile. The scan retries the file on its next reading. A profile is named
+by its description, or by its file name without the extension when it has none.
+Input, display, output and color space profiles in RGB or CMYK that convert
+both to and from sRGB are listed; gray, device link, abstract and named color profiles are not, and neither is a
+profile with the name of a built-in profile, of a loaded one or of an installed one listed before it. Edit › Color
+Settings, Assign Profile and Document Setup offer them in the matching RGB or CMYK lists. Proof Setup, Print
+and Save PDF combine the RGB and CMYK profiles (`edit.colorSettings` lists them with `system: true`). A setting names
+one by its name. The file is read in place and not copied. `color.removeProfile` keeps both installed and document-carried profiles. VectorCraft reads
+the folders at most every 5 seconds unless `rescan: true` requests an immediate reading. A lookup by an unlisted
+name refreshes the listing once it is 5 seconds old. If a setting cannot load a listed profile, the next reading
+tries the file again and leaves the profile out if it still cannot read it. A later use of the name starts another
+reading once the listing is 5 seconds old, even if the last reading left the profile out. A missing active
+document assignment or proof device also schedules retries. Changing the assignment or target, closing the document,
+or disabling proofing stops the corresponding retry. For an alias, the scan retries the file path whose parse it cached,
+even if the file's size and modification time are unchanged. After a successful retry or rescan, the active document uses a recovered
+assigned profile on the next color conversion. It keeps the retained working profile for the other color model.
+The normal scan also re-reads an alias whose target changed, even when its size and modification time match the previous scan.
+`rescan: true` re-reads eligible files even when their identity, size and modification time match the previous scan.
+A profile a setting has used stays as it was
+first read until the next start, even when its file changes or is removed. Its entry remains listed while discovery
+is enabled. Assign Profile and Color Settings retry validation if a concurrent scan or another consumer's first
+use invalidates the staged selection. Saved Color Settings that name an installed profile whose file was removed keep the current settings, and the
+desktop app shows a message naming the profile, also when a profile of the other kind has that name. Document-carried
+profiles in Assign Profile, Document Setup and profile-mismatch messages show their description followed by
+“(document profile)” beside the name. Carried bytes stay available while their document, snapshots, clipboard data
+or conversion contexts need them; the registry does not keep them alive on its own. Carried profiles use
+document identities even before a same-name profile is installed, so later installations remain selectable.
+These identities stay out of global profile lists. Built-in and explicitly loaded names retain precedence;
+carried bytes identical to an installed profile reuse its installed name.
+OS profile discovery is disabled in the web build and when the desktop control channel or headless server
+has automation roots, including when agent control is enabled in an already open window.
+The desktop app checks saved agent access before it reads working profiles at startup.
+If the command-line app switches to a headless session with automation roots, discovery stays disabled for that process.
+Previously loaded profiles can still be used from memory for drawing and export after discovery stops.
+In that desktop process, installed profiles stop being listed or loaded and discovery stays disabled even
+if the agent link stops or restarts. Restart VectorCraft with agent control off and without automation roots
+to use installed profiles again. Built-in, explicitly loaded and document-carried profiles remain available;
+the person at the keyboard still opens and saves files as usual.
 View › Proof Setup › Customize… (`ui.proofSetupDialog`, dialog `proofSetup`) sets the custom proof through
 `view.proofSetup`: `target` `"cmyk:<profile>"` or `"rgb:<profile>"` names any CMYK or RGB profile as the device to
-simulate (a profile that is not loaded is an error), `preserveNumbers` sends the colors' numbers in the document's
+simulate (a profile that cannot be resolved is an error), `preserveNumbers` sends the colors' numbers in the document's
 space to the device unchanged instead of converting them with `intent` (each color as it is painted, and a placed
 CMYK image's own inks; an RGB image's pixels go through their numbers in the document's space, and transparency mixes
 the proofed colors on the device's paper), and
@@ -2526,8 +2578,9 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
 - **Color Settings** (`edit.colorSettings`): the RGB and CMYK working spaces, intent, black point
   compensation and color management policies go into `Color Settings.json` when they change, and are the active
   settings again at the next start, after the profiles above are registered (#6335). Saved settings that name a
-  profile that is no longer there, or a damaged file, leave the current settings in place. The next settings
-  change replaces the file. Settings saved without policies take the default, `preserveEmbedded`. `rgbPolicy` (`off`,
+  profile that is no longer there, or a damaged file, leave the current settings in place. The desktop app
+  reports the failure, and the next settings change replaces the file. Settings saved without policies take the
+  default, `preserveEmbedded`. `rgbPolicy` (`off`,
   `preserveEmbedded`, `convert`) and `cmykPolicy` (the same and `preserveNumbers`) decide what `document.open`,
   `file.newFromTemplate` and `file.revert` do with an RGB or CMYK profile the file is tagged with that is not the
   working space: keep it, take it off and keep the color numbers (`off`, `preserveNumbers`), or convert the colors
@@ -2569,14 +2622,17 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   removed or replaced. Mismatches compare the retained profile bytes, so the same name with different bytes can
   require conversion. If the clipboard lacks the source transform, colors keep their numbers, also with `convert`.
   An unavailable destination assignment uses its working space. `clipboard.profileMismatch` lists the differing
-  profiles for color models the copied objects use (with `sourceDocument` and `ids`, the objects a drop brings,
-  and `allArtboards: true` to omit the copied artboard backgrounds). It gives `convertible: false` for a model
-  whose colors cannot convert. `clipboardProfileId` and `documentProfileId` identify the resolved profiles for
-  comparison during the session. `clipboardProfileId` is `null` when the clipboard lacks a source transform.
-  With `askMismatchPaste` on, the desktop app asks first on Paste and on a drag between documents, and offers only
-  Preserve Numbers for a model that cannot convert. A question about both models has a choice for each, each starting
-  on its model's policy. New from Template and File › Revert follow the policies without asking. Pasted, dropped or
-  placed into a document in CMYK
+  profiles for color models the copied objects use (with `sourceDocument` and `ids`, the objects a drop brings;
+  with `allArtboards: true`, without the
+  background colors of copied artboards, which Paste on All Artboards leaves behind), and gives `convertible: false`
+  for a model whose colors can't convert. `clipboardProfileId` and `documentProfileId` identify the resolved
+  profiles for comparison during the session. `clipboardProfileId` is `null` when the clipboard lacks a source
+  transform. With `askMismatchPaste` on, the desktop app asks first on Paste and on a
+  drag between documents, and offers only Preserve Numbers for a model that can't convert. A question about both
+  models has a choice for each, each starting on its model's policy. OK asks again if the clipboard or document
+  profile changes while the profile question is open, including when its ICC bytes change under the same name.
+  The dialog explains when equally named profiles contain different ICC data. Swatch Conflict asks again if its conflicts change. New from Template and File › Revert follow the policies
+  without asking. Pasted, dropped or placed into a document in CMYK
   mode (the paste commands, `edit.dropSelection`, a library graphic through `library.use` and a vector file embedded
   through `file.place`), RGB colors become CMYK through that document's color settings, as Document Color Mode
   converts them: fills, strokes, gradient stops and the swatches, symbols, patterns, styles and brushes they bring, a

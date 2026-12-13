@@ -600,9 +600,8 @@ fn launch_arguments(nightly: bool, arguments: &[std::ffi::OsString]) -> Vec<Stri
 /// Agents in the open window (`vectorcraft_ui_egui::agents`): while the person lets agents use
 /// VectorCraft (“Let AI agents use this window”, or with the `AI-MCP` flag the ArtCraft Launcher's switch), the window serves agents on loopback and publishes the connection in its
 /// settings folder, where `vectorcraft-cli mcp` finds it. A connection file a crashed run left is
-/// removed first. With `--control` (`control_port`, served by `launched`) that channel serves the
-/// whole run and the link stays off. A nightly and a run without preferences have no link.
-fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<&Listening>) -> Option<vectorcraft_ui_egui::agents::Agents> {
+/// removed first. A nightly and a run without preferences have no link.
+fn agents_link(ctx: &egui::Context) -> Option<vectorcraft_ui_egui::agents::Agents> {
     use craft::automation::agents::{AgentSwitch, remove_stale_connection};
     use vectorcraft_ui_egui::agents::{Agents, LAUNCHER_APP_ID, ReloadFn, SaveFn};
     let dir = prefs_dir::prefs_dir()?;
@@ -621,9 +620,12 @@ fn agents_link(ctx: &egui::Context, control_port: Option<u16>, launched: Option<
     // a revoke there stops this window's link too.
     let ((settings, connect_agents), reload) = agent_settings::read_and_follow(&dir);
     let reload: ReloadFn = Box::new(reload);
-    let agents = Agents::new(Some(dir.clone()), version, switch, settings, save).with_connect_agents(connect_agents).with_reload(reload);
-    // The port it listens on (the one the system picked for `--control 0`), none when it couldn't.
-    Some(if control_port.is_some() { agents.launched_with_control(launched.map(|l| l.addr.port())) } else { agents })
+    Some(Agents::new(Some(dir), version, switch, settings, save).with_connect_agents(connect_agents).with_reload(reload))
+}
+
+fn discover_os_profiles_at_start(rooted: bool, explicit_control: bool, agents: Option<&vectorcraft_ui_egui::agents::Agents>) -> bool {
+    let saved_agent_access = !explicit_control && agents.is_some_and(|agents| agents.allowed() && agents.settings().allow_agent_control);
+    !rooted && !saved_agent_access
 }
 
 /// The control channel's port, and the token's notice with the token itself.
@@ -1030,6 +1032,12 @@ fn main() -> std::process::ExitCode {
                 let mut session = Session::new();
                 // Copy offers other apps an EMF where the system clipboard carries one.
                 session.clipboard_metafile = clipboard::CARRIES_METAFILES;
+                let agents = if !nightly && prefs_enabled() { agents_link(&cc.egui_ctx) } else { None };
+                vectorcraft_engine::store::configure_os_color_profiles(discover_os_profiles_at_start(
+                    roots.is_some(),
+                    control_port.is_some(),
+                    agents.as_ref(),
+                ));
                 // The profiles loaded before come back before the preferences name any of them.
                 prefs_dir::attach_profile_store(&mut session);
                 // Then Edit › Color Settings, which may name one of those profiles.
@@ -1247,10 +1255,12 @@ fn main() -> std::process::ExitCode {
                         }
                     }
                 }
-                if !nightly
-                    && prefs_enabled()
-                    && let Some(agents) = agents_link(&cc.egui_ctx, control_port, control_server.as_ref())
-                {
+                if let Some(agents) = agents {
+                    let agents = if control_port.is_some() {
+                        agents.launched_with_control(control_server.as_ref().map(|server| server.addr.port()))
+                    } else {
+                        agents
+                    };
                     app = app.with_agents(agents);
                 }
                 #[cfg(target_os = "macos")]

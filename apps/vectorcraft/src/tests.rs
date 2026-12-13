@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn saved_agent_access_disables_os_profiles_before_restoring_color_settings() {
+    use craft::automation::agents::{AgentSettings, AgentSwitch};
+    use vectorcraft_ui_egui::agents::Agents;
+
+    let agents = |switch, connect, allow_agent_control| {
+        let mut settings = AgentSettings::default();
+        settings.allow_agent_control = allow_agent_control;
+        Agents::new(None, "VectorCraft test".into(), switch, settings, Box::new(|_, _| Ok(()))).with_connect_agents(connect)
+    };
+    let saved = agents(AgentSwitch::fixed(false, false), true, true);
+    assert!(!discover_os_profiles_at_start(false, false, Some(&saved)));
+    let launcher = agents(AgentSwitch::fixed(true, true), false, true);
+    assert!(!discover_os_profiles_at_start(false, false, Some(&launcher)));
+    let disabled = agents(AgentSwitch::fixed(false, false), true, false);
+    assert!(discover_os_profiles_at_start(false, false, Some(&disabled)));
+    assert!(discover_os_profiles_at_start(false, true, Some(&saved)));
+    assert!(!discover_os_profiles_at_start(true, true, Some(&saved)));
+}
+
+#[test]
 fn windows_clipboard_shortcuts_read_text_only_for_an_editor() {
     use egui::{Event, Key, Modifiers};
 
