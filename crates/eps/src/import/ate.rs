@@ -656,9 +656,62 @@ struct Style {
     /// Key 35 at 1 (Standard): Standard Vertical Roman Alignment, half-width characters upright in
     /// a column. Any other value, or no key in the run, its character style or the defaults, is off.
     standard_vertical_roman: bool,
+    /// The dictionary language of the run, as a BCP 47 tag.
+    language: Option<&'static str>,
     /// Keys 49 and 50, Insert Aki Left and Right ([`CharStyle::aki_left`]), in 1/1000 em.
     aki_left: f64,
     aki_right: f64,
+}
+
+/// Dictionary languages in a text document's character features. Earlier EPS text uses a
+/// different numbering for the `XL` operator. Spelling reform variants use the same language
+/// tag when VectorCraft has one dictionary for them.
+fn dictionary_language(code: f64) -> Option<&'static str> {
+    Some(match code {
+        0.0 => "en-US",
+        1.0 => "fi",
+        2.0 => "fr",
+        3.0 => "fr-CA",
+        4.0 | 5.0 | 42.0 => "de",
+        6.0 | 44.0 => "de-CH",
+        7.0 => "it",
+        8.0 => "nb",
+        9.0 => "nn",
+        10.0 => "pt",
+        11.0 => "pt-BR",
+        12.0 => "es",
+        13.0 => "sv",
+        14.0 => "en-GB",
+        15.0 | 43.0 => "nl",
+        16.0 => "da",
+        17.0 => "ca",
+        18.0 => "ru",
+        19.0 => "uk",
+        20.0 => "bg",
+        21.0 => "sr",
+        22.0 => "cs",
+        23.0 => "pl",
+        24.0 => "ro",
+        25.0 => "el",
+        26.0 => "tr",
+        27.0 => "is",
+        28.0 => "hu",
+        29.0 => "zh",
+        30.0 => "ja",
+        39.0 => "ar",
+        41.0 => "fa",
+        49.0 => "hi",
+        50.0 => "mr",
+        51.0 => "bn",
+        52.0 => "pa",
+        53.0 => "gu",
+        54.0 => "or",
+        55.0 => "ta",
+        56.0 => "te",
+        57.0 => "kn",
+        58.0 => "ml",
+        _ => return None,
+    })
 }
 
 /// Insert Aki Left or Right as key `v` of a character style gives it, in 1/1000 em (the unit the
@@ -1226,6 +1279,7 @@ impl Texts {
             },
             tate_chu_yoko: num("35") == Some(3.0),
             standard_vertical_roman: num("35") == Some(1.0),
+            language: num("38").and_then(dictionary_language),
             aki_left: aki(pick("49")),
             aki_right: aki(pick("50")),
         }
@@ -1901,6 +1955,7 @@ fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
         position: s.position,
         tate_chu_yoko: s.tate_chu_yoko,
         standard_vertical_roman: s.standard_vertical_roman,
+        language: s.language.map(str::to_owned),
         // In ems of the type's own size, so the art's scale does not apply.
         aki_left: s.aki_left,
         aki_right: s.aki_right,
@@ -3104,6 +3159,7 @@ mod tests {
                     position: CharPosition::Normal,
                     tate_chu_yoko: false,
                     standard_vertical_roman: false,
+                    language: None,
                     aki_left: 0.0,
                     aki_right: 0.0,
                 },
