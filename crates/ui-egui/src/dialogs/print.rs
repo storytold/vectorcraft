@@ -124,6 +124,8 @@ struct Open {
     art: Option<(ArtKey, egui::TextureHandle)>,
     /// `print.preview` of the settings and document it was run for.
     preview: Option<(Stamp, Arc<Result<Value, String>>)>,
+    /// Last failed preview with a PPD, retried independently of the metadata read.
+    preview_failed: Option<crate::print::PpdInstant>,
     /// The printer row's driver controls, as the dialog was last given them.
     driver: DriverControls,
     /// The printer the Media list was made for, and the paper sizes its driver offers (while its lookup runs, the sizes
@@ -474,6 +476,7 @@ fn start(
         editing,
         art: None,
         preview: None,
+        preview_failed: None,
         driver,
         papers: (printer, papers),
         papers_pending,
@@ -879,12 +882,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         app.status(e);
     }
     let doc = app.session.active().map_or((0, 0), |s| (s.uid, s.revision));
-    let stamp = (d.settings.to_string(), doc);
-    let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp);
-    if changed {
-        let r = app.session.execute("print.preview", &json!({ "settings": d.settings })).map_err(|e| e.to_string());
-        open.preview = Some((stamp, Arc::new(r)));
-    }
+    let changed = load_preview(app, open, &d.settings, doc, crate::print::PpdInstant::now());
     let Some(pv) = open.preview.as_ref().map(|(_, p)| p.clone()) else { return true };
     let pv: &Result<Value, String> = &pv;
     let tiling = serde_json::from_value::<PrintScaling>(d.settings["scaling"].clone()).is_ok_and(PrintScaling::tiles);
@@ -956,6 +954,19 @@ fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>)
     if info["languageLevel"].as_u64().is_some_and(|l| l < 3) {
         fields.set("graphics.postscript", PostScriptLevel::Two.id());
     }
+}
+
+/// Cache successful previews; retry failed PPD previews independently of metadata reads.
+fn load_preview(app: &mut VectorcraftApp, open: &mut Open, settings: &Value, doc: (u64, u64), now: crate::print::PpdInstant) -> bool {
+    let stamp = (settings.to_string(), doc);
+    let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
+    let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp) || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now));
+    if changed {
+        let result = app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string());
+        open.preview_failed = (has_ppd && result.is_err()).then_some(now);
+        open.preview = Some((stamp, Arc::new(result)));
+    }
+    changed
 }
 
 /// Refresh external PPD metadata and normalize fields even when its path is unchanged.
@@ -1833,6 +1844,51 @@ mod ppd_refresh_tests {
     use super::*;
 
     #[test]
+    fn ppd_preview_read_failures_retry_independently_of_metadata() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let path = std::env::temp_dir().join(format!("vc-preview-read-retry-{}.ppd", std::process::id()));
+        let contents = "*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[600 800]\"\n";
+        std::fs::write(&path, contents).unwrap();
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("print.setup", json!({"settings": {"ppd": {"path": path}}})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        assert!(open.ppd.1.as_ref().unwrap().is_ok());
+        let settings = app.session.active().unwrap().doc.print_setup.clone().unwrap();
+        let doc = app.session.active().map(|s| (s.uid, s.revision)).unwrap();
+        let now = crate::print::PpdInstant::now();
+        // The file becomes invalid after the metadata read, before the preview reads it again.
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(open.preview.as_ref().unwrap().1.is_err());
+        assert!(open.ppd_failed.is_none());
+        let failed = open.preview.as_ref().unwrap().1.clone();
+        assert!(!load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(Arc::ptr_eq(&failed, &open.preview.as_ref().unwrap().1));
+        let retry = now + crate::print::PPD_RETRY;
+        assert!(load_preview(&mut app, &mut open, &settings, doc, retry));
+        assert!(open.preview.as_ref().unwrap().1.is_err());
+        assert_eq!(open.preview_failed, Some(retry));
+        std::fs::write(&path, contents).unwrap();
+        let info = ppd_of(&mut app, path.to_str().unwrap());
+        assert_eq!(info, open.ppd.1, "restored metadata is unchanged");
+        assert!(!load_preview(&mut app, &mut open, &settings, doc, retry));
+        assert!(load_preview(&mut app, &mut open, &settings, doc, retry + crate::print::PPD_RETRY));
+        assert!(open.preview.as_ref().unwrap().1.is_ok());
+        assert!(open.preview_failed.is_none());
+        let successful = open.preview.as_ref().unwrap().1.clone();
+        assert!(!load_preview(&mut app, &mut open, &settings, doc, retry + crate::print::PPD_RETRY * 2));
+        assert!(Arc::ptr_eq(&successful, &open.preview.as_ref().unwrap().1));
+        // Settings without a PPD do not repeatedly retry a persistent settings error.
+        let invalid = json!({"copies": 0, "ppd": {"path": ""}});
+        assert!(load_preview(&mut app, &mut open, &invalid, doc, now));
+        assert!(open.preview.as_ref().unwrap().1.is_err());
+        assert!(open.preview_failed.is_none());
+        assert!(!load_preview(&mut app, &mut open, &invalid, doc, retry));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn ppd_unavailable_paths_leave_other_print_settings_usable() {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
@@ -1923,6 +1979,7 @@ mod ppd_refresh_tests {
         // Keep startup and scheduling time out of the cache-reuse assertion.
         let held = failed_at + std::time::Duration::from_secs(86_400);
         app.print_dialog.open.as_mut().unwrap().ppd_failed = Some(held);
+        app.print_dialog.open.as_mut().unwrap().preview_failed = Some(held);
         assert!(Arc::ptr_eq(&failed, &preview(&mut app)));
         assert_eq!(app.print_dialog.open.as_ref().unwrap().ppd_failed, Some(held));
         let expired = failed_at - crate::print::PPD_RETRY;
