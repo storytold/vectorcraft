@@ -385,7 +385,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
         keep: &mut dyn FnMut(Rect) -> Option<Rect>,
     ) -> Option<Rect> {
         if art.clips() {
-            let clip = art.children().and_then(|ch| ch.first());
+            let clip = art.clipping_path();
             // The clipping object's stroke and its effects paint outside the clip; a stroke without
             // effects is already in each contour's bounds.
             fn has_effects(c: &Node) -> bool {
@@ -567,7 +567,7 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 let retained: std::collections::HashSet<*const Node> = n.children().into_iter().flatten().map(Arc::as_ptr).collect();
                 // Reuse the contour-aware clip measure even when no result piece paints.
                 let shown = on_members(symbols, n, n, &[], &MemberLookup::default(), &mut Members::new(), keep);
-                let mask = n.children().and_then(|children| children.first());
+                let mask = n.clipping_path();
                 crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(shown, |acc, c| {
                     // Retained masks keep their contour measure and their painted effects and descendants.
                     // Other retained artwork is still measured as one object.
