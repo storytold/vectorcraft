@@ -26,6 +26,7 @@ fn synthetic_glyphs(specs: &[(usize, usize, f64, char)]) -> Vec<SGlyph> {
             tsume: 0.0,
             sx: 1.0,
             sy: 1.0,
+            spacing_em: face.units_per_em(),
             bshift: 0.0,
             rotation: 0.0,
             ascent: 8.0,

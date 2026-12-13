@@ -1094,6 +1094,72 @@ fn a_key_opened_flyout_leaves_its_search_field_unfocused() {
     assert_eq!(h.app.ui.open_panel, None, "a second F7 closes the flyout");
 }
 
+#[test]
+fn selection_properties_focus_reaches_rotate_in_a_collapsed_dock() {
+    let mut h = Harness::new();
+    let shape = h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 40})).unwrap()["id"].clone();
+    h.app.run("select.set", json!({"ids": [shape.clone()]})).unwrap();
+    h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+    h.frames(1);
+    h.app.run("window.focusSelectionProperties", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("properties"));
+    h.frame(vec![Event::Text("90".into())]);
+    h.frame(vec![Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }]);
+    let bounds = h.app.run("document.node", json!({"id": shape, "summary": true})).unwrap()["bounds"].clone();
+    assert!((bounds["width"].as_f64().unwrap() - 40.0).abs() < 0.01, "{bounds}");
+}
+
+#[test]
+fn selection_properties_focus_does_not_survive_a_hidden_flyout() {
+    for hide in ["close", "tab", "other-flyout", "minimize", "all", "panels"] {
+        let mut h = Harness::new();
+        let shape = h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 40})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [shape]})).unwrap();
+        h.app.run("window.collapseDock", json!({"collapsed": true})).unwrap();
+        h.frames(1);
+        h.app.run("window.focusSelectionProperties", json!({})).unwrap();
+        let hide_panel = |h: &mut Harness| match hide {
+            "close" => {
+                h.app.run("window.panel", json!({"panel": "properties", "toggle": true})).unwrap();
+            }
+            "tab" => {
+                apply(&mut h.app, None, vec![Action::activate("layers".into())]).unwrap();
+            }
+            "other-flyout" => {
+                h.app.run("window.panel.activate", json!({"panel": "layers"})).unwrap();
+            }
+            "minimize" => {
+                h.app.run("window.panel.minimize", json!({"panel": "properties", "minimized": true})).unwrap();
+            }
+            "all" => {
+                request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::Panels);
+                h.frames(1);
+                assert!(!panels_shown(&h.app));
+            }
+            _ => {
+                request_chrome_toggle(&h.ctx, ViewportId::ROOT, ChromeToggle::PanelsKeepTools);
+                h.frames(1);
+                assert!(!panels_shown(&h.app));
+            }
+        };
+        hide_panel(&mut h);
+        if hide == "minimize" {
+            h.app.run("window.panel.minimize", json!({"panel": "properties", "minimized": false})).unwrap();
+        }
+        reveal_panel(&mut h.app, "properties").unwrap();
+        h.frames(3);
+        let rotate_focused = |h: &Harness| h.nodes.iter().any(|(id, node)| Some(*id) == h.focus && node.label() == Some("Rotate"));
+        assert!(!rotate_focused(&h), "reopening after {hide} must not revive focus");
+        hide_panel(&mut h);
+        h.app.run("window.focusSelectionProperties", json!({})).unwrap();
+        h.app.run("document.node", json!({"id": shape, "summary": true})).unwrap();
+        assert!(h.app.run("document.node", json!({"id": "missing"})).is_err());
+        h.frames(3);
+        assert!(rotate_focused(&h), "a fresh request works after {hide}");
+    }
+}
+
 /// A click on the icon of a panel with display sizes opens its flyout with the key focus in the panel's body, not on
 /// the Cycle Display Sizes button at the start of the group's tab strip.
 #[test]
