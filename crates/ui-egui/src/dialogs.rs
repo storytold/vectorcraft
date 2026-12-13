@@ -124,6 +124,7 @@ pub mod recolor;
 pub mod recolor_preset;
 pub mod relink;
 pub mod rename_artboards;
+pub mod repeater_style;
 pub(crate) mod revolve;
 pub(crate) mod revolve_gizmo;
 pub(crate) mod revolve_lights;

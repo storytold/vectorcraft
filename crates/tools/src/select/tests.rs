@@ -3297,6 +3297,22 @@ fn a_double_click_on_a_symbol_instance_edits_its_symbol() {
     assert_eq!(double(&d, Some(l), 450.0, 50.0), vec![Action::Exec("object.exitIsolation".into(), json!({}))]);
 }
 
+#[test]
+fn a_double_click_on_repeated_art_opens_its_style() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Node, NodeKind, RepeatSpec};
+    let mut doc = Document::new(200.0, 200.0);
+    let layer = doc.layers[0].id;
+    let source = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 14.0, 14.0)), Appearance::default_art());
+    let boundary = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 120.0)), Appearance::default_art());
+    let id = doc.alloc_id();
+    let repeat = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+    doc.insert(Some(layer), 0, Node::new(id, NodeKind::Repeat(repeat))).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let actions = SelectionTool::default().pointer(&cx(&doc, &selection, &paint), &ev(PointerKind::DoubleClick, 70.0, 70.0));
+    assert_eq!(actions, [Action::Dialog("repeaterStyle".into(), json!({ "id": id.0 }))]);
+}
+
 /// #4891 for the Selection tool: a press on a selected object's centre point (Attributes › Show
 /// Center) moves the selection, also where no art is painted (an unfilled shape), which the press
 /// would otherwise take for a marquee; anywhere else a press still starts one. With Object

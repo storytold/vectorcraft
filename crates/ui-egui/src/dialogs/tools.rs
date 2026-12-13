@@ -53,6 +53,13 @@ pub fn open_tool_dialog(app: &mut VectorcraftApp, kind: &str, p: Value) {
             let r = super::graph_data::open(app);
             reported(app, r);
         }
+        "repeaterStyle" => {
+            if let Some(node) = p["id"].as_u64().map(vectorcraft_doc::NodeId)
+                && let Err(error) = super::repeater_style::open_on(app, node)
+            {
+                app.status(error);
+            }
+        }
         // A Flare tool click: the Flare Tool Options, with the tool's values; OK draws a flare there.
         "flare" => {
             flare_options::open(app, click_of(&p).map(|c| c.at));

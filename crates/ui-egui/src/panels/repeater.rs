@@ -303,7 +303,7 @@ fn show_scatter_options(ui: &mut Ui, layout: &str, info: &Value, lengths: Length
     }
 }
 
-fn selected_template(app: &VectorcraftApp) -> Option<u64> {
+pub(crate) fn selected_template(app: &VectorcraftApp) -> Option<u64> {
     let state = app.session.active()?;
     let mut groups = state.selection.objects.iter().filter(|id| {
         matches!(state.doc.node(**id).map(|node| &node.kind), Some(vectorcraft_doc::NodeKind::Group { children, .. })
@@ -362,6 +362,48 @@ fn show_recursion_options(ui: &mut Ui, info: &Value, lengths: LengthUnits, edits
     edits.extend(out.events.committed().map(|on| json!({ "recursionOptions": { "sampleColors": on } })));
 }
 
+pub(crate) fn layout_option(ui: &mut Ui, layout: &str, has_template: bool, template: Option<u64>) -> Option<Value> {
+    let layouts = [
+        ("grid", tl!("Grid")),
+        ("alongPath", tl!("Along Path")),
+        ("offsetPath", tl!("Offset Path")),
+        ("zigZag", tl!("ZigZag")),
+        ("waves", tl!("Waves")),
+        ("concentric", tl!("Concentric")),
+        ("spiral", tl!("Spiral")),
+        ("offsetSpiral", tl!("Offset Spiral")),
+        ("polygonalSpiral", tl!("Polygonal Spiral")),
+        ("swirlingLines", tl!("Swirling Lines")),
+        ("sunflower", tl!("Sunflower")),
+        ("random", tl!("Random")),
+        ("dispersed", tl!("Dispersed")),
+        ("halton", tl!("Halton")),
+        ("hammersley", tl!("Hammersley")),
+        ("scattered", tl!("Scattered")),
+        ("shapes", tl!("Shapes")),
+        ("template", tl!("Template")),
+        ("recursion", tl!("Recursion Tiles")),
+    ]
+    .map(|(id, name)| Entry::new(id.to_owned(), name));
+    let mut choice = None;
+    row(ui, tl!("Geometry:"), |ui, name| {
+        let pick = Select::new(name.to_owned(), Bind::given(layout.to_owned()), &layouts).show(ui);
+        if let Some(next) = pick.events.committed() {
+            choice = Some(
+                if next == "template"
+                    && !has_template
+                    && let Some(id) = template
+                {
+                    json!({ "geometry": next, "templateId": id })
+                } else {
+                    json!({ "geometry": next })
+                },
+            );
+        }
+    });
+    choice
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(r) = selected(app) else {
         idle(app, ui);
@@ -378,41 +420,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let template = selected_template(app);
     FieldGroup::new(tl!("Repeater")).id_salt(r["id"].as_u64()).show(ui, |ui, _| {
         let layout = r["geometry"].as_str().unwrap_or("grid");
-        let layouts = [
-            Entry::new("grid".to_owned(), tl!("Grid")),
-            Entry::new("alongPath".to_owned(), tl!("Along Path")),
-            Entry::new("offsetPath".to_owned(), tl!("Offset Path")),
-            Entry::new("zigZag".to_owned(), tl!("ZigZag")),
-            Entry::new("waves".to_owned(), tl!("Waves")),
-            Entry::new("concentric".to_owned(), tl!("Concentric")),
-            Entry::new("spiral".to_owned(), tl!("Spiral")),
-            Entry::new("offsetSpiral".to_owned(), tl!("Offset Spiral")),
-            Entry::new("polygonalSpiral".to_owned(), tl!("Polygonal Spiral")),
-            Entry::new("swirlingLines".to_owned(), tl!("Swirling Lines")),
-            Entry::new("sunflower".to_owned(), tl!("Sunflower")),
-            Entry::new("random".to_owned(), tl!("Random")),
-            Entry::new("dispersed".to_owned(), tl!("Dispersed")),
-            Entry::new("halton".to_owned(), tl!("Halton")),
-            Entry::new("hammersley".to_owned(), tl!("Hammersley")),
-            Entry::new("scattered".to_owned(), tl!("Scattered")),
-            Entry::new("shapes".to_owned(), tl!("Shapes")),
-            Entry::new("template".to_owned(), tl!("Template")),
-            Entry::new("recursion".to_owned(), tl!("Recursion Tiles")),
-        ];
-        row(ui, tl!("Geometry:"), |ui, name| {
-            let pick = Select::new(name.to_owned(), Bind::given(layout.to_owned()), &layouts).show(ui);
-            if let Some(next) = pick.events.committed() {
-                let patch = if next == "template"
-                    && r["templateAreas"] == 0
-                    && let Some(id) = template
-                {
-                    json!({ "geometry": next, "templateId": id })
-                } else {
-                    json!({ "geometry": next })
-                };
-                edits.push(patch);
-            }
-        });
+        edits.extend(layout_option(ui, layout, r["templateAreas"].as_u64().is_some_and(|count| count > 0), template));
         if layout == "grid" {
             let (w, h) = (num("extentW"), num("extentH"));
             Row::new().bracket(Bracket::Unlinked).show(ui, |ui, _| {
@@ -510,7 +518,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Text::new(if copies == 1 { tl!("1 copy").to_owned() } else { format!("{copies} {}", tl!("copies")) }).shade(Shade::Muted).show(ui);
         Divider::horizontal().show(ui);
         Row::new().show(ui, |ui, _| {
-            for (label, id) in [(tl!("Expand"), "object.repeat.expand"), (tl!("Release"), "object.repeat.release")] {
+            for (label, id) in
+                [(tl!("Options…"), "object.repeat.options"), (tl!("Expand"), "object.repeat.expand"), (tl!("Release"), "object.repeat.release")]
+            {
                 if Button::new(label).show(ui).clicked() {
                     run = Some(id);
                 }
@@ -524,8 +534,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some(on) = link {
         super::transform::set_pref(app, "constrainProportions", on);
     }
-    if let Some(id) = run {
-        command(app, id, json!({}));
+    match run {
+        Some("object.repeat.options") => {
+            crate::menus::invoke(app, "object.repeat.options", json!({}));
+        }
+        Some(id) => command(app, id, json!({})),
+        None => {}
     }
 }
 

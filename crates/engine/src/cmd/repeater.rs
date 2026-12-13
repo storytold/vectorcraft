@@ -11,27 +11,30 @@
 
 use std::sync::Arc;
 
-use craft_geom::Affine;
+use craft_geom::{Affine, PathData};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::{
-    BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterGeometry, RepeaterGrid, RepeaterPath, RepeaterRadial, RepeaterScatter,
+    BACKDROP_SIDE, BackdropMode, BackdropSample, BoundaryDistortion, RepeaterGeometry, RepeaterGrid, RepeaterPath, RepeaterRadial, RepeaterScatter,
 };
 use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
 use vectorcraft_doc::repeater_shapes::RepeaterShapes;
 use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Shared};
-use vectorcraft_render::effects::addons::halftone::MAX_SAMPLE_PIXELS;
+use vectorcraft_render::effects::{addons::halftone::MAX_SAMPLE_PIXELS, is_geometry, reshaped_clip_outline};
 
 use super::patterncmds::{is_repeater, roots, selected_repeats};
 use super::{CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, has_doc, has_selection, id_param, number_or, switch_or};
+
+mod sources;
+mod stores;
 
 /// The number options, in the order the panel shows them.
 const NUMBERS: [&str; 11] =
     ["extentW", "extentH", "spaceX", "spaceY", "shiftX", "shiftY", "content", "angle", "scaleMin", "scaleMax", "toneRotation"];
 
 /// The true-or-false options.
-const SWITCHES: [&str; 8] = [
+const SWITCHES: [&str; 9] = [
     "fixedTileCount",
     "verticalFirst",
     "flipRowsHorizontal",
@@ -39,17 +42,18 @@ const SWITCHES: [&str; 8] = [
     "flipColumnsHorizontal",
     "flipColumnsVertical",
     "clipped",
+    "distorted",
     "rotateByTone",
 ];
 
 pub fn specs() -> Vec<CommandSpec> {
-    vec![
+    let mut specs = vec![
         cmd!(
             "object.repeater.make",
             "Repeater",
             ["Object", "Repeat"],
             None,
-            "{ids?: the shapes and the boundary (default: the selection; two or more objects), boundary?: id (the path or compound path the copies fill; default: the one among them with the largest bounds), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool, fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers, minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary, radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, extentW?, extentH?: pt (the cell; default: the shapes' size, at least 1 pt wide and high), spaceX?, spaceY?: pt (the grid gap; default: a quarter of the cell), shiftX?, shiftY?: % (alternate row and column shift; -1000..1000, default 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool, clipped?: bool (true), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg (clamped to -360..360; 45)} make a Repeater that arranges copies of source artwork → {id}",
+            "{ids?: the shapes and the boundary (default: the selection; two or more objects), boundary?: id (the path or compound path the copies fill; default: the one among them with the largest bounds), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool, fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers, minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary, radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, at least 1 pt wide and high), spaceX?, spaceY?: pt (the grid gap; default: a quarter of the cell), shiftX?, shiftY?: % (alternate row and column shift; -1000..1000, default 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool, clipped?: bool (true), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg (clamped to -360..360; 45)} make a Repeater that arranges copies of source artwork → {id}",
             has_selection,
             make
         ),
@@ -58,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Options",
             [],
             None,
-            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, scatterOptions?, randomize?: bool, shapeOptions?, recursionOptions?, templateId? (null clears the template), extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation? (as object.repeater.make)} set the Repeater options as one undo step; layout option objects accept partial updates; no undo step when nothing changes → {changed: count}",
+            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, scatterOptions?, randomize?: bool, shapeOptions?, recursionOptions?, templateId? (null clears the template), sourceSelection?, sourceSeed?, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, distorted?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation? (as object.repeater.make)} set the Repeater options as one undo step; layout option objects accept partial updates; no undo step when nothing changes → {changed: count}",
             has_doc,
             options
         ),
@@ -67,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Info",
             [],
             None,
-            "{} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, scatterOptions, shapeOptions, recursionOptions, templateAreas, extentW, extentH, spaceX, spaceY, shiftX, shiftY, content, angle, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]} for the selected Repeaters",
+            "{ids?: Repeaters (default: the selected ones)} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, scatterOptions, shapeOptions, recursionOptions, templateAreas, sourceSelection, sourceSeed, extentW, extentH, spaceX, spaceY, shiftX, shiftY, content, angle, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, distorted, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]}",
             has_doc,
             info
         ),
@@ -80,7 +84,10 @@ pub fn specs() -> Vec<CommandSpec> {
             has_doc,
             tool
         ),
-    ]
+    ];
+    specs.extend(sources::specs());
+    specs.extend(stores::specs());
+    specs
 }
 
 /// Whether `n` can be a Repeater's boundary: a path that is not a guide, or a compound path.
@@ -110,6 +117,14 @@ fn merge_settings<T: DeserializeOwned>(current: Value, updates: &Value, name: &s
 fn apply_layout_options(p: &Value, grid: &mut RepeaterGrid, cmd: &str) -> Result<()> {
     if let Some(v) = super::given(p, "geometry") {
         grid.geometry = serde_json::from_value(v.clone()).map_err(|err| bad(cmd, format!("geometry: {err}")))?;
+    }
+    if let Some(v) = super::given(p, "sourceSelection") {
+        grid.source_selection =
+            serde_json::from_value(v.clone()).map_err(|_| bad(cmd, "sourceSelection must be together, cycle, random or backdrop"))?;
+    }
+    if let Some(v) = super::given(p, "sourceSeed") {
+        grid.source_seed =
+            v.as_u64().and_then(|seed| u32::try_from(seed).ok()).ok_or_else(|| bad(cmd, "sourceSeed must be a nonnegative 32-bit integer"))?;
     }
     if let Some(v) = super::given(p, "pathOptions") {
         let path: RepeaterPath = merge_settings(json!(grid.path_options), v, "pathOptions", cmd)?;
@@ -209,6 +224,12 @@ fn sample_backdrop(doc: &Document, boundary: &Node) -> Option<BackdropSample> {
     BackdropSample::new(rgb.width, rgb.height, placement, rgb.pixels)
 }
 
+fn boundary_distortion(boundary: &Node) -> Option<Box<BoundaryDistortion>> {
+    let outline = reshaped_clip_outline(boundary)?.map(|(path, rule)| (PathData::from_bezpath(&path), rule));
+    let effects = boundary.appearance.effects.iter().filter(|effect| effect.visible && is_geometry(&effect.id)).cloned().collect();
+    Some(Box::new(BoundaryDistortion { outline, effects }))
+}
+
 /// Whether the boundary may paint differently through a definition it references, even when the
 /// boundary node itself is unchanged. Compare shared art roots by identity.
 fn backdrop_resources_changed(old: &Document, doc: &Document) -> bool {
@@ -281,7 +302,6 @@ fn refreshed_backdrop(doc: &Document, root: &Arc<Node>, old: Option<&Arc<Node>>,
     let mut result = None;
     if let NodeKind::Repeat(spec) = &root.kind
         && let RepeatKind::Repeater(grid) = &spec.kind
-        && grid.needs_backdrop()
         && let Some(boundary) = spec.boundary()
     {
         // A live boundary replacement needs its current painting, even if a transform moved
@@ -292,7 +312,7 @@ fn refreshed_backdrop(doc: &Document, root: &Arc<Node>, old: Option<&Arc<Node>>,
             Some(NodeKind::Repeat(was)) => was.boundary().is_none_or(|node| !Arc::ptr_eq(node, boundary)),
             _ => true,
         };
-        if resources || boundary_changed || grid.backdrop.sample.is_none() {
+        if grid.needs_backdrop() && (resources || boundary_changed || grid.backdrop.sample.is_none()) {
             let sample = sample_backdrop(doc, boundary).map(Arc::new);
             if sample != grid.backdrop.sample {
                 let mut new = (**root).clone();
@@ -300,6 +320,15 @@ fn refreshed_backdrop(doc: &Document, root: &Arc<Node>, old: Option<&Arc<Node>>,
                     grid.backdrop.sample = sample;
                 }
                 result = Some(new);
+            }
+        }
+        if boundary_changed || grid.boundary_distortion.is_none() {
+            let distortion = boundary_distortion(boundary);
+            if distortion != grid.boundary_distortion
+                && let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(grid), .. }) =
+                    &mut result.get_or_insert_with(|| (**root).clone()).kind
+            {
+                grid.boundary_distortion = distortion;
             }
         }
     }
@@ -352,6 +381,7 @@ fn apply(p: &Value, g: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<(
     n.flips.columns_horizontal = flag("flipColumnsHorizontal", n.flips.columns_horizontal)?;
     n.flips.columns_vertical = flag("flipColumnsVertical", n.flips.columns_vertical)?;
     n.clipped = flag("clipped", n.clipped)?;
+    n.distorted = flag("distorted", n.distorted)?;
     n.backdrop.scaling = backdrop_mode(p, "scaling", n.backdrop.scaling, cmd)?;
     n.backdrop.colorizer = backdrop_mode(p, "colorizer", n.backdrop.colorizer, cmd)?;
     n.backdrop.scale_min = num("scaleMin", n.backdrop.scale_min)?.clamp(0.0, 1000.0);
@@ -420,6 +450,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let mut grid = RepeaterGrid::for_source(vectorcraft_doc::live::nodes_bounds(&shapes).unwrap_or(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
     apply(p, &mut grid, doc, C)?;
     let boundary_node = doc.node(boundary).ok_or_else(|| bad(C, "missing boundary"))?;
+    grid.boundary_distortion = boundary_distortion(boundary_node);
     if grid.needs_backdrop() {
         grid.backdrop.sample = sample_backdrop(doc, boundary_node).map(Arc::new);
     }
@@ -487,6 +518,9 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
             if g.needs_backdrop() && g.backdrop.sample.is_none() {
                 g.backdrop.sample = spec.boundary().and_then(|n| sample_backdrop(doc, n)).map(Arc::new);
             }
+            if g.boundary_distortion.is_none() {
+                g.boundary_distortion = spec.boundary().and_then(|n| boundary_distortion(n));
+            }
             let mut proposed = spec.clone();
             proposed.kind = RepeatKind::Repeater(Box::new(g.clone()));
             validate_template_sources(&proposed, &g, doc, C)?;
@@ -523,6 +557,8 @@ pub(crate) fn grid_json(g: &RepeaterGrid) -> Value {
         "shapeOptions": g.shape_options,
         "recursionOptions": g.recursion_options,
         "templateAreas": g.template.as_deref().map_or(0, |template| template.areas().len()),
+        "sourceSelection": g.source_selection,
+        "sourceSeed": g.source_seed,
         "extentW": g.extent_w,
         "extentH": g.extent_h,
         "spaceX": g.space_x,
@@ -538,6 +574,7 @@ pub(crate) fn grid_json(g: &RepeaterGrid) -> Value {
         "flipColumnsHorizontal": g.flips.columns_horizontal,
         "flipColumnsVertical": g.flips.columns_vertical,
         "clipped": g.clipped,
+        "distorted": g.distorted,
         "scaling": g.backdrop.scaling,
         "scaleMin": g.backdrop.scale_min,
         "scaleMax": g.backdrop.scale_max,
@@ -547,10 +584,11 @@ pub(crate) fn grid_json(g: &RepeaterGrid) -> Value {
     })
 }
 
-fn info(s: &mut Session, _: &Value) -> Result<Value> {
+fn info(s: &mut Session, params: &Value) -> Result<Value> {
+    let selected = repeaters(s, params, "object.repeater.info")?;
     let st = s.doc()?;
     let mut out = vec![];
-    for r in selected_repeats(s) {
+    for r in selected {
         let Some(n) = st.doc.node(r) else { continue };
         let NodeKind::Repeat(spec) = &n.kind else { continue };
         let RepeatKind::Repeater(g) = &spec.kind else { continue };

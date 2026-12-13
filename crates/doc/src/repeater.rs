@@ -121,6 +121,16 @@ pub struct RepeaterGrid {
     /// The orientation already applied to the source by transforms of the whole Repeater.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub guide_art_angle: f64,
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub source_selection: crate::repeater_sources::SourceSelection,
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub source_seed: u32,
+    /// Apply the boundary's object-level geometry effects to its copies as a group.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub distorted: bool,
+    /// Evaluated by the effects layer and saved for layout and export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_distortion: Option<Box<BoundaryDistortion>>,
     /// The width of a cell.
     pub extent_w: f64,
     /// The height of a cell.
@@ -178,6 +188,10 @@ impl RepeaterGrid {
             recursion_options: Box::default(),
             template: None,
             guide_art_angle: 0.0,
+            source_selection: crate::repeater_sources::SourceSelection::Together,
+            source_seed: 0,
+            distorted: false,
+            boundary_distortion: None,
             extent_w: w,
             extent_h: h,
             space_x: w / 4.0,
@@ -223,7 +237,9 @@ impl RepeaterGrid {
 
     /// A Recursion layout needs the boundary sample even without a colorizer or size adjustment.
     pub fn needs_backdrop(&self) -> bool {
-        self.geometry == RepeaterGeometry::Recursion || self.backdrop.reads_art()
+        self.geometry == RepeaterGeometry::Recursion
+            || self.backdrop.reads_art()
+            || self.source_selection == crate::repeater_sources::SourceSelection::Backdrop
     }
 
     /// The normalized luminance of a stored sample, when available.
@@ -265,6 +281,9 @@ impl RepeaterGrid {
     /// give the copies the transformed Repeater's copies would have had transformed; a skew is
     /// followed only along the grid's axes.
     pub fn transform(&mut self, a: Affine) {
+        if let Some((outline, _)) = self.boundary_distortion.as_deref_mut().and_then(|distortion| distortion.outline.as_mut()) {
+            outline.transform(a);
+        }
         let (sin, cos) = self.angle.to_radians().sin_cos();
         let linear = |v: Vec2| a * Point::new(v.x, v.y) - a * Point::ZERO;
         let across = linear(Vec2::new(cos, sin));
@@ -322,6 +341,13 @@ impl RepeaterGrid {
             self.backdrop.sample = None;
         }
     }
+}
+
+/// A boundary's outline after its live shape effects, and the effects of the containing object.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BoundaryDistortion {
+    pub outline: Option<(craft_geom::PathData, FillRule)>,
+    pub effects: Vec<crate::Effect>,
 }
 
 /// A cell of the layout: its column and row, counted from the cell at the boundary's center, and
@@ -564,14 +590,14 @@ fn charge_sort(len: usize, work_left: &mut usize) -> Option<()> {
 /// from its center on each side, in paint order.
 #[cfg(test)]
 fn cells(grid: &RepeaterGrid, half: Vec2, mut keep: impl FnMut(&Cell) -> bool) -> Vec<Cell> {
-    cells_indexed(grid, half, None, |c, _| Some(keep(c))).unwrap_or_default()
+    cells_indexed(grid, half, None, |c, _| Some(keep(c))).unwrap_or_default().into_iter().map(|(cell, _)| cell).collect()
 }
 fn cells_indexed(
     grid: &RepeaterGrid,
     half: Vec2,
     index: Option<&BoundaryIndex>,
     mut keep: impl FnMut(&Cell, &mut usize) -> Option<bool>,
-) -> Option<Vec<Cell>> {
+) -> Option<Vec<(Cell, u64)>> {
     let step = grid.step();
     // With a fixed count the steps fit a whole number of cells across the bounds, and the first
     // center sits half a fitted step inside the edge. Each row and column keeps that count, and
@@ -644,6 +670,13 @@ fn cells_indexed(
 
     let reverse_outer = grid.reverse_rows && !grid.vertical_first;
     let reverse_inner = grid.reverse_rows && grid.vertical_first;
+    // Index into the complete grid before boundary pruning. The indices of interior
+    // cells remain the same when clipping adds or removes edge cells.
+    let ordinal = |a: i64, b: i64| {
+        let row = if reverse_outer { outer.1 - a } else { a - outer.0 };
+        let column = if reverse_inner { inner.1 - b } else { b - inner.0 };
+        (row * (inner.1 - inner.0 + 1) + column) as u64
+    };
     if reverse_outer {
         ranges.reverse();
     }
@@ -716,7 +749,7 @@ fn cells_indexed(
                 }
                 let c = Cell { column: i, row: j, at: Point::new(x, y) };
                 if keep(&c, &mut work_left)? {
-                    out.push(c);
+                    out.push((c, ordinal(a, b)));
                 }
             }
         }
@@ -839,6 +872,7 @@ pub fn checked_repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: 
 pub(crate) struct RepeatInstance {
     pub transform: Affine,
     pub color: Option<[u8; 3]>,
+    pub ordinal: u64,
     /// A named Template area draws this source only; other layouts use the source policy.
     pub source: Option<usize>,
 }
@@ -864,7 +898,7 @@ fn recursion_instances(grid: &RepeaterGrid, source: Rect, region: Rect, frame: A
     let source_to_doc = grid.source_frame().inverse();
     let doc_to_boundary = frame.inverse();
     let to_origin = Affine::translate(-(source_to_doc * source.center()).to_vec2());
-    for tile in tiles {
+    for (ordinal, tile) in tiles.into_iter().enumerate() {
         remaining = remaining.checked_sub(1)?;
         let at = from_layout.transform_rect_bbox(tile.bounds).center();
         if !grid.clipped && !index.inside_limited(index.rule, at, &mut remaining)? {
@@ -890,7 +924,7 @@ fn recursion_instances(grid: &RepeaterGrid, source: Rect, region: Rect, frame: A
                 continue;
             }
         }
-        result.push(RepeatInstance { transform, color, source: None });
+        result.push(RepeatInstance { transform, color, ordinal: ordinal as u64, source: None });
     }
     Some(result)
 }
@@ -942,7 +976,7 @@ fn template_instances(
                 continue;
             }
         }
-        result.push(RepeatInstance { transform, color, source: Some(placement.source) });
+        result.push(RepeatInstance { transform, color, ordinal: 0, source: Some(placement.source) });
     }
     Some(result)
 }
@@ -993,10 +1027,15 @@ fn guide_instances(
         if !around_boundary && !on_boundary(at, work)? && !overlaps() {
             return Some(None);
         }
-        Some(Some(RepeatInstance { transform, color, source: None }))
+        Some(Some(RepeatInstance { transform, color, ordinal: 0, source: None }))
     };
+    let mut next_ordinal = 0;
     let mut visit = |place, work: &mut usize| {
-        result.extend(instance(place, work)?);
+        if let Some(mut candidate) = instance(place, work)? {
+            candidate.ordinal = next_ordinal;
+            result.push(candidate);
+        }
+        next_ordinal += 1;
         Some(result.len() < MAX_REPEATER_CELLS)
     };
     if grid.geometry.is_scatter() {
@@ -1111,7 +1150,7 @@ pub(crate) fn checked_repeater_instances_with_sources(
     let unrotate = rotate.inverse();
     cells_indexed(grid, half, Some(&index), keep)?
         .into_iter()
-        .map(|c| {
+        .map(|(c, ordinal)| {
             let f = &grid.flips;
             let mut flip_x = false;
             let mut flip_y = false;
@@ -1128,7 +1167,7 @@ pub(crate) fn checked_repeater_instances_with_sources(
             let (scale, turn, color) = backdrop_at(grid, center);
             let transform =
                 Affine::translate(center.to_vec2()) * rotate * Affine::rotate(turn) * flip * Affine::scale(s * scale) * to_origin * unrotate;
-            transform.is_finite().then_some(RepeatInstance { transform, color, source: None })
+            transform.is_finite().then_some(RepeatInstance { transform, color, ordinal, source: None })
         })
         .collect()
 }

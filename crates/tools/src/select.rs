@@ -2153,6 +2153,12 @@ impl SelectionTool {
             if cx.doc.node(top).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. })) {
                 return if cx.doc.symbol_edit.is_some() { vec![] } else { vec![Action::Exec("symbol.edit".into(), json!({ "id": top.0 }))] };
             }
+            if cx.doc.node(top).is_some_and(
+                |n| matches!(&n.kind, vectorcraft_doc::NodeKind::Repeat(spec) if matches!(spec.kind, vectorcraft_doc::RepeatKind::Repeater(_))),
+            ) && m == Mods::default()
+            {
+                return vec![Action::Dialog("repeaterStyle".into(), json!({ "id": top.0 }))];
+            }
             // A repeat: its source art is edited in isolation mode, where the repeat follows each
             // edit (#5054), as the reference app's Repeat does.
             if cx.double_click_isolate
