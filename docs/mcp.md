@@ -18372,6 +18372,14 @@ at any zoom. The Smooth tool's `fidelity` (0.05 to 100 px, 2.5 by default) and `
 are also the ones an Alt smoothing drag with the Pencil, Paintbrush or Blob Brush uses. The Blob Brush's `fidelity` is
 in points.
 
+Where the pointer wobbles right after the press or at the end of a freehand stroke, the Pencil and the Paintbrush send
+that end as one straight stretch, so the line keeps pointing where the stroke was heading and still starts and ends
+where the pointer did, or on the end of the path it continues, connects to or closes. The stretch is five times the
+tool's `fidelity` and from 8 to 16 px on screen (at most a quarter of a small stroke's size), and up to three times as
+long where the stroke is nearly straight before it. An end wobbles when a step within 8 to 16 px of it turns more than
+60° from the way the stretch goes, so a corner that close to an end goes too. These are VectorCraft's own values.
+`path.freehand` itself fits the points it is given.
+
 `tool.options {tool}` opens what double-clicking the tool's button opens (its params doc lists every tool), in the
 desktop app. A missing or null `tool` is an error, and so is a `tool` that is not a string. The Flare tool's are its Flare Tool Options (dialog `flareOptions`): `diameter` and `pathLength` (pt),
 `opacity`, `brightness`, `growth`, `fuzziness`, `longest`, `rayFuzziness` and `largest` (%), `rays`, `rings`,

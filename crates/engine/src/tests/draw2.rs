@@ -226,6 +226,82 @@ fn pencil_fits_freehand_stroke_as_one_undo_step() {
     assert!(!n.appearance.stroke_paint().is_none());
 }
 
+/// The directions the only path's curve leaves its first anchor and arrives at its last along, in
+/// degrees, and its number of anchors.
+fn end_directions(s: &Session) -> (f64, f64, usize) {
+    let p = &paths(s)[0].1;
+    let sp = &p.subpaths[0];
+    let angle = |from: Point, to: Point| (to - from).atan2().to_degrees();
+    let (a, b) = (sp.segment(0), sp.segment(sp.segment_count() - 1));
+    let start = angle(a.p0, if a.p1 == a.p0 { a.p3 } else { a.p1 });
+    let end = angle(if b.p2 == b.p3 { b.p0 } else { b.p2 }, b.p3);
+    (start, end, p.anchor_count())
+}
+
+/// A pointer that stops and wobbles 2 px round the stop, at the end of a stroke or right after the
+/// press, leaves the line pointing the way it was drawn: on every frame, fitted or not, with the
+/// Pencil and the Paintbrush. The line ends at the pointer and takes no anchor for the wobble.
+#[test]
+fn a_wobble_at_either_end_of_a_freehand_stroke_does_not_turn_it() {
+    let line: Vec<(f64, f64)> = (0..=30).map(|i| (100.0 + 3.0 * f64::from(i), 200.0)).collect();
+    let wobble = [(192.0, 200.0), (190.0, 202.0), (188.0, 200.0), (190.0, 198.0), (191.0, 201.0), (189.0, 199.0), (190.0, 202.0)];
+    let v = view();
+    for (tool, live_fit) in [("pencil", true), ("pencil", false), ("paintbrush", true)] {
+        let mut s = session();
+        if !live_fit {
+            s.set_tool_option_cmd(&json!({"tool": tool, "values": {"liveFit": false}})).unwrap();
+        }
+        s.select_tool(tool, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, line[0].0, line[0].1), v).unwrap();
+        for &(x, y) in line[1..].iter().chain(&wobble) {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, y), v).unwrap();
+            let (start, end, _) = end_directions(&s);
+            assert!(start.abs() < 1e-6 && end.abs() < 8.0, "{tool} at ({x}, {y}): the line ends along {end}°");
+            let sp = paths(&s)[0].1.subpaths[0].clone();
+            assert!(sp.anchors.last().unwrap().p.distance(Point::new(x, y)) < 1e-6, "{tool}: it ends at the pointer");
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 190.0, 202.0), v).unwrap();
+        let (_, end, anchors) = end_directions(&s);
+        assert!(end.abs() < 8.0 && anchors == 2, "{tool} kept: {end}°, {anchors} anchors");
+
+        // The same stroke drawn from its wobbling end, once the pointer has left the wobble.
+        let mut s = session();
+        if !live_fit {
+            s.set_tool_option_cmd(&json!({"tool": tool, "values": {"liveFit": false}})).unwrap();
+        }
+        s.select_tool(tool, v).unwrap();
+        let back: Vec<(f64, f64)> = line.iter().chain(&wobble).rev().copied().collect();
+        s.pointer(&PointerEvent::new(PointerKind::Down, back[0].0, back[0].1), v).unwrap();
+        for &(x, y) in &back[1..] {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, y), v).unwrap();
+            let (start, ..) = end_directions(&s);
+            assert!(x > 155.0 || 180.0 - start.abs() < 8.0, "{tool} at ({x}, {y}): the line starts along {start}°");
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 100.0, 200.0), v).unwrap();
+        let (start, _, anchors) = end_directions(&s);
+        assert!(180.0 - start.abs() < 8.0 && anchors == 2, "{tool} from the wobble: {start}°, {anchors} anchors");
+    }
+}
+
+/// A sharp turn drawn on purpose, 120° here, keeps its corner where it was drawn, and a wobble at the
+/// end of the line after it neither rounds nor moves it.
+#[test]
+fn a_wobble_after_a_sharp_turn_keeps_the_corner() {
+    let (sin, cos) = 120f64.to_radians().sin_cos();
+    let mut pts: Vec<(f64, f64)> = (0..=20).map(|i| (100.0 + 5.0 * f64::from(i), 100.0)).collect();
+    pts.extend((1..=15).map(|i| 2.0 * f64::from(i)).map(|d| (200.0 + d * cos, 100.0 + d * sin)));
+    let end = pts[pts.len() - 1];
+    pts.extend([(end.0 + 2.0, end.1 - 1.0), (end.0 - 1.0, end.1 - 2.0), (end.0, end.1)]);
+    let mut s = session();
+    drag(&mut s, "pencil", &pts, Mods::default());
+    let sp = paths(&s)[0].1.subpaths[0].clone();
+    assert_eq!(sp.anchors.len(), 3, "{sp:?}");
+    let corner = sp.anchors[1];
+    assert!(corner.p.distance(Point::new(200.0, 100.0)) < 1e-6, "{corner:?}");
+    let (_, last, _) = end_directions(&s);
+    assert!((last - 120.0).abs() < 8.0, "the line after the corner ends along {last}°");
+}
+
 #[test]
 fn pencil_alt_closes_path() {
     let mut s = session();
