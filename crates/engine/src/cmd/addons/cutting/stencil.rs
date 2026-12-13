@@ -119,6 +119,7 @@ fn bridges(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, original) = s.edit("Stencil Bridges", |d, sel| {
         let mut made = shape_node(d, path, None);
         style.apply(&mut made);
+        crate::cmd::object::mark_replacement(d, &roots, &mut made);
         let mut taken = vec![];
         let id = d.wrap(&roots, |nodes| {
             taken = nodes;

@@ -553,18 +553,12 @@ impl From<NodeWire> for Node {
             // apart by Release.
             clip_intersect: w.clip_intersect && matches!(w.kind, NodeKind::Group { clip: false, .. }),
             clip_wrapper: w.clip_wrapper && matches!(w.kind, NodeKind::Group { clip: true, .. }),
-            // Non-path clipping marks are restored by the containing mask on read.
+            // Not in files: a clip group without a marked member clips by its first one.
             clipping: false,
             image_quad,
             embedded_profile: w.embedded_profile && matches!(w.kind, NodeKind::Image(_)),
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
         };
-        if let NodeKind::Group { clip: true, children } | NodeKind::Layer { clip: true, children, .. } = &mut w.kind
-            && let Some(mask) = children.first_mut()
-            && !matches!(mask.kind, NodeKind::Path { .. } | NodeKind::RulerGuide { .. })
-        {
-            std::sync::Arc::make_mut(mask).set_clipping_path(true);
-        }
         Node {
             id: w.id,
             name: w.name,

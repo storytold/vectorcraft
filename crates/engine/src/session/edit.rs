@@ -143,6 +143,7 @@ impl Session {
         let before = st.doc.clone();
         let before_sel = st.selection.clone();
         let doc = Arc::make_mut(&mut st.doc);
+        doc.clipping_replacements.clear();
         // The Global Edit members the edit reached besides the selection.
         let mut spread = vec![];
         let mut dim_changed = false;
@@ -153,7 +154,9 @@ impl Session {
                 let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
                 spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects]);
             }
-            cmd::refresh_positional_masks(&before, doc);
+            // A clip keeps its clipping path wherever the edit put it, and lets go of the clip when
+            // the edit took the clipping path out.
+            cmd::refresh_clips(&before, doc)?;
             // Pixel-aligned objects the edit changed go back on the pixel grid.
             cmd::refresh_pixel_aligned(&before, doc);
             // Color masks of images whose own pixels the edit replaced are made for the new ones.

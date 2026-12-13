@@ -756,11 +756,28 @@ fn match_stacking_leaves_a_clipping_path_in_place() {
     let art = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
     let mask = rect(&mut s, 10.0, 10.0, 10.0, 10.0);
     select(&mut s, &[art, mask]);
-    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let container = s.doc().unwrap().doc.node(group).unwrap();
+    assert_eq!(container.children().unwrap().first().unwrap().id, art);
+    assert_eq!(container.children().unwrap().last().unwrap().id, mask);
+    assert_eq!(container.clipping_path().unwrap().id, mask);
+    assert!(s.doc().unwrap().doc.node(mask).unwrap().is_clipping_path());
     let x = rect(&mut s, 200.0, 0.0, 10.0, 10.0);
     select(&mut s, &[mask, x]);
     s.execute("select.key", &json!({"id": x.0})).unwrap();
     refuses(&mut s, "addon.arrange.match", &[json!({"stacking": true})]);
+    select(&mut s, &[art, x]);
+    s.execute("select.key", &json!({"id": x.0})).unwrap();
+    let n = steps(&s);
+    let r = s.execute("addon.arrange.match", &json!({"stacking": true})).unwrap();
+    assert_eq!(r["count"], json!(1));
+    assert_eq!(steps(&s), n + 1);
+    let d = &s.doc().unwrap().doc;
+    assert_eq!(d.parent_of(art), d.parent_of(x));
+    let siblings = d.node(d.parent_of(x).unwrap()).unwrap().children().unwrap();
+    let source_index = siblings.iter().position(|c| c.id == x).unwrap();
+    assert_eq!(siblings[source_index + 1].id, art);
+    assert_eq!(d.node(group).unwrap().clipping_path().unwrap().id, mask);
 }
 
 #[test]

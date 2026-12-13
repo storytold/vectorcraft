@@ -786,8 +786,8 @@ fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
                 }
             }
             let (par, idx, _) = d.position(tid).ok_or(EngineError::NoNode(tid))?;
-            d.remove(tid)?;
             if children.is_empty() {
+                d.remove(tid)?;
                 continue;
             }
             // The group takes the object's name, transparency, opacity mask and effects, which
@@ -797,6 +797,8 @@ fn create_outlines(s: &mut Session, _: &Value) -> Result<Value> {
             let gid = d.alloc_id();
             let mut g = super::flatten::carry(&n, Node::group(gid, children));
             g.extras_mut().type_outlines = true;
+            super::object::mark_replacement(d, &[tid], &mut g);
+            d.remove(tid)?;
             d.insert(par, idx, g)?;
             out.push(gid);
             if roots.contains(&tid) {

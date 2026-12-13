@@ -1,7 +1,7 @@
 use super::common::{
-    PenRecord, SIZE_VARIATIONS, SIZES, Sample, center_strokes, dist_to_polyline, fill_targets, has_fill, has_painted_ancestor_stroke,
-    has_painted_stroke, ids_json, path_mut, path_of, points_param, poly_bounds, pressure_region, ranged, replace_cut_pieces, samples_param,
-    sibling_with, size_profile, target_paths, usize_opt,
+    PenRecord, SIZE_VARIATIONS, SIZES, Sample, center_strokes, clipping_targets, dist_to_polyline, fill_targets, has_fill,
+    has_painted_ancestor_stroke, has_painted_stroke, ids_json, path_mut, path_of, points_param, poly_bounds, pressure_region, ranged,
+    replace_with_pieces, samples_param, set_geometry, sibling_with, size_profile, target_paths, usize_opt,
 };
 use super::freehand::fit_freehand;
 use super::{
@@ -877,10 +877,18 @@ fn apply_plan(s: &mut Session, label: &str, plan: Vec<(NodeId, Vec<PathData>)>) 
                 node.appearance = appearance.into();
             }
         }
+        let clipping = clipping_targets(d, plan.iter().map(|(id, _)| *id));
         let mut all = vec![];
         let mut cut = Beside::replacing(d, &plan.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         for (id, pieces) in plan {
-            all.extend(replace_cut_pieces(d, &mut cut, id, pieces)?);
+            if clipping.contains(&id) {
+                // Keep every clipping contour in the clipping path, in its slot. An empty mask must
+                // also stay there so the clipped artwork cannot become the new mask.
+                set_geometry(d, id, PathData::new(pieces.into_iter().flat_map(|p| p.subpaths).collect()))?;
+                all.push(id);
+            } else {
+                all.extend(replace_with_pieces(d, &mut cut, id, pieces)?);
+            }
         }
         cut.finish(d)?;
         sel.set(all.iter().copied());

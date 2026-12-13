@@ -141,11 +141,20 @@ fn affinity3_all_artboards_survive_native_save_and_export() {
         let bytes = std::fs::read(dir.join(name)).unwrap();
         let loaded = vectorcraft_engine::cmd::fileio::load(name, &bytes).unwrap();
         assert!(!loaded.preview_only, "{name}: preview-only import: {:?}", loaded.warnings);
-        let doc = &loaded.doc;
+        let mut doc = loaded.doc;
+        vectorcraft_format::put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
+        let doc = &doc;
         assert!(!doc.artboards.is_empty(), "{name}: no artboards");
         let native = vectorcraft_format::save(doc, false);
         let reloaded = vectorcraft_format::load(&native).unwrap();
         assert_eq!(serde_json::to_value(&reloaded).unwrap(), serde_json::to_value(doc).unwrap(), "{name}: native save/reload lost document data");
+        let saved_again = vectorcraft_format::save(&reloaded, false);
+        let reloaded_again = vectorcraft_format::load(&saved_again).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reloaded_again).unwrap(),
+            serde_json::to_value(&reloaded).unwrap(),
+            "{name}: a second native save/reload changed document data"
+        );
         if doc.artboards.len() > 1 {
             let params = serde_json::json!({"range": "all", "useArtboards": true, "preserveEditing": false});
             let svg = vectorcraft_engine::cmd::fileio::encode_all(doc, "svg", &params).unwrap();

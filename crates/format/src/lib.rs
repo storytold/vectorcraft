@@ -743,8 +743,9 @@ fn load_unpacked_read(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: 
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();
-    // Keep file clipping order while normalizing symbol overrides and stored brush art.
-    put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::First);
+    // A clip's clipping path, first in the file, goes on top of its art, marked (after the ruler
+    // guides become nodes: it goes under them).
+    put_clipping_paths(&mut doc, vectorcraft_doc::ClippingPathAt::Top);
     check_node_budget(max_nodes)?;
     // Untrusted: the type's sizes, leading, baseline shifts and scales, its indents and paragraph
     // spacing, and its tab stops, each within its range (after the depth limit: the walk recurses).
