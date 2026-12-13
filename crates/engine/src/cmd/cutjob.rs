@@ -21,9 +21,10 @@ use vectorcraft_cut::{
 };
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LineCap, Node, NodeId, NodeKind, StrokeAlign};
 
+use super::edit::selected_roots;
 use super::panelcmds::artboard_at;
 use super::{
-    CommandSpec, Result, Session, always, bad, checked_ids_or_selection, cmd, finite_numbers, has_doc, index_opt, number_or, switch_or, text_param,
+    CommandSpec, Result, Session, always, bad, checked_ids_param, cmd, finite_numbers, given, has_doc, index_opt, number_or, switch_or, text_param,
 };
 
 /// The name of the top-level layer `cut.marks` makes for the registration marks.
@@ -672,7 +673,9 @@ fn planned(s: &Session, p: &Value, cmd: &str) -> Result<(Plan, f64)> {
     if !SPEED.contains(&speed) {
         return Err(bad(cmd, "`speed` must be from 1 to 10000 mm per second"));
     }
-    let mut ids = checked_ids_or_selection(s, p, cmd)?;
+    // Explicit ids can name a drawable child of a live object the collector cannot descend into.
+    // The collector deduplicates paths reached through a container as well as directly.
+    let mut ids = if given(p, "ids").is_some() { checked_ids_param(s, p, "ids", cmd)? } else { selected_roots(s)? };
     let doc = &s.doc()?.doc;
     // The registration marks are printed, never cut: nothing on the marks layer is. Another layer
     // with the same name is ordinary art.
