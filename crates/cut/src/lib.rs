@@ -465,8 +465,17 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
         None => layout.place(&design.paths)?,
         Some(page) => on_page(&design.paths, page)?,
     };
+    let start = match (options.language, options.print_and_cut, limits.media_length_mm) {
+        (Language::Hpgl, None, Some(length)) => (0.0, length),
+        // HP-GL measures up from the cut's bottom when no media length is set. Overcut can
+        // change that bottom when an open path reverses, so only use it when it is fixed.
+        (Language::Hpgl, None, None) if options.overcut_mm == 0.0 => {
+            (0.0, craft_plotter::find_bbox(&placed.paths).map_or(0.0, |(_, _, bottom, _)| bottom))
+        }
+        _ => (0.0, 0.0),
+    };
     let mut warnings = design.warnings;
-    let (paths, partly) = order(placed.paths);
+    let (paths, partly) = order(placed.paths, start);
     warnings.extend(partly.map(str::to_string));
     let path_count = paths.len();
     check_toolpath_points(&paths, options)?;

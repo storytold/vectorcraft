@@ -364,6 +364,28 @@ fn an_open_path_is_cut_from_its_nearer_end() {
 }
 
 #[test]
+fn hpgl_cuts_the_path_nearest_its_opening_position_first() {
+    let top = poly(1, &[(0.0, 0.0), (pt(10.0), 0.0)], false);
+    let bottom = poly(2, &[(0.0, pt(90.0)), (pt(10.0), pt(90.0))], false);
+    let starts_nearer = |plan: &Plan, language| {
+        let [origin, first] = plan.opening_move(language).unwrap();
+        let [_, other] = plan.toolpaths.as_slice() else { panic!("expected two paths: {:?}", plan.toolpaths) };
+        let other_distance = dist(origin, *other.first().unwrap()).min(dist(origin, *other.last().unwrap()));
+        assert!(dist(origin, first) < other_distance, "{language:?} {origin:?} {first:?} {other:?}");
+    };
+    for media_length_mm in [Some(100.0), None] {
+        let options = Options {
+            language: Language::Hpgl,
+            layout: Layout { position_mm: (0.0, 5.0), ..Layout::default() },
+            limits: Limits { media_length_mm, ..Limits::default() },
+            ..Options::default()
+        };
+        starts_nearer(&plan(&[&top, &bottom], &options).unwrap(), Language::Hpgl);
+        starts_nearer(&plan(&[&top, &bottom], &Options { language: Language::Gpgl, ..options }).unwrap(), Language::Gpgl);
+    }
+}
+
+#[test]
 fn curves_are_flattened_within_the_tolerance_on_the_media() {
     // A circle of 72 pt radius (25.4 mm), cut at twice its size: 50.8 mm on the media.
     let circle = path_node(1, shapes::ellipse(Rect::new(0.0, 0.0, 144.0, 144.0)));
@@ -433,7 +455,7 @@ fn past_the_work_limit_paths_keep_their_order_and_inner_paths_still_come_first()
     paths.push(vec![(10.0, 10.0), (35.0, 10.0), (35.0, 35.0), (10.0, 35.0), (10.0, 10.0)]);
     // A ring around the far square, painted before it: both still wait when the picks run out.
     paths.insert(0, vec![(4007.0, 10.0), (4030.0, 10.0), (4030.0, 35.0), (4007.0, 35.0), (4007.0, 10.0)]);
-    let (ordered, warning) = order(paths.clone());
+    let (ordered, warning) = order(paths.clone(), (0.0, 0.0));
     assert_eq!(warning, Some(order::UNSORTED));
     assert_eq!(ordered.len(), paths.len());
     let at = |start: (f64, f64)| ordered.iter().position(|p| p[0] == start).unwrap();
@@ -583,15 +605,15 @@ fn export_writes_the_program_in_each_language() {
     assert_eq!(encoded(&plan, Language::Hpgl).0, b"IN;\nSP1;\nPU0,1016;\nPD1016,1016,1016,0;\nPU;\nSP0;\n".to_vec());
     // GP-GL: feed first, 0.1 mm steps, ETX after each command, parked below the cut.
     assert_eq!(encoded(&plan, Language::Gpgl).0, b"M0,0\x03D0,254\x03D254,254\x03M254,0\x03".to_vec());
-    // With the media's length, HP-GL's y is measured up from the media's bottom edge, so the
-    // layout's distance from the top is kept.
+    // With a media length, HP-GL starts from the nearer lower endpoint and measures y up from
+    // the media's bottom edge, so the layout's distance from the top is kept.
     let placed = |y: f64| {
         let limits = Limits { media_length_mm: Some(100.0), ..Limits::default() };
         let options = Options { layout: Layout { position_mm: (0.0, y), ..Layout::default() }, limits, ..Options::default() };
         encode(&super::plan(&[&corner], &options).unwrap()).unwrap().0
     };
-    assert_eq!(placed(10.0), b"IN;\nSP1;\nPU0,3600;\nPD1016,3600,1016,2584;\nPU;\nSP0;\n".to_vec());
-    assert_eq!(placed(20.0), b"IN;\nSP1;\nPU0,3200;\nPD1016,3200,1016,2184;\nPU;\nSP0;\n".to_vec());
+    assert_eq!(placed(10.0), b"IN;\nSP1;\nPU1016,2584;\nPD1016,3600,0,3600;\nPU;\nSP0;\n".to_vec());
+    assert_eq!(placed(20.0), b"IN;\nSP1;\nPU1016,2184;\nPD1016,3200,0,3200;\nPU;\nSP0;\n".to_vec());
 }
 
 #[test]

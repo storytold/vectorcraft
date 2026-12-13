@@ -22,11 +22,11 @@ pub(crate) const UNSORTED: &str =
 /// `paths` (media mm) in the order a blade cuts them, and a warning when the order was found only
 /// in part. A path is cut only after every path that lies inside it ([`nest::outer`]: a letter's
 /// counter before the letter, a hole before the part). Of the paths free to cut, the next is the
-/// one that starts nearest where the blade stopped, starting from the media's origin; an open path
+/// one that starts nearest where the blade stopped, beginning at `start` in media mm; an open path
 /// may be cut from its other end, and a closed path starts at its own first point. Ties go to the
 /// path that came first. Past the work limit the paths keep the order they came in, each still
 /// after the paths inside it when that was found.
-pub fn order(paths: Vec<Path>) -> (Vec<Path>, Option<&'static str>) {
+pub fn order(paths: Vec<Path>, start: (f64, f64)) -> (Vec<Path>, Option<&'static str>) {
     let n = paths.len();
     let units: Vec<Vec<(i64, i64)>> = paths.iter().map(|p| p.iter().map(|&(x, y)| (unit(x), unit(y))).collect()).collect();
     let boxes: Vec<[i64; 4]> = units.iter().map(|p| nest::bounds(p)).collect();
@@ -46,7 +46,7 @@ pub fn order(paths: Vec<Path>) -> (Vec<Path>, Option<&'static str>) {
     let mut ready: BTreeSet<usize> = (0..n).filter(|&i| waiting.get(i) == Some(&0)).collect();
     let mut paths: Vec<Option<Path>> = paths.into_iter().map(Some).collect();
     let mut out = Vec::with_capacity(n);
-    let mut at = (0.0, 0.0);
+    let mut at = start;
     while !ready.is_empty() {
         let nearest = if warning.is_some() || work < ready.len() as u64 {
             if warning.is_none() {
