@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use craft_geom::{BezPath, PathData, Point, Vec2};
+use craft_geom::{BezPath, PathData, Point};
 use craft_svg::tree::usvg::roxmltree::{Document, Node, ParsingOptions};
-use kurbo::{Arc, SvgArc};
-use svgtypes::{PathParser, PathSegment};
+use craft_svg::path_data::parse_path_with_quads;
+use craft_svg::prefix_path::parse_path_data_bounded;
 use vectorcraft_doc::{MAX_COORD, NodeId};
 
 pub const MAX_BYTES: usize = 1024 * 1024;
@@ -70,64 +70,15 @@ fn point_in_range(point: Point) -> bool {
     point.x.abs() <= MAX_COORD && point.y.abs() <= MAX_COORD
 }
 
-fn endpoint(segment: PathSegment, current: Point, start: Point) -> Point {
-    use PathSegment::*;
-    let point = |abs, x, y| if abs { Point::new(x, y) } else { current + Vec2::new(x, y) };
-    match segment {
-        MoveTo { abs, x, y }
-        | LineTo { abs, x, y }
-        | CurveTo { abs, x, y, .. }
-        | SmoothCurveTo { abs, x, y, .. }
-        | Quadratic { abs, x, y, .. }
-        | SmoothQuadratic { abs, x, y }
-        | EllipticalArc { abs, x, y, .. } => point(abs, x, y),
-        HorizontalLineTo { abs, x } => Point::new(if abs { x } else { current.x + x }, current.y),
-        VerticalLineTo { abs, y } => Point::new(current.x, if abs { y } else { current.y + y }),
-        ClosePath { .. } => start,
+fn parse_path(data: &str, remaining: &mut usize) -> Result<BezPath, String> {
+    // The bounded reader accepts a valid prefix. Validate the complete input first.
+    parse_path_with_quads(data).map_err(|error| format!("Invalid SVG path: {error}"))?;
+    let (path, exceeded) = parse_path_data_bounded(data, *remaining);
+    if exceeded {
+        return Err("SVG Source can apply up to 60,000 path elements in one edit".into());
     }
-}
-
-fn arc_elements(arc: SvgArc, remaining: usize) -> Result<usize, String> {
-    let radii_in_range = |radii: Vec2| radii.x.abs() <= MAX_COORD && radii.y.abs() <= MAX_COORD;
-    if !radii_in_range(arc.radii) || !arc.x_rotation.is_finite() {
-        return Err("SVG arc geometry is outside VectorCraft's drawing range".into());
-    }
-    let Some(arc) = Arc::from_svg_arc(&arc) else { return Ok(1) };
-    if !radii_in_range(arc.radii) || !arc.sweep_angle.is_finite() || !arc.center.is_finite() {
-        return Err("SVG arc geometry is outside VectorCraft's drawing range".into());
-    }
-    // Match the tolerance used by BezPath's SVG parser, but stop before collecting any elements.
-    Ok(arc.append_iter(0.1).take(remaining + 1).count().max(1))
-}
-
-fn check_path_budget(data: &str, remaining: &mut usize) -> Result<(), String> {
-    let mut current = Point::ORIGIN;
-    let mut start = current;
-    let mut closed = false;
-    for segment in PathParser::from(data) {
-        let segment = segment.map_err(|e| format!("Invalid SVG path: {e}"))?;
-        let next = endpoint(segment, current, start);
-        if !point_in_range(next) {
-            return Err("Path coordinates are outside VectorCraft's drawing range".into());
-        }
-        let elements = match segment {
-            PathSegment::EllipticalArc { rx, ry, x_axis_rotation, large_arc, sweep, .. } => arc_elements(
-                SvgArc { from: current, to: next, radii: Vec2::new(rx, ry), x_rotation: x_axis_rotation.to_radians(), large_arc, sweep },
-                *remaining,
-            )?,
-            PathSegment::MoveTo { .. } => {
-                start = next;
-                1
-            }
-            _ => 1,
-        };
-        // The SVG parser inserts a move from the last subpath's start after a close.
-        let implicit_move = usize::from(closed && !matches!(segment, PathSegment::MoveTo { .. }));
-        *remaining = remaining.checked_sub(elements + implicit_move).ok_or("SVG Source can apply up to 60,000 path elements in one edit")?;
-        closed = matches!(segment, PathSegment::ClosePath { .. });
-        current = next;
-    }
-    Ok(())
+    *remaining -= path.elements().len();
+    Ok(path)
 }
 
 /// An edit may change the ID, CSS class list and path data of an existing object. Structure and
@@ -177,8 +128,7 @@ pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
         }
         let path = different("d")
             .map(|value| -> Result<SourcePathEdit, String> {
-                check_path_budget(value, &mut remaining_path_elements)?;
-                let bezier = BezPath::from_svg(value).map_err(|e| format!("Invalid SVG path: {e}"))?;
+                let bezier = parse_path(value, &mut remaining_path_elements)?;
                 let path = PathData::from_bezpath(&bezier);
                 if a.tag_name().name() != "path" || path.is_empty() {
                     return Err("Enter a nonempty path description in the d attribute".into());
@@ -240,9 +190,9 @@ mod tests {
         let arc = "M0 0 h10 v10 a10 10 0 0 1 10 10 z";
         let edited = SOURCE.replace("M0 0 L10 10", arc);
         assert!(changes(SOURCE, &edited).unwrap()[0].path.is_some());
-        assert!(check_path_budget(arc, &mut 3).unwrap_err().contains("path elements"));
-        let outside = SOURCE.replace("L10 10", &format!("A{} 10 0 0 1 10 10", MAX_COORD * 2.0));
-        assert!(changes(SOURCE, &outside).unwrap_err().contains("drawing range"));
+        assert!(parse_path(arc, &mut 3).unwrap_err().contains("path elements"));
+        let outside = SOURCE.replace("L10 10", &format!("A10 10 0 0 1 {} 10", MAX_COORD * 2.0));
+        assert!(changes(SOURCE, &outside).is_err_and(|error| error.contains("drawing range")));
     }
 
     #[test]
