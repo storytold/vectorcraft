@@ -61,7 +61,7 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use craft::behavior::{IconId, Mixed, Selection};
+use craft::behavior::{CancelReason, EditEvent, IconId, Mixed, Selection};
 use craft::color_ui::ui::{ChannelRule, HarmonyCommand};
 use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, Well};
 use craft::keymap::CommandRef;
@@ -70,8 +70,8 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
 use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchRows, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, PopupKind, Props as _, Show as _,
-    ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, EditResponse, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, PopupKind, Props as _,
+    Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
@@ -94,7 +94,7 @@ use vectorcraft_engine::inspect::StrokeMixed;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
-use crate::edits::{EditPath, apply_edits};
+use crate::edits::{EditPath, apply_edits, apply_event};
 use crate::paint_preview::well_paint;
 use crate::panel_drag::PanelDrag;
 
@@ -491,6 +491,24 @@ pub(crate) fn set_picked_corners(app: &mut VectorcraftApp, picked: &PickedCorner
     app.run("object.setLiveShape", p).ok();
 }
 
+/// Applies the edits of a corner radius field showing [`PickedCorners::radius`] to `picked`'s corners: every value of a
+/// scrub, a wheel run or typing sets them, and the gesture is one undo step. A field left blank puts back the radii the
+/// edit began with. The Control bar's field, the Properties panel's and the Corners pop-up's share it.
+pub(crate) fn apply_picked_radius(app: &mut VectorcraftApp, picked: &PickedCorners, edit: &EditResponse<Option<f64>>) {
+    for event in &edit.events {
+        let blank = match event {
+            EditEvent::Commit { id, after: None, .. } => Some(EditEvent::cancel(*id, CancelReason::Dismissed, None)),
+            _ => None,
+        };
+        apply_event(app, blank.as_ref().unwrap_or(event), &EditPath::Scope, &mut |app, v: &Option<f64>, _| {
+            // A negative radius typed in rounds nothing: the command takes 0 or more.
+            if let Some(r) = v {
+                set_picked_corners(app, picked, json!({"radius": r.max(0.0)}));
+            }
+        });
+    }
+}
+
 /// The Corners link of the Control bar and the Properties panel: a click on it opens or closes
 /// [`corners_popup`] under it.
 pub(crate) fn corners_link(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -536,12 +554,7 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     // Applied after the Stack, whose body runs twice (measure, then real), as the radios' `set`.
     if let Some(radius) = radius {
-        apply_edits(app, &radius, EditPath::Scope, |app, v: &Option<f64>, _| {
-            // A negative radius typed in rounds nothing: the command takes 0 or more.
-            if let Some(r) = v {
-                set_picked_corners(app, &picked, json!({"radius": r.max(0.0)}));
-            }
-        });
+        apply_picked_radius(app, &picked, &radius);
     }
     if let Some(p) = set {
         set_picked_corners(app, &picked, p);

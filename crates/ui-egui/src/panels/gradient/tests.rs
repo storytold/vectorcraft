@@ -421,6 +421,74 @@ fn a_stops_opacity_steps_at_every_arrow_press() {
     }
 }
 
+/// The selected freeform point follows a wheel run over its Opacity or Spread before the run ends, and the run is one
+/// undo step that leaves the other points alone.
+#[test]
+fn a_wheel_run_on_a_point_shows_in_the_gradient_as_it_turns() {
+    use craft::ui::testing::pointer::{moved, wheel_lines};
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+    app.run("paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5, "spread": 0.5})).unwrap();
+    let mut rig = Rig::new(app);
+    let points = |rig: &Rig| fill(&rig.app()).freeform.unwrap().points.iter().map(|p| (p.opacity, p.spread)).collect::<Vec<_>>();
+    let steps = |rig: &Rig| rig.app().session.active().unwrap().history.undo.len();
+    let (before, depth) = (points(&rig), steps(&rig));
+    for (label, turned) in [("Opacity", (0.53, 0.5)), ("Spread", (0.5, 0.53))] {
+        let mut want = before.clone();
+        want[0] = turned;
+        rig.click(label);
+        let at = rig.at(label);
+        for _ in 0..3 {
+            rig.fixture.frame(vec![moved(at), wheel_lines(1.0)]);
+        }
+        rig.fixture.frame(vec![]);
+        assert_eq!((points(&rig), steps(&rig)), (want.clone(), depth), "{label} shows before the run ends");
+        rig.fixture.advance(craft::behavior::GESTURE_GAP * 2.0).idle(3);
+        assert_eq!((points(&rig), steps(&rig)), (want, depth + 1), "{label} is one undo step");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        rig.fixture.settle();
+        assert_eq!(points(&rig), before, "{label}");
+    }
+}
+
+/// Clearing the selected freeform point during a wheel run or typing in its Opacity or Spread ends the edit: the point
+/// keeps the value it showed, as one undo step, and no preview stays open.
+#[test]
+fn clearing_the_point_ends_an_edit_of_its_opacity_or_spread() {
+    use craft::ui::testing::pointer::{moved, wheel_lines};
+    let mut app = app(json!({"gradient": {}}));
+    app.run("paint.editGradient", json!({"kind": "freeform"})).unwrap();
+    app.run("paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5, "spread": 0.5})).unwrap();
+    let mut rig = Rig::new(app);
+    let point = |rig: &Rig| fill(&rig.app()).freeform.map(|f| (f.points[0].opacity, f.points[0].spread)).unwrap();
+    let steps = |rig: &Rig| rig.app().session.active().unwrap().history.undo.len();
+    let depth = steps(&rig);
+    for (label, typed, want) in
+        [("Opacity", false, (0.52, 0.5)), ("Opacity", true, (0.2, 0.5)), ("Spread", false, (0.5, 0.52)), ("Spread", true, (0.5, 0.2))]
+    {
+        rig.app().run("paint.freeform.selectPoint", json!({"index": 0})).unwrap();
+        rig.fixture.settle();
+        if typed {
+            rig.type_unfinished(label, "20");
+        } else {
+            rig.click(label);
+            let at = rig.at(label);
+            for _ in 0..2 {
+                rig.fixture.frame(vec![moved(at), wheel_lines(1.0)]);
+            }
+        }
+        assert_eq!((point(&rig), steps(&rig)), (want, depth), "{label}, typed {typed}: the value shows");
+        rig.app().run("paint.freeform.selectPoint", json!({"index": null})).unwrap();
+        rig.fixture.frame(vec![]);
+        rig.fixture.advance(craft::behavior::GESTURE_GAP * 2.0).idle(3);
+        assert!(!rig.app().session.in_interaction(), "{label}, typed {typed}: no preview is open");
+        assert_eq!((point(&rig), steps(&rig)), (want, depth + 1), "{label}, typed {typed}: the value stays as one undo step");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(point(&rig), (0.5, 0.5), "{label}, typed {typed}");
+    }
+}
+
 /// An unfinished value in a freeform point's Opacity or Spread field does not reach the next point selected, and one
 /// in Angle does not reach another object's gradient.
 #[test]
@@ -1943,6 +2011,64 @@ fn a_removed_location_gesture_commits_after_a_removed_scope_ends() {
     crate::edits::end_removed(&mut app, &[GestureId::default(), scope]);
     assert!(!app.session.in_interaction(), "removing the Location gesture commits its preview");
     assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 2, "the move and the Location preview are a step each");
+}
+
+/// A Word Gap step settles a typed Location as its own step and keeps its moved stop selected. Enter or Escape in
+/// Location keeps both steps, and a Location committed without another field's step moves its stop normally.
+#[test]
+fn stepping_word_gap_keeps_a_location_being_typed() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    for (step, end) in [(true, Key::Enter), (false, Key::Enter), (true, Key::Escape)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let id = app.run("text.create", json!({"x": 10, "y": 10, "text": "Panel\ntext", "area": {"width": 100, "height": 120}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("type.dynamicText", json!({"ids": [id], "on": true, "lineGap": 2})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let base = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, |app, ui| {
+            show(app, ui);
+            crate::panels::properties::type_sections(app, ui);
+        });
+        panel.click_role("Location", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("80");
+        assert!(panel.app().session.in_interaction());
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), base);
+        if step {
+            panel.click_part("Word Gap", craft::ui::text::NumberField::STEP_UP, Modifiers::NONE);
+            assert!(!panel.app().session.in_interaction());
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), base + 2);
+        }
+        let word_gap = {
+            let app = panel.app();
+            let vectorcraft_doc::NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+                panic!("the area text frame remains");
+            };
+            text.area.block_gaps().0
+        };
+        if step {
+            assert!(word_gap > 100.0, "Word Gap steps up");
+        } else {
+            assert_eq!(word_gap, 100.0);
+        }
+        panel.key(end, Modifiers::NONE);
+        let app = panel.app();
+        let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+        assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the moved stop stays selected");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), base + if step { 2 } else { 1 });
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+            panic!("the area text frame remains");
+        };
+        assert_eq!(text.area.block_gaps().0, word_gap, "ending Location keeps the Word Gap value");
+        assert!(!app.session.in_interaction());
+        assert!(app.settled_previews.is_empty());
+    }
 }
 
 /// A Location scrub that begins inside another edit's preview and loses its stop before its first write leaves that

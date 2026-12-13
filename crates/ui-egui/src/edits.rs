@@ -145,6 +145,14 @@ pub(crate) enum EditPath {
     Preview,
 }
 
+/// Keeps `response` in `slot` when it reports events. A body that is laid out more than once in a pass gives its events
+/// in one of the runs, and an empty response of another run does not replace them.
+pub(crate) fn keep_events<V: Clone>(slot: &mut Option<EditResponse<V>>, response: EditResponse<V>) {
+    if !response.events.is_empty() {
+        *slot = Some(response);
+    }
+}
+
 /// Applies the events of `response` in order through `apply`, which gets each value with the phase
 /// it arrives in (`Live::Dragging` for a preview, `Live::Released` for a run).
 pub(crate) fn apply_edits<V: Clone>(
@@ -158,15 +166,106 @@ pub(crate) fn apply_edits<V: Clone>(
     }
 }
 
+/// Applies a number field's edits through `apply`, which previews a value or runs it ([`crate::panels::live_run`]): the
+/// art shows each value of a scrub, a wheel run and typing as it comes, and the gesture is one undo step. A blank field
+/// has no value to show or run: what the edit previewed goes, and the art is as the edit began with it. A blank value or
+/// a cancel leaves open an interaction the edit did not open, such as a canvas drag.
+pub(crate) fn apply_number(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, mut apply: impl FnMut(&mut VectorcraftApp, f64, Live)) {
+    for event in edit.events.iter() {
+        apply_number_event(app, event, &mut apply);
+    }
+}
+
+/// Applies one event of a number field's edit, as [`apply_number`] does. A cancel clears its settled preview record
+/// even when the gesture no longer owns a preview.
+fn apply_number_event(app: &mut VectorcraftApp, event: &EditEvent<Option<f64>>, apply: &mut impl FnMut(&mut VectorcraftApp, f64, Live)) {
+    let owned = owns_preview(app, event);
+    if let EditEvent::Cancel { id, .. } = event
+        && !owned
+    {
+        app.edit_previews.remove(id);
+        app.settled_previews.remove(id);
+        return;
+    }
+    apply_event(app, event, &EditPath::Preview, &mut |app, value: &Option<f64>, phase| match *value {
+        Some(value) => apply(app, value, phase),
+        None if owned => {
+            if let Some(id) = event.id() {
+                app.edit_previews.remove(&id);
+            }
+            end_preview(app, CancelReason::Dismissed);
+        }
+        None => {}
+    });
+}
+
+/// Whether the gesture of `event` opened the preview in progress and still owns it.
+fn owns_preview<V>(app: &VectorcraftApp, event: &EditEvent<V>) -> bool {
+    let (EditEvent::Update { id, .. } | EditEvent::Commit { id, .. } | EditEvent::Cancel { id, .. }) = event else { return false };
+    app.edit_previews.get(id).is_some_and(|open| is_open(open, app))
+}
+
+/// Ends the preview that a gesture other than `id` opened and still owns, before gesture `id` begins or applies a value,
+/// or before a `Set` (`None`) applies, on either [`EditPath`]: that preview's value stays as its own undo step. A step
+/// arrow takes no focus, so a value typed in another field and not yet entered keeps its preview open when the arrow's
+/// `Set` arrives. The settled gesture's later values are ignored until it ends, so a relative value does not apply
+/// twice. A settled Gradient panel Location preview ends as a removed Location gesture does, which selects its moved
+/// stop. The undo scopes that other gestures hold open on the [`EditPath::Scope`] path end the same way, each keeping
+/// what it applied as its own undo step.
+fn settle_other_preview(app: &mut VectorcraftApp, id: Option<&GestureId>) {
+    let scopes: Vec<GestureId> = app.edit_scopes.keys().filter(|other| Some(*other) != id).copied().collect();
+    let previews: Vec<GestureId> = app.edit_previews.keys().filter(|other| Some(*other) != id).copied().collect();
+    for other in previews {
+        // A replacement Location scrub inherits the previous scrub's interaction and ownership.
+        if id.is_some_and(|id| crate::panels::gradient::inherits_location_preview(app, *id, other)) {
+            continue;
+        }
+        settle_open_preview(app, other);
+    }
+    for other in scopes {
+        if let Some(open) = app.edit_scopes.remove(&other) {
+            app.settled_previews.insert(other);
+            app.session.end_undo_scope(open.scope, false);
+        }
+    }
+}
+
+/// Ends a gesture's preview as one undo step when it still owns the interaction and its last write.
+fn settle_open_preview(app: &mut VectorcraftApp, id: GestureId) {
+    if removed_preview_may_commit(app, id) {
+        app.settled_previews.insert(id);
+        if crate::panels::gradient::location_gesture(app) == Some(id) {
+            crate::panels::gradient::end_removed_location_scrub(app, &[id]);
+        } else {
+            end_preview(app, CancelReason::Removed);
+        }
+    }
+    app.edit_previews.remove(&id);
+}
+
 /// Applies one event. Only the events of the pass that received the input are applied, so a rerun
-/// pass gives none and nothing runs twice.
+/// pass gives none and nothing runs twice. A gesture whose preview or undo scope another edit settles applies no more values;
+/// its Commit or Cancel clears the record and leaves the committed step intact.
 pub(crate) fn apply_event<V: Clone>(
     app: &mut VectorcraftApp,
     event: &EditEvent<V>,
     path: &EditPath,
     apply: &mut impl FnMut(&mut VectorcraftApp, &V, Live),
 ) {
+    if let Some(id) = event.id()
+        && app.settled_previews.contains(&id)
+    {
+        if matches!(event, EditEvent::Commit { .. } | EditEvent::Cancel { .. }) {
+            app.settled_previews.remove(&id);
+        }
+        return;
+    }
     let scoped = *path == EditPath::Scope;
+    match event {
+        EditEvent::Begin { id, .. } | EditEvent::Update { id, .. } | EditEvent::Commit { id, .. } => settle_other_preview(app, Some(id)),
+        EditEvent::Set { .. } => settle_other_preview(app, None),
+        _ => {}
+    }
     match event {
         EditEvent::Begin { id, .. } => {
             if scoped && let Some(scope) = app.session.begin_undo_scope() {
@@ -349,6 +448,7 @@ pub(crate) fn removed_preview_may_commit(app: &VectorcraftApp, id: GestureId) ->
 pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
     crate::panels::layers::end_removed_sweep(app, removed);
     for id in removed {
+        app.settled_previews.remove(id);
         if let Some(open) = app.edit_scopes.remove(id) {
             app.session.end_undo_scope(open.scope, false);
         }
@@ -370,9 +470,10 @@ pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
 }
 
 /// Ends a preview that did not commit: rolled back, except where the document moved or the
-/// component went away, which keep what was previewed.
+/// component went away, which keep what was previewed. The Type tool's typing stays open: a field's preview keeps the
+/// typing before it begins, so an open Typing interaction holds no field's preview.
 pub(crate) fn end_preview(app: &mut VectorcraftApp, reason: CancelReason) {
-    if !app.session.in_interaction() {
+    if app.session.active().and_then(|st| st.interaction.as_ref()).is_none_or(|it| it.label == "Typing") {
         return;
     }
     let keep = reason.document_moved() || reason == CancelReason::Removed;
@@ -547,21 +648,22 @@ mod tests {
         assert!(doc.node(previewed).is_none(), "Undo takes back only the preview's change");
     }
 
-    /// Removing either gesture leaves a joining gesture's preview open without an undo step.
+    /// Another gesture settles the first preview; removing its field leaves the replacement preview open.
     #[test]
-    fn a_removed_preview_gesture_leaves_a_joining_gestures_preview_open() {
+    fn a_removed_settled_preview_gesture_leaves_the_replacement_preview_open() {
         let mut a = app();
         let base = steps(&a);
         feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0)]);
         feed(&mut a, EditPath::Preview, &[begin(2), update(2, 2.0)]);
 
         end_removed(&mut a, &[GestureId::new(1)]);
-        assert!(a.session.in_interaction(), "the joining gesture's later preview stays open");
-        assert_eq!(steps(&a), base, "removing the gesture that opened the interaction adds no step");
+        assert!(a.session.in_interaction(), "the replacement gesture's preview stays open");
+        assert_eq!(steps(&a), base + 1, "the first gesture was settled as its own step");
+        assert!(!a.settled_previews.contains(&GestureId::new(1)), "removal clears the settled record");
 
         end_removed(&mut a, &[GestureId::new(2)]);
-        assert!(a.session.in_interaction(), "the joining gesture does not own the interaction");
-        assert_eq!(steps(&a), base, "removing the joining gesture adds no step");
+        assert!(!a.session.in_interaction(), "the replacement gesture owns and commits its interaction");
+        assert_eq!(steps(&a), base + 2, "each gesture has its own step");
     }
 
     #[test]
@@ -578,9 +680,9 @@ mod tests {
         assert_eq!(steps(&a), base, "removing the gesture adds no step");
     }
 
-    /// A gesture that writes nothing leaves the preview open for the gesture that writes it on removal.
+    /// A gesture that writes nothing still settles the previous gesture, and its removal adds no step.
     #[test]
-    fn a_joining_preview_gesture_without_a_write_leaves_the_preview_open() {
+    fn a_preview_gesture_without_a_write_settles_the_previous_preview() {
         let mut a = app();
         let base = steps(&a);
         feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0)]);
@@ -589,12 +691,13 @@ mod tests {
         }
 
         end_removed(&mut a, &[GestureId::new(2)]);
-        assert!(a.session.in_interaction(), "removing the gesture that writes nothing leaves the preview open");
-        assert_eq!(steps(&a), base, "removing the gesture that writes nothing adds no step");
+        assert!(!a.session.in_interaction(), "the previous preview was settled before the gesture began");
+        assert_eq!(steps(&a), base + 1, "removing the gesture that writes nothing adds no step");
 
         end_removed(&mut a, &[GestureId::new(1)]);
-        assert!(!a.session.in_interaction(), "the remaining gesture's removal ends the preview");
-        assert_eq!(steps(&a), base + 1, "the preview is one step");
+        assert!(!a.session.in_interaction(), "the settled gesture leaves no preview open");
+        assert_eq!(steps(&a), base + 1, "the previous preview remains one step");
+        assert!(a.settled_previews.is_empty(), "removal clears the settled gesture's record");
     }
 
     /// Removing a preview gesture leaves a later preview from another edit open without an undo step.
@@ -650,6 +753,205 @@ mod tests {
         end_removed(&mut a, &[GestureId::new(1)]);
         assert!(!a.session.in_interaction(), "the gesture's own preview ends");
         assert_eq!(steps(&a), base + 1, "the preview it showed is one step");
+    }
+
+    /// A removed gesture keeps the preview it opened as one step. It leaves alone a preview it joined, one that began
+    /// after its own ended, and the preview of a gesture that was not removed.
+    #[test]
+    fn a_removed_gesture_keeps_only_the_preview_it_opened() {
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0), update(1, 2.0)]);
+        end_removed(&mut a, &[GestureId::new(2)]);
+        assert!(a.session.in_interaction(), "another gesture was removed");
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(!a.session.in_interaction(), "no preview is left open");
+        assert_eq!(steps(&a), base + 1, "what it showed is one step");
+
+        a.begin_interaction("Other edit").unwrap();
+        feed(&mut a, EditPath::Preview, &[begin(3), update(3, 1.0)]);
+        end_removed(&mut a, &[GestureId::new(3)]);
+        assert!(a.session.in_interaction(), "the preview it joined stays open");
+        a.session.cancel_interaction().unwrap();
+
+        feed(&mut a, EditPath::Preview, &[begin(4), update(4, 1.0)]);
+        a.session.cancel_interaction().unwrap();
+        a.begin_interaction("Other edit").unwrap();
+        end_removed(&mut a, &[GestureId::new(4)]);
+        assert!(a.session.in_interaction(), "a later preview is not the gesture's");
+        assert_eq!(steps(&a), base + 1);
+    }
+
+    /// A value of another gesture, or a `Set`, ends the preview a gesture opened as one step of its own before it
+    /// applies. A gesture's own values keep its preview open, and a preview that began after the gesture's ended is
+    /// left alone. A settled gesture's later commit adds no step.
+    #[test]
+    fn another_gesture_settles_the_preview_a_gesture_opened() {
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0), update(1, 2.0)]);
+        assert_eq!(steps(&a), base, "the gesture's own values keep its preview");
+        feed(&mut a, EditPath::Preview, &[begin(2), update(2, 3.0)]);
+        assert_eq!(steps(&a), base + 1, "the first gesture's preview is a step of its own");
+        assert!(a.session.in_interaction(), "the second gesture previews");
+        let set = EditEvent::set(Mixed::Same(0.0), 4.0, Arc::from("Test"), None);
+        feed(&mut a, EditPath::Preview, &[set]);
+        assert_eq!(steps(&a), base + 3, "a set keeps the second preview as a step, then is a step of its own");
+        assert!(!a.session.in_interaction());
+        feed(&mut a, EditPath::Preview, &[commit(2, 3.0)]);
+        assert_eq!(steps(&a), base + 3, "the settled gesture's commit leaves its step intact");
+
+        // A preview that is not the gesture's any more stays open.
+        feed(&mut a, EditPath::Preview, &[begin(5), update(5, 1.0)]);
+        a.session.cancel_interaction().unwrap();
+        a.begin_interaction("Other edit").unwrap();
+        feed(&mut a, EditPath::Preview, &[begin(6), commit(6, 2.0)]);
+        assert_eq!(steps(&a), base + 4, "the other edit takes the value");
+        assert!(!a.session.in_interaction(), "the commit ends the edit it joined");
+        assert!(a.edit_previews.is_empty());
+    }
+
+    /// A value on the Scope path, a step of its own, first ends the preview another gesture opened as a step.
+    #[test]
+    fn a_scope_value_settles_another_gestures_preview() {
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0)]);
+        let set = EditEvent::set(Mixed::Same(0.0), 2.0, Arc::from("Test"), None);
+        feed(&mut a, EditPath::Scope, &[set]);
+        assert!(!a.session.in_interaction(), "the preview is ended");
+        assert_eq!(steps(&a), base + 2, "the preview and the set are a step each");
+        feed(&mut a, EditPath::Preview, &[begin(2), update(2, 1.0)]);
+        feed(&mut a, EditPath::Scope, &[begin(3), update(3, 2.0), commit(3, 2.0)]);
+        assert_eq!(steps(&a), base + 4, "a scope gesture's begin ends the preview first");
+    }
+
+    /// Another gesture's value ends a Scope gesture's open undo scope first, so each gesture is its own undo step. The
+    /// settled gesture's later values run nothing, and its Escape keeps its step. A Scope gesture that nothing settles
+    /// stays one step. A refused edit still ends the earlier scope, and removing that field clears its settled record.
+    #[test]
+    fn another_gesture_settles_an_open_scope() {
+        for end in [commit(1, 3.0), escape()] {
+            let mut a = app();
+            let base = steps(&a);
+            feed(&mut a, EditPath::Scope, &[begin(1), update(1, 1.0)]);
+            let set = EditEvent::set(Mixed::Same(0.0), 2.0, Arc::from("Test"), None);
+            feed(&mut a, EditPath::Preview, &[set]);
+            assert_eq!(steps(&a), base + 2, "the scope and the set are a step each");
+            let journaled = a.session.journal.len();
+            feed(&mut a, EditPath::Scope, &[update(1, 4.0), end]);
+            assert_eq!(steps(&a), base + 2, "the settled gesture adds no step");
+            assert_eq!(a.session.journal.len(), journaled, "and runs nothing");
+            assert!(a.edit_scopes.is_empty() && a.settled_previews.is_empty());
+            a.run("edit.undo", json!({})).unwrap();
+            assert_eq!(steps(&a), base + 1, "Undo takes back the set alone");
+        }
+
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Scope, &[begin(1), update(1, 1.0), update(1, 2.0), commit(1, 3.0)]);
+        assert_eq!(steps(&a), base + 1, "a scope nothing settles is one step");
+
+        // A refused value still ends the earlier scope, without adding a step or changing its art.
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Scope, &[begin(1), update(1, 1.0)]);
+        let before = a.session.active().unwrap().doc.clone();
+        let set = EditEvent::set(Mixed::Same(0.0), 2.0, Arc::from("Rotate"), None);
+        apply_event(&mut a, &set, &EditPath::Preview, &mut |a, _, _| {
+            assert!(a.run("object.rotate", json!({"angle": "invalid"})).is_err());
+        });
+        assert_eq!(a.session.active().unwrap().doc, before, "a refused rotation keeps the earlier art");
+        assert_eq!(steps(&a), base + 1, "only the earlier scope adds a step");
+        assert!(a.edit_scopes.is_empty(), "the refusal leaves no scope open");
+        assert!(a.settled_previews.contains(&GestureId::new(1)));
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(a.settled_previews.is_empty(), "removing the settled field clears its record");
+        a.run("edit.undo", json!({})).unwrap();
+        assert_eq!(steps(&a), base, "the earlier edit can still be undone");
+    }
+
+    /// A settled relative shear ignores later values and keeps its step on Commit or Cancel. An unsettled shear
+    /// commits normally, and ending or removing a settled gesture clears its record.
+    #[test]
+    fn a_settled_relative_transform_applies_only_once() {
+        let shear = |a: &mut VectorcraftApp, event: EditEvent<Option<f64>>| {
+            apply_number_event(a, &event, &mut |a, angle, phase| {
+                crate::panels::live_run(a, "Shear", "object.shear", json!({"angle": angle, "axis": "horizontal"}), phase);
+            });
+        };
+        for (settle, reason) in [(false, None), (true, None), (true, Some(CancelReason::Escape)), (true, Some(CancelReason::Removed))] {
+            let (mut a, _, _) = rectangle_app();
+            let (mut expected, _, _) = rectangle_app();
+            let base = steps(&a);
+            let id = GestureId::new(1);
+            shear(&mut a, EditEvent::begin(id, Mixed::Same(Some(0.0)), Arc::from("Shear"), None));
+            shear(&mut a, EditEvent::update(id, Some(10.0)));
+            expected.run("object.shear", json!({"angle": 10, "axis": "horizontal"})).unwrap();
+            if settle {
+                let set = EditEvent::set(Mixed::Same(0.0), 5.0, Arc::from("Rotate"), None);
+                apply_event(&mut a, &set, &EditPath::Preview, &mut |a, angle, phase| {
+                    crate::panels::live_run(a, "Rotate", "object.rotate", json!({"angle": angle}), phase);
+                });
+                expected.run("object.rotate", json!({"angle": 5})).unwrap();
+                assert_eq!(steps(&a), base + 2, "the shear and rotation each have a step");
+                shear(&mut a, EditEvent::update(id, Some(20.0)));
+                assert_eq!(a.session.active().unwrap().doc, expected.session.active().unwrap().doc, "a settled update changes nothing");
+            }
+            match reason {
+                Some(CancelReason::Removed) => end_removed(&mut a, &[id]),
+                Some(reason) => shear(&mut a, EditEvent::cancel(id, reason, None)),
+                None => shear(&mut a, EditEvent::commit(id, Mixed::Same(Some(0.0)), Some(10.0))),
+            }
+            assert_eq!(steps(&a), base + if settle { 2 } else { 1 });
+            assert_eq!(a.session.active().unwrap().doc, expected.session.active().unwrap().doc, "the shear applies once");
+            assert!(!a.session.in_interaction());
+            assert!(!a.settled_previews.contains(&id));
+        }
+    }
+
+    /// A number field's blank value takes back the preview its gesture opened, and leaves alone an interaction it did
+    /// not open.
+    #[test]
+    fn a_blank_number_takes_back_only_its_own_preview() {
+        let feed_number = |a: &mut VectorcraftApp, events: &[EditEvent<Option<f64>>]| {
+            for event in events {
+                apply_number_event(a, event, &mut |a, v, phase| rectangle(a, &v, phase));
+            }
+        };
+        let id = GestureId::new(1);
+        let mut a = app();
+        let base = steps(&a);
+        feed_number(&mut a, &[EditEvent::begin(id, Mixed::Same(None), Arc::from("Test"), None), EditEvent::update(id, Some(1.0))]);
+        assert!(a.session.in_interaction());
+        feed_number(&mut a, &[EditEvent::update(id, None)]);
+        assert!(!a.session.in_interaction(), "the blank takes the preview back");
+        feed_number(&mut a, &[EditEvent::commit(id, Mixed::Same(None), None)]);
+        assert_eq!(steps(&a), base, "and records nothing");
+
+        a.begin_interaction("Other edit").unwrap();
+        let other = GestureId::new(2);
+        feed_number(
+            &mut a,
+            &[EditEvent::begin(other, Mixed::Same(None), Arc::from("Test"), None), EditEvent::commit(other, Mixed::Same(None), None)],
+        );
+        assert!(a.session.in_interaction(), "an interaction the field did not open stays open");
+        let third = GestureId::new(3);
+        feed_number(
+            &mut a,
+            &[EditEvent::begin(third, Mixed::Same(None), Arc::from("Test"), None), EditEvent::cancel(third, CancelReason::Escape, None)],
+        );
+        assert!(a.session.in_interaction(), "an Escape leaves it open too");
+        a.session.cancel_interaction().unwrap();
+
+        // An Escape takes back the preview the gesture opened.
+        let fourth = GestureId::new(4);
+        feed_number(&mut a, &[EditEvent::begin(fourth, Mixed::Same(None), Arc::from("Test"), None), EditEvent::update(fourth, Some(1.0))]);
+        assert!(a.session.in_interaction());
+        feed_number(&mut a, &[EditEvent::cancel(fourth, CancelReason::Escape, None)]);
+        assert!(!a.session.in_interaction(), "the Escape takes the preview back");
+        assert!(a.edit_previews.is_empty());
+        assert_eq!(steps(&a), base);
     }
 
     /// Object `id`'s stroke and fill, in the document with [`vectorcraft_engine::DocState::uid`] `uid`.

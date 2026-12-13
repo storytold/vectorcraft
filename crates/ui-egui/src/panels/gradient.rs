@@ -36,7 +36,7 @@ use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented, Swatch};
-use craft::ui::contract::{Bind, EditResponse, Entry, MemoProps, Politeness, Props as _, Show as _, ShowContainer as _, Trigger, announce};
+use craft::ui::contract::{Bind, Entry, MemoProps, Politeness, Props as _, Show as _, ShowContainer as _, Trigger, announce};
 use craft::ui::display::{Divider, Icon, Shade, Text};
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row, Stack};
@@ -63,7 +63,7 @@ use super::{Live, active_paint, live_run, part_hidden, set_part_hidden};
 use crate::VectorcraftApp;
 // PLAN: assumed color-w18's `dialogs::gradient_stop::{open_at(app, index, at: Anchor), Anchor::Opener(Rect)}` (co.A5).
 use crate::dialogs::gradient_stop::{self, Anchor};
-use crate::edits::{EditPath, apply_edits, apply_event};
+use crate::edits::{EditPath, apply_edits, apply_event, apply_number};
 // PLAN: assumed widgets-w13's `paint_preview::{paint_face(&GradientPaint) -> FacePaint, paint_rect(&ContentPainterCx, Rect, &Paint)}` (wg.S6).
 use crate::paint_preview::{paint_face, rect_face};
 // PLAN: assumed widgets-w13's `panel_drag::PanelDrag` with `Paint { params, .. }` and `color(&self) -> Option<Color>` (wg.S7).
@@ -295,6 +295,16 @@ fn location_scrub_may_select(app: &VectorcraftApp) -> bool {
 /// interaction, and no other preview or tool drag wrote to it after the gesture's last write.
 fn removed_location_may_commit(s: &LocationScrub, app: &VectorcraftApp) -> bool {
     s.opened && owns_location_interaction(s, app) && crate::edits::removed_preview_may_commit(app, s.id)
+}
+
+/// The Location field's tracked gesture.
+pub(crate) fn location_gesture(app: &VectorcraftApp) -> Option<GestureId> {
+    app.ui.gradient_panel.location_scrub.as_ref().map(|s| s.id)
+}
+
+/// Whether a replacement Location gesture is inheriting the previous gesture's preview record.
+pub(crate) fn inherits_location_preview(app: &VectorcraftApp, id: GestureId, previous: GestureId) -> bool {
+    app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| s.id == id && s.previous_preview == Some(previous))
 }
 
 /// Selects the moved stop, or clears the selection if it cannot be identified, and drops the Location gesture's
@@ -1143,16 +1153,6 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// Apply a number field's edits to the gradient behind the active proxy through `apply`: previewed
-/// while scrubbed or stepped, one undo step when the gesture ends. A blank value changes nothing.
-fn apply_number(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, mut apply: impl FnMut(&mut VectorcraftApp, f64, Live)) {
-    apply_edits(app, edit, EditPath::Preview, |app, value: &Option<f64>, phase| {
-        if let Some(v) = *value {
-            apply(app, v, phase);
-        }
-    });
-}
-
 /// A number field's preset rows: each number with its unit.
 fn number_presets(values: &[f64], unit: &str) -> Vec<Entry<NumberPick>> {
     values.iter().map(|v| Entry::new(NumberPick::Number(*v), format!("{v}{unit}"))).collect()
@@ -1376,11 +1376,13 @@ fn freeform_rows(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint) {
             // Blank while no point is selected.
             let shown = value.map(|v| (f64::from(v) * 1000.0).round() / 10.0);
             let field = NumberField::new(label, Bind::given(shown)).range(0.0..=100.0).unit("%").enabled(sel.is_some()).edit_target(target).show(ui);
-            if let Some(Some(v)) = field.edit.events.committed()
-                && let Some(i) = sel
-            {
-                edit_point(app, "paint.freeform.setPoint", json!({ "index": i, key: v.clamp(0.0, 100.0) / 100.0 }));
-            }
+            // An edit that clearing the point canceled still ends its preview.
+            apply_number(app, &field.edit, |app, v, phase| {
+                let Some(i) = sel else { return };
+                let params = json!({ "index": i, key: v.clamp(0.0, 100.0) / 100.0, "stroke": !app.session.fill_active });
+                // A refusal shows in the status bar.
+                let _ = try_edit_point(app, "Gradient", params, phase);
+            });
         }
         let can_del = sel.is_some() && f.points.len() > 1;
         let delete = IconButton::new(IconId::new("trash-2")).label(tl!("Delete Point")).tooltip(tl!("Delete Point")).enabled(can_del).show(ui);

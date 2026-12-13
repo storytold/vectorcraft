@@ -302,6 +302,36 @@ fn a_wobble_after_a_sharp_turn_keeps_the_corner() {
     assert!((last - 120.0).abs() < 8.0, "the line after the corner ends along {last}°");
 }
 
+/// A pointer that overshoots a corner by 5 px, comes back to it and goes on up leaves no spike at
+/// the corner: not while it waits there, and not once it has moved on past the end's stretch, with
+/// the Pencil fitted live or not and the Paintbrush. The kept line turns within a pixel of the corner.
+#[test]
+fn a_wobble_at_a_pause_leaves_no_spike_once_the_pointer_moves_on() {
+    let mut pts: Vec<(f64, f64)> = (0..=30).map(|i| (100.0 + 3.0 * f64::from(i), 200.0)).collect();
+    pts.extend([(192.0, 200.0), (194.0, 200.5), (191.0, 200.0), (189.0, 200.0)]);
+    let corner = pts.len() - 1;
+    pts.extend((1..=10).map(|i| (189.0, 200.0 - 3.0 * f64::from(i))));
+    let v = view();
+    for (tool, live_fit) in [("pencil", true), ("pencil", false), ("paintbrush", true)] {
+        let mut s = session();
+        if !live_fit {
+            s.set_tool_option_cmd(&json!({"tool": tool, "values": {"liveFit": false}})).unwrap();
+        }
+        s.select_tool(tool, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, pts[0].0, pts[0].1), v).unwrap();
+        for (i, &(x, y)) in pts.iter().enumerate().skip(1) {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, y), v).unwrap();
+            let right = paths(&s)[0].1.bounds().unwrap().x1;
+            assert!(i < corner || right < 190.5, "{tool} at ({x}, {y}): the line reaches {right}");
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 189.0, 170.0), v).unwrap();
+        let p = &paths(&s)[0].1;
+        let right = p.bounds().unwrap().x1;
+        let turn = p.nearest(Point::new(189.0, 200.0)).is_some_and(|n| n.3.distance(Point::new(189.0, 200.0)) < 1.0);
+        assert!(right < 190.5 && turn, "{tool} kept: reaches {right}, {p:?}");
+    }
+}
+
 #[test]
 fn pencil_alt_closes_path() {
     let mut s = session();
