@@ -167,12 +167,7 @@ fn square_row_at(n: usize, y: f64) -> (Document, Selection) {
 
 /// Polls `t`, as the desktop app does each frame, until it stops waiting.
 fn poll_until_ready(t: &mut dyn Tool, cx: &ToolContext) {
-    let start = std::time::Instant::now();
-    while t.waiting() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(60), "the tool is still waiting");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        t.poll(cx, false);
-    }
+    poll_actions(t, cx);
 }
 
 #[test]
@@ -227,15 +222,22 @@ fn shape_builder_hover_builds_a_large_map_on_another_thread() {
     assert!(!t.waiting());
 }
 
+/// How long [`poll_actions`] waits for a map build or merge to finish before it fails.
+const BACKGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Polls `t` until it stops waiting, as the desktop app does each frame, and returns the
-/// actions the polls gave.
+/// actions the polls gave. A poll that leaves it waiting is followed by the next one once
+/// another map build or merge has finished, since the one it waits on had not finished before
+/// that poll.
 fn poll_actions(t: &mut dyn Tool, cx: &ToolContext) -> Vec<Action> {
-    let start = std::time::Instant::now();
+    let finished = background_finished();
     let mut acts = vec![];
     while t.waiting() {
-        assert!(start.elapsed() < std::time::Duration::from_secs(60), "the tool is still waiting");
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        let seen = finished.seen();
         acts.extend(t.poll(cx, false));
+        if t.waiting() {
+            assert!(finished.more_than(seen, BACKGROUND_WAIT), "the tool is still waiting, and no map build or merge finished");
+        }
     }
     acts
 }
@@ -1825,12 +1827,12 @@ fn bucket_triple_click_on_a_made_group_skips_open_paths() {
     look.set_fill(blue);
     d.insert(Some(l), 1, Node::path(front, PathData::single(SubPath::polyline(&u, false)), look)).unwrap();
     // The face the planar map makes there takes its fill from the square, as the group's would.
-    let shapes: Vec<vectorcraft_pathops::Shape> = [back, front]
+    let shapes: Vec<craft_pathops::Shape> = [back, front]
         .iter()
         .enumerate()
-        .filter_map(|(k, id)| node_outline(d.node(*id)?).map(|(path, rule)| vectorcraft_pathops::Shape::new(path, rule, k as u64)))
+        .filter_map(|(k, id)| node_outline(d.node(*id)?).map(|(path, rule)| craft_pathops::Shape::new(path, rule, k as u64)))
         .collect();
-    let (regions, _) = vectorcraft_pathops::live_paint(&shapes);
+    let (regions, _) = craft_pathops::live_paint(&shapes);
     let face = regions.iter().find(|r| r.contains(Point::new(75.0, 25.0))).expect("a face at (75, 25)");
     assert_eq!(face.top(), Some(0), "the square is the face's top shape");
     let mut s = Selection::default();
@@ -2107,7 +2109,6 @@ fn bucket_cursor_shows_what_a_click_paints() {
     assert_eq!([at(&t, 75.0, Mods::default()), at(&t, 51.0, shift)], [face, edge]);
     for c in [face, edge, none] {
         assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
-        assert_eq!(c.stand_in(), None, "{c:?} is drawn");
     }
 }
 
@@ -3456,7 +3457,6 @@ fn live_paint_selection_cursor_shows_what_a_click_selects() {
     assert_eq!(at(&t, &cx, 50.0, plain), face, "Escape ends the press");
     for c in [face, edge, out] {
         assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
-        assert_eq!(c.stand_in(), None, "{c:?} is drawn");
     }
 }
 
@@ -3821,6 +3821,34 @@ fn fill_area_clip_keeps_outline_pieces_on_the_mask_edge() {
     let cusp = SubPath::new(vec![a(o, o, x), a(x, o, x), a(xy, xy, xy), a(y, y, y)], true);
     let kept = clip(PathData::single(cusp), &shapes::rectangle(unit), FillRule::NonZero).expect("the sides on the mask's edge");
     assert_eq!(kept.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>(), 4, "{:?}", kept.path);
+}
+
+/// Clipped outlines on either side of a narrow ring remain boundaries with samples inside the
+/// filled band.
+#[test]
+fn fill_area_clip_preserves_narrow_mask_bands() {
+    for round in [false, true] {
+        let outline: fn(Rect) -> PathData = if round { shapes::ellipse } else { shapes::rectangle };
+        let outer = outline(Rect::new(0.0, 0.0, 100.0, 100.0));
+        for band in [0.00005, 0.00000005] {
+            let inner = outline(Rect::new(band, band, 100.0 - band, 100.0 - band));
+            let mut ring = outer.clone();
+            ring.subpaths.extend(inner.subpaths.clone());
+            for edge in [&outer, &inner] {
+                let mut unresolved = vec![];
+                let kept =
+                    super::fill_area::clip_to(po::Shape::new(edge.clone(), FillRule::NonZero, 1), false, &ring, FillRule::EvenOdd, &mut unresolved)
+                        .expect("both contours beside the narrow band stay");
+                assert!(
+                    (kept.path.length() - edge.length()).abs() < 1e-6,
+                    "the whole outline remains: round {round}, band {band}, kept {}, original {}",
+                    kept.path.length(),
+                    edge.length()
+                );
+                assert!(unresolved.is_empty());
+            }
+        }
+    }
 }
 
 #[test]

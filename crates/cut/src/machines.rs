@@ -319,11 +319,13 @@ const BLADE: &[Tool] = &[Tool::Blade];
 /// The USB vendor id of Roland DG.
 pub const ROLAND_USB_VENDOR: u16 = 0x0b75;
 
-const ROLAND_GX_NOTES: &str = "Speed, force and blade offset are set on the machine's panel. Set the origin on the machine: the cut's lowest point lands level with it. Registration marks are not supported for this machine.";
+const ROLAND_GX24_NOTES: &str = "Speed, force and blade offset are set on the machine's panel. Without registration marks, set the origin on the machine: the cut's lowest point lands level with it. Print and cut takes three 10 mm circles (registration marks roland-3); their positions and the point the cut is measured from have not been checked on the machine.";
+const ROLAND_GX_PRO_NOTES: &str = "Speed, force and blade offset are set on the machine's panel. Without registration marks, set the origin on the machine: the cut's lowest point lands level with it. Print and cut takes four 10 mm circles (registration marks roland-4) with the machine's CROPMARK menu at SENSOR MODE; their positions and the point the cut is measured from have not been checked on the machine.";
 
 /// A Roland GX cutter that cuts at most `width` mm across and loads media up to `loads` mm wide,
 /// with USB product id `product`.
 const fn roland_gx(id: &'static str, name: &'static str, languages: &'static [Language], width: f64, loads: f64, product: u16) -> Machine {
+    let notes = if matches!(languages, [Language::Camm(Camm::Gx24)]) { ROLAND_GX24_NOTES } else { ROLAND_GX_PRO_NOTES };
     Machine {
         id,
         name,
@@ -338,7 +340,7 @@ const fn roland_gx(id: &'static str, name: &'static str, languages: &'static [La
         usb: Some((ROLAND_USB_VENDOR, product)),
         conditions: None,
         verified: false,
-        notes: ROLAND_GX_NOTES,
+        notes,
     }
 }
 

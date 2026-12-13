@@ -622,10 +622,11 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
         let (g, runs) = padded_on(g, bounds)?;
         let g = &*g;
         let frame = Frame::new(g, bounds);
+        let mixed = as_drawn(&g.gradient, d);
         match to {
-            GradientTo::Mesh => vec![Node::new(d.alloc_id(), NodeKind::Mesh(frame.mesh(&g.gradient)))],
+            GradientTo::Mesh => vec![Node::new(d.alloc_id(), NodeKind::Mesh(frame.mesh(&mixed)))],
             GradientTo::Objects(n) => frame
-                .pieces(&g.gradient, n as usize, runs)
+                .pieces(&mixed, n as usize, runs)
                 .into_iter()
                 .map(|(shape, (color, opacity))| {
                     let fill = FillLayer { opacity, overprint: f.overprint, ..FillLayer::new(Paint::solid(color)) };
@@ -847,14 +848,23 @@ const PATTERN_LEVELS: u32 = 3;
 /// Whether a layer of `d` holds a pattern fill that [`expand_transparent_image_patterns`] would
 /// expand with `see_through` and `colorize` ([`holds_transparent_image_patterns`]).
 pub(crate) fn has_transparent_image_patterns(d: &Document, see_through: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool) -> bool {
-    d.layers.iter().any(|l| holds_transparent_image_patterns(d, l, see_through, colorize, PATTERN_LEVELS))
+    d.layers.iter().any(|l| holds_transparent_image_patterns(d, l, see_through, colorize))
 }
 
 /// Whether `n`, art of `d`, is or holds a shown path or compound path (in groups, blends,
 /// envelopes, repeats and Intertwine groups) with a pattern fill that
-/// [`transparent_pattern_fill`] counts with `levels`. Guides, clipping paths and template layers
-/// don't count.
-fn holds_transparent_image_patterns(
+/// [`transparent_pattern_fill`] counts. Guides, clipping paths and template layers don't count.
+pub(crate) fn holds_transparent_image_patterns(
+    d: &Document,
+    n: &Node,
+    see_through: &BTreeSet<String>,
+    colorize: &dyn Fn(&Document, &Node) -> bool,
+) -> bool {
+    holds_transparent_image_patterns_within(d, n, see_through, colorize, PATTERN_LEVELS)
+}
+
+/// [`holds_transparent_image_patterns`] counting the patterns in tile art down to `levels`.
+fn holds_transparent_image_patterns_within(
     d: &Document,
     n: &Node,
     see_through: &BTreeSet<String>,
@@ -869,7 +879,7 @@ fn holds_transparent_image_patterns(
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             n.appearance.items.iter().any(|i| transparent_pattern_fill(d, n, i, see_through, colorize, levels))
         }
-        _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds_transparent_image_patterns(d, c, see_through, colorize, levels))),
+        _ => n.children().is_some_and(|ch| ch.iter().any(|c| holds_transparent_image_patterns_within(d, c, see_through, colorize, levels))),
     }
 }
 
@@ -879,7 +889,7 @@ fn drawn(n: &Node) -> bool {
 }
 
 /// Expand the shown blends, envelopes, repeats and Intertwine groups under `root` that hold a
-/// pattern fill [`holds_transparent_image_patterns`] counts with `levels` into the art the exporters write for
+/// pattern fill [`holds_transparent_image_patterns_within`] counts with `levels` into the art the exporters write for
 /// them ([`expand_live_deep`](vectorcraft_render::effects::expand_live_deep), under one budget for
 /// everything nested in each), so the shapes they draw are leaves. The objects that art holds count
 /// in `made`, and an object whose art would take `made` past `budget` stays live. Returns how many
@@ -906,7 +916,7 @@ fn expand_live_with_transparent_image_patterns(
         }
         match &n.kind {
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-                if holds_transparent_image_patterns(d, n, see_through, colorize, levels) {
+                if holds_transparent_image_patterns_within(d, n, see_through, colorize, levels) {
                     out.push(n.id);
                 }
             }
@@ -951,7 +961,7 @@ fn expand_live_with_transparent_image_patterns(
     Ok(count)
 }
 
-/// Whether `i`, an item of leaf `l`, is a pattern fill whose tile art holds a transparent image
+/// Whether `i`, an item of leaf `l`, is a pattern fill whose tile art holds transparency
 /// ([`transparent_image`], through pattern fills in that art down to `levels` patterns),
 /// counting the fill's and the shape's opacity and blending mode.
 fn transparent_pattern_fill(
@@ -966,7 +976,7 @@ fn transparent_pattern_fill(
     pattern_fill_holds_transparent_image(d, i, see_through, colorize, shape, levels)
 }
 
-/// Whether `i` is a pattern fill whose tile art holds a transparent image ([`transparent_image`]),
+/// Whether `i` is a pattern fill whose tile art holds transparency ([`transparent_image`]),
 /// down to `levels` patterns, counting the fill's opacity and blending mode, or anything when `on`.
 fn pattern_fill_holds_transparent_image(
     d: &Document,
@@ -989,10 +999,9 @@ fn blended(n: &Node) -> bool {
     n.opacity < 1.0 || n.blend != BlendMode::Normal
 }
 
-/// Whether `n` (art of `d`) is or holds an image with see-through pixels (key in `keys`, a
-/// color-masked image's masked pixels counted as its own), a colorize paint that `colorize` counts, opacity or a blending mode of its own or of a group in
-/// `n`, or anywhere when `on`, also in the tile art of the pattern fills of the paths in `n`, down
-/// to `levels` patterns. Hidden art doesn't count.
+/// Whether visible tile art `n` needs flattening: image pixel alpha or colorization, transparent
+/// painted shapes, or pattern fills containing such art down to `levels` patterns. `on` carries
+/// object and group opacity and blending into the art they contain. Hidden art doesn't count.
 fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: &dyn Fn(&Document, &Node) -> bool, on: bool, levels: u32) -> bool {
     if !n.visible {
         return false;
@@ -1003,8 +1012,10 @@ fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: 
             on || keys.contains(&im.key) || keys.contains(&d.shown_image(n, im).key) || (n.extras().colorize.is_some() && colorize(d, n))
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-            n.appearance.items.iter().any(|i| pattern_fill_holds_transparent_image(d, i, keys, colorize, on, levels))
+            (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))
+                || n.appearance.items.iter().any(|i| pattern_fill_holds_transparent_image(d, i, keys, colorize, on, levels))
         }
+        NodeKind::Mesh(mesh) => on || mesh.points.iter().any(|p| p.opacity < 1.0),
         _ => n.children().is_some_and(|ch| ch.iter().any(|c| transparent_image(d, c, keys, colorize, on, levels))),
     }
 }
@@ -1381,34 +1392,47 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node]) -> Option
     Some(art)
 }
 
-/// The colour and opacity gradient fill `g` paints at a document point of an object whose box is
-/// `bounds`, as the canvas draws it (the end colours continue past the ends). Colours stay in the
-/// color model their stops share; display RGB where models differ. Freeform points mix in the
-/// model they share ([`vectorcraft_color::Freeform::model_field`]); where their models differ, the
-/// RGB color they mix to is stored as the document `doc` stores it, the way `paint.setFill` stores
-/// an RGB color ([`super::paint::stored_color`]). In a CMYK document those points mix in display
-/// RGB through the document's own profiles, and the mixed color is taken into the document's RGB
-/// space before it is stored.
+/// The color and opacity gradient fill `g` paints at a document point of an object whose box is
+/// `bounds`, with the end colors continuing past the ends. In an RGB document, stops keep their
+/// shared color model, or mix in display RGB when their models differ. In a CMYK document,
+/// expanded stops (including generated midpoint colors) that are not all CMYK or all gray, or
+/// that a method other than Classic mixes, separate through the document's own profiles and mix
+/// as inks ([`as_drawn`]). Freeform points mix in their shared model in either document mode
+/// ([`vectorcraft_color::Freeform::model_field`]). When their models differ, a CMYK document
+/// separates the points through its own profiles and mixes the inks; an RGB document mixes them
+/// in display RGB.
 pub(crate) fn gradient_sampler<'a>(g: &'a GradientPaint, bounds: Rect, doc: &Document) -> Box<dyn Fn(Point) -> (Color, f32) + 'a> {
     if g.gradient.kind == GradientKind::Freeform {
         let b = bounds.abs();
-        let (freeform, scale) = (g.freeform_on(b), spread_scale(b));
+        let (mut freeform, scale) = (g.freeform_on(b), spread_scale(b));
         if freeform.shared_model().is_none()
             && let Some(to) = super::paint::StoreIn::document(doc)
         {
-            let cms = to.cms().clone();
-            let mixed = freeform.field_with(scale, &|c| cms.display_rgb(c));
-            return Box::new(move |p| {
-                let (srgb, a) = mixed.sample(p);
-                let [r, g, b] = cms.srgb_to_rgb(srgb);
-                (super::paint::stored_color(Some(&to), Color::rgb(r, g, b)), a)
-            });
+            let (cms, intent) = (to.cms(), to.cms().settings().intent);
+            for p in &mut freeform.to_mut().points {
+                let [c, m, y, k] = cms.to_cmyk(&p.color, intent);
+                p.color = Color::cmyk(c, m, y, k);
+            }
         }
         let field = freeform.model_field(scale);
         return Box::new(move |p| field.sample(p));
     }
-    let (geom, spread) = (g.resolve(bounds), g.gradient.spreader());
-    Box::new(move |p| g.gradient.sample_keep_model(spread(geom.param_at(g.gradient.kind, p)) as f32))
+    let (geom, spread, kind) = (g.resolve(bounds), g.gradient.spreader(), g.gradient.kind);
+    let mixed = as_drawn(&g.gradient, doc);
+    Box::new(move |p| mixed.sample_keep_model(spread(geom.param_at(kind, p)) as f32))
+}
+
+/// Gradient `g` as the canvas mixes its colors in document `d`: in a CMYK document, its stops
+/// separated through the document's own profiles and mixed as inks where they would not already
+/// mix that way ([`vectorcraft_color::Gradient::in_inks`]); otherwise `g` as it is.
+fn as_drawn<'g>(g: &'g Gradient, d: &Document) -> std::borrow::Cow<'g, Gradient> {
+    use std::borrow::Cow;
+    if g.mixes_as_inks() {
+        return Cow::Borrowed(g);
+    }
+    let Some(to) = super::paint::StoreIn::document(d) else { return Cow::Borrowed(g) };
+    let (cms, intent) = (to.cms(), to.cms().settings().intent);
+    g.in_inks(|c| cms.to_cmyk(c, intent)).map_or(Cow::Borrowed(g), Cow::Owned)
 }
 
 /// For stops repeated by [`padded_on`]: where along the vector (0 to 1) their first run starts and

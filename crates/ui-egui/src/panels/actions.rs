@@ -60,7 +60,7 @@ pub use playback::{
 };
 pub(crate) use playback::{KnownCommands, add_script_actions, has_stop, is_ui_step, shown_text, step_place, stop_params, unknown_commands};
 pub use recording::{START_RECORDING, STOP_RECORDING, record, stop};
-pub(crate) use recording::{after_journaled_edit, after_recorded_command, before_recorded_command};
+pub(crate) use recording::{WriteSnapshot, WrittenStep, after_journaled_edit, after_recorded_command, before_recorded_command};
 
 /// The error a canceled file dialog reports; it is not worth a status line.
 const CANCELLED: &str = "cancelled";

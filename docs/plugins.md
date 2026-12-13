@@ -419,7 +419,11 @@ defaults):
 | Module shape | wasmi's strict limits (≤ 10,000 functions, 1 memory, …) | rejected |
 
 An export runs where the export runs: with Background Export on, on the export's worker, whose Cancel stops the
-plug-in between two of those 20 M-instruction slices or after a storage call; nothing is written then. An import stops the same way when the
+plug-in between two of those 20 M-instruction slices or after a storage call; nothing is written then. An export that
+a limit stops names the plug-in and the limit, with what this export had of the instruction and time budgets: `the
+exporter “Plotter” stopped at its instruction budget (up to 10000480000 instructions for this export): no file was written`
+(`document.export` and Export As alike; a cancelled export still reports `cancelled`). A document larger than the exporter takes
+(half its memory budget) is not handed over: `the document is too large for the exporter “Plotter”: no file was written`. An import stops the same way when the
 open it runs in is cancelled, and nothing opens then.
 
 ### Instruction budget preference
@@ -653,9 +657,9 @@ capability model proposed for PhotoCraft plug-ins
   symbols](#reading-type-images-and-symbols)) and a live effect's [`paintOutput`](#painted-live-effects); `3`, which
   adds a filter's `writes` ([writing type, images and symbols](#writing-type-images-and-symbols)), a painted live
   effect's [`appearanceOutput`](#opacity-blending-and-effects-on-pieces) and `context` ([document
-  information](#document-information)); or `4`, which adds an importer's
-  [`outputKinds`](#importer-output-kinds). A higher one is refused. `plugin.list` and
-  `plugin.info` give it as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
+  information](#document-information)); `4`, which adds an importer's [`outputKinds`](#importer-output-kinds); or
+  `5`, which adds a live effect's [overlay](#output). A higher one is refused. `plugin.list` and `plugin.info` give it
+  as `api`. `inputs` is not a permission: the objects it asks for are read under `doc.read`, which
   a filter that lists `inputs` must list in `permissions`, so installing it asks the user to grant them. `context` is
   not a permission either: it is read under `doc.read` in the same way, and the install prompt says that the plug-in
   reads the document's settings, artboards, layers and swatches. A level 2 effect that declares `paintOutput` needs no
@@ -1489,6 +1493,42 @@ from before `notice` ignore it.
 For a **live effect**, the geometry of every returned object's `path` (their subpaths, in order) replaces the
 object's; the rest is ignored (the object keeps its own appearance). An empty list removes the geometry. A live effect
 that declares `paintOutput` returns painted pieces instead ([below](#painted-live-effects)).
+
+A live effect whose manifest has `"api": 5` may also show an **overlay**: lines on the canvas beside its geometry, or
+instead of it, such as a preview of how a machine will work the object (a pen's path, a cutter's passes) or
+construction lines. They are for
+the eyes only: the canvas draws them above the artwork, and nothing exports, prints, measures or hit-tests them. The
+document doesn't hold them either: they are cached with the effect's result (`vectorcraft_plugins::overlay`). The canvas
+shows those of the frame on screen, from the runs that drawing it made: it never runs a plug-in for them, so a heavy
+document's overlays come with the render worker's frame, as its art does, and an object whose effect is
+[deferred](#live-effects-while-a-document-opens) shows none until the effect runs. They show where the canvas draws
+effects: not in Outline view nor in a layer whose Preview is off, but in a template layer, which stays in Preview,
+unless View › Hide Template hides it. The canvas shows the overlays of effects on paths
+and compound paths; effects on type, groups and symbols draw theirs nowhere yet, and an object with a [painted live
+effect](#painted-live-effects) shows none: its pieces are drawn as objects of their own, and a painted result can't carry an overlay. The cache keeps overlays of at most
+4,000,000 points in all: past them it lets the oldest results with an overlay go, and keeps the others, so a large
+overlay doesn't make the other live effects run again. It starts over past 512 results.
+
+```json
+{"objects": [...], "overlay": {"format": "f32-polylines", "data": "<base64>"}}
+```
+
+Without `objects`, the geometry stays as it was. The data is padded base64 (`=` only at its end) of little-endian
+binary, 4 bytes a coordinate:
+
+| Field | Type | Meaning |
+|---|---|---|
+| count | `u32` | lines, at most 100,000 |
+| each line: colour | 4 × `u8` | red, green, blue, alpha, not premultiplied |
+| width | `f32` | in points, 0–1,000; 0 is one screen point wide at any zoom |
+| n | `u32` | points, at least 2 |
+| points | n × 2 × `f32` | x, y in the geometry's coordinates, finite and within ±4,000,000 pt |
+
+An overlay holds at most 1,000,000 points, and nothing may follow its last line. An overlay that breaks a rule fails
+the run as a bad `objects` would: the geometry is drawn unchanged and `plugin.info` says why (`lastError`). So does an
+overlay from an effect whose manifest gives an `api` below 5. Hosts from before level 5 refuse the manifest for its
+`api`, so an effect that returns an overlay, alone or with its objects, never runs where the overlay isn't read. The
+canvas draws at most 100,000 points of overlays at a time, as it does for selection outlines.
 
 #### Painted live effects
 

@@ -1958,6 +1958,37 @@ fn a_pattern_fill_of_too_many_tiles_is_written_gray() {
     assert!(out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{:?}", out.warnings);
 }
 
+/// A pattern fill written as its tiles whose art lies far from its tile (as images in the tiles of
+/// some .ai files come in) is written as the tiles whose art or tile reaches the shape, not as
+/// every position between the tile and the art.
+#[test]
+fn a_pattern_fill_of_art_far_from_its_tile_writes_only_the_tiles_it_shows() {
+    let program_for = |at: f64| {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        // A 3 × 2 image scaled to the tile's width.
+        let dot = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::translate((at, at)) * Affine::scale(10.0 / 3.0), None);
+        // Not a grid, so the fill is written as its tiles.
+        let def = vectorcraft_doc::PatternDef {
+            tile: Rect::new(0.0, 0.0, 10.0, 10.0),
+            tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+            ..vectorcraft_doc::PatternDef::new("Far", vec![Arc::new(dot)])
+        };
+        doc.patterns.push(def);
+        let filled = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(50.0, 50.0, 100.0, 100.0)),
+            Appearance::basic(Paint::Pattern { pattern: "Far".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        doc.insert(Some(layer), usize::MAX, filled).unwrap();
+        export_ai_editing(&doc, &opts()).unwrap().program
+    };
+    let (near, far) = (program_for(0.0), program_for(-2000.0));
+    let images = |p: &[u8]| p.windows(16).filter(|w| *w == b"%AI5_BeginRaster").count();
+    assert!(images(&near) > 0 && images(&far) > 0, "{} images vs {}", images(&far), images(&near));
+    assert!(images(&far) <= 2 * images(&near), "{} images vs {}", images(&far), images(&near));
+}
+
 /// An artboard's center mark, cross hairs and video safe areas are written as the bits of its
 /// `DisplayMark` and read back.
 #[test]
@@ -4162,6 +4193,93 @@ fn rgb_png() -> Vec<u8> {
     png_of(image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(3, 2, |x, y| image::Rgb(px[(y * 3 + x) as usize]))))
 }
 
+/// A document with spot swatch "Red Ink" (RGB) and "Navy" (CMYK) and a 3 × 1 grayscale image
+/// (black, mid gray, white; its last pixel half transparent) colorized with `paint`, its color
+/// overprinting with `overprint`.
+fn colorized_image_doc(paint: Paint, overprint: bool) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(Color::rgb(0.835, 0.0, 0.078)), global: true, spot: true });
+    doc.swatches.push(Swatch { name: "Navy".into(), paint: solid(Color::cmyk(1.0, 0.8, 0.0, 0.3)), global: true, spot: true });
+    let gray = image::GrayAlphaImage::from_raw(3, 1, vec![0, 255, 128, 255, 255, 128]).unwrap();
+    let png = png_of(image::DynamicImage::ImageLumaA8(gray));
+    let layer = doc.layers[0].id;
+    let mut im = image_node(&mut doc, ImageBlob::png(png), (3, 1), Affine::translate((10.0, 10.0)) * Affine::scale(10.0), None);
+    im.extras_mut().colorize = Some(Box::new(paint));
+    im.extras_mut().colorize_overprint = overprint;
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    doc
+}
+
+/// The program written from `doc`, its binary samples read as text with replacement characters.
+fn image_program(doc: &Document) -> String {
+    String::from_utf8_lossy(&export_ai_editing(doc, &opts()).unwrap().program).replace("\r\n", "\n")
+}
+
+/// The first image read back from `doc`'s data, and its pixels' gray levels and its opacity
+/// mask's (the alpha channel), when it has one.
+fn colorized_read_back(doc: &Document) -> (Node, Vec<u8>, Option<Vec<u8>>) {
+    let read = read_back(doc);
+    let n = read.layers[0].children().unwrap()[0].as_ref().clone();
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    let gray = |key: &str| read.images[key].rgba().unwrap().2.chunks(4).map(|p| p[0]).collect::<Vec<u8>>();
+    let pixels = gray(&im.key);
+    let mask = n.extras().mask.as_ref().map(|m| match &m.art.kind {
+        NodeKind::Image(a) => gray(&a.key),
+        other => panic!("{other:?}"),
+    });
+    (n, pixels, mask)
+}
+
+/// An image colorized with a spot ink keeps it: it is written in the ink's Separation space
+/// (`XC`) as the ink's tints, marked 3 as files with tints are, and reads back as the same gray
+/// levels colorized by the ink, its alpha channel as its opacity mask and its overprint kept. The
+/// ink's tint scales the tints, which read back at 100 % of the ink.
+#[test]
+fn a_colorized_image_keeps_its_spot_ink() {
+    let red = Paint::Solid { color: Color::rgb(0.835, 0.0, 0.078), swatch: Some("Red Ink".into()), tint: 1.0 };
+    let doc = colorized_image_doc(red, true);
+    let text = image_program(&doc);
+    assert!(text.contains("1 O\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n1 [0.835 0 0.078 /DeviceRGB (Red Ink) /Separation] XC\n"), "{text}");
+    assert!(text.contains(" 3 1 3 Xh\n"), "{text}");
+    assert!(text.contains(" 0 0 3 1 3 1 8 1 1 16 1 3 4 4 0 0\n"), "{text}");
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let (n, pixels, mask) = colorized_read_back(&doc);
+    let Some(Paint::Solid { swatch: Some(s), tint, .. }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+    assert_eq!((s.as_str(), *tint), ("Red Ink", 1.0));
+    assert!(n.extras().colorize_overprint);
+    assert_eq!(pixels, [0, 128, 255]);
+    assert_eq!(mask.as_deref(), Some(&[255, 255, 128][..]));
+
+    // A CMYK ink at half its tint, not overprinting.
+    let navy = Paint::Solid { color: Color::cmyk(1.0, 0.8, 0.0, 0.3).tinted(0.5), swatch: Some("Navy".into()), tint: 0.5 };
+    let doc = colorized_image_doc(navy, false);
+    let text = image_program(&doc);
+    assert!(text.contains("0 O\n%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n1 [1 0.8 0 0.3 /DeviceCMYK (Navy) /Separation] XC\n"), "{text}");
+    let (n, pixels, _) = colorized_read_back(&doc);
+    let Some(Paint::Solid { swatch: Some(s), .. }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+    assert_eq!(s, "Navy");
+    assert!(!n.extras().colorize_overprint);
+    assert_eq!(pixels, [127, 191, 255]);
+
+    // Registration prints on every plate.
+    let reg = Paint::Solid { color: Color::cmyk(1.0, 1.0, 1.0, 1.0), swatch: Some(vectorcraft_color::swatch::REGISTRATION.into()), tint: 1.0 };
+    let (n, pixels, _) = colorized_read_back(&colorized_image_doc(reg, false));
+    let Some(Paint::Solid { swatch: Some(s), .. }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+    assert_eq!((s.as_str(), pixels), (vectorcraft_color::swatch::REGISTRATION, vec![0, 128, 255]));
+}
+
+/// An image colorized with a process color is written in its own gray levels, as before, with a
+/// warning: the data has no form for it that the reader colorizes again.
+#[test]
+fn a_process_colorized_image_is_written_gray_with_a_warning() {
+    let doc = colorized_image_doc(solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), false);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED]);
+    assert!(image_program(&doc).contains("/DeviceGray XN\n"));
+    let (n, pixels, _) = colorized_read_back(&doc);
+    assert!(n.extras().colorize.is_none());
+    assert_eq!(pixels, [0, 128, 255]);
+}
+
 /// A 200 × 100 document of images: on a layer `Pictures`, an RGB image `Photo` turned, scaled and
 /// moved, at half opacity in Multiply; a locked RGBA image whose pixels are see-through in part; a
 /// hidden gray image; a CMYK image; a clipping group of the RGB image cut by a rectangle; a square
@@ -4709,6 +4827,32 @@ fn reads_for_the_same_file(doc: &Document) -> (usize, usize) {
     assert_eq!(kept.header, last.header);
     assert_eq!(kept.warnings, last.warnings);
     (kept_reads, last_reads)
+}
+
+/// The data of a document that shows one image three times is hardly larger than one that shows it
+/// once: the samples are in it once, and all three images read back.
+#[test]
+fn an_image_placed_again_hardly_grows_the_data() {
+    let mut x = 1u32;
+    let pixels = image::RgbImage::from_fn(300, 300, |_, _| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        image::Rgb([(x >> 24) as u8, (x >> 16) as u8, (x >> 8) as u8])
+    });
+    let blob = ImageBlob::png(png_of(pixels.into()));
+    let data = |times| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        for i in 0..times {
+            let xf = Affine::translate((60.0 * f64::from(i), 10.0)) * Affine::scale(0.1 + 0.02 * f64::from(i));
+            let image = image_node(&mut doc, blob.clone(), (300, 300), xf, None);
+            doc.insert(Some(layer), usize::MAX, image).unwrap();
+        }
+        let images = read_back(&doc).layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).count();
+        assert_eq!(images, usize::try_from(times).unwrap());
+        private_data(&doc, &opts()).unwrap().0.data.len()
+    };
+    let (once, thrice) = (data(1), data(3));
+    assert!(thrice < once + once / 20, "{thrice} bytes, {once} for one image");
 }
 
 /// Two images placed one after the other 25 times each are each read once in a save, and the file
@@ -6207,6 +6351,66 @@ fn type_in_a_copy_its_postscript_name_alone_doesnt_give_keeps_it() {
     let (warnings, back) = fonts_saved(&[("Kept", "RvdupsaveInk", None)]);
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(back.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["RvdupsaveInk"]);
+}
+
+/// Type whose family is named by another of the font's names (its Japanese family name, or its
+/// PostScript name) is written under the face's PostScript name, without a note, and comes back in
+/// the family's own name and the face's style. A style the family lacks, asked for by another of
+/// the family's names, keeps the name given, and a family that isn't installed keeps its own name.
+#[test]
+fn type_in_a_font_named_by_another_of_its_names_is_written_under_its_postscript_name() {
+    let font = vectorcraft_text::test_fonts::localized_font("Loctest Gothic", "ロクテスト角ゴ", "W3", "LoctestGothic-W3").unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let saved = |family: &str, font_style: &str| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let st = vectorcraft_doc::CharStyle { font_family: family.into(), font_style: font_style.into(), ..style(18.0, Color::BLACK) };
+        let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 70.0), "Kept", st));
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        let td = text_document(&program(&doc));
+        let back = read_back(&doc);
+        let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("type comes back as type") };
+        (warnings, td, (t.runs[0].style.font_family.clone(), t.runs[0].style.font_style.clone()))
+    };
+    let own = ("Loctest Gothic".to_string(), "W3".to_string());
+    for (family, font_style) in [("ロクテスト角ゴ", "W3"), ("LoctestGothic-W3", "Regular")] {
+        let (warnings, td, back) = saved(family, font_style);
+        assert!(warnings.is_empty(), "{family}: {warnings:?}");
+        // The installed face's record: its PostScript name, and TrueType outlines (`/2 1`).
+        assert!(td.contains("LoctestGothic-W3) /2 1"), "{family}: {td}");
+        assert_eq!(back, own, "{family}");
+    }
+    // A style the family doesn't have, asked for by the family's Japanese name, keeps the name and
+    // style given, and comes back in them without a note.
+    let (warnings, td, back) = saved("ロクテスト角ゴ", "Bold");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(td.contains("-Bold)") && !td.contains("LoctestGothic-W3)"), "{td}");
+    assert_eq!(back, ("ロクテスト角ゴ".to_string(), "Bold".to_string()));
+    let (warnings, td, back) = saved("Loctest Missing", "W3");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(td.contains("Loctest Missing-W3)"), "{td}");
+    assert_eq!(back, ("Loctest Missing".to_string(), "W3".to_string()));
+}
+
+/// Type named by a localized family whose face shares its PostScript name and version with a face
+/// of another family is still written under that PostScript name, and the save reports that its
+/// font is lost: the reader takes the other family's face for the name.
+#[test]
+fn type_in_a_localized_family_with_an_ambiguous_postscript_name_is_reported() {
+    let db = vectorcraft_text::FontDb::global();
+    let first = vectorcraft_text::test_fonts::named_copy(true, ("Locdupsave First", "Regular", "", "LocdupsaveShared-Regular")).unwrap();
+    assert_eq!(db.add_font(first), 1);
+    let second =
+        vectorcraft_text::test_fonts::localized_font("Locdupsave Second", "ロクデュプセーブ第二", "Regular", "LocdupsaveShared-Regular").unwrap();
+    assert_eq!(db.add_font(second), 1);
+
+    let runs = [("Lost", "ロクデュプセーブ第二", None)];
+    let (warnings, back) = fonts_saved(&runs);
+    assert_eq!(warnings, [writer::TYPE_ATTRIBUTES]);
+    assert_eq!(back.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["Locdupsave First"]);
+    let td = text_document(&program(&runs_doc(&runs)));
+    assert!(td.contains("LocdupsaveShared-Regular) /2 1"), "{td}");
 }
 
 /// A version string longer than the reader takes (256 bytes) isn't one it can pick a copy by: type
@@ -13612,6 +13816,67 @@ fn an_envelope_of_type_is_read_back_live_with_its_type() {
     }
 }
 
+/// Type in an envelope's contents bound to a text variable keeps its binding: written live, with
+/// Edit Contents off and on, the envelope opens live again with the variable binding its type, and
+/// again when saved as it opened.
+#[test]
+fn type_in_an_envelope_keeps_its_text_variable() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let typed = |n: &Node| match &n.kind {
+            NodeKind::Envelope { content, .. } => content.iter().filter(|c| matches!(c.kind, NodeKind::Text(_))).map(|c| c.id).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        for round in ["saved", "saved again"] {
+            let what = format!("editing {editing}, {round}");
+            let mut doc = alone(envelope.clone());
+            doc.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+            for id in typed(&envelope) {
+                doc.variables.bind(id, "name");
+            }
+            let (p, warnings) = private_data(&doc, &opts()).unwrap();
+            assert!(!warnings.iter().any(|w| w == writer::ENVELOPES || w == writer::BINDINGS), "{what}: {warnings:?}");
+            let mut page = doc.clone();
+            let ids: Vec<vectorcraft_doc::NodeId> = page.layers[0].children().into_iter().flatten().map(|n| n.id).collect();
+            for id in ids {
+                if let Some(n) = page.node_mut(id) {
+                    *n = vectorcraft_effects::expand_live_deep(Some(&doc), n);
+                }
+            }
+            let (read, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, false, 1.0);
+            assert!(layers, "{what}: {notes:?}");
+            let top = read.layers[0].children().cloned().unwrap_or_default();
+            let [back] = top.as_slice() else { panic!("{what}: {top:#?} {notes:?}") };
+            let bound = typed(back);
+            assert_eq!(bound.len(), 1, "{what}: {back:#?} {notes:?}");
+            assert_eq!(read.variables.objects_of("name"), bound, "{what}: {notes:?}");
+            envelope = (**back).clone();
+        }
+    }
+}
+
+#[test]
+fn type_grouped_inside_an_envelope_warns_that_its_binding_is_omitted() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for editing in [false, true] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut envelope = typed_envelope_node(&mut doc, live_envelope_kinds()[0].1.clone(), editing);
+        let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+        let text = content.pop().expect("the envelope contains a text object");
+        let text_id = text.id;
+        content.push(Arc::new(Node::group(doc.alloc_id(), vec![text])));
+        let mut doc = alone(envelope);
+        doc.variables.variables.push(Variable { name: "name".into(), kind: VariableKind::Text });
+        doc.variables.bind(text_id, "name");
+
+        let (_, warnings) = private_data(&doc, &opts()).unwrap();
+        assert!(!warnings.iter().any(|warning| warning == writer::ENVELOPES), "editing {editing}: {warnings:?}");
+        assert!(warnings.iter().any(|warning| warning == writer::BINDINGS), "editing {editing}: {warnings:?}");
+    }
+}
+
 /// A top object over (30, 10)-(170, 90) whose top side is `top` straight segments, falling and
 /// rising by 10 pt between its anchors, and whose other sides are one straight segment each.
 fn uneven_top_object(top: usize) -> kurbo::BezPath {
@@ -16182,12 +16447,7 @@ fn grid_mesh(r: Rect, rows: u32, cols: u32, color: impl Fn(usize, usize) -> Colo
     let pts = grid_points(r, rows, cols);
     let handles = smooth_handles(rows, cols, &pts);
     let width = cols as usize + 1;
-    let points = pts
-        .iter()
-        .zip(handles)
-        .enumerate()
-        .map(|(i, (p, h))| MeshPoint { p: *p, color: color(i / width, i % width), opacity: 1.0, handles: h })
-        .collect();
+    let points = pts.iter().zip(handles).enumerate().map(|(i, (p, h))| MeshPoint::new(*p, color(i / width, i % width), 1.0, h)).collect();
     GradientMesh { rows, cols, points }
 }
 

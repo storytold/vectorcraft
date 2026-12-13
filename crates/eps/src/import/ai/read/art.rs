@@ -111,7 +111,26 @@ impl<'a> Reader<'a> {
         n.knockout_shape = gs.knockout_shape;
         // An `Xy` before the text object was the object's, not its layer's, when the layer's `LB` follows.
         self.layer_state = None;
+        // The story's XML id (`AI11_StoryUID` in its `/StoryDictionary`), which the variable
+        // library's text variables bind it by, besides the object's own `AI10_ArtUID`: the first
+        // frame's slot is the story's. A story written twice, plainly and on `%_` lines, keeps
+        // the plain copy's slot, the one [`super::containers::drop_commented_copies`] keeps. Any
+        // other object with the id, as two objects with one id, leaves the id to neither.
         let hidden = self.obj_hidden;
+        if let Some(s) = story
+            && frame == 0
+            && let Some(uid) = o.obj("StoryDictionary").and_then(|d| d.obj("AI11_StoryUID")).and_then(Obj::content_text).filter(|u| !u.is_empty())
+        {
+            let copy = |seen: &NodeId| self.story_slots.get(seen) == Some(&s);
+            match self.xml_ids.get(&uid).copied().flatten() {
+                Some(seen) if hidden && !self.hidden_ids.contains(&seen) && copy(&seen) => {}
+                Some(seen) if !hidden && self.hidden_ids.contains(&seen) && copy(&seen) => {
+                    self.xml_ids.insert(uid, Some(n.id));
+                }
+                _ => super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, n.id),
+            }
+            self.story_slots.insert(n.id, s);
+        }
         self.add(n, hidden)
     }
 
@@ -496,6 +515,9 @@ impl<'a> Reader<'a> {
             self.image_link = Self::image_link(&vals);
             return Ok(());
         }
+        if let Some(raster) = &mut self.raster {
+            raster.header_read = true;
+        }
         self.linked_image(vals, hidden)
     }
 
@@ -524,6 +546,9 @@ impl<'a> Reader<'a> {
     /// An image of operands `vals` and samples `data` (`decoded`: bytes already, whatever the
     /// operands say).
     pub(super) fn image_from(&mut self, vals: Vec<V>, data: &[u8], decoded: bool) -> Result<(), String> {
+        if let Some(raster) = &mut self.raster {
+            raster.header_read = true;
+        }
         // A file `XG` named before this image isn't the file of a later `XF`.
         self.image_link = None;
         let space = self.raster.as_ref().and_then(|r| r.space.clone()).unwrap_or_default();
@@ -567,6 +592,9 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image whose data is cut short was left out");
             return Ok(());
         };
+        if alpha_len > 0 && opacity.is_none() {
+            self.images_incomplete = true;
+        }
         let opacity = opacity.filter(|_| alpha_len > 0);
         // An image in one ink's Separation space (`XC`): its samples are the ink's tints, the most
         // at 100 % (255, or a set bit). It comes in as a grayscale image of them, black at 100 %,
@@ -843,9 +871,11 @@ impl<'a> Reader<'a> {
         self.add_image_colorized(im, mask, colorize, self.image_hidden)
     }
 
-    /// An image that isn't read is left out, with `warning`; in a symbol's art, the symbol isn't
-    /// read whole, so its instances come in as the page draws them.
+    /// Leave the image out with `warning`. In a symbol's art, the symbol is not read whole,
+    /// so its instances come in as the page draws them. Mark the pattern tile or symbol
+    /// being read as incomplete.
     fn image_left_out(&mut self, warning: &str) {
+        self.images_incomplete = true;
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {

@@ -1,10 +1,12 @@
 use craft::automation::ControlChannel;
+use craft::color_ui::ui::InkDecimals;
 use craft::host::{AppInfo, Host, Wake};
 use craft::layers::ui::filter::ObjectsSearch;
 use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{ActiveLook, PushButtonLook};
+use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
 use craft::ui::contract::{Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
 use craft::ui::docking::{FloatingGroupLook, IconGroupSeparator};
@@ -20,7 +22,7 @@ use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogButtonLook, QuietTitleRow};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, CanvasPanel, Slot};
-use craft::ui::style::TrackFill;
+use craft::ui::style::{ModalBackdrop, TrackFill};
 use craft::ui::tabs::{DocumentTabLook, TabCloseLook};
 use craft::ui::text::{NumberLook, NumberPrecision};
 use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
@@ -74,6 +76,7 @@ impl VectorcraftApp {
     /// and the like). It registers the app's icon sets, starts cataloguing the installed fonts at
     /// once, gives Data Recovery the host's store and makes a view for each open document.
     pub fn new(mut session: Session, mut services: Services) -> Self {
+        session.subscribe_swatch_changes();
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::icons::register();
         craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
@@ -136,6 +139,7 @@ impl VectorcraftApp {
                 view_sized_bounds: None,
                 web_patch_renderer: None,
                 reused: None,
+                isolation_frame: None,
                 waits_for_still: cfg!(target_arch = "wasm32"),
                 still: None,
                 fill: None,
@@ -144,18 +148,23 @@ impl VectorcraftApp {
                 worker_started: false,
                 slices: None,
                 print_tiling: None,
+                print_tiling_failed: None,
+                print_ppd_watch: Default::default(),
                 live_paint_gaps: None,
                 find_font: None,
                 missing_fonts: vec![],
                 hidden_chars: Default::default(),
                 spelling: Default::default(),
                 text_nodes: Default::default(),
+                plugin_overlays: None,
                 momentary: None,
                 hand: None,
                 zoom_tool: None,
                 rotate_view_tool: None,
                 selection_box: None,
                 selection_bounds: None,
+                selection_descriptions: Default::default(),
+                selection_document_uid: None,
                 selection_marks: None,
                 content_bounds: Vec::new(),
                 variable_rows: None,
@@ -168,14 +177,20 @@ impl VectorcraftApp {
                 view_moved: None,
                 hover_cursor: None,
                 hover_object: None,
+                hover_outline: Default::default(),
                 grab: None,
                 carry_target: None,
                 last_drag: None,
                 escaped_press: false,
+                press_selection: None,
                 pressed_at: None,
                 keys_at: None,
                 host_caps_lock: None,
+                theme_handle_side: None,
                 committed_preview: false,
+                value_keys: vec![],
+                value_said: None,
+                contour_edit: None,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,
@@ -265,11 +280,14 @@ impl VectorcraftApp {
             menus: Default::default(),
             shortcuts_dialog: None,
             shortcut_overrides: Default::default(),
+            shortcuts_pinned: None,
             told: Default::default(),
             missing_font_edit_token: None,
             held: Default::default(),
             document_setup_source: None,
             edit_scopes: Default::default(),
+            edit_previews: Default::default(),
+            settled_previews: Default::default(),
             command_dialog: Default::default(),
             effect_dialogs: Default::default(),
             three_d_dialog: None,
@@ -494,12 +512,18 @@ impl VectorcraftApp {
 
     /// A window's raw input, before egui and the keys read it (the host's `raw_input_hook`).
     pub fn raw_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        self.raw_input_with_removed_keys(ctx, raw, |_| {});
+    }
+
+    /// Reports the original indices of key events removed from this input.
+    pub fn raw_input_with_removed_keys(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput, removed: impl FnMut(usize)) {
         // AppKit consumes the key-down and winit can already have queued its key-up.
         // Poll before the runtime orders the press and release in this frame's input.
         if let Some(menu) = self.services.native_menu.as_mut() {
             menu.poll(ctx);
         }
-        crate::type_editing::keep_layout_text(self, ctx, raw);
+        crate::type_editing::keep_layout_text(self, ctx, raw, removed);
+        crate::canvas::value_box::note_keys(self, ctx, raw);
     }
 
     /// What the runtime gets before each frame, from `embed::before_input`: the commands the last
@@ -583,6 +607,7 @@ impl VectorcraftApp {
 
     /// [`Self::tick`]'s work.
     fn tick_frame(&mut self, ctx: &egui::Context) {
+        self.drop_formats_after_direct_editor_copy(ctx);
         self.ticked_pass = Some(ctx.cumulative_pass_nr());
         if ctx.current_pass_index() == 0 {
             self.perf.early_events_ms = 0.0;
@@ -600,6 +625,7 @@ impl VectorcraftApp {
         let now = self.now();
         self.perf.fps = self.frame_rate.frame(now, self.perf.frame_ms / 1000.0);
         self.sync_views();
+        self.canvas.selection_descriptions.retain(|uid, _| self.view_uids.contains(uid));
         // With no document open too, so closing the last one stops the host reading the wheel. A
         // held press, whose previews change the document each frame, keeps what it was told.
         if self.canvas.grab.is_none() {
@@ -713,6 +739,10 @@ impl VectorcraftApp {
         if self.session.poll_language_packs() {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
+        // Type measured before the fonts changed is laid out again once nothing is under way in
+        // its document. What it waits for ends with input or a command, each of which brings a
+        // frame, so a wait asks for none.
+        self.session.poll_fonts();
         crate::language_packs::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
@@ -739,6 +769,8 @@ impl VectorcraftApp {
         // A `prefs.reset` run in this frame outside `Self::run` (a script's, say): the pass that follows draws the
         // reset rows.
         prefs_dialog::apply_prefs_resets(self);
+        // Interface state loaded or merged from another window this frame brings its workspace's units.
+        crate::workspaces::sync_units(self);
     }
 
     /// The canvas panel's body: the document tabs, then the canvas (a pane for each document while
@@ -805,6 +837,9 @@ impl VectorcraftApp {
         if let Err(msg) = file_access::confine(confined.as_ref(), || {
             vectorcraft_engine::guard::catch_panic(|| {
                 self.handle_input(&ctx);
+                if cfg!(target_arch = "wasm32") {
+                    crate::ui_fonts::retry_failed_languages(&ctx, i18n::served_faces());
+                }
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
                 io::save::after_ui(self, &ctx);
@@ -875,17 +910,20 @@ impl VectorcraftApp {
             .screen_mode(Bind::given(given))
             .allow_reveal(!self.ui.presenting())
             .body(|ui, cx, app: &mut VectorcraftApp| {
-                panel_docking::show(app, ui, cx.shell().is_some_and(|shell| shell.panels_hidden()));
+                panel_docking::show(app, ui, cx.shell().as_ref());
                 crate::place::window_files(app, ui);
             });
         // The shell shows the window's dialogs under these words. Temporary: removed once the craft-libs pin includes
         // storytold/craft-libs#4891 and #5291 (`dialogs::shell_words`).
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
+        crate::font_studio::show(self, &ctx);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
         }
+        // The shell's current visibility is available only after its pass, including Tab hiding.
+        panels::properties::cancel_hidden_focus(self);
         panels::learn::locate::tidy(self, &ctx);
         crate::doc_windows::show(self, ui);
         export_progress::show(self, ui);
@@ -977,6 +1015,11 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // whole and lengths to a thousandth of a point (357.114 pt).
     root.values.set(NumberPrecision::Measured);
     root.values.set(NumberLook::Inline);
+    // The canvas's rulers carry no text or page ruler markers, so their strips are the framework's slim ones.
+    root.values.set(RulerStrip::Slim);
+    // CMYK and Gray percents show and take up to two decimals ("74.61") in every row built on the framework's rule for
+    // an ink percent: the Color panel's, the Color Picker's CMYK fields and the gradient stop pop-up's.
+    root.values.set(InkDecimals::Hundredths);
     // Push buttons that ask for no look are filled tiles with no edge at rest, as production's were.
     root.values.set(PushButtonLook::Filled);
     // Every icon button that is on (the current tool, Snap, Guides, a panel toggle) shows production's highlight: the
@@ -1004,6 +1047,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(FloatingGroupLook::Palette);
     root.values.set(TrackFill::Accent);
     root.values.set(DialogButtonLook::Filled);
+    // The window behind a dialog keeps its colors: the dialog stands on its border and shadow, and still takes every
+    // press and key.
+    root.values.set(ModalBackdrop::Clear);
     // Sections stand apart with production's room around their dividers.
     root.values.set(SectionRhythm::Spaced);
     // The Properties kind line ("Ellipse") heads the sections under it, so the first draws no divider above it, as

@@ -20,6 +20,7 @@ fn extras_are_written_flat_in_order() {
         e.slice = Some(Box::default());
         e.perspective = Some(Box::new(crate::PerspectiveAttachment::new("left", 1.0)));
         e.live_paint_gaps = Some(Box::default());
+        e.colorize_opaque = true;
         e.compound_shape = true;
         e.shape_mode = crate::ShapeMode::Exclude;
         e.envelope_edit_margin = Some([0.5, 0.5, 0.25, 0.25]);
@@ -69,6 +70,7 @@ fn extras_are_written_flat_in_order() {
         "bbox_angle",
         "perspective",
         "live_paint_gaps",
+        "colorize_opaque",
         "compound_shape",
         "shape_mode",
         "envelope_edit_margin",
@@ -78,6 +80,7 @@ fn extras_are_written_flat_in_order() {
     ];
     assert_eq!(keys, order);
     assert_eq!(v["shape_mode"], "exclude");
+    assert_eq!(v["colorize_opaque"], true);
     assert_eq!(v["pixel_aligned"], true);
     assert_eq!(v["warp_piece"], true);
     assert_eq!(v["clip_pieces"], true);
@@ -93,6 +96,33 @@ fn extras_are_written_flat_in_order() {
     n.extras_mut().mask = None;
     assert!(n.extras_box().is_none());
     assert_eq!(n.extras(), &NodeExtras::default());
+}
+
+/// An image that shows its inks through the profile its file embeds is saved and read back that
+/// way; an image saved without the field, or with it false, shows them through the working
+/// profile, and the field is not read for other objects.
+#[test]
+fn an_images_embedded_profile_choice_is_saved_and_read_back() {
+    let im =
+        crate::ImageObject { key: "pic".into(), width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let mut n = Node::new(NodeId(1), NodeKind::Image(Box::new(im)));
+    let plain = serde_json::to_value(&n).unwrap();
+    assert!(plain.get("embedded_profile").is_none(), "not written unset");
+    n.extras_mut().embedded_profile = true;
+    let v = serde_json::to_value(&n).unwrap();
+    assert_eq!(v["embedded_profile"], true);
+    let back: Node = serde_json::from_value(v.clone()).unwrap();
+    assert!(back.extras().embedded_profile);
+    assert_eq!(back, n);
+    let old: Node = serde_json::from_value(plain).unwrap();
+    assert!(!old.extras().embedded_profile, "files without the field keep the working profile");
+    let mut off = v;
+    off["embedded_profile"] = false.into();
+    assert!(!serde_json::from_value::<Node>(off).unwrap().extras().embedded_profile);
+    let mut path = serde_json::to_value(Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 2.0)), Appearance::default_art())).unwrap();
+    path["embedded_profile"] = true.into();
+    let path: Node = serde_json::from_value(path).unwrap();
+    assert!(!path.extras().embedded_profile && path.extras_box().is_none(), "kept for images only");
 }
 
 #[test]
@@ -808,7 +838,7 @@ const GUIDE_LAYER_GUIDES: usize = GUIDE_CHAIN as usize + 2 + 1;
 fn guide_layers() -> (Node, Arc<Node>, Arc<Node>) {
     let rect = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
     let guide = |id: u64| {
-        let kind = NodeKind::RulerGuide { vertical: id.is_multiple_of(2), pos: id as f64, artboard: id.is_multiple_of(3).then_some(7) };
+        let kind = NodeKind::RulerGuide { vertical: id.is_multiple_of(2), pos: id as f64, angle: 0.0, artboard: id.is_multiple_of(3).then_some(7) };
         let mut g = Node::new(NodeId(id), kind);
         g.locked = id.is_multiple_of(5);
         Arc::new(g)
@@ -933,8 +963,8 @@ fn mapping_ruler_guide_positions_looks_at_each_child_of_nested_layers_once() {
     let held = super::ops::held_guides(&n, &pick).unwrap();
     assert_eq!(looked.get(), GUIDE_LAYER_CHILDREN, "each child of the layers is looked at once");
     let mut seen = vec![];
-    super::ops::map_held(&mut n, held, &mut |vertical, pos| {
-        seen.push((vertical, *pos));
+    super::ops::map_held(&mut n, held, &mut |vertical: &mut bool, pos: &mut f64, _: &mut f64| {
+        seen.push((*vertical, *pos));
         *pos = *pos * 2.0 + 1.0;
     });
     assert_eq!(looked.get(), GUIDE_LAYER_CHILDREN, "changing looks at nothing again");
@@ -1053,4 +1083,58 @@ fn changed_nodes_pairs_moved_nodes_by_id() {
     assert_eq!(changed, [(2, NodeId(1), Some(NodeId(1)))]);
     assert!(changed_nodes(&[], &after).map(|(_, _, b)| b).all(|b| b.is_none()), "every node is new against an empty list");
     assert_eq!(changed_nodes(&[], &after).count(), 3);
+}
+
+/// Clipping marks survive on their intended containers, with old files and wrong kinds staying plain.
+#[test]
+fn clipping_marks_read_only_for_their_container_kind() {
+    let path = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let plain = Node::group(NodeId(2), vec![Arc::new(path.clone())]);
+    let mut clip = plain.clone();
+    clip.set_clips(true);
+    for (node, overlap, wrapper) in [(path, false, false), (plain, true, false), (clip, false, true)] {
+        let mut value = serde_json::to_value(&node).unwrap();
+        let old: Node = serde_json::from_value(value.clone()).unwrap();
+        assert!(!old.extras().clip_intersect && !old.extras().clip_wrapper, "old files have no marks");
+        value["clip_intersect"] = true.into();
+        value["clip_wrapper"] = true.into();
+        let back: Node = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!((back.extras().clip_intersect, back.extras().clip_wrapper), (overlap, wrapper));
+        let roundtrip: Node = serde_json::from_value(serde_json::to_value(&back).unwrap()).unwrap();
+        assert_eq!(roundtrip, back);
+        value["clip_intersect"] = "invalid".into();
+        assert!(serde_json::from_value::<Node>(value).is_err(), "malformed marks fail to read");
+    }
+}
+
+/// Changing clipping kind normalizes marks just as saving and reopening would.
+#[test]
+fn clipping_kind_transitions_normalize_marks() {
+    let mut group = Node::group(NodeId(1), vec![]);
+    group.extras_mut().clip_intersect = true;
+    group.set_clips(false);
+    assert!(group.extras().clip_intersect, "a plain overlap mask keeps its region");
+    group.set_clips(true);
+    assert!(!group.extras().clip_intersect, "a clipping container cannot also be an overlap mask");
+    group.extras_mut().clip_wrapper = true;
+    group.set_clips(true);
+    assert!(group.extras().clip_wrapper, "an unchanged clip group keeps its release behavior");
+    let saved: Node = serde_json::from_value(serde_json::to_value(&group).unwrap()).unwrap();
+    group.set_clips(false);
+    let mut reopened = saved;
+    reopened.set_clips(false);
+    assert_eq!(group, reopened, "release behaves the same before and after reopening");
+    assert!(!group.extras().clip_wrapper, "a plain group cannot remain a generated clip wrapper");
+    group.set_clips(true);
+    assert!(!group.extras().clip_wrapper, "a later toggle cannot revive the old release behavior");
+    let mut layer = Node::layer(NodeId(2), "Layer", LayerColor::Preset(0));
+    layer.extras_mut().clip_intersect = true;
+    layer.extras_mut().clip_wrapper = true;
+    layer.set_clips(true);
+    assert!(!layer.extras().clip_intersect && !layer.extras().clip_wrapper, "layers have neither group mark");
+    let mut path = Node::path(NodeId(3), PathData::default(), Appearance::default());
+    let before = path.clone();
+    path.set_clips(true);
+    path.set_clips(false);
+    assert_eq!(path, before, "unsupported kinds remain untouched");
 }

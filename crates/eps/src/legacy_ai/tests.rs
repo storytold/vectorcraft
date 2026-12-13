@@ -505,7 +505,8 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
 
 /// The legacy `.ai` `bytes` run as a PostScript program (VectorCraft's PostScript reader, with the
 /// file's prolog) draws as `doc`, written with options `o` (its first artboard the file's), prints
-/// ([`as_printed`]): the same art in the same places, in the same colours.
+/// ([`as_printed`]): the same art in the same places, in the same colours. Both are drawn in the
+/// color mode the program's page opens in, since a CMYK document draws its colors as inks.
 fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let text = String::from_utf8_lossy(bytes);
     let nums = |key: &str| -> Vec<f64> {
@@ -518,10 +519,11 @@ fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let board = doc.artboards[0].rect;
     let there = Rect::new(board.x0 + llx, board.y0 + top - ury, board.x0 + urx, board.y0 + top - lly);
     let scale = 300.0 / (urx - llx).max(ury - lly).max(1.0);
-    let want = vectorcraft_render::Renderer::new().render_region(&as_printed(doc, o), there, scale, true);
+    let mut printed = as_printed(doc, o);
     let drew = match crate::import_with(bytes, false) {
         Ok(page) => {
             assert!(!page.preview, "read as its program");
+            printed.color_mode = page.document.color_mode;
             vectorcraft_render::Renderer::new().render_region(&page.document, Rect::new(0.0, 0.0, urx - llx, ury - lly), scale, true)
         }
         // A page that marks nothing (type alone): blank.
@@ -530,6 +532,7 @@ fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
         }
         Err(e) => panic!("the file doesn't run as PostScript: {e}"),
     };
+    let want = vectorcraft_render::Renderer::new().render_region(&printed, there, scale, true);
     assert_eq!((drew.width, drew.height), (want.width, want.height));
     let differ = drew
         .pixels
@@ -1158,6 +1161,71 @@ fn image_masks_are_for_images_the_writer_draws_as_they_are() {
     assert!(writes_image_mask(&doc, &n));
     let big = colorized_image(&mut doc, (8193, 8193), vec![255; 8193 * 8193], &paint, (10.0, 10.0));
     assert!(!writes_image_mask(&doc, &big));
+}
+
+/// An opaque colorized image of black and white pixels is no image mask: it is written with its
+/// color over white in its pixels, which is how it draws, so no transparency warning comes with it.
+#[test]
+fn an_opaque_colorized_image_is_written_over_white() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.layers.clear();
+    let layer = doc.add_layer(Some("Art"));
+    let paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut n = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    assert!(!writes_image_mask(&doc, &n));
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let xi = images[0].iter().find(|l| l.ends_with(" XI")).copied().unwrap_or_default();
+    assert!(xi.ends_with(" 0 0 2 1 2 1 8 3 0 0 0 0 XI"), "{xi}");
+    let data: Vec<&str> = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    assert_eq!(data.concat(), "FF0000FFFFFF");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+/// An opaque colorized image in a CMYK color writes a midtone as the color at that tint, its inks
+/// scaled before the conversion to RGB, and paper for its white pixel.
+#[test]
+fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
+    let mut doc = Document::new(200.0, 100.0);
+    let color = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let mut n = colorized_image(&mut doc, (2, 1), vec![128, 255], &Paint::solid(color), (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, n).unwrap();
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    let samples: Vec<u8> =
+        hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
+    let expected = color.tinted(127.0 / 255.0).to_rgb().map(|v| (v * 255.0).round() as u8);
+    assert_eq!(samples.len(), 6);
+    let close = (0..3).all(|c| samples[c].abs_diff(expected[c]) <= 1);
+    assert!(close, "{samples:?}, expected {expected:?}");
+    assert_eq!(samples[3..], [255; 3]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+/// An opaque colorized image in a spot color is written in RGB, so the export warns that the
+/// spot color is left out.
+#[test]
+fn an_opaque_colorized_image_in_a_spot_color_warns_that_the_ink_is_left_out() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.layers.clear();
+    let layer = doc.add_layer(Some("Art"));
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Spot Red".into(), paint: Paint::solid(red), global: true, spot: true });
+    let paint = Paint::Solid { color: red, swatch: Some("Spot Red".into()), tint: 1.0 };
+    let mut n = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = write(&doc);
+    assert_eq!(out.warnings, [IMAGE_INK]);
 }
 
 #[test]
@@ -1960,6 +2028,59 @@ fn losses_are_warned() {
     let doc = crate::import(&write(&doc).bytes).unwrap().document;
     let last = children(&doc.layers[0]).last().unwrap();
     assert!(matches!(&last.kind, NodeKind::Group { children, .. } if children.len() == 1), "{:?}", last.kind);
+}
+
+/// Fills, strokes, objects and layers at opacity 0 draw nothing, and the format has no opacity:
+/// none of them is painted (a path's own fill and stroke, an object in a group, the opaque art of
+/// a group at opacity 0, a layer's art), the opaque square beside them is, and the file prints as
+/// the canvas draws the document ([`write`] runs it).
+#[test]
+fn art_at_opacity_0_is_not_painted() {
+    let green = || Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), red(), Paint::None);
+    let mut items = shape(&mut doc, shapes::rectangle(Rect::new(60.0, 10.0, 90.0, 40.0)), green(), green());
+    for item in &mut items.appearance.items {
+        match item {
+            AppearanceItem::Fill(f) => f.opacity = 0.0,
+            AppearanceItem::Stroke(s) => s.opacity = 0.0,
+        }
+    }
+    let mut object = shape(&mut doc, shapes::rectangle(Rect::new(110.0, 10.0, 140.0, 40.0)), green(), Paint::None);
+    object.opacity = 0.0;
+    let group = Node::group(doc.alloc_id(), vec![Arc::new(object)]);
+    let opaque = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 50.0, 40.0, 80.0)), green(), Paint::None);
+    let mut clear_group = Node::group(doc.alloc_id(), vec![Arc::new(opaque)]);
+    clear_group.opacity = 0.0;
+    for n in [square, items, group, clear_group] {
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let clear = doc.add_layer(Some("Clear"));
+    let on_clear = shape(&mut doc, shapes::rectangle(Rect::new(160.0, 10.0, 190.0, 40.0)), green(), Paint::None);
+    doc.insert(Some(clear), usize::MAX, on_clear).unwrap();
+    if let Some(l) = doc.layers.iter_mut().find(|l| l.id == clear) {
+        Arc::make_mut(l).opacity = 0.0;
+    }
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    assert!(text.contains("1 0 0 Xa\n"), "the opaque square is painted: {text}");
+    assert!(!text.contains("0 1 0 Xa") && !text.contains("0 1 0 XA"), "nothing at opacity 0 is painted: {text}");
+}
+
+/// A paint that isn't a color is written as a color, not black: a gradient as its stops' average
+/// color, a pattern and a gradient without stops as a middle gray.
+#[test]
+fn paints_that_are_not_colors_are_written_as_their_nearest_colors() {
+    let doc = Document::new(100.0, 100.0);
+    let w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+    let gradient = |stops| w.ink(&Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+    let purple = gradient(vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))]);
+    assert!(
+        matches!(purple, encoding::Ink::Rgb(_, [r, g, b]) if (r - 0.5).abs() < 0.01 && g < 0.01 && (b - 0.5).abs() < 0.01),
+        "red and blue stops average to purple: {purple:?}"
+    );
+    assert_eq!(gradient(vec![]), encoding::Ink::Gray(0.5));
+    assert_eq!(w.ink(&Paint::Pattern { pattern: "none".into(), xf: Affine::IDENTITY }), encoding::Ink::Gray(0.5));
 }
 
 #[test]
@@ -2900,5 +3021,85 @@ fn graphs_the_records_cant_keep_are_written_as_their_art() {
             count
         };
         assert_eq!(paths(&read.document), paths(&doc), "{what}: the graph's art is kept");
+    }
+}
+
+/// Source alpha is scanned once per warped source, including after a failed source.
+#[test]
+fn opaque_warped_images_cache_alpha_and_reset_for_the_next_source() {
+    // GUARDS: each opaque warped piece rescanned all source pixels for transparency.
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    let paint = Paint::solid(Color::gray(1.0));
+    for (index, alpha) in [255, 96, 255].into_iter().enumerate() {
+        let mut photo = colorized_image(&mut doc, (16, 16), vec![0; 256], &paint, (10.0, 10.0));
+        photo.extras_mut().colorize_opaque = true;
+        if let NodeKind::Image(im) = &mut photo.kind {
+            im.key = format!("source-{index}");
+        }
+        let NodeKind::Image(im) = &photo.kind else { panic!("image") };
+        let mut png = vec![];
+        image::GrayAlphaImage::from_raw(16, 16, [0, alpha].repeat(256))
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        doc.images.insert(im.key.clone(), ImageBlob::png(png));
+        let warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+        doc.insert(Some(layer), usize::MAX, warped).unwrap();
+        if alpha == 96 {
+            let broken = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (200.0, 10.0));
+            let NodeKind::Image(im) = &broken.kind else { panic!("image") };
+            doc.images.insert(im.key.clone(), ImageBlob::png(vec![1, 2, 3]));
+            doc.insert(Some(layer), usize::MAX, broken).unwrap();
+        }
+    }
+    super::writer::ALPHA_RUNS.with(|n| n.set(0));
+    let out = write(&doc);
+    assert_eq!(super::writer::ALPHA_RUNS.with(std::cell::Cell::get), 3, "one scan per consecutive source");
+    assert_eq!(out.warnings, [IMAGE_ALPHA, UNDECODED], "the broken source is reported and later sources still export");
+    assert!(rasters(std::str::from_utf8(&out.bytes).unwrap()).len() > 3, "each source has multiple pieces");
+}
+
+/// Flattening an opaque tint over white matches explicit RGB pixels of that tint and alpha.
+#[test]
+fn opaque_tint_alpha_flattens_after_rgb_conversion() {
+    // GUARDS: multiplying darkness by alpha before conversion changes nonlinear tint colors.
+    let color = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let samples = |doc: &Document| {
+        let text = String::from_utf8(write(doc).bytes).unwrap();
+        let images = rasters(&text);
+        assert_eq!(images.len(), 1);
+        let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+        hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect::<Vec<_>>()
+    };
+    for alpha in [0, 96, 255] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut node = colorized_image(&mut doc, (2, 1), vec![0, 128], &Paint::solid(color), (10.0, 10.0));
+        let NodeKind::Image(im) = &node.kind else { panic!("image") };
+        let key = im.key.clone();
+        let mut png = Vec::new();
+        image::GrayAlphaImage::from_raw(2, 1, vec![0, alpha, 128, alpha])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        doc.images.insert(key.clone(), ImageBlob::png(png));
+        node.extras_mut().colorize_opaque = true;
+        let id = node.id;
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let actual = samples(&doc);
+        let rgba: Vec<_> = [255u8, 127]
+            .into_iter()
+            .flat_map(|dark| {
+                let [r, g, b] = color.tinted(f32::from(dark) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                [r, g, b, alpha]
+            })
+            .collect();
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(2, 1, rgba).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        doc.images.insert(key, ImageBlob::png(png));
+        doc.node_mut(id).unwrap().extras_mut().colorize = None;
+        let expected = samples(&doc);
+        assert_eq!(actual.len(), 6);
+        assert_eq!(actual, expected, "alpha {alpha}: tint pixels must flatten like explicit color pixels");
     }
 }

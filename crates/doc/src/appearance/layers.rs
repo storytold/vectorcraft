@@ -36,6 +36,10 @@ fn one() -> f32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FillLayer {
     pub paint: Paint,
+    /// Transient source inks retained while exporting generated art. Copies keep attribution
+    /// independently of object ids; serialization and paint evaluation leave it out.
+    #[serde(skip)]
+    pub source_inks: super::PaintSources,
     #[serde(default = "one", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -52,13 +56,17 @@ pub struct FillLayer {
 
 impl FillLayer {
     pub fn new(paint: Paint) -> Self {
-        Self { paint, opacity: 1.0, blend: BlendMode::Normal, visible: true, effects: vec![], overprint: false }
+        Self { paint, source_inks: None, opacity: 1.0, blend: BlendMode::Normal, visible: true, effects: vec![], overprint: false }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StrokeLayer {
     pub paint: Paint,
+    /// Transient source inks retained while exporting generated art. Copies keep attribution
+    /// independently of object ids; serialization and paint evaluation leave it out.
+    #[serde(skip)]
+    pub source_inks: super::PaintSources,
     /// Weight in points.
     pub width: f64,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -181,6 +189,7 @@ impl StrokeLayer {
     pub fn new(paint: Paint, width: f64) -> Self {
         Self {
             paint,
+            source_inks: None,
             width,
             cap: LineCap::Butt,
             join: LineJoin::Miter,

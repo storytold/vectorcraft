@@ -477,7 +477,7 @@ pub fn written_slices(bp: &BezPath, rule: FillRule, st: &StrokeLayer, outlines: 
     let g = &st.path_gradient()?.gradient;
     let clip = match outlines {
         [one] => one.clone(),
-        _ => vectorcraft_pathops::stroke_region(outlines).to_bezpath(),
+        _ => craft_pathops::stroke_region(outlines).to_bezpath(),
     };
     let grow = if g.stops.iter().all(|s| s.opacity >= 1.0) { SLICE_GROW } else { 0.0 };
     let unrolled = g.unrolled();
@@ -575,7 +575,7 @@ pub fn gradient_meshes(bp: &BezPath, rule: FillRule, st: &StrokeLayer, g: &Gradi
                     handles[H_DOWN] = toward((row < rows).then(|| at(row + 1, col)));
                     handles[H_UP] = toward(row.checked_sub(1).map(|r| at(r, col)));
                     let (color, opacity) = color(level(row, rib).1);
-                    points.push(MeshPoint { p, color, opacity, handles });
+                    points.push(MeshPoint::new(p, color, opacity, handles));
                 }
             }
             GradientMesh { rows: rows as u32, cols: cols as u32, points }

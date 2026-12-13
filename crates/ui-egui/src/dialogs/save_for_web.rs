@@ -58,7 +58,7 @@ pub(crate) struct WebExport {
     kept: Value,
 }
 
-/// The engine's settings keys the dialog does not show; they pass through it unchanged.
+/// Engine settings to keep when the dialog has no matching field.
 const KEPT: [&str; 2] = ["transparencyDither", "transparencyDitherAmount"];
 
 /// The [`KEPT`] keys of the engine's settings `s`.
@@ -152,7 +152,9 @@ fn settings_of(options: &SaveForWebOptions, table: &Value, kept: &Value, path: O
     let mut v = serde_json::to_value(options).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
         if let Some(kept) = kept.as_object() {
-            o.extend(kept.clone());
+            for (key, value) in kept {
+                o.entry(key.clone()).or_insert_with(|| value.clone());
+            }
         }
         let [r, g, b] = options.matte;
         o.insert("matte".into(), json!(format!("#{r:02x}{g:02x}{b:02x}")));

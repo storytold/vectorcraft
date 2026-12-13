@@ -45,6 +45,19 @@ fn the_row_cuts_the_ratio_off_and_fails_aa_just_under_it() {
     assert!(shows(&p, "AA Fail") && shows(&p, "AAA Fail"));
 }
 
+/// A gray of 118.6/255 measures 4.5036:1 on white, but the canvas paints it as #777777 (4.478:1):
+/// the row shows the measured ratio and fails AA, as `color.contrast` rates it.
+#[test]
+fn the_row_fails_aa_for_a_color_that_passes_only_before_8_bit_rounding() {
+    let gray = 118.6 / 255.0;
+    let mut app = app("#000000");
+    app.run("paint.setFill", json!({"color": [gray, gray, gray]})).unwrap();
+    app.run("ui.colorWheel", json!({"contrastBackground": "#ffffff"})).unwrap();
+    let p = Panel::new(app);
+    assert!(shows(&p, "4.50:1"));
+    assert!(shows(&p, "AA Fail") && shows(&p, "AAA Fail"));
+}
+
 #[test]
 fn the_contrast_for_menu_shows_the_categories_in_the_interface_language() {
     use vectorcraft_color::wcag::Category;
@@ -153,6 +166,108 @@ fn the_background_chip_shows_the_black_a_pinned_k_is_measured_as() {
     assert_eq!(p.value("Background").as_deref(), Some("#000000"));
 }
 
+/// With nothing to measure (a hidden fill row), the chip still shows a pinned 100 % K as the black
+/// it is measured as with a rich black Appearance of Black.
+#[test]
+fn the_background_chip_shows_a_pinned_k_as_black_with_nothing_measured() {
+    let mut app = app("#ffffff");
+    app.run("ui.colorWheel", json!({"contrastBackground": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
+    app.session.prefs.black_on_screen = "rich".into();
+    let fill = {
+        let st = app.session.active().unwrap();
+        let n = st.doc.node(st.selection.objects[0]).unwrap();
+        n.appearance.items.iter().position(|i| matches!(i, vectorcraft_doc::AppearanceItem::Fill(_))).unwrap()
+    };
+    app.run("appearance.setItem", json!({"index": fill, "visible": false})).unwrap();
+    let p = Panel::new(app);
+    assert!(shows(&p, "—"), "nothing is measured");
+    assert_eq!(p.value("Background").as_deref(), Some("#000000"));
+}
+
+/// A pinned color reads as the paint commands read it: `{model: "cmyk"}` with a component above 1
+/// is in percent.
+#[test]
+fn a_pinned_cmyk_in_percent_reads_as_the_paint_commands_read_it() {
+    let mut app = app("#000000");
+    app.run("ui.colorWheel", json!({"contrastBackground": {"model": "cmyk", "c": 100, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(app.ui.color_wheel.contrast_background, Some(vectorcraft_color::Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+    let saved: crate::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+    assert_eq!(saved.color_wheel, app.ui.color_wheel, "the saved pin reads back as it was");
+}
+
+/// Saved tagged components retain their stored scale; command inputs still use percentages.
+#[test]
+fn saved_pins_preserve_components_outside_the_unit_range() {
+    let mut app = app("#000000");
+    for c in [50, 150, -50] {
+        app.run("ui.colorWheel", json!({"contrastBackground": {"model": "cmyk", "c": c, "m": 0, "y": 0, "k": 0}})).unwrap();
+        let before = app.ui.color_wheel.clone();
+        let saved: crate::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+        assert_eq!(saved.color_wheel, before, "saved components keep their scale: {c}");
+    }
+    // Older command-shaped pins still load, and malformed tagged pins do not lose other settings.
+    for (pin, expected) in [
+        (json!({"c": 150, "m": 0, "y": 0, "k": 0}), Some(vectorcraft_color::Color::cmyk(1.5, 0.0, 0.0, 0.0))),
+        (json!({"model": "cmyk", "c": 1e300, "m": 0, "y": 0, "k": 0}), None),
+        (json!({"model": "cmyk", "c": "bad", "m": 0, "y": 0, "k": 0}), None),
+        (Value::Null, None),
+    ] {
+        let ui: crate::UiState = serde_json::from_value(json!({"color_wheel": {"contrast": true, "contrastBackground": pin}})).unwrap();
+        assert!(ui.color_wheel.contrast, "other settings survive: {pin}");
+        assert_eq!(ui.color_wheel.contrast_background, expected, "{pin}");
+    }
+}
+
+/// Measurement, fallback contours and Current Color preserve the command's stored components.
+#[test]
+fn pinned_measurements_preserve_cmyk_and_gray_components() {
+    for pin in [
+        json!({"model": "cmyk", "c": 100, "m": 0, "y": 0, "k": 0}),
+        json!({"model": "cmyk", "c": 150, "m": 25, "y": 0, "k": 0}),
+        json!({"model": "cmyk", "c": -0.5, "m": 0, "y": 0, "k": 0}),
+        json!({"model": "cmyk", "c": 0, "m": 150, "y": 0, "k": 0}),
+        json!({"model": "cmyk", "c": 0, "m": 0, "y": 150, "k": 0}),
+        json!({"model": "cmyk", "c": 0, "m": 0, "y": 0, "k": 150}),
+        json!({"model": "gray", "k": 1.5}),
+        json!({"model": "gray", "k": 0.5}),
+        json!({"model": "gray", "k": -0.5}),
+        json!([0.2, 0.4, 0.6]),
+        json!({"l": 55, "a": 20, "b": -10}),
+    ] {
+        let mut app = app("#000000");
+        let stored = vectorcraft_engine::cmd::color_value(&pin).unwrap();
+        let expected = app.session.execute("color.contrast", &json!({"against": pin})).unwrap();
+        app.run("ui.colorWheel", json!({"contrastBackground": pin})).unwrap();
+        let saved: crate::UiState = serde_json::from_value(serde_json::to_value(&app.ui).unwrap()).unwrap();
+        app.ui.color_wheel = saved.color_wheel;
+        let mut panel = Panel::new(app);
+        assert_eq!(panel.app().ui.color_wheel_panel.ratio.as_ref().unwrap().1.as_ref(), Some(&expected), "pin {pin}");
+        assert_eq!(vectorcraft_engine::cmd::color_value(&super::color_json(&stored)), Some(stored), "command round trip {pin}");
+        panel.fx.idle(2);
+        assert_eq!(measured(&panel).as_deref(), expected["against"].as_str(), "cached pin {pin}");
+        let contours = panel.app().ui.color_wheel_panel.lines.as_ref().unwrap().1.clone();
+        panel.run("paint.setFill", json!({"none": true}));
+        assert!(panel.app().ui.color_wheel_panel.ratio.as_ref().unwrap().1.is_none(), "no paint to measure");
+        assert_eq!(panel.value("Background").as_deref(), expected["against"].as_str(), "contours keep pin {pin}");
+        assert_eq!(panel.app().ui.color_wheel_panel.lines.as_ref().unwrap().1, contours, "missing paint keeps the same passing contours");
+        panel.run("paint.setFill", json!({"color": pin, "keepModel": true}));
+        let current = super::color::target_now(&panel.app()).color().unwrap();
+        super::color_wheel::run(&mut panel.app_mut(), "ui.colorWheel.contrastBackground.current", &Value::Null).unwrap().unwrap();
+        assert_eq!(panel.app().ui.color_wheel.contrast_background, Some(current), "Current Color keeps {pin}");
+    }
+}
+
+#[test]
+fn command_colors_keep_large_finite_components_and_reject_nonfinite_components() {
+    use vectorcraft_color::Color;
+    for color in [Color::cmyk(f32::MAX, -0.5, 0.25, 0.0), Color::gray(f32::MAX)] {
+        assert_eq!(vectorcraft_engine::cmd::color_value(&super::color_json(&color)), Some(color));
+    }
+    for color in [Color::cmyk(f32::INFINITY, 0.0, 0.0, 0.0), Color::gray(f32::NAN)] {
+        assert!(vectorcraft_engine::cmd::color_value(&super::color_json(&color)).is_none());
+    }
+}
+
 #[test]
 fn nothing_selected_and_nothing_pinned_shows_no_ratio() {
     let mut app = app("#000000");
@@ -176,6 +291,22 @@ fn the_row_follows_the_default_fill_with_nothing_selected() {
     assert!(shows(&p, "21.00:1"));
     p.run("paint.setFill", json!({"color": "#ffffff"}));
     assert!(shows(&p, "1.00:1"), "white on the pinned white");
+}
+
+/// With nothing selected the row follows a change of new art's opacity too, which leaves the paint
+/// and the document's revision as they are.
+#[test]
+fn the_row_follows_new_arts_opacity_with_nothing_selected() {
+    let mut app = app("#000000");
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("ui.colorWheel", json!({"contrastBackground": "#ffffff"})).unwrap();
+    app.session.paint.appearance = Some(app.session.new_art());
+    let mut p = Panel::new(app);
+    assert!(shows(&p, "21.00:1"));
+    p.app_mut().session.paint.opacity = 0.5;
+    p.fx.idle(2);
+    assert!(shows(&p, "3.97:1"), "black at 50 % on the pinned white");
 }
 
 /// During a drag on the wheel every preview raises the document's revision, and the row asks again
@@ -409,4 +540,33 @@ fn ui_color_wheel_answers_junk_params_without_a_panic() {
     }
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     assert_eq!(app.run("ui.colorWheel", json!({"contrast": true})).unwrap()["contrast"], true);
+}
+
+/// Drawing mode changes do not edit the document, but change which containers draw new art.
+#[test]
+fn the_row_follows_draw_inside_without_a_document_edit() {
+    let mut app = app("#000000");
+    let target = app.session.active().unwrap().selection.objects[0];
+    app.run("object.group", json!({})).unwrap();
+    app.run("transparency.set", json!({"opacity": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.default", json!({})).unwrap();
+    app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+    app.run("ui.colorWheel", json!({"contrastBackground": "#ffffff"})).unwrap();
+    let mut p = Panel::new(app);
+    assert!(shows(&p, "21.00:1"));
+    let revision = p.app().session.active().unwrap().revision;
+    p.app_mut().session.draw_mode = vectorcraft_engine::DrawMode::Inside;
+    p.app_mut().session.draw_inside = Some(target);
+    p.fx.idle(2);
+    let gray = wcag::ratio_text(wcag::contrast_ratio([0.5; 3], [1.0; 3]));
+    assert!(shows(&p, &gray), "Draw Inside measures through the target's group");
+    p.app_mut().session.draw_inside = Some(vectorcraft_doc::NodeId(u64::MAX));
+    p.fx.idle(2);
+    assert!(shows(&p, "21.00:1"), "a stale target falls back to the layer");
+    p.app_mut().session.draw_mode = vectorcraft_engine::DrawMode::Normal;
+    p.app_mut().session.draw_inside = Some(target);
+    p.fx.idle(2);
+    assert!(shows(&p, "21.00:1"), "Normal ignores the remembered target");
+    assert_eq!(p.app().session.active().unwrap().revision, revision);
 }

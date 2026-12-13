@@ -11,6 +11,21 @@ pub use craft_fonts_build::ServedFace;
 /// The craft-fonts faces embedded in the build (empty unless built with `CRAFT_FONTS_DIR`).
 pub static CRAFT_FONTS: &[EmbeddedFace] = include!(concat!(env!("OUT_DIR"), "/craft_fonts.rs"));
 
+/// The bundled Inter Regular, as a fallback face of the interface's font stack: it draws the Latin,
+/// Greek and Cyrillic letters and the symbols (▲ ▼) that the framework's subset of Inter leaves out.
+/// Empty without the `bundled-fonts` feature.
+#[cfg(feature = "bundled-fonts")]
+pub static INTERFACE_FACES: &[EmbeddedFace] = &[EmbeddedFace {
+    family: "Inter",
+    style: "Regular",
+    scripts: &["Latn", "Grek", "Cyrl"],
+    index: 0,
+    bytes: crate::fontdb::INTER_REGULAR,
+    role: None,
+}];
+#[cfg(not(feature = "bundled-fonts"))]
+pub static INTERFACE_FACES: &[EmbeddedFace] = &[];
+
 /// The craft-fonts faces the web build's interface font stack fetches from beside the wasm when its
 /// text needs them: the `startup` and `demand` lines of `crates/text/web-fonts.txt` (empty unless
 /// built with `CRAFT_FONTS_DIR`).
@@ -171,10 +186,10 @@ mod tests {
         let expected: Vec<_> =
             ["Noto Sans Arabic", "Noto Sans Thai", "Noto Sans Georgian"].into_iter().filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n)).collect();
         assert_eq!(startup, expected);
-        // Korean, Devanagari, Gujarati and Lao faces are fetched only on demand, never at startup or
-        // in the background queue every session runs.
+        // Korean, Devanagari, Gujarati, Lao and Hebrew faces are fetched only on demand, never at startup or in
+        // the background queue every session runs.
         let demand: Vec<_> = WEB_FONTS.iter().filter(|w| w.demand).map(|w| w.family).collect();
-        let expected: Vec<_> = ["NanumGothic", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao"]
+        let expected: Vec<_> = ["NanumGothic", "Noto Sans Devanagari", "Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew"]
             .into_iter()
             .filter(|n| CRAFT_FONTS.iter().any(|f| f.family == *n))
             .collect();

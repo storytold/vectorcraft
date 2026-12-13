@@ -37,6 +37,47 @@ impl std::fmt::Debug for NewArtIds {
     }
 }
 
+/// When a document's type was last measured as a whole ([`Document::type_measured`]): the value
+/// a count of font changes had then (the app moves it each time the fonts every document may draw
+/// in change), or 0 when not yet. A document whose value is not the count's now has type laid out
+/// in other fonts. Measuring that finds nothing to change sets it in place ([`TypeMeasured::set`]),
+/// so the document, and every copy that shares it (an undo step), stays the same document. A cache
+/// key, not document content: two documents are equal whatever it holds.
+///
+/// [`Document::type_measured`]: crate::Document::type_measured
+#[derive(Default)]
+pub struct TypeMeasured(std::sync::atomic::AtomicU64);
+
+impl TypeMeasured {
+    /// The count's value when the type was last measured; 0: not yet.
+    pub fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+    /// The type was measured when the count was `generation`.
+    pub fn set(&self, generation: u64) {
+        self.0.store(generation, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Clone for TypeMeasured {
+    fn clone(&self) -> Self {
+        TypeMeasured(std::sync::atomic::AtomicU64::new(self.get()))
+    }
+}
+
+/// A cache key, not document content.
+impl PartialEq for TypeMeasured {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for TypeMeasured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("TypeMeasured").field(&self.get()).finish()
+    }
+}
+
 /// Opacity-mask editing mode: `object`'s mask art lives on the temporary `layer` while editing.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MaskEdit {

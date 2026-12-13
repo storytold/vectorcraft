@@ -1,10 +1,11 @@
 //! Dimension Tool Options, the tool's control strip, and the Properties panel's Dimension section.
 //! Dialog values are drafts until Save, which sets the style of new dimensions.
 use crate::chrome::rank;
-use crate::edits::{EditPath, apply_edits};
+use crate::edits::apply_number;
 use crate::font_menu::{picker_settings, store_picker_settings};
 use crate::panels::{live_run, stroke};
 use crate::{VectorcraftApp, i18n};
+use craft::behavior::Proposal;
 use craft::color_ui::ui::{ColorPickerDialog, ColorPickerResult};
 use craft::font_manager::picker::{FontFilters, FontPicker, FontPickerSettings};
 use craft::theme::variant::Tone;
@@ -12,18 +13,20 @@ use craft::theme::{Rgba, Srgba};
 use craft::ui::buttons::Button;
 use craft::ui::choice::{Checkbox, Segmented, Swatch};
 use craft::ui::contract::overlay::{Dismiss, Outside};
-use craft::ui::contract::{Bind, EditResponse, Entry, FieldLabelRole, Overlay, Props as _, Show as _, ShowContainer as _, SideLabel};
+use craft::ui::contract::{
+    Bind, EditResponse, Entry, FieldLabelRole, LeastWidth, Overlay, POPOVER_PAD, Props as _, Show as _, ShowContainer as _, SideLabel, pad_of,
+};
 use craft::ui::dialog::{
     DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id, serde_fields, set_serde_field,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{FormCx, FormDialog, FormOutput, HostRequests, ResetFooter, ResetPick};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
 use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::runtime::requests::{ColorRequest, HostAnswer};
@@ -84,6 +87,12 @@ const ALIGNMENTS: Choices = &[("left", "Left"), ("center", "Center"), ("right", 
 const SCALES: [&str; 11] = ["1:1", "1:2", "1:5", "1:10", "1:20", "1:50", "1:100", "1:200", "2:1", "5:1", "10:1"];
 /// The kinds of dimension the strip switches between: (`mode` value, label).
 const MODES: [(&str, &str); 3] = [("linear", "Linear"), ("angular", "Angular"), ("radial", "Radial")];
+/// The floating strip's hint for each kind of dimension: linear, angular, radial.
+const HINTS: [&str; 3] = [
+    "Drag out from a segment, or click two points, then click to place.",
+    "Drag out from a corner, or click two straight lines, then click to place.",
+    "Drag out from a circle or arc for its radius, inwards for its diameter.",
+];
 /// Where the floating strip sits from the canvas corner.
 const STRIP_OFFSET: egui::Vec2 = egui::vec2(24.0, 24.0);
 
@@ -673,12 +682,27 @@ pub fn floating(app: &mut VectorcraftApp, ui: &mut Ui, area: Rect) {
                 options_button(app, ui);
             });
             let hint = match app.session.tool_options()["mode"].as_str().unwrap_or("linear") {
-                "angular" => "Drag out from a corner, or click two straight lines, then click to place.",
-                "radial" | "radius" | "diameter" => "Drag out from a circle or arc for its radius, inwards for its diameter.",
-                _ => "Drag out from a segment, or click two points, then click to place.",
+                "angular" => HINTS[1],
+                "radial" | "radius" | "diameter" => HINTS[2],
+                _ => HINTS[0],
             };
-            Text::new(tl!(hint)).role(TypeRole::Caption).shade(Shade::Faint).show(ui);
+            // The hint line is as wide as the widest of the three unwrapped hints, measured in an invisible room as large
+            // as the window, and at most the room the canvas leaves, where a longer hint wraps.
+            let window = Rect::from_min_size(ui.max_rect().min, ui.ctx().content_rect().size());
+            let room = ui.new_child(egui::UiBuilder::new().max_rect(window).sizing_pass().invisible());
+            let widest = HINTS.iter().map(|h| hint_text(h).measure_in(&room, Proposal::Ideal).x).fold(0.0, f32::max);
+            let padding = 2.0 * pad_of(&Env::of(ui).tokens, POPOVER_PAD);
+            let available = (area.width() - STRIP_OFFSET.x - padding).max(0.0);
+            let width = LeastWidth::Points(widest.ceil().min(available.floor()).min(f32::from(u16::MAX)) as u16);
+            Stack::new().width(width).show(ui, |ui, _| {
+                hint_text(hint).show(ui);
+            });
         });
+}
+
+/// The floating strip's `hint` line.
+fn hint_text(hint: &'static str) -> Text {
+    Text::new(tl!(hint)).role(TypeRole::Caption).shade(Shade::Faint)
 }
 
 /// The style of the dimension `id`, if it is one.
@@ -714,10 +738,7 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     // A scrub or a wheel run is one undo step: the whole style runs with the number it edits.
     for (slot, response) in &edited.numbers {
-        // PLAN: the sheet names `EditPath::Preview { label, cmd }`; widgets-w13's `EditPath::Preview` has no fields, so
-        // the closure names the command through `live_run`.
-        apply_edits(app, response, EditPath::Preview, |app, value: &Option<f64>, live| {
-            let Some(value) = *value else { return };
+        apply_number(app, response, |app, value, live| {
             let mut style = o.clone();
             *slot(&mut style) = value;
             match read(&style) {
@@ -1025,5 +1046,72 @@ mod tests {
         let drawn: Vec<_> = choices.iter().map(|c| format!("{:?}", c.drawn())).collect();
         assert_eq!(drawn.iter().collect::<std::collections::HashSet<_>>().len(), drawn.len(), "{drawn:?}");
         assert!(choices[4..].iter().all(|c| c.style == ArrowStyle::Filled && c.head.is_some()));
+    }
+
+    /// The strip's frame and hint lines for each kind of dimension on `area`.
+    fn strip_frames(area: Rect) -> Vec<(&'static str, Rect, Vec<Rect>)> {
+        use crate::tests::panel_harness::Panel;
+        use craft::ui::contract::Role;
+
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("tool.select", json!({"tool":"dimension"})).unwrap();
+        let mut panel = Panel::showing(app, move |app, ui| floating(app, ui, area));
+        panel.room(egui::vec2(1200.0, 800.0));
+        let mut frames = Vec::new();
+        for (mode, hint) in [("linear", HINTS[0]), ("angular", HINTS[1]), ("radial", HINTS[2])] {
+            panel.app().run("tool.setOption", json!({"tool":"dimension","values":{"mode":mode}})).unwrap();
+            panel.frame();
+            panel.frame();
+            let lines = panel.texts().into_iter().filter(|(text, _)| hint.contains(text.as_str()) && text.len() > 1).map(|(_, r)| r).collect();
+            frames.push((mode, panel.rect_role("Dimension Tool", Role::DIALOG), lines));
+        }
+        frames
+    }
+
+    /// The floating strip keeps its size when the kind of dimension changes its hint.
+    #[test]
+    fn floating_strip_keeps_its_size_across_kinds() {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let frames = strip_frames(area);
+        let (_, first, _) = &frames[0];
+        for (mode, frame, lines) in &frames {
+            assert!(!lines.is_empty(), "{mode} shows its hint");
+            assert_eq!(frame.size(), first.size(), "{mode}: the strip keeps the size it has for linear ({frames:?})");
+        }
+    }
+
+    /// The strip keeps its size on a canvas with just enough room for the widest hint.
+    #[test]
+    fn floating_strip_keeps_its_size_on_narrow_canvases() {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let wide = strip_frames(area);
+        let mut narrow = area;
+        narrow.max.x = STRIP_OFFSET.x + wide[0].1.width().ceil();
+        for (mode, frame, lines) in strip_frames(narrow) {
+            assert!(!lines.is_empty(), "{mode} shows its hint");
+            assert_eq!(frame.size(), wide[0].1.size(), "{mode} keeps the strip size on a narrow canvas");
+        }
+    }
+
+    /// On a canvas too narrow for the widest hint, the linear strip still fits inside the canvas.
+    #[test]
+    fn floating_linear_strip_fits_canvas_narrower_than_widest_hint() {
+        let area = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+        let wide = strip_frames(area);
+        let linear_hint = wide[0].2[0].width();
+        let widest_hint = wide.iter().flat_map(|(_, _, lines)| lines).map(Rect::width).fold(0.0, f32::max);
+        assert!(linear_hint < widest_hint);
+        let available = wide[0].1.width() - (widest_hint - linear_hint) / 2.0;
+        let mut narrow = area;
+        narrow.max.x = STRIP_OFFSET.x + available;
+        let frames = strip_frames(narrow);
+        let (_, first, _) = &frames[0];
+        for (mode, frame, lines) in &frames {
+            assert!(!lines.is_empty(), "{mode} shows its hint");
+            assert!(frame.width() <= available && narrow.contains_rect(*frame), "the {mode} strip {frame:?} fits inside {narrow:?}");
+            assert_eq!(frame.min.x, first.min.x, "{mode} keeps the left edge of the linear strip");
+            assert_eq!(frame.max.x, first.max.x, "{mode} keeps the right edge of the linear strip");
+        }
     }
 }

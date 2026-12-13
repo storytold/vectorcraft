@@ -93,7 +93,12 @@ pub fn edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
 
 /// The edge of `group` nearest to `p` within `tol` among its edges that are not hidden.
 pub fn visible_edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
-    nearest_edge(edges(group).into_iter().filter(|e| e.visible), p, tol)
+    visible_edge_near_where(group, p, tol, |_| true)
+}
+
+/// The nearest visible edge among candidates accepted by `takes`.
+pub fn visible_edge_near_where(group: &Node, p: Point, tol: f64, takes: impl Fn(NodeId) -> bool) -> Option<&Arc<Node>> {
+    nearest_edge(edges(group).into_iter().filter(|e| e.visible && takes(e.id)), p, tol)
 }
 
 /// The edges of `group` that are not hidden and that the polyline through the points of each chunk
@@ -174,10 +179,10 @@ fn nearest_edge<'a>(edges: impl IntoIterator<Item = &'a Arc<Node>>, p: Point, to
 pub const LP_JOIN_TOL: f64 = 1e-4;
 
 /// The greatest distance (pt) between the middle of a Live Paint face's outline segment and an edge
-/// it runs along. The planar map refits outlines to [`vectorcraft_pathops::DEFAULT_PRECISION`],
+/// it runs along. The planar map refits outlines to [`craft_pathops::DEFAULT_PRECISION`],
 /// keeping each refit segment's ends, and with Gap Detection on, the faces and the edges come from
 /// two maps, so an outline can lie that far off its edges between its ends.
-const LP_FACE_EDGE_TOL: f64 = vectorcraft_pathops::DEFAULT_PRECISION;
+const LP_FACE_EDGE_TOL: f64 = craft_pathops::DEFAULT_PRECISION;
 
 /// The cell [`LP_JOIN_TOL`] wide that holds `p`, for finding the points near it; two points within
 /// [`LP_JOIN_TOL`] of each other lie in the same or neighboring cells. The cast saturates, so a

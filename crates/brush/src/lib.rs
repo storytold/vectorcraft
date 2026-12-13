@@ -1198,7 +1198,39 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke),
     };
     let colorization = brush.kind.colorization();
+    // Attribution follows only solid paints that colorization changes. Gradient and pattern
+    // paints keep their own inks, and omitted pieces are never reported by the exporter.
+    fn attribute(n: &mut Node, sources: &vectorcraft_doc::PaintSources, mode: Colorization) {
+        let used = |paint: &Paint| paint.color().is_some_and(|c| colorize::uses_stroke(&c, mode)).then(|| sources.clone()).flatten();
+        for item in &mut n.appearance.items {
+            if matches!(item.paint(), Paint::Solid { .. }) {
+                match item {
+                    vectorcraft_doc::AppearanceItem::Fill(f) => f.source_inks = used(&f.paint),
+                    vectorcraft_doc::AppearanceItem::Stroke(s) => s.source_inks = used(&s.paint),
+                }
+            }
+        }
+        if let NodeKind::Text(t) = &mut n.kind {
+            for run in &mut t.runs {
+                if matches!(run.style.fill, Paint::Solid { .. }) {
+                    run.style.fill_source_inks = used(&run.style.fill);
+                }
+                if matches!(run.style.stroke, Paint::Solid { .. }) {
+                    run.style.stroke_source_inks = used(&run.style.stroke);
+                }
+            }
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            attribute(Arc::make_mut(child), sources, mode);
+        }
+    }
+    let uses_color = matches!(stroke.paint, Paint::Solid { .. })
+        && (colorization != Colorization::None || matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)));
+    let sources = vectorcraft_doc::symbol_overrides::paint_sources(&stroke.paint, &stroke.source_inks);
     for n in &mut out {
+        if uses_color {
+            attribute(n, &sources, colorization);
+        }
         colorize(n, colorization, &stroke.paint);
     }
     // One piece per copy, in the order the copies run along the path.
@@ -1313,8 +1345,9 @@ fn leave_out_brushed(doc: &Document, nodes: &mut Vec<Node>, known: &mut Known) {
     }
 }
 
-/// Pieces for every brushed stroke of `n` (a path or compound path), in appearance order, each
-/// with the stroke's opacity folded into the piece opacity. `None` if nothing is brushed.
+/// Pieces for every brushed stroke of `n` (a path or compound path), in appearance order.
+/// A stroke's pieces share one isolated group when its opacity is below 1 or its blend is not Normal,
+/// preserving each piece's own transparency. `None` if nothing is brushed.
 pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
     let bp = node_bezpath(n)?;
     // The library is parsed for a stroke that names a brush, not for every path.
@@ -1332,12 +1365,15 @@ pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
             continue;
         }
         any = true;
-        for mut p in stroke_pieces(doc, b, &bp, st) {
-            p.opacity *= st.opacity;
-            if st.blend != vectorcraft_color::BlendMode::Normal {
-                p.blend = st.blend;
-            }
-            out.push(p);
+        let pieces = stroke_pieces(doc, b, &bp, st);
+        if st.opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal {
+            let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
+            row.opacity = st.opacity;
+            row.blend = st.blend;
+            row.isolate = true;
+            out.push(row);
+        } else {
+            out.extend(pieces);
         }
     }
     any.then_some(out)
@@ -1403,22 +1439,45 @@ pub fn reach_within(n: &Node) -> f64 {
 /// Expand a brushed path: a group of [the path with its fills and unbrushed strokes (if any
 /// paint remains), the brush art…]. Ids are 0 (the caller re-ids). `None` if not brushed.
 pub fn expand(doc: &Document, n: &Node) -> Option<Node> {
-    let pieces = node_pieces(doc, n)?;
+    expand_along(doc, n, [n])
+}
+
+/// [`expand`] of `n` with brush art made from the brushed paths it draws, in paint order.
+pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item = &'a Node>) -> Option<Node> {
+    let mut strokes = drawn.into_iter().filter_map(|path| node_pieces(doc, path));
+    let mut pieces = strokes.next()?;
+    pieces.extend(strokes.flatten());
     let mut children: Vec<Arc<Node>> = vec![];
     let mut base = n.clone();
-    base.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
-    let painted = base.appearance.items.iter().any(|i| match i {
-        AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
-        AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
+    let lib = library(doc);
+    base.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if keeps_brush_size(&lib, s)));
+    // Visibility belongs to the replacement so showing it later also shows the editable base.
+    base.visible = true;
+    // Hidden paint still belongs to the editable base, even though it does not affect paint order.
+    let has_paint = base.appearance.items.iter().any(|i| match i {
+        AppearanceItem::Fill(f) => !f.paint.is_none(),
+        AppearanceItem::Stroke(s) => !s.paint.is_none() && s.width > 0.0,
     });
-    if painted {
+    if has_paint {
         base.id = NodeId(0);
+        // Object transparency composites the whole replacement, including paint shown later.
+        base.opacity = 1.0;
+        base.blend = vectorcraft_color::BlendMode::Normal;
+        base.isolate = false;
+        base.knockout = Default::default();
+        base.knockout_shape = false;
+        base.extras_mut().mask = None;
         children.push(Arc::new(base));
     }
     children.extend(pieces.into_iter().map(Arc::new));
     let mut g = Node::group(NodeId(0), children);
+    g.visible = n.visible;
     g.opacity = n.opacity;
     g.blend = n.blend;
+    g.isolate = n.isolate;
+    g.knockout = n.knockout;
+    g.knockout_shape = n.knockout_shape;
+    g.extras_mut().mask = n.extras().mask.clone();
     g.name = n.name.clone();
     Some(g)
 }

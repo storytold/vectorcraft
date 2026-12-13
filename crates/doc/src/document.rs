@@ -74,7 +74,9 @@ impl Document {
             puppet,
             new_art,
             dimensions,
+            svg_size_in_points,
             retired_artboard_id: _,
+            type_measured: _,
             opened_artboard: _,
             units_from_file: _,
             index: _,
@@ -151,6 +153,7 @@ impl Document {
             }
             && *new_art == other.new_art
             && *dimensions == other.dimensions
+            && *svg_size_in_points == other.svg_size_in_points
     }
 
     /// Document Raster Effects Settings › Resolution in ppi, 1 to 2400 (72 when the stored value
@@ -262,7 +265,9 @@ impl Document {
             puppet: None,
             new_art: Default::default(),
             dimensions: false,
+            svg_size_in_points: false,
             retired_artboard_id: Default::default(),
+            type_measured: Default::default(),
             opened_artboard: None,
             units_from_file: false,
             index: Default::default(),

@@ -62,6 +62,108 @@ fn open(app: &mut VectorcraftApp) {
 }
 
 #[test]
+fn filename_pattern_numbers_the_artboards_and_reopens_with_the_exported_value() {
+    let (mut app, log) = app(2, true);
+    for (index, name) in ["Cover", "Inside"].into_iter().enumerate() {
+        app.run("artboard.rename", json!({"index": index, "name": name})).unwrap();
+    }
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "");
+    set(&mut app, "prefix", json!("proof-"));
+    set(&mut app, "name", json!("<name>-####"));
+    set(&mut app, "subfolders", json!(false));
+    try_confirm(&mut app).unwrap();
+    {
+        let log = log.borrow();
+        let [(_, bytes)] = log.as_slice() else { panic!("one download with both artboards") };
+        assert_eq!(zip_names(bytes), ["proof-Cover-0001.png", "proof-Inside-0002.png"]);
+    }
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "<name>-####");
+    set(&mut app, "name", json!(""));
+    try_confirm(&mut app).unwrap();
+    let log = log.borrow();
+    assert_eq!(zip_names(&log.last().unwrap().1), ["proof-Cover.png", "proof-Inside.png"]);
+}
+
+#[test]
+fn filename_pattern_reuses_the_documents_saved_date() {
+    let (mut app, log) = app(1, true);
+    let active = app.session.active_mut().unwrap();
+    Arc::make_mut(&mut active.doc).export_settings =
+        Map::from_iter([("name".into(), json!("<date>-<name>")), ("date".into(), json!("2022-04-09")), ("folders".into(), json!("none"))]);
+    open(&mut app);
+    try_confirm(&mut app).unwrap();
+    assert_eq!(log.borrow().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["20220409-Artboard 1.png"]);
+    assert_eq!(app.run("document.exportSettings", json!({})).unwrap()["settings"]["date"], "2022-04-09");
+}
+
+#[test]
+fn export_presets_keep_explicit_dates_and_ignore_an_old_invalid_document_counter() {
+    let (mut app, log) = app(1, true);
+    let saved = app
+        .run(
+            "document.exportPresets.save",
+            json!({
+                "name": "Dated",
+                "settings": {"name": "<date>-<name>-#", "date": "2022-04-09", "counterStart": 50, "counterPer": "file"},
+            }),
+        )
+        .unwrap();
+    assert_eq!(saved["settings"]["date"], "2022-04-09");
+    let active = app.session.active_mut().unwrap();
+    Arc::make_mut(&mut active.doc).export_settings =
+        Map::from_iter([("name".into(), json!("<name>-#")), ("counterPer".into(), json!("future")), ("folders".into(), json!("none"))]);
+    open(&mut app);
+    assert_eq!(field(&app, "name"), "<name>-#");
+    try_confirm(&mut app).unwrap();
+    assert_eq!(log.borrow().last().unwrap().0, "Artboard 1-1.png");
+
+    open(&mut app);
+    let mut dialog = values(&app);
+    let saved = preset(&mut app, "Dated");
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(saved));
+    assert_eq!(dialog["date"], "2022-04-09");
+    assert_eq!(dialog["counterStart"], 50);
+
+    let defaults = json!({"name": "Default numbering", "settings": {"name": "<date>-<name>-#"}});
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(defaults));
+    assert_eq!(dialog["name"], "<date>-<name>-#");
+    for field in ["date", "counterStart", "counterPer"] {
+        assert!(!dialog.contains_key(field), "{field} should use the new preset's default");
+    }
+
+    let clears_pattern = json!({"name": "Original filenames", "settings": {"name": null}});
+    screen_formats::preset_pick(&mut app, &mut dialog, PresetPick::Apply(clears_pattern));
+    assert_eq!(dialog["name"], "");
+}
+
+#[test]
+fn invalid_preset_counter_is_rejected_by_the_menu_and_dialog_set() {
+    use craft::automation::{ControlRequest, Reply};
+    let (mut app, _) = app(1, false);
+    let invalid = json!({"name": "Old counter", "settings": {"counterPer": "row", "name": "<name>-#"}});
+    assert!(app.run("document.exportPresets.save", invalid.clone()).unwrap_err().contains("counterPer"));
+    // An older copy may still exist in preferences.
+    app.session
+        .prefs
+        .screen_export_presets
+        .push(fileio::ScreenExportPreset { name: "Old counter".into(), settings: invalid["settings"].as_object().unwrap().clone() });
+    open(&mut app);
+    let initial = values(&app);
+    let mut menu_fields = initial.clone();
+    screen_formats::preset_pick(&mut app, &mut menu_fields, PresetPick::Apply(invalid));
+    assert_eq!(menu_fields, initial);
+    assert!(app.ui.status.contains("counterPer"));
+
+    let ctx = crate::testing::ui_context();
+    let (req, _rx) = ControlRequest::new("ui.dialog.set", json!({"field": "exportPreset", "value": "Old counter"}));
+    let Reply::Done(reply) = crate::control::handle(&mut app, &ctx, &req) else { panic!("not done") };
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(values(&app), initial);
+}
+
+#[test]
 fn the_first_artboard_is_clickable_on_open_in_a_short_web_viewport() {
     use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
@@ -1246,7 +1348,7 @@ fn sub_folders_and_single_file_pdfs() {
     // A format preset sets the rows, their settings and the sub-folders, not a prefix it lacks.
     let mut f = values(&app);
     f.insert("prefix".into(), json!("x-"));
-    screen_formats::apply_preset(&mut f, &preset(&mut app, "Logo Package"));
+    screen_formats::apply_preset(&mut f, &preset(&mut app, "Logo Package")).unwrap();
     assert_eq!(f["formats"].as_array().unwrap().len(), 5);
     assert_eq!(
         (&f["subfolders"], &f["subfolderBy"], &f["exportPreset"], &f["prefix"]),
@@ -1255,8 +1357,7 @@ fn sub_folders_and_single_file_pdfs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Save Preset… on an applied preset saves the dialog's rows, settings, prefix and sub-folders and
-/// keeps the preset's keys the dialog does not show (a file name pattern, other export settings).
+/// Save Preset… updates the visible naming pattern and keeps the preset's script-only settings.
 #[test]
 fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     let (mut app, _) = app(2, false);
@@ -1270,6 +1371,8 @@ fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     .unwrap();
     open(&mut app);
     set(&mut app, "exportPreset", json!("Repeat"));
+    assert_eq!(field(&app, "name"), "<name>-###");
+    set(&mut app, "name", json!("<name>-####"));
     set(&mut app, "prefix", json!("b-"));
     set(&mut app, "subfolders", json!(true));
     set(&mut app, "subfolderBy", json!("format"));
@@ -1277,7 +1380,7 @@ fn saving_an_applied_preset_keeps_the_keys_the_dialog_does_not_show() {
     screen_formats::preset_pick(&mut app, &mut f, PresetPick::Save("Repeat".into()));
     let saved = app.session.prefs.screen_export_presets.iter().find(|p| p.name == "Repeat").unwrap_or_else(|| panic!("{}", app.ui.status));
     let s = &saved.settings;
-    assert_eq!((s.get("counterPer"), s.get("antiAlias"), s.get("name")), (Some(&json!("file")), Some(&json!("none")), Some(&json!("<name>-###"))));
+    assert_eq!((s.get("counterPer"), s.get("antiAlias"), s.get("name")), (Some(&json!("file")), Some(&json!("none")), Some(&json!("<name>-####"))));
     assert_eq!((s.get("prefix"), s.get("folders")), (Some(&json!("b-")), Some(&json!("format"))));
     assert_eq!(f["exportPreset"], "Repeat");
 }
@@ -1321,7 +1424,7 @@ fn saved_keys_no_longer_read_are_left_out_of_the_dialog_s_export() {
     let p = check(&app, &f);
     assert_eq!(p["formats"][0]["scale"], json!("2x"));
     assert_eq!(p["formats"][1]["marks"]["trim"], json!(true));
-    screen_formats::apply_preset(&mut f, &json!({"name": "Old", "settings": stale}));
+    screen_formats::apply_preset(&mut f, &json!({"name": "Old", "settings": stale})).unwrap();
     check(&app, &f);
     let _ = std::fs::remove_dir_all(&folder);
 }
@@ -1337,7 +1440,7 @@ fn an_applied_preset_keeps_its_item_folders() {
         app.run("document.exportPresets.save", json!({"name": "Items", "settings": {"formats": [{"format": "png"}], "folders": mode}})).unwrap();
         open(&mut app);
         let mut f = values(&app);
-        screen_formats::apply_preset(&mut f, &preset(&mut app, "Items"));
+        screen_formats::apply_preset(&mut f, &preset(&mut app, "Items")).unwrap();
         f.insert("folder".into(), json!("out"));
         let p = export_for_screens::params(&app, &f).unwrap();
         assert_eq!(p["folders"], json!(mode), "exported");
@@ -1371,7 +1474,8 @@ fn a_preset_with_empty_folders_exports_into_the_folder() {
     let (mut app, _) = app(2, false);
     open(&mut app);
     let mut f = values(&app);
-    let apply = |f: &mut Map<String, Value>, settings: Value| screen_formats::apply_preset(f, &json!({"name": "Empty", "settings": settings}));
+    let apply =
+        |f: &mut Map<String, Value>, settings: Value| screen_formats::apply_preset(f, &json!({"name": "Empty", "settings": settings})).unwrap();
     for settings in [json!({"folders": ""}), json!({"folders": "", "subfolders": true})] {
         f.insert("subfolders".into(), json!(true));
         apply(&mut f, settings.clone());
@@ -1844,6 +1948,51 @@ fn the_format_rows_fit_the_right_column_at_the_default_and_least_window_sizes() 
     }
 }
 
+/// Check painted triangles, since intersecting a hollow frame's bounds with its clip can leave no paint.
+fn frame_paint_is_visible(r: &egui::epaint::RectShape, clip: egui::Rect, pane: egui::Rect) -> bool {
+    let visible = clip.intersect(pane);
+    let mut mesh = egui::Mesh::default();
+    let options = egui::epaint::TessellationOptions { feathering: false, ..Default::default() };
+    let mut tessellator = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new());
+    tessellator.tessellate_shape(egui::Shape::Rect(r.clone()), &mut mesh);
+    mesh.indices.as_chunks::<3>().0.iter().any(|tri| {
+        let points = tri.map(|i| mesh.vertices[i as usize].pos);
+        let bounds = egui::Rect::from_points(&points).intersect(visible);
+        if !bounds.is_positive() {
+            return false;
+        }
+        let corners = [bounds.left_top(), bounds.right_top(), bounds.right_bottom(), bounds.left_bottom()];
+        // Separating axes of the rectangle were checked above; now check each triangle edge.
+        (0..3).all(|i| {
+            let a = points[i];
+            let edge = points[(i + 1) % 3] - a;
+            let cross = |p: egui::Pos2| edge.x * (p.y - a.y) - edge.y * (p.x - a.x);
+            let inside = cross(points[(i + 2) % 3]);
+            corners.iter().any(|p| cross(*p) * inside >= 0.0)
+        })
+    })
+}
+
+#[test]
+fn a_clipped_frame_needs_visible_paint() {
+    let pane = egui::Rect::from_min_size(egui::pos2(20.0, 20.0), egui::vec2(100.0, 80.0));
+    for kind in [egui::StrokeKind::Inside, egui::StrokeKind::Middle, egui::StrokeKind::Outside] {
+        let frame = |rect, fill, stroke| egui::epaint::RectShape::new(rect, 0.0, fill, stroke, kind);
+        let outline = frame(pane.expand(10.0), egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, egui::Color32::BLACK));
+        assert!(!frame_paint_is_visible(&outline, pane, pane), "all edges are clipped: {kind:?}");
+        let outline = frame(pane.shrink(2.0), egui::Color32::TRANSPARENT, egui::Stroke::new(1.0, egui::Color32::BLACK));
+        assert!(frame_paint_is_visible(&outline, pane, pane), "an outline inside the clip: {kind:?}");
+        let filled = frame(pane.expand(10.0), egui::Color32::WHITE, egui::Stroke::NONE);
+        assert!(frame_paint_is_visible(&filled, pane, pane), "a clipped fill remains visible");
+        let empty = frame(pane, egui::Color32::TRANSPARENT, egui::Stroke::NONE);
+        assert!(!frame_paint_is_visible(&empty, pane, pane), "no paint");
+        assert!(!frame_paint_is_visible(&filled, pane.translate(egui::vec2(200.0, 0.0)), pane), "disjoint clip");
+    }
+    let rounded = egui::epaint::RectShape::new(pane, 20.0, egui::Color32::WHITE, egui::Stroke::NONE, egui::StrokeKind::Inside);
+    let corner = egui::Rect::from_min_size(pane.min, egui::vec2(2.0, 2.0));
+    assert!(!frame_paint_is_visible(&rounded, corner, pane), "bounds at a rounded corner do not prove visible fill");
+}
+
 /// The items pane, in the grid and in the list, with one artboard and with many: the artboards sit in a sunken frame
 /// at least one and a half tiles or five rows tall, the view buttons and the prefix sit under the frame, and the checked
 /// artboards are the selected ones.
@@ -1879,18 +2028,25 @@ fn the_artboards_sit_in_a_framed_view_as_tall_as_the_pane_and_the_checked_ones_a
             .unwrap_or_else(|| panic!("{boards} {view}: no items view"));
         let clear = find("Clear Selection", Role::Button);
         let tile = find("1  Artboard 1", Role::ListItem);
-        // The frame: a filled or outlined rectangle that holds the items view.
-        fn rects(shape: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        // The frame: a filled or outlined rectangle that holds the items view, where it shows inside its clip. With many
+        // artboards the dialog's body scrolls, and the items view's bounds end where the body's viewport cuts it.
+        fn rects(shape: &egui::Shape, clip: egui::Rect, out: &mut Vec<(egui::epaint::RectShape, egui::Rect)>) {
             match shape {
-                egui::Shape::Rect(r) => out.push(r.clone()),
-                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
+                egui::Shape::Rect(r) => out.push((r.clone(), clip)),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, clip, out)),
                 _ => {}
             }
         }
         let mut painted = Vec::new();
-        shapes.iter().for_each(|c| rects(&c.shape, &mut painted));
-        let near: Vec<_> = painted.iter().filter(|r| r.rect.expand(4.0).contains_rect(pane) && pane.expand(4.0).contains_rect(r.rect)).collect();
-        let framed = near.iter().any(|r| r.stroke.width > 0.0 || r.fill.a() > 0);
+        shapes.iter().for_each(|c| rects(&c.shape, c.clip_rect, &mut painted));
+        let near: Vec<_> = painted
+            .iter()
+            .filter(|(r, clip)| {
+                let shown = r.rect.intersect(*clip);
+                shown.expand(4.0).contains_rect(pane) && pane.expand(4.0).contains_rect(shown)
+            })
+            .collect();
+        let framed = near.iter().any(|(r, clip)| frame_paint_is_visible(r, *clip, pane));
         assert!(framed, "{boards} {view}: the items view at {pane:?} has a frame: {near:?}");
         assert!(clear.top() >= pane.bottom(), "{boards} {view}: Clear Selection {clear:?} is under the items {pane:?}");
         // One and a half tiles tall in the grid, five rows in the list, whatever the count of artboards.

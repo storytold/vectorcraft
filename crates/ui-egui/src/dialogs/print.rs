@@ -19,6 +19,7 @@
 use std::sync::{Arc, LazyLock, mpsc};
 
 use craft::behavior::{ColumnWidth, EditEvent, EditEvents, IconId, Mixed};
+use craft::host::PickRequest;
 use craft::print::ui::{
     Destination, DriverControls, HostedPrint, PrintAnswer, PrintFinish, PrintLayout, PrintMode, PrintSection, PrintSheet, Printer, State,
 };
@@ -34,18 +35,21 @@ use craft::ui::patterns::presets::{NamedPresetEvent, PresetError, PresetRow};
 use craft::ui::pickers::{Anchor9, ReferencePoint, ReferencePointLook};
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::env::{LengthUnits, UnitKind, WordRows};
+use craft::ui::runtime::requests::PathKind;
 use craft::ui::shell::WindowDialogs;
 use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
 use craft_geom::Rect as DRect;
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
+use vectorcraft_engine::cmd::print::PAPER;
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
-    Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PrintArtboards, PrintImage, PrintLayers, PrintOverprints, PrintScaling,
-    PrintSettings,
+    Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PostScriptLevel, PrintArtboards, PrintDataFormat, PrintImage,
+    PrintLayers, PrintOverprints, PrintScaling, PrintSettings,
 };
 
 use super::form;
+use crate::file_asks::{self, Owner};
 use crate::panels::separations::intent_label;
 use crate::print::{Paper, Papers};
 use crate::{VectorcraftApp, graphics};
@@ -70,6 +74,13 @@ const NOT_SETTINGS: [&str; 1] = ["directPdf"];
 /// saves the job as a PDF.
 const DEFAULT_PRINTER: &str = "Default Printer";
 const PDF_FILE: &str = "PDF File";
+/// The destination that saves the job as a PostScript file.
+const POSTSCRIPT_FILE: &str = "PostScript File";
+
+/// Whether the Printer list's entry `name` saves a file (PDF File, PostScript File) rather than naming a printer.
+fn is_file(name: &str) -> bool {
+    name == PDF_FILE || name == POSTSCRIPT_FILE
+}
 
 /// The Printer Profile entry for no conversion.
 const SAME_AS_SOURCE: &str = "Same As Source";
@@ -113,6 +124,8 @@ struct Open {
     art: Option<(ArtKey, egui::TextureHandle)>,
     /// `print.preview` of the settings and document it was run for.
     preview: Option<(Stamp, Arc<Result<Value, String>>)>,
+    /// Last failed preview with a PPD, retried independently of the metadata read.
+    preview_failed: Option<crate::print::PpdInstant>,
     /// The printer row's driver controls, as the dialog was last given them.
     driver: DriverControls,
     /// The printer the Media list was made for, and the paper sizes its driver offers (while its lookup runs, the sizes
@@ -125,13 +138,21 @@ struct Open {
     /// The printer discovery still running on a background job. The dialog takes its list once it has arrived, so
     /// PDF File stays available while the system's printers are looked up.
     discovery: Option<mpsc::Receiver<Vec<Printer>>>,
+    /// The PPD path the rows were made for, and `print.ppd` of it (none for no PPD).
+    ppd: (String, Option<Result<Value, String>>),
+    /// The external file state read into `ppd`; failed reads are retried.
+    ppd_stamp: Option<crate::print::PpdStamp>,
+    ppd_watch: crate::print::PpdWatch,
+    /// Last failed read, retained until the stamp changes or the retry interval expires.
+    ppd_failed: Option<crate::print::PpdInstant>,
 }
 
-/// The document (uid, revision) and the settings a cached preview belongs to.
-type Stamp = (String, (u64, u64));
+/// The settings, document (uid, revision), and external PPD state a cached preview belongs to.
+type Stamp = (String, (u64, u64), Option<crate::print::PpdStamp>);
 
-/// The document (uid, revision), layers, area and size a picture of the art was made for.
-type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32);
+/// The document (uid, revision), layers, area and size a picture of the art was made for, and for a plate its ink with
+/// the output and color settings, as JSON.
+type ArtKey = (u64, u64, PrintLayers, [u64; 4], u32, Option<String>);
 
 /// What the pump took from the dialog this pass.
 struct Drained {
@@ -150,23 +171,64 @@ struct Drained {
     printer: String,
 }
 
-/// The lists the rows offer that the app holds (the profiles, the flattener presets, the printer's papers).
+/// The lists the rows offer that the app holds (the profiles, the flattener presets, the printer's papers, the PPD's
+/// page sizes).
 #[derive(Default)]
 struct Lists {
     profiles: Vec<String>,
     flatteners: Vec<String>,
     /// The Size choices: the printer's paper sizes, or the dialog's own papers when it offers none.
     media: Vec<(String, String)>,
+    /// `print.ppd` of the PPD the settings name, or why it can't be read; none without a PPD.
+    ppd: Option<Result<Value, String>>,
 }
 
 impl Lists {
-    fn of(app: &VectorcraftApp, papers: &[Paper], media: &str) -> Self {
+    fn of(app: &VectorcraftApp, papers: &[Paper], media: &str, ppd: Option<&Result<Value, String>>) -> Self {
         Self {
             profiles: vectorcraft_color::cms::profiles().iter().map(|p| p.name.clone()).collect(),
             flatteners: app.session.flattener_presets().iter().map(|p| p.name.clone()).collect(),
             media: media_choices(papers, media),
+            ppd: ppd.cloned(),
         }
     }
+
+    /// The PPD's page sizes as (keyword, label); empty without a PPD that could be read.
+    fn ppd_sizes(&self) -> Vec<(String, String)> {
+        let sizes = match &self.ppd {
+            Some(Ok(info)) => info["pageSizes"].as_array().cloned().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
+        sizes.iter().map(|s| (text(&s["name"]), text(&s["label"]))).filter(|(name, _)| !name.is_empty()).collect()
+    }
+
+    /// Whether the PPD's printer reads PostScript below Level 3, so a PostScript file prints at Level 2.
+    fn ppd_level2(&self) -> bool {
+        matches!(&self.ppd, Some(Ok(info)) if info["languageLevel"].as_u64().is_some_and(|l| l < 3))
+    }
+
+    /// The line under the PPD row: the PPD's name and resolution, or why it can't be read.
+    fn ppd_note(&self) -> String {
+        match &self.ppd {
+            None => String::new(),
+            Some(Err(e)) => e.clone(),
+            Some(Ok(info)) => {
+                let name = info["nickname"].as_str().filter(|n| !n.is_empty()).map(str::to_string);
+                let dpi = info["resolution"].as_array().and_then(|r| match (r.first()?.as_u64()?, r.get(1)?.as_u64()?) {
+                    (x, y) if x == y => Some(format!("{x} dpi")),
+                    (x, y) => Some(format!("{x} × {y} dpi")),
+                });
+                name.into_iter().chain(dpi).collect::<Vec<_>>().join(" · ")
+            }
+        }
+    }
+}
+
+/// `print.ppd` of the PPD at `path`, or why it can't be read; none for no PPD.
+fn ppd_of(app: &mut VectorcraftApp, path: &str) -> Option<Result<Value, String>> {
+    let path = path.trim();
+    (!path.is_empty()).then(|| app.session.execute("print.ppd", &json!({ "path": path })).map_err(|e| e.to_string()))
 }
 
 /// The prefix of a Size choice that is one of the printer's own paper sizes (`printer:CR80`).
@@ -233,6 +295,20 @@ fn driver_paper_key<'a>(fields: &DialogFields, papers: &'a [Paper]) -> Option<&'
     crate::print::is_paper_keyword(&paper.key).then_some(paper.key.as_str())
 }
 
+/// The driver's keyword for the paper of the PPD page size `preview` (`print.preview`) lays the job out on, either way
+/// up, to within half a point; `None` when the driver lists no such paper under a keyword.
+fn ppd_paper_key<'a>(preview: &Value, papers: &'a [Paper]) -> Option<&'a str> {
+    let ppd = preview.get("ppd")?;
+    let (width, height) = (ppd["width"].as_f64()?, ppd["height"].as_f64()?);
+    let (short, long) = (width.min(height), width.max(height));
+    papers
+        .iter()
+        .find(|p| {
+            (p.width.min(p.height) - short).abs() <= 0.5 && (p.width.max(p.height) - long).abs() <= 0.5 && crate::print::is_paper_keyword(&p.key)
+        })
+        .map(|p| p.key.as_str())
+}
+
 /// Whether two papers have the same Width and Height, to within half a point.
 fn same_size(a: &Paper, b: &Paper) -> bool {
     (a.width - b.width).abs() <= 0.5 && (a.height - b.height).abs() <= 0.5
@@ -258,7 +334,7 @@ fn settings_with_paper(fields: &DialogFields, papers: &[Paper]) -> Value {
 /// The paper sizes the driver of `printer` offers (none for preset editing, the default printer and PDF File). `fresh`
 /// starts a new lookup: the dialog opened or the printer changed.
 fn papers_of(app: &mut VectorcraftApp, mode: PrintMode, printer: &str, fresh: bool) -> (Vec<Paper>, bool) {
-    if mode == PrintMode::PresetEditor || printer.is_empty() || printer == PDF_FILE {
+    if mode == PrintMode::PresetEditor || printer.is_empty() || is_file(printer) {
         return (Vec::new(), false);
     }
     match app.services.print.as_mut().map(|s| s.papers(printer, fresh)) {
@@ -279,13 +355,27 @@ fn printer_of(destination: &Destination) -> String {
 /// Open the Print dialog on the document's print settings and the system's default printer.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
-    // The settings saved with the document, every field filled in (defaults if never set up).
-    let saved: PrintSettings = st.doc.print_setup.clone().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+    // The settings saved with the document, every field filled in (if never set up: the defaults on the paper printed
+    // or kept last).
+    let saved: PrintSettings = match &st.doc.print_setup {
+        Some(v) => serde_json::from_value(v.clone()).unwrap_or_default(),
+        None => last_paper(&app.session.prefs.last_print_paper),
+    };
     // The saved preset these settings are, if any (else [Default], shown as [Custom] if they differ).
     let preset = app.session.prefs.print_presets.iter().find(|p| p.settings == saved).map_or(DEFAULT_PRESET, |p| p.name.as_str()).to_string();
     let fields = fields_of(&saved)?;
     let document = st.uid;
     start(app, PrintMode::Print, Some(document), fields, preset, Default::default())
+}
+
+/// The default print settings on the paper `print.setup` kept last (`kept`); the defaults alone when it is empty or
+/// no longer reads (an older or edited preferences file).
+fn last_paper(kept: &Map<String, Value>) -> PrintSettings {
+    let mut v = serde_json::to_value(PrintSettings::default()).unwrap_or_default();
+    if let Some(fields) = v.as_object_mut() {
+        fields.extend(kept.iter().filter(|(k, _)| PAPER.contains(&k.as_str())).map(|(k, x)| (k.clone(), x.clone())));
+    }
+    serde_json::from_value::<PrintSettings>(v).ok().filter(|set| set.check().is_ok()).unwrap_or_default()
 }
 
 /// Open the preset editor on the saved preset `name`, or on a new preset starting from `preset`
@@ -310,7 +400,7 @@ fn start(
     app: &mut VectorcraftApp,
     mode: PrintMode,
     document: Option<u64>,
-    fields: DialogFields,
+    mut fields: DialogFields,
     preset: String,
     (editing, name): (String, String),
 ) -> Result<Value, String> {
@@ -331,6 +421,11 @@ fn start(
     } else {
         vec![]
     };
+    if cfg!(target_arch = "wasm32") {
+        header.push(Param::custom("__ppd.unavailable", "", |ui, _, _| {
+            Text::new(tl!("PPD files are unavailable here. Saved paper settings are used instead.")).show(ui)
+        }));
+    }
     header.push(Param::custom("__discovery", "", |ui, fields, _| {
         let text = if fields.bool("__discovery") == Some(true) { tl!("Finding printers. PDF File and Done are available.") } else { "" };
         Text::new(text).show(ui)
@@ -344,8 +439,14 @@ fn start(
         ctx.request_repaint();
     }
     let media = fields.text("media").map(str::to_string).unwrap_or_default();
-    let lists = Lists::of(app, &papers, &media);
+    let ppd_path = fields.text("ppd.path").unwrap_or_default().trim().to_string();
+    let mut ppd_watch = crate::print::PpdWatch::default();
+    let ppd_stamp = ppd_watch.stamp(&ppd_path);
+    let ppd = ppd_of(app, &ppd_path);
+    normalize_ppd(&mut fields, ppd.as_ref());
+    let lists = Lists::of(app, &papers, &media, ppd.as_ref());
     let media: Vec<String> = lists.media.iter().map(|(i, _)| i.clone()).collect();
+    let companions = postscript_companions(mode, &state.settings.destination, lists.ppd_level2());
     let mut hosted = HostedPrint::new(state, fields, sections(&lists, crate::canvas::rulers::general_lengths(app)))
         .mode(mode)
         .layout(PrintLayout::Sections)
@@ -358,6 +459,9 @@ fn start(
     if discovery.is_some() {
         hosted.set_settings_valid(false);
         hosted.set_field("__discovery", true.into());
+    }
+    for (key, on) in companions {
+        hosted.set_field(key, on.into());
     }
     // The name row is the dialog's own.
     if mode == PrintMode::PresetEditor {
@@ -372,11 +476,16 @@ fn start(
         editing,
         art: None,
         preview: None,
+        preview_failed: None,
         driver,
         papers: (printer, papers),
         papers_pending,
         media,
         discovery,
+        ppd_failed: ppd.as_ref().is_some_and(Result::is_err).then(crate::print::PpdInstant::now),
+        ppd: (ppd_path, ppd),
+        ppd_stamp,
+        ppd_watch,
     });
     Ok(Value::Null)
 }
@@ -388,7 +497,9 @@ pub(super) fn fields_of(set: &PrintSettings) -> Result<DialogFields, String> {
         Value::Object(map) => {
             let mut flat = Map::new();
             flatten_into("", map, &mut flat);
-            Ok(form::fields_of(&KEYS, &flat))
+            let mut fields = form::fields_of(&KEYS, &flat);
+            local_ppd(&mut fields, !cfg!(target_arch = "wasm32"));
+            Ok(fields)
         }
         _ => Err("print settings are not an object".into()),
     }
@@ -437,7 +548,7 @@ fn insert_at(map: &mut Map<String, Value>, path: &[&str], v: Value) {
 }
 
 /// The Printer list: the system's printers, the system's default printer by itself when the service names none,
-/// and PDF File last; and whether there is a print service.
+/// then PDF File and PostScript File; and whether there is a print service.
 fn destinations(app: &mut VectorcraftApp) -> (Vec<Printer>, bool) {
     let service = app.services.print.is_some();
     let list: Vec<Printer> = app.services.print.as_mut().map(|s| s.printers()).unwrap_or_default();
@@ -445,12 +556,13 @@ fn destinations(app: &mut VectorcraftApp) -> (Vec<Printer>, bool) {
 }
 
 /// The Printer list of the system's printers `list`: the default printer by itself when a print `service` names none,
-/// and PDF File last.
+/// then PDF File and PostScript File.
 fn listed(mut list: Vec<Printer>, service: bool) -> Vec<Printer> {
     if service && list.is_empty() {
         list.push(Printer::new("").label(tl!(DEFAULT_PRINTER)));
     }
     list.push(Printer::new(PDF_FILE).label(tl!(PDF_FILE)));
+    list.push(Printer::new(POSTSCRIPT_FILE).label(tl!(POSTSCRIPT_FILE)));
     list
 }
 
@@ -493,7 +605,7 @@ fn has_setup(app: &VectorcraftApp) -> bool {
 /// The printer row's Setup…: shown when the print service can open printer settings (`setup`) and `destination`
 /// is a printer.
 fn driver(setup: bool, destination: &Destination) -> DriverControls {
-    let printer = matches!(destination, Destination::Printer(name) if name != PDF_FILE);
+    let printer = matches!(destination, Destination::Printer(name) if !is_file(name));
     if setup && printer { DriverControls::Page } else { DriverControls::None }
 }
 
@@ -508,9 +620,22 @@ fn refusal(taken: &[String], editing: &str, name: &str) -> Option<String> {
     (editing.is_empty() && taken.iter().any(|t| t.eq_ignore_ascii_case(name))).then(|| format!("a preset named `{name}` exists"))
 }
 
+/// A browser cannot read saved desktop paths. Keep the saved paper and all other options.
+fn local_ppd(fields: &mut DialogFields, files_available: bool) {
+    if !files_available {
+        fields.set("ppd.path", "");
+        fields.set("ppd.pageSize", "");
+    }
+}
+
 /// The print settings the fields stand for (`print.setup`'s `settings`).
 pub(super) fn settings(fields: &DialogFields) -> Value {
-    let mut p = form::json_of(&KEYS, fields);
+    let browser_fields = cfg!(target_arch = "wasm32").then(|| {
+        let mut fields = fields.clone();
+        local_ppd(&mut fields, false);
+        fields
+    });
+    let mut p = form::json_of(&KEYS, browser_fields.as_ref().unwrap_or(fields));
     for k in NOT_SETTINGS {
         p.remove(k);
     }
@@ -559,7 +684,7 @@ pub(crate) fn prepare_confirm(app: &VectorcraftApp, host: &mut craft::ui::dialog
 
 /// Enables Print unless the dialog prints to a printer while the printer list is still being looked up.
 fn discovery_valid(p: &mut HostedPrint, mode: PrintMode, pending: bool) {
-    let physical = matches!(&p.state().settings.destination, Destination::Printer(name) if name != PDF_FILE);
+    let physical = matches!(&p.state().settings.destination, Destination::Printer(name) if !is_file(name));
     p.set_settings_valid(mode != PrintMode::Print || !(pending || p.state().discovering()) || !physical);
 }
 
@@ -667,13 +792,16 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         media = id;
         d.settings = s;
     }
-    if papers_changed || (!media.is_empty() && !open.media.contains(&media)) {
-        let lists = Lists::of(app, &open.papers.1, &media);
+    let ppd_changed = load_ppd(app, dialogs, open, &mut d.settings);
+    if papers_changed || ppd_changed || (!media.is_empty() && !open.media.contains(&media)) {
+        let lists = Lists::of(app, &open.papers.1, &media, open.ppd.1.as_ref());
         open.media = lists.media.iter().map(|(i, _)| i.clone()).collect();
         let units = crate::canvas::rulers::general_lengths(app);
         on(dialogs, |p| p.set_sections(sections(&lists, units)));
         ctx.request_repaint();
     }
+    let level2 = hold_level2(dialogs, open, &mut d.settings);
+    browse_ppd(app, dialogs, open.id);
     // One of the printer's papers: Width and Height hold its size, which is what prints.
     let papers = &open.papers.1;
     if let Some(s) = on(dialogs, |p| {
@@ -754,12 +882,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         app.status(e);
     }
     let doc = app.session.active().map_or((0, 0), |s| (s.uid, s.revision));
-    let stamp = (d.settings.to_string(), doc);
-    let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp);
-    if changed {
-        let r = app.session.execute("print.preview", &json!({ "settings": d.settings })).map_err(|e| e.to_string());
-        open.preview = Some((stamp, Arc::new(r)));
-    }
+    let changed = load_preview(app, open, &d.settings, doc, crate::print::PpdInstant::now());
     let Some(pv) = open.preview.as_ref().map(|(_, p)| p.clone()) else { return true };
     let pv: &Result<Value, String> = &pv;
     let tiling = serde_json::from_value::<PrintScaling>(d.settings["scaling"].clone()).is_ok_and(PrintScaling::tiles);
@@ -783,6 +906,9 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         p.set_sheet(sheet);
         discovery_valid(p, open.mode, pending);
         p.set_field("__discovery", pending.into());
+        for (key, on) in postscript_companions(open.mode, &p.state().settings.destination, level2) {
+            p.set_field(key, on.into());
+        }
         p.set_message(message.map(Into::into));
     });
     if changed {
@@ -802,7 +928,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     if open.mode == PrintMode::Print
         && discovery_pending
         && d.ok.as_ref().is_some_and(|answer| {
-            matches!(answer.finish, PrintFinish::Print) && matches!(&answer.settings.destination, Destination::Printer(name) if name != PDF_FILE)
+            matches!(answer.finish, PrintFinish::Print) && matches!(&answer.settings.destination, Destination::Printer(name) if !is_file(name))
         })
     {
         on(dialogs, HostedPrint::release_ok);
@@ -811,6 +937,98 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         on(dialogs, |p| p.answer_ok(result.map_err(|e| crate::i18n::message(crate::i18n::current(), &e).into())));
     }
     true
+}
+
+/// Resolve the Size and language level from the PPD for both live fields and held answers.
+fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>) {
+    local_ppd(fields, !cfg!(target_arch = "wasm32"));
+    let Some(Ok(info)) = ppd else { return };
+    let sizes = info["pageSizes"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let size = fields.text("ppd.pageSize").unwrap_or_default();
+    let exact = sizes.iter().find_map(|s| s["name"].as_str().filter(|name| *name == size.trim()));
+    let selected = exact
+        .or_else(|| sizes.iter().find_map(|s| s["name"].as_str().filter(|name| name.eq_ignore_ascii_case(size.trim()))))
+        .or_else(|| info["defaultPageSize"].as_str())
+        .unwrap_or_default();
+    fields.set("ppd.pageSize", selected);
+    if info["languageLevel"].as_u64().is_some_and(|l| l < 3) {
+        fields.set("graphics.postscript", PostScriptLevel::Two.id());
+    }
+}
+
+/// Cache successful previews; retry failed PPD previews independently of metadata reads.
+fn load_preview(app: &mut VectorcraftApp, open: &mut Open, settings: &Value, doc: (u64, u64), now: crate::print::PpdInstant) -> bool {
+    let stamp = (settings.to_string(), doc, open.ppd_stamp.clone());
+    let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
+    let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp) || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now));
+    if changed {
+        let result = app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string());
+        open.preview_failed = (has_ppd && result.is_err()).then_some(now);
+        open.preview = Some((stamp, Arc::new(result)));
+    }
+    changed
+}
+
+/// Refresh external PPD metadata and normalize fields even when its path is unchanged.
+fn load_ppd(app: &mut VectorcraftApp, dialogs: &WindowDialogs, open: &mut Open, settings: &mut Value) -> bool {
+    let path = settings["ppd"]["path"].as_str().unwrap_or_default().trim().to_string();
+    let stamp = open.ppd_watch.stamp(&path);
+    let now = crate::print::PpdInstant::now();
+    let refresh = path != open.ppd.0 || stamp != open.ppd_stamp || crate::print::ppd_retry_due(open.ppd_failed, now);
+    let mut changed = false;
+    if refresh {
+        let ppd = ppd_of(app, &path);
+        changed = path != open.ppd.0 || ppd != open.ppd.1;
+        open.ppd_failed = ppd.as_ref().is_some_and(Result::is_err).then_some(now);
+        open.ppd = (path, ppd);
+        open.ppd_stamp = stamp;
+        if changed {
+            open.preview = None;
+        }
+    }
+    if !open.ppd.0.is_empty()
+        && let Some(ctx) = &app.ui_ctx
+    {
+        ctx.request_repaint_after(crate::print::PPD_RETRY);
+    }
+    if let Some(s) = on(dialogs, |p| {
+        normalize_ppd(p.fields_mut(), open.ppd.1.as_ref());
+        self::settings(p.fields_mut())
+    }) {
+        *settings = s;
+    }
+    changed
+}
+
+/// A PPD below Level 3 holds the language level at 2 in the dialog and in `settings`. Whether the PPD is one.
+fn hold_level2(dialogs: &WindowDialogs, open: &Open, settings: &mut Value) -> bool {
+    let level2 = matches!(&open.ppd.1, Some(Ok(info)) if info["languageLevel"].as_u64().is_some_and(|l| l < 3));
+    if level2
+        && settings["graphics"]["postscript"].as_str() != Some(PostScriptLevel::Two.id())
+        && let Some(s) = on(dialogs, |p| {
+            p.fields_mut().set("graphics.postscript", PostScriptLevel::Two.id());
+            self::settings(p.fields_mut())
+        })
+    {
+        *settings = s;
+    }
+    level2
+}
+
+/// Browse on the PPD row: a `.ppd` file, which goes back into the row of the dialog `id`.
+fn browse_ppd(app: &mut VectorcraftApp, dialogs: &WindowDialogs, id: DialogId) {
+    let Some(request) = on(dialogs, |p| p.requests_mut().take_path()).flatten() else { return };
+    let pick = PickRequest::open("ppd").filter(tl!("PostScript Printer Descriptions"), &["ppd"]);
+    file_asks::ask(app, pick, Owner::Free, move |app, picked| {
+        if let (Some(path), Some(dialogs)) = (picked.first_path(), app.dialogs()) {
+            dialogs.with(|h| {
+                if let Some(p) = h.get_mut_by_id::<HostedPrint>(id) {
+                    p.requests_mut().answer_path(request.key, path);
+                }
+            });
+        }
+        Ok(Value::Null)
+    });
 }
 
 /// A preset the Print Preset row picked or named.
@@ -869,28 +1087,41 @@ fn drags(moves: EditEvents<egui::Pos2>) -> Vec<(f64, f64)> {
 fn accept(app: &mut VectorcraftApp, open: &Open, answer: &PrintAnswer, name: &str) -> Result<(), String> {
     // The answer holds the fields as they were when OK was pressed, which can be before the pump set a printer's
     // paper's size.
-    let settings = settings_with_paper(&answer.fields, &open.papers.1);
+    let mut fields = answer.fields.clone();
+    normalize_ppd(&mut fields, open.ppd.1.as_ref());
+    let settings = settings_with_paper(&fields, &open.papers.1);
     if open.mode == PrintMode::PresetEditor {
         return save_preset(app, open, name, settings);
     }
     let (printer, to_file) = match &answer.settings.destination {
-        Destination::Printer(name) if name != PDF_FILE => (name.as_str(), false),
+        Destination::Printer(name) if !is_file(name) => (name.as_str(), false),
         _ => ("", true),
     };
+    let postscript = matches!(&answer.settings.destination, Destination::Printer(name) if name == POSTSCRIPT_FILE);
     let direct_pdf = answer.fields.bool("directPdf").unwrap_or(false);
     let applies_paper = !to_file && !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.applies_paper());
     if matches!(answer.finish, PrintFinish::Print) && applies_paper && (open.papers_pending || open.papers.0 != printer) {
         return Err("The printer's paper sizes are still loading; try Print again in a moment.".into());
     }
     // Laid out first, so a bad range or overlap is refused before anything is kept.
-    app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string())?;
+    let preview = app.session.execute("print.preview", &json!({ "settings": settings })).map_err(|e| e.to_string())?;
     app.run("print.setup", json!({ "settings": settings }))?;
     match answer.finish {
         PrintFinish::Print => {
             let mut job = json!({ "settings": settings, "printer": printer, "toFile": to_file, "directPdf": direct_pdf });
+            if postscript {
+                job["format"] = json!("postscript");
+            }
             // `paper` is left out when there is none: `file.print` refuses a null one.
-            if applies_paper && let Some(paper) = driver_paper_key(&answer.fields, &open.papers.1) {
-                job["paper"] = json!(paper);
+            if applies_paper {
+                let paper = if answer.fields.text("ppd.path").is_some_and(|path| !path.trim().is_empty()) {
+                    ppd_paper_key(&preview, &open.papers.1)
+                } else {
+                    driver_paper_key(&answer.fields, &open.papers.1)
+                };
+                if let Some(paper) = paper {
+                    job["paper"] = json!(paper);
+                }
             }
             crate::print::run(app, &job).map(|_| ())
         }
@@ -938,7 +1169,12 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     let at = |x: f64, y: f64| egui::pos2((a * x + c * y + e) as f32, (b * x + d * y + f) as f32);
     let image = egui::Rect::from_points(&[at(area.x0, area.y0), at(area.x1, area.y0), at(area.x1, area.y1), at(area.x0, area.y1)]);
     let layers = serde_json::from_value::<PrintLayers>(settings["printLayers"].clone()).unwrap_or(PrintLayers::VisiblePrintable);
-    let texture = art_texture(app, open, layers, area)?;
+    // A separation's sheet shows its ink's plate, separated with the settings the preview was made for.
+    let plate = match sheet["ink"].as_str() {
+        Some(ink) => Some((serde_json::from_value::<PrintSettings>(pv["settings"].clone()).ok()?, ink)),
+        None => None,
+    };
+    let texture = art_texture(app, open, layers, area, plate)?;
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
@@ -967,10 +1203,11 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     let mut out = PrintSheet::new(paper, image, egui::load::SizedTexture::new(texture.id(), texture.size_vec2()), readout.into())
         .count(count)
         .outlines(outlines);
-    // The imageable area inside the device's margin.
-    let margin = settings["margin"].as_f64().unwrap_or(0.0) as f32;
-    if margin > 0.5 {
-        out = out.printable(egui::Rect::from_min_max(egui::pos2(margin, margin), egui::pos2(paper.x - margin, paper.y - margin)));
+    // The imageable area inside the device's margin, or the PPD's, when it is inside the page.
+    if let Some(im) = rect_of(&sheet["imageable"]).map(|r| egui_rect(&r))
+        && (im.min.to_vec2().length() > 0.5 || (paper - im.max.to_vec2()).length() > 0.5)
+    {
+        out = out.printable(im);
     }
     Some(out)
 }
@@ -1007,23 +1244,58 @@ fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
-/// The art of `area` as it prints (only the layers that print); kept until the document, the layers or the area change.
-fn art_texture(app: &mut VectorcraftApp, open: &mut Open, layers: PrintLayers, area: DRect) -> Option<egui::TextureHandle> {
+/// The art of `area` as it prints ([`art_image`]); kept until the document, the layers, the area or the plate change.
+fn art_texture(
+    app: &mut VectorcraftApp,
+    open: &mut Open,
+    layers: PrintLayers,
+    area: DRect,
+    plate: Option<(PrintSettings, &str)>,
+) -> Option<egui::TextureHandle> {
     let st = app.session.active()?;
-    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32);
+    // A plate also changes with the output and color settings it is separated with.
+    let separated = match &plate {
+        Some((set, ink)) => Some(serde_json::to_string(&(ink, &set.output, &set.color)).ok()?),
+        None => None,
+    };
+    let key: ArtKey = (st.uid, st.revision, layers, [area.x0, area.y0, area.x1, area.y1].map(f64::to_bits), ART_PX as u32, separated);
     if let Some((k, tex)) = &open.art
         && *k == key
     {
         return Some(tex.clone());
     }
-    // The artboards' background colors print behind the art.
-    let mut doc = st.doc.with_artboard_fills(0..st.doc.artboards.len()).unwrap_or_else(|| (*st.doc).clone());
-    vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
-    let image = graphics::region_image(&doc, area, ART_PX as u32);
+    let image = art_image(&st.doc, layers, area, plate.as_ref().map(|(set, ink)| (set, *ink)));
     let ctx = app.ui_ctx.clone()?;
     let tex = ctx.load_texture("print-preview-art", image, egui::TextureOptions::LINEAR);
     open.art = Some((key, tex.clone()));
     Some(tex)
+}
+
+/// The picture of `area` of `doc` as a sheet prints it: the layers that print, with the artboards' background colors
+/// behind them. With `plate` (the job's settings and an ink), the picture is that ink's plate, in the gray of its
+/// coverage.
+pub(super) fn art_image(
+    doc: &vectorcraft_doc::Document,
+    layers: PrintLayers,
+    area: DRect,
+    plate: Option<(&PrintSettings, &str)>,
+) -> egui::ColorImage {
+    let mut doc = doc.with_artboard_fills(0..doc.artboards.len()).unwrap_or_else(|| doc.clone());
+    vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
+    if let Some((set, ink)) = plate {
+        // Printing renders raster effects before applying print settings and separating inks.
+        doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
+        doc = vectorcraft_pdf::plate_document(&doc, set, ink);
+    }
+    graphics::region_image_overprints(&doc, area, ART_PX as u32, plate.is_some())
+}
+
+/// The ink of the plate the open dialog's preview picture shows; none for composite art.
+#[cfg(test)]
+pub(super) fn shown_plate(app: &VectorcraftApp) -> Option<String> {
+    let (key, _) = app.print_dialog.open.as_ref()?.art.as_ref()?;
+    let separated: Value = serde_json::from_str(key.5.as_ref()?).ok()?;
+    separated[0].as_str().map(str::to_string)
 }
 
 // ---------- sections ----------
@@ -1037,8 +1309,9 @@ fn flag(key: &str, label: &'static str) -> Param {
     Param::new(key, label, ParamKind::bool(false))
 }
 
+/// A note under the row before it, starting where the section's controls start.
 fn note(key: &str, text: &'static str) -> Param {
-    Param::read_only_text(key, "", text).full_width()
+    Param::read_only_text(key, "", text)
 }
 
 /// A length stored in points and shown in `units` (the document's General unit).
@@ -1066,6 +1339,19 @@ fn bitmap_companions(settings: &Value) -> [(&'static str, bool); 2] {
     [(BITMAP_ON, on), (BITMAP_AT_DOCUMENT, at_document)]
 }
 
+/// Set by the pump while the Printer is PostScript File (or a preset is edited, which keeps them for it): Graphics ›
+/// Data Format takes input.
+const POSTSCRIPT_ON: &str = "__postscript.on";
+/// Set by the pump while Graphics › Language level takes input: PostScript File without a PPD below Level 3.
+const POSTSCRIPT_LEVEL: &str = "__postscript.level";
+
+/// The values of [`POSTSCRIPT_ON`] and [`POSTSCRIPT_LEVEL`] for `destination` in `mode`, with a PPD below Level 3
+/// (`level2`).
+fn postscript_companions(mode: PrintMode, destination: &Destination, level2: bool) -> [(&'static str, bool); 2] {
+    let on = mode == PrintMode::PresetEditor || matches!(destination, Destination::Printer(name) if name == POSTSCRIPT_FILE);
+    [(POSTSCRIPT_ON, on), (POSTSCRIPT_LEVEL, on && !level2)]
+}
+
 /// A summary line that the pump fills (`key` is a `__` companion of the fields), selectable and named `label`.
 fn shown(key: &'static str, label: &'static str) -> Param {
     Param::custom(key, "", move |ui, fields, _| SelectableText::new(label, fields.text(key).unwrap_or_default()).multiline().show(ui))
@@ -1080,6 +1366,10 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
     let scaling_on: Vec<&str> = tiles.iter().copied().chain([PrintScaling::Custom.id()]).collect();
     let counts: Vec<i64> = (2..=i64::from(vectorcraft_pdf::MAX_COPIES)).collect();
     let media = if lists.media.is_empty() { own_media() } else { lists.media.clone() };
+    // A readable PPD supplies the paper sizes.
+    let ppd_sizes = lists.ppd_sizes();
+    let ppd = !ppd_sizes.is_empty();
+    let ppd_note = lists.ppd_note();
     let artboards = vec![
         (PrintArtboards::All.id().to_string(), tl!("All").into()),
         (PrintArtboards::Range.id().to_string(), tl!("Range:").into()),
@@ -1096,9 +1386,16 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
             .under_option(PrintArtboards::Range.id()),
         flag("skipBlank", tl!("Skip Blank Artboards")).enabled_when_in("artboards", [PrintArtboards::All.id(), PrintArtboards::Range.id()]),
         Param::section(tl!("Media")),
-        Param::new("media", tl!("Size:"), ParamKind::choice(media.into_iter().map(|(i, l)| (i, l.into())).collect(), None)),
-        length("width", tl!("Width:"), units).enabled_when("media", "custom"),
-        length("height", tl!("Height:"), units).enabled_when("media", "custom"),
+        // The web build reads no files by path: it has no PPD row.
+        Param::new("ppd.path", tl!("PPD:"), ParamKind::text(""))
+            .hint(tl!("None"))
+            .browse(PathKind::open_file(&["ppd"]))
+            .shown(!cfg!(target_arch = "wasm32")),
+        Param::custom("__ppd.note", "", move |ui, _, _| Text::new(ppd_note.clone()).shade(Shade::Muted).show(ui)).shown(lists.ppd.is_some()),
+        Param::new("ppd.pageSize", tl!("Size:"), ParamKind::choice(ppd_sizes.into_iter().map(|(i, l)| (i, l.into())).collect(), None)).shown(ppd),
+        Param::new("media", tl!("Size:"), ParamKind::choice(media.into_iter().map(|(i, l)| (i, l.into())).collect(), None)).shown(!ppd),
+        length("width", tl!("Width:"), units).enabled_when("media", "custom").shown(!ppd),
+        length("height", tl!("Height:"), units).enabled_when("media", "custom").shown(!ppd),
         Param::section(tl!("Orientation")),
         flag("autoRotate", tl!("Auto-Rotate (turn the paper to each artboard)")),
         pick::<Orientation>("orientation", tl!("Orientation:")).enabled_when("autoRotate", false),
@@ -1170,8 +1467,8 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         length("overlap", tl!("Overlap:"), units).enabled_when_in("scaling", tiles.clone()),
         Param::new("tileRange", tl!("Tile Range:"), ParamKind::text("")).enabled_when_in("scaling", tiles.clone()),
         note("tilesNote", tl!("Tiles are numbered across, then down; leave the range empty for every tile.")).visible_when_in("scaling", tiles),
-        flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat),
-        length("gutter", tl!("Gutter:"), units).enabled_when("copiesPerSheet", true),
+        flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat.iter().copied()),
+        length("gutter", tl!("Gutter:"), units).enabled_when_in("scaling", flat).enabled_when("copiesPerSheet", true),
     ];
     let marks = marks_and_bleed(units);
     let output = vec![
@@ -1184,6 +1481,11 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         Param::custom("output.inks", "", ink_table),
     ];
     let graphics = vec![
+        Param::section(tl!("PostScript")),
+        pick::<PostScriptLevel>("graphics.postscript", tl!("Language level:")).enabled_when(POSTSCRIPT_LEVEL, true),
+        pick::<PrintDataFormat>("graphics.dataFormat", tl!("Data Format:")).enabled_when(POSTSCRIPT_ON, true),
+        note("postscriptNote", tl!("These apply when the Printer is PostScript File.")).visible_when(POSTSCRIPT_ON, false),
+        note("level2Note", tl!("The PPD's printer reads PostScript Level 2.")).shown(lists.ppd_level2()),
         Param::section(tl!("Paths")),
         flag("graphics.autoFlatness", tl!("Automatic flatness")),
         Param::number("graphics.flatness", tl!("Flatness:"), 1.0, 0.1, 1)
@@ -1213,7 +1515,13 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
     let advanced = vec![
         Param::section(tl!("Printer")),
         length("margin", tl!("Unprintable margin:"), units),
-        note("marginNote", tl!("The edge of the paper the printer can't reach: the art goes inside it, and the preview shows it dashed.")),
+        note("marginNote", tl!("The edge of the paper the printer can't reach: the art goes inside it, and the preview shows it dashed."))
+            .shown(!ppd),
+        note(
+            "ppdMarginNote",
+            tl!("The PPD's imageable area sets the unprintable edges. The margin applies to a PPD page size without an imageable area."),
+        )
+        .shown(ppd),
         flag("advanced.printAsBitmap", tl!("Print as Bitmap")).enabled_when_in("output.mode", composite.clone()),
         Param::number("advanced.bitmapResolution", tl!("Resolution:"), 0.0, 1.0, 0)
             .bounds(Some(0.0), Some(vectorcraft_pdf::MAX_BITMAP_RESOLUTION))
@@ -1411,7 +1719,10 @@ pub(super) fn section_of(option: &str) -> (usize, bool) {
 /// `output.mode` → "Output › Mode", `placement.x` → "General › Placement › X".
 pub(super) fn option_label(option: &str) -> String {
     let (section, own) = section_of(option);
-    let keys = option.split('.').skip(usize::from(own)).map(|k| form::humanize(k).trim_end_matches(':').to_string());
+    let keys = option
+        .split('.')
+        .skip(usize::from(own))
+        .map(|k| if k == "ppd" { "PPD".to_string() } else { form::humanize(k).trim_end_matches(':').to_string() });
     std::iter::once(SECTIONS.get(section).copied().unwrap_or_default().to_string()).chain(keys).collect::<Vec<_>>().join(" › ")
 }
 
@@ -1435,6 +1746,8 @@ pub(super) fn labelled(changed: &mut [Value]) {
             "output.emulsion" => label::<Emulsion>(id),
             "output.image" => label::<PrintImage>(id),
             "graphics.fonts" => label::<FontDownload>(id),
+            "graphics.postscript" => label::<PostScriptLevel>(id),
+            "graphics.dataFormat" => label::<PrintDataFormat>(id),
             "advanced.overprints" => label::<PrintOverprints>(id),
             "color.intent" => serde_json::from_value::<Intent>(c["value"].clone()).ok().map(intent_label),
             _ => None,
@@ -1486,4 +1799,241 @@ fn summary_texts(pv: &Result<Value, String>, settings: &Value, has_doc: bool) ->
         Err(_) => String::new(),
     };
     [pages, options, warnings]
+}
+
+#[cfg(test)]
+mod plate_cache_tests {
+    use super::*;
+    use crate::Services;
+    use vectorcraft_engine::Session;
+
+    #[test]
+    fn plate_texture_cache_tracks_ink_settings_and_composite_and_handles_missing_state() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let area = DRect::new(0.0, 0.0, 100.0, 100.0);
+        let mut set = PrintSettings::default();
+        set.output.mode = OutputMode::Separations;
+        let cyan = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
+        let same = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).unwrap().id();
+        assert_eq!(cyan, same, "an unchanged plate reuses its texture");
+        let magenta = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(cyan, magenta, "changing ink redraws the plate");
+        set.color.preserve_numbers = !set.color.preserve_numbers;
+        let color = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(magenta, color, "changing color settings redraws the plate");
+        set.output.overprint_black = true;
+        let output = art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Magenta"))).unwrap().id();
+        assert_ne!(color, output, "changing output settings redraws the plate");
+        let composite = art_texture(&mut app, &mut open, set.print_layers, area, None).unwrap().id();
+        assert_ne!(output, composite, "composite art cannot reuse a plate");
+        app.ui_ctx = None;
+        assert!(
+            art_texture(&mut app, &mut open, set.print_layers, area, Some((set.clone(), "Cyan"))).is_none(),
+            "no context cannot upload a new plate"
+        );
+        app.session = Session::new();
+        assert!(art_texture(&mut app, &mut open, set.print_layers, area, None).is_none(), "no document cannot reuse stale art");
+    }
+}
+
+#[cfg(test)]
+mod ppd_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn ppd_preview_stamp_refreshes_when_restored_metadata_matches() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let dir = vectorcraft_testkit::TempDir::new("vc-preview-stamp");
+        let path = dir.join("fixture.ppd");
+        let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 800]\"\n");
+        std::fs::write(&path, ppd(600)).unwrap();
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("print.setup", json!({"settings": {"ppd": {"path": path, "pageSize": "A"}, "autoRotate": false}})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let info = open.ppd.1.clone();
+        let stamp = open.ppd_stamp.clone();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let dialogs = app.dialogs().unwrap();
+        let mut settings = on(&dialogs, settings_of).unwrap();
+        let original_settings = settings.clone();
+        let doc = app.session.active().map(|s| (s.uid, s.revision)).unwrap();
+        let now = crate::print::PpdInstant::now();
+        // Metadata describes the original file, but the preview reads an intervening edit.
+        std::fs::write(&path, ppd(900)).unwrap();
+        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert_eq!(open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap()["sheets"][0]["width"], 900.0);
+        std::fs::write(&path, ppd(600)).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
+        open.ppd_watch = Default::default(); // Force a content poll on every platform.
+        load_ppd(&mut app, &dialogs, &mut open, &mut settings);
+        assert_eq!(open.ppd.1, info, "restored metadata compares equal");
+        assert_eq!(settings, original_settings);
+        assert_ne!(open.ppd_stamp, stamp);
+        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        let restored = open.preview.as_ref().unwrap().1.clone();
+        assert_eq!(restored.as_ref().as_ref().unwrap()["sheets"][0]["width"], 600.0);
+        assert!(!load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(Arc::ptr_eq(&restored, &open.preview.as_ref().unwrap().1));
+        // A missing file also changes the stamp and must replace a successful preview.
+        std::fs::remove_file(&path).unwrap();
+        load_ppd(&mut app, &dialogs, &mut open, &mut settings);
+        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(open.preview.as_ref().unwrap().1.is_err());
+    }
+
+    #[test]
+    fn ppd_preview_read_failures_retry_independently_of_metadata() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let dir = vectorcraft_testkit::TempDir::new("vc-preview-read-retry");
+        let path = dir.join("fixture.ppd");
+        let contents = "*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[600 800]\"\n";
+        std::fs::write(&path, contents).unwrap();
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("print.setup", json!({"settings": {"ppd": {"path": path}}})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        assert!(open.ppd.1.as_ref().unwrap().is_ok());
+        let settings = app.session.active().unwrap().doc.print_setup.clone().unwrap();
+        let doc = app.session.active().map(|s| (s.uid, s.revision)).unwrap();
+        let now = crate::print::PpdInstant::now();
+        // The file becomes invalid after the metadata read, before the preview reads it again.
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(open.preview.as_ref().unwrap().1.is_err());
+        assert!(open.ppd_failed.is_none());
+        let failed = open.preview.as_ref().unwrap().1.clone();
+        assert!(!load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(Arc::ptr_eq(&failed, &open.preview.as_ref().unwrap().1));
+        let retry = now + crate::print::PPD_RETRY;
+        assert!(load_preview(&mut app, &mut open, &settings, doc, retry));
+        assert!(open.preview.as_ref().unwrap().1.is_err());
+        assert_eq!(open.preview_failed, Some(retry));
+        std::fs::write(&path, contents).unwrap();
+        let info = ppd_of(&mut app, path.to_str().unwrap());
+        assert_eq!(info, open.ppd.1, "restored metadata is unchanged");
+        assert!(!load_preview(&mut app, &mut open, &settings, doc, retry));
+        assert!(load_preview(&mut app, &mut open, &settings, doc, retry + crate::print::PPD_RETRY));
+        assert!(open.preview.as_ref().unwrap().1.is_ok());
+        assert!(open.preview_failed.is_none());
+        let successful = open.preview.as_ref().unwrap().1.clone();
+        assert!(!load_preview(&mut app, &mut open, &settings, doc, retry + crate::print::PPD_RETRY * 2));
+        assert!(Arc::ptr_eq(&successful, &open.preview.as_ref().unwrap().1));
+        // Settings without a PPD do not repeatedly retry a persistent settings error.
+        let invalid = json!({"copies": 0, "ppd": {"path": ""}});
+        assert!(load_preview(&mut app, &mut open, &invalid, doc, now));
+        assert!(open.preview.as_ref().unwrap().1.is_err());
+        assert!(open.preview_failed.is_none());
+        assert!(!load_preview(&mut app, &mut open, &invalid, doc, retry));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ppd_unavailable_paths_leave_other_print_settings_usable() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        let set: PrintSettings = serde_json::from_value(json!({
+            "media": "custom", "width": 400, "height": 500, "copies": 3,
+            "ppd": {"path": "/unavailable/desktop.ppd", "pageSize": "Desktop"},
+            "graphics": {"postscript": "2", "dataFormat": "binary"}
+        }))
+        .unwrap();
+        let desktop = fields_of(&set).unwrap();
+        assert!(app.session.execute("print.preview", &json!({"settings": settings(&desktop)})).is_err());
+        let mut browser = desktop.clone();
+        local_ppd(&mut browser, false);
+        let saved = settings(&browser);
+        assert_eq!(saved["ppd"]["path"], "");
+        let mut expected = settings(&desktop);
+        expected["ppd"] = saved["ppd"].clone();
+        assert_eq!(saved, expected, "only unavailable PPD settings are cleared");
+        assert_eq!(saved["copies"], 3);
+        assert_eq!((saved["width"].as_f64(), saved["height"].as_f64()), (Some(400.0), Some(500.0)));
+        assert_eq!(saved["graphics"]["dataFormat"], "binary");
+        app.session.execute("print.preview", &json!({"settings": saved})).unwrap();
+        let dir = vectorcraft_testkit::TempDir::new("vc-browser-ppd");
+        let out = dir.join("fixture.pdf");
+        app.session.execute("file.print", &json!({"settings": saved, "path": out})).unwrap();
+        assert!(std::fs::read(&out).unwrap().starts_with(b"%PDF"));
+        std::fs::remove_file(out).unwrap();
+        local_ppd(&mut browser, false);
+        assert_eq!(settings(&browser), saved, "clearing an absent path is harmless");
+        let mut available = desktop.clone();
+        local_ppd(&mut available, true);
+        assert_eq!(settings(&available), settings(&desktop), "desktop settings keep their path");
+    }
+
+    #[test]
+    fn ppd_dialog_failures_retry_at_bounded_intervals() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let dir = vectorcraft_testkit::TempDir::new("vc-failed-dialog-ppd");
+        let path = dir.join("fixture.ppd");
+        std::fs::write(&path, "invalid").unwrap();
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("print.setup", json!({"settings": {"ppd": {"path": path}}})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        super::super::tests_print::pump(&mut app);
+        let failed_at = app.print_dialog.open.as_ref().unwrap().ppd_failed.unwrap();
+        // Keep startup and scheduling time out of the cache-reuse assertion.
+        let held = failed_at + std::time::Duration::from_secs(86_400);
+        app.print_dialog.open.as_mut().unwrap().ppd_failed = Some(held);
+        super::super::tests_print::pump(&mut app);
+        assert_eq!(app.print_dialog.open.as_ref().unwrap().ppd_failed, Some(held));
+        let expired = failed_at - crate::print::PPD_RETRY;
+        app.print_dialog.open.as_mut().unwrap().ppd_failed = Some(expired);
+        super::super::tests_print::pump(&mut app);
+        assert_ne!(app.print_dialog.open.as_ref().unwrap().ppd_failed, Some(expired));
+        std::fs::write(&path, "*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[600 800]\"\n").unwrap();
+        super::super::tests_print::pump(&mut app);
+        let open = app.print_dialog.open.as_ref().unwrap();
+        assert!(open.ppd_failed.is_none());
+        assert!(open.preview.as_ref().unwrap().1.is_ok(), "restored files bypass the failure delay");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ppd_preview_refreshes_changed_removed_and_restored_files() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let dir = vectorcraft_testkit::TempDir::new("vc-preview-ppd");
+        let path = dir.join("fixture.ppd");
+        let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 800]\"\n");
+        std::fs::write(&path, ppd(600)).unwrap();
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("print.setup", json!({"settings": {"ppd": {"path": path}, "autoRotate": false}})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let preview = |app: &mut VectorcraftApp| {
+            super::super::tests_print::pump(app);
+            app.print_dialog.open.as_ref().unwrap().preview.as_ref().unwrap().1.clone()
+        };
+        let first = preview(&mut app);
+        assert_eq!(first.as_ref().as_ref().unwrap()["sheets"][0]["width"], 600.0);
+        assert!(Arc::ptr_eq(&first, &preview(&mut app)));
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, ppd(900)).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        app.print_dialog.open.as_mut().unwrap().ppd_watch = Default::default(); // Run the next content poll without waiting.
+        assert_eq!(preview(&mut app).as_ref().as_ref().unwrap()["sheets"][0]["width"], 900.0);
+        std::fs::remove_file(&path).unwrap();
+        assert!(preview(&mut app).is_err());
+        std::fs::write(&path, "invalid").unwrap();
+        let failed = preview(&mut app);
+        assert!(failed.is_err());
+        let failed_at = app.print_dialog.open.as_ref().unwrap().ppd_failed.unwrap();
+        // Keep startup and scheduling time out of the cache-reuse assertion.
+        let held = failed_at + std::time::Duration::from_secs(86_400);
+        app.print_dialog.open.as_mut().unwrap().ppd_failed = Some(held);
+        app.print_dialog.open.as_mut().unwrap().preview_failed = Some(held);
+        assert!(Arc::ptr_eq(&failed, &preview(&mut app)));
+        assert_eq!(app.print_dialog.open.as_ref().unwrap().ppd_failed, Some(held));
+        let expired = failed_at - crate::print::PPD_RETRY;
+        app.print_dialog.open.as_mut().unwrap().ppd_failed = Some(expired);
+        assert!(preview(&mut app).is_err());
+        assert_ne!(app.print_dialog.open.as_ref().unwrap().ppd_failed, Some(expired));
+        std::fs::write(&path, ppd(1000)).unwrap();
+        assert_eq!(preview(&mut app).as_ref().as_ref().unwrap()["sheets"][0]["width"], 1000.0);
+        std::fs::remove_file(path).unwrap();
+    }
 }

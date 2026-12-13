@@ -1,10 +1,11 @@
 use craft::behavior::IconId;
+use craft::draw::ui::transform::TransformGroups;
 use craft::ui::bars::{Bar, BarKind};
 use craft::ui::buttons::{Button, IconButton};
-use craft::ui::contract::{Bind, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
+use craft::ui::contract::{Bind, Gap, LeastWidth, PopupKind, Props as _, Show as _, ShowContainer as _, SideLabel, Trigger};
 use craft::ui::display::{Divider, Elide, Shade, Text};
 use craft::ui::form::Field;
-use craft::ui::layout_components::Row;
+use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::popover::Popover;
 use craft::ui::shell::{BarGrip, OptionsBarPlace};
@@ -15,6 +16,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 
 use crate::VectorcraftApp;
+use crate::edits::keep_events;
 use crate::panels::stroke as stroke_panel;
 
 /// The ranks of the Control bar's members. A narrow bar drops the lowest rank first and, within a rank, the
@@ -34,11 +36,14 @@ pub(crate) mod rank {
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and picker after them
     /// can show without them.
     pub const OPACITY: u8 = 5;
-    /// The inline X/Y/W/H fields of an object or an artboard: they leave after every member above and before the
-    /// groups, so a selected path keeps them as long as a group does.
+    /// The inline reference point for an object, or the full set of artboard fields.
     pub const FIELDS: u8 = 6;
-    /// Every other member of the bar.
+    /// The ordinary control groups, including the object's X/Y fields.
     pub const GROUP: u8 = 7;
+    /// The object's Width, Height and aspect ratio lock.
+    pub const SIZE: u8 = 8;
+    /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
+    pub const EDIT_MODE: u8 = 9;
 }
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.
@@ -132,14 +137,14 @@ fn corner_radius(app: &mut VectorcraftApp, ui: &mut Ui) {
     let label = tl!("Corner Radius:");
     let lengths = crate::canvas::general_lengths(app);
     let target = crate::panels::corner_target(app, &picked.corners);
-    let mut typed = None;
+    let mut edit = None;
     group(ui, rank::GROUP, |ui| {
         crate::panels::corners_link(app, ui);
         let number = NumberField::length(label, Bind::given(picked.radius), lengths).edit_target(target).show(ui);
-        typed = number.edit.events.committed().copied().flatten().or(typed);
+        keep_events(&mut edit, number.edit);
     });
-    if let Some(radius) = typed {
-        crate::panels::set_picked_corners(app, &picked, json!({"radius": radius.max(0.0)}));
+    if let Some(edit) = edit {
+        crate::panels::apply_picked_radius(app, &picked, &edit);
     }
 }
 
@@ -289,10 +294,11 @@ const PANEL_POPOVER_W: f32 = 260.0;
 const PANEL_POPOVER_MIN_TALL: f32 = 200.0;
 
 /// The Control bar's Opacity group: its link, which opens the Transparency panel in a popover anchored to it
-/// and scrubs the field, and the field, showing `opacity`. Only a selection takes the edit.
+/// and scrubs the field, and the field, showing `opacity`. Only a selection takes the edit. The popover's body is a
+/// dock column wide, as the docked panel is.
 fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: bool) {
     let label = tl!("Opacity:");
-    let (mut link, mut typed) = (false, None);
+    let (mut link, mut edit) = (false, None);
     let target = crate::panels::transparency_target(app);
     group(ui, rank::OPACITY, |ui| {
         let field = Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
@@ -303,7 +309,7 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
                 .edit_target(&target)
                 .show(ui);
             link |= number.link;
-            typed = number.edit.events.committed().copied().flatten().or(typed);
+            keep_events(&mut edit, number.edit);
         });
         let open_id = field.output.id.with("transparency_popover_open");
         let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
@@ -311,15 +317,12 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
             open = !open;
         }
         Popover::new(tl!("Transparency"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
-            ui.scope(|ui| {
-                ui.set_max_width(PANEL_POPOVER_W);
-                crate::panels::transparency::show(app, ui);
-            });
+            Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| crate::panels::popup_view::show(app, ui, crate::panels::transparency::show));
         });
         ui.data_mut(|d| d.insert_temp(open_id, open));
     });
-    if let Some(o) = typed.filter(|_| selected) {
-        app.run("transparency.set", json!({"opacity": o.clamp(0.0, 100.0)})).ok();
+    if let Some(edit) = edit {
+        crate::panels::transparency::apply_opacity(app, &edit, selected);
     }
 }
 
@@ -333,7 +336,7 @@ fn style_group(app: &mut VectorcraftApp, ui: &mut Ui) {
         Popover::new(tl!("Graphic Styles"), Bind::kept()).collection_body().overlay(|overlay| overlay.opened_by(&link, Trigger::Click)).show(
             ui,
             |ui, _| {
-                ui.allocate_ui(vec2(PANEL_POPOVER_W, tall), |ui| crate::panels::graphic_styles::show(app, ui));
+                ui.allocate_ui(vec2(PANEL_POPOVER_W, tall), |ui| crate::panels::graphic_styles::popover(app, ui));
             },
         );
         crate::panels::graphic_styles::style_picker(app, ui);
@@ -582,12 +585,12 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
     if object_options {
         isolation_button(app, ui);
     }
-    // An image or an Image Trace object shows its own controls in place of Fill and Stroke,
-    // and leaves Fill and Stroke out while the Image Options group is off too.
+    // An image, a placed document or an Image Trace object shows its own controls in place of
+    // Fill and Stroke, and leaves Fill and Stroke out while the Image Options group is off too.
     let image = if group_on(app, "imageOptions") {
         crate::place::control_bar_details(app, ui) || crate::panels::image_trace::control_bar(app, ui)
     } else {
-        crate::place::selected_image_info(app).is_some() || crate::panels::image_trace::selected_trace(app).is_some()
+        crate::place::selected_file(app).is_some() || crate::panels::image_trace::selected_trace(app).is_some()
     };
     if group_on(app, "toolOptions") {
         crate::toolbar::control_bar_options(app, ui);
@@ -635,16 +638,24 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         group(ui, rank, |ui| crate::panels::align::control_bar_strip(app, ui));
     }
     if transform {
-        // The Transform link opens the whole Transform panel in a popover; X/Y/W/H follow inline while the
-        // bar has room.
+        // The Transform link opens the whole panel. The three inline groups keep their visual order as space changes.
         Divider::vertical().show(ui);
         crate::panels::transform::link(app, ui);
         if app.selection_box().is_some() {
-            // PLAN: object-panels-w9's `object_bar_fields` is assumed to run `object.setBounds` for its
-            // events itself and to show X, Y, W and H (position and size groups) only.
-            ranked(ui, rank::FIELDS, |ui| {
-                crate::panels::transform::object_bar_fields(app, ui);
-            });
+            let [mut reference, mut position, mut size] = [TransformGroups::NONE; 3];
+            reference.reference = true;
+            position.position = true;
+            size.size = true;
+            let groups = [
+                ("transform-reference", rank::FIELDS, reference),
+                ("transform-position", rank::GROUP, position),
+                ("transform-size", rank::SIZE, size),
+            ];
+            for (id, rank, group) in groups {
+                Row::new().id_salt(id).fit_rank(rank).show(ui, |ui, _| {
+                    crate::panels::transform::object_bar_fields(app, ui, group);
+                });
+            }
         }
     }
     // Select Similar Objects comes last: it is the first member a narrow bar leaves out.
@@ -674,7 +685,7 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut picked = None;
     // PLAN: Crop Image's Apply and Cancel are `Bar::commit_cancel`, but chrome-w10's `control_bar_options(app, ui)`
     // takes no bar to put them on; chrome-w10 draws them as members.
-    let mut bar = Bar::new(tl!("Control"), BarKind::Options).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
+    let mut bar = Bar::new(tl!("Control"), BarKind::Options).gap(Gap::Tight).trailing(|ui, _| panel_menu(ui, &menu_rows, &mut picked));
     if floating {
         bar = bar.surface(SurfaceKind::Floating);
     }

@@ -382,21 +382,29 @@ fn gradient_stop_mode_converts_only_selected_stop_and_unlinks_tint_with_one_undo
         assert_eq!(scene.gradient(), original);
         if !tint {
             // Hide Options is the existing compact mixer; its child menu can outgrow the editor.
+            // The editor is a pop-up, so the Color panel's own Hide Options leaves its size alone.
+            scene.idle(3);
+            let full = scene.popover().size();
             scene.app.run("ui.colorPanel", json!({"options": false})).unwrap();
             scene.idle(3);
+            assert_eq!(scene.popover().size(), full);
+            scene.app.run("ui.colorPanel", json!({"popup": true, "options": false})).unwrap();
+            scene.idle(3);
+            assert!(scene.popover().height() < full.y, "the pop-ups' Hide Options makes it compact");
             scene.open_mode("RGB Sliders");
             scene.assert_modes(Some("RGB Sliders"));
             let row = scene.mode_rows().into_iter().find(|(label, _, _)| label == "Web Color Sliders").unwrap().2;
             let parent = scene.popover();
-            // The row is picked by a click on its part outside the editor.
+            // Pick the exposed part even when retained width leaves less than a point outside the editor.
             let outside = [
-                pos2(row.right() - 1.0, row.center().y),
-                pos2(row.center().x, row.bottom() - 1.0),
-                pos2(row.left() + 1.0, row.center().y),
-                pos2(row.center().x, row.top() + 1.0),
+                pos2((row.right() + parent.right()) / 2.0, row.center().y),
+                pos2(row.center().x, (row.bottom() + parent.bottom()) / 2.0),
+                pos2((row.left() + parent.left()) / 2.0, row.center().y),
+                pos2(row.center().x, (row.top() + parent.top()) / 2.0),
+                row.center(),
             ]
             .into_iter()
-            .find(|point| !parent.contains(*point));
+            .find(|point| row.contains(*point) && !parent.contains(*point));
             let outside =
                 outside.unwrap_or_else(|| panic!("compact editor must expose a real child row outside itself: parent={parent:?}, row={row:?}"));
             scene.click(outside);

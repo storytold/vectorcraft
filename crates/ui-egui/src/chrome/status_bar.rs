@@ -93,9 +93,14 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         let zoom =
             ZoomControls { zoom: canvas_zoom, document, scaling, print, shown_zoom, has_view: view.is_some(), lang, picked: Outbox::new(&mut picks) };
         let _ = MemoView::new("status-bar-zoom", zoom, show_zoom).show(ui);
+        let rotation = Rotation { has_view: view.is_some(), turned, degrees, lang, picked: Outbox::new(&mut picks) };
+        let _ = MemoView::new("status-bar-rotation", rotation, show_rotation).show(ui);
+        // The rule is a member of the bar, outside the memoized views, so each view is one control tall and the bar
+        // centers it on its line.
+        Divider::vertical().show(ui);
         let artboards = st.map_or_else(Vec::new, |d| d.doc.artboards.iter().map(|a| a.name.as_str()).collect());
-        let navigation = Navigation { has_view: view.is_some(), turned, degrees, cur, artboards, lang, picked: Outbox::new(&mut picks) };
-        let _ = MemoView::new("status-bar-navigation", navigation, show_navigation).show(ui);
+        let navigator = ArtboardNavigator { cur, artboards, lang, picked: Outbox::new(&mut picks) };
+        let _ = MemoView::new("status-bar-artboards", navigator, show_artboards).show(ui);
         Divider::vertical().show(ui);
         // An empty readout shows a dash.
         let shown = if info.is_empty() { "\u{2013}" } else { info.as_str() };
@@ -118,9 +123,14 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
             let mut message = StatusMessage::new(status_message(app));
             let notes = status_notes(&app.ui);
             if !notes.is_empty() {
-                message = message.tooltip(listed_notes(notes, MAX_LISTED_NOTES));
+                message = message.tooltip(listed_notes(&app.ui, notes, MAX_LISTED_NOTES));
             }
             message.show(ui);
+            // The desktop app marks the crash log entries reported once this notice was drawn.
+            if app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
+                let notice = crate::troubleshooting::earlier_session_error_drawn();
+                ui.ctx().data_mut(|data| data.insert_temp(notice, true));
+            }
         }
     });
 
@@ -224,16 +234,26 @@ fn show_zoom(p: &mut ZoomControls<'_>, ui: &mut Ui) {
     }
 }
 
-/// What the status bar's Rotation menu and artboard navigator read. The bar replays them while these hold still and
-/// nothing reaches them (`MemoView`), as most frames only move the readouts, and a pan or a zoom leaves them alone.
+/// What the status bar's Rotation menu reads. The bar replays it while these hold still and nothing reaches it
+/// (`MemoView`), as most frames only move the readouts, and a pan or a zoom leaves it alone.
 #[derive(MemoProps)]
-struct Navigation<'a> {
+struct Rotation<'a> {
     /// Whether the active document has a view to turn.
     has_view: bool,
     /// The Rotate View preset the view is turned to, else `usize::MAX`.
     turned: usize,
     /// The view's angle in whole degrees, shown when it is between the presets.
     degrees: f64,
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+    /// What the menu chose in the pass.
+    picked: Outbox<'a, NavigationPick>,
+}
+
+/// What the status bar's artboard navigator reads. The bar replays it while these hold still and nothing reaches it
+/// (`MemoView`), as most frames only move the readouts, and a pan or a zoom leaves it alone.
+#[derive(MemoProps)]
+struct ArtboardNavigator<'a> {
     /// The artboard the navigator shows.
     cur: usize,
     /// The names of the active document's artboards, in order, which the navigator lists. Edits that leave them
@@ -245,7 +265,8 @@ struct Navigation<'a> {
     picked: Outbox<'a, NavigationPick>,
 }
 
-/// A choice made in the status bar's navigation controls ([`Navigation`]).
+/// A choice made in the status bar's zoom and navigation controls ([`ZoomControls`], [`Rotation`] and
+/// [`ArtboardNavigator`]).
 enum NavigationPick {
     /// The view's zoom percentage the Zoom field committed (`view.setZoom`).
     Zoom(f64),
@@ -259,8 +280,8 @@ enum NavigationPick {
     Artboard(serde_json::Value),
 }
 
-/// The Rotation menu and the artboard navigator of the status bar, from [`Navigation`].
-fn show_navigation(p: &mut Navigation<'_>, ui: &mut Ui) {
+/// The Rotation menu of the status bar, from [`Rotation`].
+fn show_rotation(p: &mut Rotation<'_>, ui: &mut Ui) {
     #[cfg(test)]
     tests::NAVIGATION_RUNS.with(|n| n.set(n.get() + 1));
     let angles: Vec<Entry<usize>> = ROTATE_VIEW_ANGLES.iter().enumerate().map(|(i, (label, _))| Entry::new(i, *label)).collect();
@@ -280,7 +301,12 @@ fn show_navigation(p: &mut Navigation<'_>, ui: &mut Ui) {
     if let Some(i) = rotate_to {
         p.picked.send(NavigationPick::Rotate(i));
     }
-    Divider::vertical().show(ui);
+}
+
+/// The artboard navigator of the status bar, from [`ArtboardNavigator`].
+fn show_artboards(p: &mut ArtboardNavigator<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::NAVIGATION_RUNS.with(|n| n.set(n.get() + 1));
     let (cur, nab) = (p.cur, p.artboards.len());
     for (icon, to, tip, enabled) in
         [("chevrons_left", "first", tl!("First Artboard"), cur > 0), ("chevron_left", "previous", tl!("Previous Artboard"), cur > 0)]
@@ -391,8 +417,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn drawing_the_crash_log_notice_marks_it_drawn() {
+        let drawn = |panel: &Panel| panel.ctx().data_mut(|d| d.remove_temp::<bool>(crate::troubleshooting::earlier_session_error_drawn()));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.status("Something else");
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1200.0, 300.0));
+        panel.frame();
+        assert_eq!(drawn(&panel), None, "another message is not the notice");
+        crate::troubleshooting::earlier_session_error(&mut panel.app());
+        panel.frame();
+        assert_eq!(drawn(&panel), Some(true));
+    }
+
     thread_local! {
-        /// How many times this thread ran the status bar's navigation controls ([`show_navigation`]).
+        /// How many times this thread ran the status bar's navigation controls ([`show_rotation`] and
+        /// [`show_artboards`]).
         pub(super) static NAVIGATION_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// How many times this thread ran the status bar's Zoom field and Zoom Presets menu ([`show_zoom`]).
         pub(super) static ZOOM_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -584,6 +625,49 @@ mod tests {
         assert_eq!(outlines, 0, "the status bar's Zoom field draws no outline");
     }
 
+    /// In the window's status band, the Rotation menu, the artboard navigator and its arrows sit on the bar's line,
+    /// centered at the height of the Zoom field's presets button.
+    #[test]
+    fn the_navigation_controls_sit_on_the_zoom_fields_line() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.run("artboard.new", json!({"x": 400, "y": 50, "width": 100, "height": 80, "name": "Back"})).unwrap();
+        let ctx = crate::testing::ui_context();
+        ctx.enable_accesskit();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+        let mut out = None;
+        // A memoized view moves to the bar's line by the extent its last run took, so a later frame shows it there.
+        for frame in 0..4 {
+            let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(frame)), ..Default::default() };
+            out = Some(crate::testing::app_frame(&mut app, &ctx, raw));
+        }
+        let out = out.unwrap();
+        let nodes = out.platform_output.accesskit_update.as_ref().map_or(&[][..], |u| &u.nodes[..]);
+        let bounds = |label: &str, role: egui::accesskit::Role| {
+            let rects: Vec<egui::Rect> = nodes
+                .iter()
+                .filter(|(_, n)| n.label() == Some(label) && n.role() == role)
+                .filter_map(|(_, n)| n.bounds())
+                .map(|b| egui::Rect::from_min_max(egui::pos2(b.x0 as f32, b.y0 as f32), egui::pos2(b.x1 as f32, b.y1 as f32)))
+                .collect();
+            assert_eq!(rects.len(), 1, "one {label} ({role:?}) in the access tree: {rects:?}");
+            rects[0]
+        };
+        let line = bounds("Zoom Presets", egui::accesskit::Role::Button).center().y;
+        for (name, role) in [
+            ("Rotation", egui::accesskit::Role::ComboBox),
+            ("First Artboard", egui::accesskit::Role::Button),
+            ("Previous Artboard", egui::accesskit::Role::Button),
+            ("Artboard", egui::accesskit::Role::ComboBox),
+            ("Next Artboard", egui::accesskit::Role::Button),
+            ("Last Artboard", egui::accesskit::Role::Button),
+        ] {
+            let rect = bounds(name, role);
+            let center = rect.center().y;
+            assert!((center - line).abs() < 0.5, "{name} is centered at {center}, the Zoom field's line at {line}");
+        }
+    }
+
     #[test]
     fn with_no_document_the_artboard_navigator_shows_a_dash() {
         let app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
@@ -603,7 +687,7 @@ fn busy_labels(app: &VectorcraftApp) -> Vec<&str> {
         .into_iter()
         .chain(app.background.jobs.iter().filter(|j| !j.label.is_empty() && !j.cancelled()).map(|j| j.label.as_str()))
         .chain(app.opening.pending.iter().map(|p| p.label.as_str()))
-        .chain(app.placing.pending.iter().map(|p| p.label.as_str()))
+        .chain(app.placing.pending.iter().map(|p| p.busy_label()))
         .collect()
 }
 
@@ -796,6 +880,9 @@ fn date_time_now() -> (String, u64) {
 /// it are translated.
 pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     let status = app.ui.status.as_str();
+    if let Some(shown) = reveal_status(&app.ui, status) {
+        return shown;
+    }
     if let Some((original, notice)) = &app.ui.status_plugin_event
         && original == status
     {
@@ -810,11 +897,20 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         };
         return format!("{}: {text}", notice.name);
     }
+    if !app.ui.status_startup_note_text.is_empty()
+        && let Some((original, notes)) = &app.ui.status_notes
+        && original == status
+        && let Some(index) = notes.iter().position(|note| note == status)
+        && let Some(Some(note)) = app.ui.status_startup_note_text.get(index)
+    {
+        return note.localized(crate::i18n::current(), status);
+    }
     let is = |before: &str, kept: &str, after: &str| status.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) == Some(kept);
+    let script_name = app.session.script_report().and_then(|report| report["name"].as_str()).unwrap_or_default();
     if let Some((before, kept, after)) = app.session.script_authored_failure()
         && is(&before, kept, &after)
     {
-        return crate::i18n::msg_keeping(&before, kept, &after);
+        return crate::i18n::msg_keeping_script_name(script_name, &before, kept, &after);
     }
     if let Some((before, kept, after)) = &app.ui.status_kept
         && is(before, kept, after)
@@ -822,6 +918,12 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         return crate::i18n::msg_keeping(before, kept, after);
     }
     crate::i18n::msg(status)
+}
+
+fn reveal_status(ui: &crate::state::UiState, status: &str) -> Option<String> {
+    let (base, error) = ui.status_reveal_error.as_ref()?;
+    let tail = status.strip_prefix(base)?.strip_prefix(" (")?.strip_suffix(')')?;
+    (tail == error.as_str()).then(|| crate::i18n::msg_with_reveal_error(base, error))
 }
 
 /// Most notes the status message's hover and access information list.
@@ -837,17 +939,26 @@ fn status_notes(ui: &crate::state::UiState) -> &[String] {
 
 /// `notes` in the interface language, one to a line, the first `most` of them (at most
 /// [`MAX_LISTED_NOTES`]) and how many more.
-pub(super) fn listed_notes(notes: &[String], most: usize) -> String {
+pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: usize) -> String {
     let lang = crate::i18n::current();
     let most = most.min(MAX_LISTED_NOTES);
-    let mut lines: Vec<String> = notes.iter().take(most).map(|n| format!("• {}", crate::i18n::message(lang, n))).collect();
+    let mut lines: Vec<String> = notes
+        .iter()
+        .take(most)
+        .enumerate()
+        .map(|(index, note)| {
+            let shown = reveal_status(ui, note).unwrap_or_else(|| match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
+                Some(text) => text.localized(lang, note),
+                None => crate::i18n::message(lang, note),
+            });
+            format!("• {shown}")
+        })
+        .collect();
     if notes.len() > most {
         lines.push(format!("… (+{})", notes.len() - most));
     }
     lines.join("\n")
 }
 
-/// Contextual hint for the active tool: segments of (text, bold). Keys in bold segments are
-/// written as shortcuts are ("Alt+Click"); [`hint_segments`] names them for the platform.
 /// The hint of the Zoom tool with Performance › Animated Zoom on.
 pub(super) const ANIMATED_ZOOM_HINT: &str = "zoom.animated";

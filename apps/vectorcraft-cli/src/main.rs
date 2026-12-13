@@ -135,7 +135,7 @@ USAGE:
   vectorcraft-cli commands
       Print the command catalogue as JSON.
 
-  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
+  vectorcraft-cli convert IN OUT [--scale N] [--ppi N] [--width N] [--height N] [--background V] [--artboard I | --range R] [--outline-text] [--decimals N] [--replace-lossy] [--editing-data] [--legacy-name-encoding ENC] [--preserve-editing] [--compress] [--ai-version 7|pdf] [--hidden-objects layer|omit|visible] [--transparent-images flatten|omit]
       Open IN (any readable format) and export OUT in the format its extension picks (see Writable
       formats). Raster size: --width, else --height (pixels, the other side in proportion, within
       0.01 to 64 pixels per point), else --ppi, else 72 times --scale, else the document's raster
@@ -158,6 +158,8 @@ USAGE:
       given (the app's Save As PDF still defaults to keeping it). With --preserve-editing, when the
       attachment is written the result's warnings say so (it is left out, with its own warning, for
       --artboard or a --range without every artboard).
+      --compress writes native .vectorcraft or .drawcraft output as gzip. It reopens normally in
+      VectorCraft. Omit the flag to keep the output readable as text.
       The result has the export's warnings, and importWarnings for what reading IN left out.
       --ai-version 7 writes a .ai as the legacy version 7 (layers, groups and type kept; one file
       per artboard, OUT-<artboard>.ai when there are several; default pdf, PDF-compatible), with
@@ -172,7 +174,9 @@ USAGE:
 
   vectorcraft-cli thumbnail [--size N] IN OUT
       Open IN (any readable format) and write OUT as a PNG of its first artboard (else the art),
-      N pixels on its longer side (1 to 1024, default 256), with a transparent background. Linux
+      N pixels on its longer side (1 to 1024, default 256), with a transparent background. A
+      VectorCraft document or template saved with the Preview option and a preview at least N
+      pixels on its longer side gets that preview scaled down, without opening the document. Linux
       file managers run it for .vectorcraft, .drawcraft and .vctemplate files through
       share/thumbnailers/ai.storyteller.vectorcraft.thumbnailer, and the Windows thumbnail
       handler (vectorcraft_thumbnail_handler.dll) runs it for Explorer. It exits with an error
@@ -456,6 +460,7 @@ fn convert(args: &[String]) -> Result<(), String> {
         (None::<u64>, None::<String>, false, false, false, false);
     let mut size = RasterSize::default();
     let mut decimals = None::<u64>;
+    let mut compress = false;
     // The encoding of a legacy `.ai`'s names that aren't UTF-8, passed on as `document.open`'s
     // `legacyNameEncoding`; the engine checks it.
     let mut legacy_names = None::<String>;
@@ -477,6 +482,7 @@ fn convert(args: &[String]) -> Result<(), String> {
             "--replace-lossy" => replace_lossy = true,
             "--editing-data" => editing_data = true,
             "--preserve-editing" => preserve_editing = true,
+            "--compress" => compress = true,
             "--legacy-name-encoding" => {
                 legacy_names = Some(it.next().cloned().ok_or("--legacy-name-encoding needs an encoding such as windows-949")?);
             }
@@ -487,6 +493,10 @@ fn convert(args: &[String]) -> Result<(), String> {
         }
     }
     let [input, output] = <[String; 2]>::try_from(files).map_err(|_| "convert needs IN and OUT")?;
+    let format = vectorcraft_engine::cmd::fileio::format_for_name(&output);
+    if compress && !format.is_some_and(|f| f.id == "vectorcraft") {
+        return Err("--compress requires native VectorCraft output (.vectorcraft or .drawcraft)".into());
+    }
     let template = is_template(&output);
     if template && (artboard.is_some() || range.is_some()) {
         return Err("a .ait template holds every artboard: --artboard and --range don't apply".into());
@@ -523,7 +533,10 @@ fn convert(args: &[String]) -> Result<(), String> {
         if let Some(decimals) = decimals {
             params["decimals"] = json!(decimals);
         }
-        if vectorcraft_engine::cmd::fileio::format_for_name(&output).is_some_and(|f| f.id == "pdf") {
+        if compress {
+            params["compress"] = json!(true);
+        }
+        if format.is_some_and(|f| f.id == "pdf") {
             params["preserveEditing"] = json!(preserve_editing);
         }
         ("document.export", params)
@@ -538,7 +551,7 @@ fn convert(args: &[String]) -> Result<(), String> {
         out.insert("importWarnings".into(), w.clone());
     }
     if preserve_editing
-        && vectorcraft_engine::cmd::fileio::format_for_name(&output).is_some_and(|f| f.id == "pdf")
+        && format.is_some_and(|f| f.id == "pdf")
         && let Some(obj) = r.as_object_mut()
     {
         // The export leaves the attachment out (with this warning) for --artboard or a --range
@@ -689,6 +702,9 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
     if len > THUMBNAIL_MAX_FILE {
         return Err(format!("{input}: larger than {} MiB", THUMBNAIL_MAX_FILE >> 20));
     }
+    if let Some(png) = embedded_thumbnail(input, size) {
+        return write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out)).map_err(|e| format!("{output}: {e}"));
+    }
     // Opened as the app opens it: the fonts it carries, its type measured, its linked files read.
     let mut h = Headless::new();
     h.call("app.open", json!({"path": input})).map_err(|e| format!("{input}: {e}"))?;
@@ -699,6 +715,23 @@ fn thumbnail(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| format!("{input}: the document shows nothing"))?;
     let png = img.to_png().map_err(|e| format!("{input}: {e}"))?;
     write_whole(Path::new(output), &png, |tmp, out| std::fs::rename(tmp, out)).map_err(|e| format!("{output}: {e}"))
+}
+
+/// The PNG `thumbnail` writes for a native document or template at `input` from the preview it
+/// embeds (saved with the Preview option), scaled down to `size` pixels on its longer side without
+/// opening the document. `None` when the file isn't one of those, has no preview, has one smaller
+/// than `size` or without a visible pixel, or can't be read: `thumbnail` then opens the document.
+fn embedded_thumbnail(input: &str, size: u32) -> Option<Vec<u8>> {
+    let ext = Path::new(input).extension().and_then(|e| e.to_str())?;
+    if !(vectorcraft_format::is_native_ext(ext) || ext.eq_ignore_ascii_case("vctemplate")) {
+        return None;
+    }
+    let bytes = vectorcraft_quicklook::read_file(Path::new(input), THUMBNAIL_MAX_FILE).ok()?;
+    let picture = vectorcraft_quicklook::thumbnail_down_to(&bytes, size).ok()??;
+    if !picture.rgba.as_chunks::<4>().0.iter().any(|px| px[3] != 0) {
+        return None;
+    }
+    picture.to_png().ok()
 }
 
 /// Writes `bytes` to a temporary file beside `out` and moves it over `out` with `rename`. When the

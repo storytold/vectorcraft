@@ -1416,3 +1416,34 @@ fn the_command_list_shows_this_platforms_default_shortcut() {
     assert_eq!(crate::shortcut_editor::ui_command_default("tool.selectLastSelection", "Cmd+~", craft::keymap::Platform::Mac), "");
     assert_eq!(crate::shortcut_editor::ui_command_default("view.zoomIn", "Cmd+=", craft::keymap::Platform::Mac), "Cmd+=");
 }
+
+/// `ui.render` draws with the canvas's renderer, but as a PNG export draws: every stack of
+/// colorized images whole, even right after a canvas frame that left a stack for a later frame
+/// (its budget for making stacks' pixels is the canvas frame's alone).
+#[test]
+fn render_draws_every_stacks_pixels_after_a_canvas_frame_past_its_budget() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    app.session.add_document(crate::testing::two_stacks(), None);
+    // The canvas draws on this thread, with room for the lower stack's pixels (two 400-pixel
+    // squares) a frame, not for both stacks'.
+    app.canvas.worker_started = true;
+    crate::canvas::TEST_STACK_BUDGET.with(|b| b.set(400 * 400 * 2));
+    let ctx = crate::testing::ui_context();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
+    let _ = crate::testing::app_frame(&mut app, &ctx, raw);
+    crate::canvas::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
+    assert!(app.canvas.renderer.stats.stacks_deferred > 0, "the canvas frame left a stack for later");
+    // At a scale of its own, so neither stack's pixels are made yet.
+    let (req, reply) = ControlRequest::new("ui.render", json!({"scale": 0.5}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    let r = reply.try_recv().unwrap();
+    assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "ui.render makes every stack's pixels: {r}");
+    let got = vectorcraft_format::base64_decode(r["result"]["pngBase64"].as_str().unwrap()).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let opts = vectorcraft_render::encode::RasterExportOptions { background: Some([255; 3]), ..Default::default() }
+        .render_options(vectorcraft_render::encode::RasterFormat::Png);
+    let want = vectorcraft_render::Renderer::new().render_region_with(&doc, doc.artboards[0].rect, 0.5, &opts).to_png().unwrap();
+    assert!(got == want, "ui.render draws as a renderer with no budget does");
+}

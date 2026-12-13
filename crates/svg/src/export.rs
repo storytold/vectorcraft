@@ -9,7 +9,7 @@ use craft_geom::shapes::KAPPA;
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, SubPath};
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject,
+    AppearanceItem, Document, FillLayer, LineCap, LineJoin, Node, NodeId, NodeKind, SVG_EVENTS, StrokeAlign, StrokeLayer, TextKind, TextObject, Unit,
 };
 use vectorcraft_doc::{CharStyle, ImageBlob, Justify};
 use vectorcraft_effects::stroke::{self, Written, WrittenShape};
@@ -40,6 +40,10 @@ use text::FontUse;
 const UNIQUE_PLACEHOLDER: &str = "u_vc_unique_-";
 
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
+    vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native))
+}
+
+fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
@@ -75,6 +79,17 @@ fn update_editing_hash(svg: &mut String) {
     let new_h = body_hash(&[head, tail]);
     if new_h != old_h {
         *svg = svg.replacen(&format!("hash=\"{old_h}\""), &format!("hash=\"{new_h}\""), 1);
+    }
+}
+
+/// The unit and suffix an export without `units` writes the root size in: the document's SVG unit
+/// ([`Unit::svg_unit`]), or points when the document is in points and the SVG it was opened from
+/// gave its size in points ([`Document::svg_size_in_points`], #11605). `None`: bare numbers, one
+/// per point.
+fn native_size_unit(doc: &Document) -> Option<(Unit, &'static str)> {
+    match doc.units.svg_unit() {
+        Some(unit) => Some((unit, unit.svg_suffix()?)),
+        None => (doc.units == Unit::Points && doc.svg_size_in_points).then_some((Unit::Points, "pt")),
     }
 }
 
@@ -141,6 +156,9 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
         non_latin1_names: false,
         foreign_ns: BTreeMap::new(),
         bound: HashMap::new(),
+        spot_swatches: doc.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect(),
+        converted_colors: HashSet::new(),
+        noted_sources: paint::SourceInkLists::default(),
     };
     w.assign_name_ids();
     w.assign_bound_ids();
@@ -202,7 +220,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
             let (width, height) =
                 (nonzero(rect.width(), unit.length(rect.width(), opts.decimals)), nonzero(rect.height(), unit.length(rect.height(), opts.decimals)));
             root = root.attr("width", &width).attr("height", &height);
-        } else if let Some((unit, suffix)) = doc.units.svg_unit().and_then(|u| Some((u, u.svg_suffix()?))) {
+        } else if let Some((unit, suffix)) = native_size_unit(doc) {
             let w_val = physical_num(unit.from_pt(rect.width()));
             let h_val = physical_num(unit.from_pt(rect.height()));
             root = root.attr("width", format_args!("{w_val}{suffix}")).attr("height", format_args!("{h_val}{suffix}"));
@@ -270,10 +288,16 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
     out.push_str(&w.body);
     out.push_str("</svg>");
     out.push_str(nl);
+    w.warn_converted_colors();
     Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, encoding }
 }
 
-type ColorizedKey = (String, u32, u32, Option<[u8; 3]>);
+/// A colorized image's pixels as written: the image's key and size, the color when it is in the
+/// pixels, and whether the image is opaque. An opaque image also carries its color's model and
+/// component bits, since its midtones are tints in that model.
+type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
+
+type SharedImageKey = (String, u32, u32, Option<String>);
 
 struct Writer<'a> {
     doc: &'a Document,
@@ -340,9 +364,8 @@ struct Writer<'a> {
     inline_graphic: bool,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
-    /// Images written once in the defs and drawn with `<use>`, by key and size: the pieces an
-    /// envelope cuts a distorted image into share its pixels.
-    shared_images: HashMap<(String, u32, u32), String>,
+    /// Image definitions shared by pixel key, dimensions, and the exported link, if any.
+    shared_images: HashMap<SharedImageKey, String>,
     /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB.
     colorized_counts: HashMap<ColorizedKey, usize>,
     colorized_hrefs: HashMap<ColorizedKey, String>,
@@ -357,4 +380,10 @@ struct Writer<'a> {
     /// Include Variable Data: the objects text variables are bound to, with the element id each
     /// was written with, once written ([`Writer::note_bound`]).
     bound: HashMap<NodeId, variables::Bound>,
+    /// The names of the document's spot swatches, collected once for [`Writer::note_color`].
+    spot_swatches: HashSet<&'a str>,
+    /// The CMYK, Lab and spot colors written as sRGB, each once ([`Writer::note_color`]).
+    converted_colors: HashSet<String>,
+    /// Shared source lists already reported by this export, retained while temporary art is dropped.
+    noted_sources: paint::SourceInkLists,
 }

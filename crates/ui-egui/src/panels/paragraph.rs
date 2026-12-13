@@ -11,7 +11,7 @@ use craft::behavior::{IconId, Mixed};
 use craft::i18n::WordSet as _;
 use craft::keymap::CommandRef;
 use craft::text::ui::character::{DirectionRow, ParagraphChange, ParagraphControls, ParagraphDirection, ParagraphValues, ParagraphWords, TextAlign};
-use craft::ui::buttons::{IconButton, PopupMark, ToggleButton};
+use craft::ui::buttons::{Button, IconButton, PopupMark, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Entry, MemoProps, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::form::Field;
@@ -22,8 +22,9 @@ use craft::ui::popover::Popover;
 use craft::ui::primitives::{Glyph, IconSpec};
 use craft::ui::runtime::access::PopupKind;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
-use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
+use craft::ui::runtime::env::{UnitKind, WordRows, WordsOverride, with_env};
 use craft::ui::style::UiTokens;
+use craft::ui::text::NumberField;
 use egui::{Color32, Painter, Rect, Stroke, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::text::{Bullet, Kashida, NumberStyle};
@@ -81,8 +82,18 @@ pub const ALIGN_COMMANDS: [(&str, &str); 5] = [
 /// `justify` (an [`ALIGN_COMMANDS`] alignment, #1111).
 pub(crate) fn align(app: &mut VectorcraftApp, justify: &str) -> Result<Value, String> {
     text_style(app).ok_or("select some type first")?;
-    para_cmd(app, "text.setStyle", json!({ "justify": justify }));
+    set_justify(app, justify);
     Ok(Value::Null)
+}
+
+/// Run `text.setStyle {justify}` on the paragraphs the panel acts on, with `keepPosition` while
+/// Preferences › Type › Keep Point Type in Place When Changing Alignment is on.
+fn set_justify(app: &mut VectorcraftApp, justify: &str) {
+    let mut p = json!({ "justify": justify });
+    if app.session.prefs.keep_point_type_in_place {
+        p["keepPosition"] = json!(true);
+    }
+    para_cmd(app, "text.setStyle", p);
 }
 
 /// `type.lineComposer` (Cmd+Alt+Shift+C): the Single-line Composer for the paragraphs the panel
@@ -446,7 +457,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
         let link = crate::panels::option_link(tl!("Paragraph:")).tooltip(tl!("Paragraph options")).show(ui);
         Popover::new(tl!("Paragraph"), Bind::kept())
             .overlay(|overlay| overlay.opened_by(&link.response, Trigger::Click))
-            .show(ui, |ui, _| show(app, ui));
+            .show(ui, |ui, _| super::popup_view::show(app, ui, show));
     });
     Row::new().fit_rank(crate::chrome::rank::TYPE).show(ui, |ui, _| alignment_toggles(app, ui, CONTROL_BAR_ALIGNMENTS));
     true
@@ -801,6 +812,41 @@ fn mojikumi_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+fn mojikumi_roman_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let target = paragraph_target(app);
+    let mut has_override = false;
+    visit_paragraphs(app, |p| {
+        has_override |= p.mojikumi_before_roman.is_some() || p.mojikumi_after_roman.is_some();
+    });
+    for (label, key, before) in [(tl!("Before Latin Text"), "mojikumiBeforeRoman", true), (tl!("After Latin Text"), "mojikumiAfterRoman", false)] {
+        let shown = shared_para(app, |p| {
+            let (first, second) = p.mojikumi_roman_spacing();
+            if before { first } else { second }
+        })
+        .map(|value| f64::from(value) / 10.0);
+        let out = Field::new(label).show(ui, |ui, _| {
+            NumberField::new(label, Bind::given(shown))
+                .id_salt(key)
+                .range(0.0..=100.0)
+                .unit_kind(UnitKind::Percent)
+                .commit_decimals(1)
+                .edit_target(&target)
+                .show(ui)
+                .edit
+        });
+        if let Some(response) = out.inner {
+            edits::apply_edits(app, &response, EditPath::Scope, |app, value: &Option<f64>, _| {
+                if let Some(percent) = value {
+                    format(app, json!({(key): percent}));
+                }
+            });
+        }
+    }
+    if Button::new(tl!("Use Mojikumi Preset Spacing")).enabled(has_override).show(ui).clicked() {
+        format(app, json!({"mojikumiBeforeRoman": "preset", "mojikumiAfterRoman": "preset"}));
+    }
+}
+
 /// Which characters may not start or end a line, with the East Asian options: None, Hard, Soft, the
 /// document's custom sets, then the dialog that edits them.
 fn kinsoku_row(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -884,6 +930,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     if app.session.prefs.show_east_asian_options {
         mojikumi_row(app, ui);
+        mojikumi_roman_rows(app, ui);
         kinsoku_row(app, ui);
     }
 }
@@ -1122,7 +1169,10 @@ fn toggle_korean_line_break_anywhere(app: &mut VectorcraftApp) {
 /// options, Auto direction, Bottom-to-Bottom Leading, the Line-end Punctuation Half Width Mojikumi
 /// Set, Regular burasagari, the Hard kinsoku set, Push Out Only, the Every-line Composer, Bunri-Kinshi,
 /// Kurikaeshi Moji Shori, Roman Hanging Punctuation and Korean Line Break Anywhere off, no kashidas and no tab stops, as one undo
-/// step named Reset Panel (inside an undo group that is already open, as part of its step).
+/// step named Reset Panel (inside an undo group that is already open, as part of its step). With
+/// Keep Point Type in Place When Changing Alignment on, the change to Auto alignment moves no point
+/// type; the other formatting that goes, such as the direction, indents, a list marker or tab
+/// stops, moves the text as it does with the preference off.
 fn reset_panel(app: &mut VectorcraftApp) {
     let h = HyphenationOptions::default();
     let j = vectorcraft_doc::JustificationOptions::default();
@@ -1132,7 +1182,6 @@ fn reset_panel(app: &mut VectorcraftApp) {
     if !open {
         app.session.begin_named_undo_group(Some("Reset Panel".into()));
     }
-    para_cmd(app, "text.setStyle", json!({"justify": "auto"}));
     format(
         app,
         json!({
@@ -1142,11 +1191,14 @@ fn reset_panel(app: &mut VectorcraftApp) {
             "wordSpacing": j.word_spacing, "letterSpacing": j.letter_spacing, "glyphScaling": j.glyph_scaling,
             "autoLeading": j.auto_leading, "singleWordJustification": "fullJustify",
             "direction": "auto", "leadingModel": "romanBaseline", "mojikumi": "lineEndHalf", "burasagari": "standard", "kinsoku": "hard",
+            "mojikumiBeforeRoman": "preset", "mojikumiAfterRoman": "preset",
             "kinsokuType": "pushOutOnly", "composer": "everyLine", "romanHangingPunctuation": false, "koreanLineBreakAnywhere": false,
             "bunriKinshi": false, "kurikaeshiMojiShori": false
         }),
     );
     para_cmd(app, "text.tabs.clear", json!({}));
+    // Last: Auto alignment follows the direction and the lines as the reset leaves them.
+    set_justify(app, "auto");
     // Closes the active document's undo group only, so an undo group open in another document
     // stays open.
     if !open && let Some(st) = app.session.active_mut() {
