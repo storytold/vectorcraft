@@ -40,6 +40,7 @@ pub mod paragraph;
 pub mod pathfinder;
 pub mod pattern_options;
 pub mod plugin_panel;
+pub(crate) mod popup_view;
 pub mod preflight;
 pub mod properties;
 pub mod retype;
@@ -70,13 +71,13 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
 use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchRows, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, PopupKind, Props as _, Show as _, ShowCollection as _,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, Props as _, Show as _, ShowCollection as _,
     ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::menu::{Menu, PanelMenu, PanelRow};
+use craft::ui::menu::PanelRow;
 use craft::ui::notices::{Notice, NoticeIcon, NoticeLayout};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
@@ -1200,10 +1201,10 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
 /// The body of a Fill/Stroke chip popover: a Swatches / Color Mixer / Gradient toggle above that panel's body.
 /// The mixer is the Color panel, so its menu comes along: the color modes (Grayscale, RGB, HSB,
 /// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). The mixer edits the gradient stop selected in the
-/// Gradient view, and a double-click on a stop there opens its color.
+/// Gradient view, and a double-click on a stop there opens its color. The Swatches body has a menu for the view of the
+/// pop-up, and the Gradient body shows its options and presets whatever the panel hides ([`popup_view`]).
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
-    let mixer = view == ChipView::Mixer;
     let mut picked = None;
     Row::new().show(ui, |ui, _| {
         let views = [
@@ -1216,11 +1217,10 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
                 picked = Some(v);
             }
         }
-        if mixer {
-            let button = IconButton::new(IconId::new("menu")).label(tl!("Panel menu")).popup(PopupKind::Menu).show(ui).response;
-            Menu::new(tl!("Panel menu")).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
-                PanelMenu::new(color::menu_rows(app), Vec::new()).show(ui);
-            });
+        match view {
+            ChipView::Mixer => popup_view::menu_button(ui, || color::menu_rows(app)),
+            ChipView::Swatches => popup_view::menu_button(ui, swatches::popup_menu_rows),
+            ChipView::Gradient => {}
         }
     });
     if let (Some(v), Some(open)) = (picked, &mut app.ui.paint_popover) {
@@ -1229,8 +1229,8 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     Divider::horizontal().show(ui);
     match view {
         ChipView::Mixer => color::show(app, ui),
-        ChipView::Gradient => gradient::show(app, ui),
-        ChipView::Swatches => swatches::popover(app, ui),
+        ChipView::Gradient => popup_view::show(app, ui, gradient::show),
+        ChipView::Swatches => popup_view::show(app, ui, swatches::popover),
     }
 }
 
@@ -1310,11 +1310,20 @@ pub(crate) fn set_pstate<T: Clone + Send + Sync + 'static>(ctx: &egui::Context, 
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("panel-state", key)), v));
 }
 
-/// `ui.panelView {panel, view?}`: set the view of the Swatches, Graphic Styles or Symbols panel
-/// (`panel`: swatches, graphicStyles or symbols), as the view items of its panel menu do; without
-/// `view`, answer the current one. An unknown panel or view is an error, and then nothing changes.
-/// → {panel, view}
+/// `ui.panelView {panel, view?, popup?}`: set the view of the Swatches, Graphic Styles or Symbols
+/// panel (`panel`: swatches, graphicStyles or symbols), as the view items of its panel menu do;
+/// without `view`, answer the current one. With `popup` true, the view is the one of the Swatches or
+/// Graphic Styles pop-up ([`popup_view`]). An unknown panel or view, or `popup` with symbols, which
+/// has no pop-up, is an error, and then nothing changes. → {panel, view}
 pub(crate) fn set_view(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
+    if crate::menus::opt_bool(p, "popup")? == Some(true) && p["panel"] == "symbols" {
+        return Err("the Symbols panel has no pop-up; leave out `popup`".to_string());
+    }
+    popup_view::run(app, p, |app| set_shown_view(app, p))?
+}
+
+/// [`set_view`] for the settings in place, the panels' or the pop-ups'.
+fn set_shown_view(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     fn given<T: serde::de::DeserializeOwned>(p: &Value, err: &str) -> Result<Option<T>, String> {
         match p.get("view") {
             None | Some(Value::Null) => Ok(None),

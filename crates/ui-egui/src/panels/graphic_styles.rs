@@ -48,7 +48,7 @@ use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 use vectorcraft_engine::cmd::{styled_node, stylelib};
 
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
-use super::{alt_held, selection_len};
+use super::{alt_held, popup_view, selection_len};
 use crate::VectorcraftApp;
 use crate::menus::{Sep, c, cp, sub};
 use crate::panel_drag::PanelDrag;
@@ -135,6 +135,24 @@ pub(crate) struct GraphicStylesPanel {
     preview: Preview,
     /// [`look_hashes`] of the active document and the `(uid, revision)` they were computed at.
     looks: Option<Looks>,
+}
+
+/// The panel's settings in the pop-up of the Control bar's Style link ([`popup_view`]): its view, search text and what
+/// the thumbnails show the styles on. The selection is the panel's, which the commands act on.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PopupView {
+    view: View,
+    state: PresetState<StyleKey>,
+    preview: Preview,
+}
+
+impl PopupView {
+    /// Exchanges the settings with the panel's, its `view` and those of `panel`.
+    pub(crate) fn exchange(&mut self, view: &mut View, panel: &mut GraphicStylesPanel) {
+        std::mem::swap(&mut self.view, view);
+        std::mem::swap(&mut self.state, &mut panel.state);
+        std::mem::swap(&mut self.preview, &mut panel.preview);
+    }
 }
 
 /// The thumbnails of the document's styles (`"vc-style-thumbs"`) or of the libraries' (`"vc-style-lib-thumbs"`): a
@@ -571,6 +589,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The panel in the pop-up of the Control bar's Style link, under a menu for the pop-up's own view and previews.
+pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui) {
+    popup_view::menu_button(ui, popup_menu_rows);
+    popup_view::show(app, ui, show);
+}
+
 /// Is the selection linked to style `name` with its look?
 fn linked_to(app: &VectorcraftApp, name: &str) -> bool {
     app.session.selection_graphic_style().is_some_and(|(g, linked)| linked && g.name == name)
@@ -856,8 +880,16 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
     rows
 }
 
-/// The enabled and checked state of the menu's rows: Merge needs two or more selected styles, Delete a selected
-/// style other than the Default, Options and Duplicate exactly one.
+/// The rows of the pop-up's menu ([`popover`]): its view and what its thumbnails show the styles on.
+fn popup_menu_rows() -> Vec<PanelRow> {
+    let row = |command| PanelRow::Command(popup_view::command(command));
+    let mut rows: Vec<PanelRow> = View::ALL.iter().map(|(v, _)| row(view_ref(*v))).collect();
+    rows.extend([PanelRow::Separator, row(CommandRef::new(id("square"))), row(CommandRef::new(id("text")))]);
+    rows
+}
+
+/// The enabled and checked state of the menu's rows, and of [`popup_menu_rows`]: Merge needs two or more selected
+/// styles, Delete a selected style other than the Default, Options and Duplicate exactly one.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let sel = selected(app);
     let one = sel.len() == 1;
@@ -881,6 +913,15 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for (v, _) in View::ALL {
         states.set(view_ref(v), CommandState::new().checked(app.ui.graphic_styles_view == v));
     }
+    let popup = &app.ui.popup_views.graphic_styles;
+    let mut popup_row = |command, label, on| {
+        states.set(popup_view::command(command), CommandState::new().title(crate::i18n::t(label)).checked(on));
+    };
+    for (v, label) in View::ALL {
+        popup_row(view_ref(v), label, popup.view == v);
+    }
+    popup_row(CommandRef::new(id("square")), "Use Square for Previews", popup.preview == Preview::Square);
+    popup_row(CommandRef::new(id("text")), "Use Text for Previews", popup.preview == Preview::Text);
     let names = [
         ("new", "New Graphic Style…"),
         ("duplicate", "Duplicate Graphic Style"),
@@ -896,8 +937,13 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     crate::panels::name_rows(states, rows.chain(views).chain([(override_ref(app), "Override Character Color")]));
 }
 
-/// Run the panel-menu row `id` (an id under `ui.graphicStyles`).
-pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Result<Value, String> {
+/// Run the panel-menu row `id` (an id under `ui.graphicStyles`), for the pop-up with the param `popup` true.
+pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Result<Value, String> {
+    popup_view::run(app, params, |app| run_row(app, id))?
+}
+
+/// [`run`] for the settings in place, the panel's or the pop-up's.
+fn run_row(app: &mut VectorcraftApp, id: &str) -> Result<Value, String> {
     let sel = selected(app);
     match id.strip_prefix(ROW).and_then(|row| row.strip_prefix('.')) {
         Some("new") => new_style(app, true)?,
