@@ -754,6 +754,71 @@ fn clicks_hit_the_area_a_compound_shape_draws() {
     }
 }
 
+#[test]
+fn path_only_hits_an_internal_compound_shape_member_path() {
+    use craft_geom::Point;
+    use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, leaves_at, locked_objects_at};
+
+    let (mut s, _, front) = two_squares();
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    let shape = make(&mut s, "add");
+    let opt = HitOptions { path_only: true, ..Default::default() };
+    let p = Point::new(50.0, 50.0);
+    let doc = &s.doc().unwrap().doc;
+    let hit = hit_test(doc, p, opt).unwrap();
+    assert_eq!((hit.leaf, hit.kind), (front, HitKind::Outline));
+    assert_eq!(leaves_at(doc, p, opt), vec![hit]);
+    assert!(hit_test(doc, Point::new(75.0, 50.0), opt).is_none(), "Path Only skips the shape's fill");
+    assert!(leaves_at(doc, Point::new(75.0, 50.0), opt).is_empty(), "Select Behind skips the fill too");
+
+    run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+    run(&mut s, "stroke.set", json!({"weight": 20}));
+    let doc = &s.doc().unwrap().doc;
+    let stroke = Point::new(-5.0, 50.0);
+    let hit = hit_test(doc, stroke, opt).unwrap();
+    assert_eq!((hit.leaf, hit.kind), (shape, HitKind::Stroke));
+    assert_eq!(leaves_at(doc, stroke, opt), vec![hit]);
+
+    run(&mut s, "select.set", json!({"ids": [front.0]}));
+    run(&mut s, "object.lock", json!({}));
+    assert_eq!(locked_objects_at(&s.doc().unwrap().doc, p, opt), vec![front]);
+}
+
+#[test]
+fn select_behind_keeps_unfilled_compound_members_in_stacking_order() {
+    use craft_geom::Point;
+    use vectorcraft_doc::hit::{Hit, HitOptions, hit_test_visible_skipping, leaves_at};
+
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    let bottom = square(&mut s, 0.0, "#00ff00");
+    let back = square(&mut s, 0.0, "#ff0000");
+    let front = square(&mut s, 50.0, "#0000ff");
+    run(&mut s, "select.set", json!({"ids": [back.0, front.0]}));
+    let shape = make(&mut s, "add");
+    let top = square(&mut s, 50.0, "#ffff00");
+    let p = Point::new(75.0, 50.0);
+    let want = [top, front, back, bottom];
+    let opt = HitOptions { unfilled_interiors: true, ..Default::default() };
+
+    let doc = &s.doc().unwrap().doc;
+    let mut repeated: Vec<Hit> = Vec::new();
+    while repeated.len() <= want.len()
+        && let Some(hit) = hit_test_visible_skipping(doc, p, opt, &|id| repeated.iter().any(|h| h.leaf == id))
+    {
+        repeated.push(hit);
+    }
+    assert_eq!(repeated.iter().map(|h| h.leaf).collect::<Vec<_>>(), want);
+    assert_eq!(leaves_at(doc, p, opt), repeated);
+
+    for id in [back, front, shape] {
+        run(&mut s, "paint.setFill", json!({"ids": [id.0], "none": true}));
+        run(&mut s, "paint.setStroke", json!({"ids": [id.0], "none": true}));
+    }
+    let hits = leaves_at(&s.doc().unwrap().doc, p, opt);
+    assert_eq!(hits.iter().map(|h| h.leaf).collect::<Vec<_>>(), want);
+}
+
 /// A straight line, closed as a compound shape closes open paths, encloses no area, so it
 /// contributes no area to the shape: Make Compound Shape still makes it, in any mode and at any
 /// place in the stack, and its reply carries a warning that names Outline Stroke. The shape draws
