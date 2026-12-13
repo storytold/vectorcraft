@@ -406,6 +406,43 @@ mod tests {
     }
 
     #[test]
+    fn vector_halftone_keeps_saved_display_color_in_wide_working_rgb() {
+        use vectorcraft_color::{Color, cms};
+
+        // The working color profile is shared by all tests in a process.
+        const CHILD: &str = "VECTORCRAFT_TEST_HALFTONE_WIDE_WORKING_RGB";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "dialogs::halftone::tests::vector_halftone_keeps_saved_display_color_in_wide_working_rgb", "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("test result: ok. 1 passed; 0 failed;"),
+                "isolated Halftone color test failed:\n{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        cms::set_active(&cms::ColorSettings { rgb: cms::WIDE_GAMUT_RGB.into(), ..Default::default() }).unwrap();
+
+        let display_hex = json!("#336699");
+        let mut saved = json!({"color": display_hex});
+        for _ in 0..2 {
+            let reopened = opening_fields(&saved);
+            assert_eq!(command_params(&reopened)["color"], display_hex, "reopening sends the original display color on Apply");
+            saved = remembered_options(&reopened);
+        }
+
+        let working_color = Color::rgb8(0x33, 0x66, 0x99);
+        let managed_display_hex = json!(working_color.to_hex());
+        assert_ne!(managed_display_hex, display_hex, "this working color differs from the display color");
+        let reopened = opening_fields(&json!({"color": working_color}));
+        assert_eq!(command_params(&reopened)["color"], managed_display_hex, "working-space color objects still convert to display");
+    }
+
+    #[test]
     fn vector_halftone_cancel_and_refused_ok_keep_the_last_applied_options() {
         let (mut panel, _dir) = open_on_a_saved_drawing("halftone-options-refused");
         set(&mut panel, "frequency", json!(27));
