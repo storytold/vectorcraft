@@ -916,8 +916,16 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     let hook = |c: &Node| effects::outline_object(Some(d), c);
     let area = effects::compound_shape_art(Some(d), n, Some(&hook))
         .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
+    let composite = |mut group: Node| {
+        // Object transparency belongs to the whole replacement, once, including its brush art.
+        super::super::object::copy_transparency(&mut group, n);
+        if let Some(base) = group.children_mut().and_then(|children| children.first_mut()).filter(|base| base.is_compound_shape()) {
+            super::super::object::copy_transparency(Arc::make_mut(base), &Node::group(NodeId(0), vec![]));
+        }
+        group
+    };
     if n.appearance.effects.is_empty() {
-        return Ok(brush::expand_along(d, n, [&area]));
+        return Ok(brush::expand_along(d, n, [&area]).map(composite));
     }
 
     // The effect stack reshapes the member area before the brush is painted. Generate the brush
@@ -939,7 +947,7 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     }
     // The effects left by evaluation act on the composite, so they follow the whole replacement.
     group.appearance.effects = evaluated.appearance.effects.clone();
-    Ok(Some(group))
+    Ok(Some(composite(group)))
 }
 
 pub(super) fn expand_brush(s: &mut Session, p: &Value) -> Result<Value> {

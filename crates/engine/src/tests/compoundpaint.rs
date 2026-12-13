@@ -365,6 +365,54 @@ fn expanding_a_brushed_compound_shape_follows_its_area() {
 }
 
 #[test]
+fn expanding_a_compound_keeps_object_transparency_on_the_whole_replacement() {
+    for transformed in [false, true] {
+        for masked in [false, true] {
+            let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+            run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+            run(
+                &mut s,
+                "object.setProps",
+                json!({
+                    "ids": [shape.0], "opacity": 50, "blend": "multiply",
+                    "isolate": true, "knockout": "on", "knockoutShape": true
+                }),
+            );
+            if masked {
+                give_mask(&mut s, shape);
+            }
+            if transformed {
+                run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 90}, "ids": [shape.0], "item": null}));
+            }
+            let before = s.doc().unwrap().doc.node(shape).unwrap().clone();
+            let result = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+            let group_id = NodeId(result["ids"][0].as_u64().unwrap());
+            assert_eq!(transparency(&s, group_id), (before.opacity, before.blend, before.isolate, before.knockout, before.knockout_shape));
+            let doc = &s.doc().unwrap().doc;
+            let group = doc.node(group_id).unwrap();
+            let [kept, art] = group.children().unwrap().as_slice() else { panic!("the group holds the editable fill and brush outline") };
+            assert!(kept.is_compound_shape() && kept.appearance.stroke().is_none());
+            assert_eq!(kept.appearance.fill_paint(), before.appearance.fill_paint());
+            assert_eq!(kept.children().unwrap().len(), before.children().unwrap().len());
+            assert!(kept.has_default_transparency(), "the editable fill must not composite the object's transparency again");
+            assert!(art.has_default_transparency(), "the outline composites through the same outer group");
+            match (before.extras().mask.as_deref(), group.extras().mask.as_deref()) {
+                (Some(source), Some(replacement)) => {
+                    assert_eq!(
+                        (replacement.clip, replacement.invert, replacement.disabled, replacement.linked),
+                        (source.clip, source.invert, source.disabled, source.linked)
+                    );
+                    assert_eq!(replacement.art.geometric_bounds(), source.art.geometric_bounds());
+                    assert_eq!(replacement.art.appearance, source.art.appearance);
+                }
+                (None, None) => {}
+                _ => panic!("the whole replacement keeps the object's opacity mask"),
+            }
+        }
+    }
+}
+
+#[test]
 fn expanding_a_transformed_compound_uses_the_area_its_brush_drew() {
     for transform in [json!({"moveH": 90}), json!({"scaleH": 200, "scaleV": 50, "strokes": false})] {
         let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
