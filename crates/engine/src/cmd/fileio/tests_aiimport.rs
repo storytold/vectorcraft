@@ -331,22 +331,23 @@ fn an_interactive_ai_open_can_choose_editable_layers_after_a_visual_mismatch() {
     // Two non-overlapping rectangles authored for this test, one in each part of the file.
     let art = format!("0 0 0 1 k\n{}f\n", ai::rect(8.0, 8.0, 95.0, 92.0));
     let data = ai::editing_data(200.0, 100.0, &ai::layer("Editable artwork", &art));
-    let bytes = ai::ai(&compressed(data.as_bytes()), "1 0 0 rg 105 8 87 84 re f");
+    let mut bytes = ai::ai(&compressed(data.as_bytes()), "1 0 0 rg 105 8 87 84 re f");
     let params = json!({});
     let read = || super::read_for_open_asking("art.ai", &bytes, None, &params, false, false, true).unwrap();
 
     let mut pdf = read();
     assert!(pdf.has_editable_alternative());
-    pdf.choose_editable_layers(false);
+    pdf.choose_editable_layers(false).unwrap();
     assert!(!names(&pdf.document().layers).iter().any(|name| name == "Editable artwork"));
 
     let mut editable = read();
-    editable.choose_editable_layers(true);
-    assert!(names(&editable.document().layers).iter().any(|name| name == "Editable artwork"));
-
     let headless = super::read_for_open("art.ai", &bytes, None, &params, false, false).unwrap();
     assert!(!headless.has_editable_alternative());
     assert!(!names(&headless.document().layers).iter().any(|name| name == "Editable artwork"));
+
+    bytes.fill(0);
+    editable.choose_editable_layers(true).unwrap();
+    assert!(names(&editable.document().layers).iter().any(|name| name == "Editable artwork"));
 }
 
 #[test]

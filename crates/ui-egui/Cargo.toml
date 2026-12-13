@@ -118,6 +118,7 @@ craft = { workspace = true, features = ["ui-testing", "screen-testing"] }
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 egui_extras = { workspace = true }
 vectorcraft-apischema = { workspace = true }
+vectorcraft-pdf = { workspace = true, features = ["read-count"] }
 vectorcraft-testkit = { workspace = true }
 vectorcraft-doc = { workspace = true, features = ["swatch-scans"] }
 vectorcraft-tools = { workspace = true, features = ["testing"] }

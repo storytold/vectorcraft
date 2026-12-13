@@ -136,7 +136,7 @@ fn ask_or_open(app: &mut VectorcraftApp, mut pending: PendingOpen) -> Result<Val
             dialogs.with(|h| h.open(dialog));
             return Ok(json!({ "dialog": EDITING_DATA_KIND }));
         }
-        pending.file.choose_editable_layers(false);
+        pending.file.choose_editable_layers(false).map_err(|e| e.to_string())?;
     }
     let Some(q) = pending.file.ask() else {
         // The question is gone (or there was none): a file read off the UI thread does the rest of
@@ -238,14 +238,12 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
     });
     if let Some(result) = answered
         && app.pending_profile_open.as_ref().is_some_and(|pending| pending.file.has_editable_alternative())
-        && let Some(mut pending) = app.pending_profile_open.take()
+        && let Some(pending) = app.pending_profile_open.take()
         && let Some(result) = result.ok()
     {
-        pending.file.choose_editable_layers(result.fields.text("source") == Some("editable"));
-        pending.scope = pending.scope.clone().within_current();
-        let scope = pending.scope.clone();
+        let editable = result.fields.text("source") == Some("editable");
         let name = pending.file.name();
-        if let Err(e) = scope.run(|| ask_or_open(app, pending)) {
+        if let Err(e) = finish_source_choice(app, pending, editable) {
             crate::io::report_open_error(app, &name, &e);
         }
     }
@@ -253,6 +251,22 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &egui::Context) {
     if !app.dialog_has_keys() {
         ask_next(app);
     }
+}
+
+/// Continue after the user picks the source, under both the original and answering scopes.
+fn finish_source_choice(app: &mut VectorcraftApp, mut pending: PendingOpen, editable: bool) -> Result<Value, String> {
+    pending.scope = pending.scope.clone().within_current();
+    let scope = pending.scope.clone();
+    if editable
+        && let OpenRead::Background { hidden } = pending.read
+        && let Some(path) = pending.path.as_deref().filter(|_| crate::opening::available())
+    {
+        return Ok(crate::opening::continue_read(app, path, pending.file, scope, hidden, pending.then, |file| file.choose_editable_layers(true)));
+    }
+    scope.run(|| {
+        pending.file.choose_editable_layers(editable).map_err(|e| e.to_string())?;
+        ask_or_open(app, pending)
+    })
 }
 
 /// OK: open the waiting file as chosen.
@@ -287,7 +301,7 @@ fn finish_open(app: &mut VectorcraftApp, mut pending: PendingOpen, choice: Profi
 
 /// Open `pending`, answered or without a question, under `scope`; a failure is reported. A file read
 /// off the UI thread does the rest of its read (its linked files and type) there too
-/// ([`crate::opening::finish_answered`]).
+/// ([`crate::opening::continue_read`]).
 fn open_pending(app: &mut VectorcraftApp, pending: PendingOpen, scope: ScopeHandle) -> Result<Value, String> {
     let name = pending.file.name();
     let r = open_now(app, pending, scope);
@@ -299,13 +313,13 @@ fn open_pending(app: &mut VectorcraftApp, pending: PendingOpen, scope: ScopeHand
 
 /// Open `pending` under `scope` without reporting a failure. A file read off the UI thread with part
 /// of its read left ([`ReadFile::read_left`]) does that part on a job of its own
-/// ([`crate::opening::finish_answered`]) → `{background: true, status}`.
+/// ([`crate::opening::continue_read`]) → `{background: true, status}`.
 fn open_now(app: &mut VectorcraftApp, pending: PendingOpen, scope: ScopeHandle) -> Result<Value, String> {
     let PendingOpen { file, path, read, then, .. } = pending;
     if let OpenRead::Background { hidden } = read
         && let Some(p) = path.as_deref().filter(|_| file.read_left() && crate::opening::available())
     {
-        return Ok(crate::opening::finish_answered(app, p, file, scope, hidden, then));
+        return Ok(crate::opening::continue_read(app, p, file, scope, hidden, then, ReadFile::finish_read));
     }
     scope.run(|| {
         let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;

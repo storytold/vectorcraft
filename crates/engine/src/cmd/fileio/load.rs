@@ -824,7 +824,7 @@ pub fn open_bytes_with(s: &mut Session, name: &str, bytes: &[u8], path: Option<S
 /// A file read for `document.open` but not opened yet ([`read_for_open`], [`open_read`]).
 pub struct ReadFile {
     loaded: Loaded,
-    editable_alternative: Option<Box<Loaded>>,
+    editable_alternative: Option<EditingSnapshot>,
     opts: LoadOptions,
     /// Where the file was read from.
     path: Option<String>,
@@ -847,6 +847,12 @@ pub struct ReadFile {
     /// Update Links and the low-resolution EPS proxy setting, while the linked files and the type
     /// are left to do after the answer ([`ReadFile::finish_read`]).
     links_left: Option<(bool, bool)>,
+}
+
+/// The captured input for a second read if the user chooses editable layers.
+struct EditingSnapshot {
+    name: String,
+    bytes: Vec<u8>,
 }
 
 /// The part of [`read_for_open`] a file waiting for a profile answer has left to do.
@@ -941,10 +947,7 @@ pub fn read_for_open_asking(
         && loaded.visual_mismatch
         && p.get("editingData").is_none_or(Value::is_null)
     {
-        load_with(name, bytes, &LoadOptions { trust_editing_data: true, color_mode: None, ..opts.clone() })
-            .ok()
-            .filter(|candidate| candidate.editing_data)
-            .map(Box::new)
+        Some(EditingSnapshot { name: name.to_owned(), bytes: bytes.to_vec() })
     } else {
         None
     };
@@ -974,13 +977,20 @@ impl ReadFile {
         self.editable_alternative.is_some()
     }
 
-    /// Select the source before asking about its color profile or finishing the read.
-    pub fn choose_editable_layers(&mut self, editable: bool) {
-        if let Some(alternative) = self.editable_alternative.take()
+    /// Select the source before asking about its color profile or finishing the read. A confirmed
+    /// editable import reads the captured bytes under the caller's open scope.
+    pub fn choose_editable_layers(&mut self, editable: bool) -> Result<()> {
+        if let Some(snapshot) = self.editable_alternative.take()
             && editable
         {
-            self.loaded = *alternative;
+            let opts = LoadOptions { trust_editing_data: true, color_mode: None, ..self.opts.clone() };
+            let alternative = load_with(&snapshot.name, &snapshot.bytes, &opts)?;
+            if !alternative.editing_data {
+                return Err(err("couldn't open the file from its editable layers"));
+            }
+            self.loaded = alternative;
         }
+        Ok(())
     }
 
     /// The file's name, for a prompt.

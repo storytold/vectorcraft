@@ -267,26 +267,34 @@ pub(crate) fn start_then(
     start_with_then(app, path, bytes, params, hidden, Some(Box::new(then)))
 }
 
-/// Do the rest of the read of `file`, read for File › Open from `path` once its profile question
-/// is answered or gone (its linked files and type, [`ReadFile::finish_read`]), on a job of its
-/// own under `scope`; it then opens as a file read off the UI thread does → `{background: true,
-/// status}`.
-pub(crate) fn finish_answered(app: &mut VectorcraftApp, path: &str, file: ReadFile, scope: ScopeHandle, hidden: bool, then: Option<Then>) -> Value {
+/// Resume the read after an open question on a worker under `scope`. The file then returns to
+/// the normal open flow, which can ask its next question before installing it.
+pub(crate) fn continue_read(
+    app: &mut VectorcraftApp,
+    path: &str,
+    file: ReadFile,
+    scope: ScopeHandle,
+    hidden: bool,
+    then: Option<Then>,
+    read: impl FnOnce(&mut ReadFile) -> vectorcraft_engine::Result<()> + Send + 'static,
+) -> Value {
     let (tx, done) = channel();
     let run = scope.clone();
+    let token = CancelToken::new();
+    let raised = token.clone();
     app.jobs().spawn(
         "vectorcraft-open",
         Box::new(move || {
             let mut file = file;
             let r = run
-                .run(|| vectorcraft_engine::guard::catch_panic(|| file.finish_read().map_err(|e| e.to_string())))
+                .run(|| vectorcraft_engine::guard::catch_panic(|| cancel::scope(&raised, None, || read(&mut file).map_err(|e| e.to_string()))))
                 .unwrap_or_else(|msg| Err(format!("internal error: {msg} (please report this bug)")));
             let r = r.map(|()| file);
             // The app may have quit meanwhile: nothing to hand it to.
             let _ = tx.send(r);
         }),
     );
-    track(app, path, done, scope, CancelToken::new(), hidden, then)
+    track(app, path, done, scope, token, hidden, then)
 }
 
 /// Convert `bytes`, the DWG drawing `name` (at `path`, if read from a file), to DXF and read its
