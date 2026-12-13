@@ -889,6 +889,20 @@ fn an_export_status_keeps_the_folder_and_translates_the_reveal_error() {
     assert!(app.ui.status_reveal_error.is_none());
 }
 
+#[test]
+fn swedish_script_status_keeps_the_name_and_translates_a_native_error() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let name = "Cannot duplicate PathItem demo.js";
+    assert!(app.run("script.run", json!({"source": "const = 1;", "name": name})).is_err());
+    assert!(app.ui.status.starts_with(name), "{}", app.ui.status);
+
+    let previous = crate::i18n::current();
+    crate::i18n::set_current(crate::i18n::Lang::from_code("sv").expect("Swedish is bundled"));
+    let shown = super::status_bar::status_message(&app);
+    crate::i18n::set_current(previous);
+    assert!(shown.starts_with(name) && shown.ends_with("(syntaxfel)"), "{shown}");
+}
+
 /// A plug-in run's notice shows in the status bar after the plug-in's name once its output is
 /// applied: the words around it are translated and the notice itself never is, even when it reads
 /// like one of the app's own messages. A run whose output is refused shows no notice, and the next

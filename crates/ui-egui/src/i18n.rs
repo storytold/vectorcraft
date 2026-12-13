@@ -551,7 +551,7 @@ pub fn message(lang: Lang, s: &str) -> String {
             // An export reports either a file path or the number of files written.
             (!value.strip_suffix(" files").is_some_and(|count| count.parse::<usize>().is_ok())).then(|| value.to_string())
         }
-        "file" | "folder" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "title" | "workspace" => Some(value.to_string()),
+        "file" | "folder" | "fonts" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "title" | "workspace" => Some(value.to_string()),
         "new" if m.english == "{what} named {new} already exists" => Some(value.to_string()),
         "paths" if m.english == "{e} (these files stay written: {paths})" => Some(value.to_string()),
         "value" if m.english == "script file is not UTF-8 text: {value}" => Some(value.to_string()),
