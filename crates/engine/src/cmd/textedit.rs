@@ -427,6 +427,20 @@ pub(crate) fn fit_font_style(st: &mut CharStyle) {
     }
 }
 
+/// Apply names explicitly given to a text command. A family alias keeps the requested style,
+/// while a full or PostScript face name identifies its own style. Keep unknown names for later
+/// missing-font reporting.
+pub(crate) fn set_command_font(st: &mut CharStyle, family: Option<&str>, style: Option<&str>) {
+    if let Some(family) = family {
+        (st.font_family, st.font_style) = vectorcraft_text::FontDb::global().canonical(family, style.unwrap_or(&st.font_style));
+        if style.is_none() {
+            fit_font_style(st);
+        }
+    } else if let Some(style) = style {
+        st.font_style = style.to_string();
+    }
+}
+
 /// Character attribute changes parsed from params (shared by range and whole-object styling).
 #[derive(Default)]
 pub(crate) struct CharChange {
@@ -966,16 +980,7 @@ impl CharChange {
 
     /// The font family, style and Variable Font settings of [`Self::apply`].
     fn apply_font(&self, st: &mut CharStyle) {
-        if let Some(f) = &self.font {
-            st.font_family = f.clone();
-            // Keep the style when the new family has it, else its closest match.
-            if self.style.is_none() {
-                fit_font_style(st);
-            }
-        }
-        if let Some(v) = &self.style {
-            st.font_style = v.clone();
-        }
+        set_command_font(st, self.font.as_deref(), self.style.as_deref());
         // Another font: none of the old one's versions or Variable Font settings.
         if self.font.is_some() || self.style.is_some() {
             st.font_version = None;

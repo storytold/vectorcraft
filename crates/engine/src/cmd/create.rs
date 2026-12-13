@@ -1213,23 +1213,19 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
     if let Some(sz) = p.get("size").and_then(Value::as_f64) {
         style.size = super::typecmd::given_type_size(sz, cmd)?;
     }
-    if str_param(p, "font").is_some() || str_param(p, "style").is_some() {
+    let font = str_param(p, "font");
+    let font_style = str_param(p, "style");
+    if font.is_some() || font_style.is_some() {
         // A face given to the command takes its own version and axis settings, as a font change
         // does, not those [Normal Character Style] gave another face.
         style.font_version = None;
         style.font_axes.clear();
     }
-    if let Some(f) = str_param(p, "font") {
-        style.font_family = f.to_string();
+    if font.is_some() {
         // A family alone starts in Regular, whatever style [Normal Character Style] has.
         style.font_style = CharStyle::default().font_style;
     }
-    if let Some(f) = str_param(p, "style") {
-        style.font_style = f.to_string();
-    } else if str_param(p, "font").is_some() {
-        // A family without a Regular (#4128): its closest style, as text.setRangeStyle takes.
-        super::textedit::fit_font_style(&mut style);
-    }
+    super::textedit::set_command_font(&mut style, font, font_style);
     style.fill = match p.get("color").and_then(color_value) {
         Some(c) => vectorcraft_color::Paint::solid(super::paint::new_color(s, p, c)),
         None => style.fill,

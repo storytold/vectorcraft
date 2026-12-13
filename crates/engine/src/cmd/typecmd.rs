@@ -1019,16 +1019,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             let k = vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0);
             let before = protect.then(|| t.runs.clone());
             style_chars(t, range, |st| {
-                if let Some(f) = &font {
-                    st.font_family = f.clone();
-                    // Keep the style when the new family has it, else its closest match (#4128).
-                    if style.is_none() {
-                        super::textedit::fit_font_style(st);
-                    }
-                }
-                if let Some(f) = &style {
-                    st.font_style = f.clone();
-                }
+                super::textedit::set_command_font(st, font.as_deref(), style.as_deref());
                 // Another font: none of the old one's versions or Variable Font settings.
                 if font.is_some() || style.is_some() {
                     st.font_version = None;
@@ -1109,16 +1100,8 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 || features.is_some()
                 || feature_changes.as_ref().is_some_and(|c| !c.is_empty());
             let change = |st: &mut vectorcraft_doc::CharStyle| {
-                if let Some(f) = &font {
-                    st.font_family = f.clone();
-                    st.font_version = None;
-                    st.font_axes.clear();
-                    if style.is_none() {
-                        super::textedit::fit_font_style(st);
-                    }
-                }
-                if let Some(f) = &style {
-                    st.font_style = f.clone();
+                super::textedit::set_command_font(st, font.as_deref(), style.as_deref());
+                if font.is_some() || style.is_some() {
                     st.font_version = None;
                     st.font_axes.clear();
                 }
