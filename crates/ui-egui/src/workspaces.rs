@@ -577,6 +577,9 @@ fn keep_toolbars_and_units(ui: &mut UiState) {
 pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
     let (name, existing) =
         ui.workspaces.set.check_name(name).map(|(n, e)| (n.to_owned(), e.map(str::to_owned))).map_err(|e| refusal(e, name.trim()))?;
+    if resolve(&ui.workspaces.set, &name).is_some_and(|w| Some(w.id.as_str()) != existing.as_deref()) {
+        return Err(tl!("This workspace name is not available").into());
+    }
     // The workspace left keeps its toolbars and units, which the one saved starts with a copy of.
     if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
         keep_toolbars_and_units(ui);
@@ -645,7 +648,8 @@ fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, Stri
         return Err(tl!("The workspace file has no name").into());
     }
     let set = &mut ui.workspaces.set;
-    let free = |name: &str| set.check_name(name).is_ok_and(|(_, existing)| existing.is_none());
+    // Names are also lookup keys, so a renamed workspace's stable ID stays occupied.
+    let free = |name: &str| resolve(set, name).is_none() && set.check_name(name).is_ok_and(|(_, existing)| existing.is_none());
     let name = if free(base) {
         base.to_owned()
     } else {
@@ -699,7 +703,7 @@ pub fn rename(ui: &mut UiState, from: &str, to: &str) -> Result<(), String> {
     let id = find(ui, from).filter(|w| !is_builtin(ui, &w.id)).map(|w| w.id.clone()).ok_or_else(|| format!("no user workspace `{from}`"))?;
     let unavailable = || format!("`{}` is not an available name", to.trim());
     let (to, existing) = ui.workspaces.set.check_name(to).map(|(n, e)| (n.to_owned(), e.map(str::to_owned))).map_err(|_| unavailable())?;
-    if existing.is_some_and(|other| other != id) {
+    if existing.is_some_and(|other| other != id) || resolve(&ui.workspaces.set, &to).is_some_and(|w| w.id != id) {
         return Err(unavailable());
     }
     if let Some(w) = ui.workspaces.set.saved.iter_mut().find(|w| w.id == id) {
@@ -947,6 +951,71 @@ mod tests {
         assert!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&future).unwrap()).is_err());
         assert!(import_workspace_bytes(&mut editor.ui, b"{}").is_err());
         assert_eq!(editor.ui.workspaces, before);
+    }
+
+    #[test]
+    fn workspace_file_import_avoids_names_that_resolve_to_existing_ids() {
+        let mut editor = app();
+        save_as(&mut editor.ui, "Studio").unwrap();
+        let original_id = id_of(&editor.ui, "Studio");
+        rename(&mut editor.ui, "Studio", "Renamed").unwrap();
+        save_as(&mut editor.ui, "Studio 2").unwrap();
+        let original = editor.ui.workspaces.clone();
+        let live_layout = editor.ui.dock_workspace.clone();
+
+        for (base, expected) in [(" STUDIO ", "STUDIO 3"), ("essentials-classic", "essentials-classic 2"), ("Fresh", "Fresh")] {
+            let file = WorkspaceFile {
+                format: WORKSPACE_FORMAT.into(),
+                version: 1,
+                name: base.into(),
+                layout: DockWorkspace::clone(&editor.ui.dock_workspace),
+                record: record(&editor.ui),
+            };
+            let mut invalid = serde_json::to_value(&file).unwrap();
+            invalid["layout"]["version"] = json!(u32::MAX);
+            let before = editor.ui.workspaces.clone();
+            assert!(import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&invalid).unwrap()).is_err());
+            assert_eq!(editor.ui.workspaces, before);
+
+            let name = import_workspace_bytes(&mut editor.ui, &serde_json::to_vec(&file).unwrap()).unwrap();
+            assert_eq!(name, expected);
+            let imported = find(&editor.ui, &name).unwrap();
+            assert_eq!(imported.name, name);
+            assert!(!original.set.saved.iter().chain(&original.set.builtin).any(|w| w.id == imported.id));
+            assert_eq!(editor.ui.workspaces.set.current, original.set.current);
+            assert_eq!(editor.ui.dock_workspace, live_layout);
+            assert_eq!(find(&editor.ui, &original_id).unwrap().name, "Renamed");
+        }
+    }
+
+    #[test]
+    fn workspace_name_save_refuses_another_workspaces_id() {
+        let mut editor = app();
+        save_as(&mut editor.ui, "Studio").unwrap();
+        let id = id_of(&editor.ui, "Studio");
+        rename(&mut editor.ui, "Studio", "Renamed").unwrap();
+        let before = editor.ui.workspaces.clone();
+        assert!(save_as(&mut editor.ui, " STUDIO ").is_err());
+        assert_eq!(editor.ui.workspaces, before);
+        save_as(&mut editor.ui, "Renamed").unwrap();
+        assert_eq!(id_of(&editor.ui, "Renamed"), id);
+        save_as(&mut editor.ui, "Fresh").unwrap();
+        assert_ne!(id_of(&editor.ui, "Fresh"), id);
+    }
+
+    #[test]
+    fn workspace_name_rename_refuses_another_workspaces_id() {
+        let mut editor = app();
+        save_as(&mut editor.ui, "Studio").unwrap();
+        rename(&mut editor.ui, "Studio", "Renamed").unwrap();
+        save_as(&mut editor.ui, "Other").unwrap();
+        let before = editor.ui.workspaces.clone();
+        assert!(rename(&mut editor.ui, "Other", " STUDIO ").is_err());
+        assert_eq!(editor.ui.workspaces, before);
+        rename(&mut editor.ui, "Renamed", "Studio").unwrap();
+        assert_eq!(find(&editor.ui, "Studio").unwrap().name, "Studio");
+        rename(&mut editor.ui, "Other", "Fresh").unwrap();
+        assert_eq!(find(&editor.ui, "Fresh").unwrap().name, "Fresh");
     }
 
     #[test]
