@@ -7238,7 +7238,7 @@ fn a_style_library_reads_the_heads_of_symbols_defined_after_its_styles() {
         arrow_style("Arrowed", END_WEDGE, 2.0),
         symbols(&symbol("Wedge", WEDGE_ART, 5))
     ));
-    let (styles, _) = graphic_styles(data.as_bytes(), false, &mut obj::Names::default());
+    let (styles, _, _) = graphic_styles(data.as_bytes(), false, &mut obj::Names::default());
     let stroke = styles.iter().find(|g| g.name == "Arrowed").and_then(|g| g.appearance.stroke());
     assert!(matches!(stroke.and_then(|s| s.end_arrow.as_ref()), Some(Arrowhead::Custom(h)) if h.name == "Wedge"), "{styles:?}");
 }
@@ -7799,6 +7799,41 @@ fn without_a_style_list_the_default_graphic_styles_stay() {
     assert_eq!(art(&r.doc)[0].extras().graphic_style, None);
     let r = read_ok(&format!("{}{}", styles_and_list(&[shadow_style("Shadow")], &["Missing"]), layer("")));
     assert_eq!(style_names(&r.doc), defaults, "a list naming no style it can read");
+}
+
+/// A style list that names only styles the art styles don't define leaves the default graphic
+/// styles with a note saying so. A file without a style list, or with an empty one, gets no note.
+#[test]
+fn a_style_list_that_yields_no_style_is_noted() {
+    let defaults = style_names(&Document::new(1.0, 1.0));
+    let r = read_ok(&format!("{}{}", styles_and_list(&[shadow_style("Shadow")], &["Missing"]), layer(&styled_square("Missing"))));
+    assert_eq!(style_names(&r.doc), defaults);
+    assert_eq!(r.warnings.iter().filter(|w| *w == read::STYLES_UNREAD).count(), 1, "{:?}", r.warnings);
+    for (case, styles) in [("no list", ART_STYLES.to_string()), ("empty list", styles_and_list(&[shadow_style("Shadow")], &[]))] {
+        let r = read_ok(&format!("{styles}{}", layer("")));
+        assert!(!r.warnings.iter().any(|w| w == read::STYLES_UNREAD), "{case}: {:?}", r.warnings);
+    }
+}
+
+/// Read without the layers (a graphic style library), a style list after an art style section with
+/// an unbalanced `(` is never reached, and one naming only undefined styles yields none: both are
+/// reported as unread. A list that yields a style, an empty list and no list are not.
+#[test]
+fn a_style_library_whose_list_yields_no_style_is_reported() {
+    let read = |body: &str| graphic_styles(stream(body).as_bytes(), false, &mut obj::Names::default());
+    let red = |name: &str| fill_style(name, "0 0 0 0 1 0 0 Xa\n");
+    for (case, body) in [("unbalanced", styles_and_list(&[red("Red(")], &["Red"])), ("undefined", styles_and_list(&[red("Red")], &["Blue"]))] {
+        let (styles, _, unread) = read(&body);
+        assert!(styles.is_empty() && unread, "{case}: {styles:?}");
+    }
+    let (styles, _, unread) = read(&styles_and_list(&[red("Red")], &["Red"]));
+    assert!(styles.len() == 1 && !unread, "{styles:?}");
+    for (case, body) in
+        [("empty list", styles_and_list(&[red("Red")], &[])), ("no list", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("Red")))]
+    {
+        let (styles, _, unread) = read(&body);
+        assert!(styles.is_empty() && !unread, "{case}: {styles:?}");
+    }
 }
 
 #[test]

@@ -56,7 +56,7 @@ pub(in super::super) fn layered(ps: &[u8], visible: Imported, trust: bool, illus
                 let have = v.document.patterns.len();
                 let own_palette = use_palette(data, &mut v.document, &mut read);
                 use_brushes(data, &mut v.document, have, &mut v.warnings, &mut read);
-                use_styles(data, &mut v.document, true, 1.0, None, &mut read);
+                use_styles(data, &mut v.document, true, 1.0, None, &mut v.warnings, &mut read);
                 use_symbols(data, &mut v.document, own_palette, None, &mut v.warnings, &mut read);
                 use_variables(data, &mut v.document, &mut v.warnings, &mut read);
                 add_notes(&mut v.warnings, read.notes());
@@ -164,7 +164,7 @@ pub fn layered_ai_from(
         let have = visible.patterns.len();
         let own_palette = use_palette(&data, &mut visible, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
-        use_styles(&data, &mut visible, false, unit, Some(&boards), &mut read);
+        use_styles(&data, &mut visible, false, unit, Some(&boards), &mut warnings, &mut read);
         use_symbols(&data, &mut visible, own_palette, Some((unit, boards.as_slice())), &mut warnings, &mut read);
         use_variables(&data, &mut visible, &mut warnings, &mut read);
         add_notes(&mut warnings, read.notes());
@@ -188,7 +188,7 @@ pub fn layered_ai_from(
         let have = visible.patterns.len();
         let own_palette = use_palette(&data, &mut visible, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
-        use_styles(&data, &mut visible, false, unit, Some(&boards), &mut read);
+        use_styles(&data, &mut visible, false, unit, Some(&boards), &mut warnings, &mut read);
         let mut all = unread(warnings, why);
         use_symbols(&data, &mut visible, own_palette, Some((unit, boards.as_slice())), &mut all, &mut read);
         use_variables(&data, &mut visible, &mut all, &mut read);
@@ -565,11 +565,22 @@ fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<
 /// the size of `doc`'s pages in units of `unit` points, else as many times as large as the data's
 /// declared large canvas scale when they are the pages' size at that scale ([`board_scale`]).
 /// `boards`: the editing data's artboards when they were already read. Left as it is when the
-/// editing data has no style this reads. `names` reads the styles' names and keeps the notes on
-/// them.
-fn use_styles(data: &[u8], doc: &mut Document, large_canvas: bool, unit: f64, boards: Option<&[(String, Rect)]>, names: &mut ai::Names) {
-    let (mut styles, canvas) = ai::graphic_styles(data, large_canvas, names);
+/// editing data has no style this reads, with [`ai::STYLES_UNREAD`] added to `warnings` when its
+/// style list isn't empty. `names` reads the styles' names and keeps the notes on them.
+fn use_styles(
+    data: &[u8],
+    doc: &mut Document,
+    large_canvas: bool,
+    unit: f64,
+    boards: Option<&[(String, Rect)]>,
+    warnings: &mut Vec<String>,
+    names: &mut ai::Names,
+) {
+    let (mut styles, canvas, unread) = ai::graphic_styles(data, large_canvas, names);
     if styles.is_empty() {
+        if unread && !warnings.iter().any(|w| w == ai::STYLES_UNREAD) {
+            warnings.push(ai::STYLES_UNREAD.to_string());
+        }
         return;
     }
     if !large_canvas && let Some(k) = data_scale(data, doc, unit, canvas, boards) {
