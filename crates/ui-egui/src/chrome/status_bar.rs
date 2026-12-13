@@ -906,12 +906,6 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     {
         return crate::i18n::msg_keeping_script_name(script_name, &before, kept, &after);
     }
-    if !script_name.is_empty()
-        && let Some(tail) = status.strip_prefix(script_name).filter(|tail| tail.starts_with(": "))
-        && app.session.script_failure_text().as_deref() == Some(status)
-    {
-        return crate::i18n::msg_keeping("", script_name, tail);
-    }
     if let Some((before, kept, after)) = &app.ui.status_kept
         && is(before, kept, after)
     {

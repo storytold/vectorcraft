@@ -801,9 +801,8 @@ pub struct UiState {
     /// ends. Not saved.
     #[serde(skip)]
     pub startup_notes: Vec<String>,
-    /// The status text a plug-in wrote, with the app's words before and after it: while the status
-    /// is these three together, the status bar translates the app's words and shows the plug-in's
-    /// as they are ([`crate::plugin_runs::show_notice`]). Not saved.
+    /// Literal text with the app's words before and after it. While the status is these three
+    /// together, translate only the app's words. Used for plug-in notices and script names. Not saved.
     #[serde(skip)]
     pub status_kept: Option<(String, String, String)>,
     /// The status and structured plug-in event failure translated when shown. Not saved.

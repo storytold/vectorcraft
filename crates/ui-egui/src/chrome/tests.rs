@@ -895,7 +895,7 @@ fn an_export_status_keeps_the_folder_and_translates_the_reveal_error() {
 fn swedish_script_status_keeps_the_name_and_translates_a_native_error() {
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
     app.session.script_frames = false;
-    let name = "Cannot duplicate PathItem demo.js";
+    let name = "script file read refused: demo.js";
     assert!(app.run("script.run", json!({"source": "const = 1;", "name": name})).is_err());
     assert!(app.ui.status.starts_with(name), "{}", app.ui.status);
 
@@ -904,6 +904,7 @@ fn swedish_script_status_keeps_the_name_and_translates_a_native_error() {
     let sample = app.ui.status.replacen(name, "proof.js", 1);
     let translated = crate::i18n::message(swedish, &sample);
     assert_ne!(sample, translated);
+    assert_ne!(crate::i18n::message(swedish, &app.ui.status), translated.replacen("proof.js", name, 1));
     crate::i18n::set_current(swedish);
     let shown = super::status_bar::status_message(&app);
     crate::i18n::set_current(previous);

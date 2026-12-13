@@ -364,6 +364,22 @@ pub(crate) fn failed(app: &mut VectorcraftApp, error: String) {
         app.status("The script was stopped and its changes were undone");
     } else {
         app.status(error);
+        keep_failure_name(app);
+    }
+}
+
+/// Keep the literal name in the status for a built-in script error. The report also carries the
+/// diagnostic and written paths, so compare it with the status once when the error is shown.
+pub(crate) fn keep_failure_name(app: &mut VectorcraftApp) {
+    let Some(report) = app.session.script_report().filter(|report| report["ok"] == false && report["messageOrigin"] != "script") else {
+        return;
+    };
+    let Some(name) = report["name"].as_str().filter(|name| !name.is_empty()) else { return };
+    let status = app.ui.status.as_str();
+    if let Some(tail) = status.strip_prefix(name).filter(|tail| tail.starts_with(": "))
+        && app.session.script_failure_text().as_deref() == Some(status)
+    {
+        app.ui.status_kept = Some((String::new(), name.to_string(), tail.to_string()));
     }
 }
 
