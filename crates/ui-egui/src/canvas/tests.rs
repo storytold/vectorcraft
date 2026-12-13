@@ -607,6 +607,58 @@ fn smart_pen_type_path_drag_keeps_deferred_feedback_and_drops_renumbered_handles
     }
 }
 
+#[test]
+fn smart_pen_constrains_the_handle_from_the_translated_type_path_anchor() {
+    for real_time in [false, true] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        let path = app.run("path.create", json!({"d": "M110 155 L280 155"})).unwrap()["id"].as_u64().unwrap();
+        let id = app.run("text.createInPath", json!({"path": path, "mode": "onPath", "text": "Path text", "at": [144, 155]})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.session.prefs.real_time_drawing = real_time;
+        app.select_tool("smartPen");
+
+        let view = app.view_info();
+        let anchor = |app: &VectorcraftApp| {
+            app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().anchor_path().unwrap().subpaths[0].anchors[1]
+        };
+        let steps = |app: &VectorcraftApp| app.session.active().unwrap().history.undo.len();
+        let event = |app: &mut VectorcraftApp, kind, pos| {
+            dispatch(
+                app,
+                &PointerEvent { kind, pos, mods: Mods { alt: true, shift: true, ..Default::default() }, backquote: false, pressure: 1.0, pen: None },
+                view,
+            );
+        };
+
+        let before = anchor(&app);
+        let undo = steps(&app);
+        event(&mut app, PointerKind::Down, before.p);
+        event(&mut app, PointerKind::Drag, before.p + craft_geom::Vec2::new(-24.0, -4.0));
+        let translation = craft_geom::Vec2::new(0.0, 35.0);
+        app.run("object.move", json!({"ids": [id], "dx": translation.x, "dy": translation.y})).unwrap();
+
+        let moved = before.p + translation;
+        assert_eq!(anchor(&app).p, moved);
+        // The pointer is horizontal from the live anchor but diagonal from the pressed anchor.
+        let to = moved + craft_geom::Vec2::new(-45.0, 0.0);
+        event(&mut app, PointerKind::Drag, to);
+        assert!(app.session.overlays(view).iter().any(|o| matches!(o, Overlay::Handle { p, .. } if p.distance(to) < 0.1)));
+        event(&mut app, PointerKind::Up, to);
+        let after = anchor(&app);
+        assert!(after.h_in.distance(to) < 0.1, "wrong constrained handle with Real-time Drawing {real_time}: {after:?}");
+        assert_eq!(after.p, moved);
+        assert_eq!(steps(&app), undo + 2, "translation and handle edit each commit once");
+
+        app.run("edit.undo", json!({})).unwrap();
+        let restored = anchor(&app);
+        assert_eq!(restored.p, moved, "undoing the handle leaves the translation in place");
+        assert_eq!(restored.h_in, before.h_in + translation);
+    }
+}
+
 /// A click with the Selection tool inside an artboard makes it the active one, and Paste in
 /// Place then pastes onto it, where the objects were on their own artboard (#693).
 #[test]

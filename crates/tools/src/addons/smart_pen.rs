@@ -108,7 +108,6 @@ enum Target {
         id: NodeId,
         si: usize,
         ai: usize,
-        at: Point,
         out: bool,
         /// The constrained handle position, even when Real-time Drawing defers the document edit.
         pending: Option<Point>,
@@ -164,10 +163,9 @@ fn type_path_anchor(cx: &ToolContext, p: Point) -> Option<(Target, craft_geom::P
     let (id, si, ai) = anchor_in(cx, owners, p, cx.point_tol())?;
     let path = cx.doc.node(id)?.anchor_path()?;
     let subpath = path.subpaths.get(si)?;
-    let at = subpath.anchors.get(ai)?.p;
     let out = subpath.has_segment(ai, true);
     // An open path's last anchor has only an incoming handle that can curve the baseline.
-    (out || subpath.has_segment(ai, false)).then(|| (Target::TypePathAnchor { id, si, ai, at, out, pending: None }, path.into_owned()))
+    (out || subpath.has_segment(ai, false)).then(|| (Target::TypePathAnchor { id, si, ai, out, pending: None }, path.into_owned()))
 }
 
 impl SmartPenTool {
@@ -411,24 +409,26 @@ impl SmartPenTool {
                 let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": "out", "x": h.x, "y": h.y});
                 ("Move Direction Handle", Action::Preview("path.setHandle".into(), params))
             }
-            Target::TypePathAnchor { id, si, ai, at, out, .. } => {
+            Target::TypePathAnchor { id, si, ai, out, .. } => {
+                let current = cx.doc.node(id).filter(|n| crate::select::is_path_type(n)).and_then(|n| n.anchor_path());
                 // No engine interaction exists until Begin. Reject a stale index before it can be previewed.
                 if first
-                    && pr.type_path_at_down.take().is_none_or(|(uid, baseline)| {
-                        uid != cx.revision.0
-                            || cx
-                                .doc
-                                .node(id)
-                                .filter(|n| crate::select::is_path_type(n))
-                                .and_then(|n| n.anchor_path())
-                                .is_none_or(|current| current.subpaths != baseline.subpaths)
-                    })
+                    && pr
+                        .type_path_at_down
+                        .take()
+                        .is_none_or(|(uid, baseline)| uid != cx.revision.0 || current.as_ref().is_none_or(|path| path.subpaths != baseline.subpaths))
                 {
                     self.snap.clear();
                     return vec![];
                 }
+                // A whole-path move keeps the drag alive, but moves the center of the constraint.
+                let Some(anchor) = current.as_ref().and_then(|path| path.subpaths.get(si)).and_then(|subpath| subpath.anchors.get(ai)) else {
+                    self.snap.clear();
+                    return if pr.begun { vec![Action::Cancel] } else { vec![] };
+                };
+                let at = anchor.p;
                 let h = Self::handle_to(cx, at, ev.pos, at, shift, false);
-                pr.what = Target::TypePathAnchor { id, si, ai, at, out, pending: Some(h) };
+                pr.what = Target::TypePathAnchor { id, si, ai, out, pending: Some(h) };
                 let which = if out { "out" } else { "in" };
                 let params = json!({"id": id.0, "subpath": si, "anchor": ai, "which": which, "x": h.x, "y": h.y});
                 ("Move Direction Handle", Action::Preview("path.setHandle".into(), params))
