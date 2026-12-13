@@ -5,13 +5,24 @@ use super::node::{held_guides, map_held, strip_held};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, SymbolBoxes, Vec2, artboard_holds};
 use std::collections::{BTreeMap, HashSet};
 
-/// What a transform makes of a ruler guide ([`Document::transformed_guide`]).
+/// The line a transform turns a ruler guide's line into ([`Document::transformed_guide`]): vertical
+/// at x `pos`, horizontal at y `pos`, or at `angle` ([`Guide::angle`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum GuideTransform {
-    /// It stays a ruler guide: vertical at x `pos`, or horizontal at y `pos`.
-    Ruler { vertical: bool, pos: f64 },
-    /// It becomes a guide path along the line between the two points.
-    Path(Point, Point),
+pub struct GuideTransform {
+    pub vertical: bool,
+    pub pos: f64,
+    pub angle: f64,
+}
+
+/// What [`Document::transform_ruler_guides`] makes of a ruler guide that a transform turns to an
+/// angle that is not a multiple of 90°.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AngledGuides {
+    /// It stays a ruler guide, at its new angle, and runs edge to edge.
+    Ruler,
+    /// It becomes a guide path along the line it had, its bounding box turned with it when
+    /// `turn_box`, else square to the page.
+    Path { turn_box: bool },
 }
 
 impl Document {
@@ -355,7 +366,7 @@ impl Document {
                 },
             };
             let id = id.unwrap_or_else(|| self.alloc_id());
-            let mut n = Node::new(id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard });
+            let mut n = Node::new(id, guide_kind(g));
             n.name = g.name.clone();
             n.locked = g.locked;
             n.visible = !g.hidden;
@@ -428,7 +439,7 @@ impl Document {
         let Some(mut g) = self.ruler_guide(id) else { return false };
         f(&mut g);
         let Some(n) = self.node_mut(id) else { return false };
-        n.kind = NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard };
+        n.kind = guide_kind(&g);
         true
     }
 
@@ -442,7 +453,7 @@ impl Document {
             None => self.default_layer().unwrap_or_else(|| self.add_layer(None)),
         };
         let id = self.alloc_id();
-        let mut n = Node::new(id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard });
+        let mut n = Node::new(id, guide_kind(g));
         n.name = g.name.clone();
         n.locked = g.locked;
         n.visible = !g.hidden;
@@ -471,57 +482,72 @@ impl Document {
         Ok(layer)
     }
 
-    /// Where ruler guide `g` runs along its line (the y range of a vertical guide): across its
-    /// artboard for an artboard guide, None (the whole canvas) for a canvas guide or one whose
-    /// artboard is gone.
+    /// Where ruler guide `g` runs along its line ([`Guide::along`]; the y range of a vertical
+    /// guide): across its artboard for an artboard guide (an angled one from where its line enters
+    /// the artboard to where it leaves it, and nowhere, from infinity to minus infinity, when it
+    /// misses it), None (the whole canvas, edge to edge) for a canvas guide or one whose artboard
+    /// is gone.
     pub fn guide_span(&self, g: &Guide) -> Option<(f64, f64)> {
         let r = self.artboards.iter().find(|a| Some(a.id) == g.artboard)?.rect;
-        Some(if g.vertical { (r.y0, r.y1) } else { (r.x0, r.x1) })
+        if g.slant().is_none() {
+            return Some(if g.vertical { (r.y0, r.y1) } else { (r.x0, r.x1) });
+        }
+        Some(g.within(r).unwrap_or((f64::INFINITY, f64::NEG_INFINITY)))
     }
 
     /// The line ruler guide `g` stands for as a path: across its artboard for an artboard guide,
-    /// and across the bounds of all the artboards for a canvas guide. None when there is no
-    /// artboard to measure a canvas guide by.
+    /// and across the bounds of all the artboards for a canvas guide (as far along its line as the
+    /// corners of those bounds reach). None when there is no artboard to measure a canvas guide by,
+    /// and for an angled artboard guide that misses its artboard.
     pub fn guide_line(&self, g: &Guide) -> Option<(Point, Point)> {
         let artboards = || self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b));
-        let (a, b) = self.guide_span(g).or_else(|| artboards().map(|r| if g.vertical { (r.y0, r.y1) } else { (r.x0, r.x1) }))?;
-        Some(if g.vertical { (Point::new(g.pos, a), Point::new(g.pos, b)) } else { (Point::new(a, g.pos), Point::new(b, g.pos)) })
+        let across = |r: Rect| {
+            let ts = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x0, r.y1), Point::new(r.x1, r.y1)].map(|p| g.along(p));
+            (ts.into_iter().fold(f64::INFINITY, f64::min), ts.into_iter().fold(f64::NEG_INFINITY, f64::max))
+        };
+        let (a, b) = self.guide_span(g).or_else(|| artboards().map(across)).filter(|(a, b)| a.is_finite() && b.is_finite())?;
+        Some((g.point_at(a), g.point_at(b)))
     }
 
-    /// What `xf` makes of ruler guide `g` ([`Self::transform_ruler_guides`]), or None when the
-    /// document has no line for it ([`Self::guide_line`]).
+    /// Returns the line of ruler guide `g` after applying `xf` to two points along its direction.
+    /// The first point is the start of [`Self::guide_line`] when available, or `g.point_at(0.0)`.
+    /// The points are at least 1 pt apart before the transform. Returns `None` if the transformed
+    /// line cannot be represented with finite coordinates.
     pub fn transformed_guide(&self, g: &Guide, xf: Affine) -> Option<GuideTransform> {
-        let (a, b) = self.guide_line(g)?;
-        let (a, b) = (xf * a, xf * b);
-        let tol = 1e-9 * a.distance(b).max(1.0);
-        Some(if (a.x - b.x).abs() <= tol {
-            GuideTransform::Ruler { vertical: true, pos: (a.x + b.x) / 2.0 }
-        } else if (a.y - b.y).abs() <= tol {
-            GuideTransform::Ruler { vertical: false, pos: (a.y + b.y) / 2.0 }
-        } else {
-            GuideTransform::Path(a, b)
-        })
+        let (a, length) = self.guide_line(g).map_or_else(|| (g.point_at(0.0), 1.0), |(a, b)| (a, a.distance(b).max(1.0)));
+        let b = a + length * g.direction();
+        let (vertical, pos, angle) = crate::guides::line_through(xf * a, xf * b)?;
+        Some(GuideTransform { vertical, pos, angle })
     }
 
     /// Apply `xf` to the ruler guides selected in `sel`, each as the line [`Self::guide_line`]
     /// gives it. A line that stays vertical or horizontal stays a ruler guide, at its new place. A
-    /// line at any other angle becomes a guide path with that line, on the guide's layer, named
-    /// as the guide was, with its bounding box transformed from page-aligned axes
-    /// ([`crate::orient::transformed_angle`]) when `turn_box`, else square to the page; `sel` then holds the path
-    /// as a selected object instead of the guide. Guides that cannot be edited
-    /// ([`Self::guide_editable`]) stay as they are. Returns the ids of the guide paths it adds, in
-    /// the order it adds them.
-    pub fn transform_ruler_guides(&mut self, sel: &mut Selection, xf: Affine, turn_box: bool) -> Vec<NodeId> {
+    /// line at any other angle stays a ruler guide at that angle with `angled` set to
+    /// [`AngledGuides::Ruler`]. With [`AngledGuides::Path`] it becomes a guide path with that line,
+    /// on the guide's layer, named as the guide was, with its bounding box transformed from
+    /// page-aligned axes ([`crate::orient::transformed_angle`]) when `turn_box`, else square to the
+    /// page; `sel` then holds the path as a selected object instead of the guide. A guide that
+    /// [`Self::guide_line`] gives no line of some length for stays a ruler guide at its new place
+    /// either way.
+    /// Guides that cannot be edited ([`Self::guide_editable`]) stay as they are. Returns the ids of
+    /// the guide paths it adds, in the order it adds them.
+    pub fn transform_ruler_guides(&mut self, sel: &mut Selection, xf: Affine, angled: AngledGuides) -> Vec<NodeId> {
         let mut paths = vec![];
         for id in sel.guides.clone() {
             let Some(g) = self.ruler_guide(id).filter(|g| self.guide_editable(g)) else { continue };
-            let (a, b) = match self.transformed_guide(&g, xf) {
-                Some(GuideTransform::Ruler { vertical, pos }) => {
-                    self.edit_ruler_guide(id, |g| (g.vertical, g.pos) = (vertical, pos));
-                    continue;
+            let Some(GuideTransform { vertical, pos, angle }) = self.transformed_guide(&g, xf) else { continue };
+            // A guide with no line to make a path of (an angled artboard guide off its artboard, or
+            // touching only a corner of it) stays a ruler guide, at its new place, as with
+            // `AngledGuides::Ruler`.
+            let path_line = match angled {
+                AngledGuides::Path { turn_box } if !vertical && angle != 0.0 => {
+                    self.guide_line(&g).filter(|(a, b)| a.distance(*b) > 0.0).map(|(a, b)| (turn_box, xf * a, xf * b))
                 }
-                Some(GuideTransform::Path(a, b)) => (a, b),
-                None => continue,
+                _ => None,
+            };
+            let Some((turn_box, a, b)) = path_line else {
+                self.edit_ruler_guide(id, |g| (g.vertical, g.pos, g.angle) = (vertical, pos, angle));
+                continue;
             };
             let Some(layer) = self.parent_of(id) else { continue };
             let path = self.alloc_id();
@@ -581,7 +607,7 @@ impl Document {
 
     /// Does ruler guide `g` run past `p` (up to `tol` beyond its ends)?
     pub fn guide_passes(&self, g: &Guide, p: Point, tol: f64) -> bool {
-        let along = if g.vertical { p.y } else { p.x };
+        let along = g.along(p);
         self.guide_span(g).is_none_or(|(a, b)| along >= a - tol && along <= b + tol)
     }
 
@@ -606,8 +632,8 @@ impl Document {
     }
 
     /// Change the line of every ruler guide on artboard `id` with `f` (whether it is vertical, its
-    /// position).
-    fn edit_artboard_guides(&mut self, id: u32, f: &mut impl FnMut(bool, &mut f64)) {
+    /// position, its angle).
+    fn edit_artboard_guides(&mut self, id: u32, f: &mut impl FnMut(&mut bool, &mut f64, &mut f64)) {
         let pick = |n: &Node| matches!(n.kind, NodeKind::RulerGuide { artboard: Some(a), .. } if a == id);
         for l in &mut self.layers {
             if let Some(held) = held_guides(l, &pick) {
@@ -618,14 +644,21 @@ impl Document {
 
     /// Move the guides of artboard `id` by `d` (along with their artboard).
     pub fn move_artboard_guides(&mut self, id: u32, d: Vec2) {
-        self.edit_artboard_guides(id, &mut |vertical, pos| *pos += if vertical { d.x } else { d.y });
+        self.edit_artboard_guides(id, &mut |vertical, pos, angle| *pos += crate::guides::normal(*vertical, *angle).dot(d));
     }
 
     /// Map the guides of artboard `id` through `xf`, an axis-aligned scale and move (Scale Artwork
-    /// with Artboard).
+    /// with Artboard). An angled guide keeps running through the points it ran through, mapped.
     pub fn map_artboard_guides(&mut self, id: u32, xf: Affine) {
-        self.edit_artboard_guides(id, &mut |vertical, pos| {
-            *pos = if vertical { (xf * Point::new(*pos, 0.0)).x } else { (xf * Point::new(0.0, *pos)).y };
+        self.edit_artboard_guides(id, &mut |vertical, pos, angle| {
+            if crate::guides::slant(*vertical, *angle).is_none() {
+                *pos = if *vertical { (xf * Point::new(*pos, 0.0)).x } else { (xf * Point::new(0.0, *pos)).y };
+                return;
+            }
+            let g = Guide { angle: *angle, ..Guide::new(*vertical, *pos) };
+            if let Some(line) = crate::guides::line_through(xf * g.point_at(0.0), xf * g.point_at(1.0)) {
+                (*vertical, *pos, *angle) = line;
+            }
         });
     }
 
@@ -922,8 +955,13 @@ fn tidy_layer(l: &mut Node, found: Picked) -> usize {
 
 /// Node `n`, on layer `layer`, as a [`Guide`] value, if it is a ruler guide.
 fn guide_of(n: &Node, layer: NodeId) -> Option<Guide> {
-    let NodeKind::RulerGuide { vertical, pos, artboard } = n.kind else { return None };
-    Some(Guide { vertical, pos, artboard, layer: Some(layer), id: Some(n.id), name: n.name.clone(), locked: n.locked, hidden: !n.visible })
+    let NodeKind::RulerGuide { vertical, pos, angle, artboard } = n.kind else { return None };
+    Some(Guide { vertical, pos, angle, artboard, layer: Some(layer), id: Some(n.id), name: n.name.clone(), locked: n.locked, hidden: !n.visible })
+}
+
+/// The [`NodeKind::RulerGuide`] of guide `g`'s line and artboard.
+fn guide_kind(g: &Guide) -> NodeKind {
+    NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: if g.vertical { 0.0 } else { g.angle }, artboard: g.artboard }
 }
 
 /// The list [`Document::ruler_guides`] last made, with weak pointers to the top-level layers it was
@@ -989,7 +1027,7 @@ mod tests {
     }
 
     fn guide(id: u64, artboard: Option<u32>) -> Arc<Node> {
-        Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: id as f64, artboard }))
+        Arc::new(Node::new(NodeId(id), NodeKind::RulerGuide { vertical: false, pos: id as f64, angle: 0.0, artboard }))
     }
 
     fn group(id: u64, children: Vec<Arc<Node>>) -> Arc<Node> {
@@ -1132,8 +1170,8 @@ mod tests {
         let held = held_guides(&d.layers[0], &pick).unwrap();
         assert_eq!(looked.get(), NESTED_CHILDREN, "each child of the layers is looked at once");
         let mut seen = vec![];
-        map_held(Arc::make_mut(&mut d.layers[0]), held, &mut |vertical, pos: &mut f64| {
-            seen.push((vertical, *pos));
+        map_held(Arc::make_mut(&mut d.layers[0]), held, &mut |vertical: &mut bool, pos: &mut f64, _: &mut f64| {
+            seen.push((*vertical, *pos));
             *pos += 9.0;
         });
         assert_eq!(looked.get(), NESTED_CHILDREN, "changing looks at nothing again");
@@ -1253,5 +1291,94 @@ mod tests {
         let kept = whole.clone();
         assert_eq!(whole.tidy_ruler_guides(), 0);
         assert!(Arc::ptr_eq(&whole.layers[0], &kept.layers[0]));
+    }
+
+    #[test]
+    fn artboard_guide_angles_survive_extreme_scaling() {
+        let mut d = Document::new(1e6, 1e6);
+        let board = d.artboards[0].id;
+        for (vertical, angle) in [(false, 89.95), (false, 0.05), (true, 0.0), (false, 0.0)] {
+            let id = d.add_ruler_guide(&Guide { angle, artboard: Some(board), ..Guide::new(vertical, 0.0) });
+            d.map_artboard_guides(board, Affine::scale(1e-6));
+            let small = d.ruler_guide(id).unwrap();
+            assert_eq!(small.vertical, vertical);
+            assert!((small.angle - angle).abs() < 1e-8, "{small:?}");
+            d.map_artboard_guides(board, Affine::scale(1e6));
+            assert!((d.ruler_guide(id).unwrap().angle - angle).abs() < 1e-8);
+        }
+        assert!(crate::guides::line_through(Point::new(f64::NAN, 0.0), Point::ZERO).is_none());
+        assert!(crate::guides::line_through(Point::ZERO, Point::ZERO).is_none());
+        assert!(crate::guides::line_through(Point::new(f64::MAX, 0.0), Point::new(-f64::MAX, 0.0)).is_none());
+        assert_eq!(crate::guides::line_through(Point::ZERO, Point::new(0.0, 1e-6)), Some((true, 0.0, 0.0)));
+        assert_eq!(crate::guides::line_through(Point::ZERO, Point::new(1e-6, 0.0)), Some((false, 0.0, 0.0)));
+    }
+
+    /// A ruler guide turned to 30° stays a ruler guide at that angle through the turn's center: a
+    /// canvas guide runs edge to edge and an artboard guide across its artboard. It moves square to
+    /// its line, moves and scales with its artboard, and is saved with its angle. With
+    /// [`AngledGuides::Path`] it becomes a guide path instead.
+    #[test]
+    fn an_angled_ruler_guide_runs_edge_to_edge() {
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let mut d = Document::new(100.0, 100.0);
+        let board = d.artboards[0].id;
+        let canvas = d.add_ruler_guide(&Guide::new(false, 50.0));
+        let on_board = d.add_ruler_guide(&Guide { artboard: Some(board), ..Guide::new(false, 50.0) });
+        let mut sel = Selection { guides: vec![canvas, on_board], ..Selection::default() };
+        let center = Point::new(50.0, 50.0);
+        // Counter-clockwise on the page, whose y runs down.
+        let turn = Affine::translate(center.to_vec2()) * Affine::rotate(-30_f64.to_radians()) * Affine::translate(-center.to_vec2());
+        assert!(d.transform_ruler_guides(&mut sel, turn, AngledGuides::Ruler).is_empty(), "no guide path is made");
+        assert_eq!(sel.guides, [canvas, on_board], "both stay selected");
+        let g = d.ruler_guide(canvas).unwrap();
+        assert!(!g.vertical && g.slant().is_some_and(|a| close(a, 30.0)) && g.offset(center).abs() < 1e-9, "{g:?}");
+        assert_eq!(d.guide_span(&g), None, "a canvas guide runs edge to edge");
+        let far = g.point_at(1e5);
+        assert!(d.guide_passes(&g, far, 0.5) && g.offset(far).abs() < 1e-6, "it runs past the artboards");
+        let b = d.ruler_guide(on_board).unwrap();
+        let (lo, hi) = d.guide_span(&b).unwrap();
+        let r = d.artboards[0].rect;
+        for end in [b.point_at(lo), b.point_at(hi)] {
+            let edge = [end.x - r.x0, r.x1 - end.x, end.y - r.y0, r.y1 - end.y];
+            assert!(edge.iter().all(|e| *e > -1e-9) && edge.iter().any(|e| e.abs() < 1e-9), "it ends on its artboard's edge: {end:?}");
+        }
+        assert!(d.guide_passes(&b, center, 0.5) && !d.guide_passes(&b, b.point_at(hi + 10.0), 0.5), "it stops at its artboard");
+        // A move goes square to the line; the artboard's moves and scales carry its guide.
+        let down = Vec2::new(0.0, 10.0);
+        assert!(d.edit_ruler_guide(canvas, |g| *g = g.moved(down)));
+        assert!(d.ruler_guide(canvas).unwrap().offset(center + down).abs() < 1e-9);
+        d.move_artboard_guides(board, Vec2::new(20.0, 0.0));
+        let b = d.ruler_guide(on_board).unwrap();
+        assert!(b.offset(Point::new(70.0, 50.0)).abs() < 1e-9 && b.slant().is_some_and(|a| close(a, 30.0)), "{b:?}");
+        d.map_artboard_guides(board, Affine::scale(2.0));
+        let b = d.ruler_guide(on_board).unwrap();
+        assert!(b.offset(Point::new(140.0, 100.0)).abs() < 1e-9 && b.slant().is_some_and(|a| close(a, 30.0)), "{b:?}");
+        // Moved off its artboard, it runs nowhere: no line, no pick, but a transform still finds it.
+        assert!(d.edit_ruler_guide(on_board, |g| *g = g.moved(Vec2::new(0.0, 1000.0))));
+        let off = d.ruler_guide(on_board).unwrap();
+        assert_eq!((d.guide_line(&off), d.guide_passes(&off, off.point_at(0.0), 0.5)), (None, false));
+        assert!(d.transformed_guide(&off, Affine::translate((0.0, -1000.0))).is_some_and(|t| close(t.angle, off.angle)));
+        // One touching only a corner of its artboard keeps its direction through a transform.
+        let corner = Guide { angle: 45.0, artboard: Some(board), ..Guide::new(false, 0.0) };
+        let (a, b) = d.guide_line(&corner).unwrap();
+        assert!(a.distance(b) < 1e-9, "it touches the corner only: {a:?} {b:?}");
+        let nudge = Affine::rotate(-5_f64.to_radians());
+        assert!(d.transformed_guide(&corner, nudge).is_some_and(|t| !t.vertical && close(t.angle, 50.0)));
+        let near_corner = Guide { pos: 1e-10, ..corner };
+        let (a, b) = d.guide_line(&near_corner).unwrap();
+        assert!(a.distance(b) > 0.0 && a.distance(b) < 1e-9);
+        assert!(d.transformed_guide(&near_corner, nudge).is_some_and(|t| !t.vertical && close(t.angle, 50.0)));
+        // Saved with its angle; a level guide writes none.
+        let saved = serde_json::to_value(d.ruler_guide(canvas).unwrap()).unwrap();
+        assert!(saved["angle"].as_f64().is_some_and(|a| close(a, 30.0)), "{saved}");
+        let back: Guide = serde_json::from_value(saved).unwrap();
+        assert_eq!(back, d.ruler_guide(canvas).unwrap());
+        assert!(serde_json::to_value(Guide::new(false, 5.0)).unwrap().get("angle").is_none());
+        // As a guide path.
+        let mut d = Document::new(100.0, 100.0);
+        let id = d.add_ruler_guide(&Guide::new(false, 50.0));
+        let mut sel = Selection { guides: vec![id], ..Selection::default() };
+        let paths = d.transform_ruler_guides(&mut sel, turn, AngledGuides::Path { turn_box: true });
+        assert_eq!((paths.len(), d.ruler_guides().len(), sel.objects.clone()), (1, 0, paths));
     }
 }

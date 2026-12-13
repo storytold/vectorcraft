@@ -234,8 +234,8 @@ pub fn display_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
             }
             None => crate::i18n::tr_id(lang, id, label).to_string(),
         },
-        "pathfinder.repeat" => match last_pathfinder_label(app) {
-            Some(name) => fmt(tl!("Repeat {name}"), &[("name", tl!(name))]),
+        "pathfinder.repeat" => match app.last_pathfinder.as_deref().and_then(crate::panels::pathfinder::operation_name) {
+            Some(name) => fmt(tl!("Repeat {name}"), &[("name", name)]),
             None => crate::i18n::tr_id(lang, id, label).to_string(),
         },
         // The filter's name is the plug-in's own text, never translated.

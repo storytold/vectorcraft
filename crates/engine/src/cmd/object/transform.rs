@@ -4,6 +4,7 @@ use super::{
     bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, point_param,
     selected_roots_to_transform,
 };
+use vectorcraft_doc::AngledGuides;
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
 /// omitted or null `origin` gives the transform's default point.
@@ -144,7 +145,7 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`] and [`transforms_objects`] read. The transform commands in this file
 /// check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 7] = ["copy", "strokes", "corners", "patterns", "objects", "typeAreas", "guideBox"];
+pub(super) const TRANSFORM_SWITCHES: [&str; 8] = ["copy", "strokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines"];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -208,6 +209,10 @@ fn apply_transform_moving_guides(
     // `guideBox` is false. A saved step without `guideBox` was recorded before such boxes turned: its path stays
     // square to the page, so a later absolute rotation in the same recording turns as far as when it was recorded.
     let turn_box = p.get("guideBox").and_then(Value::as_bool).unwrap_or(!s.replaying());
+    // A ruler guide turned to an angle stays a ruler guide unless `guideLines` is false. A saved step without
+    // `guideLines` was recorded before ruler guides could be angled: it makes a guide path, as it did then.
+    let guide_lines = p.get("guideLines").and_then(Value::as_bool).unwrap_or(!s.replaying());
+    let angled = if guide_lines { AngledGuides::Ruler } else { AngledGuides::Path { turn_box } };
     let mut sc = if Scaling::factor(xf).is_some() { scaling(s, p) } else { Scaling::default() };
     // The places of `ids`, found in one walk for Transform Patterns and for the edit below.
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
@@ -223,7 +228,7 @@ fn apply_transform_moving_guides(
     let has_guides = with_guides && {
         let d = &s.doc()?.doc;
         let same = |g: &vectorcraft_doc::Guide| {
-            d.transformed_guide(g, xf) == Some(vectorcraft_doc::GuideTransform::Ruler { vertical: g.vertical, pos: g.pos })
+            d.transformed_guide(g, xf) == Some(vectorcraft_doc::GuideTransform { vertical: g.vertical, pos: g.pos, angle: g.angle })
         };
         editable_guides(s)?.iter().any(|g| is_translation || copy || !same(g))
     };
@@ -242,7 +247,7 @@ fn apply_transform_moving_guides(
         }
         let mut ids = ids;
         if xf != Affine::IDENTITY {
-            ids.extend(crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), turn_box)?);
+            ids.extend(crate::cmd::path::transform_anchors(s, label, xf, sc, interpolate.unwrap_or(false), angled)?);
         }
         ids
     } else if none || (!copy && xf == Affine::IDENTITY) {
@@ -311,7 +316,7 @@ fn apply_transform_moving_guides(
             } else if with_guides && !is_translation {
                 // The guide paths are made already transformed, so they join the reply after the
                 // loop above.
-                targets.extend(d.transform_ruler_guides(sel, xf, turn_box));
+                targets.extend(d.transform_ruler_guides(sel, xf, angled));
             }
             Ok(targets)
         })?;
@@ -323,13 +328,15 @@ fn apply_transform_moving_guides(
     // replaying on another selection can resolve an oblique matrix even where this one is square to the page.
     if !pure_move {
         s.note_journal("guideBox", json!(turn_box));
+        s.note_journal("guideLines", json!(guide_lines));
     }
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
         let mut options = json!({ "copy": copy, "typeAreas": areas, "patterns": sc.patterns, "objects": objects });
-        // Only non-translations need the guide box option for Transform Again.
+        // Only non-translations need the guide options for Transform Again.
         if !is_translation {
             options["guideBox"] = json!(turn_box);
+            options["guideLines"] = json!(guide_lines);
         }
         if Scaling::factor(xf).is_some() {
             options["strokes"] = json!(sc.strokes);
@@ -717,6 +724,7 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let last = s.doc()?.last_transform.clone().ok_or_else(|| EngineError::Other("no previous transform".into()))?;
     let legacy_guide_box = s.replaying() && p.get("guideBox").is_none_or(Value::is_null);
+    let legacy_guide_lines = s.replaying() && p.get("guideLines").is_none_or(Value::is_null);
     let merge = |mut options: Value| {
         if let (Some(o), Some(given)) = (options.as_object_mut(), p.as_object()) {
             o.extend(given.iter().filter(|(_, v)| v.is_boolean()).map(|(k, v)| (k.clone(), v.clone())));
@@ -724,6 +732,10 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
         // A saved repeat without guideBox predates turned guide boxes, regardless of the stored transform's option.
         if legacy_guide_box {
             options["guideBox"] = json!(false);
+        }
+        // One without guideLines predates angled ruler guides: angled guides become guide paths as they did then.
+        if legacy_guide_lines {
+            options["guideLines"] = json!(false);
         }
         options
     };
