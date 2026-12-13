@@ -182,6 +182,7 @@ mod recovery;
 mod reflecthit;
 mod registration;
 mod repeat_edit;
+mod repeater;
 mod save;
 mod saveoptions;
 mod scalestrokes;

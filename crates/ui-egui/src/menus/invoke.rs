@@ -206,6 +206,13 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
         crate::dialogs::pixel_snap_options::open(app);
         return true;
     }
+    // Repeat Options on a Repeater: the Repeater panel holds its options.
+    if id == "object.repeat.options" && p.as_object().is_none_or(|o| o.is_empty()) && crate::panels::repeater::any_selected(app) {
+        if let Err(e) = app.run("window.panel", json!({"panel": crate::panels::repeater::ID})) {
+            app.status(e);
+        }
+        return true;
+    }
     // Repeat Options: a dialog with the selected repeat's current values.
     if id == "object.repeat.options"
         && p.as_object().is_none_or(|o| o.is_empty())

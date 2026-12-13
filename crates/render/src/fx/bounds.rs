@@ -866,7 +866,11 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     match &n.kind {
         NodeKind::Blend { spec, .. } if spec.orientation == vectorcraft_doc::BlendOrientation::AlignToPath => {}
-        NodeKind::Repeat(r) if matches!(r.kind, vectorcraft_doc::RepeatKind::Radial { .. } | vectorcraft_doc::RepeatKind::Mirror { .. }) => {}
+        NodeKind::Repeat(r)
+            if matches!(
+                r.kind,
+                vectorcraft_doc::RepeatKind::Radial { .. } | vectorcraft_doc::RepeatKind::Mirror { .. } | vectorcraft_doc::RepeatKind::Repeater(_)
+            ) => {}
         _ => return None,
     }
     let mut has_effects = false;

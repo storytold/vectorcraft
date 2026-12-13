@@ -92,6 +92,7 @@ pub mod printtiling;
 pub mod rasterfx;
 mod recolor;
 pub mod recovery;
+mod repeater;
 pub mod scripts;
 pub(crate) mod select;
 pub(crate) mod shaper;
@@ -372,6 +373,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(shaper::specs());
         v.extend(brushsym::specs());
         v.extend(patterncmds::specs());
+        v.extend(repeater::specs());
         v.extend(intertwine::specs());
         v.extend(objects_on_path::specs());
         v.extend(prefscmds::specs());

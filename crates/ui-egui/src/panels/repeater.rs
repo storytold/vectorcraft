@@ -1,0 +1,242 @@
+//! Repeater panel (Window › Repeater): the Grid layout of the selected Repeater. Every control runs
+//! `object.repeater.options`, so a change shows on the canvas at once as one undo step: Extent
+//! (the cell's width and height, linked by the Constrain Width and Height Proportions link),
+//! Space, Shift, Content, Angle, Fixed Tile Count, Vertical First, Clipped Content and the four
+//! buttons that flip every other row or column. The footer runs Make (`object.repeater.make`, two
+//! or more objects selected), the Repeater tool (`object.repeater.tool`), Expand
+//! (`object.repeat.expand`) and Release (`object.repeat.release`). With no Repeater selected the
+//! panel shows how to make one.
+
+use craft::behavior::IconId;
+use craft::ui::buttons::{Button, ToggleButton};
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, Bracket, Entry, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout_components::{Row, Stack};
+use craft::ui::pickers::Select;
+use craft::ui::text::{NumberField, link_toggle};
+use egui::Ui;
+use serde_json::{Value, json};
+
+use super::attributes::side_name;
+use super::selection_len;
+use crate::VectorcraftApp;
+use crate::canvas::rulers::general_lengths;
+
+pub const ID: &str = "repeater";
+
+/// The flip buttons: (options key, label, icon).
+const FLIPS: [(&str, &str, &str); 4] = [
+    ("flipRowsHorizontal", "Flip Alternate Rows Horizontally", "flip-horizontal-2"),
+    ("flipRowsVertical", "Flip Alternate Rows Vertically", "flip-vertical-2"),
+    ("flipColumnsHorizontal", "Flip Alternate Columns Horizontally", "flip-horizontal-2"),
+    ("flipColumnsVertical", "Flip Alternate Columns Vertically", "flip-vertical-2"),
+];
+
+/// The first selected Repeater's options as `object.repeater.info` reports them.
+fn selected(app: &mut VectorcraftApp) -> Option<Value> {
+    let info = app.session.execute("object.repeater.info", &json!({})).ok()?;
+    info["repeaters"].as_array()?.first().cloned()
+}
+
+/// Whether a Repeater is selected.
+pub(crate) fn any_selected(app: &mut VectorcraftApp) -> bool {
+    selected(app).is_some()
+}
+
+/// Runs an engine command of the panel; its error shows in the status bar.
+fn command(app: &mut VectorcraftApp, id: &str, params: Value) {
+    if let Err(e) = app.run(id, params) {
+        app.status(e);
+    }
+}
+
+/// A labeled row: `label` (a catalog string with its colon) names the row and its control.
+fn row(ui: &mut Ui, label: &str, mut body: impl FnMut(&mut Ui, &str)) {
+    let name = side_name(label);
+    Field::new(name.clone()).show(ui, |ui, _| body(ui, &name));
+}
+
+/// A percentage or angle field: the number committed this pass.
+fn number(ui: &mut Ui, name: &str, value: f64, unit: &'static str, range: std::ops::RangeInclusive<f64>) -> Option<f64> {
+    NumberField::new(name.to_owned(), Bind::given(Some(value))).unit(unit).range(range).show(ui).events.committed().copied().flatten()
+}
+
+pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some(r) = selected(app) else {
+        idle(app, ui);
+        return;
+    };
+    let num = |key: &str| r[key].as_f64().unwrap_or(0.0);
+    let flag = |key: &str| r[key].as_bool().unwrap_or(false);
+    let lengths = general_lengths(app);
+    let linked = app.session.prefs.constrain_proportions;
+    let mut link = None;
+    // The changes of this pass, applied in order once the rows are drawn.
+    let mut edits: Vec<Value> = vec![];
+    let mut run: Option<&'static str> = None;
+    FieldGroup::new(tl!("Repeater")).id_salt(r["id"].as_u64()).show(ui, |ui, _| {
+        let layouts = [Entry::new(0usize, tl!("Grid"))];
+        row(ui, tl!("Geometry:"), |ui, name| {
+            Select::new(name.to_owned(), Bind::given(0usize), &layouts).show(ui);
+        });
+        let (w, h) = (num("extentW"), num("extentH"));
+        Row::new().bracket(Bracket::Unlinked).show(ui, |ui, _| {
+            Stack::new().show(ui, |ui, _| {
+                for (key, label, value, other, ratio) in
+                    [("extentW", tl!("Extent W:"), w, "extentH", h / w), ("extentH", tl!("Extent H:"), h, "extentW", w / h)]
+                {
+                    row(ui, label, |ui, name| {
+                        let out = NumberField::length(name.to_owned(), Bind::given(Some(value)), lengths).show(ui);
+                        let keep = linked || out.submit_mods.cmd;
+                        if let Some(v) = out.events.committed().copied().flatten() {
+                            edits.push(if keep && ratio.is_finite() { json!({ key: v, other: v * ratio }) } else { json!({ key: v }) });
+                        }
+                    });
+                }
+            });
+            link = link_toggle(tl!("Constrain Width and Height Proportions"), Bind::given(linked)).show(ui).value().copied();
+        });
+        for (key, label) in [("spaceX", tl!("Space X:")), ("spaceY", tl!("Space Y:"))] {
+            row(ui, label, |ui, name| {
+                let out = NumberField::length(name.to_owned(), Bind::given(Some(num(key))), lengths).show(ui);
+                edits.extend(out.events.committed().copied().flatten().map(|v| json!({ key: v })));
+            });
+        }
+        for (key, label) in [("shiftX", tl!("Shift X:")), ("shiftY", tl!("Shift Y:"))] {
+            row(ui, label, |ui, name| edits.extend(number(ui, name, num(key), "%", -1000.0..=1000.0).map(|v| json!({ key: v }))));
+        }
+        row(ui, tl!("Content:"), |ui, name| edits.extend(number(ui, name, num("content"), "%", 0.0..=1000.0).map(|v| json!({ "content": v }))));
+        row(ui, tl!("Angle:"), |ui, name| edits.extend(number(ui, name, num("angle"), "°", -360.0..=360.0).map(|v| json!({ "angle": v }))));
+        for (key, label) in
+            [("fixedTileCount", tl!("Fixed Tile Count")), ("verticalFirst", tl!("Vertical First")), ("clipped", tl!("Clipped Content"))]
+        {
+            let out = Checkbox::new(Bind::given(flag(key))).label(label).id_salt(key).show(ui);
+            edits.extend(out.events.committed().map(|on| json!({ key: on })));
+        }
+        Row::new().show(ui, |ui, _| {
+            for (key, label, icon) in FLIPS {
+                let label = tl!(label);
+                let out = ToggleButton::new(label, Bind::given(flag(key))).icon(IconId::new(icon)).icon_only().tooltip(label).show(ui);
+                edits.extend(out.events.committed().map(|on| json!({ key: on })));
+            }
+        });
+        let copies = r["copies"].as_u64().unwrap_or(0);
+        Text::new(if copies == 1 { tl!("1 copy").to_owned() } else { format!("{copies} {}", tl!("copies")) }).shade(Shade::Muted).show(ui);
+        Divider::horizontal().show(ui);
+        Row::new().show(ui, |ui, _| {
+            for (label, id) in [(tl!("Expand"), "object.repeat.expand"), (tl!("Release"), "object.repeat.release")] {
+                if Button::new(label).show(ui).clicked() {
+                    run = Some(id);
+                }
+            }
+        });
+    });
+    for patch in edits {
+        command(app, "object.repeater.options", patch);
+    }
+    if let Some(on) = link {
+        super::transform::set_pref(app, "constrainProportions", on);
+    }
+    if let Some(id) = run {
+        command(app, id, json!({}));
+    }
+}
+
+/// No Repeater selected: how to make one.
+fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
+    Text::new(tl!(
+        "Select the shapes to repeat and a path for them to fill, then click Make. Or select the shapes, choose the Repeater tool and click the path."
+    ))
+    .shade(Shade::Muted)
+    .show(ui);
+    let can_make = app.session.active().is_some() && selection_len(app) >= 2;
+    let tool = app.session.active().is_some();
+    let mut run = None;
+    Row::new().show(ui, |ui, _| {
+        if Button::new(tl!("Make")).enabled(can_make).show(ui).clicked() {
+            run = Some("object.repeater.make");
+        }
+        if Button::new(tl!("Repeater Tool")).enabled(tool).show(ui).clicked() {
+            run = Some("object.repeater.tool");
+        }
+    });
+    if let Some(id) = run {
+        command(app, id, json!({}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+    use vectorcraft_engine::Session;
+
+    /// A panel over a 10 point square and a 100 point boundary made into a Repeater.
+    fn panel() -> Panel {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({})).unwrap();
+        Panel::new(app, show)
+    }
+
+    fn option(panel: &Panel, key: &str) -> Value {
+        let mut app = panel.app();
+        selected(&mut app).unwrap()[key].clone()
+    }
+
+    #[test]
+    fn a_field_sets_the_selected_repeaters_option_as_one_undo_step() {
+        let mut panel = panel();
+        panel.frame();
+        panel.type_into("Space X", "4");
+        assert_eq!(option(&panel, "spaceX"), json!(4.0));
+        panel.type_into("Shift X", "50");
+        assert_eq!(option(&panel, "shiftX"), json!(50.0));
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(option(&panel, "shiftX"), json!(0.0), "one step undoes the shift alone");
+        assert_eq!(option(&panel, "spaceX"), json!(4.0));
+    }
+
+    #[test]
+    fn the_flip_buttons_and_check_boxes_toggle_their_options() {
+        let mut panel = panel();
+        panel.frame();
+        panel.click("Flip Alternate Columns Vertically");
+        assert_eq!(option(&panel, "flipColumnsVertical"), json!(true));
+        assert_eq!(option(&panel, "flipRowsHorizontal"), json!(false));
+        panel.click("Clipped Content");
+        assert_eq!(option(&panel, "clipped"), json!(false));
+    }
+
+    #[test]
+    fn release_gives_the_shapes_and_the_boundary_back() {
+        let mut panel = panel();
+        panel.frame();
+        panel.click("Release");
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selection.objects.len(), 2);
+        assert!(st.selection.objects.iter().all(|id| matches!(st.doc.node(*id).unwrap().kind, vectorcraft_doc::NodeKind::Path { .. })));
+    }
+
+    #[test]
+    fn with_no_repeater_selected_make_builds_one_from_the_selection() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.frame();
+        assert!(!panel.enabled("Make"), "one object selected");
+        panel.app().run("select.all", json!({})).unwrap();
+        panel.frame();
+        panel.click("Make");
+        let mut app = panel.app();
+        assert!(selected(&mut app).is_some());
+    }
+}

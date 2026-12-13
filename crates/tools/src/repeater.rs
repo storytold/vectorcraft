@@ -1,0 +1,449 @@
+//! The Repeater tool and a selected Repeater's on-canvas handles.
+//!
+//! The Repeater tool (not in the toolbar: `object.repeater.tool` and the Repeater panel choose it)
+//! makes a Repeater from the selection: with the shapes to repeat selected, a click on a path or
+//! compound path runs `object.repeater.make` with that object as the boundary, then goes back to
+//! the tool before. Esc or Enter goes back without making one.
+//!
+//! [`RepeaterHandles`] are the controls the Selection tool shows on a single selected Repeater:
+//! one in the gap between the center cell and its neighbor down and across sets the spacing, one on
+//! the center cell's neighbor below sets Shift X and one on its neighbor to the right sets
+//! Shift Y. A drag previews `object.repeater.options` and commits as one undo step. They are not
+//! shown with Fixed Tile Count on, where the steps follow the boundary's size.
+use craft_geom::{BezPath, Point, Vec2};
+use serde_json::{Value, json};
+use vectorcraft_doc::repeater::RepeaterGrid;
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, Selection};
+
+use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+
+/// The Repeater tool's id.
+pub const ID: &str = "repeater";
+
+/// The radius of a handle (screen points).
+pub const HANDLE_RADIUS: f32 = 5.0;
+
+/// How near (screen points) a press must come to a handle to take it.
+pub const REACH: f64 = 8.0;
+
+/// The shortest step from one cell to the next a spacing drag leaves, in points.
+const MIN_STEP: f64 = 0.01;
+
+/// A control of [`RepeaterHandles`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepeaterPart {
+    /// In the gap after the center cell: the spacing across and down.
+    Spacing,
+    /// On the center cell's neighbor below: how far every other row moves across.
+    ShiftX,
+    /// On the center cell's neighbor to the right: how far every other column moves down.
+    ShiftY,
+}
+
+/// The controls of a selected Repeater, in document space.
+#[derive(Clone, Debug)]
+pub struct RepeaterHandles {
+    pub id: NodeId,
+    grid: RepeaterGrid,
+    /// Grid coordinates to the document.
+    frame: craft_geom::Affine,
+    pub spacing_at: Point,
+    pub shift_x_at: Point,
+    pub shift_y_at: Point,
+}
+
+impl RepeaterHandles {
+    /// The controls of a single editable Repeater selected whole, with valid options and a
+    /// boundary that has an area, and Fixed Tile Count off.
+    pub fn of(doc: &Document, selection: &Selection) -> Option<Self> {
+        let [id] = selection.objects.as_slice() else { return None };
+        if !selection.anchors.is_empty() || !selection.segments.is_empty() {
+            return None;
+        }
+        let n = doc.node(*id)?;
+        let NodeKind::Repeat(spec) = &n.kind else { return None };
+        let RepeatKind::Repeater(grid) = &spec.kind else { return None };
+        if !grid.valid() || grid.fixed_tile_count || !doc.is_editable(*id) {
+            return None;
+        }
+        let frame = spec.repeater_frame()?;
+        let step = grid.step();
+        let h = Self {
+            id: *id,
+            grid: grid.clone(),
+            frame,
+            spacing_at: frame * Point::new(step.x / 2.0, step.y / 2.0),
+            shift_x_at: frame * Point::new(grid.shift_x / 100.0 * step.x, step.y),
+            shift_y_at: frame * Point::new(step.x, grid.shift_y / 100.0 * step.y),
+        };
+        h.parts().iter().all(|(_, p)| finite(*p)).then_some(h)
+    }
+
+    /// Every control with where it is.
+    pub fn parts(&self) -> [(RepeaterPart, Point); 3] {
+        [(RepeaterPart::Spacing, self.spacing_at), (RepeaterPart::ShiftX, self.shift_x_at), (RepeaterPart::ShiftY, self.shift_y_at)]
+    }
+
+    /// The control under `p` (the nearest within reach), unless a bounding-box handle is there.
+    fn hit(cx: &ToolContext, p: Point) -> Option<(Self, RepeaterPart)> {
+        if !cx.show_bbox || !finite(p) {
+            return None;
+        }
+        let h = Self::of(cx.doc, cx.selection)?;
+        let reach = cx.tol(REACH);
+        let (part, _) =
+            h.parts().into_iter().map(|(part, q)| (part, q.distance(p))).filter(|(_, d)| *d <= reach).min_by(|a, b| a.1.total_cmp(&b.1))?;
+        (!crate::select::bbox_handle_at(cx, p)).then_some((h, part))
+    }
+
+    /// The options that dragging `part` by `d` (document points) from the press gives.
+    pub fn options(&self, part: RepeaterPart, d: Vec2) -> Value {
+        // The drag measured along the grid's own axes.
+        let g = self.frame.inverse() * Point::new(d.x, d.y) - self.frame.inverse() * Point::ZERO;
+        let round = |v: f64| (v * 100.0).round() / 100.0;
+        let step = self.grid.step();
+        let id = json!([self.id.0]);
+        match part {
+            // The handle sits halfway across the gap: the spacing that keeps it under the pointer.
+            RepeaterPart::Spacing => {
+                let x = (self.grid.space_x + 2.0 * g.x).max(MIN_STEP - self.grid.extent_w);
+                let y = (self.grid.space_y + 2.0 * g.y).max(MIN_STEP - self.grid.extent_h);
+                json!({ "ids": id, "spaceX": round(x), "spaceY": round(y) })
+            }
+            RepeaterPart::ShiftX => json!({ "ids": id, "shiftX": round(self.grid.shift_x + g.x / step.x * 100.0) }),
+            RepeaterPart::ShiftY => json!({ "ids": id, "shiftY": round(self.grid.shift_y + g.y / step.y * 100.0) }),
+        }
+    }
+}
+
+fn finite(p: Point) -> bool {
+    p.x.is_finite() && p.y.is_finite()
+}
+
+/// The cursor over a Repeater's control at `p`, if one is there.
+pub fn cursor(cx: &ToolContext, p: Point) -> Option<Cursor> {
+    RepeaterHandles::hit(cx, p).map(|_| Cursor::Move)
+}
+
+/// A drag of one of a Repeater's controls.
+#[derive(Clone, Debug)]
+pub struct RepeaterDrag {
+    handles: RepeaterHandles,
+    part: RepeaterPart,
+    start: Point,
+    from: Value,
+    last: Option<Value>,
+}
+
+impl RepeaterDrag {
+    pub fn hit(cx: &ToolContext, p: Point, mods: Mods) -> Option<Self> {
+        if mods.cmd || mods.ctrl || mods.alt {
+            return None;
+        }
+        let (handles, part) = RepeaterHandles::hit(cx, p)?;
+        let from = handles.options(part, Vec2::ZERO);
+        Some(Self { handles, part, start: p, from, last: None })
+    }
+
+    /// Whether the drag has changed the Repeater (and so previews it).
+    pub fn adjusting(&self) -> bool {
+        self.last.is_some()
+    }
+
+    pub fn part(&self) -> RepeaterPart {
+        self.part
+    }
+
+    /// Preview the options the pointer at `p` gives, when they change; the first change opens
+    /// the undo step.
+    pub fn drag(&mut self, p: Point) -> Vec<Action> {
+        if !finite(p) {
+            return vec![];
+        }
+        let v = self.handles.options(self.part, p - self.start);
+        if self.last.as_ref().unwrap_or(&self.from) == &v {
+            return vec![];
+        }
+        let mut out = vec![];
+        if self.last.is_none() {
+            out.push(Action::Begin("Repeater Options".into()));
+        }
+        out.push(Action::Preview("object.repeater.options".into(), v.clone()));
+        self.last = Some(v);
+        out
+    }
+
+    /// Commit the drag; one that ends where it began leaves no undo step.
+    pub fn finish(self) -> Vec<Action> {
+        match self.last {
+            Some(v) if v == self.from => vec![Action::Cancel],
+            Some(_) => vec![Action::Commit],
+            None => vec![],
+        }
+    }
+
+    pub fn cancel(self) -> Vec<Action> {
+        if self.last.is_some() { vec![Action::Cancel] } else { vec![] }
+    }
+}
+
+// ---------- the tool ----------
+
+/// The outline of a path or compound path.
+fn outline(n: &Node) -> Option<BezPath> {
+    match &n.kind {
+        NodeKind::Path { path, guide: false, .. } => Some(path.to_bezpath()),
+        NodeKind::Compound { children, .. } => {
+            let mut out = BezPath::new();
+            for c in children {
+                out.extend(c.path_data()?.to_bezpath());
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// The Repeater tool (not in the toolbar).
+#[derive(Default)]
+pub struct RepeaterTool {
+    /// The tool to go back to.
+    prev: Option<String>,
+    /// The boundary a click at the pointer would pick, and its outline.
+    hover: Option<(NodeId, BezPath)>,
+    /// Where the press went down.
+    down: Option<Point>,
+}
+
+impl RepeaterTool {
+    /// The object a click at `p` makes the boundary: the top object there, when it is a path or
+    /// compound path that is not selected and something else is.
+    fn boundary_at(cx: &ToolContext, p: Point) -> Option<(NodeId, BezPath)> {
+        if cx.selection.objects.is_empty() {
+            return None;
+        }
+        let h = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options())?;
+        let top = h.top_object(cx.isolation);
+        if cx.selection.objects.contains(&top) || !cx.doc.is_editable(top) {
+            return None;
+        }
+        Some((top, outline(cx.doc.node(top)?)?))
+    }
+
+    fn back(&self) -> Action {
+        Action::SwitchTool(self.prev.clone().unwrap_or_else(|| "selection".into()))
+    }
+}
+
+impl Tool for RepeaterTool {
+    fn id(&self) -> &'static str {
+        ID
+    }
+
+    fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let p = ev.pos;
+        match ev.kind {
+            PointerKind::Move => {
+                self.hover = Self::boundary_at(cx, p);
+                vec![]
+            }
+            PointerKind::Down => {
+                self.down = Some(p);
+                vec![]
+            }
+            PointerKind::Up => {
+                let Some(start) = self.down.take() else { return vec![] };
+                // Only a click picks: a drag that left the press does nothing.
+                if start.distance(p) >= cx.tol(3.0) {
+                    return vec![];
+                }
+                let Some((boundary, _)) = Self::boundary_at(cx, p) else {
+                    return vec![Action::Status("Click a path or compound path to fill with the selected shapes".into())];
+                };
+                self.hover = None;
+                let mut ids: Vec<u64> = cx.selection.objects.iter().map(|id| id.0).collect();
+                ids.push(boundary.0);
+                vec![Action::Exec("object.repeater.make".into(), json!({ "ids": ids, "boundary": boundary.0 })), self.back()]
+            }
+            _ => vec![],
+        }
+    }
+
+    fn key(&mut self, _cx: &ToolContext, key: ToolKey, _mods: Mods) -> Vec<Action> {
+        match key {
+            ToolKey::Escape | ToolKey::Enter => {
+                self.down = None;
+                vec![self.back()]
+            }
+            _ => vec![],
+        }
+    }
+
+    fn claims_key(&self, _cx: &ToolContext, key: ToolKey) -> bool {
+        matches!(key, ToolKey::Escape | ToolKey::Enter)
+    }
+
+    fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
+        self.hover
+            .iter()
+            .map(|(_, path)| Overlay::Path { path: path.clone(), color: crate::builder::HIGHLIGHT_RED, width: 2.0, dashed: false })
+            .collect()
+    }
+
+    fn cursor(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Cursor {
+        Cursor::Arrow
+    }
+
+    fn options(&self) -> Value {
+        json!({ "prev": self.prev })
+    }
+
+    fn set_option(&mut self, key: &str, value: &Value) {
+        if key == "prev" {
+            self.prev = value.as_str().filter(|t| *t != ID).map(str::to_string);
+        }
+    }
+
+    fn check_option(&self, key: &str, value: &Value) -> Result<(), String> {
+        if key == "prev" { crate::option_check::string_or_null(key, value) } else { Err(crate::option_check::unknown(key)) }
+    }
+
+    fn busy(&self) -> bool {
+        self.down.is_some()
+    }
+}
+
+pub fn create(id: &str) -> Option<Box<dyn Tool>> {
+    (id == ID).then(|| Box::new(RepeaterTool::default()) as Box<dyn Tool>)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, RepeatSpec};
+
+    use super::*;
+    use crate::testutil::{cx, paint};
+
+    fn path(d: &mut Document, r: Rect) -> Node {
+        Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default_art())
+    }
+
+    /// A document with a 10 point square and a 100 point boundary, and the Repeater of them
+    /// selected with 20 point steps.
+    fn with_repeater() -> (Document, Selection, NodeId) {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let (shape, boundary) = (path(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0)), path(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0)));
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(shape)], Arc::new(boundary));
+        if let RepeatKind::Repeater(g) = &mut spec.kind {
+            (g.space_x, g.space_y) = (10.0, 10.0);
+        }
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::new(id, NodeKind::Repeat(spec))).unwrap();
+        let mut s = Selection::default();
+        s.set([id]);
+        (d, s, id)
+    }
+
+    #[test]
+    fn handles_sit_on_the_gap_and_the_neighbor_cells() {
+        let (d, s, _) = with_repeater();
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        assert_eq!(h.spacing_at, Point::new(60.0, 60.0));
+        assert_eq!(h.shift_x_at, Point::new(50.0, 70.0));
+        assert_eq!(h.shift_y_at, Point::new(70.0, 50.0));
+    }
+
+    #[test]
+    fn dragging_the_spacing_handle_keeps_it_under_the_pointer() {
+        let (d, s, id) = with_repeater();
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        // 5 points right moves the gap's middle by 5: the gap grows by 10.
+        assert_eq!(h.options(RepeaterPart::Spacing, Vec2::new(5.0, -2.0)), json!({ "ids": [id.0], "spaceX": 20.0, "spaceY": 6.0 }));
+        // Far left, the step stops short of nothing.
+        assert_eq!(h.options(RepeaterPart::Spacing, Vec2::new(-100.0, 0.0))["spaceX"], json!(-9.99));
+        // Half a step across is a 50% shift.
+        assert_eq!(h.options(RepeaterPart::ShiftX, Vec2::new(10.0, 3.0)), json!({ "ids": [id.0], "shiftX": 50.0 }));
+        assert_eq!(h.options(RepeaterPart::ShiftY, Vec2::new(0.0, -20.0)), json!({ "ids": [id.0], "shiftY": -100.0 }));
+    }
+
+    #[test]
+    fn a_drag_previews_once_per_change_and_commits_one_step() {
+        let (d, s, _) = with_repeater();
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let at = RepeaterHandles::of(&d, &s).unwrap().spacing_at;
+        let mut drag = RepeaterDrag::hit(&c, at, Mods::default()).expect("the spacing handle");
+        assert_eq!(drag.part(), RepeaterPart::Spacing);
+        assert!(drag.drag(at).is_empty(), "no change, no preview");
+        let first = drag.drag(at + Vec2::new(5.0, 0.0));
+        assert_eq!(first.first(), Some(&Action::Begin("Repeater Options".into())));
+        assert_eq!(drag.drag(at + Vec2::new(5.0, 0.0)), vec![], "the same options again");
+        assert_eq!(drag.clone().finish(), vec![Action::Commit]);
+        // Dragged back to the start, the drag leaves no step.
+        drag.drag(at);
+        assert_eq!(drag.finish(), vec![Action::Cancel]);
+    }
+
+    #[test]
+    fn no_handles_with_a_fixed_tile_count_or_another_selection() {
+        let (mut d, s, id) = with_repeater();
+        assert!(RepeaterHandles::of(&d, &s).is_some());
+        assert!(RepeaterHandles::of(&d, &Selection::default()).is_none());
+        if let Some(NodeKind::Repeat(spec)) = d.node_mut(id).map(|n| &mut n.kind)
+            && let RepeatKind::Repeater(g) = &mut spec.kind
+        {
+            g.fixed_tile_count = true;
+        }
+        assert!(RepeaterHandles::of(&d, &s).is_none());
+    }
+
+    #[test]
+    fn a_click_on_a_path_makes_it_the_boundary() {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let (boundary, shape) = (path(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0)), path(&mut d, Rect::new(200.0, 0.0, 210.0, 10.0)));
+        let (b, sh) = (boundary.id, shape.id);
+        d.insert(Some(l), 0, boundary).unwrap();
+        d.insert(Some(l), 1, shape).unwrap();
+        let mut s = Selection::default();
+        s.set([sh]);
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let mut t = RepeaterTool::default();
+        t.set_option("prev", &json!("pen"));
+        let at = Point::new(50.0, 50.0);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert_eq!(t.overlays(&c).len(), 1, "the boundary is outlined");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        let out = t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y));
+        assert_eq!(
+            out,
+            vec![Action::Exec("object.repeater.make".into(), json!({ "ids": [sh.0, b.0], "boundary": b.0 })), Action::SwitchTool("pen".into())]
+        );
+        // A click on the selected shape itself, or on nothing, makes nothing.
+        let at = Point::new(205.0, 5.0);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        let out = t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y));
+        assert!(matches!(out.as_slice(), [Action::Status(_)]), "{out:?}");
+    }
+
+    #[test]
+    fn nothing_selected_makes_nothing() {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let boundary = path(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0));
+        d.insert(Some(l), 0, boundary).unwrap();
+        let s = Selection::default();
+        let p = paint();
+        let c = cx(&d, &s, &p);
+        let mut t = RepeaterTool::default();
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 50.0, 50.0));
+        let out = t.pointer(&c, &PointerEvent::new(PointerKind::Up, 50.0, 50.0));
+        assert!(matches!(out.as_slice(), [Action::Status(_)]));
+        assert_eq!(t.key(&c, ToolKey::Escape, Mods::default()), vec![Action::SwitchTool("selection".into())]);
+    }
+}
