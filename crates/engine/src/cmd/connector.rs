@@ -368,11 +368,10 @@ mod tests {
             .execute("connector.create", &json!({"start": [100, 100], "end": {"object": symbol, "port": "right"}, "route": "elbow"}))
             .unwrap()["id"]
             .clone();
-        let shaper = session
-            .execute("shaper.scribble", &json!({"ids": [shape, wire], "points": [[165, 176], [183, 184], [169, 197]]}))
-            .unwrap()["id"]
-            .as_u64()
-            .unwrap();
+        let shaper =
+            session.execute("shaper.scribble", &json!({"ids": [shape, wire], "points": [[165, 176], [183, 184], [169, 197]]})).unwrap()["id"]
+                .as_u64()
+                .unwrap();
         let check_fill_edge = |session: &Session, left: f64| {
             let doc = &session.doc().unwrap().doc;
             let children = doc.node(NodeId(shaper)).unwrap().children().unwrap();
