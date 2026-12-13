@@ -4,6 +4,7 @@
 //! always agree. The sizes go from the largest to the smallest, and the smallest is followed by
 //! the largest again. A panel whose parts are in no size's states goes to its largest size.
 
+use craft::ui::contract::TooltipSpec;
 use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
@@ -56,9 +57,17 @@ fn sizes_of(panel: &str) -> Option<&'static Sizes> {
     PANELS.iter().find(|s| s.panel == panel)
 }
 
-/// Does `panel` have display sizes to step through?
-pub(crate) fn has_sizes(panel: &str) -> bool {
-    sizes_of(panel).is_some()
+/// Whether the panel is currently showing any of the parts the button can change.
+fn unavailable(app: &VectorcraftApp, panel: &str) -> Option<&'static str> {
+    use crate::panels::{character, flattener_preview, paragraph, transform};
+
+    match panel {
+        "character" if !character::has_text(app) => Some(tl!("Select text to change this panel's size")),
+        "paragraph" if paragraph::shows_only_empty_state(app) => Some(tl!("Select text to change this panel's size")),
+        "transform" | flattener_preview::ID if app.session.active().is_none() => Some(tl!("Open a document to change this panel's size")),
+        "transform" if !transform::has_object_options(app) => Some(tl!("Switch to object controls to change this panel's size")),
+        _ => None,
+    }
 }
 
 fn hidden(app: &VectorcraftApp, part: Part) -> bool {
@@ -85,15 +94,36 @@ fn current(app: &VectorcraftApp, sizes: &Sizes) -> Option<usize> {
     sizes.sizes.iter().position(|size| *size == now.as_slice())
 }
 
+fn next_size(app: &VectorcraftApp, sizes: &Sizes) -> usize {
+    current(app, sizes).map_or(0, |i| (i + 1) % sizes.sizes.len())
+}
+
+/// The button's availability and the action its tooltip previews.
+pub(crate) fn button(app: &VectorcraftApp, panel: &str) -> Option<(bool, TooltipSpec)> {
+    let sizes = sizes_of(panel)?;
+    if let Some(reason) = unavailable(app, panel) {
+        return Some((false, TooltipSpec::new(reason).disabled_text(reason)));
+    }
+    let action = match (panel, next_size(app, sizes)) {
+        (_, 0) => tl!("Show all options"),
+        ("transparency", 2) => tl!("Hide thumbnails"),
+        (_, _) => tl!("Show fewer options"),
+    };
+    Some((true, TooltipSpec::new(action)))
+}
+
 /// `window.panel.cycleOptions {panel}`: show `panel` at its next display size, as the double
-/// triangle in its group's header does. An unknown panel or a panel without display sizes is an
-/// error, and then nothing changes. → {panel, size, sizes}: the size shown now (0 is the largest)
-/// and how many sizes the panel has.
+/// triangle in its group's header does. If the button is unavailable or the panel has no display
+/// sizes, return an error and leave the size alone. → {panel, size, sizes}: the size shown now
+/// (0 is the largest) and how many sizes the panel has.
 pub(crate) fn command(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
     let raw = params.get("panel").and_then(Value::as_str).unwrap_or_default();
     let panel = super::normalize(raw).ok_or_else(|| format!("unknown panel `{raw}`"))?;
     let sizes = sizes_of(panel).ok_or_else(|| format!("`{panel}` has no display sizes to cycle"))?;
-    let next = current(app, sizes).map_or(0, |i| (i + 1) % sizes.sizes.len());
+    if let Some(reason) = unavailable(app, panel) {
+        return Err(reason.into());
+    }
+    let next = next_size(app, sizes);
     let size = sizes.sizes.get(next).copied().unwrap_or_default();
     for (&part, &hide) in sizes.parts.iter().zip(size) {
         set_hidden(app, part, hide);

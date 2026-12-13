@@ -1040,7 +1040,7 @@ fn other_function_keys_and_keyboard_guards_keep_their_routes() {
 #[test]
 fn cycle_options_steps_through_the_sizes_and_returns_to_the_largest() {
     let mut h = Harness::new();
-    for panel in ["align", "attributes", "character", "color", "gradient", "info", "paragraph", "stroke", "transform"] {
+    for panel in ["align", "attributes", "color", "gradient", "info", "stroke", "transform"] {
         let r = h.app.run("window.panel.cycleOptions", json!({"panel": panel})).unwrap();
         assert_eq!(r, json!({"panel": panel, "size": 1, "sizes": 2}), "{panel}");
         let r = h.app.run("window.panel.cycleOptions", json!({"panel": panel})).unwrap();
@@ -1062,6 +1062,62 @@ fn cycle_options_steps_through_the_sizes_and_returns_to_the_largest() {
     crate::panels::set_part_hidden(&mut h.app, "tr-hide-thumbs", true);
     assert_eq!(h.app.run("window.panel.cycleOptions", json!({"panel": "transparency"})).unwrap()["size"], 0);
     assert!(!crate::panels::part_hidden(&h.app, "tr-hide-thumbs"), "the largest size shows the thumbnails");
+}
+
+#[test]
+fn empty_text_panels_do_not_cycle_display_sizes() {
+    use egui::accesskit::Role;
+
+    for (panel, title, part) in [("character", "Character", "ch-hide-options"), ("paragraph", "Paragraph", "pa-hide-options")] {
+        let mut h = Harness::new();
+        let params = json!({"panel": panel});
+        h.app.run("window.panel.dock", json!({"panel": panel, "onto": "layers"})).unwrap();
+        h.app.run("window.panel.activate", params.clone()).unwrap();
+        h.frames(3);
+        let button = |h: &Harness| {
+            let tab = h.named(title, Role::Tab).expect("the active panel tab");
+            h.nodes
+                .iter()
+                .filter(|(_, node)| node.role() == Role::Button && node.label() == Some("Cycle Display Sizes"))
+                .filter_map(|(_, node)| {
+                    let b = node.bounds()?;
+                    let center = pos2((b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5);
+                    (tab.y_range().contains(center.y) && center.x <= tab.left()).then_some((node.is_disabled(), center))
+                })
+                .max_by(|(_, a), (_, b)| a.x.total_cmp(&b.x))
+                .expect("the active panel has a display-size button")
+        };
+        let (disabled, point) = button(&h);
+        assert!(disabled, "{panel} cannot change size without selected text");
+        h.click(point);
+        assert!(!crate::panels::part_hidden(&h.app, part), "clicking the disabled button keeps the panel's saved size");
+        assert!(h.app.run("window.panel.cycleOptions", params.clone()).is_err(), "{panel} has no text to lay out");
+        assert!(!crate::panels::part_hidden(&h.app, part), "{panel} did not change its saved size");
+        let (_, tooltip) = sizes::button(&h.app, panel).unwrap();
+        assert_eq!(tooltip.disabled_text.unwrap().as_str(), "Select text to change this panel's size");
+        let id = h.app.run("text.create", json!({"x": 20, "y": 50, "text": "AVAX"})).unwrap()["id"].clone();
+        h.app.run("select.set", json!({"ids": [id]})).unwrap();
+        h.frames(3);
+        let (disabled, point) = button(&h);
+        assert!(!disabled, "{panel} can change size with selected text");
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), "Show fewer options");
+        h.click(point);
+        assert!(crate::panels::part_hidden(&h.app, part));
+        assert_eq!(sizes::button(&h.app, panel).unwrap().1.text.as_str(), "Show all options");
+        assert_eq!(h.app.run("window.panel.cycleOptions", params).unwrap()["size"], 0);
+    }
+}
+
+#[test]
+fn panels_without_visible_options_do_not_cycle_display_sizes() {
+    let mut h = Harness::new();
+    h.app.select_tool("artboard");
+    assert!(h.app.run("window.panel.cycleOptions", json!({"panel": "transform"})).is_err());
+    assert!(!crate::panels::part_hidden(&h.app, "xf-hide-options"));
+    h.app.run("file.close", json!({})).unwrap();
+    for panel in ["transform", crate::panels::flattener_preview::ID] {
+        assert!(h.app.run("window.panel.cycleOptions", json!({"panel": panel})).is_err(), "{panel} requires a document");
+    }
 }
 
 /// The tab strip's Cycle Display Sizes button is named by its label, and no button of a panel's tab
