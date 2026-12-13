@@ -7815,6 +7815,15 @@ fn a_style_list_that_yields_no_style_is_noted() {
     }
 }
 
+#[test]
+fn an_unread_style_list_is_noted_after_the_warning_limit() {
+    let rect = rect_path(10.0, 10.0, 30.0, 30.0);
+    let art: String = (0..65).map(|i| format!("{rect}Bb\n1 (Missing {i}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\nf\n")).collect();
+    let r = read_ok(&format!("{}{}", layer(&art), styles_and_list(&[], &["Missing style"])));
+    assert!(r.warnings.iter().filter(|w| w.contains("isn't defined in the file")).count() >= 64, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == read::STYLES_UNREAD), "{:?}", r.warnings);
+}
+
 /// Read without the layers (a graphic style library), a style list after an art style section with
 /// an unbalanced `(` is never reached, and one naming only undefined styles yields none: both are
 /// reported as unread. A list that yields a style, an empty list and no list are not.
@@ -7822,17 +7831,34 @@ fn a_style_list_that_yields_no_style_is_noted() {
 fn a_style_library_whose_list_yields_no_style_is_reported() {
     let read = |body: &str| graphic_styles(stream(body).as_bytes(), false, &mut obj::Names::default());
     let red = |name: &str| fill_style(name, "0 0 0 0 1 0 0 Xa\n");
-    for (case, body) in [("unbalanced", styles_and_list(&[red("Red(")], &["Red"])), ("undefined", styles_and_list(&[red("Red")], &["Blue"]))] {
+    for (case, body) in [
+        ("unbalanced", styles_and_list(&[red("Red(")], &["Red"])),
+        ("inline begin after an error", styles_and_list(&[red("Red(")], &["Red"]).replace("%AI9_BeginArtStyleList", "Np %AI9_BeginArtStyleList")),
+        ("undefined", styles_and_list(&[red("Red")], &["Blue"])),
+    ] {
         let (styles, _, unread) = read(&body);
         assert!(styles.is_empty() && unread, "{case}: {styles:?}");
     }
     let (styles, _, unread) = read(&styles_and_list(&[red("Red")], &["Red"]));
     assert!(styles.len() == 1 && !unread, "{styles:?}");
-    for (case, body) in
-        [("empty list", styles_and_list(&[red("Red")], &[])), ("no list", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("Red")))]
-    {
+    let art = layer(&format!("{RED}{}f", rect_path(10.0, 10.0, 30.0, 30.0)));
+    for (case, body) in [
+        ("empty list", styles_and_list(&[red("Red")], &[])),
+        ("no list", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("Red"))),
+        ("style named like the marker", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("BeginArtStyleList"))),
+        ("style named like the comment", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("%AI9_BeginArtStyleList"))),
+        ("style named like the comment with trailing space", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("%AI9_BeginArtStyleList "))),
+        ("unbalanced before an empty list", styles_and_list(&[red("Red(")], &[])),
+        (
+            "unbalanced before an empty list with an inline end marker",
+            styles_and_list(&[red("Red(")], &[]).replace("%AI9_EndArtStyleList", "(\\( % ignored) Np %AI9_EndArtStyleList"),
+        ),
+    ] {
         let (styles, _, unread) = read(&body);
         assert!(styles.is_empty() && !unread, "{case}: {styles:?}");
+        let data = crate::AiLayers::decoded(Ok(stream(&format!("{art}{body}")).into_bytes()));
+        let (_, warnings, _) = crate::layered_ai_from(data, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default());
+        assert!(!warnings.iter().any(|w| w == read::STYLES_UNREAD), "{case}: {warnings:?}");
     }
 }
 

@@ -232,6 +232,12 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// Do `warnings` hold the file's own note that its listed graphic styles couldn't be read? A placed
+/// EPS file's note, which comes in prefixed, doesn't count.
+fn styles_unread(warnings: &[String]) -> bool {
+    warnings.iter().any(|w| w == vectorcraft_eps::STYLES_UNREAD)
+}
+
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "graphicStyle.loadLibrary";
     let (info, lib) = s.style_libraries.load(p, C, |bytes, file| {
@@ -244,7 +250,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
                     return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
                 }
                 // Its listed styles couldn't be read: the document's are the default ones.
-                if loaded.warnings.iter().any(|w| w.contains(vectorcraft_eps::STYLES_UNREAD)) {
+                if styles_unread(&loaded.warnings) {
                     return Err(bad(C, format!("no graphic styles could be read from `{file}`: {}", loaded.warnings.join("; "))));
                 }
                 StyleLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))
@@ -252,4 +258,16 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
         }
     })?;
     Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::styles_unread;
+    use vectorcraft_eps::STYLES_UNREAD;
+
+    #[test]
+    fn only_the_files_own_unread_style_note_refuses_its_library() {
+        assert!(!styles_unread(&[format!("a placed EPS file: {STYLES_UNREAD}")]));
+        assert!(styles_unread(&[STYLES_UNREAD.to_string()]));
+    }
 }
