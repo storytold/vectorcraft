@@ -104,7 +104,7 @@ fn cubic_path(path: &BezPath) -> BezPath {
     result
 }
 
-fn charstring(path: &BezPath, width: u16) -> Result<Vec<u8>, String> {
+pub(crate) fn charstring(path: &BezPath, width: u16) -> Result<Vec<u8>, String> {
     let mut bytes = vec![28];
     bytes.extend(width.to_be_bytes());
     let mut at = [0i16; 2];

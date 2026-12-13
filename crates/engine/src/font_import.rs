@@ -144,7 +144,10 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
         let normalized = Affine::new([scale, 0., 0., scale, 20. - bounds.x0 * scale, 0.]) * &path;
         let bearing = left as i16;
         let positioned = if bytes.starts_with(b"OTTO") {
-            crate::font_formats::cff_outline(&normalized, Some(bearing)).map(|_| ())
+            crate::font_formats::cff_outline(&normalized, Some(bearing)).and_then(|placed| {
+                crate::font_formats::cubic_bounds(&placed)?;
+                crate::font_formats::charstring(&placed, advance as u16).map(|_| ())
+            })
         } else {
             crate::font_design::outline(&normalized).and_then(|glyph| crate::font_design::place_bearing(glyph, Some(&bearing))).map(|_| ())
         };
