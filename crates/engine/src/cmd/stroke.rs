@@ -590,8 +590,15 @@ impl Session {
             return mixed;
         }
         let Some(targets) = self.edited_stroke_targets() else { return mixed };
+        // An open compound member in a direct selection still rules out inside/outside alignment.
+        // Its visible stroke can come from the compound's active Appearance row.
+        let mut can_align = st
+            .selection
+            .subjects()
+            .iter()
+            .filter_map(|id| st.doc.node(*id))
+            .all(|node| super::appearance::selected_appearance_owner(st, node).id == node.id || encloses(node));
         let mut strokes = vec![];
-        let mut can_align = true;
         for (n, row) in targets {
             can_align &= matches!(n.kind, NodeKind::Text(_)) || encloses(n);
             if row.is_none()
