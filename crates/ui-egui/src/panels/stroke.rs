@@ -81,6 +81,24 @@ pub(crate) struct StrokePanel {
     scale_gesture: FieldGesture,
 }
 
+/// The Stroke panel's settings in a pop-up ([`super::popup_view`]), with the gestures of the fields drawn there: the
+/// panel drops its own while its options are hidden.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PopupView {
+    hide_options: bool,
+    editor_gesture: FieldGesture,
+    scale_gesture: FieldGesture,
+}
+
+impl PopupView {
+    /// Exchanges the settings with those of `panel`.
+    pub(crate) fn exchange(&mut self, panel: &mut StrokePanel) {
+        std::mem::swap(&mut self.hide_options, &mut panel.hide_options);
+        std::mem::swap(&mut self.editor_gesture, &mut panel.editor_gesture);
+        std::mem::swap(&mut self.scale_gesture, &mut panel.scale_gesture);
+    }
+}
+
 /// The stroke a weight edit goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WeightTarget {
@@ -594,7 +612,7 @@ pub(crate) fn link_field(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static 
         open ^= out.link;
     }
     Popover::new(tl!("Stroke"), Bind::bound(&mut open)).opened_by(&field.output).show(ui, |ui, _| {
-        Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| show(app, ui));
+        Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| super::popup_view::show(app, ui, show));
     });
     ui.data_mut(|d| d.insert_temp(open_id, open));
 }
