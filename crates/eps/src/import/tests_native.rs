@@ -6665,6 +6665,21 @@ fn a_copied_area_type_object_is_framed_where_its_own_art_path_is() {
     assert!((b.x0 - 30.0).abs() < 1e-6 && (b.y0 - 30.0).abs() < 1e-6 && (b.x1 - 80.0).abs() < 1e-6 && (b.y1 - 50.0).abs() < 1e-6, "{b:?}");
 }
 
+#[test]
+fn a_filled_text_frame_stays_behind_its_type() {
+    // GUARDS: the page shows the filled frame; the layers had only its type, with no warning.
+    let area = format!("<< /0 << /0 [ 0 0 ] /1 << /0 [ {} ] >> /2 << /0 1 >> >> >>", canvas_rect(30.0, 50.0, 80.0, 70.0));
+    let doc = document_of(&[area], &[story("Filled\r", &[0], "/0 0", "/1 8.0")]);
+    let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n/Art :\nX=\n0 1 1 0 1 0 0 Xa\n30 50 m\n80 50 L\n80 70 L\n30 70 L\nf\nX+\n;\n/ConfiningPath ,\n2 /TextAntialiasing ,\n;\n";
+    let art = native_with_text(&layer("Art", true, text), &doc);
+    let page = "1 0 0 setrgbcolor 30 50 50 20 rectfill 0 0 0 1 setcmykcolor /Helvetica findfont 8 scalefont setfont 30 63 moveto (Filled) show";
+    let r = import(&eps(page, &art)).unwrap();
+    assert_eq!(kinds(&r.document.layers[0]), ["path", "text"], "{:?}", r.warnings);
+    let frame = &r.document.layers[0].children().unwrap()[0];
+    let b = frame.geometric_bounds().unwrap();
+    assert!([b.x0 - 30.0, b.y0 - 30.0, b.x1 - 80.0, b.y1 - 50.0].iter().all(|d| d.abs() < 1e-6), "{b:?}");
+}
+
 /// A copy of flipped type on a path takes its own `/Art` path, and that path is the one that flips.
 #[test]
 fn a_copied_flipped_type_on_a_path_flips_its_own_art_path() {

@@ -2063,6 +2063,52 @@ fn a_transparency_set_in_a_dictionary_s_art_stays_after_it() {
     assert_eq!((paths[1].opacity, paths[1].blend), (1.0, BlendMode::Normal), "the state the text's art set");
 }
 
+/// A text object of story `story` whose frame is a box at x `x`, its art `paint` and the operator `op`.
+fn framed_text(story: u32, x: f64, paint: &str, op: &str) -> String {
+    format!(
+        "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n{story} /StoryIndex ,\n/Art :\nX=\n{paint}{}{op}\nX+\n; /ConfiningPath ,\n\
+         2 /TextAntialiasing ,\n;\n",
+        rect_path(x, 0.0, x + 10.0, 10.0)
+    )
+}
+
+#[test]
+fn the_paint_of_an_area_text_s_frame_is_a_path_behind_the_text() {
+    // GUARDS: the fill and the stroke of an area text's frame were dropped with its dictionary: a
+    // filled text box came in as its text alone. The writer leaves out what doesn't change, so the
+    // frame of the next text, or the next object, has no operators for the paint it shares.
+    let paint = format!("{RED}0 0 1 0 0 0 1 XA\n3 w\n[4 2]0 d\n");
+    let body = [framed_text(0, 0.0, &paint, "b"), framed_text(1, 20.0, "", "b"), framed_text(2, 40.0, "", "n"), rect_path(60.0, 0.0, 70.0, 10.0)];
+    let a = art(&read_ok(&layer(&format!("{}b\n", body.concat()))).doc);
+    let shape: Vec<bool> = a.iter().map(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+    assert_eq!(shape, [true, false, true, false, false, true], "each painted frame right behind its text: {a:#?}");
+    assert_eq!(a[0].appearance.items.len(), 2, "a fill and a stroke: {:?}", a[0].appearance);
+    assert_eq!((fill(&a[2]), &a[2].appearance.items), (fill(&a[0]), &a[0].appearance.items), "the next text's frame");
+    assert_eq!(a[5].appearance.items, a[0].appearance.items, "the next object");
+    let x = |n: &Node| n.geometric_bounds().unwrap().x0;
+    assert!((x(&a[2]) - x(&a[0]) - 20.0).abs() < 1e-6, "each where its own text is");
+}
+
+#[test]
+fn a_see_through_area_text_and_its_frame_are_see_through_together() {
+    // GUARDS: half-opaque each on its own, the frame would show through the text in front of it.
+    let a = art(&read_ok(&layer(&format!("0 0.5 0 0 0 Xy\n{}", framed_text(0, 0.0, RED, "f")))).doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert_eq!(a[0].opacity, 0.5);
+    let members = a[0].children().unwrap();
+    assert!(matches!(members[0].kind, NodeKind::Path { .. }) && members.len() == 2, "{members:?}");
+    assert!(members.iter().all(|n| n.opacity == 1.0), "{members:?}");
+}
+
+#[test]
+fn the_frame_of_type_that_clips_its_group_adds_no_path() {
+    // GUARDS: clipping type draws nothing of its own, so its frame's fill must not show in the group.
+    let body = format!("q\n{RED}{}f\n{}Q\n", rect_path(0.0, 0.0, 5.0, 5.0), framed_text(0, 0.0, RED, "f"));
+    let a = art(&read_ok(&layer(&body)).doc);
+    let members = a[0].children().unwrap();
+    assert_eq!(members.iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count(), 1, "{a:#?}");
+}
+
 #[test]
 fn a_transparency_set_in_a_clipping_group_stays_after_it() {
     // GUARDS: `Q` ends a clipping group but doesn't take the transparency back to what it was at
