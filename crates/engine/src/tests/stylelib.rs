@@ -419,6 +419,39 @@ fn a_plain_library_gives_its_new_pattern_fresh_ids_and_reuses_it_on_repeat() {
 }
 
 #[test]
+fn a_plain_library_reuses_the_pattern_named_by_an_existing_style() {
+    let mut source = session();
+    add_pattern(&mut source, "Dots", 4.0);
+    let source_tile = doc(&source).pattern("Dots").unwrap().art[0].id;
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut source, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let saved = run(&mut source, "graphicStyle.saveLibrary", json!({"names": ["Dotted"]}));
+
+    let mut target = session();
+    let shape = rect(&mut target, 0.0, 0.0, 40.0, 40.0);
+    add_pattern(&mut target, "Equivalent", 4.0);
+    add_pattern(&mut target, "Dots", 4.0);
+    let alternate = doc(&target).pattern("Equivalent").unwrap().art[0].id;
+    let named = doc(&target).pattern("Dots").unwrap().art[0].id;
+    assert_ne!(source_tile, alternate);
+    assert_ne!(source_tile, named);
+    assert_ne!(alternate, named);
+    run(&mut target, "paint.setFill", json!({"ids": [shape.0], "swatch": "Dots"}));
+    run(&mut target, "graphicStyle.new", json!({"name": "Dotted", "id": shape.0}));
+    let undo_before = undo_len(&target);
+    let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"data": saved["data"], "name": "dots.vcstyles"}));
+    let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": loaded["library"]}));
+
+    assert_eq!(added["existing"], json!(["Dotted"]), "the existing style names the second equivalent tile");
+    assert_eq!(added["added"], json!([]));
+    assert_eq!(doc(&target).graphic_style("Dotted").unwrap().appearance.fill_paint(), pattern("Dots"));
+    assert_eq!(undo_len(&target), undo_before);
+    run(&mut target, "edit.undo", json!({}));
+    assert!(doc(&target).graphic_style("Dotted").is_none());
+}
+
+#[test]
 fn user_libraries_and_other_documents_styles() {
     let dir = std::env::temp_dir().join(format!("vc-stylelib-user-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
