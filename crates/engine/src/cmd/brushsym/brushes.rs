@@ -909,9 +909,37 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "name": copy }))
 }
 
+fn active_brushed_row(item: &AppearanceItem) -> bool {
+    vectorcraft_render::effects::paints(item) && matches!(item, AppearanceItem::Stroke(st) if st.brush.is_some())
+}
+
+/// Paint rows run from back to front. One editable base can sit on either side of the brush art,
+/// but cannot preserve a stack that alternates between brushed and other paint more than once.
+fn compound_brush_below_paint(n: &Node) -> Result<bool> {
+    let mut rows = n.appearance.items.iter().filter(|item| vectorcraft_render::effects::paints(item));
+    let Some(first) = rows.next() else { return Ok(false) };
+    let first_brushed = active_brushed_row(first);
+    let mut previous = first_brushed;
+    let mut changes = 0;
+    for item in rows {
+        let brushed = active_brushed_row(item);
+        if brushed != previous {
+            changes += 1;
+            previous = brushed;
+        }
+        if changes > 1 {
+            return Err(EngineError::Other(
+                "the compound shape's brush art interleaves with other paint; preserving paint order would require splitting the editable compound shape".into(),
+            ));
+        }
+    }
+    Ok(first_brushed && changes == 1)
+}
+
 fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     use vectorcraft_render::effects;
 
+    let brush_below = compound_brush_below_paint(n)?;
     // Check the area budget before asking the renderer to evaluate the shape.
     let hook = |c: &Node| effects::outline_object(Some(d), c);
     let area = effects::compound_shape_art(Some(d), n, Some(&hook))
@@ -921,6 +949,14 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         super::super::object::copy_transparency(&mut group, n);
         if let Some(base) = group.children_mut().and_then(|children| children.first_mut()).filter(|base| base.is_compound_shape()) {
             super::super::object::copy_transparency(Arc::make_mut(base), &Node::group(NodeId(0), vec![]));
+        }
+        // Clear the base's transparency and transfer effects while it is still first, then put
+        // the whole editable base above brush art that originally painted below its rows.
+        if brush_below
+            && let Some(children) = group.children_mut()
+            && children.first().is_some_and(|base| base.is_compound_shape())
+        {
+            children.rotate_left(1);
         }
         group
     };
@@ -955,6 +991,21 @@ pub(super) fn expand_brush(s: &mut Session, p: &Value) -> Result<Value> {
     let ids: Vec<NodeId> = ids.into_iter().filter(|id| s.doc().ok().and_then(|st| st.doc.node(*id)).is_some_and(brush::has_brush)).collect();
     if ids.is_empty() {
         return Err(EngineError::Other("Expand: no brush strokes selected".into()));
+    }
+    // A compound keeps one editable base, and its brush pieces do not evaluate stroke-row effects.
+    // Check every target before editing, even when a preceding target could expand successfully.
+    let d = &s.doc()?.doc;
+    for n in ids.iter().filter_map(|id| d.node(*id)).filter(|n| n.is_compound_shape()) {
+        compound_brush_below_paint(n)?;
+        if n.appearance
+            .items
+            .iter()
+            .any(|item| active_brushed_row(item) && matches!(item, AppearanceItem::Stroke(st) if st.effects.iter().any(|effect| effect.visible)))
+        {
+            return Err(EngineError::Other(
+                "the compound shape's brushed stroke has visible Appearance effects; turn them off or use Expand Appearance first".into(),
+            ));
+        }
     }
     let out = s.edit("Expand", |d, sel| {
         let mut out = vec![];

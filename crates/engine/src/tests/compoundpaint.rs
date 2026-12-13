@@ -365,6 +365,188 @@ fn expanding_a_brushed_compound_shape_follows_its_area() {
 }
 
 #[test]
+fn expanding_a_compound_keeps_a_brush_below_its_fill() {
+    for transformed in [false, true] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        run(&mut s, "appearance.moveItem", json!({"ids": [shape.0], "from": 1, "to": 0}));
+        run(&mut s, "object.setProps", json!({"ids": [shape.0], "opacity": 50, "blend": "multiply"}));
+        if transformed {
+            run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 90}, "ids": [shape.0], "item": null}));
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let source = before.node(shape).unwrap();
+        let drawn = if transformed {
+            vectorcraft_render::effects::evaluate_container(Some(&before), source).unwrap()
+        } else {
+            vectorcraft_render::effects::compound_shape_art(Some(&before), source, None).unwrap()
+        };
+        let paths = if transformed { drawn.children().unwrap().iter().map(AsRef::as_ref).collect::<Vec<_>>() } else { vec![&drawn] };
+        let pieces: Vec<_> = paths.into_iter().filter_map(|path| vectorcraft_brush::node_pieces(&before, path)).flatten().collect();
+        let bounds = vectorcraft_brush::pieces_bounds(&pieces).unwrap();
+        let steps = s.doc().unwrap().history.undo.len();
+
+        let result = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let doc = &s.doc().unwrap().doc;
+        let group = doc.node(NodeId(result["ids"][0].as_u64().unwrap())).unwrap();
+        let [art, kept] = group.children().unwrap().as_slice() else { panic!("brush art stays below one editable compound") };
+        assert!(kept.is_compound_shape() && kept.appearance.stroke().is_none());
+        assert_eq!(kept.appearance.fill_paint(), source.appearance.fill_paint());
+        assert_eq!(art.geometric_bounds().unwrap(), bounds, "object transform: {transformed}");
+        assert_eq!((group.opacity, group.blend), (source.opacity, source.blend));
+        assert!(kept.has_default_transparency(), "moving the base must not apply transparency twice");
+        assert!(art.has_default_transparency());
+        assert_eq!(kept.appearance.effects, source.appearance.effects, "the editable fill keeps its geometry effect");
+        assert!(group.appearance.effects.is_empty(), "Transform is not applied to the generated art again");
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn expanding_a_compound_ignores_hidden_or_unpainted_rows_in_paint_order() {
+    for hidden in [false, true] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        run(&mut s, "appearance.addFill", json!({"ids": [shape.0]}));
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let ap = &mut d.node_mut(shape).unwrap().appearance;
+        let vectorcraft_doc::AppearanceItem::Fill(fill) = ap.items.last_mut().unwrap() else { panic!("new top fill") };
+        if hidden {
+            fill.visible = false;
+        } else {
+            fill.paint = Paint::None;
+        }
+        let result = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let doc = &s.doc().unwrap().doc;
+        let group = doc.node(NodeId(result["ids"][0].as_u64().unwrap())).unwrap();
+        let [kept, art] = group.children().unwrap().as_slice() else { panic!("silent fill does not interleave visible paint") };
+        assert!(kept.is_compound_shape());
+        assert!(art.path_data().is_some(), "brush stays above the visible fill");
+        assert_eq!(kept.appearance.items.len(), 2, "both fill rows stay editable");
+    }
+}
+
+#[test]
+fn expanding_a_compound_refuses_interleaved_paint_without_changes() {
+    for transformed in [false, true] {
+        let (mut s, shape, [a, b], loose) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0, loose.0]}));
+        run(&mut s, "appearance.addFill", json!({"ids": [shape.0]}));
+        if transformed {
+            run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 90}, "ids": [shape.0], "item": null}));
+        }
+        run(&mut s, "object.setProps", json!({"ids": [loose.0], "opacity": 50}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "select.set", json!({"ids": [loose.0, a.0, b.0]}));
+        let st = s.doc().unwrap();
+        let (before, selection) = (st.doc.clone(), st.selection.clone());
+        let history = |s: &Session| {
+            let h = &s.doc().unwrap().history;
+            [&h.undo, &h.redo]
+                .map(|steps| steps.iter().map(|step| (step.label.clone(), step.doc.clone(), step.selection.clone())).collect::<Vec<_>>())
+        };
+        let steps = history(&s);
+        assert!(!steps[1].is_empty());
+        // Even the ordinary path listed before the compound must remain untouched.
+        let e = s.execute("object.expandBrush", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("interleaves") && e.contains("splitting the editable compound shape"), "{e}");
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(history(&s), steps);
+    }
+}
+
+#[test]
+fn expanding_a_compound_refuses_visible_brushed_stroke_row_effects_without_changes() {
+    for (effect, params) in [("distort.transform", json!({"moveH": 90})), ("blur.gaussian", json!({"radius": 5}))] {
+        for transformed in [false, true] {
+            let (mut s, shape, [a, b], loose) = compound_with_unused_paint("object.compoundShape.make");
+            run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0, loose.0]}));
+            let ap = &s.doc().unwrap().doc.node(shape).unwrap().appearance;
+            let row = ap.items.iter().position(|item| matches!(item, vectorcraft_doc::AppearanceItem::Stroke(st) if st.brush.is_some())).unwrap();
+            run(&mut s, "effect.apply", json!({"effect": effect, "params": params, "ids": [shape.0], "item": row}));
+            if transformed {
+                run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveV": 30}, "ids": [shape.0], "item": null}));
+            }
+            // Keep a redo step too: a refusal must neither add an undo step nor clear redo.
+            run(&mut s, "object.setProps", json!({"ids": [loose.0], "opacity": 50}));
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "select.set", json!({"ids": [loose.0, a.0, b.0]}));
+            let st = s.doc().unwrap();
+            let (before, selection) = (st.doc.clone(), st.selection.clone());
+            let history = |s: &Session| {
+                let h = &s.doc().unwrap().history;
+                [&h.undo, &h.redo]
+                    .map(|steps| steps.iter().map(|step| (step.label.clone(), step.doc.clone(), step.selection.clone())).collect::<Vec<_>>())
+            };
+            let steps = history(&s);
+            assert!(!steps[1].is_empty());
+            // The ordinary path precedes the failing compound; selected members stand for the shape.
+            let e = s.execute("object.expandBrush", &json!({})).unwrap_err().to_string();
+            assert!(e.contains("brushed stroke") && e.contains("Appearance effects"), "{effect}: {e}");
+            assert!(e.contains("turn them off") && e.contains("Expand Appearance first"), "{e}");
+            assert_eq!(s.doc().unwrap().doc, before, "{effect}, object transform: {transformed}");
+            assert_eq!(s.doc().unwrap().selection, selection);
+            assert_eq!(history(&s), steps);
+        }
+    }
+}
+
+#[test]
+fn expanding_a_compound_drops_a_brushed_row_with_hidden_effects_and_keeps_other_rows_effects() {
+    for painted in [false, true] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let ap = &mut d.node_mut(shape).unwrap().appearance;
+        ap.stroke_mut().unwrap().effects = vec![
+            vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 90}), visible: false },
+            vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 5}), visible: false },
+        ];
+        let mut plain = ap.stroke().unwrap().clone();
+        plain.brush = None;
+        for effect in &mut plain.effects {
+            effect.visible = true;
+        }
+        for item in &mut ap.items {
+            if let vectorcraft_doc::AppearanceItem::Fill(fill) = item {
+                fill.effects = plain.effects.clone();
+            }
+        }
+        // A silent brushed row is still removed, even though it generates no brush art.
+        if !painted {
+            ap.stroke_mut().unwrap().paint = Paint::None;
+        }
+        ap.items.insert(1, vectorcraft_doc::AppearanceItem::Stroke(plain));
+        let before = s.doc().unwrap().doc.clone();
+        let mut kept_paint = before.node(shape).unwrap().appearance.clone();
+        kept_paint.items.retain(|item| !matches!(item, vectorcraft_doc::AppearanceItem::Stroke(st) if st.brush.is_some()));
+        let steps = s.doc().unwrap().history.undo.len();
+        let result = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let doc = &s.doc().unwrap().doc;
+        assert!(doc.node(shape).is_none());
+        let group = doc.node(NodeId(result["ids"][0].as_u64().unwrap())).unwrap();
+        let children = group.children().unwrap();
+        let kept = &children[0];
+        assert!(kept.is_compound_shape());
+        assert_eq!(kept.appearance, kept_paint, "other paint rows keep their visible effects; the brushed row is removed");
+        if painted {
+            let [_, art] = children.as_slice() else { panic!("the group holds the editable base and brush outline") };
+            assert!(art.geometric_bounds().is_some(), "hidden effects still allow brush art");
+            assert!(art.appearance.effects.is_empty(), "row effects are not copied onto expanded art");
+        } else {
+            assert_eq!(children.len(), 1, "the silent brushed row leaves only the editable base");
+        }
+        assert!(group.appearance.effects.is_empty());
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc, before, "undo restores the brushed row and its hidden effects");
+    }
+}
+
+#[test]
 fn expanding_a_compound_keeps_object_transparency_on_the_whole_replacement() {
     for transformed in [false, true] {
         for masked in [false, true] {
