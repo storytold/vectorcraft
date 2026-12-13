@@ -3,15 +3,16 @@
 //! shape is an ordinary path whose numbers sit in one entry of its object data
 //! (`vectorcraft_tools::addons::parametric_shape`), which SVG export leaves out.
 
+use craft_geom::corners::cut_corners;
 use craft_geom::{Affine, FillRule, PathData, Point};
-use craft_pathops::addons::pathtools::shapes::{ParametricShape, ShapeKind, recognise};
+use craft_pathops::addons::pathtools::shapes::{ParametricShape, ShapeKind, recognise_with_order};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeKind, Scaling};
 use vectorcraft_render::effects;
 use vectorcraft_tools::addons::parametric_shape::{CREATE, EDIT, KEY, apply, read, stored, to_json};
 
 use super::super::super::menucmds::whole_or;
-use super::super::super::object;
+use super::super::super::object::{self, same_corner_anchor};
 use super::super::super::{CommandSpec, bad, check_switches, checked_id, checked_ids_or_selection, cmd, has_doc, has_selection};
 use crate::{EngineError, MAX_COORD, Result, Session};
 
@@ -80,6 +81,45 @@ fn reshape(n: &mut Node, old: &ParametricShape, new: &ParametricShape, sc: Scali
     }
     shape_node(n, new, path);
     Ok(())
+}
+
+/// The anchor of shape `new`'s outline that stands for anchor (`si`, `ai`) of `old`'s; `None` when
+/// none does.
+fn same_anchor(old: &ParametricShape, new: &ParametricShape, (si, ai): (usize, usize)) -> Option<(usize, usize)> {
+    if old.kind != new.kind {
+        return None;
+    }
+    // A slice of a single contour starts at its center, whatever its boundary.
+    if (si, ai) == (0, 0) && old.sliced() && new.sliced() && old.kind != ShapeKind::Ring {
+        return Some((0, 0));
+    }
+    // The outlines about the shape's center, so that its place does not matter.
+    let upright = |s: &ParametricShape| ParametricShape { center: Point::ZERO, rotation: 0.0, ..*s };
+    let (was, now) = (upright(old).path()?, upright(new).path()?);
+    if !old.sliced() && !new.sliced() && (!old.kind.counted() || old.count == new.count) {
+        // For each anchor of a whole outline, the corner of the outline with sharp corners it comes from.
+        let corners = |s: &ParametricShape| {
+            let sharp = ParametricShape { radius: 0.0, ..upright(s) }.path()?;
+            let radius = if s.kind.rounds() { s.radius } else { 0.0 };
+            Some(cut_corners(&sharp, &vec![radius; sharp.anchor_count()], &[]).1)
+        };
+        let (before, after) = (corners(old)?, corners(new)?);
+        let corner = *before.get(si)?.get(ai)?;
+        // The anchor keeps its place where its corner is drawn with as many anchors, round or sharp.
+        let drawn = |layout: &[Vec<usize>]| layout.iter().flatten().filter(|c| **c == corner).count();
+        if drawn(&before) == drawn(&after) {
+            return same_corner_anchor(&before, (si, ai), &after, corner);
+        }
+    }
+    // Otherwise it is the anchor exactly where stretching the shape puts it.
+    let stretch = Affine::scale_non_uniform(new.width / old.width, new.height / old.height);
+    let meets = |a: Point, b: Point| (stretch * a).distance(b) <= 1e-6_f64.max(b.x.abs().max(b.y.abs()) * 1e-9);
+    if was.anchor_count() == now.anchor_count() && was.anchors().zip(now.anchors()).all(|((_, _, a), (_, _, b))| meets(a.p, b.p)) {
+        return Some((si, ai));
+    }
+    let p = was.subpaths.get(si)?.anchors.get(ai)?.p;
+    let mut there = now.anchors().filter(|(_, _, a)| meets(p, a.p)).map(|(si, ai, _)| (si, ai));
+    there.next().filter(|_| there.next().is_none())
 }
 
 /// The outline of `s`, checked already.
@@ -165,6 +205,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
             }
             sel.anchors.remove(&id);
             sel.segments.remove(&id);
+            sel.renumber_key_anchor(id, |r| same_anchor(&old, &shape, r));
             Ok(())
         })?;
         // The numbers the edit committed (an object attached to a path is put back on it); none
@@ -179,13 +220,14 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "addon.pathtools.shape.convert";
     let roots = checked_ids_or_selection(s, p, C)?;
     let d = &s.doc()?.doc;
+    let mut seen = std::collections::HashSet::new();
     let mut found = vec![];
-    for id in roots {
+    for id in roots.into_iter().filter(|id| seen.insert(*id)) {
         let Some(n) = d.node(id).filter(|n| d.is_editable(id) && read(n).is_none()) else { continue };
         if let NodeKind::Path { path, guide: false, clipping: false, .. } = &n.kind
-            && let Some(shape) = recognise(path)
+            && let Some((shape, order)) = recognise_with_order(path)
         {
-            found.push((id, shape, outline(&shape, C)?));
+            found.push((id, shape, outline(&shape, C)?, order));
         }
     }
     if found.is_empty() {
@@ -193,7 +235,10 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let ids: Vec<u64> = found.iter().map(|(id, ..)| id.0).collect();
     s.edit(CONVERT, |d, sel| {
-        for (id, shape, path) in found {
+        for (id, shape, path, order) in found {
+            // The outline's anchor `i` stands where the path's anchor `order[i]` stood.
+            let same = path.subpaths.len() == 1 && path.subpaths.first().is_some_and(|sp| sp.anchors.len() == order.len());
+            sel.renumber_key_anchor(id, |(si, ai)| (same && si == 0).then(|| order.iter().position(|&old| old == ai).map(|i| (0, i))).flatten());
             shape_node(d.node_mut(id).ok_or(EngineError::NoNode(id))?, &shape, path);
             sel.anchors.remove(&id);
             sel.segments.remove(&id);

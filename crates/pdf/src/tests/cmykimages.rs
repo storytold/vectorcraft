@@ -1369,11 +1369,80 @@ fn a_distorted_cmyk_image_and_its_grid_mask_with_the_same_corners_write_it_as_it
         }
         n.set_image_corners(q).unwrap();
         let (bytes, smasks) = export_smasks(&d);
-        // The shown pixels of a color mask have alpha, so its pieces take their triangles as
-        // luminosity masks; the mask's alpha still goes to the image's own `/SMask`.
-        assert!(color_masked || !String::from_utf8_lossy(&bytes).contains("/S/Luminosity"), "no luminosity soft mask");
+        // The mask's alpha (and a color mask's shown pixels) is less than opaque where the pieces
+        // overlap, so each piece knocks out the pieces below it through a luminosity mask of their
+        // triangles instead of darkening them there; the mask's alpha still goes to the image's
+        // own `/SMask`.
+        assert!(String::from_utf8_lossy(&bytes).contains("/S/Luminosity"), "{color_masked}: the pieces knock each other out");
         assert!(!smasks.is_empty() && smasks.iter().all(|m| m.as_deref() == Some(&[255, 128, 0, 64][..])), "{color_masked}: {smasks:?}");
     }
+}
+
+/// The pieces of a distorted CMYK image whose grid mask is opaque everywhere overlap without
+/// showing it, so they are drawn one over another without knockout masks, as an unmasked opaque
+/// image's are.
+#[test]
+fn a_distorted_cmyk_image_under_an_opaque_grid_mask_draws_its_pieces_without_knockout_masks() {
+    for (mask, knocked_out) in [(vec![255, 255, 255, 255], false), (vec![255, 255, 255, 254], true)] {
+        let mut d = masked_doc(png(image::GrayImage::from_raw(2, 2, mask.clone()).unwrap()), true, false);
+        let q = [(16.0, 0.0), (24.0, 0.0), (40.0, 40.0), (0.0, 40.0)].map(|(x, y)| Point::new(x, y));
+        let id = d.layers[0].children().unwrap()[0].id;
+        let mut m = d.node(id).unwrap().extras().mask.clone().unwrap();
+        Arc::make_mut(&mut m.art).set_image_corners(q).unwrap();
+        let n = d.node_mut(id).unwrap();
+        n.extras_mut().mask = Some(m);
+        n.set_image_corners(q).unwrap();
+        let (bytes, smasks) = export_smasks(&d);
+        assert_eq!(String::from_utf8_lossy(&bytes).contains("/S/Luminosity"), knocked_out, "{mask:?}");
+        assert!(!smasks.is_empty() && smasks.iter().all(|s| s.as_deref() == Some(&mask[..])), "{mask:?}: {smasks:?}");
+    }
+}
+
+/// The pieces of a distorted CMYK image knock each other out near overlaps with clear samples in
+/// the written soft mask. Downsampling can remove those samples.
+#[test]
+fn a_distorted_cmyk_image_under_a_grid_mask_knocks_out_its_pieces_only_near_its_clear_pixels() {
+    let side = 64u32;
+    let masks = |at: &dyn Fn(u32, u32) -> u8, downsample: &str, above: f64| {
+        let mut d = Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk);
+        let inks = Inks::new(side, side, flat([0u8, 102, 255, 0], (side * side) as usize)).unwrap();
+        d.images.insert("img".into(), ImageBlob::cmyk_tiff(&inks).unwrap());
+        let alpha = image::GrayImage::from_fn(side, side, |x, y| image::Luma([at(x, y)]));
+        d.images.insert("alpha".into(), ImageBlob::new("image/png", png(alpha)));
+        let image = |key: &str| {
+            NodeKind::Image(Box::new(ImageObject {
+                key: key.into(),
+                width: side,
+                height: side,
+                xf: Affine::scale(2.5),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            }))
+        };
+        let q = [(16.0, 0.0), (24.0, 0.0), (40.0, 40.0), (0.0, 40.0)].map(|(x, y)| Point::new(x, y));
+        let mut art = Node::new(d.alloc_id(), image("alpha"));
+        art.set_image_corners(q).unwrap();
+        let mut n = Node::new(d.alloc_id(), image("img")).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true))));
+        n.set_image_corners(q).unwrap();
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let s = json!({"compression": {"color": {"downsample": downsample, "ppi": 72.0, "abovePpi": above}}});
+        let out = export_with_report(&d, &opts(s)).unwrap();
+        String::from_utf8_lossy(&out.bytes).matches("/S/Luminosity").count()
+    };
+    // 64 px over 40 pt is about 115 ppi: resampled above 100 ppi, kept above 1,000 ppi.
+    let clear_pixel = |x, y| if (x, y) == (32, 60) { 0 } else { 255 };
+    for above in [100.0, 1000.0] {
+        let (one, all) = (masks(&clear_pixel, "bicubic", above), masks(&|_, _| 254, "bicubic", above));
+        assert!(one > 0 && one < all / 2, "above {above}: {one} of {all}");
+    }
+
+    // Column 33 is within two source pixels of the seam at x = 32. At 40 pixels wide, nearest
+    // neighbor sampling picks source columns 32 and 34 on either side of it.
+    let clear_column = |x, _| if x == 33 { 0 } else { 255 };
+    assert!(masks(&clear_column, "subsample", 1000.0) > 0, "the source column makes overlaps translucent");
+    assert_eq!(masks(&clear_column, "subsample", 100.0), 0, "subsampling drops the clear column");
 }
 
 /// A distorted CMYK image masked on its pixel grid is resampled for the size its mesh's pieces

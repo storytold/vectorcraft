@@ -345,7 +345,7 @@ struct Intent {
 }
 
 /// The groups of the panel's form: the reference point, X and Y, W and H with the link.
-fn panel_groups() -> TransformGroups {
+pub(crate) fn panel_groups() -> TransformGroups {
     let mut groups = TransformGroups::NONE;
     groups.reference = true;
     groups.position = true;
@@ -473,12 +473,12 @@ pub(crate) fn object_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: Trans
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
 }
 
-/// The Control bar's form of the selection's fields; `None` with nothing selected. The output's `submitted` carries
-/// the modifiers of the Enter that applied a value.
-pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui) -> Option<TransformFieldsOutput> {
+/// One set of the selection's Control bar fields, measured square to the page as `object_fields` does. The output is
+/// absent with nothing selected and records the modifiers held when Enter applied a value.
+pub(crate) fn object_bar_fields(app: &mut VectorcraftApp, ui: &mut Ui, groups: TransformGroups) -> Option<TransformFieldsOutput> {
     let bx = app.selection_page_box()?;
     let state = box_state(app, &bx);
-    let out = fields(app, Some(state), bx.rect, panel_groups(), true).caption_press(LabelPress::Link).show(ui);
+    let out = fields(app, Some(state), bx.rect, groups, true).caption_press(LabelPress::Link).show(ui);
     apply_fields(app, &out, EditPath::Preview, set_object_bounds);
     // A click on a caption opens the Transform popover as the Transform link does, or closes it.
     if out.link.is_some() {

@@ -596,7 +596,7 @@ fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'stat
     let shown = Row::new().show(ui, |ui, _| {
         Stack::new().show(ui, |ui, _| {
             for (i, ch) in model.channels().iter().enumerate() {
-                let mut rule = ChannelRule::of(ch);
+                let mut rule = ChannelRule::in_scope(ui, model.as_ref(), ch);
                 if web {
                     rule.step = WEB_STEP;
                 }

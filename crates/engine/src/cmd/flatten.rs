@@ -8,7 +8,7 @@
 //! cut into atomic regions: the faces of the planar arrangement of every fill, outlined stroke and
 //! clipping path in them ([`po::regions`]). Where the paints are solid, one exact color represents
 //! the region: those paints composited as the renderer composites them ([`Composer`], blend modes by
-//! [`composite`]), with white under the finished art (or nothing with Preserve Alpha); in CMYK documents their inks
+//! [`composite`]; a placed document's are those of the art it shows), with white under the finished art (or nothing with Preserve Alpha); in CMYK documents their inks
 //! composite, plane by plane ([`cmyk_planes`]), and the color is CMYK. Each constant region becomes a path
 //! filled with that flat color. A region with one eligible linear or radial gradient keeps its
 //! geometry and gets stops fitted to its sampled composite colors. Other gradients, patterns,
@@ -33,10 +33,10 @@ use craft_pathops as po;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_color::blend::{cmyk_planes, composite, planes_cmyk};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::cmyk::Inks;
-use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, PlacedDocument};
 use vectorcraft_render::effects;
 
 use super::edit::roots_of;
@@ -57,9 +57,15 @@ pub(crate) use analysis::{carry, outlined_text, see_through_images};
 pub(crate) use apply::flatten_expanded;
 pub(crate) use apply::{
     expand_transparent_tile_images, flatten_document, flatten_document_noting_in, flatten_expanded_noting_in, has_transparent_tile_images,
+    placed_art_shows_transparency,
 };
 #[cfg(test)]
 pub(crate) use apply::{with_clips_ignored, with_every_region};
+#[cfg(test)]
+pub(crate) fn scratch_constructions() -> usize {
+    analysis::SCRATCH_CONSTRUCTIONS.with(std::cell::Cell::get)
+}
+
 pub use commands::specs;
 #[cfg(test)]
 pub(crate) use compose::with_source_preparations;

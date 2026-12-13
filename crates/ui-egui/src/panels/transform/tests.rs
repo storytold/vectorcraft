@@ -10,7 +10,7 @@ fn panel(app: VectorcraftApp) -> Panel {
 
 /// The Control bar's X, Y, W and H.
 fn bar(app: &mut VectorcraftApp, ui: &mut Ui) {
-    object_bar_fields(app, ui);
+    object_bar_fields(app, ui, panel_groups());
 }
 
 /// A length in points as a length field reads it: its number and the unit painted after it.

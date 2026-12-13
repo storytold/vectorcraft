@@ -552,8 +552,8 @@ pub(crate) fn amounts(cmy: &[u8], k: &[u8]) -> Vec<u8> {
         .collect()
 }
 
-/// Ink amounts `inks` shown through `lut` (opaque).
-fn inks_pixmap(inks: &Inks, lut: &InkLut) -> Option<Pixmap> {
+/// Straight ink amounts shown through `lut`, premultiplied by optional source alpha.
+fn inks_pixmap(inks: &Inks, alpha: Option<&[u8]>, lut: &InkLut) -> Option<Pixmap> {
     let (w, h) = (u16::try_from(inks.width).ok()?, u16::try_from(inks.height).ok()?);
     // Runs of one colour convert once.
     let mut last: Option<([u8; 4], PremulRgba8)> = None;
@@ -570,6 +570,12 @@ fn inks_pixmap(inks: &Inks, lut: &InkLut) -> Option<Pixmap> {
                 last = Some((*p, v));
                 v
             }
+        })
+        .enumerate()
+        .map(|(i, p)| {
+            let a = alpha.map_or(255, |v| v[i]);
+            let premul = |v: u8| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
+            PremulRgba8 { r: premul(p.r), g: premul(p.g), b: premul(p.b), a }
         })
         .collect();
     Some(Pixmap::from_parts(data, w, h))
@@ -731,7 +737,10 @@ fn shown_lut(key: &ImageKey) -> Arc<InkLut> {
 
 /// The pixels of CMYK image `blob`: its inks shown through `lut`. `None` for other images.
 pub(crate) fn cmyk_pixmap(blob: &ImageBlob, lut: &InkLut) -> Option<Pixmap> {
-    inks_pixmap(&blob.cmyk()?, lut)
+    match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).ok()? {
+        Some((inks, alpha)) => inks_pixmap(&inks, Some(&alpha), lut),
+        None => inks_pixmap(&blob.cmyk()?, None, lut),
+    }
 }
 
 /// Whether image pixels `key` are a CMYK image's inks as shown (not adjusted or greyscale), so
@@ -741,13 +750,44 @@ pub(crate) fn shows_own_inks(key: &ImageKey) -> bool {
 }
 
 /// The ink amounts behind image pixels `key` when they are CMYK image `blob`'s inks as shown (not
-/// adjusted or greyscale): its own inks, halved as its pixels are to `key`'s mip
-/// ([`images::half_inks`]). `None` for other pixels.
+/// adjusted or greyscale): its straight inks, halved as its pixels are to `key`'s mip.
+/// Alpha weights the reduction; opaque images use [`images::half_inks`]. `None` for other pixels.
 pub(crate) fn key_inks(key: &ImageKey, blob: Option<&ImageBlob>) -> Option<Inks> {
     if !shows_own_inks(key) {
         return None;
     }
-    (0..key.mip).try_fold(blob?.cmyk()?, |inks, _| images::half_inks(&inks))
+    let blob = blob?;
+    match vectorcraft_doc::cmyk::extra_samples_tiff_inks(&blob.bytes).ok()? {
+        Some((mut inks, mut alpha)) => {
+            for _ in 0..key.mip {
+                (inks, alpha) = half_alpha_inks(&inks, &alpha)?;
+            }
+            Some(inks)
+        }
+        None => (0..key.mip).try_fold(blob.cmyk()?, |inks, _| images::half_inks(&inks)),
+    }
+}
+
+/// Reduce straight inks with the same repeated edge pixels as image mips. Invisible inks
+/// carry no weight; alpha is averaged separately, as it is for premultiplied display pixels.
+fn half_alpha_inks(inks: &Inks, alpha: &[u8]) -> Option<(Inks, Vec<u8>)> {
+    let (w, h) = (inks.width as usize, inks.height as usize);
+    let (ow, oh) = (w.div_ceil(2), h.div_ceil(2));
+    let mut data = Vec::with_capacity(ow * oh * 4);
+    let mut opacity = Vec::with_capacity(ow * oh);
+    for y in 0..oh {
+        for x in 0..ow {
+            let indices =
+                [(2 * x, 2 * y), (2 * x + 1, 2 * y), (2 * x, 2 * y + 1), (2 * x + 1, 2 * y + 1)].map(|(x, y)| y.min(h - 1) * w + x.min(w - 1));
+            let weight: u32 = indices.iter().map(|&i| u32::from(alpha[i])).sum();
+            for c in 0..4 {
+                let sum: u32 = indices.iter().map(|&i| u32::from(inks.data[4 * i + c]) * u32::from(alpha[i])).sum();
+                data.push((sum + weight / 2).checked_div(weight).unwrap_or(0) as u8);
+            }
+            opacity.push(((weight + 2) / 4) as u8);
+        }
+    }
+    Some((Inks::new(ow as u32, oh as u32, data)?, opacity))
 }
 
 /// The separation tables of placed images ([`Ink::Cmy`], [`Ink::K`]) and their generation.
@@ -861,9 +901,10 @@ pub(crate) fn ink_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, blob: Option
     let planes = [Ink::Cmy, Ink::K].map(|plane| {
         let mut out = Pixmap::new(pm.width(), pm.height());
         if let Some(inks) = &inks {
-            for (o, p) in out.data_mut().iter_mut().zip(inks.data.as_chunks::<4>().0) {
-                let [r, g, b] = plane.plane(p.map(|v| v as f32 / 255.0)).map(q);
-                *o = PremulRgba8 { r, g, b, a: 255 };
+            for ((o, p), source) in out.data_mut().iter_mut().zip(inks.data.as_chunks::<4>().0).zip(pm.data()) {
+                let a = source.a;
+                let [r, g, b] = plane.plane(p.map(|v| v as f32 / 255.0)).map(|v| (v.clamp(0.0, 1.0) * f32::from(a)).round() as u8);
+                *o = PremulRgba8 { r, g, b, a };
             }
             return Arc::new(out);
         }
@@ -902,6 +943,67 @@ mod tests {
         let image = Image { width: 16, height: 16, data: &data, photometric: Photometric::Separated, samples: 4, bits: 8, alpha: false };
         let bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc })?;
         Ok(ImageBlob::new("image/tiff", bytes))
+    }
+
+    /// Synthetic CMYK TIFFs exercise both alpha associations and the native ink planes.
+    #[test]
+    fn cmyk_canvas_preserves_alpha_in_display_planes_and_mips() {
+        use crate::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+        for associated in [false, true] {
+            let data = [255, 0, 0, 0, 9, 0, 0, 0, 0, 128, 9, 128, 0, 0, 0, 255, 9, 255];
+            let image = Image { width: 3, height: 1, data: &data, photometric: Photometric::Separated, samples: 6, bits: 8, alpha: true };
+            let mut bytes = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None }).unwrap();
+            // An unused extra sample followed by named alpha, matching native retained inks.
+            let ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+            let count = u16::from_le_bytes(bytes[ifd..ifd + 2].try_into().unwrap()) as usize;
+            let at = (0..count).map(|i| ifd + 2 + i * 12).find(|&i| u16::from_le_bytes(bytes[i..i + 2].try_into().unwrap()) == 338).unwrap();
+            bytes[at + 4..at + 8].copy_from_slice(&2u32.to_le_bytes());
+            bytes[at + 8..at + 10].copy_from_slice(&0u16.to_le_bytes());
+            bytes[at + 10..at + 12].copy_from_slice(&(if associated { 1u16 } else { 2 }).to_le_bytes());
+            let blob = ImageBlob::new("image/tiff", bytes);
+            let (key, pm) = crate::blobs::blob_pixmap_with(&blob, false, false).unwrap();
+            assert_eq!(pm.data().iter().map(|p| p.a).collect::<Vec<_>>(), [0, 128, 255]);
+            let raw = key_inks(&key, Some(&blob)).unwrap();
+            assert_eq!(raw.data[7], if associated { 255 } else { 128 });
+            for plane in [Ink::Cmy, Ink::K, Ink::K.darkened(0.2)] {
+                let (_, pixels) = ink_image(&key, &pm, plane, Some(&blob), false);
+                assert_eq!(pixels.data().iter().map(|p| p.a).collect::<Vec<_>>(), [0, 128, 255]);
+                assert_eq!(pixels.data().len(), 3);
+                assert!(pixels.data().iter().all(|p| p.r <= p.a && p.g <= p.a && p.b <= p.a));
+            }
+            let proof = cms::ProofSetup { target: cms::ProofTarget::WorkingCmyk, preserve_numbers: true, ..Default::default() };
+            let lut = crate::proof::plate_lut(&RenderOptions { proof: Some(proof), ..Default::default() }, &Document::new(3.0, 1.0)).unwrap();
+            let (_, proofed) = crate::proof::plate_image(&lut, &key, &pm, Some(&blob), false);
+            assert_eq!(proofed.data().iter().map(|p| p.a).collect::<Vec<_>>(), [0, 128, 255]);
+            assert_eq!(proofed.data().len(), 3);
+            assert!(proofed.data().iter().all(|p| p.r <= p.a && p.g <= p.a && p.b <= p.a));
+            let mip = ImageKey { mip: 1, ..key.clone() };
+            let small = Arc::new(images::half(&pm));
+            let raw = key_inks(&mip, Some(&blob)).unwrap();
+            assert_eq!(&raw.data[..4], &[0, 0, 0, if associated { 255 } else { 128 }], "clear cyan cannot tint the black mip");
+            let (_, plate) = ink_image(&mip, &small, Ink::K, Some(&blob), false);
+            assert_eq!(plate.data().iter().map(|p| p.a).collect::<Vec<_>>(), small.data().iter().map(|p| p.a).collect::<Vec<_>>());
+            let (_, warm) = ink_image(&key, &pm, Ink::K, Some(&blob), true);
+            assert_eq!(warm.data()[0].a, 0, "cached plates keep transparency");
+            let broken = ImageBlob::new("image/tiff", blob.bytes[..blob.bytes.len() - 8].to_vec());
+            assert!(vectorcraft_doc::cmyk::extra_samples_tiff_inks(&broken.bytes).is_err());
+            assert!(cmyk_pixmap(&broken, &InkLut::build(&cms::active())).is_none(), "unreadable alpha is refused");
+            assert!(key_inks(&key, Some(&broken)).is_none());
+        }
+        let clear = Inks::new(3, 1, [255, 0, 0, 0].repeat(3)).unwrap();
+        let (clear, alpha) = half_alpha_inks(&clear, &[0; 3]).unwrap();
+        assert_eq!(clear.data.len(), 8);
+        assert!(clear.data.iter().all(|v| *v == 0));
+        assert_eq!(alpha, [0; 2]);
+        let (clear, alpha) = half_alpha_inks(&clear, &alpha).unwrap();
+        assert_eq!((clear.width, clear.height), (1, 1));
+        assert_eq!(alpha, [0]);
+        let opaque = tagged_image(None).unwrap();
+        let lut = InkLut::build(&cms::active());
+        let opaque_pixels = cmyk_pixmap(&opaque, &lut).unwrap();
+        assert_eq!(opaque_pixels.data().len(), 16 * 16);
+        assert!(opaque_pixels.data().iter().all(|p| p.a == 255));
+        assert!(cmyk_pixmap(&ImageBlob::new("image/tiff", b"broken".to_vec()), &lut).is_none());
     }
 
     #[test]
