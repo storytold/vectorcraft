@@ -81,8 +81,18 @@ pub const ALIGN_COMMANDS: [(&str, &str); 5] = [
 /// `justify` (an [`ALIGN_COMMANDS`] alignment, #1111).
 pub(crate) fn align(app: &mut VectorcraftApp, justify: &str) -> Result<Value, String> {
     text_style(app).ok_or("select some type first")?;
-    para_cmd(app, "text.setStyle", json!({ "justify": justify }));
+    set_justify(app, justify);
     Ok(Value::Null)
+}
+
+/// Run `text.setStyle {justify}` on the paragraphs the panel acts on, with `keepPosition` while
+/// Preferences › Type › Keep Point Type in Place When Changing Alignment is on.
+fn set_justify(app: &mut VectorcraftApp, justify: &str) {
+    let mut p = json!({ "justify": justify });
+    if app.session.prefs.keep_point_type_in_place {
+        p["keepPosition"] = json!(true);
+    }
+    para_cmd(app, "text.setStyle", p);
 }
 
 /// `type.lineComposer` (Cmd+Alt+Shift+C): the Single-line Composer for the paragraphs the panel
@@ -1122,7 +1132,10 @@ fn toggle_korean_line_break_anywhere(app: &mut VectorcraftApp) {
 /// options, Auto direction, Bottom-to-Bottom Leading, the Line-end Punctuation Half Width Mojikumi
 /// Set, Regular burasagari, the Hard kinsoku set, Push Out Only, the Every-line Composer, Bunri-Kinshi,
 /// Kurikaeshi Moji Shori, Roman Hanging Punctuation and Korean Line Break Anywhere off, no kashidas and no tab stops, as one undo
-/// step named Reset Panel (inside an undo group that is already open, as part of its step).
+/// step named Reset Panel (inside an undo group that is already open, as part of its step). With
+/// Keep Point Type in Place When Changing Alignment on, the change to Auto alignment moves no point
+/// type; the other formatting that goes, such as the direction, indents, a list marker or tab
+/// stops, moves the text as it does with the preference off.
 fn reset_panel(app: &mut VectorcraftApp) {
     let h = HyphenationOptions::default();
     let j = vectorcraft_doc::JustificationOptions::default();
@@ -1132,7 +1145,6 @@ fn reset_panel(app: &mut VectorcraftApp) {
     if !open {
         app.session.begin_named_undo_group(Some("Reset Panel".into()));
     }
-    para_cmd(app, "text.setStyle", json!({"justify": "auto"}));
     format(
         app,
         json!({
@@ -1147,6 +1159,8 @@ fn reset_panel(app: &mut VectorcraftApp) {
         }),
     );
     para_cmd(app, "text.tabs.clear", json!({}));
+    // Last: Auto alignment follows the direction and the lines as the reset leaves them.
+    set_justify(app, "auto");
     // Closes the active document's undo group only, so an undo group open in another document
     // stays open.
     if !open && let Some(st) = app.session.active_mut() {

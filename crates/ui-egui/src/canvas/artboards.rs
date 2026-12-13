@@ -1,4 +1,5 @@
 use craft::behavior::{CanvasView, EditEvent};
+use craft::keymap::Mods;
 use craft::ui::canvas::{ArtboardEdge, PageBorder, PageFrame, Pasteboard, PasteboardColor, PasteboardOutput};
 use craft::ui::contract::{Rename, Show as _};
 use craft::ui::primitives::Checker;
@@ -98,7 +99,7 @@ pub(super) fn pasteboard_color(app: &VectorcraftApp, st: &vectorcraft_engine::Do
 /// renames it. Returns the document point for the pasteboard menu. `Begin` and `Cancel` change nothing.
 pub(super) fn apply(app: &mut VectorcraftApp, out: &PasteboardOutput) -> Option<Point> {
     if let Some((i, mods)) = out.name_clicked {
-        select_named_artboard(app, i, mods.shift);
+        select_named_artboard(app, i, mods);
     }
     if let Some(EditEvent::Commit { after: Rename { key, name, .. }, .. }) = &out.rename {
         commit_artboard_name(app, *key, name);
@@ -203,19 +204,21 @@ pub(super) fn fades_outside_artboards(app: &VectorcraftApp) -> bool {
         && (prefs.artboard_update_while_dragging || !app.session.tool_transforming())
 }
 
-pub(super) fn select_named_artboard(app: &mut VectorcraftApp, index: usize, shift: bool) {
-    let n = app.session.active().map(|st| st.doc.artboards.len()).unwrap_or(0);
-    if index >= n {
-        return;
-    }
-    if let Some(v) = app.view_mut() {
-        v.artboard = index;
-    }
-    if app.session.tool_id() == "artboard" {
-        if shift {
-            crate::panels::artboards::toggle(app, index, n);
-        } else {
-            app.session.set_tool_option("active", &json!(index));
+pub(super) fn select_named_artboard(app: &mut VectorcraftApp, index: usize, mods: Mods) {
+    let Some(boards) = app.session.active().map(|st| &st.doc.artboards) else { return };
+    let Some(board) = boards.get(index) else { return };
+    let enter_tool = !board.locked && mods.is_none() && app.session.tool_id() != "artboard";
+    if mods.shift && app.session.tool_id() == "artboard" {
+        let n = boards.len();
+        if let Some(view) = app.view_mut() {
+            view.artboard = index;
+        }
+        crate::panels::artboards::toggle(app, index, n);
+    } else {
+        // Entry starts the tool on the view's active artboard.
+        crate::panels::artboards::select(app, index);
+        if enter_tool {
+            app.select_tool("artboard");
         }
     }
 }
