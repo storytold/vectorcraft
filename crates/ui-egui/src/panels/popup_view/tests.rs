@@ -60,6 +60,7 @@ fn open_popup_menu(bar: &mut Panel, bar_menu: Rect) {
 #[test]
 fn hide_options_of_a_panel_leaves_its_pop_up_whole() {
     type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    type Case = (fn() -> VectorcraftApp, &'static str, Value, &'static str, &'static str, Draw);
     let type_app = || {
         let mut app = app_with_rect();
         app.run("text.create", json!({"x": 20, "y": 100, "text": "Type"})).unwrap();
@@ -70,15 +71,15 @@ fn hide_options_of_a_panel_leaves_its_pop_up_whole() {
         app.run("paint.setFill", json!({"gradient": {"kind": "linear"}})).unwrap();
         app
     };
-    let cases: [(&dyn Fn() -> VectorcraftApp, &str, Value, &str, &str, Draw); 8] = [
-        (&app_with_rect, "ui.transform.hideOptions", Value::Null, "Transform", "Scale Corners", panels::transform::show),
-        (&app_with_rect, "ui.stroke.options", Value::Null, "Stroke:", "Dashed line", panels::stroke::show),
-        (&app_with_rect, "ui.transparency.options", Value::Null, "Opacity:", "Isolate Blending", panels::transparency::show),
-        (&app_with_rect, "ui.transparency.thumbnails", Value::Null, "Opacity:", "Opacity Mask", panels::transparency::show),
-        (&type_app, "ui.character.show", json!({"option": "options"}), "Character:", "Baseline shift", panels::character::show),
-        (&type_app, "ui.paragraph.show", Value::Null, "Paragraph:", "Hyphenate", panels::paragraph::show),
-        (&gradient_app, "ui.gradient.toggleOptions", Value::Null, "Fill", "Edit Gradient", panels::gradient::show),
-        (&gradient_app, "ui.gradient.togglePresets", Value::Null, "Fill", "Presets:", panels::gradient::show),
+    let cases: [Case; 8] = [
+        (app_with_rect, "ui.transform.hideOptions", Value::Null, "Transform", "Scale Corners", panels::transform::show),
+        (app_with_rect, "ui.stroke.options", Value::Null, "Stroke:", "Dashed line", panels::stroke::show),
+        (app_with_rect, "ui.transparency.options", Value::Null, "Opacity:", "Isolate Blending", panels::transparency::show),
+        (app_with_rect, "ui.transparency.thumbnails", Value::Null, "Opacity:", "Opacity Mask", panels::transparency::show),
+        (type_app, "ui.character.show", json!({"option": "options"}), "Character:", "Baseline shift", panels::character::show),
+        (type_app, "ui.paragraph.show", Value::Null, "Paragraph:", "Hyphenate", panels::paragraph::show),
+        (gradient_app, "ui.gradient.toggleOptions", Value::Null, "Fill", "Edit Gradient", panels::gradient::show),
+        (gradient_app, "ui.gradient.togglePresets", Value::Null, "Fill", "Presets:", panels::gradient::show),
     ];
     for (app, hide, params, opener, option, draw) in cases {
         assert!(shows_option(&Panel::new(app(), draw), option), "{hide}: the panel shows {option} to start with");
