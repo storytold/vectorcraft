@@ -115,6 +115,18 @@ pub(super) fn for_in(t: &Sig, h0: Option<Sig>, h1: Option<Sig>) -> bool {
     t.word("in") && h0.is_some_and(|s| s.kind == T::Ident) && (word(h1, "var") || is(h1, ","))
 }
 
+/// `t` ends a declaration of the name `h0` without a value: `var local;`, `var a, local, b`, or
+/// `var local` before a line break that ends the statement or a `}`, where `var` is the keyword, not
+/// a property or attribute name after `h2` (`o.var` or `@var`). `in_var` is whether `h0` is at
+/// the bracket depth of the `var` statement being read, before `t` is read. Such a declaration of a
+/// variable that exists leaves its value as it is (ECMA-262 3rd edition, section 10.1.3); the `in`
+/// of `for (var local in o)` gives it another value.
+pub(super) fn ends_bare_declaration(t: &Sig, h0: Option<Sig>, h1: Option<Sig>, h2: Option<Sig>, in_var: bool) -> bool {
+    h0.is_some_and(|s| s.kind == T::Ident)
+        && ((word(h1, "var") && !member_mark(h2) && !is(h2, "@")) || (is(h1, ",") && in_var))
+        && (t.is(";") || t.is(",") || t.is("}") || (t.nl && !goes_on_with(t)))
+}
+
 /// A token after which the value before it is complete: `;`, `,`, `:` (a conditional expression's
 /// colon, ECMA-262 3rd edition, section 11.12), `)`, `]` or `}`, or a token on a new line that
 /// doesn't go on with the expression.
