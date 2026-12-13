@@ -150,10 +150,11 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         }
         done.map(|_| ())
     };
+    // A failed preview leaves no previewed command on the interaction, but the interaction is still
+    // the dialog's: `LivePreview::cancel` ends it, unless another edit previews in it now.
     let cancel: Box<dyn FnOnce(&mut VectorcraftApp)> = Box::new(|app| {
         if let Some(open) = app.effect_dialogs.halftone.take()
             && open.in_source(app)
-            && owns_preview(app)
         {
             open.preview.cancel(app);
         }
@@ -203,11 +204,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     app.effect_dialogs.halftone = Some(open);
 }
 
-/// Whether the open Object → Vector Halftone dialog is showing its temporary dot group.
+/// Whether the open Object → Vector Halftone dialog is showing its temporary dot group: a halftone preview that the
+/// dialog ran, not one another edit put in its interaction.
 pub(crate) fn previewing(app: &VectorcraftApp) -> bool {
     let Some(open) = app.effect_dialogs.halftone.as_ref() else { return false };
     open.in_source(app)
         && owns_preview(app)
+        && open.preview.owns(app)
         && app.dialogs().is_some_and(|host| host.with(|h| h.get_by_id::<HostedParamDialog>(open.id).is_some_and(HostedParamDialog::is_previewing)))
 }
 
@@ -408,6 +411,66 @@ mod tests {
                 assert_eq!(sent.get(key), if shown { values.get(key) } else { None }, "{style:?}, {key}");
             }
         }
+    }
+
+    /// A panel over a drawing of one unstroked ellipse filled with `fill`.
+    fn ellipse_filled(fill: &str) -> Panel {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("shape.ellipse", json!({"x": 50, "y": 50, "width": 120, "height": 100})).unwrap();
+        app.run("paint.setFill", json!({"color": fill})).unwrap();
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        Panel::new(app, crate::tests::picks::dialogs)
+    }
+
+    /// Cancel leaves an edit that a command previews in the dialog's interaction as it is, after a
+    /// preview that showed (black art) and after one that failed (white art). A halftone with other
+    /// values from outside the dialog is not the dialog's preview either.
+    #[test]
+    fn vector_halftone_cancel_leaves_an_edit_that_replaced_its_preview() {
+        let fill_green = ("paint.setFill", json!({"color": "#00a000"}));
+        let coarse = (CMD, json!({"frequency": 7}));
+        for (fill, shows, (cmd, params)) in [("#000000", true, fill_green.clone()), ("#ffffff", false, fill_green), ("#000000", true, coarse)] {
+            let case = format!("{fill} art, then {cmd}");
+            let mut panel = ellipse_filled(fill);
+            let undo = undo_steps(&panel);
+            open_dialog(&mut panel);
+            assert!(panel.app().session.in_interaction(), "{case}: the dialog's preview began an interaction");
+            assert_eq!(previewing(&panel.app()), shows, "{case}");
+            panel.app().session.preview(cmd, &params).unwrap();
+            assert!(!previewing(&panel.app()), "{case}: the other edit's art is not the dialog's preview");
+            let edited = doc(&panel);
+
+            panel.click("Cancel");
+            panel.frame();
+            assert!(panel.app().effect_dialogs.halftone.is_none(), "{case}: Cancel closes the dialog");
+            assert!(panel.app().session.in_interaction(), "{case}: Cancel ended the other edit");
+            assert_eq!(doc(&panel), edited, "{case}: Cancel rolled the other edit back");
+            panel.app().session.commit_interaction().unwrap();
+            assert_eq!(undo_steps(&panel), undo + 1, "{case}: the other edit is one undo step");
+        }
+    }
+
+    /// Cancel after a failed preview ends the dialog's interaction, so a later edit is an undo step
+    /// of its own instead of joining the canceled dialog's interaction.
+    #[test]
+    fn vector_halftone_cancel_after_a_failed_preview_ends_its_interaction() {
+        let mut panel = ellipse_filled("#ffffff");
+        let (before, undo) = (doc(&panel), undo_steps(&panel));
+        open_dialog(&mut panel);
+        assert!(panel.app().session.in_interaction(), "the dialog's preview began an interaction");
+        assert!(!previewing(&panel.app()), "the preview of art too light for any dots fails");
+        assert!(panel.app().ui.status.contains("too light for any dots"), "the preview failed for the light art: {}", panel.app().ui.status);
+
+        panel.click("Cancel");
+        panel.frame();
+        assert!(panel.app().effect_dialogs.halftone.is_none(), "Cancel closes the dialog");
+        assert!(!panel.app().session.in_interaction(), "Cancel ends the dialog's interaction");
+        assert_eq!(doc(&panel), before, "Cancel leaves the drawing unchanged");
+
+        panel.app().run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+        assert!(!panel.app().session.in_interaction(), "the later edit does not run inside an interaction");
+        assert_eq!(undo_steps(&panel), undo + 1, "the later edit is one undo step of its own");
     }
 
     /// Screening shows in both dialogs, Minimum Dot only with Hybrid, and OK sends both to the

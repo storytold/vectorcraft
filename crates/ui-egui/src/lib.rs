@@ -48,6 +48,7 @@ mod fields;
 mod file_asks;
 pub mod find_font;
 pub mod font_menu;
+mod font_studio;
 mod frame_rate;
 mod free_transform;
 pub mod graphics;

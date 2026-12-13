@@ -9,6 +9,9 @@ use craft_geom::Point;
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeExtras {
+    /// Temporary sampling exclusion: retain this source for shared 3D bounds, but omit its
+    /// generated wireframe edges. Documents do not save this flag.
+    pub exclude_effect_paint: bool,
     /// Source inks of an expanded mesh piece that lost its swatch link. Export diagnostics
     /// retain these through geometry changes; documents do not save them.
     pub mesh_ink_sources: crate::PaintSources,
@@ -133,6 +136,7 @@ pub struct NodeExtras {
 
 /// No extras: what [`Node::extras`] gives for a node without any.
 pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
+    exclude_effect_paint: false,
     mesh_ink_sources: None,
     mask: None,
     trace: None,
