@@ -103,6 +103,13 @@
 //! * `verbatim-path`: the text of a path straight from `canonicalize`, in test code and in that
 //!   file code, or a test function that returns such a path: on Windows it starts with `\\?\`.
 //!   The path rules leave out code that a `cfg` keeps off Windows.
+//! * `stamp-race`: in test code, a function that sets `held_from_thread` to anything but `false`
+//!   (the next save compares its file on a thread), or a function of the file it calls, that
+//!   writes, renames, copies or creates a file in a statement of its own and sets no file time
+//!   (`set_modified`, `set_times`). The save starts the comparison only when the file's stamp
+//!   changed, and Windows can give a file rewritten soon after a save the same times and length.
+//!   Writes inside closure bodies are excluded. Changed-lines mode also checks the assignment
+//!   and the calls that lead to the rewrite.
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -121,8 +128,9 @@
 //! base is `--base <rev>` or `TEST_LINT_BASE`; in GitHub Actions the first parent of `HEAD` (a pull request's
 //! merge commit is checked out, and a shallow checkout fetches that parent); elsewhere the merge
 //! base of `HEAD` and `upstream/main` or `origin/main`. Uncommitted and untracked files count as
-//! changed. Hits on unchanged lines are counted but do not fail it. `--all` lists every hit in the
-//! workspace by crate and rule, and the hits do not make it fail.
+//! changed. Hits on unchanged lines are counted but do not fail it, unless a changed line among
+//! the hit's gates leads to it. `--all` lists every hit in the workspace by crate and rule, and
+//! the hits do not make it fail.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -198,10 +206,11 @@ pub enum Rule {
     PathText,
     PathFormat,
     VerbatimPath,
+    StampRace,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 20] = [
+    pub const ALL: [Rule; 21] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -222,6 +231,7 @@ impl Rule {
         Rule::PathText,
         Rule::PathFormat,
         Rule::VerbatimPath,
+        Rule::StampRace,
     ];
 
     pub fn id(self) -> &'static str {
@@ -246,6 +256,7 @@ impl Rule {
             Rule::PathText => "path-text",
             Rule::PathFormat => "path-format",
             Rule::VerbatimPath => "verbatim-path",
+            Rule::StampRace => "stamp-race",
         }
     }
 
@@ -275,6 +286,9 @@ impl Rule {
             Rule::VerbatimPath => {
                 "take the Windows `\\\\?\\` prefix off with `vectorcraft_engine::cmd::findfiles::plain` (or get the path from `real_path` there)"
             }
+            Rule::StampRace => {
+                "give the rewritten file a later modification time (`set_modified` or `set_times`) and assert that its stamp changed: Windows can give a quick rewrite the same times"
+            }
         }
     }
 
@@ -302,9 +316,9 @@ pub struct Hit {
     /// only near `line`.
     pub first: usize,
     pub last: usize,
-    /// Lines outside `first..=last` that also count as changes to the hit: the enclosing `cfg`
-    /// attributes of a `never-run` test, and the loop or spawn statement around a `sleep`. An
-    /// allow comment there does not exempt it.
+    /// Lines outside `first..=last` that also count as changes to the hit. These include the
+    /// enclosing `cfg` attributes for `never-run`, the loop or spawn statement for `sleep`,
+    /// and the assignment and call sites for `stamp-race`. Allow comments apply at the hit itself.
     pub gates: Vec<usize>,
     /// A `never-run` hit on a test that builds on macOS or Windows, which CI does not test on: it is
     /// listed without failing the check.
@@ -2592,6 +2606,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(sleep_hits(&file));
     hits.extend(wall_clock_hits(&file));
     hits.extend(reads_source_hits(&file));
+    hits.extend(stamp_race_hits(&file));
     hits.extend(os_paths::hits(&file, ctx.module_cfgs.get(path).map_or(&[], Vec::as_slice)));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
@@ -7938,6 +7953,130 @@ struct Imports {
     spawn: bool,
     /// `thread` names `std::thread`.
     thread: bool,
+}
+
+/// `stamp-race`: a function of the test code that says the next save compares its file on a thread
+/// (it assigns `held_from_thread` anything but `false`), or a function of the file it calls, that
+/// writes, renames, copies or creates a file in a statement of its own (`std::fs::write(…)`,
+/// `let f = File::create(…)`) and sets no file time (`set_modified`, `set_times`). The comparison
+/// requires a changed stamp. On Windows a file rewritten shortly after it was saved can keep
+/// the same times and length, which prevents the comparison from starting. The rule excludes
+/// writes inside closure bodies. Each hit includes the assignment and intervening call sites
+/// as changed-line gates.
+fn stamp_race_hits(file: &File) -> Vec<Hit> {
+    let m = &file.m;
+    let fns: Vec<(&[u8], usize, usize)> = words(m, b"fn", 0, m.len())
+        .into_iter()
+        .filter(|&at| in_regions(&file.regions, at))
+        .filter_map(|at| item_at(m, at).filter(|&(_, is_macro, ..)| !is_macro).map(|(name, _, open, close)| (name, open, close)))
+        .collect();
+    let mut gates: Vec<BTreeSet<usize>> =
+        fns.iter().map(|&(_, open, close)| compare_thread_claims(m, open, close).map(|at| file.lines.of(at)).collect()).collect();
+    let mut pending: BTreeSet<usize> = (0..fns.len()).filter(|&i| !gates[i].is_empty()).collect();
+    let mut calls = vec![None; fns.len()];
+    while let Some(i) = pending.pop_first() {
+        let (_, open, close) = fns[i];
+        let called = calls[i].get_or_insert_with(|| {
+            fns.iter()
+                .enumerate()
+                .filter_map(|(j, &(name, ..))| {
+                    let lines: BTreeSet<_> = local_fn_calls(m, name, open, close).map(|at| file.lines.of(at)).collect();
+                    (!lines.is_empty()).then_some((j, lines))
+                })
+                .collect::<Vec<_>>()
+        });
+        let inherited = gates[i].clone();
+        for (j, lines) in called {
+            let target = &mut gates[*j];
+            let before = target.len();
+            target.extend(inherited.iter().chain(lines.iter()).copied());
+            if target.len() != before {
+                pending.insert(*j);
+            }
+        }
+    }
+    let sets_time =
+        |open: usize, close: usize| [b"set_modified".as_slice(), b"set_times".as_slice()].iter().any(|w| !words(m, w, open, close).is_empty());
+    let mut rewrites = BTreeMap::<usize, BTreeSet<usize>>::new();
+    for ((_, open, close), gates) in fns.into_iter().zip(gates) {
+        if !gates.is_empty() && !sets_time(open, close) {
+            for at in file_rewrites(m, open, close) {
+                rewrites.entry(at).or_default().extend(gates.iter().copied());
+            }
+        }
+    }
+    rewrites
+        .into_iter()
+        .map(|(at, gates)| {
+            let note = "rewrites a file whose change a comparison thread is expected to see, without setting its time".to_owned();
+            let mut hit = file.hit(at, Rule::StampRace, file.test_at(at), note);
+            hit.gates.extend(gates);
+            hit
+        })
+        .collect()
+}
+
+/// Where `m[open..close]` assigns `held_from_thread` a value other than `false`.
+fn compare_thread_claims(m: &[u8], open: usize, close: usize) -> impl Iterator<Item = usize> + '_ {
+    words(m, b"held_from_thread", open, close).into_iter().filter(move |&at| {
+        let eq = skip_ws(m, at + "held_from_thread".len());
+        let value = skip_ws(m, eq + 1);
+        is_assignment(m, eq) && !(m[value..].starts_with(b"false") && !m.get(value + 5).copied().is_some_and(is_ident))
+    })
+}
+
+/// Where `m[open..close]` calls the function `name` by its bare name.
+fn local_fn_calls<'a>(m: &'a [u8], name: &[u8], open: usize, close: usize) -> impl Iterator<Item = usize> + 'a {
+    let len = name.len();
+    words(m, name, open, close).into_iter().filter(move |&at| {
+        let before = m[..at].trim_ascii_end();
+        m.get(skip_ws(m, at + len)) == Some(&b'(')
+            && !before.ends_with(b".")
+            && !before.ends_with(b"::")
+            && !(before.ends_with(b"fn") && !before.get(before.len().wrapping_sub(3)).copied().is_some_and(is_ident))
+    })
+}
+
+/// The calls in `m[open..close]` that write, rename, copy or create a file at the start of a
+/// statement: `fs::write`, `fs::rename`, `fs::copy` or `File::create`, with or without `std::`,
+/// alone or as the value of a `let`. Calls inside closure bodies are excluded.
+fn file_rewrites(m: &[u8], open: usize, close: usize) -> Vec<usize> {
+    let closures: Vec<_> = (open..close)
+        .filter(|&pipe| m[pipe] == b'|')
+        .filter_map(|pipe| {
+            let head = m[open..pipe].trim_ascii_end();
+            let head = strip_closure_keywords(std::str::from_utf8(head).ok()?).0.as_bytes();
+            if !matches!(head.last(), Some(b'(' | b'[' | b'{' | b',' | b';' | b':' | b'='))
+                && !head.ends_with(b"=>")
+                && !NOT_PATH.iter().any(|word| head.strip_suffix(*word).is_some_and(|prefix| !prefix.last().copied().is_some_and(is_ident)))
+            {
+                return None;
+            }
+            let params = closure_params_end(m, pipe, close)?;
+            let body = closure_body_start(m, params, close);
+            let end = if m.get(body) == Some(&b'{') { matching(m, body)? } else { closure_body_end(m, pipe, close)? };
+            Some(body..=end)
+        })
+        .collect();
+    let calls: [(&[u8], &str); 4] = [(b"write", "fs::"), (b"rename", "fs::"), (b"copy", "fs::"), (b"create", "File::")];
+    calls
+        .into_iter()
+        .flat_map(|(word, path)| words(m, word, open, close).into_iter().map(move |at| (at, word.len(), path)))
+        .filter(|&(at, len, path)| {
+            if m.get(skip_ws(m, at + len)) != Some(&b'(') || closures.iter().any(|body| body.contains(&at)) {
+                return false;
+            }
+            let start = m[open..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(open, |i| open + i + 1);
+            let lead = norm(&m[start..at]);
+            let lead = match lead.strip_prefix("let") {
+                Some(rest) => rest.split_once('=').map_or("", |(_, value)| value),
+                None => lead.as_str(),
+            };
+            let lead = lead.strip_prefix("std::").unwrap_or(lead);
+            lead == path || (path == "File::" && lead == "fs::File::")
+        })
+        .map(|(at, ..)| at)
+        .collect()
 }
 
 fn sleep_hits(file: &File) -> Vec<Hit> {
@@ -18207,6 +18346,47 @@ mod tests {
         assert_eq!((hit.first, hit.last), (3, 5));
         assert!(touches(hit, Some(&[5].into_iter().collect())), "a change to the second operand");
         assert!(!touches(hit, Some(&[6].into_iter().collect())), "a change to the message");
+    }
+
+    /// The save tests' `put_back` before it set a time, and a test that waits for the comparison
+    /// thread its rewrite should start.
+    const PUT_BACK_UNSET: &str = "fn put_back(path: &str, bytes: &[u8]) {\n    let next = format!(\"{path}.sync\");\n    std::fs::write(&next, bytes).unwrap();\n    std::fs::rename(&next, path).unwrap();\n}\n#[test]\nfn t() {\n    put_back(\"a\", b\"x\");\n    app.saves.held_from_thread = on_thread;\n    assert!(save(&mut app));\n}\n";
+
+    #[test]
+    fn stamp_race_reports_a_rewrite_a_compare_thread_must_see_without_a_time() {
+        assert_eq!(only("stamp-race", PUT_BACK_UNSET), [(3, "stamp-race"), (4, "stamp-race")]);
+        let timed = PUT_BACK_UNSET.replace(
+            "    std::fs::rename",
+            "    std::fs::File::options().write(true).open(&next).unwrap().set_modified(later).unwrap();\n    std::fs::rename",
+        );
+        assert_eq!(only("stamp-race", &timed), [], "the rewrite gets a later time");
+        let false_claim = PUT_BACK_UNSET.replace("held_from_thread = on_thread", "held_from_thread = false");
+        assert_eq!(only("stamp-race", &false_claim), [], "no comparison thread is expected");
+        let unused = PUT_BACK_UNSET.replace("    put_back(\"a\", b\"x\");\n", "");
+        assert_eq!(only("stamp-race", &unused), [], "the test that expects the thread does not rewrite a file");
+        let created = "#[test]\nfn t() {\n    let f = File::create(&p).unwrap();\n    let _ = fs::copy(&p, &q);\n    app.saves.held_from_thread = true;\n    assert!(save(&mut app));\n}\n";
+        assert_eq!(only("stamp-race", created), [(3, "stamp-race"), (4, "stamp-race")]);
+        let writer = "fn app() -> App {\n    App::new(Services { write: Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b))) })\n}\n#[test]\nfn t() {\n    let mut app = app();\n    app.saves.held_from_thread = true;\n    assert!(save(&mut app));\n}\n";
+        assert_eq!(only("stamp-race", writer), [], "the app's file writer is the code under test");
+        let block_writer = writer.replace("std::fs::write(p, b)", "{ if enabled { std::fs::write(p, b)?; } std::fs::write(p, b) }");
+        assert_eq!(only("stamp-race", &block_writer), [], "writes anywhere in the callback block are excluded");
+        let method = "#[test]\nfn t() {\n    let w = writer.write(&b);\n    app.saves.held_from_thread = true;\n    assert!(w.is_ok() && save(&mut app));\n}\n";
+        assert_eq!(only("stamp-race", method), [], "a method named write is not a file rewrite");
+    }
+
+    #[test]
+    fn stamp_race_counts_changes_to_the_assignment_and_calls_that_reach_a_rewrite() {
+        let source = PUT_BACK_UNSET.replace("    put_back(\"a\", b\"x\");", "    restore();\n    unrelated();");
+        let source = format!("{source}fn restore() {{\n    put_back(\"a\", b\"x\");\n}}\nfn unrelated() {{}}\n");
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &source, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3, 4]);
+        for hit in hits {
+            assert_eq!(hit.gates, [8, 10, 14]);
+            for line in [8, 10, 14] {
+                assert!(touches(&hit, Some(&[line].into_iter().collect())));
+            }
+            assert!(!touches(&hit, Some(&[9].into_iter().collect())), "an unrelated call is outside the gates");
+        }
     }
 
     #[test]
