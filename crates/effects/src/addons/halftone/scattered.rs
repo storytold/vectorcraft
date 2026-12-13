@@ -75,6 +75,14 @@ fn next_to(n: usize, (w, h): (usize, usize)) -> impl Iterator<Item = usize> {
     (j.saturating_sub(1)..(j + 2).min(h)).flat_map(move |j| (i.saturating_sub(1)..(i + 2).min(w)).map(move |i| j * w + i))
 }
 
+/// Whether square `i`, `j` (by its top left node) of a field `w` × `h` nodes may hold an outline
+/// of color `c`: not when its corners are ink and the nodes around them are all `c`.
+fn may_hold_outline(colors: &[Option<[u8; 3]>], field: &[f32], (w, h): (usize, usize), (i, j): (usize, usize), c: [u8; 3]) -> bool {
+    let corners = [j * w + i, j * w + i + 1, (j + 1) * w + i, (j + 1) * w + i + 1];
+    let mut near = (j.saturating_sub(1)..(j + 3).min(h)).flat_map(|j| (i.saturating_sub(1)..(i + 3).min(w)).map(move |i| j * w + i));
+    !(corners.iter().all(|&n| field[n] > 0.0) && near.all(|n| colors[n] == Some(c)))
+}
+
 /// The ink of one screen.
 pub(super) struct Ink {
     /// Each piece of ink with its holes and, with the colors asked for, its color as
@@ -1023,7 +1031,9 @@ impl InkMap<'_> {
                 for c in near.filter_map(|n| colors[n]) {
                     if !seen.contains(&c) {
                         seen.push(c);
-                        squares.entry(c).or_default().push((i, j));
+                        if may_hold_outline(&colors, field, (w, h), (i, j), c) {
+                            squares.entry(c).or_default().push((i, j));
+                        }
                     }
                 }
             }
@@ -1450,6 +1460,21 @@ mod tests {
         let ink = &h.layers(&s, ART, Some(&outline)).0[0].0;
         let edge = band(ink);
         assert!((edge - 0.6).abs() < 0.07, "{edge} on the edge at the default spread");
+    }
+
+    /// Inside one color's ink a square holds no outline of that color; on a seam with another
+    /// color or on the ink's edge it may.
+    #[test]
+    fn color_outline_squares_skip_interiors_and_keep_seams_and_ink_edges() {
+        let c = [204, 0, 0];
+        let mut colors = [Some(c); 16];
+        let mut field = [1.0; 16];
+        assert!(!may_hold_outline(&colors, &field, (4, 4), (1, 1), c));
+        colors[0] = Some([0, 34, 255]);
+        assert!(may_hold_outline(&colors, &field, (4, 4), (1, 1), c));
+        colors[0] = Some(c);
+        field[5] = 0.0;
+        assert!(may_hold_outline(&colors, &field, (4, 4), (1, 1), c));
     }
 
     /// With the art's colors, joined dots over two colors are cut between the dots: both colors
