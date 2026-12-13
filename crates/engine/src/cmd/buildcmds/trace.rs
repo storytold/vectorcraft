@@ -2490,7 +2490,7 @@ mod cmyk_tests {
             assert_eq!(blob.sample_cmyk_object(1.0, 0.0, (3, 1), 1).unwrap(), inks.data[4..8], "sampling uses the same straight inks");
             let shown = ShownInks::new(&crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc));
             let full = shown_raster(&inks, Some(&alpha), &shown, true, MAX_MATCH_INKS, tr::MAX_PIXELS, &|_, _| true).unwrap();
-            assert_eq!(full.raster.rgba.chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>(), alpha);
+            assert_eq!(full.raster.rgba.as_chunks::<4>().0.iter().map(|p| p[3]).collect::<Vec<_>>(), alpha);
             let fitted = shown_raster(&inks, Some(&alpha), &shown, true, MAX_MATCH_INKS, 1, &|_, _| true).unwrap();
             assert_eq!(fitted.raster, tr::Raster::fitted(&full.raster, 1), "reduction weights colors by alpha");
             assert_eq!(fitted.counts, full.counts);

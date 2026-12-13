@@ -1574,7 +1574,7 @@ mod tests {
         let (straight, straight_alpha) = extra_samples_tiff_inks(&extra_tiff::<Cmyka16>(2, &premultiplied)).unwrap().unwrap();
         assert!(associated.data[0] > straight.data[0] && associated.data[7] > straight.data[7], "inks are divided by alpha before rounding");
         assert_eq!(alpha, straight_alpha, "association changes inks, not opacity");
-        assert_eq!(alpha, read(1, &premultiplied).chunks_exact(4).map(|p| p[3]).collect::<Vec<_>>());
+        assert_eq!(alpha, read(1, &premultiplied).as_chunks::<4>().0.iter().map(|p| p[3]).collect::<Vec<_>>());
     }
 
     /// 16-bit gray with alpha converts at 16 bits as well.
