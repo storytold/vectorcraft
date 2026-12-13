@@ -1597,11 +1597,18 @@ that art in its own way; and with `"below"`, art drawn after the topmost selecte
 dynamic symbol instance, also the objects drawn after it in the instance's art) that draws on that square. A clipping
 path's stroke draws after the clipped artwork, so that artwork can be the background when measuring the stroke;
 when measuring the clipping path's fill, the clipped artwork draws over it. `against` in the
-answer is the background as a working RGB `#rrggbb`, the form `against` takes; the sampled background is rounded to 8
-bits, so giving it back answers the same ratio, except when `opacity` is omitted and a group or layer around the
-object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
+answer is the background as a working RGB `#rrggbb`, the form `against` takes. In an RGB document, the sampled
+background is rounded to 8 bits before measurement, so giving it back answers the same ratio, except when `opacity`
+is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
 measured row is translucent or blends over rows below it: there `"below"` reads the art below each such level without
 the paper, and a given background includes the paper and stands for that art.
+In a CMYK document the color, the background and the art below each level composite as inks, as the canvas draws
+the document: each blend mode and opacity applies to the C, M and Y inks and to K. Sampled pixels retain their
+inks through each level and convert to display colors before averaging. The returned hex rounds that average
+in working RGB; the ratio uses the display average before that rounding. Giving back the hex can answer another
+ratio, since it loses the individual pixels and is separated into inks again.
+A zero-opacity object, group, or layer in a CMYK document leaves a 1:1 ratio even when an inner blend
+would otherwise fail the uniformity check. A zero-opacity appearance row still includes surviving lower paint.
 Headless MCP answers it too. The answer also has `for` (the category `for` names: `normalText`, the default,
 `largeText` or `graphics`) and `fix: {aa, aaa}` (no `aaa` for graphics): for each level of that category, the closest
 color that meets it when drawn the same way, in the model of the measured color, as the Color Wheel stores a pick. The
