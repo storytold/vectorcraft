@@ -1849,6 +1849,33 @@ fn an_idle_frame_tessellates_no_anchor_marks() {
     assert_eq!(frames(&mut app, 5), 0, "nothing selected, nothing to tessellate");
 }
 
+#[test]
+fn reselecting_unchanged_art_reuses_its_anchor_mesh_after_deselecting() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("directSelection");
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp| {
+        let before = MESHES_BUILT.with(std::cell::Cell::get);
+        for _ in 0..3 {
+            canvas_frame(app, &ctx, vec![]);
+        }
+        MESHES_BUILT.with(std::cell::Cell::get) - before
+    };
+
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    assert_eq!(frames(&mut app), 1, "selecting the curve builds its mesh");
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(frames(&mut app), 0, "clearing draws no new mesh");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    assert_eq!(frames(&mut app), 0, "reselecting unchanged art keeps the anchor mesh");
+
+    app.run("select.none", json!({})).unwrap();
+    app.run("object.move", json!({"ids": [curve.0], "dx": 12, "dy": 0})).unwrap();
+    assert_eq!(frames(&mut app), 0, "editing an unselected curve draws no marks");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    assert_eq!(frames(&mut app), 1, "the new curve geometry needs new marks");
+}
+
 /// What a press-drag and Tab presses did: the curve's bounds, its selected anchors, and the focused accessibility node
 /// after each Tab.
 type Reached = (craft_geom::Rect, Vec<(usize, usize)>, Vec<Option<String>>);
