@@ -1068,6 +1068,9 @@ pub struct UiState {
     /// `preserveGrays`; null: never used): its dialog opens with them (#2960).
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub recolor_preserve: Value,
+    /// The Object › Vector Halftone options last applied successfully (null: never used).
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub(crate) vector_halftone_options: Value,
     /// The spacing used the last time Rearrange All Artboards was confirmed.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub rearrange_artboards_spacing: Value,
@@ -1691,6 +1694,7 @@ impl Default for UiState {
             hpgl_options: Value::Null,
             cut: Value::Null,
             recolor_preserve: Value::Null,
+            vector_halftone_options: Value::Null,
             rearrange_artboards_spacing: Value::Null,
             dxf_import: Value::Null,
             psd_import: Value::Null,

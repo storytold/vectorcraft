@@ -1,0 +1,1 @@
+Object › Vector Halftone opens with the options last applied successfully (#11930). The desktop keeps them in the existing preferences file, and the Web app keeps them for the current session. Preview, Cancel, and a refused OK leave the remembered options alone. A profile without saved options opens with the existing defaults.

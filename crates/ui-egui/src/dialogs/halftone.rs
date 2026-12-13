@@ -37,6 +37,32 @@ pub fn fields() -> Value {
     json!({"style": "custom", "shape": "circle", "frequency": 20, "angle": 45, "mode": "mono", "color": "#000000", "invert": false, "clip": true, "screening": "am", "minDot": MIN_DOT_DEFAULT, "keepOriginal": false})
 }
 
+/// Opens with the defaults underneath the saved values that still fit the dialog's rows.
+fn opening_fields(saved: &Value) -> DialogFields {
+    let rows = screen_params(false, &DialogFields::new());
+    let defaults = fields();
+    let mut initial = fields_of(&rows, defaults.as_object().unwrap_or(&Default::default()));
+    if let Some(saved) = saved.as_object() {
+        let mut saved = saved.clone();
+        canonical_choices(&mut saved);
+        let saved = fields_of(&rows, &saved);
+        for row in &rows {
+            if let Some(value) = saved.get(&row.key).filter(|value| row.kind.fits(value)) {
+                initial.set(row.key.as_str(), value.clone());
+            }
+        }
+    }
+    initial
+}
+
+/// Keeps only the dialog's options, including ones temporarily hidden by a choice such as CMYK.
+fn remembered_options(fields: &DialogFields) -> Value {
+    let rows = screen_params(false, &DialogFields::new());
+    let mut options = json_of(&rows, fields);
+    options.retain(|key, _| rows.iter().any(|row| row.key == *key));
+    Value::Object(options)
+}
+
 /// The Style picker's choices, their ids and labels: Custom, then the effect's named styles
 /// ([`vectorcraft_effects::addons::halftone::STYLES`]) in their order.
 fn styles() -> Vec<(&'static str, &'static str)> {
@@ -120,9 +146,7 @@ pub(crate) fn screen_params(live: bool, fields: &DialogFields) -> Vec<Param> {
 pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let document = app.session.active().map(|doc| (doc.uid, doc.reverts)).ok_or("no document")?;
-    let defaults = fields();
-    let rows = screen_params(false, &DialogFields::new());
-    let initial = fields_of(&rows, defaults.as_object().unwrap_or(&Default::default()));
+    let initial = opening_fields(&app.ui.vector_halftone_options);
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::command(&ctx, CMD, initial, move |fields| {
         let rows = screen_params(false, fields);
@@ -147,6 +171,8 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         let done = std::mem::take(&mut open.preview).commit(app, CMD, params);
         if done.is_err() {
             app.effect_dialogs.halftone = Some(open);
+        } else {
+            app.ui.vector_halftone_options = remembered_options(&result.fields);
         }
         done.map(|_| ())
     };
@@ -241,9 +267,7 @@ mod tests {
     /// directory holds the saved file.
     fn open_on_a_saved_drawing(tag: &str) -> (Panel, vectorcraft_testkit::TempDir) {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
-        app.run("shape.ellipse", json!({"x": 50, "y": 50, "width": 120, "height": 100})).unwrap();
-        app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
+        new_drawing(&mut app, 50);
         let dir = vectorcraft_testkit::TempDir::new(tag);
         app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|e| e.to_string())));
         app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|e| e.to_string())));
@@ -251,6 +275,12 @@ mod tests {
         let mut panel = Panel::new(app, crate::tests::picks::dialogs);
         open_dialog(&mut panel);
         (panel, dir)
+    }
+
+    fn new_drawing(app: &mut VectorcraftApp, x: u32) {
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("shape.ellipse", json!({"x": x, "y": 50, "width": 120, "height": 100})).unwrap();
+        app.run("paint.setFill", json!({"color": "#000000"})).unwrap();
     }
 
     fn open_dialog(panel: &mut Panel) {
@@ -271,6 +301,14 @@ mod tests {
         host.with(|h| h.set_json_field(&ctx, id, field, value)).unwrap();
         panel.frame();
         panel.frame();
+    }
+
+    fn options_in_dialog(panel: &Panel) -> Value {
+        let id = id(panel);
+        panel.app().dialogs().unwrap().with(|host| {
+            let fields = host.get_by_id::<HostedParamDialog>(id).unwrap().fields();
+            Value::Object(command_params(fields))
+        })
     }
 
     /// Reverts the drawing to its saved copy and selects the restored ellipse again; returns the
@@ -300,6 +338,119 @@ mod tests {
             "OK is refused for the revert, the held state is {held:?}"
         );
         assert!(panel.app().any_dialog_open(), "the dialog stays open with the refusal");
+    }
+
+    #[test]
+    fn vector_halftone_remembers_applied_options_across_undo_documents_and_restart() {
+        use craft::settings::Settings;
+        use craft::settings::document::{deserialize_sections, merge_into, new_document};
+
+        let (mut panel, _dir) = open_on_a_saved_drawing("halftone-last-used");
+        set(&mut panel, "preview", json!(false));
+        let (original, undo) = (doc(&panel), undo_steps(&panel));
+        let original_uid = panel.app().session.doc().unwrap().uid;
+        let choices = [
+            ("shape", json!("diamond")),
+            ("frequency", json!(29)),
+            ("angle", json!(23)),
+            ("screening", json!("hybrid")),
+            ("minDot", json!(15)),
+            ("color", json!("#123456")),
+            ("keepOriginal", json!(true)),
+            ("preview", json!(true)),
+        ]
+        .map(|(key, value)| (key.to_owned(), value));
+        let dialog = id(&panel);
+        let host = panel.app().dialogs().unwrap();
+        host.with(|host| host.set_json_fields(panel.ctx(), dialog, &choices)).unwrap();
+        panel.frame();
+        panel.frame();
+        let confirmed = options_in_dialog(&panel);
+        assert_ne!(doc(&panel), original, "the chosen options preview on this drawing");
+        panel.click("OK");
+        panel.frame();
+        assert_eq!(undo_steps(&panel), undo + 1, "OK keeps the preview as one undo step");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(doc(&panel), original, "Undo restores the original drawing");
+
+        open_dialog(&mut panel);
+        assert_eq!(options_in_dialog(&panel), confirmed, "Undo does not undo the remembered options");
+        panel.click("Cancel");
+        panel.frame();
+
+        new_drawing(&mut panel.app(), 83);
+        let other_original = doc(&panel);
+        assert_ne!(panel.app().session.doc().unwrap().uid, original_uid);
+        open_dialog(&mut panel);
+        assert_eq!(options_in_dialog(&panel), confirmed, "the options also open on another drawing");
+        assert_ne!(doc(&panel), other_original, "the preview uses the other drawing's selection");
+        panel.click("Cancel");
+        panel.frame();
+        assert_eq!(doc(&panel), other_original, "Cancel rolls back only that drawing's preview");
+        assert_eq!(panel.app().session.documents().iter().find(|doc| doc.uid == original_uid).unwrap().doc, original);
+
+        let snapshot = crate::from_app(&panel.app());
+        let mut stored = new_document(crate::AppSettings::SCHEMA_VERSION);
+        merge_into(&mut stored, &snapshot).unwrap();
+        let read = stored.to_string().parse().unwrap();
+        let (restored, errors) = deserialize_sections::<crate::AppSettings>(&read);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(restored.ui.vector_halftone_options, confirmed, "the profile holds the command options only");
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.ui = restored.ui;
+        new_drawing(&mut app, 91);
+        let mut restarted = Panel::new(app, crate::tests::picks::dialogs);
+        open_dialog(&mut restarted);
+        assert_eq!(options_in_dialog(&restarted), confirmed, "the restored desktop profile opens with the same options");
+    }
+
+    #[test]
+    fn vector_halftone_cancel_and_refused_ok_keep_the_last_applied_options() {
+        let (mut panel, _dir) = open_on_a_saved_drawing("halftone-options-refused");
+        set(&mut panel, "frequency", json!(27));
+        let confirmed = options_in_dialog(&panel);
+        panel.click("OK");
+        panel.frame();
+        panel.app().run("edit.undo", json!({})).unwrap();
+
+        open_dialog(&mut panel);
+        let prior_preview = doc(&panel);
+        set(&mut panel, "frequency", json!(37));
+        assert_ne!(doc(&panel), prior_preview, "the canceled draft did preview its new options");
+        panel.click("Cancel");
+        panel.frame();
+        open_dialog(&mut panel);
+        assert_eq!(options_in_dialog(&panel), confirmed);
+
+        set(&mut panel, "preview", json!(false));
+        set(&mut panel, "frequency", json!(47));
+        panel.app().run("select.none", json!({})).unwrap();
+        let (before, undo) = (doc(&panel), undo_steps(&panel));
+        panel.click("OK");
+        panel.frame();
+        let held = panel.app().dialogs().unwrap().with(|host| host.held_state(id(&panel)));
+        assert!(matches!(held, Some(craft::ui::dialog::HeldOk::Refused(_))), "{held:?}");
+        assert_eq!(doc(&panel), before, "the refused command changes no art");
+        assert_eq!(undo_steps(&panel), undo, "the refused command adds no undo step");
+        panel.click("Cancel");
+        panel.frame();
+        panel.app().run("select.all", json!({})).unwrap();
+        open_dialog(&mut panel);
+        assert_eq!(options_in_dialog(&panel), confirmed, "refused OK did not replace the saved options");
+    }
+
+    #[test]
+    fn vector_halftone_overlays_only_valid_options_on_profile_defaults() {
+        let old_profile: crate::AppSettings = serde_json::from_value(json!({"ui": {}})).unwrap();
+        let mut expected = command_params(&opening_fields(&old_profile.ui.vector_halftone_options));
+        let rows = screen_params(false, &DialogFields::new());
+        let defaults = fields_of(&rows, fields().as_object().unwrap());
+        assert_eq!(expected, command_params(&defaults), "a profile without halftone settings uses the original defaults");
+        let partial =
+            json!({"screening": "HYBRID", "minDot": 15, "frequency": 500, "shape": "obsolete", "clip": null, "preview": false, "ids": [17]});
+        expected.insert("screening".into(), json!("hybrid"));
+        expected.insert("minDot".into(), json!(15));
+        assert_eq!(command_params(&opening_fields(&partial)), expected, "unknown and invalid entries cannot change the drawing options");
     }
 
     /// After File > Revert the draft does not preview on the restored drawing, OK is refused and
