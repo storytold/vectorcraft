@@ -158,6 +158,8 @@ impl VectorcraftApp {
                 rotate_view_tool: None,
                 selection_box: None,
                 selection_bounds: None,
+                selection_descriptions: Default::default(),
+                selection_document_uid: None,
                 selection_marks: None,
                 content_bounds: Vec::new(),
                 variable_rows: None,
@@ -613,6 +615,7 @@ impl VectorcraftApp {
         let now = self.now();
         self.perf.fps = self.frame_rate.frame(now, self.perf.frame_ms / 1000.0);
         self.sync_views();
+        self.canvas.selection_descriptions.retain(|uid, _| self.view_uids.contains(uid));
         // With no document open too, so closing the last one stops the host reading the wheel. A
         // held press, whose previews change the document each frame, keeps what it was told.
         if self.canvas.grab.is_none() {
