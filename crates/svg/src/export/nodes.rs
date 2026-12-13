@@ -6,6 +6,11 @@ use super::{
     Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke, xml_escape,
 };
 
+#[cfg(test)]
+thread_local! {
+    static ART_PATH_FORMATS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A symbol's `<symbol>` def and the instance transforms that can `<use>` it.
 pub(super) struct SymbolDef {
     /// The def's id, once written.
@@ -198,7 +203,20 @@ impl Writer<'_> {
     /// space, for strokes that aren't plain (it may be empty when all are). `basic` is the shape
     /// as an SVG basic shape element ([`Writer::basic_shape`]) to paint instead of `<path>`.
     pub(super) fn shape(&mut self, n: &Node, d: &str, basic: Option<(&str, String)>, paths: &[&PathData], rule: FillRule, bounds: Option<Rect>) {
-        let (tag, geom) = basic.unwrap_or_else(|| ("path", format!(" d=\"{d}\"")));
+        self.shape_with_path_data(n, |_| d, basic, paths, rule, bounds);
+    }
+
+    /// Basic SVG elements need full path data only when a mask, clip, or raster fill uses it.
+    fn shape_with_path_data<'p>(
+        &mut self,
+        n: &Node,
+        path_data: impl Fn(&Self) -> &'p str,
+        basic: Option<(&str, String)>,
+        paths: &[&PathData],
+        rule: FillRule,
+        bounds: Option<Rect>,
+    ) {
+        let (tag, geom) = basic.unwrap_or_else(|| ("path", format!(" d=\"{}\"", path_data(self))));
         let id = self.id_attr(n);
         let items: Vec<&AppearanceItem> = n
             .appearance
@@ -262,7 +280,8 @@ impl Writer<'_> {
                     if let (Some(g), Some(b)) = (pixel_gradient(&f.paint, true), bounds) {
                         p.extend((f.opacity < 1.0).then(|| ("opacity", fmt_num(f.opacity as f64, 3))));
                         p.extend(blend);
-                        self.raster_paint(g, b, b, &[d.to_string()], rule, &p, "", true);
+                        let d = path_data(self).to_string();
+                        self.raster_paint(g, b, b, &[d], rule, &p, "", true);
                     } else {
                         self.fill_props(f, rule, bounds, &mut p);
                         p.extend(blend);
@@ -288,6 +307,7 @@ impl Writer<'_> {
                     self.line("</g>");
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Written(w))) => {
+                    let d = w.side.map_or("", |_| path_data(self));
                     let side = self.side_attr(w.side, d, rule, w.reach(s, bounds.unwrap_or_default()));
                     let blend = (s.blend != BlendMode::Normal).then(|| ("mix-blend-mode", blend_css(s.blend).to_string()));
                     let opacity = (s.opacity < 1.0).then(|| ("opacity", fmt_num(s.opacity as f64, 3)));
@@ -980,11 +1000,18 @@ impl Writer<'_> {
                 if path.is_empty() {
                     return;
                 }
-                let d = self.path_d(path, self.xf);
+                let xf = self.xf;
+                let format_path = |writer: &Self| {
+                    #[cfg(test)]
+                    ART_PATH_FORMATS.with(|count| count.set(count.get() + 1));
+                    writer.path_d(path, xf)
+                };
+                let data = std::cell::OnceCell::new();
+                let path_data = |writer: &Self| data.get_or_init(|| format_path(writer)).as_str();
                 let dashed =
                     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.is_dashed())));
-                let basic = self.basic_shape(path, self.xf, dashed);
-                self.shape(n, &d, basic, &[path], *rule, export_shape_bounds(n));
+                let basic = self.basic_shape(path, xf, dashed);
+                self.shape_with_path_data(n, path_data, basic, &[path], *rule, export_shape_bounds(n));
             }
             NodeKind::Compound { children, rule } => {
                 let paths: Vec<&PathData> = children.iter().filter(|c| c.visible).filter_map(|c| c.path_data()).filter(|p| !p.is_empty()).collect();
@@ -1017,7 +1044,7 @@ impl Writer<'_> {
                     props.push(("image-rendering", "pixelated".into()));
                 }
                 let a = self.attrs(&props);
-                if let Some(shared) = self.shared_images.get(&(im.key.clone(), im.width, im.height)) {
+                if let Some(shared) = self.shared_images.get(&self.shared_image_key(im)) {
                     let shared = shared.clone();
                     self.line(&format!("<use{id} transform=\"{m}\"{a} xlink:href=\"#{shared}\"/>"));
                     return;
@@ -1215,5 +1242,50 @@ fn paints_opaque(n: &Node) -> bool {
         NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } => children.iter().all(|c| paints_opaque(c)),
         NodeKind::Mesh(m) => m.points.iter().all(|p| p.opacity >= 1.0),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod path_format_tests {
+    use super::*;
+    use craft_geom::shapes;
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::Appearance;
+
+    fn export_paths(paths: [(PathData, Appearance); 2]) -> Result<(String, usize), String> {
+        let mut doc = Document::new(200., 200.);
+        let layer = Some(doc.layers[0].id);
+        for (path, appearance) in paths {
+            let node = Node::path(doc.alloc_id(), path, appearance);
+            doc.insert(layer, usize::MAX, node).map_err(|error| error.to_string())?;
+        }
+        ART_PATH_FORMATS.with(|count| count.set(0));
+        let svg = crate::export(&doc, &crate::ExportOptions::default());
+        Ok((svg, ART_PATH_FORMATS.with(std::cell::Cell::get)))
+    }
+
+    #[test]
+    fn basic_shape_elements_do_not_format_unused_path_data() -> Result<(), String> {
+        let fill = Appearance::default_art();
+        let (svg, formats) = export_paths([
+            (shapes::rectangle(Rect::new(10., 10., 80., 50.)), fill.clone()),
+            (shapes::ellipse(Rect::new(100., 10., 180., 60.)), fill),
+        ])?;
+        assert!(svg.contains("<rect ") && svg.contains("<ellipse ") && !svg.contains("<path "));
+        assert_eq!(formats, 0, "Neither primitive uses path data");
+        Ok(())
+    }
+
+    #[test]
+    fn generic_paths_and_masks_still_format_their_path_data() -> Result<(), String> {
+        let mut curve = shapes::ellipse(Rect::new(10., 10., 80., 50.));
+        curve.subpaths[0].anchors[0].h_out.y += 5.;
+        let mut outline = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.);
+        outline.stroke_mut().ok_or("Missing stroke")?.align = StrokeAlign::Outside;
+        let (svg, formats) = export_paths([(curve, Appearance::default_art()), (shapes::rectangle(Rect::new(100., 10., 180., 60.)), outline)])?;
+        assert!(svg.contains("<path ") && svg.contains("<mask "));
+        assert!(svg.contains("M100 10 L180 10 L180 60 L100 60 Z"), "The mask needs the rectangle's full path");
+        assert_eq!(formats, 2);
+        Ok(())
     }
 }
