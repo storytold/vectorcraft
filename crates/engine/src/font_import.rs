@@ -6,6 +6,13 @@ use skrifa::{
     FontRef, GlyphId, MetadataProvider,
     instance::{LocationRef, Size},
     outline::{DrawSettings, OutlinePen},
+    raw::{
+        TableProvider,
+        tables::{
+            glyf::{CompositeGlyphFlags, Glyph},
+            loca::LocaGlyph,
+        },
+    },
 };
 use std::collections::BTreeMap;
 use vectorcraft_doc::{Appearance, Document, Node};
@@ -65,6 +72,7 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
     let face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
     let font = FontRef::new(bytes).map_err(|_| "Choose a readable TTF or OTF file.")?;
     let outlines = font.outline_glyphs();
+    let glyf_tables = font.loca(None).ok().zip(font.glyf().ok());
     let family: String = face
         .names()
         .into_iter()
@@ -87,9 +95,10 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
             return Err(format!("Enter distinct characters with visible outlines.\nU+{:04X}", u32::from(ch)));
         }
         let id = face.glyph_index(ch).ok_or_else(|| format!("The font does not map this character.\n{ch}"))?;
+        let glyph_id = GlyphId::new(u32::from(id.0));
         let mut outline = Outline::default();
-        outlines
-            .get(GlyphId::new(u32::from(id.0)))
+        let adjusted = outlines
+            .get(glyph_id)
             .ok_or_else(|| format!("The font has no outline for this character.\n{ch}"))?
             .draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut outline)
             .map_err(|_| format!("The font outline could not be read.\n{ch}"))?;
@@ -110,9 +119,20 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
         upper = upper.max(bounds.y1);
         lower = lower.min(bounds.y0);
         let table = face.tables().hmtx.ok_or("The font has no horizontal metrics.")?;
-        let advance = table.advance(id).ok_or("The font has no horizontal advance.")?;
-        let bearing = table.side_bearing(id).ok_or("The font has no horizontal side bearing.")?;
-        metrics.insert(ch, (advance, f64::from(bearing)));
+        let raw_advance = table.advance(id).ok_or("The font has no horizontal advance.")?;
+        let raw_bearing = table.side_bearing(id).ok_or("The font has no horizontal side bearing.")?;
+        let inherits_metrics = glyf_tables
+            .as_ref()
+            .and_then(|(loca, glyf)| loca.get(glyph_id, glyf))
+            .is_some_and(|entry| {
+                matches!(entry, LocaGlyph::Glyph(Glyph::Composite(composite)) if composite.components().any(|component| component.flags.contains(CompositeGlyphFlags::USE_MY_METRICS)))
+            });
+        let (advance, bearing) = if inherits_metrics {
+            (adjusted.advance_width.map_or_else(|| f64::from(raw_advance), f64::from), path.control_box().x0)
+        } else {
+            (f64::from(raw_advance), f64::from(raw_bearing))
+        };
+        metrics.insert(ch, (advance, bearing));
         glyphs.push((ch, path, bounds));
     }
     let scale = 1000. / f64::from(face.units_per_em());
@@ -135,10 +155,10 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
     let mut features = Features::default();
     for (index, (ch, mut path, bounds)) in glyphs.into_iter().enumerate() {
         let (advance, left) = metrics[&ch];
-        let advance = (f64::from(advance) * scale).round();
+        let advance = (advance * scale).round();
         let left = (left * scale).round();
         let width = (bounds.width() * scale + 40.).max(80.);
-        if advance > 16000. || !(-16000. ..=16000.).contains(&left) || width > 16000. {
+        if !(0. ..=16000.).contains(&advance) || !(-16000. ..=16000.).contains(&left) || width > 16000. {
             return Err(format!("The imported glyph exceeds the editor's coordinate limit.\n{ch}"));
         }
         let mut normalized = Affine::new([scale, 0., 0., scale, 20. - bounds.x0 * scale, 0.]) * &path;
@@ -226,6 +246,45 @@ pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Re
 mod tests {
     use super::*;
     use crate::font_export::{Letters, collect, export};
+
+    #[test]
+    fn imports_inherited_true_type_composite_advance_and_point_bearing() -> Result<(), String> {
+        let mut curved = BezPath::new();
+        curved.move_to((0., 0.));
+        curved.line_to((200., 0.));
+        curved.line_to((200., 400.));
+        curved.line_to((0., 400.));
+        curved.quad_to((-100., 200.), (0., 0.));
+        curved.close_path();
+        let mut block = Rect::new(20., 0., 200., 400.).to_path(0.1);
+        block.extend(Rect::new(220., 0., 330., 400.).to_path(0.1));
+        let accent = Rect::new(-140., 410., -40., 500.).to_path(0.1);
+        let source = Letters::from([('A', (curved, 520)), ('B', (block, 610)), ('C', (accent, 0))]);
+        let mut bytes = export(&source, "Import Proof", "", "ttf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        let a = face.glyph_index('A').ok_or("Missing A")?.0;
+        let b = face.glyph_index('B').ok_or("Missing B")?;
+        let c = face.glyph_index('C').ok_or("Missing C")?.0;
+        let glyf = face.raw_face().table_records.into_iter().find(|table| table.tag == ttf_parser::Tag::from_bytes(b"glyf")).ok_or("Missing glyf")?;
+        let font = FontRef::new(&bytes).map_err(|e| e.to_string())?;
+        let loca = font.loca(None).map_err(|e| e.to_string())?;
+        let start = glyf.offset as usize + loca.get_raw(usize::from(b.0)).ok_or("Missing B outline")? as usize;
+        for (offset, bearing) in [(0_i16, -140_i16), (60, -100)] {
+            let composite = [-1_i16, bearing, 0, 200, 500, 0x0223, a as i16, 0, 0, 0x0003, c as i16, offset, 0];
+            for (pair, word) in bytes[start..start + composite.len() * 2].chunks_exact_mut(2).zip(composite) {
+                pair.copy_from_slice(&word.to_be_bytes());
+            }
+            let doc = import(&bytes, "B")?;
+            let features: Features = serde_json::from_value(doc.unknown[KEY]["features"].clone()).map_err(|e| e.to_string())?;
+            let mut letters = collect(&doc, "", 800)?;
+            features.apply(&mut letters)?;
+            let exported = export(&letters, "Imported Proof", "", "ttf")?;
+            let face = ttf_parser::Face::parse(&exported, 0).map_err(|e| e.to_string())?;
+            let b = face.glyph_index('B').ok_or("Missing B")?;
+            assert_eq!((face.glyph_hor_advance(b), face.glyph_hor_side_bearing(b)), (Some(520), Some(bearing)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn ttf_and_otf_outlines_become_editable_with_their_metrics() -> Result<(), String> {

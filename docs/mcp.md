@@ -153,7 +153,9 @@ Open **Import font outlines** in **Create Font**. Enter 1 to 256 distinct
 characters with outlines, then choose a standalone TTF or OTF file. The
 editor creates a new drawing with a separate artboard for each character
 and saves the original advances and left bearings scaled to the drawing's
-font units. Use **Glyph metrics** to edit these values or set custom
+font units. For a TrueType composite with inherited metrics, the drawing
+saves the inherited advance and the positioned outline's left bearing.
+Use **Glyph metrics** to edit these values or set custom
 metrics for a drawn glyph. Import reads the
 default outlines and metrics of one face. Layout rules, variable axes and
 color layers require separate authoring.
