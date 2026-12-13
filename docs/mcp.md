@@ -10240,9 +10240,10 @@ pen pressed less than fully anywhere; otherwise they keep the size.
 it from the paths (selected, or all), as an Alt-drag with the Eraser does ([Eraser tool
 reference](https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=133)).
 Closed shapes and filled open paths lose the rectangle's area, and other open paths are cut where they cross its
-edges. A cut open path with a painted stroke stays open along the straight edge that closes its fill, so that edge
-stays unstroked. A member of a compound path with a painted stroke, a path in a group or layer with a painted stroke,
-and a stroked path with a subpath that encloses no area are cut where they cross the edges. The tip's size, angle,
+edges. A cut open path with a painted stroke stays open along the longest straight run of an implicit closing edge,
+unless an explicit segment overlaps that edge. Other closing runs take the stroke. A member of a compound path with a
+painted stroke, a path in a group or layer with a painted stroke, and a stroked path with any subpath enclosing no area
+or with a canceling combined fill are cut where they cross the edges. The tip's size, angle,
 roundness and variations do not apply. A width or height of 0 or less, a value that is not a finite number, or
 `points` and `rect` together is refused, and when nothing is erased no undo step is added. In the desktop app an
 Alt-drag with the Eraser draws the marquee from the press point to the pointer, Alt+Shift keeps it square on its

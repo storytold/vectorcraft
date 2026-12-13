@@ -484,15 +484,17 @@ fn erase_as_area(doc: &Document, id: NodeId, pd: &PathData, rule: FillRule) -> b
         return has_fill(compound) && !has_painted_stroke(compound);
     }
     // A stroked open path is cut as an outline when one of its subpaths encloses no area (a
-    // straight line, say): the area route would leave that subpath's stroke uncut.
+    // straight line, say), or when the combined fill cancels: area subtraction cannot cut those strokes.
     let encloses = |sp: &SubPath| po::area(&eraser_fill_operand(PathData::single(sp.clone())), rule) > 1e-6;
-    doc.node(id).is_some_and(|node| has_fill(node) && (!has_painted_stroke(node) || pd.subpaths.iter().all(encloses)))
+    doc.node(id).is_some_and(|node| {
+        has_fill(node) && (!has_painted_stroke(node) || (pd.subpaths.iter().all(encloses) && po::area(&eraser_fill_operand(pd.clone()), rule) > 1e-6))
+    })
 }
 
 /// The pieces of target `id` (geometry `pd`, fill rule `rule`) outside the Eraser's `region`,
 /// or `None` when nothing is erased. An area target loses `region`'s area. If the target has a
-/// painted stroke, a piece stays open along an implicit closing edge unless an explicit segment
-/// overlaps that edge by more than the chord tolerance.
+/// painted stroke, a piece stays open along the longest straight run of an implicit closing edge
+/// unless an explicit segment overlaps that edge by more than the chord tolerance.
 /// Other targets are cut by `outline`.
 fn erase_target(
     doc: &Document,
@@ -505,13 +507,18 @@ fn erase_target(
     if !erase_as_area(doc, id, pd, rule) {
         return outline(pd);
     }
-    let chords = if doc.node(id).is_some_and(has_painted_stroke) { closing_chords(pd) } else { vec![] };
     let region = &scoped_cutter(doc, id, region);
+    erase_filled_area(pd, rule, region, || if doc.node(id).is_some_and(has_painted_stroke) { closing_chords(pd) } else { vec![] })
+}
+
+/// Defer the closing-edge scan until the cutter actually removes fill.
+fn erase_filled_area(pd: &PathData, rule: FillRule, region: &PathData, chords: impl FnOnce() -> Vec<Line>) -> Option<Vec<PathData>> {
     let operand = eraser_fill_operand(pd.clone());
     // As on closed paths, a region that takes no fill erases nothing, even where it reaches the stroke.
     if po::area(&po::boolean(&operand, rule, region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
         return None;
     }
+    let chords = chords();
     let mut pieces = components(&po::boolean(&operand, rule, region, FillRule::NonZero, BoolOp::Difference));
     if !chords.is_empty() {
         for sp in pieces.iter_mut().flat_map(|piece| piece.subpaths.iter_mut()) {
@@ -838,4 +845,36 @@ pub(super) fn erase_segments(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     apply_plan(s, "Path Eraser", plan)
+}
+
+#[cfg(test)]
+mod eraser_area_tests {
+    use super::{FillRule, PathData, Point, SubPath, closing_chords, erase_filled_area};
+
+    #[test]
+    fn eraser_collects_closing_chords_only_when_fill_is_removed() {
+        let rectangle = |x: f64, closed| {
+            PathData::single(SubPath::polyline(
+                &[Point::new(x, 100.0), Point::new(x + 100.0, 100.0), Point::new(x + 100.0, 200.0), Point::new(x, 200.0)],
+                closed,
+            ))
+        };
+        let mut pd = rectangle(100.0, false);
+        pd.subpaths.extend(rectangle(300.0, false).subpaths);
+        // The cutter is within the overall bounds but in the gap between contours.
+        assert!(erase_filled_area(&pd, FillRule::NonZero, &rectangle(200.0, true), || panic!("a miss must skip the chord scan")).is_none());
+        let calls = std::cell::Cell::new(0);
+        let hit = erase_filled_area(&pd, FillRule::NonZero, &rectangle(150.0, true), || {
+            calls.set(calls.get() + 1);
+            closing_chords(&pd)
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(hit.iter().flat_map(|p| &p.subpaths).any(|sp| !sp.closed));
+        let all = PathData::single(SubPath::polyline(
+            &[Point::new(50.0, 50.0), Point::new(450.0, 50.0), Point::new(450.0, 250.0), Point::new(50.0, 250.0)],
+            true,
+        ));
+        assert!(erase_filled_area(&pd, FillRule::NonZero, &all, Vec::new).unwrap().is_empty(), "full coverage removes every piece");
+    }
 }

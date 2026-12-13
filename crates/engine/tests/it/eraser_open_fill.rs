@@ -2160,3 +2160,40 @@ fn eraser_pinning_only_keeps_hidden_geometry_and_raster_ancestors_supported() {
         eraser_pinning_only_store(&doc, owner, &before, true, label);
     }
 }
+
+#[test]
+fn eraser_cuts_strokes_when_open_contours_cancel_the_combined_fill() {
+    for (rule, second) in [("evenOdd", "M100 100 L200 100 L200 200 L100 200"), ("nonZero", "M100 200 L200 200 L200 100 L100 100")] {
+        for mode in ["fixed", "varied", "marquee"] {
+            let mut s = session();
+            let id = NodeId(
+                s.execute("path.create", &json!({"d": format!("M100 100 L200 100 L200 200 L100 200 {second}")})).unwrap()["id"].as_u64().unwrap(),
+            );
+            s.execute("paint.setFill", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+            s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#FF0000"})).unwrap();
+            s.execute("stroke.set", &json!({"ids": [id.0], "weight": 4})).unwrap();
+            s.execute("path.setFillRule", &json!({"ids": [id.0], "rule": rule})).unwrap();
+            s.execute("select.none", &json!({})).unwrap();
+            let render = |s: &Session| {
+                vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 300, 300, craft_geom::Affine::IDENTITY, &Default::default())
+            };
+            assert_eq!(render(&s).pixel(150, 150)[3], 0, "{rule}: combined fill cancels");
+            assert!(is_red(render(&s).pixel(199, 150)));
+            let before = serde_json::to_value(&s.doc().unwrap().doc).unwrap();
+            let history = s.doc().unwrap().history.undo.len();
+            let miss = s.execute("path.eraseRegion", &json!({"rect": [140, 140, 20, 20]})).unwrap();
+            assert_eq!(miss["ids"], json!([]), "a sweep away from the strokes misses");
+            assert_eq!(s.doc().unwrap().history.undo.len(), history);
+            let result = match mode {
+                "marquee" => s.execute("path.eraseRegion", &json!({"rect": [190, 140, 20, 20]})).unwrap(),
+                _ => erase(&mut s, json!({"points": [[200, 140], [200, 160]], "size": 20}), mode == "varied"),
+            };
+            assert!(!result["ids"].as_array().unwrap().is_empty(), "{rule}, {mode}: swept strokes are cut");
+            let after = render(&s);
+            assert_eq!(after.pixel(199, 150)[3], 0, "{rule}, {mode}: swept stroke is gone");
+            assert!(is_red(after.pixel(150, 99)), "{rule}, {mode}: stroke outside the sweep remains");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(serde_json::to_value(&s.doc().unwrap().doc).unwrap(), before);
+        }
+    }
+}
