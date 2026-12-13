@@ -82,6 +82,17 @@ fn the_preview_follows_the_fields_and_the_selection() {
 }
 
 #[test]
+fn the_cut_preview_reports_a_media_length_without_a_width() {
+    let mut app = opened();
+    set(&mut app, "mediaLength", json!(100.0));
+    let preview = reply(&app, PREVIEW);
+
+    assert!(preview["mediaWidth"].is_null(), "{preview}");
+    assert_eq!(preview["mediaLength"], 100.0);
+    assert_eq!(media_summary(&preview), "Media: 100 mm long.");
+}
+
+#[test]
 fn a_refused_setting_shows_why_and_ok_keeps_the_dialog_open() {
     let mut app = opened();
     let dir = vectorcraft_testkit::TempDir::new("cut-dialog-refused");

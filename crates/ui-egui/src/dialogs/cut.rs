@@ -1395,6 +1395,18 @@ fn cut_order(p: &Value) -> Option<String> {
     Some(order)
 }
 
+/// Reports the media dimensions available in the Cut preview.
+fn media_summary(p: &Value) -> String {
+    match (p["mediaWidth"].as_f64(), p["mediaLength"].as_f64()) {
+        (Some(w), Some(l)) => {
+            crate::i18n::fmt(tl!("Media: {width} × {length} mm."), &[("width", &shown(&json!(w), 1)), ("length", &shown(&json!(l), 1))])
+        }
+        (Some(w), None) => crate::i18n::fmt(tl!("Media: {width} mm wide."), &[("width", &shown(&json!(w), 1))]),
+        (None, Some(l)) => crate::i18n::fmt(tl!("Media: {length} mm long."), &[("length", &shown(&json!(l), 1))]),
+        (None, None) => tl!("No media size: the preview shows the cut's own box.").to_string(),
+    }
+}
+
 /// The preview row: the toolpaths on the media, their cut order as text, the job's numbers, its warnings or the reason it is refused, the
 /// machine's notes, and the last Dry Run's program.
 fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -> egui::Response {
@@ -1435,14 +1447,7 @@ fn preview_ui(ui: &mut egui::Ui, fields: &mut DialogFields, catalog: &Catalog) -
                 if let Some(order) = cut_order(p) {
                     Text::new(order).show(ui);
                 }
-                let media = match (p["mediaWidth"].as_f64(), p["mediaLength"].as_f64()) {
-                    (Some(w), Some(l)) => {
-                        crate::i18n::fmt(tl!("Media: {width} × {length} mm."), &[("width", &shown(&json!(w), 1)), ("length", &shown(&json!(l), 1))])
-                    }
-                    (Some(w), None) => crate::i18n::fmt(tl!("Media: {width} mm wide."), &[("width", &shown(&json!(w), 1))]),
-                    _ => tl!("No media size: the preview shows the cut's own box.").to_string(),
-                };
-                Text::new(media).show(ui);
+                Text::new(media_summary(p)).show(ui);
                 for warning in p["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                     Notice::new(Tone::Warn, crate::i18n::message(crate::i18n::current(), warning)).layout(NoticeLayout::Inline).show(ui);
                 }
