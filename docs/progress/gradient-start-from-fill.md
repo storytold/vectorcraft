@@ -5,3 +5,5 @@ Editing the draft slider applies the edited stops in one undo step, retaining th
 A missing fill row also counts as a non-gradient fill, regardless of selection order. Selections containing only gradients keep their existing editing behavior.
 
 Draft selection compares every edited fill, including all text runs, swatch links, and tints. Matching solid fills seed the ramp; different links or tints use the last used ramp even when the colors match.
+
+With a nonempty Type tool selection, draft comparison uses only the selected characters, including every frame after Select All in threaded text; a caret keeps whole-object comparison.

@@ -11,6 +11,74 @@ use super::*;
 use crate::tests::panel_harness::{Place, Shown, floated};
 
 #[test]
+fn text_range_fill_drafts_use_only_selected_characters() {
+    for (start, end) in [(0, 2), (2, 4), (1, 3)] {
+        let mut app = app(json!({"gradient": {"stops": [
+            {"offset": 0, "color": "#ad173d"}, {"offset": 1, "color": "#0048bd"}
+        ]}}));
+        app.session.select_tool("type", Default::default()).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "ABCD"})).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "fill": "#20965f"})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 2, "end": 4, "fill": "#0048bd"})).unwrap();
+        app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        app.session.set_tool_option("select", &json!({"start": start, "end": end}));
+        let mixed = start == 1;
+        assert_eq!(matches!(fill_draft(&app), Some(FillDraft::Mixed)), mixed);
+        let expected = if mixed {
+            app.session.last_gradient.gradient.stops[0].color
+        } else if start == 0 {
+            Color::rgb8(32, 150, 95)
+        } else {
+            Color::rgb8(0, 72, 189)
+        };
+        let before = app.session.doc().unwrap().doc.clone();
+        let mut rig = Rig::new(app);
+        rig.click("Gradient Fill");
+        let mut app = rig.app();
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        let paints: Vec<_> = text.runs.iter().flat_map(|run| run.text.chars().map(|_| run.style.fill.clone())).collect();
+        for (index, paint) in paints.iter().enumerate() {
+            if (start..end).contains(&index) {
+                assert!(matches!(paint, Paint::Gradient(g) if g.gradient.stops[0].color == expected), "selected character {index}");
+            } else {
+                let original = if index < 2 { Color::rgb8(32, 150, 95) } else { Color::rgb8(0, 72, 189) };
+                assert_eq!(*paint, Paint::solid(original), "unselected character {index}");
+            }
+        }
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn gradient_only_selected_characters_keep_the_existing_edit_path() {
+    for start in [0, 2] {
+        let mut app = app(json!({"gradient": {}}));
+        let ramp = current(&app).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "ABCD"})).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "fill": "#20965f"})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 2, "end": 4, "fill": "#0048bd"})).unwrap();
+        app.session
+            .edit("Text fixture", |doc, _| {
+                let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+                let mut offset = 0;
+                for run in &mut text.runs {
+                    if offset == start {
+                        run.style.fill = Paint::Gradient(Box::new(ramp.clone()));
+                    }
+                    offset += run.text.chars().count();
+                }
+                Ok(())
+            })
+            .unwrap();
+        app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        app.session.set_tool_option("select", &json!({"start": start, "end": start + 1}));
+        assert!(fill_draft(&app).is_none(), "gradient-only characters retain the existing edit path");
+    }
+}
+
+#[test]
 fn add_to_swatches_requires_a_drawing_even_when_the_default_gradient_remains() {
     let enabled = |app: &VectorcraftApp| {
         let mut states = CommandStates::new();
