@@ -545,6 +545,8 @@ pub fn message(lang: Lang, s: &str) -> String {
                 | "Installed plug-in {_1}"
                 | "the font {_1} is not available"
                 | "The printer {_1} is no longer installed: the script's print jobs were not sent"
+                | "the dialog has no control named {_1}"
+                | "the palette has no control named {_1}"
         ) =>
         {
             Some(value.to_string())

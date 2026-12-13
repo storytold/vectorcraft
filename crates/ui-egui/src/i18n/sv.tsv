@@ -11928,7 +11928,7 @@ file-filter	Applications	Program
 @msg	embedded must be true or false	embedded måste vara true eller false
 @msg	embeddedFonts must be true or false	embeddedFonts måste vara true eller false
 	End	Slut
-@msg	end	slut
+	end	slut
 @msg	EPS Options is no longer open	EPS-alternativ är inte längre öppet
 @msg	event size ({len} bytes, limit {max})	händelsestorlek ({len} byte, gräns {max})
 	Events	Händelser
@@ -12798,8 +12798,8 @@ file-filter	Perspective grid presets	Förinställningar för perspektivrutnät
 @msg	Stale {_1}	Inaktuell {_1}
 	Star Properties:	Stjärnegenskaper:
 	Start	Start
-@msg	start	start
-@msg	step	steg
+	start	start
+	step	steg
 	Step and Repeat	Steg och upprepa
 	Step and Repeat…	Steg och upprepa…
 	Step to This State	Gå till detta tillstånd
@@ -13245,7 +13245,7 @@ arrowhead	Target	Måltavla
 	Tick at least one kind of container.	Kryssa i minst en typ av behållare.
 	Tick Width or Height.	Kryssa i Bredd eller Höjd.
 	Tiles	Rutor
-@msg	tiling	sidindelning
+	tiling	sidindelning
 	Tip	Spets
 @msg	title must be a string	title måste vara en sträng
 	To link a script here, enter its URL.	Ange skriptets URL om du vill länka ett skript här.
