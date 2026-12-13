@@ -920,6 +920,14 @@ Artboard Options also refuses to save a draft after its opening color context ch
 the previous mode selected, and
 `ui.colorPicker` opens the picker through `run_command` with the remote backend. Edit › Keyboard Shortcuts lists `ui.colorPicker` as
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does.
+Opened without `color`, OK with the color left as it opened keeps a solid fill or stroke with its swatch link, tint and
+color model. When every target already has that paint, OK adds no undo step. When the command targets differ,
+they all take that paint. A text target without a matching active Appearance row takes it on every run, as does a selected
+text part in a dynamic symbol instance. A committed swatch rename keeps the link under its new name, and OK uses the
+swatch's current color. Undo and Redo track changes to the linked swatch. Swatch changes made by scripts also follow
+Undo and Redo. Canceling an undo group or scope restores the link to its prior state. Undoing the linked swatch's creation
+detaches it until that creation is redone. Deleting the swatch makes OK keep the opening color without a link.
+Reusing a deleted swatch's name does not reconnect the picker.
 An open dialog does not dim the window behind it, so the picker's live preview shows the picked color on the canvas.
 The wheel scrolls and zooms the view, and a middle-button drag or a drag with Space held pans it; other presses on the
 canvas do not reach the tools or sample a color.
@@ -1061,7 +1069,7 @@ ends the wait, so the sampler can be shown again. The BSDs and headless sessions
 | `set_paint` | `{fill?, stroke?, strokeWidth?, ids?}` | Applies to the selection (or `ids`) and becomes the default for new art. Returns `{applied, objects}`: `objects` is the number of objects painted, as the `objects` of the `paint.setFill`, `paint.setStroke` and `stroke.set` replies (the largest of them): a selected group counts the objects inside it. When it is 0, a `note` says that only the paint for new art changed. When some of those commands painted objects and others painted none (a fill while the Shape Builder is the active tool, say), `unpainted` lists the commands that painted none, with a `note`. |
 | `press_key` | `{key, mods?}` | Remote: a real key event. Headless: runs the command or tool bound to that shortcut, or sends the key to the busy tool (digits too: `5` while dragging with the Perspective Selection tool; `e` while dragging a Selection or Group Selection marquee; `c` and `f` while dragging out an arc; `f`, `v`, `x` and `c` while dragging out a rectangular or polar grid). |
 | `type_text` | `{text}` | Remote only. |
-| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
+| `answer_dialog` | `{set?: [{field, value?}], action?}` | Remote only. Sets fields of the app's open dialog in the order given with one `ui.dialog.set {fields, action?}` (a missing `value` is `null`). The app stores all of them or none, then answers that same dialog with `action` in the same request: `confirm` (OK) or `cancel`. Another connection cannot open a dialog between the two steps. When the app refuses the `ui.dialog.set`, for example because no dialog is open, the call is an error and the dialog is not confirmed or canceled. `set` takes the fields that `ui.dialog.set` takes ([Control protocol](control-protocol.md)): of the `__` fields, only the dialog's controls held under a `__` name (such as Transform Each's `__constrain` or the Preferences `__search`). A question that asks before a command runs, and the parameter dialog of a command, do not take the command or its fixed parameters as fields: `__command`, `__params` and any other field the dialog does not take are refused (in most dialogs "unknown field `<field>`"), so OK runs what the dialog was opened for. `action` alone is sent as `ui.dialog.confirm` or `ui.dialog.cancel`. Give `set`, `action` or both; `set` holds at most 256 fields. `inspect_ui` shows the open dialog and its fields as `ui.dialog`. Returns `{dialog, result}`: the dialog after the fields were set (or `null`; under a read root, Preferences leaves out the folder preferences outside it, as `inspect_ui` does) and the reply to `confirm` or `cancel` (or `null`). When OK in Swatch Conflict moves to the next conflict, `result` is `null` and the dialog stays open, so use `inspect_ui` to see whether another answer is needed and check the paste separately (for example, with `inspect_document`). After `invoke_menu` `app.quit`, `file.close` or `file.closeAll` replies `{"pending": "saveChanges"}`, `{action: "confirm"}` saves, `{set: [{field: "choice", value: "dontSave"}]}` followed by a second call with `{action: "confirm"}` closes without saving, and `{action: "cancel"}` cancels the close or quit. `choice` takes `save`, `dontSave` or `cancel`; while more modified documents wait to be asked about, adding `{field: "applyToAll", value: true}` to `set` gives the same answer for each of them. Give `set` and `action` in separate calls for this question. The second call answers whichever dialog is open when it arrives, so a dialog that another client or the user opens between the two calls is answered instead. |
 | `invoke_menu` | `{command, params?}` | Invokes a menu item by command id. UI commands such as `view.*` and `window.*` are in `command_list` with `ui: true`; running them needs the desktop app (`--connect`). With an active document in the desktop app, a plug-in command with parameters opens its own dialog when given no `params` or only `ids`. If no document is active, `invoke_menu` runs the plug-in command directly as `engine.execute` does. The app refuses `attributes.openUrl`, `file.export.svg.browser`, `file.saveForWeb.browser` and `file.showPackage` for every control and MCP request, since each opens another app, so the headless error for them does not suggest `--connect`. |
 | `open_panel` | `{panel}` | Remote only. `panel` is a panel id (`layers`, `swatches`, `colorGuide`, …, as `window.panel` takes) or its display label (`"Color Guide"`), in any case. |
 | `screenshot` | `{path?, scale?, artboard?, window?, max_side?, viewport?, traceViews?}` | Returns MCP image content (`image/png`, base64) plus a text block. Renders the artboard with the pixels of a PNG `export` with `background: "white"` at the same scale; `traceViews:true` draws Image Trace objects in the view set with `imageTrace.setView`, as in the app's window; `window:true` captures the app window (remote only), as `ui_screenshot` does, and `max_side` (1–4096, window captures only) scales the returned image down as described for `ui_screenshot`. `viewport` (window captures only) names the window to capture, as described for `ui_screenshot`. With `path` the backend (the headless session or the app) writes the PNG there too; a window capture written there keeps its full size with `max_side`. An app that does not send the image back writes a window capture without `path` to a file in a new folder inside the system's temporary folder (on Unix only the user can open it); the server reads the file and then removes the folder, also when the capture or the read fails. |
@@ -1597,11 +1605,18 @@ that art in its own way; and with `"below"`, art drawn after the topmost selecte
 dynamic symbol instance, also the objects drawn after it in the instance's art) that draws on that square. A clipping
 path's stroke draws after the clipped artwork, so that artwork can be the background when measuring the stroke;
 when measuring the clipping path's fill, the clipped artwork draws over it. `against` in the
-answer is the background as a working RGB `#rrggbb`, the form `against` takes; the sampled background is rounded to 8
-bits, so giving it back answers the same ratio, except when `opacity` is omitted and a group or layer around the
-object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
+answer is the background as a working RGB `#rrggbb`, the form `against` takes. In an RGB document, the sampled
+background is rounded to 8 bits before measurement, so giving it back answers the same ratio, except when `opacity`
+is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
 measured row is translucent or blends over rows below it: there `"below"` reads the art below each such level without
 the paper, and a given background includes the paper and stands for that art.
+In a CMYK document the color, the background and the art below each level composite as inks, as the canvas draws
+the document: each blend mode and opacity applies to the C, M and Y inks and to K. Sampled pixels retain their
+inks through each level and convert to display colors before averaging. The returned hex rounds that average
+in working RGB; the ratio uses the display average before that rounding. Giving back the hex can answer another
+ratio, since it loses the individual pixels and is separated into inks again.
+A zero-opacity object, group, or layer in a CMYK document leaves a 1:1 ratio even when an inner blend
+would otherwise fail the uniformity check. A zero-opacity appearance row still includes surviving lower paint.
 Headless MCP answers it too. The answer also has `for` (the category `for` names: `normalText`, the default,
 `largeText` or `graphics`) and `fix: {aa, aaa}` (no `aaa` for graphics): for each level of that category, the closest
 color that meets it when drawn the same way, in the model of the measured color, as the Color Wheel stores a pick. The
@@ -5795,6 +5810,12 @@ mask is edited; called again it shows the artwork, still editing. It is view sta
 (and `ui.screenshot`) shows it, exports never do, and it ends when mask editing ends.
 The command rejects an `on` value that is not a boolean. Omitting `on` toggles the current value.
 
+Preferences › Guides & Grid › Transparency Grid controls the colors and size of the visible canvas checkerboard.
+With `transparencyGridOverride: true`, it uses `transparencyGridSize` (`small`, `medium`, or `large`) and the
+`transparencyGridColor1` and `transparencyGridColor2` preferences (each `#rrggbb`). Matching colors give a
+solid background. Turning the override off restores each document's Document Setup appearance. The View command
+controls visibility independently. Preferences draws a sample of the current choices before they are applied.
+
 Isolation mode and mask editing exclude each other. In isolation mode `transparency.editOpacityMask` and
 `transparency.viewOpacityMask` are off, and `transparency.makeOpacityMask` refuses one target, an object or a layer,
 which it would take into mask editing; a call returns an error that ends "exit isolation mode first". While a mask is edited,
@@ -5897,9 +5918,13 @@ It returns `{key}`, the key object's id or null, with `guide`, the key guide's i
 
 `select.key {id, anchor: [subpath, anchor]}` makes an anchor point selected with Direct Selection the key anchor, while at least one other point (or a path selected whole) is selected too.
 `select.anchors` with mode `add` or `toggle` and one point makes that point the key anchor when it selects it; a Shift-click on an anchor with Direct Selection runs it, and a plain click still selects that point alone.
-Aligning to the key, `object.align` moves the other selected points to the key anchor's x or y and the key anchor stays put; a pixel-aligned path is then snapped to the pixel grid, which can move the key anchor when its segment becomes horizontal or vertical.
+Aligning to the key, `object.align` moves the other selected points to the key anchor's x or y and the key anchor stays put.
+Whole selected paths also contribute all their points to Align and both Distribute commands while a valid key anchor is preserved.
+A pixel-aligned path is then snapped to the pixel grid, which can move the key anchor when its segment becomes horizontal or vertical.
 Negative `spacing` is accepted by both Distribute commands. When spacing is used, a negative value reverses the steps from the reference, so points can cross its line or bounds and reverse their order.
 When `to` is omitted or `"key"`, `object.distribute {spacing}` and `object.distributeSpacing {spacing}` keep the key anchor in place and put the other points `spacing` apart from it, using their original order along the axis. Positive spacing steps outward; negative spacing crosses the reference. Pixel snapping can move a key anchor on a segment that becomes horizontal or vertical after either command.
+Without `spacing` and with `to` omitted, `"auto"` or `"key"`, both Distribute commands keep a key anchor fixed at its original rank along the axis.
+The step is the original first-to-last span divided by the number of intervals; the other points are placed at that step from the key.
 With `to: "selection"` or `"artboard"`, `object.align`, `object.distribute` and `object.distributeSpacing` do not treat the key anchor as the key: it moves with the other points, as without a key anchor.
 The key anchor goes when it is deselected or deleted, when it is the only point left selected, when `select.key {}` cancels it, and when a key object or key guide replaces it.
 An anchor that is not a selected anchor point (a selected segment's end is not one) is an error, and the key stays as it was.
@@ -5907,7 +5932,8 @@ The result has `keyAnchor: {id, anchor}` with a key anchor, and `document.inspec
 With anchor points selected (Direct Selection) and a key object, `object.align` to the key moves the selected points to the key object's edges or center, and the key object keeps its place and shape.
 `object.distribute {spacing}` and `object.distributeSpacing {spacing}` place the selected points from the key object, stepping outward for positive spacing and across the reference for negative spacing, whatever `to` is. `object.distribute` measures from the chosen edge or center line, so points can remain inside the key object: for a key spanning x=250–350, right-edge distribution with spacing 10 places three points to its left at x=320, 330 and 340. `object.distributeSpacing` measures from the full bounds instead, placing those points at x=220, 230 and 240. With `spacing: -10`, the same three points go to x=380, 370 and 360 for right-edge distribution, or x=280, 270 and 260 for Distribute Spacing.
 When a selected group or compound path contains the key object, aligning to the key and distributing with `spacing` keep that whole group or compound path in place. `object.align` aligns to the key object's own bounds, and the Distribute commands use the chosen line or full bounds of the group or compound path for spacing. For example, with the group starting at x=250 and the key path at x=300, left-edge distribution with spacing 10 places the nearest point to the left at x=240. If what they space from has no bounds, as with an empty group, both Distribute commands with `spacing` return an error and move nothing; without `spacing` they still work.
-Without `spacing` and with `to` left out or `"key"`, the Distribute commands space the points among themselves and leave the key object's points in place, with all the points of a selected group or compound path that contains it. With `to: "selection"` or `"artboard"`, `object.align` and the Distribute commands without `spacing` move a key path's selected points with the others (all its points if the whole path is selected). These are VectorCraft's own rules.
+Without `spacing` and with `to` left out or `"key"`, the Distribute commands space the points among themselves and leave the key object's points in place, with all the points of a selected group or compound path that contains it.
+With `to: "selection"` or `"artboard"`, `object.align` and the Distribute commands without `spacing` move a key path's selected points with the others (all its points if the whole path is selected). These are VectorCraft's own rules.
 The canvas draws the key anchor as a larger filled square in a frame, and the Align panel and the Control bar then name the Align To choice Align to Key Anchor.
 The `ui.pointer` and `pointer_gesture` replies list it as `key` beside `selection`.
 The command palette lists `select.key` as Cancel Key Object and runs it without an id.
@@ -9220,6 +9246,17 @@ diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp
 rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
 different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
 A region whose composited colors do not change along the gradient becomes a flat color.
+A placed document without a visible fill or stroke of its own flattens as the art it shows. Placements with their own
+visible fill or stroke stay single objects for flattening and are rasterized when affected. Subject to the raster/vector
+balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
+stroked path is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
+and `clipComplexRegions: false`, the whole affected group is rasterized, including solid paths. Object and paint
+transparency inside placed art, including symbols, pattern tiles, and outlined brush strokes, counts. Default flattening
+and preview do not count image pixel alpha alone, so a placed
+page containing only a semi-transparent image stays linked and has no affected art in preview. PDF/X-1a and PDF/X-3
+output also count image pixel alpha. Spot and global swatches that its regions link to
+join the document, and a color whose swatch the document defines differently is unlinked. A placed document that
+overlaps no transparency stays linked.
 The image leaves out the part of such art that the clipping path of a clip group or clipping layer hides, so art under
 the hidden part of a cropped picture stays as it is. Transparent art that such a clipping path hides entirely is
 removed. A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside
@@ -11397,6 +11434,9 @@ With Relative rounding, a radius is
 compared as the fraction it stores (its share of the corner's maximum, at most all of it), so typing the radius
 shown again adds no undo step. The Corner Radius field beside the link sets the same corners. Each change runs one
 `object.setLiveShape` with `items`, one undo step, and the corners that were not picked keep their radius and kind.
+When a corner edit changes the drawn anchor layout, independently selected corners keep all their drawn anchors
+selected, including alongside selected segments. Edges between corners follow the outgoing end of the first corner
+and the incoming end of the next. Other segments follow their mapped endpoints and are dropped if those endpoints no longer share an edge. `addon.pathtools.cornerSet` follows the same selection rules.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.setLiveShape","params":{"id":12,"corners":[1],"radius":16}}}
@@ -11409,12 +11449,17 @@ The same command sets the rest of a live shape's properties, as the Properties a
 polygon (Polygon Properties): `sides` (3–1000), `polygonAngle` (degrees counterclockwise, its first vertex straight up
 at 0), `polygonRadius` (pt, centre to vertex), `sideLength` (pt, which sets the radius) and `makeSidesEqual: true`,
 which drops an uneven scale or shear (its sides then differ) and keeps its centre, angle and mean radius; a radius or
-length that isn't a number above 0 is an error. A star drawn with the Star tool or `shape.star` stays live (Star
+length that isn't a number above 0 is an error. A new side count, or a resize that changes its drawn corner layout,
+drops the polygon's key anchor, selected anchors and segments. When a shape change and a corner edit share a call,
+implicit corner picks come from the original outline; picks removed by the change edit no corners.
+A star drawn with the Star tool or `shape.star` stays live (Star
 Properties): `points` (a whole number from 2 to 1000; its corners keep the radius and kind they shared) and `ratio`
 (its inner radius over its outer radius, above 0 and up to 1; the outer radius stays); any other count or ratio is an error, and a
 count or ratio the star already has adds no undo step. A change to the point count, or a ratio that changes which corners a rounded star cuts, drops the star's selected anchors and segments;
 `points` with `radius` or `kind` in one call is an error, as is such a `ratio` with `radius` or `kind`, and so is a `ratio` for a star whose outer radius is 0. An ellipse (Ellipse Properties): `pieStart` and `pieEnd` (degrees
-counterclockwise from 3 o'clock; 0 to 360 is the whole ellipse) and `invertPie: true`, which swaps them.
+counterclockwise from 3 o'clock; 0 to 360 is the whole ellipse) and `invertPie: true`, which swaps them. A
+change to a partial pie's effective angles, or between a partial pie and a whole ellipse, drops its key anchor,
+selected anchors and segments. Equivalent wrapped angles keep those selections only when the generated anchor layout stays the same.
 `constrainPie: true` with one of `pieStart` and `pieEnd` (the panels' Constrain Pie Angle link) moves the other angle
 by as much, so each selected ellipse keeps its own span, counterclockwise from its start to its end; a whole ellipse
 stays whole. `constrainPie: true` with both angles, with neither, or with `invertPie: true` is a parameter error. A
@@ -12754,7 +12799,8 @@ be one of …", and a `visible` that is not true or false fails with "`visible` 
 every group as it is. The groups and their contents are VectorCraft's own.
 `window.taskBar.actions {action, visible?}` (desktop app) turns one of the Contextual Task Bar's actions or chips on
 (`visible: true`), off (`false`) or toggles it (omitted or null), and returns `{action, visible}`. The actions are `imageTrace`,
-`cropImage`, `removeBackground`, `conceptToVector` (Concept to Vector), `removeAnchorPoints`,
+`cropImage`, `removeBackground`, `conceptToVector` (Concept to Vector), `embed` and `editOriginal` (Embed and Edit
+Original, for one linked image or placed document; an image placed from a DCS file has no Embed), `removeAnchorPoints`,
 `join` (Connect and Join), `cutPath`, `convertToCorner`,
 `convertToSmooth`, `group`, `makeClippingMask`, `unite`, `expand`, `editClippingPath`, `releaseClippingMask`,
 `ungroup`, `isolate`, `editPath`, `releaseCompoundPath`, `createOutlines`, `convertToPointType`, `convertToAreaType`,
@@ -14881,10 +14927,10 @@ past the widest media the machine loads is refused (for a Graphtec machine, the 
 width), and a `mediaLength` past the longest cut the machine makes along the feed is refused, however short the cut
 (3,000 mm for a CAMEO 4). `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
 `punch` and `pen`; a pen has no blade offset. With a machine, tools that need the second carriage are refused.
-`toolSpeed` and `toolForce` are set only in the GP-GL languages, `toolAcceleration` and `toolCondition` only in
-`"gpgl"`, and `bladeOffset` (mm, from 0 to 2; default 0.9) only in the Silhouette ones: given in another language, or
-for a machine that takes the setting from its panel, each is refused, and a step outside the machine's range is
-refused too. Without a machine, a Silhouette language takes only the forces every machine of that generation
+`toolSpeed` and `toolForce` are supported in HP-GL and the GP-GL languages. `toolAcceleration` and `toolCondition`
+are supported in `"gpgl"`. `bladeOffset` (0 to 2 mm) is supported in HP-GL and the Silhouette languages.
+A job rejects unsupported settings and speed or force values outside the machine's range. Without a machine,
+a Silhouette language takes only the forces every machine of that generation
 takes: 1 to 33 for `"silhouetteLegacy"`, `"silhouetteCameo3"` and `"silhouetteCameo4"`. Other steps are from 1 to
 255 without a machine. In `"gpgl"`, `toolForce` and `toolAcceleration` are given together or not at
 all, and `toolCondition` names the machine's tool condition to cut with (from 1 to the machine's `conditions`, or 1
@@ -14896,7 +14942,8 @@ its speed in cm/s and only the speeds its `speeds` lists, as each series' user m
 itself (64 cm/s with acceleration 3 on the CE6000-60, CE7000-60, CE8000-40 and CE8000-60, and 65 cm/s or faster with
 acceleration 2 on the CE6000-120, CE7000-130, CE7000-160 and CE8000-130), the job is made with a warning. Left out,
 the tool condition, speed, force and acceleration are set on the machine's panel; a Silhouette job with a blade, not a
-pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
+pen, and without `bladeOffset` writes a blade offset of 0.9 mm. HP-GL writes the supplied speed, force and
+blade offset as `VS`, `FS` and `FC` before cutting. Omitted settings stay on the machine. `toolDepth` sets
 the depth of a blade the machine adjusts, in the machine's own steps (`TF`): `autoblade` takes 1 to 10. The `ratchet`,
 `deepCut` and `kraft` blades are adjusted by hand and take no `toolDepth`. `toolDepth` is set only in `"silhouetteCameo3"` and `"silhouetteCameo4"`; given in another language,
 for another tool or outside the tool's range, it is refused, and left out, the machine keeps its own depth.
@@ -16514,7 +16561,8 @@ from the documented Illustrator Add, Delete and Change actions.
 `text.spelling.importDictionary {path? | data? | dataBase64?, preview?}` takes exactly
 one source. Each nonblank line must contain one valid custom word. A leading UTF-8
 BOM and CRLF line endings are accepted; words are normalized and deduplicated.
-An invalid line rejects the whole import. `preview: true` returns `{words}` without
+An invalid line rejects the whole import, and the error gives that line's number
+in the text, counting blank lines. `preview: true` returns `{words}` without
 changing the dictionary; otherwise the command merges and saves once and returns
 `{words, added}`. Input is limited to 1,000,000 bytes and 10,000 nonblank lines.
 
@@ -18489,7 +18537,9 @@ effects keep their colours.
 `object.vectorHalftone` turns the selection into vector dots, lines or shapes sized by its
 tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening` and `minDot` work as in the live effect, and an unknown screening or a `minDot` outside 1 to 20 is refused. An image in the
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
-`warning` that Flatten Transparency gives:
+`warning` that Flatten Transparency gives. Object › Vector Halftone's dialog opens with the values of its last OK that
+applied, Keep Original and the values of rows its choices hid (Shape and Angle under a named style, Color under CMYK)
+included, until the app quits; Cancel and a failed OK keep the earlier values:
 
 ```json
 {"name":"run_command","arguments":{"command":"object.vectorHalftone","params":{"shape":"circle","frequency":25,"angle":45,"mode":"cmyk"}}}
@@ -20356,7 +20406,8 @@ it ends up in front), baked with `effect.expandAppearance`, then `object.pathfin
 The `addon.shapes.*` commands draw rotatable 3D boxes (`addon.shapes.box3d`) and rectangles, ellipses, polygons, stars and
 spirals that keep their settings (`addon.shapes.rectangle`, `ellipse`, `polygon`, `star`, `spiral`), and
 `addon.shapes.configure` changes those settings on the selected shapes (or `ids`). In a drawing command, an omitted
-value takes the default in the table. In `configure`, an omitted value keeps each shape's setting. An explicit null is rejected. A value
+value takes the default in the table. In `configure`, an omitted value keeps each shape's setting, and a change to a
+shape's anchor layout drops its key anchor, selected anchors and segments. An explicit null is rejected. A value
 outside its range is an error that names the parameter and the range, and the command then draws or changes nothing.
 The ranges are VectorCraft's own:
 
@@ -20681,7 +20732,9 @@ status message. Messages from other commands stay displayed.
 `addon.color.halftone` (Effect › Color Effects › Vector Halftone…, also in Object › Plug-ins › Color Effects) draws its
 object as vector halftone dots sized by the object's tone, the dots `object.vectorHalftone` makes, and keeps them in step
 as the art or the settings change. It goes on through `effect.apply` like any other effect; its dialog has the fields of
-Object › Vector Halftone without Keep Original, and the Appearance panel reopens it.
+Object › Vector Halftone without Keep Original and with Dot Color from Art, and the Appearance panel reopens it. A new
+effect's dialog opens with the values of its last OK that applied, hidden rows' values included, until the app quits;
+editing an applied effect shows that effect's values.
 
 | Parameter | Values (default) | Does |
 |---|---|---|

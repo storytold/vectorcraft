@@ -1649,6 +1649,12 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                 {
                     return Some(wrap(Err(reason)));
                 }
+                // Swatch Conflict's OK asks about the next conflict while one is left, and the question stays open.
+                if method == "ui.dialog.confirm"
+                    && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &params)
+                {
+                    return Some(wrap(r));
+                }
                 // The answer goes to the dialog the fields went to, even when setting them opens another over it.
                 // "top" is the top dialog automation reaches, which leaves out a dialog whose accepted OK closes it.
                 if answer.is_some()
@@ -1685,6 +1691,14 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     // result. A confirm that files the dialog's held OK replies once the app answers it.
                     (Some(Ok(_)), Some(answer)) => {
                         let dialog = set_dialog(host, &params);
+                        if answer == "ui.dialog.confirm"
+                            && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &json!({ "dialog": params["dialog"] }))
+                        {
+                            return Some(match wrap(r) {
+                                Reply::Done(reply) => Reply::Done(answered_set(dialog, reply)),
+                                other => other,
+                            });
+                        }
                         if answer == "ui.dialog.confirm"
                             && let Ok(id) = craft::automation::dialogs::dialog_id(host, &params)
                         {

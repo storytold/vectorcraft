@@ -454,6 +454,16 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("overrideCharColor", "Type", "Graphic Styles", "Override Character Color", bool),
     // Object → Pattern → Tile Edge Color
     p!("patternTileEdgeColor", "Guides & Grid", "Pattern Editing", "Tile Edge Color", color),
+    p!("transparencyGridOverride", "Guides & Grid", "Transparency Grid", "Override Per-Document Transparency Grid Settings", bool),
+    p!(
+        "transparencyGridSize",
+        "Guides & Grid",
+        "Transparency Grid",
+        "Grid Size",
+        choice(&[("small", "Small"), ("medium", "Medium"), ("large", "Large")])
+    ),
+    p!("transparencyGridColor1", "Guides & Grid", "Transparency Grid", "Grid Color 1", color),
+    p!("transparencyGridColor2", "Guides & Grid", "Transparency Grid", "Grid Color 2", color),
     // Object → Create Trim Marks, Effect → Crop Marks
     p!("japaneseCropMarks", "General", "Options", "Use Japanese Crop Marks", bool),
     // Appearance panel menu

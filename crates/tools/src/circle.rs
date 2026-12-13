@@ -568,6 +568,13 @@ impl Tool for CircleTool {
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut o = self.snap.guides().to_vec();
+        if let Some(endpoint) = self.pointer
+            && o.iter().any(|overlay| matches!(overlay, Overlay::GridSnapGuide { .. }))
+        {
+            // Alt can round the diameter after snapping the pointer.
+            o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
+            o.extend(crate::guides::grid_snap_guides(cx, [endpoint]));
+        }
         let points = self.points();
         let color = crate::draw2::FEEDBACK;
         if let Some((c, r)) = drawn_circle(&points, self.centered, self.options.standard_anchors) {

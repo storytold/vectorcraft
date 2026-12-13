@@ -235,7 +235,7 @@ fn neutral(rgba: &[u8]) -> bool {
 /// channel, written losslessly, tagged with ICC profile `icc` when given.
 fn lossless(
     samples: Vec<u8>,
-    alpha: Option<Vec<u8>>,
+    alpha: Option<Arc<Vec<u8>>>,
     space: ImageColorspace,
     width: u32,
     height: u32,
@@ -243,7 +243,7 @@ fn lossless(
     icc: Option<&[u8]>,
 ) -> Option<Image> {
     let icc = icc.map(|icc| Arc::new(icc.to_vec()));
-    let raw = Raw { color: Arc::new(samples), alpha: alpha.map(Arc::new), width, height, space, bits: BitsPerComponent::Eight, icc };
+    let raw = Raw { color: Arc::new(samples), alpha, width, height, space, bits: BitsPerComponent::Eight, icc };
     Image::from_custom(raw, interpolate).ok()
 }
 
@@ -460,7 +460,7 @@ pub(crate) fn from_inks(inks: Vec<u8>, alpha: Vec<u8>, width: u32, height: u32, 
         Some(p) => p.convert(&inks),
         None => (inks, ImageColorspace::Cmyk),
     };
-    lossless(samples, alpha, space, width, height, interpolate, None)
+    lossless(samples, alpha.map(Arc::new), space, width, height, interpolate, None)
 }
 
 /// The kinds of images the Compression section has settings for.
@@ -528,12 +528,17 @@ fn rule(c: &CompressionSettings, kind: Kind) -> Rule {
     Rule { downsample: i.downsample, ppi: i.ppi, above: i.above_ppi, codec, instead }
 }
 
+/// The dimensions and row-by-row samples of a written soft mask, when available for seam checks.
+pub(crate) type WrittenAlpha = Option<(u32, u32, Arc<Vec<u8>>)>;
+
 /// What [`recode`] makes of an image.
 #[derive(Default)]
 pub(crate) struct Recoded {
     /// The image to write; `None` keeps the source image as it is, unless `budget_refused` or
     /// `oversize` is set: such an image is not written as it is.
     pub image: Option<Image>,
+    /// The soft mask written by [`recode_cmyk`] when the image has one.
+    pub written_alpha: WrittenAlpha,
     /// Set when the image isn't compressed as asked.
     pub warning: Option<&'static str>,
     /// A conversion fallback note when the source profile cannot be read or used.
@@ -1669,9 +1674,11 @@ pub(crate) fn recode_cmyk(
     };
     // JPEG needs opaque pixels.
     let image = jpeg_quality(&rule, jpeg).filter(|_| alpha.is_none()).and_then(|q| to_jpeg(&samples, space, width, height, q, interpolate, icc));
-    let image = image.or_else(|| lossless(samples, alpha, space, width, height, interpolate, icc));
+    let alpha = alpha.map(Arc::new);
+    let image = image.or_else(|| lossless(samples, alpha.clone(), space, width, height, interpolate, icc));
+    let written_alpha = image.as_ref().and(alpha).map(|a| (width, height, a));
     let unconverted = image.is_none() && convert.is_some();
-    Recoded { image, warning: rule.instead, unconverted, ..Recoded::default() }
+    Recoded { image, written_alpha, warning: rule.instead, unconverted, ..Recoded::default() }
 }
 
 /// Ink amounts (four bytes a pixel) and their alpha (one byte a pixel), if any.
