@@ -6,6 +6,9 @@ pub struct Interaction {
     /// Unique identity of this gesture, unchanged when its baseline is replaced.
     pub id: u64,
     pub label: String,
+    pub(crate) swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
+    /// Identity edits already sent to subscribers, including any preview prefix needed by later commands.
+    pub(crate) delivered_swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
     /// The built-in effect the last preview applied or edited ([`crate::Session::edit_effect`]):
     /// the step the interaction records keeps it when `label` is the effect's name.
     pub(crate) effect: Option<&'static str>,
@@ -262,6 +265,8 @@ pub struct UndoScope {
     pub(crate) row_remaps: u64,
     /// The journal's length when the scope began.
     pub(crate) journal: usize,
+    /// Number of identity edits already committed in a joined group.
+    pub(crate) swatch_edits: usize,
     /// When the document's undo group was open already: the document, its selection and the document
     /// that the group's undo step keeps, as they were when the scope began; `None` when the scope
     /// opened the group.

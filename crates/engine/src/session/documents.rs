@@ -149,7 +149,7 @@ impl Session {
             batch_stash: None,
             batch_steps: None,
             batch_paint_docs: Vec::new(),
-            swatch_renames: Vec::new(),
+            swatch_renames: Default::default(),
             composite_names: Vec::new(),
             composite_names_registered: HashSet::new(),
             reading: false,

@@ -576,9 +576,11 @@ impl Session {
             .map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), (!in_run).then(|| d.history.clone())))
             .collect();
         let active = self.active().map(|d| d.uid);
+        let swatch_renames = self.swatch_renames.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
+                self.swatch_renames = swatch_renames;
                 self.depth = 0;
                 self.journal_note.clear();
                 for (uid, doc, selection, interaction, history) in snapshot {
