@@ -587,8 +587,12 @@ impl Node {
                 let o = crate::live::max_outset(children, symbols);
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
-            NodeKind::Envelope { content, .. } | NodeKind::Repeat(RepeatSpec { source: content, .. }) => {
+            NodeKind::Envelope { content, .. } => {
                 let o = crate::live::max_outset(content, symbols);
+                self.geometric(symbols).map(|b| b.inflate(o, o))
+            }
+            NodeKind::Repeat(r) => {
+                let o = crate::live::max_outset(r.repeated(), symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(&self.appearance, symbols),

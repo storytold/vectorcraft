@@ -883,16 +883,16 @@ impl RepeatSpec {
         self.copies_bounds(self.source_bounds()?, doc)
     }
     /// The bounds of all instances of a source measuring `source`, each placed by its transform
-    /// ([`Self::transforms`] for `doc`). A clipped Repeater's stay within its boundary's.
+    /// ([`Self::transforms`] for `doc`). A clipped Repeater with at least one copy measures as
+    /// its boundary's geometric bounds, matching its expanded clip group; without copies, `None`.
     pub(crate) fn copies_bounds(&self, source: Rect, doc: Option<&Document>) -> Option<Rect> {
         // Without a document the source's bounds are the ones `source` is: not measured twice.
         let transforms = if doc.is_none() { self.transforms_from(None, Some(source)) } else { self.transforms(doc) };
         let copies = transforms.into_iter().fold(None, |acc, m| craft_geom::union_opt(acc, Some(m.transform_rect_bbox(source))));
         match (&self.kind, self.boundary()) {
             (RepeatKind::Repeater(g), Some(b)) if g.clipped => {
-                let (c, b) = (copies?, b.geometric_bounds()?);
-                let r = c.intersect(b);
-                (r.width() >= 0.0 && r.height() >= 0.0).then_some(r)
+                copies?;
+                b.geometric_bounds()
             }
             _ => copies,
         }
@@ -1447,6 +1447,41 @@ mod tests {
     }
 
     #[test]
+    fn a_clipped_repeater_with_one_small_copy_keeps_its_bounds_when_expanded() {
+        let mut r = repeater(true);
+        if let RepeatKind::Repeater(g) = &mut r.kind {
+            (g.space_x, g.space_y) = (200.0, 200.0);
+        }
+        assert_eq!(r.instances(None), 1);
+        let out = r.expand(None);
+        let [g] = out.as_slice() else { panic!("one clip group") };
+        let NodeKind::Group { children, clip: true } = &g.kind else { panic!("a clip group") };
+        let boundary = children[0].geometric_bounds().unwrap();
+        let copy = children[1].geometric_bounds().unwrap();
+        assert_eq!(copy.center(), boundary.center());
+        assert!(copy.width() < boundary.width() && copy.height() < boundary.height());
+        assert_eq!(r.bounds(None), g.geometric_bounds());
+    }
+
+    #[test]
+    fn a_repeaters_visual_bounds_exclude_its_boundary_stroke() {
+        let stroke = Paint::solid(vectorcraft_color::Color::BLACK);
+        for clipped in [false, true] {
+            let mut r = repeater(clipped);
+            Arc::make_mut(&mut r.source[0]).appearance = Appearance::basic(Paint::None, stroke.clone(), 2.0).into();
+            let last = r.source.len() - 1;
+            Arc::make_mut(&mut r.source[last]).appearance = Appearance::basic(Paint::None, stroke.clone(), 80.0).into();
+            let n = Node::new(NodeId(3), NodeKind::Repeat(r.clone()));
+            let with_boundary_stroke = n.visual_bounds().unwrap();
+            let geometric = n.geometric_bounds().unwrap();
+            assert!(with_boundary_stroke.width() > geometric.width(), "the shape's stroke still counts");
+            Arc::make_mut(&mut r.source[last]).appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            let unpainted = Node::new(NodeId(3), NodeKind::Repeat(r));
+            assert_eq!(Some(with_boundary_stroke), unpainted.visual_bounds(), "the boundary's stroke does not count");
+        }
+    }
+
+    #[test]
     fn a_repeater_scales_and_turns_with_its_transform() {
         let mut r = repeater(true);
         r.transform(Affine::rotate(30f64.to_radians()) * Affine::scale(2.0), false);
@@ -1599,5 +1634,6 @@ mod tests {
         r.source[last] = Arc::new(Node::group(NodeId(3), vec![sq(0.0, 0.0, 100.0)]));
         assert!(r.expand(None).is_empty());
         assert_eq!(r.instances(None), 0);
+        assert_eq!(r.bounds(None), None);
     }
 }
