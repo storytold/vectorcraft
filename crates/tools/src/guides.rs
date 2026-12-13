@@ -36,6 +36,65 @@ use targets::{lines_near, object_boxes};
 
 pub const MAGENTA: [u8; 3] = [0xff, 0x3d, 0xfc];
 
+/// Angle matching against the fixed artwork for one selection rotation.
+pub(crate) struct RotationEdges {
+    original: Vec<(Point, Point)>,
+    selected: NodeId,
+    visible: Option<Rect>,
+    targets: Option<Targets>,
+    /// The original remains a target when Alt rotates a copy.
+    copy_targets: Option<Targets>,
+}
+
+impl RotationEdges {
+    pub(crate) fn begin(cx: &ToolContext) -> Option<Self> {
+        if !cx.smart_guides || !cx.alignment_guides {
+            return None;
+        }
+        let &[id] = cx.selection.objects.as_slice() else { return None };
+        let path = cx.doc.node(id)?.path_data()?;
+        // A bounding box is not an artwork edge. Use actual straight segments and limit
+        // the number of straight edges tested per drag, even for dense imported paths.
+        let original: Vec<_> = path
+            .subpaths
+            .iter()
+            .flat_map(|subpath| (0..subpath.segment_count()).map(move |index| (subpath, index)))
+            .filter(|(subpath, index)| subpath.segment_is_line(*index))
+            .take(64)
+            .map(|(subpath, index)| {
+                let segment = subpath.segment(index);
+                (segment.p0, segment.p3)
+            })
+            .collect();
+        if original.is_empty() {
+            return None;
+        }
+        Some(Self { original, selected: id, visible: None, targets: None, copy_targets: None })
+    }
+
+    pub(crate) fn overlays(&mut self, cx: &ToolContext, transform: Affine, copy: bool) -> Option<[Overlay; 2]> {
+        if !cx.smart_guides || !cx.alignment_guides {
+            return None;
+        }
+        let visible = snap::visible(cx);
+        if self.visible != visible {
+            self.visible = visible;
+            self.targets = None;
+            self.copy_targets = None;
+        }
+        let targets = if copy {
+            self.copy_targets.get_or_insert_with(|| Targets::for_angle_guides(cx, &[]))
+        } else {
+            self.targets.get_or_insert_with(|| Targets::for_angle_guides(cx, &[self.selected]))
+        };
+        self.original
+            .iter()
+            .filter_map(|&(a, b)| targets.parallel_edge(cx, transform * a, transform * b))
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, lines)| lines)
+    }
+}
+
 /// How Smart Guides look (Preferences › Smart Guides › Display Options): their colour, and whether
 /// the alignment lines and the anchor/path labels show. Snapping is the same either way.
 #[derive(Clone, Copy, Debug, PartialEq)]

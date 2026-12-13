@@ -1,7 +1,7 @@
 use super::snap::{Leave, meeting, seg_direction, touch_params};
 use super::{
-    Affine, Arc, BezPath, Document, FontDb, GlyphSnap, GuideStyle, Handle, HashSet, Line, Node, NodeId, NodeKind, OrientedBox, Overlay, ParamCurve,
-    ParamCurveNearest, PathSeg, Point, Rect, Ruler, Selection, Shape, SubPath, ToolContext, Vec2, layout_text,
+    Affine, Arc, BezPath, Document, FontDb, GlyphSnap, GuideStyle, Handle, HashSet, HitOptions, Line, Node, NodeId, NodeKind, OrientedBox, Overlay,
+    ParamCurve, ParamCurveNearest, PathSeg, Point, Rect, Ruler, Selection, Shape, SubPath, ToolContext, Vec2, layout_text,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +39,10 @@ pub struct Targets {
     /// dragged anchors ([`Self::for_anchor_drag`]) and selections moved by an anchor
     /// ([`Self::for_move_by_anchor`]).
     pub(super) segments: Vec<(Rect, PathSeg)>,
+    /// Artwork lines for angle guides, retaining whether each is a guide path.
+    pub(super) angle_segments: Vec<(Line, bool)>,
+    /// Built on the first request for matching edges during a gesture.
+    pub(super) straight_angles: std::sync::OnceLock<Vec<(f64, Line, bool)>>,
     /// Ruler guides, which pull a point into line where they run (Snap to Point).
     pub(super) rulers: Vec<Ruler>,
     /// The bounds of the objects a moved selection spaces itself evenly with (Spacing Guides):
@@ -73,6 +77,8 @@ enum Gather {
     Bounds,
     /// Its segments, which a dragged anchor lands on.
     Segments,
+    /// Its straight edges, clipped to the artwork visible through ancestor masks.
+    AngleEdges,
     /// Its segments, and its anchors as lines too: a drawn point lines up with them.
     Drawing,
 }
@@ -83,6 +89,24 @@ fn within<T>(sorted: &[T], key: impl Fn(&T) -> f64, v: f64, tol: f64) -> &[T] {
     let lo = sorted.partition_point(|e| key(e) < v - tol);
     let hi = sorted.partition_point(|e| key(e) <= v + tol);
     sorted.get(lo..hi).unwrap_or_default()
+}
+
+/// Whether any part of a line lies inside or on the viewport, including crossing lines.
+pub(super) fn line_visible(line: Line, rect: Rect) -> bool {
+    let d = line.p1 - line.p0;
+    let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
+    for (start, delta, low, high) in [(line.p0.x, d.x, rect.x0, rect.x1), (line.p0.y, d.y, rect.y0, rect.y1)] {
+        if delta == 0.0 {
+            if start < low || start > high {
+                return false;
+            }
+        } else {
+            let (a, b) = ((low - start) / delta, (high - start) / delta);
+            enter = enter.max(a.min(b));
+            leave = leave.min(a.max(b));
+        }
+    }
+    enter <= leave
 }
 
 /// Visit `nodes` and everything inside them, but the nodes in `skip`, the hidden nodes and
@@ -276,7 +300,7 @@ fn glyph_box(g: &vectorcraft_text::PositionedGlyph, bb: &Rect) -> [Point; 4] {
 
 impl Targets {
     pub fn collect(doc: &Document, exclude: &[NodeId], visible: Option<Rect>) -> Self {
-        Self::collect_inner(doc, exclude, None, visible, Gather::Bounds)
+        Self::collect_inner(doc, exclude, None, visible, Gather::Bounds, HitOptions::default())
     }
 
     /// Targets for moving the selection of `cx`: [`Self::collect`]'s but `exclude` (the selection,
@@ -297,7 +321,7 @@ impl Targets {
     }
 
     fn moving(cx: &ToolContext, exclude: &[NodeId], gather: Gather) -> Self {
-        let mut t = Self::collect_inner(cx.doc, exclude, None, None, gather).styled(cx);
+        let mut t = Self::collect_inner(cx.doc, exclude, None, None, gather, cx.hit_options()).styled(cx);
         if cx.spacing_guides {
             t.boxes = object_boxes(cx.doc, &cx.selection.objects);
         }
@@ -332,12 +356,69 @@ impl Targets {
     /// segments of `exclude` (the path being drawn, whose bounds grow with it) stay targets. With
     /// `glyphs` (Snap to Glyph on), live text gives the guides those options ask for.
     pub fn for_drawing(doc: &Document, exclude: &[NodeId], visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
-        let mut t = Self::collect_inner(doc, exclude, None, visible, Gather::Drawing);
+        Self::for_drawing_in_view(doc, exclude, visible, glyphs, HitOptions::default())
+    }
+
+    /// Drawing targets with clipping geometry evaluated in the active view and isolation scope.
+    pub(super) fn for_drawing_in_view(
+        doc: &Document,
+        exclude: &[NodeId],
+        visible: Option<Rect>,
+        glyphs: Option<GlyphSnap>,
+        hit_options: HitOptions,
+    ) -> Self {
+        let mut t = Self::collect_inner(doc, exclude, None, visible, Gather::Drawing, hit_options);
         t.push_paths(doc, exclude, true);
         if let Some(o) = glyphs {
             t.push_glyphs(doc, exclude, visible, o);
         }
         t.index()
+    }
+
+    /// Edges from the fixed artwork currently in view. A rotation can refresh the targets when the
+    /// view changes while the tool preview moves or copies objects in the shown document.
+    pub(crate) fn for_angle_guides(cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        let fixed = cx.interaction_doc.unwrap_or(cx.doc);
+        Self::collect_inner(fixed, exclude, None, super::snap::visible(cx), Gather::AngleEdges, cx.hit_options()).styled(cx)
+    }
+
+    /// Mark the tested straight line and its nearest artwork edge with the same direction.
+    pub(crate) fn parallel_edge(&self, cx: &ToolContext, a: Point, b: Point) -> Option<(f64, [Overlay; 2])> {
+        use std::f64::consts::PI;
+        const ANGLE_TOLERANCE: f64 = PI / 360.0;
+        let minimum_length = cx.tol(5.0);
+        let d = b - a;
+        if !cx.smart_guides || !cx.alignment_guides || !self.style.lines || d.hypot() < minimum_length {
+            return None;
+        }
+        let dir = |v: Vec2| v.y.atan2(v.x).rem_euclid(PI);
+        let angle = dir(d);
+        // Existing horizontal and vertical alignment guides already cover the page axes.
+        if angle.min(PI - angle) <= ANGLE_TOLERANCE || (angle - PI / 2.0).abs() <= ANGLE_TOLERANCE {
+            return None;
+        }
+        let indexed = self.straight_angles.get_or_init(|| {
+            let mut lines: Vec<_> = self
+                .angle_segments
+                .iter()
+                .filter(|(line, _)| (line.p1 - line.p0).hypot2() > 1e-12)
+                .map(|(line, guide)| (dir(line.p1 - line.p0), *line, *guide))
+                .collect();
+            lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+            lines
+        });
+        let midpoint = a.midpoint(b);
+        let visible = super::snap::visible(cx);
+        let (distance, nearest) = within(indexed, |(angle, _, _)| *angle, angle, ANGLE_TOLERANCE)
+            .iter()
+            .filter(|(_, _, guide)| !guide || cx.guides_visible)
+            .map(|(_, line, _)| *line)
+            .filter(|line| visible.is_none_or(|v| line_visible(*line, v)))
+            .filter(|line| (line.p1 - line.p0).hypot() >= minimum_length)
+            .map(|line| (line.nearest(midpoint, 1e-6).distance_sq, line))
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))?;
+        let color = self.style.color;
+        Some((distance, [Overlay::Line { a, b, color, dashed: false }, Overlay::Line { a: nearest.p0, b: nearest.p1, color, dashed: false }]))
     }
 
     /// Targets for the ends of a measurement: [`Self::collect`]'s, and with `glyphs` (Snap to Glyph
@@ -354,7 +435,7 @@ impl Targets {
     /// Targets for a dragged direction handle of path `id`: the other art, and the anchors of `id`
     /// (its bounds and the segments through the handle move with it, so they would chase it).
     pub fn for_handle(doc: &Document, id: NodeId) -> Self {
-        let mut t = Self::collect_inner(doc, &[id], None, None, Gather::Bounds);
+        let mut t = Self::collect_inner(doc, &[id], None, None, Gather::Bounds, HitOptions::default());
         t.push_paths(doc, &[id], false);
         t.index()
     }
@@ -548,7 +629,7 @@ impl Targets {
     /// Targets for dragging artboard `index`: everything except that artboard and `exclude` (the
     /// art that moves along with it).
     pub fn for_artboard(doc: &Document, index: usize, exclude: &[NodeId]) -> Self {
-        Self::collect_inner(doc, exclude, Some(index), None, Gather::Bounds)
+        Self::collect_inner(doc, exclude, Some(index), None, Gather::Bounds, HitOptions::default())
     }
 
     /// Targets for dragging the direct-selected anchors of `sel` (and its objects selected as a
@@ -556,7 +637,7 @@ impl Targets {
     /// the paths being reshaped (their bounds move along, so they are no targets). A single anchor
     /// also keeps to the extensions of the straight segments it ends (#2120).
     pub fn for_anchor_drag(doc: &Document, sel: &Selection) -> Self {
-        let mut t = Self::collect_inner(doc, &sel.objects, None, None, Gather::Segments);
+        let mut t = Self::collect_inner(doc, &sel.objects, None, None, Gather::Segments, HitOptions::default());
         let (mut anchors, mut segments) = (BUDGET, BUDGET);
         // With several anchors moving, the one under the pointer is not known here, and the
         // others' extensions don't run through it.
@@ -617,7 +698,14 @@ impl Targets {
         }
     }
 
-    fn collect_inner(doc: &Document, exclude: &[NodeId], skip_artboard: Option<usize>, visible: Option<Rect>, gather: Gather) -> Self {
+    fn collect_inner(
+        doc: &Document,
+        exclude: &[NodeId],
+        skip_artboard: Option<usize>,
+        visible: Option<Rect>,
+        gather: Gather,
+        hit_options: HitOptions,
+    ) -> Self {
         let mut t = Targets::default();
         let add_rect = |t: &mut Targets, r: Rect, kind: Kind| {
             let c = r.center();
@@ -661,9 +749,23 @@ impl Targets {
                     }
                     budget = budget.saturating_sub(1);
                 }
-                if gather != Gather::Bounds {
+                if gather != Gather::Bounds && segment_budget != 0 {
+                    let clips = matches!(gather, Gather::AngleEdges | Gather::Drawing)
+                        .then(|| vectorcraft_doc::hit::AncestorClips::new(doc, n.id, hit_options));
                     for sp in &path.subpaths {
+                        let start = t.segments.len();
                         t.push_segments(sp, |_| false, &mut segment_budget);
+                        if let Some(clips) = &clips {
+                            t.angle_segments.extend(
+                                t.segments[start..]
+                                    .iter()
+                                    .flat_map(|(_, segment)| match segment {
+                                        PathSeg::Line(line) => clips.clip_line(*line),
+                                        _ => Vec::new(),
+                                    })
+                                    .map(|line| (line, n.is_guide())),
+                            );
+                        }
                     }
                 }
             }
