@@ -9037,9 +9037,11 @@ fn the_canvas_measures_the_document_once_per_drawing_snapshot() {
 
     app.run("view.setZoom", json!({"zoom": 200, "center": [30, 40]})).unwrap();
     app_step(&mut app, &ctx, vec![]);
-    let win = crate::doc_windows::current(&app).unwrap();
     let scheme = crate::app::view::zoom_scheme(None, 1.0);
-    let size = |app: &mut VectorcraftApp| super::view_target(app, win, &scheme).document;
+    let size = |app: &mut VectorcraftApp| {
+        let win = crate::doc_windows::current(app).unwrap();
+        super::view_target(app, win, &scheme).document
+    };
     let original = size(&mut app);
     assert_eq!((original.width, original.height), (400.0, 300.0), "the view uses the full drawing size at any zoom");
     assert_eq!(measures() - before, 0, "pan and zoom keep that measurement");
@@ -9067,7 +9069,7 @@ fn the_canvas_measures_the_document_once_per_drawing_snapshot() {
         app.session.execute("document.activate", &json!({"index": 0})).unwrap();
         assert_eq!(size(&mut app), larger, "the first drawing keeps its measurement");
         app.session.execute("document.activate", &json!({"index": 1})).unwrap();
-        let other = super::view_target(&mut app, (1, 0), &scheme).document;
+        let other = size(&mut app);
         assert_eq!((other.width, other.height), (200.0, 100.0), "the second drawing has its own size");
     }
     assert_eq!(measures() - before, 1, "the new document is measured once, and the first keeps its measure");
