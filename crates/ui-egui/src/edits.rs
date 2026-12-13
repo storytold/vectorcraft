@@ -448,7 +448,7 @@ mod tests {
 
     fn app() -> VectorcraftApp {
         let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        app.run("file.new", json!({"width": 200, "height": 100, "created": null})).unwrap();
         app
     }
 
