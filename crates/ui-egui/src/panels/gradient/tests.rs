@@ -203,6 +203,131 @@ fn gradient_fill_uses_the_last_ramp_for_a_mixed_selection() {
     }
 }
 
+/// Every text run participates in choosing the draft, including a later non-gradient run.
+#[test]
+fn text_run_fill_drafts_compare_every_run() {
+    for (different, invalid) in [(true, false), (false, false), (true, true)] {
+        let mut app = app(json!({"gradient": {"stops": [
+            {"offset": 0, "color": "#ad173d"}, {"offset": 1, "color": "#0048bd"}
+        ]}}));
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "fill": "#20965f"})).unwrap();
+        app.run(
+            "text.setRangeStyle",
+            json!({"id": id, "start": 1, "end": 2,
+            "fill": if different { "#0048bd" } else { "#20965f" }, "size": 30}),
+        )
+        .unwrap();
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else {
+            panic!("text fixture")
+        };
+        assert_eq!(text.runs.len(), 2, "uniform fills still span distinct styles");
+        if invalid {
+            app.run("swatch.new", json!({"name": "Text ink", "color": {"c": 80, "m": 30, "y": 0, "k": 10}, "spot": true})).unwrap();
+            let stop = &mut app.session.last_gradient.gradient.stops[1];
+            stop.set_color(Color::cmyk(0.8, 0.3, 0.0, 0.1), Some(("Text ink".into(), 1.0)));
+            stop.plates = Some([f32::NAN, 0.0, 0.0, 0.0]);
+        }
+        let expected = if different { app.session.last_gradient.gradient.stops[0].color } else { Color::rgb8(32, 150, 95) };
+        let before = app.session.doc().unwrap().doc.clone();
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let mut rig = Rig::new(app);
+        if invalid && different {
+            let first = rig.at("Color stop 1 of 2");
+            let last = rig.at("Color stop 2 of 2");
+            rig.drag(last, last - (last - first) * 0.25);
+            assert_eq!(rig.app().session.doc().unwrap().doc, before);
+            assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+            assert!(rig.app().ui.status.contains("plates"));
+        } else {
+            rig.click("Gradient Fill");
+            let app = rig.app();
+            let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else {
+                panic!("text remains editable")
+            };
+            assert!(text.runs.iter().all(|run| matches!(&run.style.fill, Paint::Gradient(g) if g.gradient.stops[0].color == expected)));
+            drop(app);
+            rig.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(rig.app().session.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
+fn solid_fill_drafts_compare_swatch_links_and_tints() {
+    for difference in ["same", "link", "tint", "unlinked"] {
+        let mut app = app(json!({"gradient": {"stops": [
+            {"offset": 0, "color": "#ad173d"}, {"offset": 1, "color": "#0048bd"}
+        ]}}));
+        for name in ["Ink one", "Ink two"] {
+            app.run("swatch.new", json!({"name": name, "color": "#ffffff", "spot": true})).unwrap();
+        }
+        let first = app.session.active().unwrap().selection.objects[0].0;
+        app.run("paint.setFill", json!({"swatch": "Ink one", "tint": 45})).unwrap();
+        let fill = active_paint(&app);
+        let second = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        let params = match difference {
+            "link" => json!({"swatch": "Ink two", "tint": 45}),
+            "tint" => json!({"swatch": "Ink one", "tint": 75}),
+            "unlinked" => json!({"color": "#ffffff"}),
+            _ => json!({"swatch": "Ink one", "tint": 45}),
+        };
+        app.run("paint.setFill", params).unwrap();
+        assert_eq!(active_paint(&app).color(), fill.color(), "only metadata differs");
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        let expected = if difference == "same" { app.session.gradient_from_fill_color(&fill).unwrap() } else { app.session.last_gradient.clone() };
+        let before = app.session.doc().unwrap().doc.clone();
+        let mut rig = Rig::new(app);
+        rig.click("Gradient Fill");
+        for id in [first, second] {
+            rig.app().run("select.set", json!({"ids": [id]})).unwrap();
+            assert_eq!(current(&rig.app()).unwrap().gradient.stops, expected.gradient.stops, "{difference}");
+        }
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(rig.app().session.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn text_run_fill_drafts_detect_a_gradient_followed_by_a_solid() {
+    for all_gradients in [false, true] {
+        let mut app = app(json!({"gradient": {}}));
+        let mut first = current(&app).unwrap();
+        first.gradient.stops[0].color = Color::rgb8(32, 150, 95);
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 1, "end": 2, "fill": "#0048bd", "size": 30})).unwrap();
+        app.session
+            .edit("Text fixture", |doc, _| {
+                let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+                assert_eq!(text.runs.len(), 2);
+                text.runs[0].style.fill = Paint::Gradient(Box::new(first.clone()));
+                if all_gradients {
+                    text.runs[1].style.fill = Paint::Gradient(Box::new(first.clone()));
+                }
+                Ok(())
+            })
+            .unwrap();
+        let expected = app.session.last_gradient.gradient.stops.clone();
+        let before = app.session.doc().unwrap().doc.clone();
+        let mut rig = Rig::new(app);
+        rig.click("Gradient Fill");
+        if all_gradients {
+            assert_eq!(rig.app().session.doc().unwrap().doc, before, "existing text gradients keep their edit path");
+        } else {
+            let app = rig.app();
+            let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+                panic!("editable text")
+            };
+            assert!(text.runs.iter().all(|run| matches!(&run.style.fill, Paint::Gradient(g) if g.gradient.stops == expected)));
+            drop(app);
+            rig.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(rig.app().session.doc().unwrap().doc, before);
+        }
+    }
+}
+
 /// A placed radial ramp followed by a solid fill, selected in either order.
 fn mixed_gradient_app(gradient_first: bool) -> (VectorcraftApp, [u64; 2]) {
     let mut app = app(json!({ "gradient": {
