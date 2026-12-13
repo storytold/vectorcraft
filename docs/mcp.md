@@ -826,6 +826,12 @@ The wheel scrolls and zooms the view, and a middle-button drag or a drag with Sp
 canvas do not reach the tools or sample a color.
 `ui.colorPanel {"recentColors": false}` unchecks the panel menu's Show Recent Colors, which hides the Color panel's
 Recent Colors row, and `true` shows it again; applied colors still join the list while it is hidden.
+`ui.colorPanel {"popup": true, "options": false}` hides the options in the pop-ups that show the Color panel: the Color
+Mixer of the Fill and Stroke chips (Control bar and Properties panel) and the gradient stop's. With `popup` true,
+`options` and `recentColors` set and answer the pop-ups' own choices, which start shown; without it, or with `false`,
+they are the Color panel's. The gradient stop's pop-up has no Recent Colors row, so `recentColors` does not change it.
+`mode` and `rgbPercent` are the same for both. The menu commands `colorPanel.toggleOptions`
+and `colorPanel.showRecentColors` take `popup` too.
 `ui.colorPanel {"rgbPercent": true}` shows the Color panel's RGB fields in percent, as a double-click right of an RGB
 field does, and `false` shows them from 0 to 255 again. `ui.colorRgbPercent` (Toggle RGB Percent in the command
 palette and Keyboard Shortcuts) switches between the two and answers true when the fields show in percent.
@@ -11956,6 +11962,8 @@ the dialog or after it closes.
 
 `gridlineEvery` (72 pt by default) and `gridSubdivisions` (8 by default) set the document grid that View › Show Grid
 draws, and View › Snap to Grid snaps to its subdivisions. Changing either sets the grid of every open document.
+Smart Guides preferences › Force Snap to Grid (`forceSnapToGrid`, on by default) pulls to the nearest grid line
+at any distance. Turn it off to leave edits free until they come within two pixels on screen of a grid line.
 `file.new` gives a new document that grid, and `document.open`, `file.newFromTemplate` and `file.revert` give it to
 every document they read except a native file and the native document that an SVG, PDF, `.ai` or EPS file carries
 (`restored: true`), which keep the grid they were saved with.
@@ -12156,6 +12164,15 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   dimmed, the press runs what the same chord without Shift is bound to.
 - `missingGlyphProtection` (on by default): `text.setStyle` and `text.setRangeStyle` changing the font leave the
   characters the new font has no glyph for in the font that had one.
+- `keepPointTypeInPlace` (off by default): Preferences › Type › Keep Point Type in Place When Changing Alignment. On,
+  the alignment buttons of the Paragraph panel, the Control bar and the Properties panel, the alignment shortcuts
+  (`type.alignLeft`, `type.alignCenter`, `type.alignRight`, `type.justifyLeft` and `type.justifyAll`) and Reset Panel
+  send `text.setStyle {justify, keepPosition: true}`, with a Type tool editing the text too, so the longest line of
+  point type stays where it is. Off, the lines move about the point the type was placed at. It is VectorCraft's own
+  option. `text.setStyle` does not read it: give `keepPosition` yourself. A paragraph style that sets an alignment
+  leaves the object on its anchor. Reset Panel keeps the text in place when it sets the alignment; the other
+  formatting it takes off, such as the direction, indents, a list marker or tab stops, moves the text as it does with
+  the preference off.
 - `typeSelectionByPathOnly` (off by default): on, the Selection tools (`pointer_gesture` with `selection`, and the
   mouse) pick type on its type path only — the baseline of each of its lines (a vertical column's centre line), area
   type's frame, type on a path's path — within `selectionTolerance`; a click among the glyphs, between the lines or
@@ -16409,6 +16426,16 @@ paragraph styles carry the set, and Reset Panel sets Line-end Punctuation Half W
 the type is left as it was. One undo step. `.ai` editing data does not hold the set: a save reports a paragraph with
 any set other than None or Line-end Punctuation Half Width as left out, and the paragraph reads back without it.
 
+With East Asian options shown, **Before Latin Text** and **After Latin Text** independently set the gap at a
+Japanese–Latin boundary. The values are percentages of the adjacent Japanese character's em, from 0 to 100.
+The controls also apply to Latin digits. In vertical text, tate-chu-yoko blocks, including grouped digits,
+keep both surrounding gaps unchanged. **Use Mojikumi Preset Spacing** clears both overrides. Choosing a different
+Mojikumi Set changes its punctuation rules and the spacing on sides that follow the preset.
+
+`text.setFormat` accepts `mojikumiBeforeRoman` and `mojikumiAfterRoman`. Give a percentage to override that side,
+or `"preset"` to restore the set's value for that side. Omit either key to keep its current setting. An invalid
+value rejects the edit. The overrides apply to the targeted paragraphs and are saved in VectorCraft documents.
+
 ```json
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"mojikumi":"yakumonoHankaku"}}}
 ```
@@ -17640,6 +17667,18 @@ stops, the command changes nothing and records no undo step. `text.tabs.set` rej
 8 characters, a position outside 0 to 100000 pt, and more than 256 stops unless every paragraph it targets already
 holds at least that many, so stops can be removed from a paragraph that holds more. It sorts the stops by position and
 keeps the first of stops at one position.
+
+`text.setStyle {justify, keepPosition: true}` also moves point type so the longest of all its lines stays where it is,
+the last of them when several are equally long; by default the object stays on its anchor and its lines move. Type with
+one line does not move at all. With a range, the object moves only when its longest line is in a paragraph the command
+aligns; otherwise the other paragraphs move about the anchor. The move follows turned, scaled and vertical type, and
+gradients and patterns placed on the characters stay with them; one that paints characters of one style over several
+lines stays with the longest of those lines, and the others can shift against it. The leader of a tab repeats on a grid
+measured from the anchor, so its characters can shift by less than one repeat. A justified alignment aligns point
+type to its side, so `justifyAll` keeps it as `left` does. A size, font or other character attribute in the same call
+changes the type about its anchor first, as it does without `keepPosition`, and the alignment then keeps the line that
+gives. Area type and type on a path are aligned and do not move. The alignment and the move are one undo step, and there
+is none when every paragraph already has the alignment. A `keepPosition` that is text or a number fails.
 
 `text.setFormat {paragraphIndents: [{id, start, leftIndent?, firstLineIndent?}…]}` gives each paragraph indents of its
 own in one call: each entry names one paragraph of a type object by the byte `start` where the paragraph begins, and
@@ -19137,7 +19176,7 @@ right/left/down/up; none stored means the smooth mesh through the points, as old
 shows its mesh; the Mesh tool and Direct Selection drag its points and the clicked point's handles, and the Mesh tool
 adds a row and a column where it clicks inside. `object.mesh.addLine`, and `object.mesh.create` with `at`, take a point exactly on
 the mesh's outline (within a millionth of a point) on any side without `tolerance`; a point outside needs `tolerance`. `object.mesh.addLine` at a point that is already a mesh
-point adds no line and records no undo step unless its `color` changes a gradient mesh's point (a mesh envelope's points
+point adds no line and records no undo step unless its `color` or `swatch` changes a gradient mesh's point (a mesh envelope's points
 have no color). `press_key` Escape during a drag of a point or handle of a mesh
 envelope or a gradient mesh cancels it: the point goes back and no undo step is added.
 
@@ -19192,7 +19231,8 @@ bar shows the first picked point's opacity.
 
 A solid color dragged from the Color or Swatches panel or a Fill proxy and dropped on a selected gradient mesh, while the
 Fill proxy is active, recolors the mesh point under the pointer (within 5 screen pixels), else the four points around the
-patch there, as `object.mesh.setPointColor {id, points, color, keepModel: true}`. With a gradient mesh selected and a
+patch there, as `object.mesh.setPointColor {id, points, color, keepModel: true}` (with `swatch` and `tint` instead for a
+color linked to a swatch of the document). With a gradient mesh selected and a
 solid fill color set, a plain Eyedropper click does the same with the fill color: on a point of any selected mesh, or
 inside a patch of the selected mesh the click hits. A gradient, a pattern, a fill of None, a stroke proxy or a mesh that
 is not selected keeps the earlier behavior (the whole object takes the paint, and the Eyedropper copies the appearance),
@@ -19202,7 +19242,14 @@ the 5-pixel reach is VectorCraft's own.
 
 `object.mesh.movePoints {id, points: [index…], dx, dy}` (or `{items: [{id, points}…], dx, dy}` over several meshes)
 moves points by (dx, dy), their handles with them; `object.mesh.setPointColor` takes `points` or `items` the same
-way to colour or fade several points at once. An index out of range, an index that is not a whole number ≥ 0, or a
+way to colour or fade several points at once. `object.mesh.setPointColor` and `object.mesh.addLine` take a color swatch
+by `swatch` instead of `color`, at `tint` % of a global or spot one; a swatch that does not exist, and a `tint` without
+`swatch`, are refused. Points colored from a global or spot swatch (by these commands, by `paint.setFill` on picked
+points, or by `object.mesh.create` on an object filled with it) stay linked to it: an edit of the swatch recolors them
+at their tint, separations print a spot ink's tints on its plate, and new lines between them take the tint between.
+Smooth PDF shadings preserve spot inks in a supported Separation or DeviceN space; a DeviceN shading supports at most
+32 total colorants, including process inks. PDF export warns when inks cannot share that space or when expansion of a
+translucent mesh, or another mesh that cannot be written as a smooth shading, drops spot ink from mixed areas. A plain color drops the link. An index out of range, an index that is not a whole number ≥ 0, or a
 move past the coordinate range fails and changes nothing. A call that changes no point (no points named, a move by
 (0, 0), the colour a point already has) changes nothing and records no undo step.
 

@@ -19,6 +19,301 @@ use crate::panels::actions::tests_support::{cancel_dialog, is_open};
 use crate::tests::taskbar::{BAR, click, offer, on_canvas};
 
 #[test]
+fn canvas_accessibility_describes_selection_and_announces_committed_changes() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 45, "y": 70, "width": 80, "height": 35})).unwrap()["id"].clone();
+    app.run("object.setProps", json!({"id": id, "name": "Cut profile"})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let frame = |app: &mut VectorcraftApp, time| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), time: Some(time), ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.expect("the frame publishes accessibility nodes").nodes
+    };
+    let description = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)]| {
+        nodes
+            .iter()
+            .find(|(_, node)| node.role() == egui::accesskit::Role::Canvas && node.label() == Some("Document"))
+            .and_then(|(_, node)| node.description().map(str::to_owned))
+    };
+    let announced = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], text: &str| {
+        nodes.iter().any(|(_, node)| {
+            node.role() == egui::accesskit::Role::Status
+                && node.live() == Some(egui::accesskit::Live::Polite)
+                && node.label().is_some_and(|label| label.contains(text))
+        })
+    };
+    app.run("select.none", json!({})).unwrap();
+    // Synthetic frame times stay beyond the status hold between actions.
+    frame(&mut app, 10.0);
+    frame(&mut app, 20.0);
+
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let nodes = frame(&mut app, 30.0);
+    let selected = description(&nodes).expect("the canvas describes the selection");
+    assert!(announced(&nodes, "1 object selected."), "selection changed outside the canvas");
+    assert!(selected.contains("1 object selected."), "{selected}");
+    assert!(selected.contains("Rectangle, Cut profile"), "{selected}");
+    for value in ["X 45", "Y 70", "width 80", "height 35"] {
+        assert!(selected.contains(value), "{selected}");
+    }
+    app.run("object.move", json!({"dx": 4, "dy": -3})).unwrap();
+    let nodes = frame(&mut app, 60.0);
+    let moved = description(&nodes).expect("the canvas reports the moved object");
+    assert!(moved.contains("X 49") && moved.contains("Y 67"), "{moved}");
+    assert!(!announced(&nodes, "object selected."), "geometry alone does not announce a selection");
+
+    app.run("artboard.setProps", json!({"index": 0, "videoRulerPixelAspectRatio": 2.0})).unwrap();
+    app.ui.view.video_rulers = true;
+    let video = description(&frame(&mut app, 70.0)).expect("the canvas uses the video rulers");
+    assert!(video.contains("X 24.5") && video.contains("Y 67") && video.contains("width 40") && video.contains("height 35"), "{video}");
+
+    app.run("select.none", json!({})).unwrap();
+    let nodes = frame(&mut app, 80.0);
+    assert_eq!(description(&nodes).as_deref(), Some("No artwork selected."));
+    assert!(announced(&nodes, "No artwork selected."));
+
+    let canvas = canvas_id(doc_windows::current(&app).unwrap());
+    ctx.memory_mut(|memory| memory.request_focus(canvas));
+    frame(&mut app, 90.0);
+    assert!(ctx.memory(|memory| memory.has_focus(canvas)));
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let nodes = frame(&mut app, 100.0);
+    assert!(announced(&nodes, "1 object selected."), "an existing canvas focus also needs a live update");
+    assert!(ctx.memory(|memory| memory.has_focus(canvas)));
+
+    let whole = description(&nodes).expect("the canvas describes the whole artwork");
+    assert!(!whole.contains("Partially selected."), "{whole}");
+    let objects = app.session.active().unwrap().selection.objects.clone();
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 1]]})).unwrap();
+    let nodes = frame(&mut app, 110.0);
+    let partial = description(&nodes).expect("the canvas describes the partial artwork selection");
+    assert_eq!(app.session.active().unwrap().selection.objects, objects, "the enclosing artwork stays selected");
+    assert_eq!(partial, format!("{whole} Partially selected. Anchors selected."));
+    assert!(announced(&nodes, &partial), "the polite announcement includes the partial scope");
+
+    app.run("select.segments", json!({"id": id, "segments": [[0, 1]]})).unwrap();
+    let nodes = frame(&mut app, 120.0);
+    assert_eq!(app.session.active().unwrap().selection.objects, objects, "a segment keeps the same enclosing artwork");
+    let segment = description(&nodes).expect("the canvas describes the selected segment category");
+    assert_eq!(segment, format!("{whole} Partially selected. Segments selected."));
+    assert_ne!(segment, partial, "segment movement endpoints are not described as selected anchors");
+    assert!(announced(&nodes, &segment), "switching directly from anchors to segments has a polite announcement");
+
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let nodes = frame(&mut app, 130.0);
+    assert_eq!(description(&nodes).as_deref(), Some(whole.as_str()));
+    assert!(announced(&nodes, &whole), "returning to whole artwork selection is announced");
+
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    frame(&mut app, 140.0);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    frame(&mut app, 150.0);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let nodes = frame(&mut app, 160.0);
+    assert_eq!(description(&nodes).as_deref(), Some("No artwork selected."));
+    assert!(announced(&nodes, "No artwork selected."), "returning to the document reports its new selection");
+}
+
+#[test]
+fn canvas_accessibility_refreshes_preview_bounds_and_keeps_literal_text_labels() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 45, "y": 70, "width": 80, "height": 35})).unwrap()["id"].clone();
+    app.run("object.setProps", json!({"id": id, "name": "Cut profile"})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
+    app.run("stroke.set", json!({"weight": 4})).unwrap();
+    let win = doc_windows::current(&app).unwrap();
+    let (selected, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 30.0);
+    let objects = app.session.active().unwrap().selection.objects.clone();
+    let geometric = app.session.transform_bounds(&objects).unwrap();
+    app.session.prefs.use_preview_bounds = true;
+    let (preview, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 40.0);
+    let bounds = app.session.transform_bounds(&objects).unwrap();
+    assert!(bounds.width() > geometric.width() && bounds.height() > geometric.height());
+    assert_ne!(preview, selected, "the stroke changes the described measurement");
+    let units = app.session.general_unit();
+    assert!(preview.contains(&format!("width {}", units.format(bounds.width()))), "{preview}");
+    assert!(preview.contains(&format!("height {}", units.format(bounds.height()))), "{preview}");
+    assert_eq!(app.session.active().unwrap().selection.objects, objects);
+    assert!(!announced.is_some_and(|label| label.contains("object selected.")), "measurement preferences do not announce a selection");
+    app.session.prefs.use_preview_bounds = false;
+    let (restored, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 50.0);
+    assert_eq!(restored, selected);
+    assert_eq!(app.session.active().unwrap().selection.objects, objects);
+    assert!(!announced.is_some_and(|label| label.contains("object selected.")));
+
+    let text = app.run("text.create", json!({"x": 10, "y": 40, "text": "<Type>"})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [text]})).unwrap();
+    let (text, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 170.0);
+    assert!(text.contains("Type, <Type>"), "the actual text keeps its Layers label: {text}");
+}
+
+#[test]
+fn canvas_accessibility_reports_partial_scope_with_bounded_detail() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    let ids: Vec<_> = (0..7)
+        .map(|i| {
+            let id = app.run("shape.rectangle", json!({"x": i * 30, "y": 70, "width": 20, "height": 35})).unwrap()["id"].clone();
+            app.run("object.setProps", json!({"id": id, "name": format!("Artwork {i}")})).unwrap();
+            id
+        })
+        .collect();
+    let (last, detailed) = ids.split_last().expect("the selection exceeds the detailed list");
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    for id in detailed {
+        app.run("select.anchors", json!({"id": id, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    }
+    let win = doc_windows::current(&app).unwrap();
+    let (before, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 0.1);
+    assert!(before.contains("7 objects selected.") && before.contains("1 more selected object."), "{before}");
+    assert_eq!(before.matches("Partially selected.").count(), 6, "{before}");
+    assert!(!before.contains("Artwork 6"), "the seventh object has no detailed entry: {before}");
+
+    app.run("select.anchors", json!({"id": last, "anchors": [[0, 1]], "mode": "add"})).unwrap();
+    let (after, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 0.5);
+    assert_eq!(after, format!("{before} Additional artwork is partially selected."));
+    assert!(announced.is_some_and(|label| label.contains(&after)), "the change beyond the detailed list is announced");
+
+    app.run("select.set", json!({"ids": ids})).unwrap();
+    let instance = app.run("symbol.new", json!({"name": "Sample", "type": "dynamic"})).unwrap()["id"].clone();
+    let (whole, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 0.9);
+    app.run("symbol.instance.selectPart", json!({"id": instance, "path": [0]})).unwrap();
+    let (part, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 1.3);
+    assert_eq!(part, format!("{whole} Partially selected."));
+    assert!(announced.is_some_and(|label| label.contains(&part)), "a symbol part changes the enclosing artwork's announced scope");
+}
+
+fn canvas_selection_frame(
+    app: &mut VectorcraftApp,
+    ctx: &egui::Context,
+    win: doc_windows::Win,
+    kind: BodyKind,
+    time: f64,
+) -> (String, Option<String>) {
+    app.sync_views();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), ..Default::default() };
+    let out = crate::testing::part_frame(app, ctx, raw, |app, ui| {
+        show_document(app, ui, win, kind);
+    });
+    let nodes = out.platform_output.accesskit_update.expect("the canvas publishes accessibility nodes").nodes;
+    let text = nodes
+        .iter()
+        .find(|(_, node)| node.role() == egui::accesskit::Role::Canvas && node.label() == Some("Document"))
+        .and_then(|(_, node)| node.description())
+        .expect("the canvas describes its own document's selection")
+        .to_owned();
+    let announced = nodes
+        .iter()
+        .filter(|(_, node)| node.role() == egui::accesskit::Role::Status && node.live() == Some(egui::accesskit::Live::Polite))
+        .find_map(|(_, node)| node.label().map(str::to_owned));
+    (text, announced)
+}
+
+#[test]
+fn canvas_accessibility_describes_an_inactive_document_without_consuming_its_announcement() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 45, "y": 70, "width": 80, "height": 35})).unwrap()["id"].clone();
+    app.run("object.setProps", json!({"id": id, "name": "Background artwork"})).unwrap();
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    app.run("document.setUnits", json!({"units": "Inches"})).unwrap();
+    app.run("document.setRulerOrigin", json!({"x": 9, "y": 12, "artboard": 0})).unwrap();
+    let win = doc_windows::current(&app).unwrap();
+    let (whole, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 0.1);
+    assert!(!announced.is_some_and(|label| label.contains(&whole)), "the first view initializes without an unsolicited announcement");
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    app.run("document.setRulerOrigin", json!({"x": 100, "y": 120, "artboard": 0})).unwrap();
+    let other = doc_windows::current(&app).unwrap();
+    let (empty, announced) = canvas_selection_frame(&mut app, &ctx, other, BodyKind::Live, 0.5);
+    assert!(!announced.is_some_and(|label| label.contains(&empty)), "a new destination still initializes normally");
+    let (inactive, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Pane, 0.9);
+    assert_eq!(inactive, whole, "the inactive pane describes its document, not the active empty document");
+    assert!(inactive.contains("Background artwork"), "{inactive}");
+    assert!(!announced.is_some_and(|label| label.contains(&inactive)), "an inactive canvas only publishes its description");
+    let (x, y, origin) = super::rulers::texts(&app, win);
+    assert_ne!(origin, super::rulers::texts(&app, other).2, "each window uses its document's ruler origin");
+    let unit = app.session.documents().get(win.0).expect("the original document is still open").doc.units;
+    for (label, distance) in [("X", x.units.distance(45.0, origin.x)), ("Y", y.units.distance(70.0, origin.y))] {
+        let ruler_value = unit.format(distance * unit.points());
+        assert!(inactive.contains(&format!("{label} {ruler_value}")), "the description matches its own rulers: {inactive}");
+    }
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 1]]})).unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let (partial, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Pane, 1.3);
+    assert_eq!(partial, format!("{whole} Partially selected. Anchors selected."));
+    assert!(!announced.is_some_and(|label| label.contains(&partial)), "the inactive pane leaves its committed selection intact");
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let (activated, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 1.7);
+    assert_eq!(activated, partial);
+    assert!(
+        announced.is_some_and(|label| label.contains(&activated)),
+        "activation still announces the change already described by the inactive canvas"
+    );
+
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    canvas_selection_frame(&mut app, &ctx, other, BodyKind::Live, 2.1);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let (returned, announced) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 2.5);
+    assert!(!ctx.memory(|memory| memory.has_focus(canvas_id(win))), "focus stays outside the canvas");
+    assert_eq!(returned, partial, "the destination's selection has not changed since its last visit");
+    assert!(
+        announced.is_some_and(|label| label.contains(&returned)),
+        "returning from another live document announces the existing destination selection"
+    );
+}
+
+#[test]
+fn canvas_accessibility_measures_inactive_text_in_its_own_composite_font() {
+    const FAMILY: &str = "Canvas Accessibility Inactive Composite Font";
+    let font = |size| json!({"name": FAMILY, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Source Sans 3", "size": size}}});
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("type.compositeFonts.set", json!({"fonts": [font(50)]})).unwrap();
+    let own_fonts = app.session.active().unwrap().doc.composite_fonts.clone();
+    let db = vectorcraft_text::FontDb::global();
+    let win = doc_windows::current(&app).unwrap();
+    let uid = app.session.active().unwrap().uid;
+    let foreground = {
+        // Keep the foreground deterministic while other tests register document fonts.
+        let _fonts = db.lend_document_composite_fonts(&own_fonts);
+        let id =
+            app.run("text.create", json!({"x": 100, "y": 215, "text": "Hg", "font": FAMILY, "size": 100, "rotation": 30})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("prefs.set", json!({"key": "typeGlyphBounds", "value": true})).unwrap();
+        canvas_selection_frame(&mut app, &ctx, win, BodyKind::Live, 0.1).0
+    };
+    assert!(foreground.contains("width ") && foreground.contains("height "), "{foreground}");
+
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.run("type.compositeFonts.set", json!({"fonts": [font(150)]})).unwrap();
+    let foreign_fonts = app.session.active().unwrap().doc.composite_fonts.clone();
+    let _fonts = db.lend_document_composite_fonts(&foreign_fonts);
+    // Entering the inactive pane must measure afresh, overriding the conflicting outer loan.
+    app.canvas.selection_descriptions.remove(&uid);
+    let (inactive, _) = canvas_selection_frame(&mut app, &ctx, win, BodyKind::Pane, 0.5);
+    assert_eq!(inactive, foreground, "the inactive pane uses its document's Roman size");
+}
+
+#[test]
 fn shaper_selection_highlights_only_the_visible_result() {
     let mut s = Session::new();
     s.execute("file.new", &json!({})).unwrap();
@@ -5717,6 +6012,74 @@ fn a_tool_chosen_while_the_eraser_end_stands_in_stays() {
     stylus.set(tip(0.0));
     frame(&mut app, &ctx, vec![]);
     assert_eq!(app.session.tool_id(), "eraser", "the Eraser chosen again stays too");
+}
+
+/// A sample of the framework's tablet reader (the native Wayland one), with `pressure` and the end `eraser`.
+fn tablet_sample(pressure: f32, eraser: bool) -> Option<craft::tablet::Sample> {
+    Some(craft::tablet::Sample { pressure, eraser, ..Default::default() })
+}
+
+/// Native Wayland: the eraser end the framework's tablet reader reports, written through `stylus::pen_feed`, selects
+/// the Eraser, and the tip brings back the tool before.
+#[test]
+fn a_tablet_readers_eraser_end_selects_the_eraser_and_the_tip_brings_back_the_tool() {
+    let (mut app, stylus, ctx) = pen_app();
+    let feed = crate::stylus::pen_feed(stylus);
+    app.select_tool("paintbrush");
+    feed(tablet_sample(0.0, true));
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "eraser", "the eraser end hovers");
+    feed(tablet_sample(0.0, false));
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "paintbrush", "the tip brings back the tool before");
+    feed(None);
+    frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.session.tool_id(), "paintbrush", "the pen leaving changes no tool");
+}
+
+/// Native Wayland: the pressure of the framework's tablet reader, written through `stylus::pen_feed` before each move
+/// as the reader does, reaches the Paintbrush, so a Calligraphic brush with Size on Pressure paints a wider stroke at
+/// full pressure than at 0.2.
+#[test]
+fn a_tablet_readers_pressure_sets_a_calligraphic_strokes_width() {
+    // The host shares the reader's source with the runtime's pointer feed, which pairs each reading with a move.
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let stylus = craft::ui::runtime::pen::PenSource::default();
+    let spec = crate::stylus::share_pen(craft::ui::testing::install_spec(), &mut app.services, Some(stylus.clone()));
+    let ctx = egui::Context::default();
+    craft::ui::shell::embed::install(&ctx, spec, &crate::ui_fonts()).expect("the runtime installs");
+    crate::testing::install(&ctx);
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(Pos2::new(400.0, 300.0))]);
+    let feed = crate::stylus::pen_feed(stylus);
+    let params = json!({"size": 10, "roundness": 100, "angle": 0, "variation": [0, 0, 8], "modes": ["fixed", "fixed", "pressure"]});
+    let name = app.run("brush.new", json!({"type": "calligraphic", "name": "Pen", "params": params})).unwrap()["name"].clone();
+    app.run("brush.setCurrent", json!({"name": name})).unwrap();
+    app.select_tool("paintbrush");
+    let xf = app.canvas_view().unwrap();
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    let mut width = |y: f64, pressure: f32| {
+        let [a, b, c] = [100.0, 200.0, 300.0].map(|x| xf.to_screen(Point::new(x, y)));
+        feed(tablet_sample(pressure, false));
+        frame(&mut app, &ctx, vec![egui::Event::PointerMoved(a), button(a, true)]);
+        for at in [b, c] {
+            feed(tablet_sample(pressure, false));
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        }
+        // The reader reports the lift as the release's frame begins.
+        feed(tablet_sample(0.0, false));
+        frame(&mut app, &ctx, vec![button(c, false)]);
+        assert_eq!(app.session.journal.last().unwrap().0, "brush.freehand", "a brushed Paintbrush stroke");
+        let stroke = app.session.active().unwrap().doc.layers[0].children().unwrap().last().map(|n| n.id.0);
+        app.run("object.expandBrush", json!({"ids": [stroke]})).unwrap();
+        let st = app.session.active().unwrap();
+        let painted = st.doc.layers[0].children().unwrap().last().and_then(|n| n.geometric_bounds());
+        painted.map_or(0.0, |b| b.height())
+    };
+    let light = width(100.0, 0.2);
+    let heavy = width(300.0, 1.0);
+    assert!(light > 0.0, "the light stroke paints");
+    assert!(heavy > light * 1.5, "full pressure paints wider than 0.2: {heavy} against {light}");
 }
 
 /// #764: a mouse moving while the eraser end stands in does not change the tool, and an Eraser

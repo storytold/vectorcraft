@@ -1604,17 +1604,87 @@ impl GestureTool {
         v
     }
 
+    /// Whether the drag smooths: the Smooth tool's, or one Alt switched to the Smooth tool.
+    fn smooths(&self) -> bool {
+        self.id == "smooth" || self.smoothing
+    }
+
+    /// `path.smoothRegion`'s params for the drag so far: the Smooth tool's Fidelity, or for an Alt
+    /// smoothing drag the one Smooth Tool Options set.
+    fn smooth_params(&self, cx: &ToolContext) -> Value {
+        let fidelity = if self.smoothing { self.smooth_fidelity } else { self.fidelity };
+        json!({
+            "points": points_json(&self.points),
+            "radius": reach(cx, SMOOTH_RADIUS),
+            "fidelity": smooth_tolerance(cx, fidelity),
+            "smoothness": self.smoothness
+        })
+    }
+
+    /// A smoothing drag smooths the selected paths while it moves. Its first step with a path it can
+    /// smooth begins the edit, and each step previews the whole drag so far on the paths as they were
+    /// at the press, so the release keeps the drag as one undo step.
+    fn smooth_preview(&mut self, cx: &ToolContext) -> Vec<Action> {
+        if self.points.len() < 2 || !crate::previews_at(self.points.len()) {
+            return vec![];
+        }
+        let mut out = vec![];
+        if !self.began {
+            if !has_selected_smooth_path(cx) {
+                return vec![];
+            }
+            self.began = true;
+            out.push(Action::Begin("Smooth".into()));
+        }
+        self.previewed = self.points.len();
+        out.push(Action::Preview("path.smoothRegion".into(), self.smooth_params(cx)));
+        out
+    }
+
+    /// A drag step of a Pencil or Paintbrush stroke: its first step begins the edit, and its steps
+    /// preview the stroke drawn so far.
+    fn stroke_preview(&mut self, cx: &ToolContext) -> Vec<Action> {
+        if !self.draws_path() {
+            return vec![];
+        }
+        let mut out = vec![];
+        if !self.began {
+            self.began = true;
+            out.push(Action::Begin(self.label().into()));
+        }
+        // With the Pencil's Live preview off a thin line shows instead (`overlays`).
+        if self.previews() && crate::previews_at(self.points.len()) {
+            let mut v = self.drawing_params(cx);
+            let fidelity = self.fidelity.max(PREVIEW_FIDELITY_PX);
+            v["fidelity"] = json!(fit_tolerance(cx, fidelity));
+            // A preview fitted coarser than the stroke kept is stale (`deactivate`).
+            self.previewed = if fidelity > self.fidelity { 0 } else { self.points.len() };
+            if !self.live_fit {
+                // Live curve fitting off: the release fits the stroke (`finish`).
+                v["fit"] = json!(false);
+            }
+            out.push(Action::Preview("path.freehand".into(), v));
+        }
+        out
+    }
+
+    /// The end of a smoothing drag that has begun its edit: the steps after the last preview are
+    /// previewed, and the edit is kept as one undo step.
+    fn smooth_commit(&self, cx: &ToolContext) -> Vec<Action> {
+        let stale = (self.previewed != self.points.len()).then(|| Action::Preview("path.smoothRegion".into(), self.smooth_params(cx)));
+        stale.into_iter().chain([Action::Commit]).collect()
+    }
+
     fn finish(&mut self, cx: &ToolContext, m: Mods) -> Vec<Action> {
+        if self.smooths() && self.began {
+            return self.smooth_commit(cx);
+        }
         let pts = &self.points;
         let has_sel = !cx.selection.is_empty();
         let tol = reach(cx, self.edit_within);
-        let radius = reach(cx, SMOOTH_RADIUS);
         if self.smoothing {
             if pts.len() >= 2 && has_selected_smooth_path(cx) {
-                return vec![Action::Exec(
-                    "path.smoothRegion".into(),
-                    json!({"points": points_json(pts), "radius": radius, "fidelity": smooth_tolerance(cx, self.smooth_fidelity), "smoothness": self.smoothness}),
-                )];
+                return vec![Action::Exec("path.smoothRegion".into(), self.smooth_params(cx))];
             }
             return vec![];
         }
@@ -1680,12 +1750,7 @@ impl GestureTool {
                 vec![Action::Exec("path.eraseRegion".into(), params)]
             }
             "knife" if pts.len() >= 2 => vec![Action::Exec("path.knife".into(), json!({"points": points_json(pts)}))],
-            "smooth" if pts.len() >= 2 && has_selected_smooth_path(cx) => {
-                vec![Action::Exec(
-                    "path.smoothRegion".into(),
-                    json!({"points": points_json(pts), "radius": radius, "fidelity": smooth_tolerance(cx, self.fidelity), "smoothness": self.smoothness}),
-                )]
-            }
+            "smooth" if pts.len() >= 2 && has_selected_smooth_path(cx) => vec![Action::Exec("path.smoothRegion".into(), self.smooth_params(cx))],
             "pathEraser" if has_sel => vec![Action::Exec("path.eraseSegments".into(), json!({"points": points_json(pts), "width": reach(cx, 8.0)}))],
             "join" if pts.len() >= 2 => vec![Action::Exec("path.joinScrub".into(), json!({"points": points_json(pts), "tolerance": tol}))],
             _ => vec![],
@@ -1802,28 +1867,7 @@ impl Tool for GestureTool {
                 self.push(p, ev);
                 self.near_start = self.release_closes_near_start(cx, end);
                 self.connects = self.connects_at(cx, end).is_some();
-                if !self.draws_path() || self.smoothing {
-                    return vec![];
-                }
-                let mut out = vec![];
-                if !self.began {
-                    self.began = true;
-                    out.push(Action::Begin(self.label().into()));
-                }
-                // With the Pencil's Live preview off a thin line shows instead (`overlays`).
-                if self.previews() && crate::previews_at(self.points.len()) {
-                    let mut v = self.drawing_params(cx);
-                    let fidelity = self.fidelity.max(PREVIEW_FIDELITY_PX);
-                    v["fidelity"] = json!(fit_tolerance(cx, fidelity));
-                    // A preview fitted coarser than the stroke kept is stale (`deactivate`).
-                    self.previewed = if fidelity > self.fidelity { 0 } else { self.points.len() };
-                    if !self.live_fit {
-                        // Live curve fitting off: the release fits the stroke (`finish`).
-                        v["fit"] = json!(false);
-                    }
-                    out.push(Action::Preview("path.freehand".into(), v));
-                }
-                out
+                if self.smooths() { self.smooth_preview(cx) } else { self.stroke_preview(cx) }
             }
             PointerKind::Up => {
                 if !self.active {
@@ -1937,10 +1981,14 @@ impl Tool for GestureTool {
         let began = self.began;
         self.tip_at = None;
         // Drags past the last preview are in the stroke kept, too, with Live curve fitting off the
-        // stroke kept is fitted, and a stroke that redraws a path redraws it (`drawing_params`).
-        let stale =
-            (began && (self.previewed != self.points.len() || !self.live_fit || self.redraw.is_some()) && self.draws_path() && !self.smoothing)
-                .then(|| Action::Preview("path.freehand".into(), self.freehand_params(cx, false)));
+        // stroke kept is fitted, and a stroke that redraws a path redraws it (`drawing_params`). A
+        // smoothing drag keeps what it has smoothed, with the drags past its last preview.
+        let stale = if self.smooths() {
+            (began && self.previewed != self.points.len()).then(|| Action::Preview("path.smoothRegion".into(), self.smooth_params(cx)))
+        } else {
+            (began && (self.previewed != self.points.len() || !self.live_fit || self.redraw.is_some()) && self.draws_path())
+                .then(|| Action::Preview("path.freehand".into(), self.freehand_params(cx, false)))
+        };
         self.snap.clear();
         self.active = false;
         self.near_start = false;
@@ -1965,13 +2013,14 @@ impl Tool for GestureTool {
             o.push(Overlay::Marquee(r));
             return o;
         }
-        // A path being drawn shows itself, except with the Pencil's Live preview off.
-        if !self.active || self.points.len() < 2 || (self.began && self.previews()) {
+        // A path being drawn shows itself, except with the Pencil's Live preview off. A smoothing
+        // drag keeps its line and band over the paths it smooths.
+        if !self.active || self.points.len() < 2 || (self.began && self.previews() && !self.smooths()) {
             o.extend(self.tip_outline(cx));
             return o;
         }
-        // A smoothing drag with a selected path it can smooth also shows, dashed, the band its
-        // release smooths.
+        // A smoothing drag with a selected path it can smooth also shows, dashed, the band it
+        // smooths.
         if (self.id == "smooth" || self.smoothing)
             && has_selected_smooth_path(cx)
             && let Some(path) = self.smooth_band(reach(cx, SMOOTH_RADIUS))
