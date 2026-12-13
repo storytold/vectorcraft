@@ -1373,11 +1373,13 @@ fn angle_guides_hide_guide_paths_without_hiding_artwork() {
     let targets = Targets::for_drawing(&doc, &[], None, None).styled(&context);
     let (a, b) = (Point::new(200.0, 200.0), Point::new(280.0, 240.0));
     assert!(targets.parallel_edge(&context, a, b).is_some());
-    let hidden = ToolContext { guides: false, ..context };
+    let locked = ToolContext { guides: false, ..context };
+    assert!(targets.parallel_edge(&locked, a, b).is_some(), "visible locked guides still match");
+    let hidden = ToolContext { guides: false, guides_visible: false, ..context };
     assert!(targets.parallel_edge(&hidden, a, b).is_none(), "a cached visible guide must disappear when hidden");
     assert!(targets.parallel_edge(&context, a, b).is_some());
     angle_guide_path(&mut doc, &path, false);
-    let hidden = ToolContext { guides: false, ..cx(&doc, &selection, &paint) };
+    let hidden = ToolContext { guides: false, guides_visible: false, ..cx(&doc, &selection, &paint) };
     for targets in [Targets::for_drawing(&doc, &[], None, None), Targets::for_angle_guides(&hidden, &[])] {
         assert!(targets.parallel_edge(&hidden, a, b).is_some(), "ordinary artwork still matches");
     }
@@ -1417,4 +1419,147 @@ fn angle_guides_choose_visible_edges_and_keep_crossing_edges() {
     let targets = Targets::for_angle_guides(&context, &[]);
     let (_, lines) = targets.parallel_edge(&context, Point::new(230.0, 215.0), Point::new(270.0, 235.0)).unwrap();
     assert!(matches!(lines[1], Overlay::Line { a, b, .. } if a == Point::new(-10.0, 95.0) && b == Point::new(510.0, 355.0)));
+}
+
+#[test]
+fn angle_guides_clip_hidden_and_crossing_edges_to_ancestor_masks() {
+    let (mut doc, _) = doc_with_rect();
+    let layer = doc.layers[0].id;
+    let mut visible = BezPath::new();
+    visible.move_to((100.0, 300.0));
+    visible.line_to((180.0, 340.0));
+    let visible_id = angle_guide_path(&mut doc, &visible, false);
+    let mask = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Default::default());
+    let mask_id = mask.id;
+    let mut path = BezPath::new();
+    path.move_to((300.0, 300.0));
+    path.line_to((380.0, 340.0));
+    let child_id = doc.alloc_id();
+    let child = Node::path(child_id, craft_geom::PathData::from_bezpath(&path), Default::default());
+    let mut group = Node::group(doc.alloc_id(), vec![Arc::new(mask), Arc::new(child)]);
+    if let NodeKind::Group { clip, .. } = &mut group.kind {
+        *clip = true;
+    }
+    doc.insert(Some(layer), 0, group).unwrap();
+    let selection = Selection::default();
+    let paint = paint();
+    let (a, b) = (Point::new(320.0, 280.0), Point::new(360.0, 300.0));
+    let context = cx(&doc, &selection, &paint);
+    for targets in [Targets::for_angle_guides(&context, &[]), Targets::for_drawing(&doc, &[], None, None)] {
+        let (_, lines) = targets.parallel_edge(&context, a, b).unwrap();
+        assert!(matches!(lines[1], Overlay::Line { a, b, .. } if a == Point::new(100.0, 300.0) && b == Point::new(180.0, 340.0)), "{lines:?}");
+    }
+    let mut crossing = BezPath::new();
+    crossing.move_to((50.0, 100.0));
+    crossing.line_to((250.0, 200.0));
+    if let NodeKind::Path { path, .. } = &mut doc.node_mut(child_id).unwrap().kind {
+        *path = craft_geom::PathData::from_bezpath(&crossing);
+    }
+    let context = cx(&doc, &selection, &paint);
+    let targets = Targets::for_angle_guides(&context, &[]);
+    let (_, lines) = targets.parallel_edge(&context, Point::new(140.0, 140.0), Point::new(160.0, 150.0)).unwrap();
+    assert!(
+        matches!(lines[1], Overlay::Line { a, b, .. } if a.distance(Point::new(100.0, 125.0)) < 1e-6 && b.distance(Point::new(200.0, 175.0)) < 1e-6),
+        "{lines:?}"
+    );
+    assert!(targets.parallel_edge(&context, a, a).is_none(), "a zero-length tested edge has no angle");
+    if let NodeKind::Path { path, .. } = &mut doc.node_mut(mask_id).unwrap().kind {
+        *path = Default::default();
+    }
+    let context = cx(&doc, &selection, &paint);
+    let targets = Targets::for_angle_guides(&context, &[visible_id]);
+    assert!(targets.parallel_edge(&context, a, b).is_none(), "an empty mask hides every child edge");
+}
+
+fn effect_mask_angle_fixture() -> Document {
+    let (mut doc, _, art) = doc_with_moved_clip_region();
+    let mut edge = BezPath::new();
+    edge.move_to((350.0, 425.0));
+    edge.line_to((650.0, 475.0));
+    if let NodeKind::Path { path, .. } = &mut doc.node_mut(art).unwrap().kind {
+        *path = craft_geom::PathData::from_bezpath(&edge);
+    }
+    doc
+}
+
+fn assert_effect_mask_angle(lines: [Overlay; 2], outline: bool) {
+    let (left, right) = if outline { (400.0, 500.0) } else { (500.0, 600.0) };
+    assert!(
+        matches!(lines[1], Overlay::Line { a, b, .. }
+        if (a.x - left).abs() < 1e-6 && (b.x - right).abs() < 1e-6),
+        "outline={outline}: {lines:?}"
+    );
+}
+
+#[test]
+fn angle_guides_effect_masks_follow_outline_mode() {
+    let doc = effect_mask_angle_fixture();
+    let selection = Selection::default();
+    let paint = paint();
+    for outline in [false, true] {
+        let context = ToolContext { outline, ..cx(&doc, &selection, &paint) };
+        let (_, lines) =
+            Targets::for_angle_guides(&context, &[]).parallel_edge(&context, Point::new(420.0, 300.0), Point::new(480.0, 310.0)).unwrap();
+        assert_effect_mask_angle(lines, outline);
+    }
+}
+
+#[test]
+fn drawing_angle_guides_refresh_effect_masks_when_outline_changes() {
+    let doc = effect_mask_angle_fixture();
+    let selection = Selection::default();
+    let paint = paint();
+    let mut snap = DrawSnap::default();
+    let (a, b) = (Point::new(420.0, 300.0), Point::new(480.0, 310.0));
+    for outline in [false, true, false] {
+        let context = ToolContext { outline, ..cx(&doc, &selection, &paint) };
+        assert!(!snap.is_current(&context, &[]), "a mode change invalidates cached drawing targets");
+        snap.hover(&context, a, &[], None);
+        assert_effect_mask_angle(snap.parallel_edge(&context, a, b).unwrap(), outline);
+    }
+}
+
+#[test]
+fn angle_guides_effect_masks_follow_isolation_scope() {
+    let mut doc = effect_mask_angle_fixture();
+    let layer = doc.layers[0].id;
+    if let NodeKind::Layer { preview, .. } = &mut doc.node_mut(layer).unwrap().kind {
+        *preview = false;
+    }
+    let selection = Selection::default();
+    let paint = paint();
+    let (a, b) = (Point::new(420.0, 300.0), Point::new(480.0, 310.0));
+    let group = doc.layers[0].children().unwrap().iter().find(|n| n.clips()).unwrap().id;
+    for isolation in [None, Some(group), Some(layer)] {
+        for outline in [false, true] {
+            let context = ToolContext { isolation, outline, ..cx(&doc, &selection, &paint) };
+            for targets in [Targets::for_angle_guides(&context, &[]), Targets::for_move_by_anchor(&context, &[])] {
+                let (_, lines) = targets.parallel_edge(&context, a, b).unwrap();
+                assert_effect_mask_angle(lines, outline || isolation.is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn drawing_angle_guides_refresh_effect_masks_when_isolation_changes() {
+    let mut doc = effect_mask_angle_fixture();
+    let layer = doc.layers[0].id;
+    if let NodeKind::Layer { preview, .. } = &mut doc.node_mut(layer).unwrap().kind {
+        *preview = false;
+    }
+    let selection = Selection::default();
+    let paint = paint();
+    let mut snap = DrawSnap::default();
+    let mut settings = None;
+    let (a, b) = (Point::new(420.0, 300.0), Point::new(480.0, 310.0));
+    for isolation in [None, Some(layer), None] {
+        let context = ToolContext { isolation, ..cx(&doc, &selection, &paint) };
+        let current = super::SnapSettings::of(&context);
+        assert!(settings.as_ref().is_none_or(|previous| *previous != current), "isolation changes invalidate cached hover settings");
+        settings = Some(current);
+        assert!(!snap.is_current(&context, &[]), "isolation changes invalidate cached drawing targets");
+        snap.hover(&context, a, &[], None);
+        assert_effect_mask_angle(snap.parallel_edge(&context, a, b).unwrap(), isolation.is_none());
+    }
 }

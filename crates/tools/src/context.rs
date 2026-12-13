@@ -220,6 +220,8 @@ pub struct ToolContext<'a> {
     pub smart_guides: bool,
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
+    /// Whether guide paths are drawn, including locked guides.
+    pub guides_visible: bool,
     pub snap_to_grid: bool,
     /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
     pub force_snap_to_grid: bool,

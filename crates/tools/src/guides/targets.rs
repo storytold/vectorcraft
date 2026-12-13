@@ -1,7 +1,7 @@
 use super::snap::{Leave, meeting, seg_direction, touch_params};
 use super::{
-    Affine, Arc, BezPath, Document, FontDb, GlyphSnap, GuideStyle, Handle, HashSet, Line, Node, NodeId, NodeKind, OrientedBox, Overlay, ParamCurve,
-    ParamCurveNearest, PathSeg, Point, Rect, Ruler, Selection, Shape, SubPath, ToolContext, Vec2, layout_text,
+    Affine, Arc, BezPath, Document, FontDb, GlyphSnap, GuideStyle, Handle, HashSet, HitOptions, Line, Node, NodeId, NodeKind, OrientedBox, Overlay,
+    ParamCurve, ParamCurveNearest, PathSeg, Point, Rect, Ruler, Selection, Shape, SubPath, ToolContext, Vec2, layout_text,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -298,7 +298,7 @@ fn glyph_box(g: &vectorcraft_text::PositionedGlyph, bb: &Rect) -> [Point; 4] {
 
 impl Targets {
     pub fn collect(doc: &Document, exclude: &[NodeId], visible: Option<Rect>) -> Self {
-        Self::collect_inner(doc, exclude, None, visible, Gather::Bounds)
+        Self::collect_inner(doc, exclude, None, visible, Gather::Bounds, HitOptions::default())
     }
 
     /// Targets for moving the selection of `cx`: [`Self::collect`]'s but `exclude` (the selection,
@@ -319,7 +319,7 @@ impl Targets {
     }
 
     fn moving(cx: &ToolContext, exclude: &[NodeId], gather: Gather) -> Self {
-        let mut t = Self::collect_inner(cx.doc, exclude, None, None, gather).styled(cx);
+        let mut t = Self::collect_inner(cx.doc, exclude, None, None, gather, cx.hit_options()).styled(cx);
         if cx.spacing_guides {
             t.boxes = object_boxes(cx.doc, &cx.selection.objects);
         }
@@ -354,7 +354,18 @@ impl Targets {
     /// segments of `exclude` (the path being drawn, whose bounds grow with it) stay targets. With
     /// `glyphs` (Snap to Glyph on), live text gives the guides those options ask for.
     pub fn for_drawing(doc: &Document, exclude: &[NodeId], visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
-        let mut t = Self::collect_inner(doc, exclude, None, visible, Gather::Drawing);
+        Self::for_drawing_in_view(doc, exclude, visible, glyphs, HitOptions::default())
+    }
+
+    /// Drawing targets with clipping geometry evaluated in the active view and isolation scope.
+    pub(super) fn for_drawing_in_view(
+        doc: &Document,
+        exclude: &[NodeId],
+        visible: Option<Rect>,
+        glyphs: Option<GlyphSnap>,
+        hit_options: HitOptions,
+    ) -> Self {
+        let mut t = Self::collect_inner(doc, exclude, None, visible, Gather::Drawing, hit_options);
         t.push_paths(doc, exclude, true);
         if let Some(o) = glyphs {
             t.push_glyphs(doc, exclude, visible, o);
@@ -364,7 +375,7 @@ impl Targets {
 
     /// Visible artwork edges for a transform, with the moving art left out.
     pub(crate) fn for_angle_guides(cx: &ToolContext, exclude: &[NodeId]) -> Self {
-        Self::collect_inner(cx.doc, exclude, None, super::snap::visible(cx), Gather::Segments).styled(cx)
+        Self::collect_inner(cx.doc, exclude, None, super::snap::visible(cx), Gather::Segments, cx.hit_options()).styled(cx)
     }
 
     /// Mark the tested straight line and its nearest artwork edge with the same direction.
@@ -396,7 +407,7 @@ impl Targets {
         let visible = super::snap::visible(cx);
         let (distance, nearest) = within(indexed, |(angle, _, _)| *angle, angle, ANGLE_TOLERANCE)
             .iter()
-            .filter(|(_, _, guide)| !guide || cx.guides)
+            .filter(|(_, _, guide)| !guide || cx.guides_visible)
             .map(|(_, line, _)| *line)
             .filter(|line| visible.is_none_or(|v| line_visible(*line, v)))
             .filter(|line| (line.p1 - line.p0).hypot() >= minimum_length)
@@ -420,7 +431,7 @@ impl Targets {
     /// Targets for a dragged direction handle of path `id`: the other art, and the anchors of `id`
     /// (its bounds and the segments through the handle move with it, so they would chase it).
     pub fn for_handle(doc: &Document, id: NodeId) -> Self {
-        let mut t = Self::collect_inner(doc, &[id], None, None, Gather::Bounds);
+        let mut t = Self::collect_inner(doc, &[id], None, None, Gather::Bounds, HitOptions::default());
         t.push_paths(doc, &[id], false);
         t.index()
     }
@@ -614,7 +625,7 @@ impl Targets {
     /// Targets for dragging artboard `index`: everything except that artboard and `exclude` (the
     /// art that moves along with it).
     pub fn for_artboard(doc: &Document, index: usize, exclude: &[NodeId]) -> Self {
-        Self::collect_inner(doc, exclude, Some(index), None, Gather::Bounds)
+        Self::collect_inner(doc, exclude, Some(index), None, Gather::Bounds, HitOptions::default())
     }
 
     /// Targets for dragging the direct-selected anchors of `sel` (and its objects selected as a
@@ -622,7 +633,7 @@ impl Targets {
     /// the paths being reshaped (their bounds move along, so they are no targets). A single anchor
     /// also keeps to the extensions of the straight segments it ends (#2120).
     pub fn for_anchor_drag(doc: &Document, sel: &Selection) -> Self {
-        let mut t = Self::collect_inner(doc, &sel.objects, None, None, Gather::Segments);
+        let mut t = Self::collect_inner(doc, &sel.objects, None, None, Gather::Segments, HitOptions::default());
         let (mut anchors, mut segments) = (BUDGET, BUDGET);
         // With several anchors moving, the one under the pointer is not known here, and the
         // others' extensions don't run through it.
@@ -683,7 +694,14 @@ impl Targets {
         }
     }
 
-    fn collect_inner(doc: &Document, exclude: &[NodeId], skip_artboard: Option<usize>, visible: Option<Rect>, gather: Gather) -> Self {
+    fn collect_inner(
+        doc: &Document,
+        exclude: &[NodeId],
+        skip_artboard: Option<usize>,
+        visible: Option<Rect>,
+        gather: Gather,
+        hit_options: HitOptions,
+    ) -> Self {
         let mut t = Targets::default();
         let add_rect = |t: &mut Targets, r: Rect, kind: Kind| {
             let c = r.center();
@@ -728,13 +746,19 @@ impl Targets {
                     budget = budget.saturating_sub(1);
                 }
                 if gather != Gather::Bounds {
+                    let clips = vectorcraft_doc::hit::AncestorClips::new(doc, n.id, hit_options);
                     for sp in &path.subpaths {
                         let start = t.segments.len();
                         t.push_segments(sp, |_| false, &mut segment_budget);
-                        t.angle_segments.extend(t.segments[start..].iter().filter_map(|(_, segment)| match segment {
-                            PathSeg::Line(line) => Some((*line, n.is_guide())),
-                            _ => None,
-                        }));
+                        t.angle_segments.extend(
+                            t.segments[start..]
+                                .iter()
+                                .flat_map(|(_, segment)| match segment {
+                                    PathSeg::Line(line) => clips.clip_line(*line),
+                                    _ => Vec::new(),
+                                })
+                                .map(|line| (line, n.is_guide())),
+                        );
                     }
                 }
             }
