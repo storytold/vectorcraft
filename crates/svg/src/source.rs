@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use craft_geom::{BezPath, PathData};
 use craft_svg::tree::usvg::roxmltree::{Document, Node, ParsingOptions};
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{MAX_COORD, NodeId};
 
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const DECIMALS: u8 = 7;
@@ -114,6 +114,12 @@ pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
                 if a.tag_name().name() != "path" || path.is_empty() {
                     return Err("Enter a nonempty path description in the d attribute".into());
                 }
+                let valid = path.subpaths.iter().flat_map(|subpath| &subpath.anchors).all(|anchor| {
+                    [anchor.p, anchor.h_in, anchor.h_out].into_iter().all(|p| p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD)
+                });
+                if !valid {
+                    return Err("Path coordinates are outside VectorCraft's drawing range".into());
+                }
                 Ok(SourcePathEdit { path, original: a.attribute("d").unwrap_or_default().to_owned() })
             })
             .transpose()?;
@@ -154,6 +160,8 @@ mod tests {
         let path = |text| PathData::from_bezpath(&BezPath::from_svg(text).unwrap());
         assert!(edit.matches_native(&path("M0 0 L10 10")));
         assert!(!edit.matches_native(&path("M0 0 L5 5")));
+        let outside = SOURCE.replace("L10 10", &format!("L{} 10", MAX_COORD * 2.0));
+        assert!(changes(SOURCE, &outside).is_err());
     }
 
     #[test]

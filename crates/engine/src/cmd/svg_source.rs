@@ -88,3 +88,30 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     Ok(json!({"changed":count}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editing_an_ordinary_projected_path_is_one_undo_step() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 120, "height": 100})).unwrap();
+        let old_curve = "C20 10 30 50 50 10";
+        let new_curve = "C20 10 30 70 50 10";
+        session.execute("path.create", &json!({"d": format!("M10 10 {old_curve}")})).unwrap();
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let source = original["source"].as_str().unwrap();
+        assert!(source.contains(old_curve));
+        let request = json!({
+            "uid": original["uid"],
+            "revision": original["revision"],
+            "source": source.replace(old_curve, new_curve),
+        });
+        assert_eq!(session.execute(EDIT, &request).unwrap()["changed"], 1);
+        assert!(session.execute(QUERY, &json!({})).unwrap()["source"].as_str().unwrap().contains(new_curve));
+        assert!(session.execute(EDIT, &request).is_err(), "the previous revision is stale");
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], original["source"]);
+    }
+}
