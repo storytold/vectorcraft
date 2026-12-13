@@ -14604,6 +14604,14 @@ and changes nothing when a new `recoveryFolder` is missing, is not a folder, can
 folder can't be created in. It does not check an empty value or the folder the preference already holds, and the web
 build does not check folders. The folder in the example below must exist before the call.
 
+Separately from recovery copies, the desktop app can save to the document's own file: while the
+`saveToFileAutomatically` preference is on (off by default), every `saveToFileInterval` minutes it saves the document
+in front as File › Save does, when it has unsaved changes, a file, and the native `.vectorcraft` format, and is neither
+converted from an older version nor restored by Data Recovery. A round waits while a drag, an undo group, a dialog, a
+Close or Quit, an action recording, a plug-in run or another save of the document is under way. As with File › Save,
+a file another app changed since VectorCraft read or wrote it is asked about before it is replaced. The web version
+makes no automatic saves, and agents save with `file.save`.
+
 Each running app (each browser tab) keeps its copies in an area of its own (`<area>/<name>`): a sub-folder whose
 `.lock` file it keeps locked while it runs, or on the web an area with a heartbeat it refreshes every minute and a Web
 Lock the browser holds until the tab is gone (where the browser has Web Locks: secure pages). Only areas nobody holds

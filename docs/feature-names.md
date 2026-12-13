@@ -30,3 +30,15 @@ overrides this with perpendicular bending.
   its community pages); our name shares none of its words.
 - **Decision:** keep the name. It describes what the option does in ordinary words, and no conflict was found.
   The direct register searches above remain open.
+
+## Save Changes to File Automatically
+
+File Handling › Files preference (`saveToFileAutomatically`, with `saveToFileInterval`): the desktop app saves the
+document in front to its own `.vectorcraft` file every few minutes while it has unsaved changes.
+
+- **Date:** 2026-12-13.
+- **Choice:** a sentence of plain descriptive words, in the style of the existing Automatically Save Recovery Data
+  preference. It deliberately avoids the one-word names that office and operating-system vendors give their own
+  versions of this feature.
+- **Registers:** not searched yet. The USPTO, TMview, EUIPO and WIPO searches still need to be run; per rule 5 the
+  label is open to a maintainer's call on the pull request.

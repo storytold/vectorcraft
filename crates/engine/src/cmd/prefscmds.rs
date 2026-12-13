@@ -412,6 +412,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("autosaveInterval", "File Handling", "Data Recovery", "Every (minutes)", int(1, 60)),
     p!("recoveryFolder", "File Handling", "Data Recovery", "Folder", text),
     p!("recoveryOffForComplex", "File Handling", "Data Recovery", "Turn off Data Recovery for complex documents", bool),
+    p!("saveToFileAutomatically", "File Handling", "Files", "Save Changes to File Automatically", bool),
+    p!("saveToFileInterval", "File Handling", "Files", "Save Every (minutes)", int(1, 60)),
     p!("recentFilesCount", "File Handling", "Files", "Number of Recent Files to Display", int(0, 30)),
     p!("lowResProxyEps", "File Handling", "Files", "Use Low Resolution Proxy for Linked EPS", bool),
     p!("pdfImportEmbeddedFonts", "File Handling", "Files", "Use fonts embedded in imported PDFs", bool),

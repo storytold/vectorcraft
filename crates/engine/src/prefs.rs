@@ -332,6 +332,13 @@ pub struct Prefs {
     pub autosave_interval: u32,
     pub recovery_folder: String,
     pub recovery_off_for_complex: bool,
+    /// File Handling › Save Changes to File Automatically: the desktop app saves the document in
+    /// front to its own `.vectorcraft` file every [`Prefs::save_to_file_interval`] minutes while it
+    /// has unsaved changes (off by default). Documents without a file, in another format, converted
+    /// or recovered are left for File › Save.
+    pub save_to_file_automatically: bool,
+    /// Minutes between the saves [`Prefs::save_to_file_automatically`] makes.
+    pub save_to_file_interval: u32,
     pub recent_files_count: u32,
     pub low_res_proxy_eps: bool,
     /// File Handling › Use fonts embedded in imported PDFs: type in a font a PDF embeds and this
@@ -788,6 +795,8 @@ impl Default for Prefs {
             autosave_interval: 2,
             recovery_folder: String::new(),
             recovery_off_for_complex: false,
+            save_to_file_automatically: false,
+            save_to_file_interval: 5,
             recent_files_count: 20,
             low_res_proxy_eps: false,
             pdf_import_embedded_fonts: true,
