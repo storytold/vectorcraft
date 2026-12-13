@@ -2386,6 +2386,60 @@ fn objects_on_path_options_set_pivot_and_rotate_in_one_undo_step() {
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step for both groups");
 }
 
+/// Releasing Rotate after an outside fill reapplies the angle to the rolled-back document.
+/// Repeated frames still skip redundant writes, and Escape keeps only the independent fill.
+#[test]
+fn a_rotate_scrub_keeps_its_angle_and_outside_fill_as_separate_steps() {
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::env::{ScrubDrags, with_env};
+    fn show_scrub(app: &mut VectorcraftApp, ui: &mut Ui) {
+        with_env(
+            ui,
+            |env| {
+                env.values.set(ScrubDrags::FieldAndLabel);
+            },
+            |ui| objects_on_path_options(app, ui),
+        );
+    }
+    for cancel in [false, true] {
+        let mut app = new_app();
+        let other = rect(&mut app, 10.0, 10.0, 10.0, 10.0);
+        let group = objects_on_path(&mut app, 150.0, 0.0);
+        let mut panel = Panel::new(app, show_scrub);
+        let base = undo_depth(&panel.app());
+        panel.drag_hold_role("Rotate", Role::SPIN_BUTTON, egui::vec2(30.0, 0.0));
+        let angle = pivot_rotate(&panel.app(), &group).1;
+        assert_ne!(angle, 0.0, "the scrub applies an angle");
+        let journaled = panel.app().session.journal.len();
+        panel.frame();
+        assert_eq!(panel.app().session.journal.len(), journaled, "unchanged Updates do not write again");
+        panel.app().run("paint.setFill", json!({"id": other, "color": "#ff0000"})).unwrap();
+        let filled = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other.as_u64().unwrap())).unwrap().appearance.clone();
+        if cancel {
+            panel.key(Key::Escape, Modifiers::NONE);
+        } else {
+            panel.release();
+        }
+        assert_eq!(pivot_rotate(&panel.app(), &group).1, if cancel { 0.0 } else { angle }, "the final angle survives Commit only");
+        assert_eq!(undo_depth(&panel.app()), base + if cancel { 1 } else { 2 }, "the fill has its own step");
+        if !cancel {
+            panel.app().run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(pivot_rotate(&panel.app(), &group).1, 0.0, "Undo restores the angle");
+        assert_eq!(
+            panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other.as_u64().unwrap())).unwrap().appearance,
+            filled,
+            "the fill survives undoing the angle"
+        );
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_ne!(
+            panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other.as_u64().unwrap())).unwrap().appearance,
+            filled,
+            "the next Undo restores the fill"
+        );
+    }
+}
+
 /// Clicks Rotate, selects its text and types `3+`, leaving the value unfinished.
 fn unfinished_rotate(panel: &mut Panel) {
     use craft::ui::contract::Role;
