@@ -824,7 +824,7 @@ fn set_format(s: &mut Session, p: &Value) -> Result<Value> {
     let warichu_breaks =
         (super::textedit::warichu_break_param(p, "warichuCharsBefore", C)?, super::textedit::warichu_break_param(p, "warichuCharsAfter", C)?);
     let mojikumi = crate::cmd::given(p, "mojikumi")
-        .map(|value| {
+        .map(|value| -> Result<_> {
             if let Ok(preset) = serde_json::from_value::<Mojikumi>(value.clone()) {
                 return Ok((preset, None));
             }

@@ -238,6 +238,7 @@ struct ParagraphData<'a, 'text> {
     /// None or YakumonoZenkaku, or right-to-left text with a set that adds no space between
     /// Japanese and Latin text).
     line_end: Vec<f64>,
+    custom_pairs: Option<Vec<Option<mojikumi::PairSpacing>>>,
     flex: Vec<Flex>,
     marker: usize,
     pm: Metrics,
@@ -331,7 +332,7 @@ fn prepare_paragraph<'a, 'text>(
             wakan.splice(0..0, vec![0.0; marker]);
         }
         if let Some(pairs) = &mut custom_pairs {
-            pairs.splice(0..0, vec![0.0; marker]);
+            pairs.splice(0..0, vec![None; marker]);
         }
     }
     // …and Auto Leading: characters whose leading is Auto take this paragraph's share of their size
@@ -361,9 +362,10 @@ fn prepare_paragraph<'a, 'text>(
         sg.iter()
             .zip(pairs)
             .enumerate()
-            .map(|(k, (glyph, &change))| {
+            .map(|(k, (glyph, pair))| {
                 let lost = compressed.get(k).copied().unwrap_or(false);
                 let wakan = wakan.get(k).copied().unwrap_or(0.0);
+                let change = pair.map_or(0.0, |pair| pair.change);
                 let trim = preset_end_trim(glyph, lost, wakan, end_rules, glyph.adv - change);
                 mojikumi::end_credit(set, glyph, lost, wakan, trim, change)
             })
@@ -393,6 +395,7 @@ fn prepare_paragraph<'a, 'text>(
         compressed,
         wakan,
         line_end,
+        custom_pairs,
         flex,
         marker,
         pm,
@@ -669,6 +672,7 @@ struct LineJustification {
     /// characters in; 0 on other lines.
     squeeze: f64,
     fit: LineFit,
+    custom_gaps: Vec<Option<f64>>,
     start_x: f64,
     after: Vec<Option<usize>>,
     /// The warichu glyphs drawn inside a block already started, by offset from the line's first
@@ -1121,11 +1125,15 @@ fn squeeze_after(g: &SGlyph, squeeze: f64, vertical: bool) -> f64 {
 
 // What justification may change of glyph `j`: nothing of a `held` glyph, and no glyph
 // scaling of a `hung` one.
-fn flow_line_flex(glyph: usize, flex: &[Flex], held: &[usize], hung: &[usize]) -> Flex {
+fn flow_line_flex(glyph: usize, flex: &[Flex], held: &[usize], hung: &[usize], custom: bool) -> Flex {
     if held.contains(&glyph) {
         return Flex::default();
     }
     let mut value = flex.get(glyph).copied().unwrap_or_default();
+    if custom {
+        value.word = (0.0, 0.0);
+        value.letter = (0.0, 0.0);
+    }
     if hung.contains(&glyph) {
         value.glyph = (0.0, 0.0);
     }
@@ -1155,7 +1163,7 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
     // ones after it take the line's room.
     let fixed = tab_fixed_glyphs(paragraph, line);
     let free = |j: usize| !is_tab_fixed(&fixed, line.index, j);
-    let spaces = (line.index..line.body).filter(|&j| j >= paragraph.marker && free(j) && is_word_space(&sg[j])).count();
+    let is_space = |j: usize| j >= paragraph.marker && free(j) && is_word_space(&sg[j]);
     // A gap that justification adds between two glyphs goes into the advance of the one
     // drawn first: `drawn_after(j)` is the glyph drawn right after glyph `j`, which in a
     // right-to-left line comes before it in the text.
@@ -1166,7 +1174,9 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
         }
     }
     let begun = blocks_begun(line, sg);
-    let cjk_gaps = (line.index..line.body).filter(|&j| free(j) && is_cjk_gap(j, held, (&after, &begun), line.index, sg)).count();
+    let is_cjk = |j: usize| free(j) && is_cjk_gap(j, held, (&after, &begun), line.index, sg);
+    let mut spaces = (line.index..line.body).filter(|&j| is_space(j)).count();
+    let mut cjk_gaps = (line.index..line.body).filter(|&j| is_cjk(j)).count();
     // Single Word Justification: a justified line holding one word (no word space) is
     // spread between its letters (Full Justify) or aligned. A tab separates two words.
     let single_word = justify && fixed.is_empty() && spaces == 0 && cjk_gaps == 0;
@@ -1196,25 +1206,49 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
         Vec::new()
     };
     let width = natural + kashidas.iter().map(|k| k.1).sum::<f64>();
+    let pushed_in = line.position.pushed_in && paragraph.regions.is_some() && width > room + EPS;
+    let custom_gaps = if let Some(pairs) = paragraph.custom_pairs.as_deref().filter(|_| justify || pushed_in) {
+        let eligible: Vec<_> = (line.index..line.body)
+            .map(|j| {
+                if free(j) && !held.contains(&j) && after.get(j - line.index).copied().flatten() == Some(j + 1) {
+                    pairs.get(j).copied().flatten()
+                } else {
+                    None
+                }
+            })
+            .collect();
+        mojikumi::fit_pairs(&eligible, room - width)
+    } else {
+        vec![]
+    };
+    let controlled = |j: usize| custom_gaps.get(j - line.index).is_some_and(Option::is_some);
+    for (offset, gap) in custom_gaps.iter().enumerate() {
+        if gap.is_some() {
+            let j = line.index + offset;
+            spaces -= usize::from(is_space(j));
+            cjk_gaps -= usize::from(is_cjk(j));
+        }
+    }
+    let width = width + custom_gaps.iter().flatten().sum::<f64>();
     let (mut per_space, mut per_gap, mut per_cjk) = (0.0, 0.0, 0.0);
     let mut fit = LineFit::default();
     let mut squeeze = 0.0;
     // Kinsoku Shori Type: a line of area type that pushed characters in is wider than its
     // measure, and closes its gaps next to CJK characters to fit, however it is aligned: each by
     // the same share of the em of the glyph before it, at most [`PUSH_IN_SQUEEZE`].
-    let pushed_in = line.position.pushed_in && paragraph.regions.is_some() && cjk_gaps > 0 && width > room + EPS;
+    let pushed_in = pushed_in && (cjk_gaps > 0 || custom_gaps.iter().any(Option::is_some));
     if pushed_in {
-        let ems: f64 = (line.index..line.body)
-            .filter(|&j| free(j) && is_cjk_gap(j, held, (&after, &begun), line.index, sg) && may_squeeze(&sg[j]))
-            .map(|j| squeeze_em(&sg[j], cx.vertical))
-            .sum();
-        if ems > EPS {
+        let ems: f64 =
+            (line.index..line.body).filter(|&j| is_cjk(j) && !controlled(j) && may_squeeze(&sg[j])).map(|j| squeeze_em(&sg[j], cx.vertical)).sum();
+        if ems > EPS && width > room {
             squeeze = ((room - width) / ems).max(-PUSH_IN_SQUEEZE);
         }
     } else if justify && (room - width).abs() > EPS {
         // What justification may change of each glyph: nothing of one drawn up to the last tab.
         let line_flex = || -> Vec<Flex> {
-            (line.index..line.body).map(|j| if free(j) { flow_line_flex(j, &paragraph.flex, held, hung) } else { Flex::default() }).collect()
+            (line.index..line.body)
+                .map(|j| if free(j) { flow_line_flex(j, &paragraph.flex, held, hung, controlled(j)) } else { Flex::default() })
+                .collect()
         };
         if cjk_gaps > 0 && room > width {
             // Spread over the CJK gaps and the word spaces alike.
@@ -1224,10 +1258,7 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
             // Word spacing, letter spacing and glyph scaling within their ranges, then the
             // word spaces alone; composed lines may shrink word spaces (never below zero).
             let flex = line_flex();
-            let floor = (line.index..line.body)
-                .filter(|&j| j >= paragraph.marker && free(j) && is_word_space(&sg[j]))
-                .map(|j| sg[j].adv)
-                .fold(f64::MAX, f64::min);
+            let floor = (line.index..line.body).filter(|&j| is_space(j) && !controlled(j)).map(|j| sg[j].adv).fold(f64::MAX, f64::min);
             fit = fit_line(&flex, room - width, spaces, floor);
         } else if room > width {
             // One word: its letter spacing and glyph scaling, then the gaps between its glyphs.
@@ -1236,7 +1267,9 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
             let used: f64 = flex.iter().map(|f| fit.letter(f) + fit.glyph(f)).sum();
             let rest = room - width - used;
             let hyphen = line.hyphen.is_some();
-            let gaps = (line.index..line.body).filter(|&j| free(j) && is_letter_gap(j, held, (&after, &begun), line.index, sg, hyphen)).count();
+            let gaps = (line.index..line.body)
+                .filter(|&j| free(j) && !controlled(j) && is_letter_gap(j, held, (&after, &begun), line.index, sg, hyphen))
+                .count();
             if gaps > 0 && rest > EPS {
                 per_gap = rest / gaps as f64;
             }
@@ -1268,7 +1301,7 @@ fn justify_flow_line(cx: &Ctx<'_>, paragraph: &ParagraphData<'_, '_>, line: &Lin
             _ => line.ax1 + line.opt_r - width,
         }
     };
-    LineJustification { per_space, per_gap, per_cjk, squeeze, fit, start_x, after, begun, kashidas, last_tab, trailing, fixed }
+    LineJustification { per_space, per_gap, per_cjk, squeeze, fit, custom_gaps, start_x, after, begun, kashidas, last_tab, trailing, fixed }
 }
 
 /// Indices of measured glyphs after a tab, in drawing order. An all-whitespace line has
@@ -1452,8 +1485,12 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
         if glyph.ch == '\t' && order_index >= leading {
             (advance, leader) = tab_glyph(paragraph, line, justification, (glyph_index, order_index), x, (tab_origin, tab_shift), advance);
         } else if glyph_index < body && !is_tab_fixed(&justification.fixed, index, glyph_index) {
-            let flex = flow_line_flex(glyph_index, &paragraph.flex, &line.held, &line.hung);
-            if is_word_space(glyph) {
+            let custom = justification.custom_gaps.get(glyph_index - index).copied().flatten();
+            let flex = flow_line_flex(glyph_index, &paragraph.flex, &line.held, &line.hung, custom.is_some());
+            if let Some(spacing) = custom {
+                advance += spacing + justification.fit.glyph(&flex);
+                scale = justification.fit.glyph_scale(&flex);
+            } else if is_word_space(glyph) {
                 advance += justification.fit.space(&flex) + justification.per_space;
             } else {
                 advance += justification.fit.letter(&flex) + justification.fit.glyph(&flex);

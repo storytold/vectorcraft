@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use vectorcraft_doc::{MojikumiClass, MojikumiSet};
 
 use crate::justify::is_format_control;
@@ -38,11 +40,20 @@ fn leading_space(glyph: &SGlyph) -> f64 {
     (space - glyph.lead).max(0.0)
 }
 
+/// Preferred advance change and the remaining room to adjust one controlled gap.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PairSpacing {
+    pub change: f64,
+    stretch: f64,
+    shrink: f64,
+    priority: u8,
+}
+
 /// Applies preferred spacing between two characters of one line. Returns each change in advance
 /// so it can be removed when those characters end up on different lines.
-pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bool], wakan: &[f64]) -> Vec<f64> {
-    let mut changes = vec![0.0; sg.len()];
-    for (index, change) in changes.iter_mut().enumerate().take(sg.len().saturating_sub(1)) {
+pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bool], wakan: &[f64]) -> Vec<Option<PairSpacing>> {
+    let mut pairs = vec![None; sg.len()];
+    for (index, pair) in pairs.iter_mut().enumerate().take(sg.len().saturating_sub(1)) {
         let (left, right) = sg.split_at_mut(index + 1);
         let (Some(left), Some(right)) = (left.last_mut(), right.first()) else { continue };
         if left.byte == right.byte || left.keeps_next || left.level != right.level {
@@ -52,14 +63,39 @@ pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bo
         let em = if is_cjk(right.ch) && !is_cjk(left.ch) { right.spacing_em } else { left.spacing_em };
         let existing =
             trailing_space(left, compressed.get(index).copied().unwrap_or(false)) + leading_space(right) + wakan.get(index).copied().unwrap_or(0.0);
-        let desired = spacing.ems()[1] * em;
+        let [minimum, desired, maximum] = spacing.ems().map(|value| value * em);
         let delta = (desired - existing).max(-left.adv.max(0.0));
         if delta.is_finite() {
-            *change = delta;
             left.adv += delta;
+            let actual = existing + delta;
+            *pair = Some(PairSpacing {
+                change: delta,
+                stretch: (maximum - actual).max(0.0),
+                shrink: (actual - minimum).max(0.0).min(left.adv.max(0.0)),
+                priority: spacing.priority(),
+            });
         }
     }
-    changes
+    pairs
+}
+
+/// Shares room among the line's controlled gaps in priority order. Gaps at the same priority
+/// move by the same fraction of their available range. Other spacing can use the room left over.
+pub(super) fn fit_pairs(pairs: &[Option<PairSpacing>], room: f64) -> Vec<Option<f64>> {
+    let grow = room > 0.0;
+    let capacity = |pair: PairSpacing| if grow { pair.stretch } else { pair.shrink };
+    let mut shares = BTreeMap::<u8, f64>::new();
+    for &pair in pairs.iter().flatten() {
+        *shares.entry(pair.priority).or_default() += capacity(pair);
+    }
+    let mut remaining = if room.is_finite() { room.abs() } else { 0.0 };
+    for value in shares.values_mut() {
+        let used = remaining.min(*value);
+        let share = if *value > 0.0 { used / *value } else { 0.0 };
+        *value = if grow { share } else { -share };
+        remaining -= used;
+    }
+    pairs.iter().map(|pair| pair.map(|pair| capacity(pair) * shares[&pair.priority])).collect()
 }
 
 /// The adjustment removed from the final glyph to use this set's rule for the line boundary.
@@ -74,10 +110,11 @@ pub(super) fn end_credit(set: &MojikumiSet, glyph: &SGlyph, lost: bool, wakan: f
 mod tests {
     use std::sync::Arc;
 
-    use craft_geom::Point;
-    use vectorcraft_doc::{CharStyle, Mojikumi, MojikumiSpacing, TextObject};
+    use craft_geom::{PathData, Point, Rect};
+    use kurbo::Shape;
+    use vectorcraft_doc::{CharStyle, Justify, Mojikumi, MojikumiSpacing, SingleWordJustify, TextKind, TextObject};
 
-    use super::{MojikumiClass, MojikumiSet};
+    use super::{MojikumiClass, MojikumiSet, PairSpacing, fit_pairs};
     use crate::{FontDb, layout};
 
     #[test]
@@ -95,5 +132,37 @@ mod tests {
         assert_eq!(custom.glyphs.len(), 2);
         assert!((custom.glyphs[1].origin.x - original.glyphs[1].origin.x - 5.0).abs() < 0.01);
         assert!((custom.glyphs[1].advance - original.glyphs[1].advance - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn mojikumi_justification_uses_priorities_and_stays_within_each_pairs_range() {
+        let gap = |stretch, shrink, priority| Some(PairSpacing { change: 0.0, stretch, shrink, priority });
+        let pairs = [gap(4.0, 1.0, 2), gap(2.0, 2.0, 1), None, gap(4.0, 4.0, 1), gap(0.0, 0.0, 0)];
+        assert_eq!(fit_pairs(&pairs, 3.0), [Some(0.0), Some(1.0), None, Some(2.0), Some(0.0)]);
+        assert_eq!(fit_pairs(&pairs, 15.0), [Some(4.0), Some(2.0), None, Some(4.0), Some(0.0)]);
+        assert_eq!(fit_pairs(&pairs, -7.0), [Some(-1.0), Some(-2.0), None, Some(-4.0), Some(0.0)]);
+    }
+
+    #[test]
+    fn custom_mojikumi_stretches_controlled_gaps_in_justified_area_type() {
+        use MojikumiClass::{WesternDigit, WesternLetter};
+
+        let mut text = TextObject::point(Point::ZERO, "A1B2", CharStyle { size: 20.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let first_line = &original.lines[0];
+        let width = first_line.x1 - first_line.x0 + 7.5;
+        text.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
+        text.para.justify = Justify::JustifyAll;
+        text.para.justification.single_word = SingleWordJustify::FullJustify;
+        let mut set = MojikumiSet::new("Test spacing".into(), Mojikumi::None);
+        set.set_spacing(WesternLetter, WesternDigit, MojikumiSpacing::new(0, 0, 250, 1).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+
+        let custom = layout(FontDb::global(), &text);
+        assert_eq!(custom.glyphs.len(), 4);
+        for index in [0, 2] {
+            assert!((custom.glyphs[index].advance - original.glyphs[index].advance - 3.75).abs() < 0.01);
+        }
+        assert!((custom.lines[0].x1 - custom.lines[0].x0 - width).abs() < 0.01);
     }
 }
