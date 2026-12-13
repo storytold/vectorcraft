@@ -204,9 +204,9 @@ const MAX_PAPERS: usize = 400;
 /// Longest paper label kept, in characters.
 const MAX_PAPER_LABEL: usize = 128;
 /// The smallest and largest paper side the print settings take (`media: custom`), in points.
-const PAPER_SIDE: std::ops::RangeInclusive<f64> = 72.0..=14400.0;
+const PAPER_SIDE: std::ops::RangeInclusive<f64> = vectorcraft_pdf::MIN_PAPER_SIDE..=vectorcraft_pdf::MAX_PAPER_SIDE;
 
-/// `paper`, unless the list is full, its key is taken or a side is outside 72–14400 pt.
+/// `paper`, unless the list is full, its key is taken or a side is outside 3–14400 pt.
 fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
     let fits = PAPER_SIDE.contains(&paper.width) && PAPER_SIDE.contains(&paper.height);
     if fits && papers.len() < MAX_PAPERS && papers.iter().all(|p| p.key != paper.key) {
@@ -215,7 +215,7 @@ fn push_paper(papers: &mut Vec<Paper>, paper: Paper) {
 }
 
 /// The paper sizes of a PPD: each `*PaperDimension` entry (`*PaperDimension CR80/CR80 Card: "153 243"`), named by
-/// its own label or else by the `*PageSize` entry with the same keyword. Sizes outside 72–14400 pt, repeated keywords
+/// its own label or else by the `*PageSize` entry with the same keyword. Sizes outside 3–14400 pt, repeated keywords
 /// and malformed lines are skipped.
 pub fn ppd_papers(ppd: &str) -> Vec<Paper> {
     fn entry<'a>(line: &'a str, key: &str) -> Option<(&'a str, &'a str, &'a str)> {
