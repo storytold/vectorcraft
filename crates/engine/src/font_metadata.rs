@@ -53,21 +53,24 @@ impl FontMetadata {
             return Err("Remove unsupported characters from font metadata.".into());
         }
         for url in [&self.vendor_url, &self.designer_url, &self.license_url].into_iter().filter(|url| !url.is_empty()) {
+            if url.split_once("://").and_then(|(_, rest)| rest.split(['/', '?', '#']).next()).is_some_and(|authority| authority.contains('@')) {
+                return Err("Remove credentials from font metadata URLs.".into());
+            }
+            let violation = std::cell::Cell::new(false);
+            let report_violation = |_| violation.set(true);
             let valid = !url.contains('\\')
                 && !url.chars().any(char::is_whitespace)
-                && url
-                    .bytes()
-                    .enumerate()
-                    .filter(|&(_, byte)| byte == b'%')
-                    .all(|(index, _)| url.as_bytes().get(index + 1..index + 3).is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)))
                 && url.split_once("://").is_some_and(|(scheme, address)| {
                     (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) && !address.starts_with('/')
                 })
-                && url::Url::parse(url).is_ok_and(|parsed| {
+                && url::Url::options().syntax_violation_callback(Some(&report_violation)).parse(url).is_ok_and(|parsed| {
                     matches!(parsed.scheme(), "http" | "https") && parsed.has_host() && parsed.username().is_empty() && parsed.password().is_none()
                 });
             if !valid {
                 return Err("Use absolute HTTP or HTTPS URLs in font metadata.".into());
+            }
+            if violation.get() {
+                return Err("Percent-encode unsupported URL characters and use valid percent escapes in font metadata.".into());
             }
         }
         Ok(())

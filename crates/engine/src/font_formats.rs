@@ -382,6 +382,7 @@ mod tests {
         assert!(FontMetadata { vendor_url: "https://example.com:abc".into(), ..Default::default() }.validate().is_err());
         assert!(FontMetadata { vendor_url: "https:example.com/path://item".into(), ..Default::default() }.validate().is_err());
         assert!(FontMetadata { vendor_url: "https://example.com/license%ZZ".into(), ..Default::default() }.validate().is_err());
+        assert!(FontMetadata { vendor_url: "https://example.com/<license>".into(), ..Default::default() }.validate().is_err());
         assert!(FontMetadata { vendor_url: "https://256.256.256.256/".into(), ..Default::default() }.validate().is_err());
         assert!(FontMetadata { designer_url: "https://example.com:8443/@designer".into(), ..Default::default() }.validate().is_ok());
         Ok(())

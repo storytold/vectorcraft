@@ -188,7 +188,9 @@ The `features.metadata` object accepts `version`, `designer`,
 to use the default. The default version is 1.000. Use an integer from
 0 to 32,767 followed by a period and up to three decimal digits. Each text
 field can use up to 2,048 UTF-8 bytes.
-Use absolute HTTP or HTTPS URLs for website fields.
+Use absolute HTTP or HTTPS URLs without credentials for website fields.
+Percent-encode unsupported characters, such as literal brackets in query
+strings, and use two hexadecimal digits after each percent sign.
 
 ### OpenType features
 
