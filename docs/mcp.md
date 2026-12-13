@@ -2011,8 +2011,10 @@ PDF, which Illustrator shows but doesn't edit and keeps as a PDF inside the edit
 as a group named "Non-native art" fitted to the object's box; one whose PDF can't be read is left out with a warning.
 Without editing data it says it can't be opened. `pages` that name every page of a file saved without PDF compatibility
 also open it from its editing data. `file.place` reads it from its editing data too and places the art of the layers
-that show on artboard `page`, clipped to that artboard unless `crop` is `bounding`. `clipboard.importPdf` takes every
-object of its editing data.
+that show on artboard `page`, clipped to that artboard unless `crop` is `bounding`. This also works for VectorCraft's
+own `.ai` files saved with `pdfCompatible: false`, with Link on or off. The selected artboard's fill stays behind
+its artwork; an artboard without a fill stays transparent. A blank page in a PDF-compatible file stays blank when
+placed. `clipboard.importPdf` takes every object of its editing data.
 
 What a PDF holds comes in as editable art: soft masks become opacity masks (an alpha mask as a white copy of its art;
 the backdrop colour gives Clip, an inverting transfer function Invert), transparency groups keep isolation and knockout,
@@ -18401,8 +18403,14 @@ that end as one straight stretch, so the line keeps pointing where the stroke wa
 where the pointer did, or on the end of the path it continues, connects to or closes. The stretch is five times the
 tool's `fidelity` and from 8 to 16 px on screen (at most a quarter of a small stroke's size), and up to three times as
 long where the stroke is nearly straight before it. An end wobbles when a step within 8 to 16 px of it turns more than
-60° from the way the stretch goes, so a corner that close to an end goes too. These are VectorCraft's own values.
-`path.freehand` itself fits the points it is given.
+60° from the way the stretch goes, so a corner that close to an end goes too. Once the pointer has moved more than the
+stretch on from a wobble made at a pause, the wobble is taken out of the middle of the line the same way. Such a wobble
+is two or more sharp turns (over 60°), each within the stretch of the one before, at least one of them a turn back
+(over 135°). From the first turn back on, the turns fit inside bounds no wider across than the stretch. The line is
+drawn straight up to the first other sharp turn after the last turn back, or to the last turn back when none follows,
+and goes on from there as drawn. The straight part starts no earlier than the sharp turn before the wobble, so a corner
+drawn just before it stays. One sharp turn alone, a step of two right angles and a zigzag longer than the stretch stay
+as drawn. These are VectorCraft's own values. `path.freehand` itself fits the points it is given.
 
 `tool.options {tool}` opens what double-clicking the tool's button opens (its params doc lists every tool), in the
 desktop app. A missing or null `tool` is an error, and so is a `tool` that is not a string. The Flare tool's are its Flare Tool Options (dialog `flareOptions`): `diameter` and `pathLength` (pt),
