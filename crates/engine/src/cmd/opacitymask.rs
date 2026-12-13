@@ -589,6 +589,30 @@ mod tests {
         }
     }
 
+    /// An opacity mask created on a compound member remains accessible by selection and by ID.
+    #[test]
+    fn a_compound_members_opacity_mask_remains_editable() {
+        for make in ["object.compoundPath.make", "object.compoundShape.make"] {
+            let (mut s, a, b) = session_with_two();
+            select(&mut s, &[a, b]);
+            s.execute(make, &json!({})).unwrap();
+            let created = s.execute("transparency.makeOpacityMask", &json!({"ids": [a]})).unwrap();
+            assert_eq!(created["id"], json!(a), "{make}: the mask belongs to the named member");
+            s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+            select(&mut s, &[a]);
+            for target in [json!({}), json!({"id": a})] {
+                let info = s.execute("transparency.opacityMaskInfo", &target).unwrap();
+                assert_eq!(info[0]["id"], json!(a), "{make}: the member's mask remains visible");
+            }
+            s.execute("transparency.disableOpacityMask", &json!({"id": a})).unwrap();
+            let info = s.execute("transparency.opacityMaskInfo", &json!({"id": a})).unwrap();
+            assert_eq!(info[0]["disabled"], json!(true));
+            s.execute("transparency.releaseOpacityMask", &json!({"id": a})).unwrap();
+            let info = s.execute("transparency.opacityMaskInfo", &json!({"id": a})).unwrap();
+            assert_eq!(info, json!([]));
+        }
+    }
+
     #[test]
     fn make_moves_top_object_into_mask() {
         let (mut s, a, b) = session_with_two();

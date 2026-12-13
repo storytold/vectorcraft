@@ -459,6 +459,27 @@ mod tests {
         app
     }
 
+    /// A member's mask thumbnail and menu stay on the member while opacity follows the compound.
+    #[test]
+    fn compound_member_mask_and_drawn_opacity_reach_their_own_controls() {
+        let mut app = new_app();
+        let a = run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30}))["id"].clone();
+        let b = run_cmd(&mut app, "shape.rectangle", json!({"x": 25, "y": 10, "width": 30, "height": 30}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [a, b]}));
+        let owner = run_cmd(&mut app, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap();
+        run_cmd(&mut app, "transparency.makeOpacityMask", json!({"ids": [a]}));
+        run_cmd(&mut app, "transparency.stopEditingOpacityMask", json!({}));
+        run_cmd(&mut app, "select.set", json!({"ids": [a]}));
+        run_cmd(&mut app, "transparency.set", json!({"opacity": 50}));
+
+        let (info, thumb) = state(&mut app);
+        assert_eq!((info.ids, info.opacity), (vec![NodeId(owner)], Some(50.0)));
+        let thumb = thumb.expect("the member supplies the mask thumbnail");
+        assert_eq!(thumb.id.0, a.as_u64().unwrap());
+        assert!(thumb.extras().mask.is_some());
+        assert_eq!(menu_context(&app).0.unwrap().id, thumb.id);
+    }
+
     /// The menu's states check Make Opacity Mask only for a first object without a mask: a masked one shows Release,
     /// Disable and Unlink instead, and Make dimmed without its check.
     #[test]
