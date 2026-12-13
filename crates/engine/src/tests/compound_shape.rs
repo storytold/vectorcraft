@@ -697,6 +697,63 @@ fn a_locked_or_hidden_layer_keeps_the_isolated_compound_shape_from_clicks() {
     }
 }
 
+/// A click hits a compound shape only where its area is drawn: the Selection tool selects the shape
+/// there and nothing where a member's area is taken away or left out, and Direct Selection selects
+/// the member under the click inside the area and no member outside it.
+#[test]
+fn clicks_hit_the_area_a_compound_shape_draws() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    // Down the middle of the red square (0–100), their overlap (50–100), the blue square alone
+    // (100–150) and outside both.
+    let xs = [25.0, 75.0, 125.0, 175.0];
+    for (mode, hits, members) in [
+        ("add", [true, true, true, false], [Some(false), Some(true), Some(true), None]),
+        ("subtract", [true, false, false, false], [Some(false), None, None, None]),
+        ("intersect", [false, true, false, false], [None, Some(true), None, None]),
+        ("exclude", [true, false, true, false], [Some(false), None, Some(true), None]),
+    ] {
+        let (mut s, back, front) = two_squares();
+        let id = make(&mut s, mode);
+        let v = ViewInfo::default();
+        let click = |s: &mut Session, tool: &str, x: f64| {
+            run(s, "select.none", json!({}));
+            s.select_tool(tool, v).unwrap();
+            for k in [PointerKind::Down, PointerKind::Up] {
+                s.pointer(&PointerEvent::new(k, x, 50.0), v).unwrap();
+            }
+            selected(s)
+        };
+        for ((x, hit), member) in xs.into_iter().zip(hits).zip(members) {
+            let want = if hit { vec![id] } else { vec![] };
+            assert_eq!(click(&mut s, "selection", x), want, "{mode}: Selection at {x}");
+            let want: Vec<NodeId> = member.map(|front_one| if front_one { front } else { back }).into_iter().collect();
+            assert_eq!(click(&mut s, "directSelection", x), want, "{mode}: Direct Selection at {x}");
+            // Select Behind steps through no member outside the area, and inside it through the
+            // members alone, not the shape after them.
+            let leaves = vectorcraft_doc::hit::leaves_at(&s.doc().unwrap().doc, craft_geom::Point::new(x, 50.0), Default::default());
+            assert_eq!(leaves.is_empty(), !hit, "{mode}: objects under {x}");
+            assert!(leaves.iter().all(|h| h.leaf != id), "{mode}: the members under {x} stand for the shape");
+        }
+        // The shape's own 20 pt stroke round the area is hit where no member is: 5 pt left of the
+        // area's left edge at 0 (in Intersect that edge is inside the red square).
+        if mode != "intersect" {
+            assert!(click(&mut s, "selection", -5.0).is_empty(), "{mode}: no stroke yet");
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+            run(&mut s, "stroke.set", json!({"weight": 20}));
+            assert_eq!(click(&mut s, "selection", -5.0), vec![id], "{mode}: the stroke");
+        }
+        // A locked member is listed under a click only inside the area, too.
+        run(&mut s, "select.set", json!({"ids": [front.0]}));
+        run(&mut s, "object.lock", json!({}));
+        for ((x, hit), member) in xs.into_iter().zip(hits).zip(members) {
+            let locked = vectorcraft_doc::hit::locked_objects_at(&s.doc().unwrap().doc, craft_geom::Point::new(x, 50.0), Default::default());
+            let want = if hit && member == Some(true) { vec![front] } else { vec![] };
+            assert_eq!(locked, want, "{mode}: locked member at {x}");
+        }
+    }
+}
+
 /// A straight line, closed as a compound shape closes open paths, encloses no area, so it
 /// contributes no area to the shape: Make Compound Shape still makes it, in any mode and at any
 /// place in the stack, and its reply carries a warning that names Outline Stroke. The shape draws

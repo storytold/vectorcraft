@@ -530,10 +530,26 @@ fn plain<T>(mask: bool, f: impl FnOnce() -> T) -> T {
 /// art replaces as much other art as it needs room for, and art larger than [`LIVE_KEPT_SIZE`] is
 /// kept alone.
 fn drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Option<Rect>)> {
-    let f = DRAWN_ART.get()?;
-    if DRAWN_OFF.get() || !evaluates(n) || !draws_effects(symbols, n) {
+    if DRAWN_ART.get().is_none() || DRAWN_OFF.get() || !evaluates(n) || !draws_effects(symbols, n) {
         return None;
     }
+    evaluated_drawn(symbols, n)
+}
+
+/// The art compound shape `n` draws in Preview, its area painted by its own fills and strokes and
+/// with any geometry effects in it applied, as [`drawn`] evaluates and keeps it. `None` in outline
+/// (`outline`), for any other object, while nothing is registered and while a [`DrawnOff`] guard
+/// lives.
+fn compound_area(symbols: &SymbolBoxes, n: &Node, outline: bool) -> Option<Rc<Vec<Node>>> {
+    if outline || !n.is_compound_shape() || DRAWN_OFF.get() {
+        return None;
+    }
+    evaluated_drawn(symbols, n).map(|(art, _)| art)
+}
+
+/// What the registered [`DrawnArt`] gives `n`, as [`drawn`] keeps it.
+fn evaluated_drawn(symbols: &SymbolBoxes, n: &Node) -> Option<(Rc<Vec<Node>>, Option<Rect>)> {
+    let f = DRAWN_ART.get()?;
     let doc = symbols.document();
     let inputs = live_inputs();
     let kept = DRAWN.with_borrow(|(kept, _)| kept.get(&n.id).filter(|e| e.of.is_of(doc, n, inputs)).map(|e| (e.of.art.clone(), e.reach)));
@@ -937,8 +953,9 @@ fn leaves_at_once(doc: &Document, p: Point, opt: HitOptions) -> Result<Vec<Hit>,
 
 /// Every editable hit under `p` in `parent`, topmost first, added to `hits` up to
 /// [`MAX_LEAVES_AT`]: what [`hit_children`] finds first, then what it finds passing over each hit
-/// found before. `false` when `parent` or a container in it under `p` clips or draws its art with
-/// its own geometry effects, which [`hit_children`] hits by rules of their own.
+/// found before. `false` when `parent` or a container in it under `p` clips, draws its art with
+/// its own geometry effects or is a compound shape hit by its area ([`area_hits`]), which
+/// [`hit_children`] hits by rules of their own.
 fn leaves_in(
     parent: &Node,
     p: Point,
@@ -949,7 +966,7 @@ fn leaves_in(
     hits: &mut Vec<Hit>,
 ) -> bool {
     let Some(children) = parent.children() else { return true };
-    if parent.clips() || drawn_art(symbols, parent, opt.outline).is_some() {
+    if parent.clips() || drawn_art(symbols, parent, opt.outline).is_some() || area_hits(parent, opt, symbols) {
         return false;
     }
     for i in hit_order(parent, children, p) {
@@ -1048,6 +1065,13 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
         return;
     }
     if parent.clips() && !edits_inside(parent, opt.scope) && children.first().is_some_and(|clip| !clip_contains(clip, p, opt.outline)) {
+        return;
+    }
+    // A compound shape: only where its area is drawn, as [`hit_children`] hits it.
+    if !edits_inside(parent, opt.scope)
+        && let Some(art) = compound_area(symbols, parent, opt.outline)
+        && area_hit(&art, p, opt, symbols).is_none()
+    {
         return;
     }
     for i in hit_order(parent, children, p) {
@@ -1662,6 +1686,13 @@ fn hit_children(
     {
         return None;
     }
+    // A compound shape, unless isolated or holding the isolated object, hits only where its area
+    // is drawn: there by the member under the click, else by itself.
+    let area = if edits_inside(parent, opt.scope) { None } else { compound_area(symbols, parent, opt.outline) };
+    let area_kind = match &area {
+        Some(art) => Some(area_hit(art, p, opt, symbols)?),
+        None => None,
+    };
     for i in hit_order(parent, children, p) {
         let Some(c) = children.get(i) else { continue };
         if !may_hit(parent, i, c, p, opt, symbols, editable_only) || skip(c.id) {
@@ -1689,7 +1720,34 @@ fn hit_children(
         }
         chain.pop();
     }
-    None
+    // Only where no member is under the click: when `skip` passed over the members there (Select
+    // Behind), they already stand for the area.
+    let kind = area_kind.filter(|_| !skip(parent.id))?;
+    let member_under = children
+        .iter()
+        .enumerate()
+        .any(|(i, c)| may_hit(parent, i, c, p, opt, symbols, editable_only) && object_hit(c, p, opt, symbols, editable_only));
+    (!member_under).then(|| Hit { leaf: parent.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 })
+}
+
+/// Is `parent` a compound shape that [`hit_children`] hits by its area ([`compound_area`]): one that
+/// is not isolated and holds no isolated object?
+fn area_hits(parent: &Node, opt: HitOptions, symbols: &SymbolBoxes) -> bool {
+    !edits_inside(parent, opt.scope) && compound_area(symbols, parent, opt.outline).is_some()
+}
+
+/// What a click at `p` hits in `art`, the art compound shape [`compound_area`] gives: the kind of
+/// the topmost hit, whichever object of the art it is on. `None` when it hits none of it.
+fn area_hit(art: &[Node], p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
+    let _off = DrawnOff::set();
+    let mut kind = None;
+    art.iter().rev().any(|a| {
+        art_hit(a, p, opt, symbols, &mut |_, k| {
+            kind = Some(k);
+            true
+        })
+    });
+    kind
 }
 
 /// What a click at `p` hits in `art`, the art that group or layer `parent` draws with its own
