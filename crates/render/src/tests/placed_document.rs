@@ -2153,7 +2153,7 @@ fn raster_only_placed_output_measures_loaded_art_at_each_budget() {
             visible: true,
         });
         let symbols = prepared.symbol_boxes();
-        let source = if let NodeKind::PlacedDocument(p) = &top.kind { p.art(&top) } else { unreachable!() };
+        let source = if let NodeKind::PlacedDocument(p) = &top.kind { p.art(&top) } else { panic!("expected a placed document node") };
         let expected = source.iter().fold(None, |acc, art| craft_geom::union_opt(acc, crate::effect_bounds(&symbols, art)));
         for budget in [0, 1, 2] {
             let bounds = crate::fx::effect_cull_bounds_with_budget(&symbols, &top, budget).unwrap();

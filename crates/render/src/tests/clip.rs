@@ -1451,7 +1451,7 @@ fn export_bounds_of_a_trap_layer_leave_out_hidden_art_in_a_sublayer_with_a_ruler
     let mut hidden =
         Node::path(d.alloc_id(), rect(Rect::new(500.0, 0.0, 600.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     hidden.visible = false;
-    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 20.0, artboard: None });
+    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 20.0, angle: 0.0, artboard: None });
     let mut sublayer = (*d.layers[0]).clone();
     sublayer.id = d.alloc_id();
     *sublayer.children_mut().unwrap() = vec![Arc::new(hidden), Arc::new(guide)];
@@ -1475,7 +1475,7 @@ fn artboard_bounds_of_a_trap_layer_with_a_shadow_leave_out_hidden_art_in_a_subla
     let mut hidden =
         Node::path(d.alloc_id(), rect(Rect::new(500.0, 0.0, 600.0, 100.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
     hidden.visible = false;
-    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 20.0, artboard: None });
+    let guide = Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 20.0, angle: 0.0, artboard: None });
     let mut sublayer = (*d.layers[0]).clone();
     sublayer.id = d.alloc_id();
     *sublayer.children_mut().unwrap() = vec![Arc::new(hidden), Arc::new(guide)];
