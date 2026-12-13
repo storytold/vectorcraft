@@ -336,6 +336,41 @@ pub struct SpacingGlyph {
     pub gap_before: i16,
     pub left_bearing: i32,
     pub right_bearing: i32,
+    pub estimated_bearings: bool,
+}
+
+fn filled_layer_bounds(face: &ttf_parser::Face<'_>, layer: ttf_parser::GlyphId) -> (Option<(i32, i32)>, bool) {
+    let mut pen = Pen(tiny_skia::PathBuilder::new());
+    face.outline_glyph(layer, &mut pen);
+    let Some(path) = pen.0.finish() else { return (None, false) };
+    let mut outline = BezPath::new();
+    let point = |p: tiny_skia::Point| (f64::from(p.x), f64::from(p.y));
+    for segment in path.segments() {
+        match segment {
+            tiny_skia::PathSegment::MoveTo(p) => outline.move_to(point(p)),
+            tiny_skia::PathSegment::LineTo(p) => outline.line_to(point(p)),
+            tiny_skia::PathSegment::QuadTo(a, p) => outline.quad_to(point(a), point(p)),
+            tiny_skia::PathSegment::CubicTo(a, b, p) => outline.curve_to(point(a), point(b), point(p)),
+            tiny_skia::PathSegment::Close => outline.close_path(),
+        }
+    }
+    let outline = PathData::from_bezpath(&outline);
+    let filled = craft_pathops::try_boolean_checked(
+        &outline,
+        FillRule::NonZero,
+        &PathData::default(),
+        FillRule::NonZero,
+        craft_pathops::BoolOp::Union,
+        0.00001,
+    );
+    let estimated = filled.is_err();
+    let bounds = filled
+        .as_ref()
+        .unwrap_or(&outline)
+        .bounds()
+        .filter(|bounds| bounds.width() > 0. && bounds.height() > 0.)
+        .map(|bounds| (bounds.x0.round() as i32, bounds.x1.round() as i32));
+    (bounds, estimated)
 }
 
 pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<Vec<SpacingGlyph>, String> {
@@ -364,17 +399,14 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
                 left += i32::from(bounds.x_min) - i32::from(default.x_min);
             }
             let mut width = bounds.map_or(0, |b| i32::from(b.x_max) - i32::from(b.x_min));
+            let mut estimated_bearings = false;
             if let Some(colors) = layers.get(&glyph.0) {
                 let mut visible = None::<(i32, i32)>;
                 for (ch, _) in colors.iter() {
                     let layer = face.glyph_index(*ch).ok_or("A color layer is missing.")?;
-                    let bounds = layer_bounds.entry(layer.0).or_insert_with(|| {
-                        let mut pen = Pen(tiny_skia::PathBuilder::new());
-                        face.outline_glyph(layer, &mut pen)?;
-                        let bounds = pen.0.finish()?.compute_tight_bounds()?;
-                        (bounds.width() > 0. && bounds.height() > 0.).then(|| (bounds.left().round() as i32, bounds.right().round() as i32))
-                    });
-                    if let Some((left, right)) = *bounds {
+                    let (bounds, estimated) = *layer_bounds.entry(layer.0).or_insert_with(|| filled_layer_bounds(&face, layer));
+                    estimated_bearings |= estimated;
+                    if let Some((left, right)) = bounds {
                         let (min, max) = visible.unwrap_or((left, right));
                         visible = Some((min.min(left), max.max(right)));
                     }
@@ -393,6 +425,7 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
                 gap_before: placement.gap_before,
                 left_bearing: left,
                 right_bearing: i32::from(advance) - left - width,
+                estimated_bearings,
             });
             Ok(())
         })?;
@@ -402,7 +435,9 @@ pub fn spacing_proof(bytes: &[u8], sample: &str, letters: &Letters, features: &F
 
 pub fn spacing_csv(rows: &[SpacingGlyph]) -> Vec<u8> {
     use std::fmt::Write as _;
-    let mut output = String::from("\u{feff}Line,Text,Glyph ID,Origin,Advance,Shaped advance,Gap before,Left bearing,Right bearing,Code points\r\n");
+    let mut output = String::from(
+        "\u{feff}Line,Text,Glyph ID,Origin,Advance,Shaped advance,Gap before,Left bearing,Right bearing,Code points,Estimated bearings\r\n",
+    );
     for row in rows {
         let protected;
         let text = if row.text.trim_start().starts_with(['=', '+', '-', '@']) || row.text.starts_with(['\t', '\r', '\n']) {
@@ -415,8 +450,16 @@ pub fn spacing_csv(rows: &[SpacingGlyph]) -> Vec<u8> {
         let codes = row.text.chars().map(|ch| format!("U+{:04X}", u32::from(ch))).collect::<Vec<_>>().join(" ");
         let _ = write!(
             output,
-            "{},{text},{},{},{},{},{},{},{},{codes}\r\n",
-            row.line, row.glyph_id, row.origin, row.advance, row.shaped_advance, row.gap_before, row.left_bearing, row.right_bearing,
+            "{},{text},{},{},{},{},{},{},{},{codes},{}\r\n",
+            row.line,
+            row.glyph_id,
+            row.origin,
+            row.advance,
+            row.shaped_advance,
+            row.gap_before,
+            row.left_bearing,
+            row.right_bearing,
+            row.estimated_bearings,
         );
     }
     output.into_bytes()
@@ -779,7 +822,7 @@ mod tests {
         assert_eq!((rows[2].line, rows[2].origin), (2, 0));
         let csv = String::from_utf8(spacing_csv(&rows)).map_err(|e| e.to_string())?;
         assert!(csv.starts_with('\u{feff}'));
-        assert!(csv.contains(",0,500,440,0,30,120,U+0041\r\n"));
+        assert!(csv.contains(",0,500,440,0,30,120,U+0041,false\r\n"));
         Ok(())
     }
 
@@ -807,12 +850,16 @@ mod tests {
         color.move_to((20., 0.));
         color.quad_to((800., 300.), (20., 600.));
         color.close_path();
+        let canceled = craft_geom::Rect::new(600., 50., 720., 200.).to_path(0.1);
+        color.extend(canceled.reverse_subpaths());
+        color.extend(canceled);
         let mut letters = Letters::from([('A', (base, 500)), ('B', (color, 500))]);
         let features = Features { layers: "A=B#FF0000".into(), ..Default::default() };
         features.apply(&mut letters)?;
         let bytes = export(&letters, "Proof", "", "ttf")?;
         let rows = spacing_proof(&bytes, "A", &letters, &features)?;
         assert_eq!((rows[0].left_bearing, rows[0].right_bearing), (20, 90));
+        assert!(!rows[0].estimated_bearings);
         Ok(())
     }
 

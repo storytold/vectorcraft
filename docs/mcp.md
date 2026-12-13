@@ -182,7 +182,8 @@ CSV proofs accept up to 20 lines and reject any line with more than 80 character
 An explicit empty CSV sample writes the column headers without glyph rows.
 The CSV uses UTF-8 and includes the original Unicode code points for each
 sample cluster. Text fields that resemble spreadsheet formulas have a
-leading apostrophe.
+leading apostrophe. When a color layer is too complex to resolve its fill,
+the table marks its estimated bearings with a tilde and the CSV marks the row.
 
 ### OpenType features
 

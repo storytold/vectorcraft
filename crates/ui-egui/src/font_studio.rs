@@ -634,14 +634,19 @@ fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export
     ];
     let columns = headings.map(|(key, label, tip)| ColumnSpec::new(ColumnKey::new(key), tr(label), ColumnWidth::fill(1.0)).tip(tr(tip)));
     let keys: Vec<_> = (0..rows.len()).collect();
+    if rows.iter().any(|row| row.estimated_bearings) {
+        ui.label(tr("A tilde marks an estimated color bearing."));
+    }
     ui.allocate_ui(egui::vec2(ui.available_width(), 180.), |ui| {
-        Stack::new().fill().scroll(Scroll::both()).show(ui, |ui, _| {
+        Stack::new().fill().scroll(Scroll::horizontal()).show(ui, |ui, _| {
             ui.set_min_width(720.);
             Table::<usize>::new(tr("Spacing in font units"), columns.to_vec())
                 .id(ui.scope_id().with("font-spacing-proof"))
+                .max_rows(7)
                 .select(SelectMode::Single)
                 .show_items(ui, &keyed(&keys, |key| *key), &mut |key, cells| {
                     let row = &rows[*key];
+                    let estimate = if row.estimated_bearings { "~" } else { "" };
                     let values = [
                         row.line.to_string(),
                         row.text.clone(),
@@ -650,8 +655,8 @@ fn show_spacing_table(ui: &mut egui::Ui, rows: &[vectorcraft_engine::font_export
                         row.advance.to_string(),
                         row.shaped_advance.to_string(),
                         row.gap_before.to_string(),
-                        row.left_bearing.to_string(),
-                        row.right_bearing.to_string(),
+                        format!("{estimate}{}", row.left_bearing),
+                        format!("{estimate}{}", row.right_bearing),
                     ];
                     let label = format!("{} {}", tr("Glyph"), row.glyph_id);
                     let mut entry = ListRow::new(label).cells(cells.cells());

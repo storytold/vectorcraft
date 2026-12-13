@@ -45,7 +45,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Font",
             [],
             None,
-            "{format: ttf|otf|woff|woff2|svg|ufoz|png|csv, family?, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, path?, acknowledgeLoss?} exports character artboards or a PNG preview or CSV spacing proof with up to 20 sample lines of up to 80 characters per line. Omitted settings use saved values. The family is required unless saved. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight and previewAlternate. The baseline defaults to 800 of 1,000 units. Set autoSpace to false for artboard widths or true for margins fitted to visible outlines (margin from 0 to 500 units, default 50). Choose a path other than an open drawing or omit path for dataBase64.",
+            "{format: ttf|otf|woff|woff2|svg|ufoz|png|csv, family?, sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, features?, path?, acknowledgeLoss?} exports character artboards or a PNG preview or CSV spacing proof with up to 20 sample lines of up to 80 characters per line. The CSV Estimated bearings column is true when a color glyph's bearings use unresolved outline bounds. Omitted settings use saved values. The family is required unless saved. The features object accepts ligatures, alternates, layers, weightMasters, previewWeight and previewAlternate. The baseline defaults to 800 of 1,000 units. Set autoSpace to false for artboard widths or true for margins fitted to visible outlines (margin from 0 to 500 units, default 50). Choose a path other than an open drawing or omit path for dataBase64.",
             has_doc,
             crate::font_export::command
         ),
