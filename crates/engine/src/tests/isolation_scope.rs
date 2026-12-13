@@ -96,6 +96,25 @@ fn area_tools_leave_art_outside_the_isolated_group() {
 }
 
 #[test]
+fn warp_leaves_a_selected_rectangle_outside_the_isolated_group() {
+    for isolated in [false, true] {
+        let mut s = session();
+        let outside = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+        let inside = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+        run(&mut s, "select.set", json!({"ids": [inside.0]}));
+        let g = id_of(&run(&mut s, "object.group", json!({})));
+        if isolated {
+            run(&mut s, "object.isolate", json!({"id": g.0}));
+        }
+        run(&mut s, "select.set", json!({"ids": [outside.0]}));
+        let before = node(&s, outside);
+        s.select_tool("warp", ViewInfo::default()).unwrap();
+        drag(&mut s, 300.0, &[(-20.0, 150.0), (50.0, 150.0), (120.0, 150.0)], Mods::default());
+        assert_eq!(node(&s, outside) == before, isolated, "isolated: {isolated}");
+    }
+}
+
+#[test]
 fn path_tools_leave_art_outside_the_isolated_group() {
     let mut wrong = Wrong::default();
     wrong.check_tool("width", square, &[(50.0, 100.0), (50.0, 90.0), (50.0, 70.0)]);
