@@ -155,8 +155,10 @@ impl PopupView {
     }
 }
 
-/// The thumbnails of the document's styles (`"vc-style-thumbs"`) or of the libraries' (`"vc-style-lib-thumbs"`): a
-/// document's style and a library's may share a name.
+const STYLE_THUMBS: &str = "vc-style-thumbs";
+const POPUP_STYLE_THUMBS: &str = "vc-style-popup-thumbs";
+
+/// Thumbnail caches separate styles from libraries that use the same name, and the independently configured popup.
 fn thumbnails(ctx: &egui::Context, salt: &'static str) -> Thumbnails<StyleKey> {
     Thumbnails::in_context(ctx, salt, ThumbnailOptions::new())
 }
@@ -334,6 +336,7 @@ pub(crate) struct StyleThumbs<'a> {
     #[memo_props(covered_by = "revision", reason = "worked out once from the document version")]
     looks: &'a [u64],
     look: ThumbLook,
+    store: &'static str,
 }
 
 impl ThumbSource<StyleKey> for StyleThumbs<'_> {
@@ -450,15 +453,15 @@ fn style_source(thumbs: StyleThumbs<'_>) -> PresetSource<'_, StyleKey> {
     let fns = PresetFns::new(|t: &StyleThumbs, _| t.d.graphic_styles.iter().map(|g| PresetRow::item(g.name.clone(), g.name.clone(), 0)).collect())
         .can_delete(|t, key| key != DEFAULT_GRAPHIC_STYLE && t.d.graphic_style_index(key).is_some())
         .can_rename(|_, key| key != DEFAULT_GRAPHIC_STYLE)
-        .thumb(|t, cx, rect, info| paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), "vc-style-thumbs"), t, info.key));
+        .thumb(|t, cx, rect, info| paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), t.store), t, info.key));
     PresetSource::new(thumbs, fns)
 }
 
 /// The thumbnails of the active document's styles: its document `doc`, their [`look_hash`]es `looks`, shown on
 /// `preview`.
-fn style_thumbs<'a>(app: &VectorcraftApp, doc: &'a Document, looks: &'a [u64], preview: Preview) -> StyleThumbs<'a> {
+fn style_thumbs<'a>(app: &VectorcraftApp, doc: &'a Document, looks: &'a [u64], preview: Preview, store: &'static str) -> StyleThumbs<'a> {
     let (uid, revision) = app.session.active().map_or((0, 0), |st| (st.uid, st.revision));
-    StyleThumbs { uid, revision, d: doc, looks, look: ThumbLook::of(app, preview) }
+    StyleThumbs { uid, revision, d: doc, looks, look: ThumbLook::of(app, preview), store }
 }
 
 /// The styles selected in the panel (those still in the document), in panel order.
@@ -494,6 +497,10 @@ const AT_NEW: usize = 3;
 const AT_START: usize = 2;
 
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    show_with_thumbnails(app, ui, STYLE_THUMBS);
+}
+
+fn show_with_thumbnails(app: &mut VectorcraftApp, ui: &mut Ui, store: &'static str) {
     // The document is shared (an `Arc`): holding it while drawing copies nothing.
     let Some((uid, reverts, doc)) = app.session.active().map(|d| (d.uid, d.reverts, d.doc.clone())) else {
         super::empty_state(ui, "dc-graphic-styles", tl!("No document"), tl!("Open a document to see its graphic styles."));
@@ -507,7 +514,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     panel.state.zoom = view.zoom();
     let before = panel.selection.clone();
     let (alt, linked) = (alt_held(ui), app.session.selection_graphic_style().is_some());
-    let thumbs = style_thumbs(app, &doc, &looks, panel.preview);
+    let thumbs = style_thumbs(app, &doc, &looks, panel.preview, store);
     let source = style_source(thumbs);
     // The browser's own state (an open rename field, the scroll position) is kept per document contents: a style
     // dragged from contents File › Revert replaced is not this list's.
@@ -592,7 +599,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The panel in the pop-up of the Control bar's Style link, under a menu for the pop-up's own view and previews.
 pub(crate) fn popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     popup_view::menu_button(ui, popup_menu_rows);
-    popup_view::show(app, ui, show);
+    popup_view::show(app, ui, |app, ui| show_with_thumbnails(app, ui, POPUP_STYLE_THUMBS));
 }
 
 /// Is the selection linked to style `name` with its look?
@@ -745,7 +752,7 @@ pub(crate) fn style_picker(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut panel = std::mem::take(&mut app.ui.graphic_styles_panel);
     let looks = look_hashes(&mut panel, app);
     let mut linked: Option<StyleKey> = app.session.selection_graphic_style().filter(|(_, linked)| *linked).map(|(g, _)| g.name.clone());
-    let thumbs = style_thumbs(app, &doc, &looks, panel.preview);
+    let thumbs = style_thumbs(app, &doc, &looks, panel.preview, STYLE_THUMBS);
     let face = linked_face(thumbs, &doc, &looks, linked.as_deref());
     let source = style_source(thumbs);
     let out = PresetPicker::new(tl!("Graphic Styles").to_string(), Bind::bound(&mut linked), &source, Bind::bound(&mut panel.picker_state))
@@ -762,14 +769,14 @@ pub(crate) fn style_picker(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// shared `doc` and `looks`), white while the selection is linked to no style, as production's Style chip showed it.
 fn linked_face(thumbs: StyleThumbs<'_>, doc: &Arc<Document>, looks: &Arc<Vec<u64>>, linked: Option<&str>) -> FacePaint {
     use std::hash::{Hash, Hasher};
-    let StyleThumbs { uid, revision, look, .. } = thumbs;
+    let StyleThumbs { uid, revision, look, store, .. } = thumbs;
     let linked = linked.unwrap_or_default().to_owned();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     (uid, revision, &linked, look.preview, look.override_chars).hash(&mut hasher);
     let (doc, looks) = (Arc::clone(doc), Arc::clone(looks));
     FacePaint::new(hasher.finish(), move |cx, rect| {
-        let thumbs = StyleThumbs { uid, revision, d: &doc, looks: &looks, look };
-        paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), "vc-style-thumbs"), &thumbs, &linked);
+        let thumbs = StyleThumbs { uid, revision, d: &doc, looks: &looks, look, store };
+        paint_thumb(cx, rect, &thumbnails(cx.painter.ctx(), store), &thumbs, &linked);
     })
 }
 

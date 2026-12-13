@@ -71,8 +71,8 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
 use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchRows, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    ActivateOn, Bind, CaptionColumn, CommandSet as _, EditResponse, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, PopupKind, Props as _,
-    Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, EditResponse, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, Props as _, Show as _,
+    ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
