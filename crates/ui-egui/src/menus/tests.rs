@@ -1901,8 +1901,8 @@ fn expand_appearance_is_an_object_menu_item_only() {
 
 /// Object › Blend › Make… opens Blend Options first, so its menu item and its command (the Command palette and
 /// Keyboard Shortcuts row) end with "…" and Insert Menu Item does not list it as an action step. Blend Options…
-/// stays: Make needs two or more selected objects and always makes a blend, while Blend Options… edits one selected
-/// blend's options or, with nothing selected, the options new blends start with, without making a blend.
+/// stays: Make needs two or more selected objects and always makes a blend, while Blend Options… edits the selected
+/// blends' options or, with no blend selected, the options new blends start with, without making a blend.
 #[test]
 fn blend_make_is_labeled_as_opening_a_dialog_and_blend_options_stays() {
     let object = menu_nodes("Object");
