@@ -26,6 +26,44 @@ fn refresh_shaper_and_dimensions(before: &Document, doc: &mut Document) -> Resul
     Ok((shaper_changed, dimension_changed))
 }
 
+fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selection) -> Result<()> {
+    let Some(mut before_route) = cmd::connector::refresh(doc, None, selection) else { return Ok(()) };
+    let first_route = before_route.clone();
+    let mut remaining = None;
+    loop {
+        let current = Arc::make_mut(doc);
+        let shaper_changed = cmd::shaper::refresh(&before_route, current)?;
+        let placed = cmd::objects_on_path::refresh(&before_route, current);
+        cmd::keep_aligned_in(current, &placed);
+        let dim_changed = cmd::dimension::refresh(&before_route, current)?;
+        if !shaper_changed && !dim_changed && placed.is_empty() {
+            break;
+        }
+        // Each round advances at least one link in an acyclic dependency chain. Explicit
+        // cycles keep their endpoints in connector::refresh. This also guards against a
+        // malformed dependency that the connector graph cannot recognize.
+        let budget = remaining.get_or_insert_with(|| {
+            let mut count = 0;
+            current.walk(|node| {
+                let extras = node.extras();
+                count += usize::from(
+                    extras.connector.is_some() || extras.shaper.is_some() || extras.dimension.is_some() || extras.objects_on_path.is_some(),
+                );
+            });
+            count
+        });
+        let Some(previous) = cmd::connector::refresh(doc, None, selection) else { break };
+        *budget = budget.checked_sub(1).ok_or_else(|| EngineError::Other("Connector dependencies did not settle".into()))?;
+        before_route = previous;
+    }
+    let current = Arc::make_mut(doc);
+    cmd::textwrap::refresh(&first_route, current);
+    if !current.text_threads.is_empty() {
+        cmd::threads::reflow(&first_route, current);
+    }
+    Ok(())
+}
+
 impl Session {
     /// Takes committed renames, including history inverses, as (document uid, old name, new name).
     /// Consumes the same record as [`Self::take_swatch_changes`]; keeps the newest 64 renames.
@@ -232,20 +270,9 @@ impl Session {
                         }
                     }
                     let synced_art = symbol_synced.and_then(|()| {
-                        // Final symbol art or a rebuilt Shaper face can move a port. Art built from
-                        // or laid out against a connector follows its final geometry.
-                        if (st.doc.symbol_edit.is_some() || shaper_changed)
-                            && let Some(before_route) = cmd::connector::refresh(&mut st.doc, None, &mut st.selection)
-                        {
-                            let doc = Arc::make_mut(&mut st.doc);
-                            cmd::shaper::refresh(&before_route, doc)?;
-                            let placed = cmd::objects_on_path::refresh(&before_route, doc);
-                            cmd::keep_aligned_in(doc, &placed);
-                            cmd::dimension::refresh(&before_route, doc)?;
-                            cmd::textwrap::refresh(&before_route, doc);
-                            if !doc.text_threads.is_empty() {
-                                cmd::threads::reflow(&before_route, doc);
-                            }
+                        // Final symbol art, Shaper fills and Dimension lines can move ports.
+                        if st.doc.symbol_edit.is_some() || shaper_changed || dim_changed {
+                            refresh_connectors_after_art(&mut st.doc, &mut st.selection)?;
                         }
                         Ok(())
                     });
