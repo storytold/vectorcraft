@@ -132,16 +132,24 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// The objects the Transparency panel's commands act on: `ids` / `id`, else the object whose
 /// opacity mask is being edited (the selection then is its mask art), else the targeted object,
-/// group or layer (`layer.target`), else the selection.
+/// group or layer (`layer.target`), else the selection. A compound stands for the members it draws.
 pub(crate) fn transparency_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
-    if p.get("ids").is_some() || p.get("id").is_some() {
-        return targets(s, p);
+    let mut ids = if p.get("ids").is_some() || p.get("id").is_some() {
+        targets(s, p)?
+    } else if let Some(edit) = st.doc.mask_edit {
+        return Ok(vec![edit.object]);
+    } else {
+        st.selection.subjects().to_vec()
+    };
+    let mut seen = HashSet::new();
+    for id in &mut ids {
+        if let Some(node) = st.doc.node(*id) {
+            *id = super::appearance_owner(&st.doc, node).id;
+        }
     }
-    Ok(match st.doc.mask_edit {
-        Some(me) => vec![me.object],
-        None => st.selection.subjects().to_vec(),
-    })
+    ids.retain(|id| seen.insert(*id));
+    Ok(ids)
 }
 
 /// An opacity parameter, in percent (0..100) everywhere, as the model's 0..1.
