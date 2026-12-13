@@ -171,7 +171,7 @@ enum State {
         bx: OrientedBox,
         start: Point,
         press: PointerEvent,
-        /// Document at the edge press, before the shear interaction begins.
+        /// Document revision at the edge press, before the shear interaction begins.
         revision: (u64, u64),
     },
     Marquee {
@@ -1229,7 +1229,7 @@ fn raster_margin_walk(
                 add_region(&mut children, region);
             }
         }
-        // The renderer's clip_of uses clip_outline (render/src/renderer/nodes.rs:238).
+        // The renderer's clip_of uses clip_outline (render/src/renderer/nodes.rs).
         // Clip the source before the outer stack can cast a shadow from hidden child effects.
         if n.clips() {
             use craft_geom::kurbo::Shape;
@@ -1239,13 +1239,13 @@ fn raster_margin_walk(
         for region in children {
             add_region(&mut painted, region);
         }
-        // Outside a mask is black precisely when clip != invert (render/src/blobs.rs:185).
+        // Outside a mask is black precisely when clip != invert (mask_value in render/src/blobs.rs).
         let mask =
             n.extras().mask.as_deref().filter(|m| !m.disabled && m.clip != m.invert).map(|mask| walk(cx, &mask.art, p, true, measure, evaluate).0);
         // A group's outer stack wraps rendered children, including their raster effects:
-        // render/src/fx/renderer.rs:642 and render/src/renderer/nodes.rs:645-646.
+        // raster_fx in render/src/fx/renderer.rs and draw_content in render/src/renderer/nodes.rs.
         let mut painted = spread(&own, painted, ppi);
-        // Opacity masks also wrap the completed stack (render/src/renderer/nodes.rs:365).
+        // Opacity masks wrap the completed stack (draw_masked_arc in render/src/renderer/nodes.rs).
         // Restrict both outgoing sources and the hits inherited from masked descendants.
         if let Some(regions) = &mask {
             painted = painted.into_iter().flat_map(|b| regions.iter().map(move |mask| b.intersect(*mask))).filter(|b| !b.is_zero_area()).collect();

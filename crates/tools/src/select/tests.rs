@@ -4080,12 +4080,16 @@ fn selection_edge_brush_shadows_keep_conservative_coverage() {
     for placement in ["object", "stroke", "group"] {
         let mut d = Document::new(400.0, 400.0);
         let mut lib = vectorcraft_brush::library(&d);
-        let brush = lib.iter_mut().find(|b| matches!(b.kind, vectorcraft_brush::BrushKind::Calligraphic(_))).unwrap();
-        let vectorcraft_brush::BrushKind::Calligraphic(nib) = &mut brush.kind else { unreachable!() };
+        let (name, nib) = lib
+            .iter_mut()
+            .find_map(|brush| match &mut brush.kind {
+                vectorcraft_brush::BrushKind::Calligraphic(nib) => Some((brush.name.clone(), nib)),
+                _ => None,
+            })
+            .unwrap();
         nib.size = 20.0;
         nib.roundness = 100.0;
         nib.variation = [0.0; 3];
-        let name = brush.name.clone();
         vectorcraft_brush::store(&mut d, &lib);
         let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
         ap.stroke_mut().unwrap().brush = Some(name);
