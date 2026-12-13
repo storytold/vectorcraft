@@ -189,11 +189,24 @@ fn owns_preview<V>(app: &VectorcraftApp, event: &EditEvent<V>) -> bool {
 /// arrow takes no focus, so a value typed in another field and not yet entered keeps its preview open when the arrow's
 /// `Set` arrives. The settled gesture's later values are ignored until it ends, so a relative value does not apply
 /// twice. A settled Gradient panel Location preview ends as a removed Location gesture does, which selects its moved
-/// stop.
+/// stop. The undo scopes that other gestures hold open on the [`EditPath::Scope`] path end the same way, each keeping
+/// what it applied as its own undo step.
 fn settle_other_preview(app: &mut VectorcraftApp, id: Option<&GestureId>) {
-    if app.open_preview.as_ref().is_none_or(|open| Some(&open.id) == id) {
-        return;
+    let scopes: Vec<GestureId> = app.edit_scopes.keys().filter(|other| Some(*other) != id).copied().collect();
+    if app.open_preview.as_ref().is_some_and(|open| Some(&open.id) != id) {
+        settle_open_preview(app);
     }
+    for other in scopes {
+        if let Some(open) = app.edit_scopes.remove(&other) {
+            app.settled_previews.insert(other);
+            app.session.end_undo_scope(open.scope, false);
+        }
+    }
+}
+
+/// Ends the preview in [`VectorcraftApp::open_preview`] as one undo step, when its interaction is still open, and
+/// records its gesture as settled.
+fn settle_open_preview(app: &mut VectorcraftApp) {
     if let Some(open) = app.open_preview.take()
         && interaction_mark(app).is_some_and(|now| now.ptr_eq(&open.interaction))
     {
@@ -207,7 +220,7 @@ fn settle_other_preview(app: &mut VectorcraftApp, id: Option<&GestureId>) {
 }
 
 /// Applies one event. Only the events of the pass that received the input are applied, so a rerun
-/// pass gives none and nothing runs twice. A gesture whose preview another edit settles applies no more values;
+/// pass gives none and nothing runs twice. A gesture whose preview or undo scope another edit settles applies no more values;
 /// its Commit or Cancel clears the record and leaves the committed step intact.
 pub(crate) fn apply_event<V: Clone>(
     app: &mut VectorcraftApp,
@@ -516,6 +529,33 @@ mod tests {
         feed(&mut a, EditPath::Preview, &[begin(2), update(2, 1.0)]);
         feed(&mut a, EditPath::Scope, &[begin(3), update(3, 2.0), commit(3, 2.0)]);
         assert_eq!(steps(&a), base + 4, "a scope gesture's begin ends the preview first");
+    }
+
+    /// Another gesture's value ends a Scope gesture's open undo scope first, so each gesture is its own undo step. The
+    /// settled gesture's later values run nothing, and its Escape keeps its step. A Scope gesture that nothing settles
+    /// stays one step.
+    #[test]
+    fn another_gesture_settles_an_open_scope() {
+        for end in [commit(1, 3.0), escape()] {
+            let mut a = app();
+            let base = steps(&a);
+            feed(&mut a, EditPath::Scope, &[begin(1), update(1, 1.0)]);
+            let set = EditEvent::set(Mixed::Same(0.0), 2.0, Arc::from("Test"), None);
+            feed(&mut a, EditPath::Preview, &[set]);
+            assert_eq!(steps(&a), base + 2, "the scope and the set are a step each");
+            let journaled = a.session.journal.len();
+            feed(&mut a, EditPath::Scope, &[update(1, 4.0), end]);
+            assert_eq!(steps(&a), base + 2, "the settled gesture adds no step");
+            assert_eq!(a.session.journal.len(), journaled, "and runs nothing");
+            assert!(a.edit_scopes.is_empty() && a.settled_previews.is_empty());
+            a.run("edit.undo", json!({})).unwrap();
+            assert_eq!(steps(&a), base + 1, "Undo takes back the set alone");
+        }
+
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Scope, &[begin(1), update(1, 1.0), update(1, 2.0), commit(1, 3.0)]);
+        assert_eq!(steps(&a), base + 1, "a scope nothing settles is one step");
     }
 
     /// A settled relative shear ignores later values and keeps its step on Commit or Cancel. An unsettled shear

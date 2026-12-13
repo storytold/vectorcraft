@@ -305,7 +305,7 @@ pub struct VectorcraftApp {
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
     /// The preview a panel field's gesture in progress opened.
     pub(crate) open_preview: Option<edits::OpenPreview>,
-    /// The gestures whose previews another edit commits, ignored until they end or are removed.
+    /// The gestures whose previews or undo scopes another edit ends, ignored until they end or are removed.
     pub(crate) settled_previews: HashSet<GestureId>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
