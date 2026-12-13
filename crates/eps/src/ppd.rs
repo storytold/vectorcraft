@@ -40,7 +40,8 @@ pub struct PpdPageSize {
     pub width: f64,
     pub height: f64,
     /// `*ImageableArea`: `[left, bottom, right, top]` in pt from the paper's lower left corner.
-    /// `None` when the file gives none, or one that isn't inside the paper.
+    /// `None` when missing, malformed, inverted or outside the paper. Zero and subpoint areas
+    /// are kept so print layout can refuse them rather than falling back to margins.
     pub imageable: Option<[f64; 4]>,
 }
 
@@ -164,7 +165,7 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
             continue;
         }
         let imageable = areas.get(&name).copied().filter(|&[l, b, r, t]| {
-            [l, b, r, t].iter().all(|v| v.is_finite()) && l >= 0.0 && b >= 0.0 && r <= width && t <= height && r - l >= 1.0 && t - b >= 1.0
+            [l, b, r, t].iter().all(|v| v.is_finite()) && l >= 0.0 && b >= 0.0 && r <= width && t <= height && r >= l && t >= b
         });
         ppd.page_sizes.push(PpdPageSize { name, label, width, height, imageable });
     }
@@ -284,10 +285,30 @@ mod tests {
 
     #[test]
     fn ppd_imageable_area_must_stay_inside_each_paper_edge() {
-        for area in ["10 10 612 792", "10 10 612.4 780", "10 10 600 792.4", "-0.1 10 600 780", "10 -0.1 600 780", "10 10 10 780"] {
+        for area in [
+            "10 10 612 792",
+            "10 10 612.4 780",
+            "10 10 600 792.4",
+            "-0.1 10 600 780",
+            "10 -0.1 600 780",
+            "10 10 9 780",
+            "10 10 600 9",
+            "NaN 10 600 780",
+            "10 10 inf 780",
+        ] {
             let text = format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[612 792]\"\n*ImageableArea A: \"{area}\"\n");
             let ppd = parse_ppd(text.as_bytes()).unwrap();
             assert_eq!(ppd.page_sizes[0].imageable.is_some(), area == "10 10 612 792", "{area}");
+        }
+    }
+
+    #[test]
+    fn ppd_keeps_zero_and_subpoint_imageable_areas() {
+        for area in ["35 0 35 70", "0 35 70 35", "35 35 35 35", "35 0 35.5 70", "0 35 70 35.5"] {
+            let text = format!("*PPD-Adobe: \"4.3\"\n*PageSize Label: \"/PageSize[70 70]\"\n*ImageableArea Label: \"{area}\"\n");
+            let ppd = parse_ppd(text.as_bytes()).unwrap();
+            let expected: Vec<f64> = area.split_whitespace().map(|n| n.parse().unwrap()).collect();
+            assert_eq!(ppd.page_sizes[0].imageable.unwrap().as_slice(), expected, "{area}");
         }
     }
 

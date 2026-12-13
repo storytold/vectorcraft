@@ -1137,16 +1137,18 @@ fn print_refuses_profile_paper_and_blank_preset_names() {
     );
     let sizes = pages(&dir.join("x.pdf"));
     assert!(!sizes.is_empty() && sizes.iter().all(|&(w, h)| [(595.0, 842.0), (842.0, 595.0)].contains(&(w, h))), "A4: {sizes:?}");
-    // A custom paper takes the assigned size.
-    let custom = format!(
-        "Folder.userData; var o = new PrintOptions(), p = o.paperOptions; o.jobOptions.file = new File({});\n\
-         p.name = 'Custom'; p.width = 360; p.height = 504; o.coordinateOptions.orientation = PrintOrientation.PORTRAIT;\n\
-         app.activeDocument.print(o);",
-        quoted(&dir.join("custom.pdf"))
-    );
-    logged(&mut s, &base, &custom);
-    let sizes = pages(&dir.join("custom.pdf"));
-    assert!(!sizes.is_empty() && sizes.iter().all(|&size| size == (360.0, 504.0)), "custom: {sizes:?}");
+    // Custom paper takes the assigned size, including label stock under an inch.
+    for (width, height) in [(360, 504), (70, 50)] {
+        let custom = format!(
+            "Folder.userData; var o = new PrintOptions(), p = o.paperOptions; o.jobOptions.file = new File({});\n\
+             p.name = 'Custom'; p.width = {width}; p.height = {height}; o.coordinateOptions.orientation = PrintOrientation.PORTRAIT;\n\
+             app.activeDocument.print(o);",
+            quoted(&dir.join("custom.pdf"))
+        );
+        logged(&mut s, &base, &custom);
+        let sizes = pages(&dir.join("custom.pdf"));
+        assert!(!sizes.is_empty() && sizes.iter().all(|&size| size == (f64::from(width), f64::from(height))), "custom: {sizes:?}");
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 

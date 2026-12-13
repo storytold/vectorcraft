@@ -125,6 +125,38 @@ fn label_paper_under_an_inch_previews_from_the_settings_and_from_a_ppd() {
 }
 
 #[test]
+fn ppd_preview_refuses_zero_and_subpoint_room_but_keeps_margin_fallback() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
+    let mut s = session();
+    for side in [70, 612] {
+        for area in ["35 0 35 70", "0 35 70 35", "35 35 35 35", "35 0 35.5 70", "0 35 70 35.5"] {
+            let text = format!("*PPD-Adobe: \"4.3\"\n*PageSize Test: \"/PageSize[{side} {side}]\"\n*ImageableArea Test: \"{area}\"\n");
+            let path = temp_file(&dir, "no-room.ppd", text.as_bytes());
+            for orientation in ["portrait", "landscape"] {
+                let settings = json!({"ppd": {"path": path}, "autoRotate": false, "orientation": orientation, "margin": 5});
+                let error = s.execute("print.preview", &json!({"settings": settings})).unwrap_err().to_string();
+                assert!(error.contains("the PPD's imageable area leaves no room"), "{side}, {area}, {orientation}: {error}");
+            }
+        }
+    }
+    // Missing, inverted, nonfinite and out-of-paper areas still use the configured margin.
+    // A valid area with room replaces that margin.
+    for (area, expected) in [
+        ("", vec![5.0, 5.0, 65.0, 65.0]),
+        ("*ImageableArea Test: \"35 0 34 70\"\n", vec![5.0, 5.0, 65.0, 65.0]),
+        ("*ImageableArea Test: \"0 35 70 34\"\n", vec![5.0, 5.0, 65.0, 65.0]),
+        ("*ImageableArea Test: \"NaN 0 70 70\"\n", vec![5.0, 5.0, 65.0, 65.0]),
+        ("*ImageableArea Test: \"0 0 71 70\"\n", vec![5.0, 5.0, 65.0, 65.0]),
+        ("*ImageableArea Test: \"1 2 67 66\"\n", vec![1.0, 4.0, 67.0, 68.0]),
+    ] {
+        let text = format!("*PPD-Adobe: \"4.3\"\n*PageSize Test: \"/PageSize[70 70]\"\n{area}");
+        let path = temp_file(&dir, "room.ppd", text.as_bytes());
+        let v = s.execute("print.preview", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false, "margin": 5}})).unwrap();
+        assert_eq!(nums(&v["sheets"][0]["imageable"]), expected, "{area}");
+    }
+}
+
+#[test]
 fn the_tiling_pages_follow_the_ppd_edges() {
     let dir = vectorcraft_testkit::TempDir::new("printppd");
     let mut s = session();
