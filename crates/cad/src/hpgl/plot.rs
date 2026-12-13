@@ -1222,11 +1222,9 @@ impl Plot {
                 }
             }
             b"PS" => {
-                if lex.numbers(&mut v) > 0 {
+                if lex.params_have_numbers() {
                     self.warn(PLOT_SIZE);
                 }
-                // Preserve skipping quoted junk so it cannot become drawing instructions.
-                lex.params();
             }
             _ if super::IGNORED.contains(&op) => lex.params(),
             _ => {
