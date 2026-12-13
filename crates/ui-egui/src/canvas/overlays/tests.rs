@@ -414,7 +414,9 @@ fn grid_snap_guides_cover_whole_pixels_at_fractional_canvas_offsets() {
         for phase in [0.15, 0.45, 0.65] {
             let x = 80.0 + phase / f64::from(scale);
             let y = 100.0 + phase / f64::from(scale);
-            for (vertical, a, b) in [(true, Point::new(x, y - 32.0), Point::new(x, y + 32.0)), (false, Point::new(x - 32.0, y), Point::new(x + 32.0, y))] {
+            for (vertical, a, b) in
+                [(true, Point::new(x, y - 32.0), Point::new(x, y + 32.0)), (false, Point::new(x - 32.0, y), Point::new(x + 32.0, y))]
+            {
                 let mut width = 0.0;
                 let mut gap = 0.0;
                 let (shapes, _) = paint_frame(&mut frames, &tokens, Direction::Ltr, Ink::OnPanel, |draw| {
