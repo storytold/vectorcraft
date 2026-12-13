@@ -18,6 +18,7 @@ pub mod compound_shape;
 pub mod connector;
 pub mod corners;
 pub mod decode;
+pub mod dependencies;
 pub mod depth;
 pub mod dimension;
 pub mod flare;
