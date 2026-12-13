@@ -271,7 +271,7 @@ mod tests {
             .unwrap();
         let measure = |session: &Session| {
             let doc = &session.doc().unwrap().doc;
-            doc.node(NodeId(dimension)).unwrap().extras().dimension.unwrap().b
+            doc.node(NodeId(dimension)).unwrap().extras().dimension.as_deref().unwrap().b
         };
         let before_measure = measure(&session);
         assert_eq!(before_measure, Point::new(310.0, 210.0));
