@@ -790,6 +790,48 @@ fn a_copy_written_at_once_that_fails_is_reported_over_a_scripts_recording_limit(
     background::wait_all(&mut app);
 }
 
+/// A script run in automation read roots whose Copy holds a linked image without its pixels, its
+/// file outside the roots: the system clipboard gets no SVG, also when the formats are written after
+/// the run has ended and the roots are no longer in force.
+#[test]
+fn a_scripts_copy_in_read_roots_writes_no_svg_naming_a_file_outside_them() {
+    use vectorcraft_engine::file_access::{AutomationRoots, confine};
+
+    let base = std::env::temp_dir().join(format!("vc-ui-script-copy-roots-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for d in ["home", "away"] {
+        std::fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let photo = base.join("away/photo.png");
+    std::fs::write(&photo, blue_png()).unwrap();
+    let (mut app, board) = app();
+    let placed = run(&mut app, "file.place", json!({"path": photo.to_string_lossy(), "at": [200, 150]}));
+    assert_eq!(placed["linked"], true, "{placed}");
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    // The image's pixels are not in the document, as a linked file that could not be read leaves it.
+    let doc = &mut app.session.doc_mut().unwrap().doc;
+    let key = match &doc.node(id).unwrap().kind {
+        NodeKind::Image(im) => im.key.clone(),
+        k => panic!("not an image: {k:?}"),
+    };
+    Arc::make_mut(doc).images.remove(&key);
+    run(&mut app, "select.set", json!({"ids": [id.0]}));
+    app.session.script_frames = true;
+    let roots = AutomationRoots::new(&[&base.join("home")], &[&base.join("home")]).unwrap();
+    confine(roots.as_ref(), || run(&mut app, "script.run", json!({"source": "vc.run('edit.copy', {});", "name": "t.js"})));
+    for _ in 0..10_000 {
+        if !app.session.script_running() {
+            break;
+        }
+        crate::script_runs::poll(&mut app);
+    }
+    assert!(!app.session.script_running(), "the script ends");
+    background::wait_all(&mut app);
+    let written = written(&board);
+    assert!(!written.contains(&SVG) && !written.contains(&TEXT), "{written:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// A message shown while a Copy's formats are made on the worker stays: the formats are written
 /// once they are ready, and their note does not replace the newer message.
 #[test]

@@ -189,7 +189,7 @@ forbids launching or measuring Illustrator, so there has been **no side-by-side 
 | Cursors | 80% | 3–5 | estimated | unknown |
 | Panels, Control bar, Properties, context menus | 80% | 15–25 | estimated | unknown |
 | Look and feel (layout, theme, metrics) | 80% | 5–10 | measured once against public screenshots on 2026-10-02; panels added since not re-measured | unknown |
-| Accessibility (screen reader, keyboard-only canvas) | 25% | 15–25 | estimated: AccessKit on by default for egui widgets; canvas and custom panels not described, never tested with a screen reader | unknown |
+| Accessibility (screen reader, keyboard-only canvas) | 25% | 15–25 | AccessKit is on by default for egui widgets. The canvas describes and announces artwork selection. Some custom panels still need descriptions. Manual screen-reader checks and keyboard-only canvas operation remain open. | unknown |
 | **UI/UX overall** | **~60%** | **~70–110** (overlaps the feature areas) | estimated | unknown |
 
 The overall figure is lower than the rows because what users notice first (small differences across many
