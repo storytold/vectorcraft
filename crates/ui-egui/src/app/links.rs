@@ -100,6 +100,9 @@ impl VectorcraftApp {
                     if n("modified") > 0 {
                         self.status(dialogs::missing_links::changed_on_disk_status(n("modified")));
                     }
+                    if let Some(warning) = r["warnings"].as_array().and_then(|warnings| warnings.first()).and_then(serde_json::Value::as_str) {
+                        self.status(warning);
+                    }
                 }
                 Err(e) => self.status(e.to_string()),
             }

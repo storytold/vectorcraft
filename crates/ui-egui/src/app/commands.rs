@@ -20,7 +20,7 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 /// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. `None` for other
 /// commands and for an empty list.
 fn listed_warnings(id: &str, v: &Value) -> Option<String> {
-    if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults") {
+    if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults" | "links.update") && !id.starts_with("edit.paste") {
         return None;
     }
     let listed = v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
