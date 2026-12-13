@@ -123,8 +123,8 @@ fn doc_inks(doc: &Document) -> Option<Arc<Cms>> {
     (doc.color_mode == ColorMode::Cmyk).then(|| cms::for_document(profiles.rgb.as_deref(), profiles.cmyk.as_deref()))
 }
 
-/// How many patterns and symbols deep a sample follows art inside art (tile art painted with a
-/// pattern, a symbol whose art holds an instance of another). Art nested deeper gives no color.
+/// Scratch levels for art inside patterns, symbols and placed documents. A placement uses two
+/// levels; at its limit it samples its preview. Other art nested deeper gives no color.
 const MAX_NESTING: usize = 16;
 
 /// How many patterns deep the canvas draws tile art painted with a pattern. A pattern nested
@@ -242,13 +242,21 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
         }
         // Resolve every newly reached placement on the calling thread, where file permissions
         // are in force. Nested placements retain cached-only sampling, including on a click.
-        for (key, (pd, blob, root)) in unread {
+        let mut pending: Vec<_> = unread.into_iter().collect();
+        // Root loads populate the cache before nested cached-only lookups in this batch.
+        pending.sort_by_key(|(_, (_, _, root))| !*root);
+        let mut resolved = false;
+        for (key, (pd, blob, root)) in pending {
             work = work.checked_sub(1)?;
             let read = blob.and_then(|blob| {
                 let bytes = if read_files && root { placed::full_bytes(&pd, &blob)? } else { placed::full_bytes_cached(&pd, &blob)? };
                 if read_files && root { placed::read(&pd, &bytes) } else { placed::read_cached_file(&pd, &bytes) }
             });
+            resolved |= read.is_some();
             reads.insert(key, read);
+        }
+        if !resolved {
+            return color;
         }
     }
 }
@@ -367,26 +375,18 @@ fn node_color_at(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_
 /// The color the art of placed document `pd` (a linked PDF page, a placed `.ai` or VectorCraft
 /// file) shows at `p`. The sampler uses the file's own coordinates, images, symbols and patterns.
 /// A nested placed document uses cached art only when its full bytes are accessible from storage
-/// or the permission-checked file cache. With only a saved preview, it samples that pixel. The art counts as work and is
-/// sampled one level deeper.
+/// or the permission-checked file cache. With only a saved preview or at the art depth limit,
+/// it samples that pixel. The art counts as work and uses two scratch levels per placement.
 fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &PlacedDocument, p: Point) -> Option<Color> {
+    // At the placed-art depth limit the canvas uses the saved preview too.
+    if levels.is_empty() {
+        return placed_preview_color_at(s, pd, p);
+    }
     let Some(read) = (s.placed)(s.doc, pd) else {
-        let blob = s.doc.images.get(&pd.key)?;
-        let bytes = if blob.is_proxy() { &blob.bytes } else { blob.proxy.as_ref()? };
-        let preview = pd.preview_image(bytes)?;
-        if preview.xf.determinant().abs() < 1e-12 {
-            return None;
-        }
-        let mime = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
-        let preview_blob = ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() };
-        return sample_image_blob(&preview_blob, preview.xf.inverse() * p, (preview.width, preview.height), s.raster_sample);
+        return placed_preview_color_at(s, pd, p);
     };
     let to_doc = pd.art_xf(read.frame)?;
     if to_doc.determinant().abs() < 1e-12 {
-        return None;
-    }
-    if levels.is_empty() {
-        s.exhausted = true;
         return None;
     }
     s.spend(read.art.count())?;
@@ -409,6 +409,19 @@ fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &Placed
     s.work = inner.work;
     s.exhausted |= inner.exhausted;
     c
+}
+
+/// Sample only the placement's own saved preview, including at the art depth limit.
+fn placed_preview_color_at(s: &Sampler, pd: &PlacedDocument, p: Point) -> Option<Color> {
+    let blob = s.doc.images.get(&pd.key)?;
+    let bytes = if blob.is_proxy() { &blob.bytes } else { blob.proxy.as_ref()? };
+    let preview = pd.preview_image(bytes)?;
+    if preview.xf.determinant().abs() < 1e-12 {
+        return None;
+    }
+    let mime = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
+    let preview_blob = ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() };
+    sample_image_blob(&preview_blob, preview.xf.inverse() * p, (preview.width, preview.height), s.raster_sample)
 }
 
 /// The color the art of symbol `name` shows at `p` as instance `inst` draws it: stained by the
@@ -731,7 +744,11 @@ impl Tool for EyedropperTool {
             && picked_meshes(cx, &self.mesh_points).is_empty()
             && let Some((id, _)) = sample_source(cx, p)
             && let Some(NodeKind::PlacedDocument(pd)) = cx.doc.node(id).map(|n| &n.kind)
-            && placed::read_cached(pd).is_none()
+            && !cx
+                .doc
+                .images
+                .get(&pd.key)
+                .is_some_and(|blob| placed::full_bytes_cached(pd, blob).and_then(|bytes| placed::read_cached_file(pd, &bytes)).is_some())
             && !cx.doc.images.get(&pd.key).is_some_and(|blob| blob.is_proxy() || blob.proxy.is_some())
         {
             return Some(HoverTarget { id, arrow: None });
@@ -1501,6 +1518,15 @@ mod tests {
             if matches!(pd.key.as_str(), "exposed-lower" | "eyedropper-loader-failure") {
                 LINKED_PAGE_FAILURES.with(|n| n.set(n.get() + 1));
             }
+            if pd.key.starts_with("batch-order-child-") && bytes == pd.key.as_bytes() {
+                let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+                let art = Node::path(
+                    NodeId(1),
+                    rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)),
+                    Appearance::basic(Paint::solid(Color::rgb8(255, 0, 255)), Paint::None, 0.0),
+                );
+                return Some((Document::new(20.0, 20.0), art, frame));
+            }
             if !matches!(pd.key.as_str(), "eyedropper-unread-page" | "eyedropper-loader-color" | "eyedropper-reopened-page")
                 || bytes != b"eyedropper-loadable-page"
             {
@@ -1549,6 +1575,119 @@ mod tests {
         blob.bytes = Arc::new(pd.key.as_bytes().to_vec());
         placed::prime(pd, blob.bytes.clone(), (Document::new(20.0, 20.0), art, frame));
         blob
+    }
+
+    #[test]
+    fn linked_page_batch_loads_roots_before_nested_lookups() {
+        linked_page_test_loader();
+        let (selection, paint) = (Selection::default(), paint());
+        // Independent cache keys exercise both hash iteration orders without cache carryover.
+        for i in 0..32 {
+            let child = test_page(&format!("batch-order-child-{i}"));
+            let parent = test_page(&format!("batch-order-parent-{i}"));
+            let mut file = Document::new(20.0, 20.0);
+            let child_bytes = Arc::new(child.key.as_bytes().to_vec());
+            let mut nested_blob = preview_pixel([0, 0, 0, 0]);
+            nested_blob.mime = "application/pdf".into();
+            nested_blob.bytes = child_bytes.clone();
+            file.images.insert(child.key.clone(), nested_blob);
+            let bytes = Arc::new(parent.key.as_bytes().to_vec());
+            placed::prime(&parent, bytes.clone(), (file, Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child.clone()))), parent.natural()));
+            let mut d = Document::new(100.0, 100.0);
+            let mut root = child.clone();
+            root.xf = Affine::translate((-10.0, 0.0));
+            let mut blob = test_preview();
+            blob.mime = "application/pdf".into();
+            blob.bytes = child_bytes;
+            d.images.insert(child.key.clone(), blob);
+            d.images.insert(
+                parent.key.clone(),
+                ImageBlob { mime: "application/pdf".into(), bytes, proxy: Some(test_preview().bytes), file_font: Default::default() },
+            );
+            for pd in [root, parent] {
+                let id = d.alloc_id();
+                d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(pd)))).unwrap();
+            }
+            assert_eq!(sample_at(&cx(&d, &selection, &paint), Point::new(5.0, 10.0), true).map(|x| x.0), Some(Color::rgb8(255, 0, 255)), "batch {i}");
+            assert!(sample_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0), true).is_none());
+        }
+    }
+
+    #[test]
+    fn linked_page_failed_lookups_keep_the_completed_sample() {
+        let (mut d, below) = doc_with_rect();
+        let mut page = test_page("failed-replay-page");
+        page.xf = Affine::translate((140.0, 140.0));
+        d.images.insert(page.key.clone(), preview_pixel([0, 0, 0, 0]));
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(150.0, 150.0);
+        let cost = d.layers.iter().map(|l| l.count()).sum::<usize>();
+        assert_eq!(sample_with_work(&cx(&d, &selection, &paint), at, false, cost + 2), Some((Color::WHITE, below)));
+        assert!(sample_with_work(&cx(&d, &selection, &paint), at, false, 1).is_none());
+        d.images.insert(page.key.clone(), test_page_art(&page, Some(Color::rgb8(0, 0, 255))));
+        assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false), Some((Color::rgb8(0, 0, 255), id)), "successful lookups still replay");
+    }
+
+    #[test]
+    fn linked_page_depth_limit_samples_its_saved_preview() {
+        let (selection, paint) = (Selection::default(), paint());
+        for (case, depth) in [8, 9, 9, 9, 9].into_iter().enumerate() {
+            let mut child = test_page(&format!("depth-leaf-{case}"));
+            let mut blob = test_page_art(&child, Some(Color::rgb8(0, 0, 255)));
+            match case {
+                2 => blob.proxy = Some(preview_pixel([0, 0, 0, 0]).bytes),
+                3 => blob.proxy = Some(Arc::new(b"invalid preview".to_vec())),
+                4 => blob.proxy = None,
+                _ => {}
+            }
+            for i in 1..depth {
+                let parent = test_page(&format!("depth-parent-{case}-{i}"));
+                let mut file = Document::new(20.0, 20.0);
+                file.images.insert(child.key.clone(), blob);
+                let bytes = Arc::new(parent.key.as_bytes().to_vec());
+                placed::prime(&parent, bytes.clone(), (file, Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child))), parent.natural()));
+                blob = ImageBlob { mime: "application/pdf".into(), bytes, proxy: Some(test_preview().bytes), file_font: Default::default() };
+                child = parent;
+            }
+            let mut d = Document::new(100.0, 100.0);
+            d.images.insert(child.key.clone(), blob);
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(child)))).unwrap();
+            let expected = match case {
+                0 => Some((Color::rgb8(0, 0, 255), id)),
+                1 => Some((Color::rgb8(255, 0, 0), id)),
+                _ => None,
+            };
+            assert_eq!(sample_at(&cx(&d, &selection, &paint), Point::new(10.0, 10.0), false), expected, "case {case}");
+            assert!(sample_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0), false).is_none());
+        }
+    }
+
+    #[test]
+    fn linked_page_hover_rejects_stale_full_art_without_a_preview() {
+        linked_page_test_reader();
+        let (mut d, below) = doc_with_rect();
+        let mut page = test_page("stale-hover-page");
+        page.xf = Affine::translate((140.0, 140.0));
+        let mut blob = test_page_art(&page, Some(Color::rgb8(0, 0, 255)));
+        blob.bytes = Arc::new(b"different revision".to_vec());
+        blob.proxy = None;
+        d.images.insert(page.key.clone(), blob.clone());
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(150.0, 150.0);
+        let tool = EyedropperTool::default();
+        let before = LINKED_FILE_READS.with(std::cell::Cell::get);
+        assert_eq!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).map(|h| h.id), Some(id));
+        blob.proxy = Some(preview_pixel([0, 0, 0, 0]).bytes);
+        d.images.insert(page.key.clone(), blob);
+        assert_eq!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).map(|h| h.id), Some(below));
+        d.images.insert(page.key.clone(), test_page_art(&page, Some(Color::rgb8(0, 0, 255))));
+        assert_eq!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).map(|h| h.id), Some(id));
+        assert_eq!(LINKED_FILE_READS.with(std::cell::Cell::get), before);
     }
 
     #[test]
