@@ -495,7 +495,7 @@ pub(crate) fn keeps_handle_angles(s: &mut Session, p: &Value, cmd: &str) -> Resu
 
 /// [`transform_selected`] on the active document's selection, as one undo step `label`. A
 /// transform other than a move also transforms the selected ruler guides
-/// ([`Document::transform_ruler_guides`], with the guide paths' boxes turned when `turn_box`). Returns the ids of the
+/// ([`Document::transform_ruler_guides`], with `angled` for those turned to an angle). Returns the ids of the
 /// guide paths that adds.
 pub(crate) fn transform_anchors(
     s: &mut Session,
@@ -503,7 +503,7 @@ pub(crate) fn transform_anchors(
     xf: craft_geom::Affine,
     sc: Scaling,
     interpolate: bool,
-    turn_box: bool,
+    angled: vectorcraft_doc::AngledGuides,
 ) -> Result<Vec<NodeId>> {
     let sel = s.doc()?.selection.clone();
     // As [`transform_selected`] tells a move apart, which moves the guides itself.
@@ -511,7 +511,7 @@ pub(crate) fn transform_anchors(
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     s.edit(label, |doc, live| {
         transform_selected(doc, &sel, live, &BTreeSet::new(), xf, sc, interpolate)?;
-        Ok(if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, turn_box) })
+        Ok(if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) })
     })
 }
 

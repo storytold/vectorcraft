@@ -1310,6 +1310,22 @@ impl AncestorClips {
         self.0.iter().all(|clip| clip.contains(p))
     }
 
+    /// The visible portions of a document-space line inside every ancestor mask.
+    /// Uses the same filled regions and boundary rules as path selection.
+    pub fn clip_line(&self, line: Line) -> Vec<Line> {
+        let probe = Probe::Path { segs: Rc::from(vec![(line.p0, line.p1)]), bounds: line.bounding_box() };
+        let clipped = self.0.iter().try_fold(probe, |probe, clip| {
+            if clip.parts.is_empty() {
+                return None;
+            }
+            clip.parts.iter().try_fold(probe, |probe, part| probe_in_regions(&part.regions, &probe))
+        });
+        match clipped {
+            Some(Probe::Path { segs, .. }) => segs.iter().map(|&(a, b)| Line::new(a, b)).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Whether an anchor is visible, including the effective boundaries of every mask.
     pub fn contains_inclusive(&self, p: Point) -> bool {
         self.0.iter().all(|clip| clip.contains_inclusive(p))
