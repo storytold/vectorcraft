@@ -12,6 +12,14 @@ fn drag(t: &mut GestureTool, cx: &ToolContext, pts: &[(f64, f64)], m: Mods) -> V
     v
 }
 
+/// The params of the last `path.smoothRegion` the actions send, as a preview or as a command.
+fn smoothed(acts: &[Vec<Action>]) -> Option<Value> {
+    acts.iter().flatten().rev().find_map(|a| match a {
+        Action::Exec(c, v) | Action::Preview(c, v) if c == "path.smoothRegion" => Some(v.clone()),
+        _ => None,
+    })
+}
+
 fn drag_held(t: &mut GestureTool, cx: &ToolContext, pts: &[(f64, f64)], m: Mods) -> Vec<Vec<Action>> {
     let mut v = vec![t.pointer(cx, &PointerEvent::new(PointerKind::Down, pts[0].0, pts[0].1).with_mods(m))];
     for &(x, y) in &pts[1..] {
@@ -337,8 +345,7 @@ fn smooth_join_and_path_eraser_send_values_their_commands_take() {
         pencil.set_option("altSmooth", &json!(true));
         pencil.set_option("smoothFidelity", &json!(fidelity));
         for (what, acts) in [("smooth", drag(&mut smooth, &cx, &pts, Mods::default())), ("pencil", drag_held(&mut pencil, &cx, &pts, alt))] {
-            let (c, v) = sent(&acts);
-            assert_eq!(c, "path.smoothRegion", "{what} at {zoom}x");
+            let v = smoothed(&acts).unwrap_or_else(|| panic!("{what} at {zoom}x: {acts:?}"));
             assert_eq!((v["radius"].as_f64(), v["fidelity"].as_f64()), (Some(reach), Some(tol)), "{what} at {zoom}x: {v}");
         }
         let (c, v) = sent(&drag(&mut GestureTool::new("join"), &cx, &pts, Mods::default()));
@@ -699,8 +706,8 @@ fn blob_brush_shift_keeps_the_stroke_horizontal_or_vertical() {
 }
 
 /// Alt switches the Blob Brush to the Smooth tool: held before the press, or pressed before the
-/// drag has moved, the cursor shows the Smooth tool, the drag shows a thin line and its release
-/// smooths the selected paths (`path.smoothRegion`) instead of painting. Shift does not
+/// drag has moved, the cursor shows the Smooth tool, the drag shows a thin line and smooths the
+/// selected paths (`path.smoothRegion`) instead of painting. Shift does not
 /// constrain a smoothing drag, a stroke that has moved keeps painting when Alt goes down, and
 /// with nothing selected the release changes no path.
 #[test]
@@ -712,18 +719,13 @@ fn blob_brush_alt_switches_to_the_smooth_tool() {
     let cx = ToolContext { measurement_labels: true, ..cx(&d, &s, &p) };
     let alt = Mods { alt: true, ..Default::default() };
     let at = Point::new(50.0, 50.0);
-    let smoothed = |acts: &[Vec<Action>]| -> Option<Value> {
-        match acts.last().and_then(|a| a.first()) {
-            Some(Action::Exec(c, v)) if c == "path.smoothRegion" => Some(v.clone()),
-            _ => None,
-        }
-    };
     let mut t = GestureTool::new("blobBrush");
     assert_eq!(t.cursor(&cx, at, alt), Cursor::Smooth);
     assert_eq!(t.cursor(&cx, at, Mods::default()), Cursor::BlobBrush);
     let stroke = [(50.0, 150.0), (150.0, 150.0), (250.0, 160.0)];
     let acts = drag_held(&mut t, &cx, &stroke, alt);
-    assert!(acts[..acts.len() - 1].iter().all(|a| a.is_empty()), "{acts:?}");
+    assert!(!acts.iter().flatten().any(|a| matches!(a, Action::Exec(c, _) | Action::Preview(c, _) if c == "path.blob")), "{acts:?}");
+    assert_eq!(acts.last(), Some(&vec![Action::Commit]), "{acts:?}");
     let v = smoothed(&acts).unwrap_or_else(|| panic!("{acts:?}"));
     assert_eq!(
         v,
@@ -737,15 +739,16 @@ fn blob_brush_alt_switches_to_the_smooth_tool() {
     let o = t.overlays(&cx);
     assert!(o.iter().any(|o| matches!(o, Overlay::Path { width, .. } if *width == 1.0)), "{o:?}");
     assert!(!o.iter().any(|o| matches!(o, Overlay::Measure { .. })), "{o:?}");
-    // After another tool is chosen mid-drag, the Blob Brush shows its own cursor when it is chosen
-    // again, and so does the Pencil after a drag that Alt key toggles to Smooth Tool made smooth.
-    assert!(t.deactivate(&cx).is_empty());
+    // After another tool is chosen mid-drag, the smoothing done so far is kept, the Blob Brush
+    // shows its own cursor when it is chosen again, and so does the Pencil after a drag that Alt
+    // key toggles to Smooth Tool made smooth.
+    assert_eq!(t.deactivate(&cx), vec![Action::Commit]);
     assert_eq!(t.cursor(&cx, at, Mods::default()), Cursor::BlobBrush);
     let mut pencil = GestureTool::new("pencil");
     pencil.set_option("altSmooth", &json!(true));
     pencil.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 150.0).with_mods(alt));
     pencil.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 150.0, 150.0).with_mods(alt));
-    assert!(pencil.deactivate(&cx).is_empty());
+    assert_eq!(pencil.deactivate(&cx), vec![Action::Commit]);
     assert_eq!(pencil.cursor(&cx, at, Mods::default()), Cursor::PencilNew);
     // Alt pressed before the drag has moved smooths too, and Shift leaves the points where the
     // pointer went.
@@ -1282,8 +1285,9 @@ fn pencil_alt_with_alt_to_smooth_on_smooths_instead_of_drawing_a_line() {
     let mut t = GestureTool::new("pencil");
     t.set_option("altSmooth", &json!(true));
     let acts = drag_held(&mut t, &cx, &[(50.0, 150.0), (150.0, 150.0), (250.0, 160.0)], alt);
-    assert!(acts[..acts.len() - 1].iter().all(|a| a.is_empty()), "{acts:?}");
-    assert!(matches!(&acts.last().unwrap()[0], Action::Exec(c, v) if c == "path.smoothRegion" && v["points"].as_array().unwrap().len() == 3));
+    assert!(!acts.iter().flatten().any(|a| matches!(a, Action::Preview(c, _) if c == "path.freehand")), "{acts:?}");
+    assert_eq!(acts.last(), Some(&vec![Action::Commit]), "{acts:?}");
+    assert!(smoothed(&acts).is_some_and(|v| v["points"].as_array().unwrap().len() == 3), "{acts:?}");
 }
 
 /// While Alt switches the Pencil to the Smooth tool, the Pencil smooths within the Smooth tool's
@@ -1297,9 +1301,9 @@ fn pencil_alt_smooths_within_the_smooth_tools_radius() {
     let mut cx = cx(&d, &s, &p);
     cx.smart_guides = false;
     let pts = [(50.0, 150.0), (150.0, 150.0), (250.0, 160.0)];
-    let radius = |acts: &[Vec<Action>]| match acts.last().and_then(|a| a.first()) {
-        Some(Action::Exec(c, v)) if c == "path.smoothRegion" => v["radius"].as_f64().unwrap(),
-        a => panic!("expected path.smoothRegion, got: {a:?}"),
+    let radius = |acts: &[Vec<Action>]| match smoothed(acts) {
+        Some(v) => v["radius"].as_f64().unwrap(),
+        None => panic!("expected path.smoothRegion, got: {acts:?}"),
     };
     let alt = Mods { alt: true, ..Default::default() };
     for zoom in [1.0, 2.0] {
@@ -1392,9 +1396,10 @@ fn smoothing_drag_shows_the_band_it_smooths() {
         let mut cx = cx(&d, &s, &p);
         cx.smart_guides = false;
         cx.zoom = zoom;
-        let r = match drag(&mut GestureTool::new("smooth"), &cx, &pts, Mods::default()).last().and_then(|a| a.first()) {
-            Some(Action::Exec(c, v)) if c == "path.smoothRegion" => v["radius"].as_f64().unwrap_or(0.0),
-            a => panic!("expected path.smoothRegion, got: {a:?}"),
+        let acts = drag(&mut GestureTool::new("smooth"), &cx, &pts, Mods::default());
+        let r = match smoothed(&acts) {
+            Some(v) => v["radius"].as_f64().unwrap_or(0.0),
+            None => panic!("expected path.smoothRegion, got: {acts:?}"),
         };
         for (id, alt_smooth, m) in [("smooth", false, Mods::default()), ("pencil", true, alt), ("paintbrush", false, alt), ("blobBrush", false, alt)]
         {
@@ -1732,10 +1737,10 @@ fn smoothing_band_at_the_lowest_zoom_has_the_radius_the_release_sends() {
     assert!(cx.tol(SMOOTH_RADIUS) > r, "the radius on screen is past the range at {}x", cx.zoom);
     let ends = [Point::new(1000.0, 1000.0), Point::new(5000.0, 1000.0)];
     let mut t = GestureTool::new("smooth");
-    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, ends[0].x, ends[0].y));
+    let mut acts = vec![t.pointer(&cx, &PointerEvent::new(PointerKind::Down, ends[0].x, ends[0].y))];
     for i in 1..=20 {
         let q = ends[0].lerp(ends[1], f64::from(i) / 20.0);
-        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, q.x, q.y));
+        acts.push(t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, q.x, q.y)));
     }
     let mut frames = 0;
     while t.overlays_pending() {
@@ -1744,9 +1749,10 @@ fn smoothing_band_at_the_lowest_zoom_has_the_radius_the_release_sends() {
         frames += 1;
     }
     check_band(&t, &cx, r);
-    let acts = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, ends[1].x, ends[1].y));
-    let Some(Action::Exec(c, v)) = acts.first() else { panic!("expected a command, got {acts:?}") };
-    assert_eq!((c.as_str(), v["radius"].as_f64()), ("path.smoothRegion", Some(r)), "{v}");
+    acts.push(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, ends[1].x, ends[1].y)));
+    assert_eq!(acts.last(), Some(&vec![Action::Commit]), "{acts:?}");
+    let v = smoothed(&acts).unwrap_or_else(|| panic!("expected path.smoothRegion, got {acts:?}"));
+    assert_eq!(v["radius"].as_f64(), Some(r), "{v}");
 }
 
 /// One straight piece of a square's outline along a side, where the band goes on across only part
@@ -1802,9 +1808,9 @@ fn alt_smoothing_uses_the_smooth_tools_fidelity() {
     let mut cx = cx(&d, &s, &p);
     cx.smart_guides = false;
     let pts = [(50.0, 150.0), (150.0, 150.0), (250.0, 160.0)];
-    let fidelity = |acts: &[Vec<Action>]| match acts.last().and_then(|a| a.first()) {
-        Some(Action::Exec(c, v)) if c == "path.smoothRegion" => v["fidelity"].as_f64().unwrap(),
-        a => panic!("expected path.smoothRegion, got: {a:?}"),
+    let fidelity = |acts: &[Vec<Action>]| match smoothed(acts) {
+        Some(v) => v["fidelity"].as_f64().unwrap(),
+        None => panic!("expected path.smoothRegion, got: {acts:?}"),
     };
     let alt = Mods { alt: true, ..Default::default() };
     let want = fidelity(&drag(&mut GestureTool::new("smooth"), &cx, &pts, Mods::default()));
@@ -1833,9 +1839,9 @@ fn smooth_drags_send_the_smoothness() {
     let mut cx = cx(&d, &s, &p);
     cx.smart_guides = false;
     let pts = [(50.0, 150.0), (150.0, 150.0), (250.0, 160.0)];
-    let smoothness = |acts: &[Vec<Action>]| match acts.last().and_then(|a| a.first()) {
-        Some(Action::Exec(c, v)) if c == "path.smoothRegion" => v["smoothness"].as_f64(),
-        a => panic!("expected path.smoothRegion, got: {a:?}"),
+    let smoothness = |acts: &[Vec<Action>]| match smoothed(acts) {
+        Some(v) => v["smoothness"].as_f64(),
+        None => panic!("expected path.smoothRegion, got: {acts:?}"),
     };
     let mut t = GestureTool::new("smooth");
     assert_eq!(t.options()["smoothness"], json!(50.0));
@@ -1865,6 +1871,58 @@ fn smooth_drags_send_the_smoothness() {
     }
 }
 
+/// A Smooth drag smooths while it moves: its first step begins one edit named Smooth, each step
+/// previews `path.smoothRegion` for the drag so far, and the release keeps it with a commit,
+/// previewing first any step after the last preview. Escape cancels the drag, choosing another
+/// tool keeps it, a release with no step before it smooths with one command, and with nothing to
+/// smooth selected the drag begins nothing.
+#[test]
+fn smooth_drag_previews_as_it_moves_and_commits_one_step() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let mut cx = cx(&d, &s, &p);
+    cx.smart_guides = false;
+    let points = |a: &Action| match a {
+        Action::Preview(c, v) if c == "path.smoothRegion" => v["points"].as_array().map(Vec::len),
+        _ => None,
+    };
+    let ev = |kind, x, y| PointerEvent::new(kind, x, y);
+    let mut t = GestureTool::new("smooth");
+    assert!(t.pointer(&cx, &ev(PointerKind::Down, 50.0, 150.0)).is_empty());
+    let a = t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 150.0));
+    assert_eq!(a.first(), Some(&Action::Begin("Smooth".into())), "{a:?}");
+    assert_eq!((a.len(), a.get(1).and_then(points)), (2, Some(2)), "{a:?}");
+    let a = t.pointer(&cx, &ev(PointerKind::Drag, 250.0, 160.0));
+    assert_eq!((a.len(), a.first().and_then(points)), (1, Some(3)), "{a:?}");
+    // A release at the last step keeps what it previewed.
+    assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 250.0, 160.0)), vec![Action::Commit]);
+    // A release past the last step previews the whole drag first.
+    t.pointer(&cx, &ev(PointerKind::Down, 50.0, 150.0));
+    t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 150.0));
+    let a = t.pointer(&cx, &ev(PointerKind::Up, 250.0, 160.0));
+    assert_eq!((a.len(), a.first().and_then(points), a.last()), (2, Some(3), Some(&Action::Commit)), "{a:?}");
+    // Escape cancels the drag, and the release then sends nothing.
+    t.pointer(&cx, &ev(PointerKind::Down, 50.0, 150.0));
+    t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 150.0));
+    assert_eq!(t.key(&cx, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
+    assert!(t.pointer(&cx, &ev(PointerKind::Up, 250.0, 160.0)).is_empty());
+    // Another tool chosen mid-drag keeps it.
+    t.pointer(&cx, &ev(PointerKind::Down, 50.0, 150.0));
+    t.pointer(&cx, &ev(PointerKind::Drag, 150.0, 150.0));
+    assert_eq!(t.deactivate(&cx), vec![Action::Commit]);
+    // A release with no step before it smooths with one command.
+    t.pointer(&cx, &ev(PointerKind::Down, 50.0, 150.0));
+    let a = t.pointer(&cx, &ev(PointerKind::Up, 250.0, 160.0));
+    assert!(matches!(a.as_slice(), [Action::Exec(c, v)] if c == "path.smoothRegion" && v["points"].as_array().map(Vec::len) == Some(2)), "{a:?}");
+    // With nothing to smooth selected the drag begins nothing.
+    let none = Selection::default();
+    let empty = crate::testutil::cx(&d, &none, &p);
+    let acts = drag(&mut t, &empty, &[(50.0, 150.0), (150.0, 150.0), (250.0, 160.0)], Mods::default());
+    assert!(acts.iter().all(|a| a.is_empty()), "{acts:?}");
+}
+
 /// The Smooth tool's Fidelity is in screen pixels: the Smooth tool and an Alt smoothing drag with
 /// the Pencil, Paintbrush or Blob Brush send it in points at Fidelity / zoom, so a drag smooths as
 /// much on screen at any zoom.
@@ -1877,9 +1935,9 @@ fn smooth_fidelity_is_in_screen_pixels_at_any_zoom() {
     let mut cx = cx(&d, &s, &p);
     cx.smart_guides = false;
     let pts = [(50.0, 150.0), (150.0, 150.0), (250.0, 160.0)];
-    let fidelity = |acts: &[Vec<Action>]| match acts.last().and_then(|a| a.first()) {
-        Some(Action::Exec(c, v)) if c == "path.smoothRegion" => v["fidelity"].as_f64().unwrap(),
-        a => panic!("expected path.smoothRegion, got: {a:?}"),
+    let fidelity = |acts: &[Vec<Action>]| match smoothed(acts) {
+        Some(v) => v["fidelity"].as_f64().unwrap(),
+        None => panic!("expected path.smoothRegion, got: {acts:?}"),
     };
     let alt = Mods { alt: true, ..Default::default() };
     for zoom in [0.25, 1.0, 8.0] {
@@ -2002,8 +2060,7 @@ fn paintbrush_alt_with_a_two_anchor_curve_selected_smooths() {
         let want = if smooths { Cursor::Smooth } else { Cursor::PaintbrushClose };
         assert_eq!(t.cursor(&cx, Point::new(50.0, 150.0), alt), want, "handles {h1:?} {h2:?}");
         let acts = drag_held(&mut t, &cx, &[(300.0, 300.0), (350.0, 300.0), (400.0, 300.0)], alt);
-        let smoothed = matches!(acts.last().and_then(|a| a.first()), Some(Action::Exec(c, _)) if c == "path.smoothRegion");
-        assert_eq!(smoothed, smooths, "handles {h1:?} {h2:?}: {acts:?}");
+        assert_eq!(smoothed(&acts).is_some(), smooths, "handles {h1:?} {h2:?}: {acts:?}");
     }
 }
 
@@ -4105,7 +4162,7 @@ fn smoothing_release_sends_nothing_without_a_selected_path_to_smooth() {
     let p = paint();
     let alt = Mods { alt: true, ..Default::default() };
     let stroke = [(50.0, 150.0), (150.0, 150.0), (250.0, 160.0)];
-    let smooths = |acts: &[Vec<Action>]| acts.iter().flatten().any(|a| matches!(a, Action::Exec(c, _) if c == "path.smoothRegion"));
+    let smooths = |acts: &[Vec<Action>]| smoothed(acts).is_some() || acts.iter().flatten().any(|a| matches!(a, Action::Begin(_) | Action::Commit));
     for (id, mods) in [("smooth", Mods::default()), ("blobBrush", alt), ("pencil", alt)] {
         let tool = || {
             let mut t = GestureTool::new(id);
@@ -4145,12 +4202,12 @@ fn pencil_alt_toggles_to_smooth_when_enabled_and_closes_when_disabled() {
 
     // Alt-drag over selected path smooths it.
     let acts = drag_held(&mut t, &cx, &[(50.0, 150.0), (150.0, 150.0), (250.0, 150.0)], alt_mod);
-    assert!(acts[1].is_empty(), "drag does not preview freehand path while smoothing");
-    let last = acts.last().unwrap();
     assert!(
-        matches!(&last[0], Action::Exec(c, v) if c == "path.smoothRegion" && v["points"].as_array().unwrap().len() == 3),
-        "expected path.smoothRegion, got: {last:?}"
+        !acts.iter().flatten().any(|a| matches!(a, Action::Preview(c, _) if c == "path.freehand")),
+        "drag does not preview freehand path while smoothing"
     );
+    assert_eq!(acts.last(), Some(&vec![Action::Commit]), "{acts:?}");
+    assert!(smoothed(&acts).is_some_and(|v| v["points"].as_array().unwrap().len() == 3), "expected path.smoothRegion, got: {acts:?}");
 
     // When altSmooth is disabled:
     t.set_option("altSmooth", &json!(false));

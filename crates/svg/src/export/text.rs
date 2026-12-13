@@ -843,7 +843,8 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         // Justification…'s Desired word and letter spacing and glyph scaling move characters from
         // where a reader draws them, on every line (Block's word gap among them).
         let spaced = !fewer && !t.layout_justification(style).desired_is_default();
-        let reader = if aki || split_words || spaced || (!fewer && !style.mojikumi.is_none()) {
+        let mojikumi = !style.mojikumi.is_none() || style.mojikumi_roman_spacing() != (0, 0);
+        let reader = if aki || split_words || spaced || (!fewer && mojikumi) {
             Some(&*kerned.get_or_insert_with(|| reader_advances(t, lay, true)))
         } else {
             None
@@ -998,6 +999,8 @@ fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: 
     for p in std::iter::once(&mut set.para).chain(set.paras.iter_mut()) {
         if mojikumi {
             p.mojikumi = vectorcraft_doc::Mojikumi::None;
+            p.mojikumi_before_roman = None;
+            p.mojikumi_after_roman = None;
         }
         // A reader spaces words and letters as the font does.
         p.justification = vectorcraft_doc::JustificationOptions::default();

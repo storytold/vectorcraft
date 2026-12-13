@@ -71,8 +71,8 @@ mod input;
 mod readout;
 
 pub use context::{
-    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, nudge_step,
-    ordinary_isolation,
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
+    nudge_step, ordinary_isolation,
 };
 pub use cursor::Cursor;
 pub(crate) use input::PressCmd;
@@ -137,6 +137,16 @@ pub enum Overlay {
 pub enum SurroundingUnit {
     Bytes,
     Chars,
+}
+
+/// What a click would act on ([`Tool::hover_object`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverTarget {
+    /// The object: what the Eyedropper reads or changes, or the path a Type tool uses.
+    pub id: NodeId,
+    /// An arrow (document units) from the path to the side of it that new type along it takes; None
+    /// when the click sets no type along a path.
+    pub arrow: Option<BezPath>,
 }
 
 /// A tool state machine.
@@ -300,10 +310,11 @@ pub trait Tool: Send {
     fn wants_rehover(&self) -> bool {
         false
     }
-    /// The object a click at `p` with `mods` would act on, which Smart Guides › Object
-    /// Highlighting outlines while the pointer rests there (the Eyedropper's source). None when a
-    /// click there acts on no object, or the tool does not name one.
-    fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<NodeId> {
+    /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
+    /// pointer is there: the Eyedropper's source, as Smart Guides › Object Highlighting says, and
+    /// the path a Type tool would set type in or along, whatever it says. None when a click there
+    /// acts on no object, or the tool does not name one.
+    fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
         None
     }
     /// Does a press at `p` with Cmd/Ctrl and `mods` held stay with the tool, instead of going to
@@ -712,6 +723,7 @@ pub(crate) mod testutil {
             smart_guides: true,
             guides: true,
             snap_to_grid: false,
+            force_snap_to_grid: true,
             show_bbox: true,
             snap_to_pixel: false,
             pixel_snap: crate::PixelSnap::default(),
