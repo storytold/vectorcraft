@@ -228,6 +228,7 @@ pub(crate) fn import_finding(
         sublayers: found.sublayers,
         sublayer_groups: HashSet::new(),
         guide_layers: HashSet::new(),
+        filter_clips: HashSet::new(),
         ellipses: found.ellipses,
         screen: k,
         converted_nodes: 1,
@@ -262,12 +263,6 @@ pub(crate) fn import_finding(
     // The units and guides Preserve Editing kept, in the root's user space (applied once layers
     // exist).
     let settings = saved_settings(&xml, user, &mut im.warnings);
-    // Only retained guides need empty marked destinations. Keep these groups through
-    // conversion so promotion and depth validation see the same layer tree as attachment.
-    if let Some((_, guides)) = &settings {
-        let names: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
-        im.guide_layers = im.sublayers.iter().filter(|id| names.contains(im.name_of(id))).cloned().collect();
-    }
 
     // Top-level `<g id>` elements become layers (as in the reference app), named from their
     // labels (`data-name`…) else their ids; otherwise all art goes into "Layer 1". A clip path on
@@ -287,6 +282,33 @@ pub(crate) fn import_finding(
         }
         if layer_mode(&im, inner) {
             (top, base) = (inner, ts);
+        }
+    }
+    // Reserve destinations in the same depth-first layer order used by attachment. A
+    // later empty namesake has no destination role and must not consume the node budget.
+    if let Some((_, guides)) = &settings {
+        let mut names: HashSet<&str> = guides.iter().filter_map(|g| g.layer.as_deref()).collect();
+        let layers = layer_mode(&im, top);
+        im.discover_filter_clips(top, base, &names, |im, c| layers && is_layer(im, c))?;
+        // Prefer layers that survive the first depth normalization. If every match is
+        // too deep, retain the first one so normalization still reports that branch.
+        for max_depth in [vectorcraft_doc::MAX_DEPTH, usize::MAX] {
+            if names.is_empty() {
+                break;
+            }
+            if layer_mode(&im, top) {
+                for c in top.children() {
+                    if !is_layer(&im, c) {
+                        continue;
+                    }
+                    let usvg::Node::Group(g) = c else { continue };
+                    names.remove(im.name_of(g.id()));
+                    im.retain_guide_layers(g, &mut names, 1, max_depth);
+                }
+            } else {
+                names.remove(root_name.as_deref().unwrap_or("Layer 1"));
+                im.retain_guide_layers(top, &mut names, 1, max_depth);
+            }
         }
     }
     if layer_mode(&im, top) {
@@ -372,6 +394,15 @@ pub(crate) fn import_finding(
         // level. Merge that branch with the same policy used for imported artwork.
         im.doc.limit_depth_noting(&mut im.warnings);
     }
+    // Depth normalization can remove named containers, including a guide destination.
+    // Index the final tree once so findings never refer to objects that no longer exist.
+    if !im.found.is_empty() {
+        let mut retained = HashSet::new();
+        im.doc.walk(|n| {
+            retained.insert(n.id);
+        });
+        im.found.retain(|_, id| retained.contains(id));
+    }
     Ok((im.doc, im.warnings, im.found))
 }
 
@@ -424,8 +455,10 @@ struct Importer {
     sublayers: HashSet<String>,
     /// The groups made of them, made sublayers where they sit in a layer ([`promote_sublayers`]).
     sublayer_groups: HashSet<NodeId>,
-    /// Marked layer elements named by retained settings guides, even when empty.
+    /// First marked destinations for retained settings guides, even when empty.
     guide_layers: HashSet<String>,
+    /// Groups whose live filter adds an unmarked clip wrapper, by address in the usvg tree.
+    filter_clips: HashSet<usize>,
     /// Ids of the `<circle>` and `<ellipse>` elements ([`prepass`]).
     ellipses: HashSet<String>,
     /// Points per screen pixel (the root's user unit before its `viewBox`): what a non-scaling

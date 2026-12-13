@@ -1153,6 +1153,12 @@ mod tests {
                 let kept = svg.contains("units=\"millimeters\"") && svg.contains("<vectorcraft:guide orientation=\"vertical\"");
                 assert_eq!(kept, preserve, "preserve {preserve}: {svg}");
                 assert_eq!(svg.contains("vectorcraft:settings"), preserve, "preserve {preserve}: {svg}");
+                let back = vectorcraft_svg::import(svg).unwrap();
+                let guides = back.ruler_guides();
+                assert_eq!(guides.len(), usize::from(preserve));
+                if preserve {
+                    assert!(guides[0].vertical && (guides[0].pos - 50.0).abs() < 0.05, "{guides:?}");
+                }
             }
         }
         start(&mut app, Mode::Export, "/tmp/export.svg", false);

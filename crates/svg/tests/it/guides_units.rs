@@ -835,6 +835,63 @@ fn discarded_guides_do_not_keep_empty_sublayers() {
     }
 }
 
+/// Only the first matching layer needs to survive when empty. Painted duplicates remain art.
+#[test]
+fn saved_guides_retain_only_the_first_empty_destination() {
+    for (parent_name, painted, expected_layers, budget) in [("Parent", false, 1, 5), ("Destination", false, 0, 4), ("Parent", true, 2, 7)] {
+        let art = if painted { r#"<rect id="SecondArt" x="20" width="10" height="10"/>"# } else { "" };
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata><g id="Parent" data-name="{parent_name}"><rect width="10" height="10"/><g id="First" data-name="Destination" data-vc-layer="sublayer"/><g id="Second" data-name="Destination" data-vc-layer="sublayer">{art}</g></g></svg>"#
+        );
+        let (doc, _) = vectorcraft_svg::import_within(&svg, &Default::default(), budget).unwrap();
+        let guides = doc.ruler_guides();
+        assert_eq!(guides.len(), 1);
+        let parent = &doc.layers[0];
+        let sublayers: Vec<_> = parent.children().unwrap().iter().filter(|n| n.is_layer()).collect();
+        assert_eq!(sublayers.len(), expected_layers);
+        let destination = sublayers.first().map_or(parent.id, |n| n.id);
+        assert_eq!(guides[0].layer, Some(destination));
+        let mut paths = 0;
+        doc.walk(|n| paths += usize::from(n.path_data().is_some()));
+        assert_eq!(paths, 1 + usize::from(painted));
+        assert!(matches!(vectorcraft_svg::import_within(&svg, &Default::default(), budget - 1), Err(vectorcraft_svg::SvgError::TooLarge(_))));
+    }
+}
+
+/// A name lost during depth normalization must not hide a later surviving destination.
+#[test]
+fn saved_guides_prefer_a_destination_that_survives_depth_normalization() {
+    for (depth, painted) in [(0, false), (vectorcraft_doc::MAX_DEPTH + 2, false), (vectorcraft_doc::MAX_DEPTH - 2, true)] {
+        let mut nested = String::new();
+        for i in 0..depth {
+            nested.push_str(&format!(r#"<g id="Deep{i}" data-vc-layer="sublayer">"#));
+        }
+        nested.push_str(r#"<g id="First" data-name="Destination" data-vc-layer="sublayer">"#);
+        if painted {
+            nested.push_str(r#"<rect x="20" width="10" height="10"/>"#);
+        }
+        nested.push_str("</g>");
+        nested.push_str(&"</g>".repeat(depth));
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata><g id="Parent"><rect width="10" height="10"/>{nested}<g id="Second" data-name="Destination" data-vc-layer="sublayer"/></g></svg>"#
+        );
+        let wanted = ["First", "Second"].map(str::to_string).into_iter().collect();
+        let (doc, _, found) = vectorcraft_svg::import_finding(&svg, &Default::default(), &wanted).unwrap();
+        let guides = doc.ruler_guides();
+        assert_eq!(guides.len(), 1);
+        let (kept, omitted) = if depth == 0 { ("First", "Second") } else { ("Second", "First") };
+        assert!(found.contains_key(kept), "{found:?}");
+        assert_eq!(guides[0].layer, found.get(kept).copied());
+        assert!(!found.contains_key(omitted), "{found:?}");
+        let mut paths = 0;
+        doc.walk(|n| paths += usize::from(n.path_data().is_some()));
+        assert_eq!(paths, 1 + usize::from(painted), "depth normalization preserves painted art");
+        let budget = if painted { depth + 7 } else { 5 };
+        assert!(vectorcraft_svg::import_within(&svg, &Default::default(), budget).is_ok(), "discarded empty branches use no node budget");
+        assert!(matches!(vectorcraft_svg::import_within(&svg, &Default::default(), budget - 1), Err(vectorcraft_svg::SvgError::TooLarge(_))));
+    }
+}
+
 /// Retaining a guide destination must not bypass the document's nesting limit.
 #[test]
 fn saved_guide_destination_obeys_depth_validation() {
@@ -848,11 +905,19 @@ fn saved_guide_destination_obeys_depth_validation() {
             }
             svg.push_str(r#"<g id="Destination" data-vc-layer="sublayer">"#);
             if painted {
-                svg.push_str(r#"<rect width="10" height="10"/>"#);
+                svg.push_str(r#"<rect id="Painted" width="10" height="10"/>"#);
             }
             svg.push_str(&"</g>".repeat(count + 2));
             svg.push_str("</svg>");
-            let (doc, warnings) = vectorcraft_svg::import_with_report(&svg).unwrap();
+            let wanted = ["Destination", "Layer0", "Painted", "Missing"].map(str::to_string).into_iter().collect();
+            let (doc, warnings, found) = vectorcraft_svg::import_finding(&svg, &Default::default(), &wanted).unwrap();
+            assert!(!found.is_empty(), "the retained outer layer remains discoverable");
+            assert!(found.values().all(|id| doc.node(*id).is_some()), "count={count}, painted={painted}: {found:?}");
+            assert!(!found.contains_key("Missing"));
+            assert_eq!(found.contains_key("Painted"), painted);
+            let mut destination_survives = false;
+            doc.walk(|n| destination_survives |= n.name.as_deref() == Some("Destination"));
+            assert_eq!(found.contains_key("Destination"), destination_survives);
             assert!(!doc.too_deep(None), "count={count}, painted={painted}");
             let guides = doc.ruler_guides();
             assert_eq!(guides.len(), 1);
@@ -873,4 +938,137 @@ fn saved_guide_destination_obeys_depth_validation() {
             assert_eq!(paths, usize::from(painted), "depth limiting preserves artwork");
         }
     }
+}
+
+/// Reservation sees the same direct sublayer as conversion after unnamed wrappers fold.
+#[test]
+fn saved_guides_follow_folded_destination_wrappers() {
+    for (open, close, first) in [
+        (r#"<g opacity="0.5">"#, "</g>", true),
+        // Synthetic empty ordinary siblings are discarded before wrapper folding.
+        (r#"<g opacity="0.5"><g id="EmptyBefore"/>"#, "</g>", true),
+        (r#"<g opacity="0.5">"#, r#"<g id="EmptyAfter"/></g>"#, true),
+        (r#"<g opacity="0.5"><g id="EmptyBranch"><g id="EmptyNested"/></g>"#, "</g>", true),
+        (r#"<g opacity="0.5"><g id="EmptyWithData" data-owner="empty"/>"#, "</g>", true),
+        // Unrequested marked empty siblings disappear just like ordinary empty groups.
+        (r#"<g opacity="0.5"><g id="UnusedBefore" data-vc-layer="sublayer"/>"#, "</g>", true),
+        (r#"<g opacity="0.5">"#, r#"<g id="UnusedAfter" data-vc-layer="sublayer"/></g>"#, true),
+        (r#"<g opacity="0.5"><g id="UnusedBranch" data-vc-layer="sublayer"><g id="UnusedNested" data-vc-layer="sublayer"/></g>"#, "</g>", true),
+        (r#"<g opacity="0.5"><g transform="translate(2 3)"><g style="mix-blend-mode:multiply">"#, "</g></g></g>", true),
+        (r#"<g id="Named" opacity="0.5">"#, "</g>", false),
+        (r#"<g opacity="0.5" data-owner="wrapper">"#, "</g>", false),
+        (r#"<g opacity="0.5" onclick="void(0)">"#, "</g>", false),
+        (r#"<g opacity="0.5"><rect x="30" width="5" height="5"/>"#, "</g>", false),
+        (r#"<g style="mix-blend-mode:screen"><g style="mix-blend-mode:multiply">"#, "</g></g>", false),
+        (r#"<g clip-path="url(#Clip)">"#, "</g>", false),
+        (r#"<g mask="url(#Mask)">"#, "</g>", false),
+        // The default object-bounds filter rejects an empty group before reservation.
+        (r#"<g filter="url(#Blur)">"#, "</g>", false),
+        // A user-space region keeps the empty child, so conversion can fold its wrapper.
+        (r#"<g filter="url(#UserBlur)">"#, "</g>", true),
+        (r#"<g filter="url(#Blur)"><g style="mix-blend-mode:multiply">"#, "</g></g>", false),
+    ] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><clipPath id="Clip"><rect width="50" height="50"/></clipPath><mask id="Mask"><rect width="50" height="50" fill="white"/></mask><filter id="Blur"><feGaussianBlur stdDeviation="2"/></filter><filter id="UserBlur" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="100"><feGaussianBlur stdDeviation="2"/></filter></defs><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata><g id="Parent"><rect width="10" height="10"/>{open}<g id="First" data-name="Destination" data-vc-layer="sublayer"/>{close}<g id="Second" data-name="Destination" data-vc-layer="sublayer"/></g></svg>"#
+        );
+        let wanted = ["First", "Second"].map(str::to_string).into_iter().collect();
+        let (doc, _, found) = vectorcraft_svg::import_finding(&svg, &Default::default(), &wanted).unwrap();
+        let guides = doc.ruler_guides();
+        assert_eq!(guides.len(), 1, "{open}");
+        let chosen = if first { "First" } else { "Second" };
+        let destination = doc.node(guides[0].layer.unwrap()).unwrap();
+        assert_eq!(found.get(chosen), Some(&destination.id), "{open}: {found:?}");
+        assert!(destination.is_layer());
+        assert_eq!(destination.name.as_deref(), Some("Destination"));
+        if first {
+            assert!(!found.contains_key("Second"), "the later empty namesake is discarded");
+            assert!(vectorcraft_svg::import_within(&svg, &Default::default(), 5).is_ok(), "folded wrappers do not use the guide's budget");
+            assert!(matches!(vectorcraft_svg::import_within(&svg, &Default::default(), 4), Err(vectorcraft_svg::SvgError::TooLarge(4))));
+        }
+    }
+}
+
+/// A filter-region wrapper hides a marked group from layer promotion and guide attachment.
+#[test]
+fn saved_guides_skip_destinations_hidden_by_filter_regions() {
+    for (open, close) in [("", ""), (r#"<g transform="translate(3 4) scale(2)">"#, "</g>")] {
+        for (region, clipped) in [("0 0 10 10", true), ("0 0 20 20", true), ("-50 -50 200 200", false)] {
+            let values: Vec<_> = region.split_whitespace().collect();
+            for on_wrapper in [false, true] {
+                let filter = r#"filter="url(#Blur)""#;
+                let wrapper = if on_wrapper { format!("<g {filter}>") } else { String::new() };
+                let end_wrapper = if on_wrapper { "</g>" } else { "" };
+                let own_filter = if on_wrapper { "" } else { filter };
+                let svg = format!(
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><filter id="Blur" filterUnits="userSpaceOnUse" x="{}" y="{}" width="{}" height="{}"><feGaussianBlur stdDeviation="2"/></filter></defs><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata><g id="Parent">{open}{wrapper}<g id="First" data-name="Destination" data-vc-layer="sublayer" {own_filter}><rect width="20" height="20"/></g>{end_wrapper}{close}<g id="Second" data-name="Destination" data-vc-layer="sublayer"/></g></svg>"#,
+                    values[0], values[1], values[2], values[3]
+                );
+                let wanted = ["First", "Second"].map(str::to_string).into_iter().collect();
+                let (doc, _, found) = vectorcraft_svg::import_finding(&svg, &Default::default(), &wanted).unwrap();
+                let guides = doc.ruler_guides();
+                assert_eq!(guides.len(), 1);
+                let destination = doc.node(guides[0].layer.unwrap()).unwrap();
+                let chosen = if clipped { "Second" } else { "First" };
+                assert_eq!(found.get(chosen), Some(&destination.id), "{open}, {region}, wrapper={on_wrapper}");
+                assert!(destination.is_layer());
+                assert_eq!(doc.node(found["First"]).unwrap().is_layer(), !clipped);
+                assert_eq!(found.contains_key("Second"), clipped);
+                let budget = if clipped { 8 } else { 5 };
+                assert!(vectorcraft_svg::import_within(&svg, &Default::default(), budget).is_ok());
+                assert!(matches!(vectorcraft_svg::import_within(&svg, &Default::default(), budget - 1), Err(vectorcraft_svg::SvgError::TooLarge(_))));
+            }
+        }
+    }
+}
+
+/// Discarded ordinary children do not change whether an empty layer survives the depth cap.
+#[test]
+fn saved_guides_ignore_discarded_children_at_depth_limit() {
+    let depth = vectorcraft_doc::MAX_DEPTH - 2;
+    for empty in ["", r#"<g id="Empty"><g id="NestedEmpty"/></g>"#, r#"<g id="Unused" data-vc-layer="sublayer"/>"#] {
+        let mut nested = String::new();
+        for i in 0..depth {
+            nested.push_str(&format!(r#"<g id="Deep{i}" data-vc-layer="sublayer">"#));
+        }
+        nested.push_str(&format!(r#"<g id="First" data-name="Destination" data-vc-layer="sublayer">{empty}</g>"#));
+        nested.push_str(&"</g>".repeat(depth));
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata><g id="Parent"><rect width="10" height="10"/>{nested}<g id="Second" data-name="Destination" data-vc-layer="sublayer"/></g></svg>"#
+        );
+        let doc = vectorcraft_svg::import(&svg).unwrap();
+        let guides = doc.ruler_guides();
+        assert_eq!(guides.len(), 1);
+        let destination = doc.node(guides[0].layer.unwrap()).unwrap();
+        assert_eq!(destination.name.as_deref(), Some(format!("Deep{}", depth - 1).as_str()), "{empty}");
+        let mut later = false;
+        doc.walk(|n| later |= n.name.as_deref() == Some("Destination"));
+        assert!(!later, "the first destination is flattened after guide attachment; the later empty match is discarded");
+        assert!(!doc.too_deep(None));
+    }
+}
+
+/// Folded wrappers do not add document depth when selecting a surviving destination.
+#[test]
+fn saved_guides_count_layer_depth_after_wrapper_folding() {
+    let depth = vectorcraft_doc::MAX_DEPTH - 4;
+    let mut svg = String::from(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata><g id="Parent"><rect width="10" height="10"/>"#,
+    );
+    for i in 0..depth {
+        svg.push_str(&format!(r#"<g id="Nested{i}" data-vc-layer="sublayer">"#));
+    }
+    svg.push_str(
+        r#"<g opacity="0.5"><g opacity="0.5"><g opacity="0.5"><g id="First" data-name="Destination" data-vc-layer="sublayer"/></g></g></g>"#,
+    );
+    svg.push_str(&"</g>".repeat(depth));
+    svg.push_str(r#"<g id="Second" data-name="Destination" data-vc-layer="sublayer"/></g></svg>"#);
+    let wanted = ["First", "Second"].map(str::to_string).into_iter().collect();
+    let (doc, warnings, found) = vectorcraft_svg::import_finding(&svg, &Default::default(), &wanted).unwrap();
+    let guides = doc.ruler_guides();
+    assert_eq!(guides.len(), 1);
+    assert_eq!(found.get("First"), guides[0].layer.as_ref());
+    assert!(found.contains_key("First"));
+    assert!(!found.contains_key("Second"));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!doc.too_deep(None));
 }
