@@ -12516,6 +12516,17 @@ discontinuous point among them, Incoming and Outgoing edit its two halves and bo
 Malformed or out-of-range `indices`, or more than one of `index`, `indices` and `t`, are errors that open no dialog. OK
 and Delete on existing points are refused when those points changed since the dialog opened (their place, their widths,
 or which of them pair as a discontinuous point) or another document is active.
+A profile made by the first width point has a point at `t` 0 and one at `t` 1, both at the stroke's weight (factor 1).
+On a stroke whose subpaths are all closed, a point alone at `t` 0 and one alone at `t` 1 sit at one place, the seam.
+While they have the same widths they act as one point: a width set on either of them, a new point at `t` 0 or 1, or
+an `adjustAdjoining` change to either sets the widths of both, and `stroke.widthPoint.remove` of either sets both
+back to the stroke's weight. The Width tool shows them as one point, which keeps its place, and does not show them
+while both have the stroke's weight.
+When an edit sets a matched seam's widths, `adjustAdjoining` in `stroke.widthPoint.set` and Width Point Edit adjusts
+the nearest unselected point on each side of the seam and counts a shared neighbor once. A single width point
+adjusts its neighboring matched seam once. The command and Width Point Edit reject an adjustment that produces a
+non-finite width factor. Width Point Edit refuses an endpoint edit if the seam becomes matched or unmatched while
+the dialog is open.
 `document.inspect` reports a path's `strokeOptions.widthPoints` (`[t, left, right]`, factors of half the weight; null
 for a uniform stroke). `stroke.widthPoint.remove {id, index | indices}` deletes points; `stroke.widthProfile.set {ids,
 points}` replaces them all, as dragging several Shift-selected points with the Width tool does in one undo step.
