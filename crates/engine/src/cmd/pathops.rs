@@ -723,7 +723,13 @@ fn pf_options(s: &mut Session, p: &Value, id: &str) -> Result<PathfinderOptions>
     Ok(options)
 }
 
+/// Runs `op` on the selection. A step that shares the name of the operation's Pathfinder effect
+/// (Outline, Divide, Minus Back…) keeps that effect's id, so History names it as the effect.
 fn run_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
+    s.edit_effect(&format!("pathfinder.{}", pf_id(op)), |s| apply_pf(s, p, op))
+}
+
+fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let roots = selected_roots(s)?;
     if roots.is_empty() {
         return Err(EngineError::Other("nothing selected".into()));

@@ -105,7 +105,16 @@ fn placed(app: &mut VectorcraftApp) {
 
 /// Waits until the read that was started has finished on its job (the held reader was let go).
 fn read_finished(app: &VectorcraftApp) {
-    app.placing.reading.wait_ended();
+    app.placing.reading.wait_ended(&app.placing.lane);
+}
+
+/// A wait for a Place read to end, when no read was started, fails at once instead of waiting.
+#[test]
+fn a_wait_for_a_read_that_never_started_fails_at_once() {
+    let app = app(true);
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read_finished(&app)));
+    let text = failed.err().and_then(|p| p.downcast_ref::<&str>().map(|m| (*m).to_string())).unwrap_or_default();
+    assert!(text.contains("the Place worker stopped before a read completed"), "the wait fails at once: {text:?}");
 }
 
 /// Waits until the first file read for Place has been read, then polls once.
