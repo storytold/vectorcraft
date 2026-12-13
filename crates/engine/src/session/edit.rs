@@ -147,7 +147,7 @@ impl Session {
                         }
                     }
                     // Instances now show the final edited symbol, so their attached paths use its new bounds.
-                    if symbol_synced.is_ok() && st.doc.symbol_edit.is_some() {
+                    if symbol_synced.is_ok() && st.doc.connectors && st.doc.symbol_edit.is_some() {
                         cmd::connector::refresh(Arc::make_mut(&mut st.doc), None, &mut st.selection);
                     }
                     // Asset Export: assets let go of deleted art.
