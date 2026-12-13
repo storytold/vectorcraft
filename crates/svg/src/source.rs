@@ -114,9 +114,11 @@ pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
                 if a.tag_name().name() != "path" || path.is_empty() {
                     return Err("Enter a nonempty path description in the d attribute".into());
                 }
-                let valid = path.subpaths.iter().flat_map(|subpath| &subpath.anchors).all(|anchor| {
-                    [anchor.p, anchor.h_in, anchor.h_out].into_iter().all(|p| p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD)
-                });
+                let valid = path
+                    .subpaths
+                    .iter()
+                    .flat_map(|subpath| &subpath.anchors)
+                    .all(|anchor| [anchor.p, anchor.h_in, anchor.h_out].into_iter().all(|p| p.x.abs() <= MAX_COORD && p.y.abs() <= MAX_COORD));
                 if !valid {
                     return Err("Path coordinates are outside VectorCraft's drawing range".into());
                 }
