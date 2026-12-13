@@ -933,10 +933,10 @@ fn the_character_fill_of_a_clipping_type_is_not_drawn_over_the_selection() {
     s.execute("select.set", &json!({"ids": [square.0, text.0]})).unwrap();
     s.execute("object.clippingMask.make", &json!({})).unwrap();
     s.execute("select.set", &json!({"ids": [text.0]})).unwrap();
-    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
     s.active_mut().unwrap().selection.objects = vec![square];
     let r = s.execute("color.contrast", &json!({})).unwrap();
-    assert!((ratio(&r) - 21.0).abs() < 1e-3, "{r}");
+    assert_eq!(r["against"], "#ff0000", "{r}");
 }
 
 /// The fill of a piece nested inside a grouped clipping path is behind the selected square.
@@ -2054,4 +2054,75 @@ fn contrast_preserves_ancestor_3d_projection_frame() {
             }
         }
     }
+}
+
+/// Selected clipping strokes paint after the clipped artwork, including inside symbols.
+#[test]
+fn contrast_selected_clipping_stroke_reads_clipped_art_below() {
+    for (picked, stroked) in [false, true].into_iter().flat_map(|picked| [false, true].map(move |stroked| (picked, stroked))) {
+        let mut s = session();
+        let square = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let clip = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [square, clip]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 100})).unwrap();
+        s.execute("paint.setStroke", &if stroked { json!({"color": "#000000"}) } else { json!({"none": true}) }).unwrap();
+        if picked {
+            let group = s.active().unwrap().doc.ancestry(vectorcraft_doc::NodeId(clip)).unwrap()[1];
+            let instance = s.execute("symbol.new", &json!({"name": "Clip", "ids": [group.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+            s.active_mut().unwrap().selection.symbol_part =
+                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![0] });
+        }
+        let r = s.execute("color.contrast", &json!({"color": "#000000"}));
+        if stroked {
+            let r = r.unwrap();
+            assert_eq!(r["against"], "#ff0000", "picked={picked}: {r}");
+        } else {
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("art above the selection"), "a clipping fill paints before the clipped art: {e}");
+        }
+        assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
+    }
+}
+
+/// Hidden profiles keep their projection frame but contribute no generated edges.
+#[test]
+fn contrast_excludes_selected_wireframe_sources() {
+    let mut s = session();
+    let triangle = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    {
+        let doc = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+        let n = doc.node_mut(vectorcraft_doc::NodeId(triangle)).unwrap();
+        if let vectorcraft_doc::NodeKind::Path { path, live, .. } = &mut n.kind {
+            *live = None;
+            *path = craft_geom::PathData::single(craft_geom::SubPath::new(
+                [(50.0, 50.0), (150.0, 50.0), (50.0, 150.0)]
+                    .into_iter()
+                    .map(|(x, y)| craft_geom::Anchor::corner(craft_geom::Point::new(x, y)))
+                    .collect(),
+                true,
+            ));
+        }
+    }
+    let later = s.execute("shape.rectangle", &json!({"x": 170, "y": 170, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [triangle, later]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute(
+        "effect.apply",
+        &json!({"effect": "threeD.rotate", "params": {"rotationX": 0, "rotationY": 0, "rotationZ": 0, "render": {"mode": "wireframe"}}}),
+    )
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [triangle]})).unwrap();
+    let r = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap();
+    assert_eq!(r["against"], "#ffffff", "{r}");
+    let selection = s.active().unwrap().selection.clone();
+    s.execute("select.set", &json!({"ids": [later]})).unwrap();
+    s.execute("object.setBounds", &json!({"x": 100, "y": 90, "width": 10, "height": 20, "reference": 0})).unwrap();
+    s.active_mut().unwrap().selection = selection;
+    let e = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "{e}");
+    assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
 }

@@ -331,7 +331,12 @@ fn contrast_below_a_compound_member_rejects_art_above_its_owner() {
                 assert_eq!(r["against"], "#ffffff", "{make} nested={nested} picked={picked}: the compound does not cover itself");
                 assert!(std::sync::Arc::ptr_eq(&original, &s.active().unwrap().doc), "sampling preserves the document");
                 run(&mut s, "select.set", json!({"ids": [later.0]}));
-                run(&mut s, "object.setBounds", json!({"x": 0, "y": 0, "width": 200, "height": 100, "reference": 0}));
+                let bounds = if picked && !nested && make == "object.compoundShape.make" {
+                    json!({"x": 15, "y": 15, "width": 10, "height": 10, "reference": 0})
+                } else {
+                    json!({"x": 0, "y": 0, "width": 200, "height": 100, "reference": 0})
+                };
+                run(&mut s, "object.setBounds", bounds);
                 s.active_mut().unwrap().selection = selection;
                 let result = s.execute("color.contrast", &json!({"color": "#ff0000", "against": "below"}));
                 assert!(result.is_err(), "{make} nested={nested} picked={picked}: overlapping art must block the read: {result:?}");

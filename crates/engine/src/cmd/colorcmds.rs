@@ -2223,6 +2223,9 @@ impl Stack {
                     path.push(j32);
                     match j32.cmp(&at) {
                         std::cmp::Ordering::Less => out.art_below.push(path),
+                        std::cmp::Ordering::Greater if clips(n) && at == 0 && children.first().is_some_and(|c| c.clip_paint().stroke.is_some()) => {
+                            out.art_below.push(path)
+                        }
                         std::cmp::Ordering::Greater => out.art_above.push(path),
                         std::cmp::Ordering::Equal => {}
                     }
@@ -2247,7 +2250,15 @@ impl Stack {
                     for row in 0..n.appearance.contents_at() {
                         out.push((n.id, *seen, Drawing::Row(row)));
                     }
-                    Self::walk(children, targets, around, seen, out);
+                    if clips(n)
+                        && children.first().is_some_and(|c| (targets.contains(&c.id) || around.contains(&c.id)) && c.clip_paint().stroke.is_some())
+                    {
+                        // The selected clipping paint ends with its stroke, after the clipped art.
+                        Self::walk(&children[1..], targets, around, seen, out);
+                        Self::walk(&children[..1], targets, around, seen, out);
+                    } else {
+                        Self::walk(children, targets, around, seen, out);
+                    }
                     for row in n.appearance.contents_at()..n.appearance.items.len() {
                         out.push((n.id, *seen, Drawing::Row(row)));
                     }
@@ -2368,7 +2379,9 @@ fn exclude_hidden_effect_sources(original: &Document, copy: &mut Option<Document
             // Removing a profile moves the shared rotation axis; removing its paints also
             // changes Extrude/Inflate's bounds of filled regions and stroke outlines. Member
             // opacity suppresses its generated surfaces and shadows without changing either.
+            // Wireframes ignore opacity, so their builders also receive an explicit exclusion.
             out.opacity = 0.0;
+            out.extras_mut().exclude_effect_paint = true;
             return Some(Arc::new(out));
         }
         let generated = generated || n.appearance.effects.iter().any(|e| e.visible && effects::is_three_d(&e.id));
