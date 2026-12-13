@@ -2516,6 +2516,31 @@ mod tests {
         assert!(texts(b"/35 3").style(None).tate_chu_yoko && !texts(b"/35 3").style(None).standard_vertical_roman);
     }
 
+    #[test]
+    fn a_run_keeps_its_dictionary_language_and_named_style_default() {
+        let doc = b"/DocumentResources << /FontSet << /Resources [ ] >> /TextFrameSet << /Resources [ ] >> \
+            /StyleSheetSet << /Resources [ << /Resource << /Features << >> >> >> \
+            << /Resource << /Features << /Language 14 >> >> >> ] >> >> \
+            /DocumentObjects << /TextObjects [ ] /OriginalNormalStyleFeatures << /Language 2 >> >>";
+        let data = format!(
+            "%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n",
+            crate::ps::ascii85(doc),
+        );
+        let texts = Texts::read(data.as_bytes()).unwrap();
+        let language = |run: &[u8]| {
+            let style = texts.style(Some(&read(run).unwrap()));
+            char_style(&style, 1.0, Affine::IDENTITY).language
+        };
+        assert_eq!(language(b"/6 << >>").as_deref(), Some("fr"), "the document default");
+        assert_eq!(language(b"/5 1 /6 << >>").as_deref(), Some("en-GB"), "the named style");
+        assert_eq!(language(b"/5 1 /6 << /38 3 >>").as_deref(), Some("fr-CA"), "the run's own language");
+        assert_eq!(language(b"/5 1 /6 << /38 0 >>").as_deref(), Some("en-US"), "an explicit English override");
+        for bad in [&b"-1"[..], b"3.5", b"(3)", b"999", b"true"] {
+            let run = [&b"/5 1 /6 << /38 "[..], bad, b" >>"].concat();
+            assert_eq!(language(&run), None, "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
     /// Keys 49 and 50 of a character style are Insert Aki Left and Right in 1/1000 em, each from the
     /// run, its character style and the styles that is based on, `[Normal Character Style]`, then the
     /// document's defaults. A run's own 0 wins over a style's value, a value past 1000 is 1000, and a
