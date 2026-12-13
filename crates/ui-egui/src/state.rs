@@ -801,9 +801,12 @@ pub struct UiState {
     /// ends. Not saved.
     #[serde(skip)]
     pub startup_notes: Vec<String>,
-    /// Literal startup-script names and authored errors, keyed by their English note.
+    /// Literal startup-script names and authored errors, by position in `startup_notes`.
     #[serde(skip)]
-    pub(crate) startup_note_text: std::collections::HashMap<String, crate::script_runs::StartupNoteText>,
+    pub(crate) startup_note_text: Vec<Option<crate::script_runs::StartupNoteText>>,
+    /// Startup text for the notes currently shown by the status bar.
+    #[serde(skip)]
+    pub(crate) status_startup_note_text: Vec<Option<crate::script_runs::StartupNoteText>>,
     /// Literal text with the app's words before and after it. While the status is these three
     /// together, translate only the app's words. Used for plug-in notices and script names. Not saved.
     #[serde(skip)]
@@ -1633,7 +1636,8 @@ impl Default for UiState {
             status_notes: None,
             status_reveal_error: None,
             startup_notes: Vec::new(),
-            startup_note_text: std::collections::HashMap::new(),
+            startup_note_text: Vec::new(),
+            status_startup_note_text: Vec::new(),
             status_kept: None,
             status_plugin_event: None,
             palette_open: false,

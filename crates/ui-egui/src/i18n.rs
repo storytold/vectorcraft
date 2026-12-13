@@ -552,6 +552,12 @@ pub fn message(lang: Lang, s: &str) -> String {
             // An export reports either a file path or the number of files written.
             (!value.strip_suffix(" files").is_some_and(|count| count.parse::<usize>().is_ok())).then(|| value.to_string())
         }
+        "path" if m.english == "{path}: {e}" && script_file_reason(value) => {
+            Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string()))
+        }
+        "e" if m.english == "{path}: {e}" && m.captures.iter().any(|(name, captured)| *name == "path" && script_file_reason(captured)) => {
+            Some(value.to_string())
+        }
         "file" | "folder" | "fonts" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "title" | "workspace" => Some(value.to_string()),
         "from" if m.english == "no preset named {from}" => Some(value.to_string()),
         "new" if m.english == "{what} named {new} already exists" => Some(value.to_string()),
@@ -565,6 +571,11 @@ pub fn message(lang: Lang, s: &str) -> String {
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })
+}
+
+/// File access errors from scripts report the app's reason first and the filename second.
+fn script_file_reason(value: &str) -> bool {
+    ["Script file ", "Script folder ", "Script document "].iter().any(|prefix| value.starts_with(prefix))
 }
 
 /// The kinds the warning about an SVG's variables that aren't text were left out (the engine's

@@ -899,6 +899,11 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         };
         return format!("{}: {text}", notice.name);
     }
+    if app.ui.status_notes.as_ref().is_some_and(|(original, _)| original == status)
+        && let Some(Some(note)) = app.ui.status_startup_note_text.first()
+    {
+        return note.localized(crate::i18n::current(), status);
+    }
     let is = |before: &str, kept: &str, after: &str| status.strip_prefix(before).and_then(|rest| rest.strip_suffix(after)) == Some(kept);
     let script_name = app.session.script_report().and_then(|report| report["name"].as_str()).unwrap_or_default();
     if let Some((before, kept, after)) = app.session.script_authored_failure()
@@ -910,9 +915,6 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         && is(before, kept, after)
     {
         return crate::i18n::msg_keeping(before, kept, after);
-    }
-    if let Some(note) = app.ui.startup_note_text.get(status) {
-        return note.localized(crate::i18n::current(), status);
     }
     crate::i18n::msg(status)
 }
@@ -936,8 +938,9 @@ pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: u
     let mut lines: Vec<String> = notes
         .iter()
         .take(most)
-        .map(|note| {
-            let shown = match ui.startup_note_text.get(note) {
+        .enumerate()
+        .map(|(index, note)| {
+            let shown = match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
                 Some(text) => text.localized(lang, note),
                 None => crate::i18n::message(lang, note),
             };

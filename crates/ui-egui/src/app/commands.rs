@@ -735,6 +735,7 @@ impl VectorcraftApp {
     pub fn status(&mut self, s: impl Into<String>) {
         self.ui.status = s.into();
         self.ui.status_reveal_error = None;
+        self.ui.status_startup_note_text.clear();
         self.ui.status_sets = self.ui.status_sets.wrapping_add(1);
     }
 

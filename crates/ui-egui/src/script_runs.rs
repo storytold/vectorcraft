@@ -173,15 +173,19 @@ pub(crate) fn take_views(app: &mut VectorcraftApp, shared: &[((u64, u64), Window
     }
 }
 
-/// Shows each run `script.startup.run` queued that could not start ([`add_notes`]), and once the
+/// Shows each run `script.startup.run` queued that could not start, and once the
 /// round has no run left, the round's notes again ([`end_round`]).
 fn startup_failures(app: &mut VectorcraftApp) {
-    let failures: Vec<String> =
-        app.session.take_startup_failures().into_iter().map(|(name, error)| startup_failure_note(app, &name, &error)).collect();
+    let failures = app.session.take_startup_failures();
+    let has_failures = !failures.is_empty();
+    for (name, error) in failures {
+        startup_failure_note(app, &name, &error);
+    }
     if app.session.script_running() {
-        add_notes(app, failures);
+        if has_failures {
+            show_round_notes(app);
+        }
     } else {
-        app.ui.startup_notes.extend(failures);
         end_round(app);
     }
 }
@@ -204,24 +208,17 @@ impl StartupNoteText {
     }
 }
 
-fn startup_failure_note(app: &mut VectorcraftApp, name: &str, error: &str) -> String {
-    let note = format!("{name}: {error}");
-    if !name.is_empty() {
-        app.ui.startup_note_text.insert(note.clone(), StartupNoteText { name: name.to_string(), authored: None });
-    }
-    note
+fn startup_failure_note(app: &mut VectorcraftApp, name: &str, error: &str) {
+    app.ui.startup_notes.push(format!("{name}: {error}"));
+    app.ui.startup_note_text.push((!name.is_empty()).then(|| StartupNoteText { name: name.to_string(), authored: None }));
 }
 
-/// Adds `notes` to those of the startup scripts' round under way and shows them all
-/// ([`show_notes`]); a round with no run left keeps none.
-fn add_notes(app: &mut VectorcraftApp, notes: Vec<String>) {
-    if notes.is_empty() {
-        return;
-    }
-    app.ui.startup_notes.extend(notes);
-    show_notes(app, app.ui.startup_notes.clone());
+/// Shows the startup notes so far; a round with no run left keeps none.
+fn show_round_notes(app: &mut VectorcraftApp) {
+    show_notes(app, app.ui.startup_notes.clone(), app.ui.startup_note_text.clone());
     if !app.session.script_running() {
         app.ui.startup_notes.clear();
+        app.ui.startup_note_text.clear();
     }
 }
 
@@ -232,6 +229,7 @@ fn end_round(app: &mut VectorcraftApp) {
         return;
     }
     let mut notes = std::mem::take(&mut app.ui.startup_notes);
+    let mut note_text = std::mem::take(&mut app.ui.startup_note_text);
     let mut failures = Vec::new();
     match app.ui.status_notes.take() {
         Some((status, more)) if status == app.ui.status && more == notes => {
@@ -242,22 +240,24 @@ fn end_round(app: &mut VectorcraftApp) {
             for (_, i) in &mut failures {
                 *i += notes.len();
             }
+            let added = more.len();
+            note_text.extend(std::mem::take(&mut app.ui.status_startup_note_text));
+            note_text.resize(notes.len() + added, None);
             notes.extend(more);
         }
         _ if app.ui.status.is_empty() || notes.contains(&app.ui.status) => {}
         _ => notes.push(app.ui.status.clone()),
     }
-    show_notes(app, notes);
+    show_notes(app, notes, note_text);
     app.ui.script_print_failure_notes = failures;
 }
 
 /// Shows the first of `notes` in the status bar, and keeps them all for its hover, which lists
 /// them when there are several. Without notes the status bar keeps its message.
-fn show_notes(app: &mut VectorcraftApp, notes: Vec<String>) {
+fn show_notes(app: &mut VectorcraftApp, notes: Vec<String>, text: Vec<Option<StartupNoteText>>) {
     if let Some(first) = notes.first().cloned() {
-        let shown: std::collections::HashSet<&str> = notes.iter().map(String::as_str).collect();
-        app.ui.startup_note_text.retain(|text, _| shown.contains(text.as_str()));
         crate::io::show_with_notes(app, first, notes);
+        app.ui.status_startup_note_text = text;
     }
 }
 
@@ -334,25 +334,27 @@ pub(crate) fn run_chosen(app: &mut VectorcraftApp, params: Value) -> Result<Valu
 }
 
 /// Starts the notes of a startup scripts' round with what its `script.startup.run` reply says was
-/// left out ([`add_notes`]): each startup script it names under `failed` (the queued runs that
+/// left out: each startup script it names under `failed` (the queued runs that
 /// could not start before the first one did), then a listing that was not read in full
 /// (`truncated`) or a folder that cannot be read (`unreadable`). The notes show again when the
 /// round's last run ends ([`end_round`]).
 pub(crate) fn reply_notes(app: &mut VectorcraftApp, reply: &Value) {
     app.ui.startup_notes.clear();
-    let mut notes: Vec<String> = reply["failed"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|failed| startup_failure_note(app, failed["name"].as_str().unwrap_or_default(), failed["error"].as_str().unwrap_or_default()))
-        .collect();
+    app.ui.startup_note_text.clear();
+    for failed in reply["failed"].as_array().into_iter().flatten() {
+        startup_failure_note(app, failed["name"].as_str().unwrap_or_default(), failed["error"].as_str().unwrap_or_default());
+    }
     if reply["truncated"] == true {
-        notes.push(STARTUP_TRUNCATED.to_string());
+        app.ui.startup_notes.push(STARTUP_TRUNCATED.to_string());
+        app.ui.startup_note_text.push(None);
     }
     if reply["unreadable"] == true {
-        notes.push(STARTUP_UNREADABLE.to_string());
+        app.ui.startup_notes.push(STARTUP_UNREADABLE.to_string());
+        app.ui.startup_note_text.push(None);
     }
-    add_notes(app, notes);
+    if !app.ui.startup_notes.is_empty() {
+        show_round_notes(app);
+    }
 }
 
 /// The status bar's note when a listing of the Startup Scripts folder stopped at a limit, left out
@@ -381,16 +383,16 @@ pub fn run_at_launch(app: &mut VectorcraftApp) {
 pub(crate) fn ended_with_error(app: &mut VectorcraftApp, startup: bool, error: String) {
     failed(app, error);
     if startup {
-        if let Some(name) = app.session.script_report().and_then(|r| r["name"].as_str()).filter(|name| !name.is_empty())
-            && app.ui.status.strip_prefix(name).is_some_and(|tail| tail.starts_with(": "))
-        {
+        let name = app.session.script_report().and_then(|r| r["name"].as_str()).filter(|name| !name.is_empty());
+        let text = name.filter(|name| app.ui.status.strip_prefix(*name).is_some_and(|tail| tail.starts_with(": "))).map(|name| {
             let authored = app.session.script_authored_failure().and_then(|(before, text, after)| {
                 (app.ui.status.strip_prefix(&before).and_then(|tail| tail.strip_suffix(&after)) == Some(text))
                     .then(|| (before, text.to_string(), after))
             });
-            app.ui.startup_note_text.insert(app.ui.status.clone(), StartupNoteText { name: name.to_string(), authored });
-        }
+            StartupNoteText { name: name.to_string(), authored }
+        });
         app.ui.startup_notes.push(app.ui.status.clone());
+        app.ui.startup_note_text.push(text);
     }
 }
 
@@ -427,11 +429,13 @@ pub(crate) fn stopped_between_runs(app: &mut VectorcraftApp) {
     let message = "The scripts waiting to run were not run";
     let mut notes = vec![message.to_string()];
     notes.append(&mut app.ui.startup_notes);
+    let mut text = vec![None];
+    text.append(&mut app.ui.startup_note_text);
     if notes.len() == 1 {
         // Notes an earlier round left for the same message are not this round's.
         app.ui.status_notes = None;
         app.status(message);
     } else {
-        show_notes(app, notes);
+        show_notes(app, notes, text);
     }
 }

@@ -3115,6 +3115,13 @@ fn swedish_file_progress_and_errors_keep_user_names() {
     assert_ne!(shown, status);
     assert!(shown.contains(specifier), "{shown}");
 
+    let reason = "Script file does not exist";
+    for language in [swedish, lang("de")] {
+        let translated = message(language, reason);
+        assert_ne!(translated, reason);
+        assert_eq!(message(language, &format!("{reason}: {specifier}")), format!("{translated}: {specifier}"));
+    }
+
     let plugin = "Open a document before drawing a graph";
     let status = format!("Installed plug-in {plugin}");
     let shown = message(swedish, &status);
