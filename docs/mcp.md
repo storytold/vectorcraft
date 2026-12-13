@@ -150,7 +150,7 @@ filled area after rounding to font units.
 ### Import font outlines
 
 Open **Import font outlines** in **Create Font**. Enter 1 to 256 distinct
-characters with outlines, then choose a standalone TTF or OTF file. The
+characters with outlines, then choose a standalone TTF, OTF, or WOFF 1.0 file. The
 editor creates a new drawing with a separate artboard for each character
 and saves the original advances and left bearings scaled to the drawing's
 font units. For a TrueType composite with inherited metrics, the drawing
@@ -164,6 +164,7 @@ color layers require separate authoring.
 `path` or both `name` and `dataBase64`. It returns the new document
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
+WOFF data may expand to at most 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.
 Export to a different file to preserve the original font. An inline
 import stores no source path. An import from `path` requires

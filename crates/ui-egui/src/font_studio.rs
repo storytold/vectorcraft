@@ -75,7 +75,7 @@ impl Studio {
             if characters.is_empty() || characters.chars().take(257).count() > 256 {
                 return Err("Enter 1 to 256 characters to import.".into());
             }
-            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf"]);
+            let request = PickRequest::open("font outlines").filter("Font", &["ttf", "otf", "woff"]);
             file_asks::ask(app, request, Owner::Document, move |app, picked| {
                 if let craft::host::Picked::Failed(error) = picked {
                     return Err(error);
@@ -187,7 +187,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ui.collapsing(tr("Import font outlines"), |ui| {
             let label = ui.label(tr("Characters to import"));
             ui.text_edit_singleline(&mut s.import_characters).labelled_by(label.id);
-            if ui.button(tr("Choose TTF or OTF")).clicked() {
+            if ui.button(tr("Choose TTF, OTF, or WOFF")).clicked() {
                 action = Some("import");
             }
         });

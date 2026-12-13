@@ -66,8 +66,16 @@ impl OutlinePen for Outline {
 }
 
 fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
+    let decoded = bytes.starts_with(b"wOFF").then(|| craft_font_store::decode_woff(bytes, MAX_FONT_IMPORT_BYTES)).transpose().map_err(|error| {
+        if error == craft_font_store::WoffDecodeError::TooLarge {
+            "Choose a WOFF font that expands to at most 32 MiB.".into()
+        } else {
+            error.to_string()
+        }
+    })?;
+    let bytes = decoded.as_deref().unwrap_or(bytes);
     if !matches!(bytes.get(..4), Some(b"OTTO" | b"\0\x01\0\0" | b"true")) {
-        return Err("Choose a standalone TTF or OTF file.".into());
+        return Err("Choose a standalone TTF, OTF, or WOFF font.".into());
     }
     let face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
     let font = FontRef::new(bytes).map_err(|_| "Choose a readable TTF or OTF file.")?;
@@ -246,6 +254,19 @@ pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Re
 mod tests {
     use super::*;
     use crate::font_export::{Letters, collect, export};
+
+    #[test]
+    fn woff_outlines_and_metrics_are_editable() -> Result<(), String> {
+        let glyph = Rect::new(30., -100., 320., 600.).to_path(0.1);
+        let letters = Letters::from([('A', (glyph, 530))]);
+        let bytes = export(&letters, "Web Font", "", "woff")?;
+        let doc = import(&bytes, "A")?;
+        assert_eq!(doc.unknown[KEY]["family"], "Web Font");
+        assert_eq!(doc.unknown[KEY]["features"]["glyphMetrics"]["A"]["advance"], 530);
+        assert_eq!(doc.unknown[KEY]["features"]["glyphMetrics"]["A"]["leftBearing"], 30);
+        assert!(import(&bytes[..32], "A").is_err());
+        Ok(())
+    }
 
     #[test]
     fn imports_inherited_true_type_composite_advance_and_point_bearing() -> Result<(), String> {
