@@ -2506,12 +2506,29 @@ fn text_commands_store_canonical_font_names_for_ai_editing_data() {
     let alias = editing_data(ALIAS);
     let lowercase = editing_data(LOWERCASE);
     let face = editing_data(W6);
-    for output in [&canonical, &alias, &lowercase, &face] {
+    let font_record_prefix = |name: &str| {
+        let mut prefix = b"/99 /CoolTypeFont /0 << /0 (\xfe\xff".to_vec();
+        prefix.extend(name.encode_utf16().flat_map(u16::to_be_bytes));
+        prefix.extend_from_slice(b") /2 ");
+        prefix
+    };
+    let mut expected_record = font_record_prefix(W6);
+    expected_record.extend_from_slice(b"1 ");
+    let fallback_record = font_record_prefix(&format!("{LOWERCASE}-W6"));
+    for (input, output) in [(FAMILY, &canonical), (ALIAS, &alias), (LOWERCASE, &lowercase), (W6, &face)] {
         let program = String::from_utf8_lossy(&output.program);
-        assert!(program.contains(&format!("{W6}) /2 1")), "expected a PostScript font record: {program}");
+        let (_, section) = program.split_once("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n").unwrap();
+        let (packed, _) = section.split_once("\n;\n%AI11_EndTextDocument\n").unwrap();
+        let packed: String = packed.lines().map(|line| line.strip_prefix('%').unwrap()).collect();
+        let limit = packed.len().saturating_mul(4); // An ASCII85 `z` expands to four zero bytes.
+        let decoded = craft_stream_codecs::ascii85::decode(packed.as_bytes(), limit).map_err(|failure| failure.error).unwrap();
+        assert!(decoded.windows(expected_record.len()).any(|record| record == expected_record.as_slice()), "{input}: expected {W6}");
+        assert!(
+            !decoded.windows(fallback_record.len()).any(|record| record == fallback_record.as_slice()),
+            "{input}: exported the lowercase fallback"
+        );
         assert!(!output.warnings.iter().any(|w| w.starts_with("attributes of type other than its font")), "{:?}", output.warnings);
     }
-    assert!(!String::from_utf8_lossy(&lowercase.program).contains(&format!("{LOWERCASE}-W6")));
     assert_eq!(alias.warnings, canonical.warnings);
     assert_eq!(lowercase.warnings, canonical.warnings);
     assert_eq!(face.warnings, canonical.warnings);
