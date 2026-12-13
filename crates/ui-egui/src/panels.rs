@@ -854,7 +854,7 @@ pub(crate) struct PaintInputs {
     /// Whether a selected object is a gradient mesh or could hold one, which the document revision
     /// and the selection settle.
     may_hold_mesh: bool,
-    mesh_points: Option<vectorcraft_tools::meshedit::MeshPointSelection>,
+    mesh_points: Option<PaintMeshPoints>,
     defaults: (Paint, Paint),
 }
 
@@ -872,13 +872,13 @@ impl PaintInputs {
             item: s.appearance_item(),
             tool: (s.tool_paints(false), s.tool_paints(true)),
             may_hold_mesh,
-            mesh_points: mesh_picks(app, may_hold_mesh).cloned(),
+            mesh_points: mesh_picks(app, may_hold_mesh),
             defaults: (s.paint.fill.clone(), s.paint.stroke.clone()),
         })
     }
 
     /// Whether the app's active document still has these inputs, the defaults for new art left out
-    /// unless `defaults`. Nothing is copied.
+    /// unless `defaults`. The document and selected objects are borrowed.
     fn same(&self, app: &VectorcraftApp, defaults: bool) -> bool {
         let s = &app.session;
         let Some(st) = s.active() else { return false };
@@ -892,20 +892,36 @@ impl PaintInputs {
             && self.selection.3 == st.selection.on_path_member
             && (!defaults || (self.defaults.0 == s.paint.fill && self.defaults.1 == s.paint.stroke))
             // The revision and selection match, so `may_hold_mesh` still holds.
-            && match (&self.mesh_points, mesh_picks(app, self.may_hold_mesh)) {
-                (Some(then), Some(now)) => Arc::ptr_eq(then, now),
-                (None, None) => true,
-                _ => false,
-            }
+            && self.mesh_points == mesh_picks(app, self.may_hold_mesh)
+    }
+}
+
+enum PaintMeshPoints {
+    Selection(vectorcraft_tools::meshedit::MeshPointSelection),
+    Eyedropper(Value),
+}
+
+impl PartialEq for PaintMeshPoints {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Selection(before), Self::Selection(after)) => Arc::ptr_eq(before, after),
+            (Self::Eyedropper(before), Self::Eyedropper(after)) => before == after,
+            _ => false,
+        }
     }
 }
 
 /// The point selection matters to the proxies only when selected artwork can hold a gradient mesh.
-fn mesh_picks(app: &VectorcraftApp, may_hold_mesh: bool) -> Option<&vectorcraft_tools::meshedit::MeshPointSelection> {
+fn mesh_picks(app: &VectorcraftApp, may_hold_mesh: bool) -> Option<PaintMeshPoints> {
     if !may_hold_mesh {
         return None;
     }
-    app.session.tool_mesh_points()
+    let session = &app.session;
+    match session.tool_mesh_points() {
+        Some(points) => Some(PaintMeshPoints::Selection(points.clone())),
+        None if session.tool_id() == "eyedropper" => session.tool_options().get("meshPoints").cloned().map(PaintMeshPoints::Eyedropper),
+        None => None,
+    }
 }
 
 #[cfg(test)]
@@ -1670,6 +1686,31 @@ mod tests {
         current_paints(&app);
         app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
         assert_eq!(current_paints(&app).0.color().map(|c| c.to_hex()), Some("#00ff00".into()), "a new default shows at once");
+    }
+
+    #[test]
+    fn proxy_paints_follow_the_eyedropper_mesh_selection() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        let mesh = app.session.active().unwrap().selection.objects[0].0;
+        app.run("paint.setFill", json!({"color": "#ff8500"})).unwrap();
+        app.run("object.mesh.create", json!({"rows": 2, "cols": 2})).unwrap();
+        app.run("object.mesh.setPointColor", json!({"id": mesh, "index": 0, "color": "#0000ff"})).unwrap();
+        let whole = current_paints(&app);
+        assert_eq!(mixed_paints(&app, &ctx), (false, false));
+
+        let view = vectorcraft_engine::ViewInfo::default();
+        app.session.select_tool("eyedropper", view).unwrap();
+        app.session.set_tool_option("meshPoints", &json!([{"id": mesh, "index": 0}, {"id": mesh, "index": 1}]));
+        assert_eq!(current_paints(&app).0.color().map(|c| c.to_hex()), Some("#0000ff".into()));
+        assert_eq!(mixed_paints(&app, &ctx), (true, false));
+
+        app.session.select_tool("selection", view).unwrap();
+        assert_eq!(current_paints(&app), whole);
+        assert_eq!(mixed_paints(&app, &ctx), (false, false));
     }
 
     #[test]
