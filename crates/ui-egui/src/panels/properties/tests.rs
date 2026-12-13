@@ -495,6 +495,33 @@ fn global_edit_options_groups_are_a_stack_gap_apart() {
     assert!(below >= stack - 0.5, "Results is {below} below the last option, under the stack gap {stack}");
 }
 
+/// All Artboards turns the Range field on and off in place: the field is always shown, and the options below it do not
+/// move.
+#[test]
+fn all_artboards_leaves_the_options_below_it_in_place() {
+    use craft::ui::contract::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+    rect(&mut app, 200.0, 20.0, 40.0, 40.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, super::appearance_section::global_edit_row);
+    panel.click("Global Edit Options");
+    let canvas = |panel: &Panel| panel.rect_role("Include Objects On Canvas", Role::CHECK_BOX);
+    let all = canvas(&panel);
+    assert!(!panel.enabled_role("Range:", Role::TEXT_INPUT), "All Artboards leaves the Range field unavailable");
+    panel.click_role("All Artboards", Role::CHECK_BOX);
+    panel.frame();
+    assert!(panel.app().session.global_edit_options.artboards.is_some(), "All Artboards is off");
+    assert!(panel.enabled_role("Range:", Role::TEXT_INPUT), "the Range field takes a range");
+    let range = canvas(&panel);
+    assert!((range.min - all.min).length() < 0.5, "the option below Range moved: {all:?} -> {range:?}");
+    panel.click_role("All Artboards", Role::CHECK_BOX);
+    panel.frame();
+    assert!(panel.app().session.global_edit_options.artboards.is_none(), "All Artboards is on again");
+    assert!((canvas(&panel).min - all.min).length() < 0.5, "the option below Range moved back");
+}
+
 /// The options' Results count is found once per document revision, options and selected
 /// object, not every frame; another selected object or other options find it again.
 #[test]

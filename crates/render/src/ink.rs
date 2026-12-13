@@ -927,6 +927,12 @@ pub(crate) fn ink_image(key: &ImageKey, pm: &Arc<Pixmap>, ink: Ink, blob: Option
     (want, if ink == Ink::K { k } else { cmy })
 }
 
+/// Composited working CMYK inks as display sRGB, using the canvas's cached lookup table
+/// for the active color settings. Rich-black eligibility is applied by the caller.
+pub fn display_inks(inks: [f32; 4]) -> [f32; 3] {
+    display_lut().0.apply(inks)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
