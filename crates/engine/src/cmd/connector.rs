@@ -261,6 +261,16 @@ mod tests {
         let binding = Binding { object: NodeId(instance), port: Port::Right };
         let id = session.execute("connector.create", &json!({"start": [100, 210], "end": binding})).unwrap()["id"].clone();
         let query = json!({"id": id});
+        let dimension = session
+            .execute("dimension.create", &json!({"source": {"kind": "extent", "node": id}, "options": {"units": "pt"}}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let measure = |session: &Session| {
+            session.doc().unwrap().doc.node(NodeId(dimension)).unwrap().extras().dimension.unwrap().b
+        };
+        let before_measure = measure(&session);
+        assert_eq!(before_measure, Point::new(310.0, 210.0));
         session.execute("symbol.edit", &json!({"id": instance})).unwrap();
         let before = session.execute("connector.get", &query).unwrap()["points"][1].clone();
         let doc = &session.doc().unwrap().doc;
@@ -273,5 +283,9 @@ mod tests {
         let expected = json!([port.x, port.y]);
         assert_ne!(expected, before);
         assert_eq!(session.execute("connector.get", &query).unwrap()["points"][1], expected);
+        assert_eq!(measure(&session), port, "the dimension follows the updated connector in the same edit");
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute("connector.get", &query).unwrap()["points"][1], before);
+        assert_eq!(measure(&session), before_measure);
     }
 }
