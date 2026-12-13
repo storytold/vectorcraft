@@ -521,11 +521,39 @@ pub fn numbered_label(lang: Lang, s: &str) -> Cow<'_, str> {
 /// `[x, y] (two numbers)`, or when it fits a template that starts with `[` and an index of digits,
 /// such as an effect's refusal ``[0] `id`: {why}``.
 pub fn message(lang: Lang, s: &str) -> String {
+    // This is also a UI label. Look it up for display without making the label a nested message template.
+    if s == "No document" {
+        return i18n().message_exact(lang, s).unwrap_or_else(|| tr(lang, s).to_string());
+    }
     // The hook sees only values that are not between quotes; a quoted value stays as written.
     i18n().message_with(lang, s, &|m, key, value| match key {
         "kinds" => left_out_kinds(lang, s, m.captures),
+        "_1" if matches!(
+            m.english,
+            "Saved to User Defined: {_1}"
+                | "{_1}: not saved, so not closed"
+                | "the preset {_1} is not a grid of that type"
+                | "Imported {what}: {_1}"
+                | "Saving {_1}"
+                | "Saving recovery data for {_1}"
+                | "Exporting {_1}"
+                | "Placing {_1}"
+                | "Packaging {_1}"
+        ) =>
+        {
+            Some(value.to_string())
+        }
         "_1" | "_2" => liquify_skip_values(lang, s, m.captures).map(|(tool, kinds)| if key == "_1" { tool } else { kinds }),
-        "ident" => Some(value.to_string()),
+        "path" | "what"
+            if m.english.starts_with("Exported {path}") || m.english.starts_with("Exported {what}") || m.english == "Downloaded {what}" =>
+        {
+            // An export reports either a file path or the number of files written.
+            (!value.strip_suffix(" files").is_some_and(|count| count.parse::<usize>().is_ok())).then(|| value.to_string())
+        }
+        "file" | "folder" | "ident" | "name" | "names" | "path" | "script" | "specifier" | "title" | "workspace" => Some(value.to_string()),
+        "new" if m.english == "{what} named {new} already exists" => Some(value.to_string()),
+        "paths" if m.english == "{e} (these files stay written: {paths})" => Some(value.to_string()),
+        "value" if m.english == "script file is not UTF-8 text: {value}" => Some(value.to_string()),
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })
@@ -666,13 +694,38 @@ pub fn msg(s: &str) -> String {
 /// when it reads like a message that has a translation. When the translation does not hold the
 /// place of `kept` exactly once, the message is shown in English.
 pub fn message_keeping(lang: Lang, before: &str, kept: &str, after: &str) -> String {
-    i18n().message_keeping(lang, before, kept, after)
+    const MARKER: char = '\u{FFFC}';
+    let english = || format!("{before}{kept}{after}");
+    if before.contains(MARKER) || after.contains(MARKER) {
+        return english();
+    }
+    let shown = message(lang, &format!("{before}{MARKER}{after}"));
+    match shown.split_once(MARKER) {
+        Some((head, tail)) if !tail.contains(MARKER) => format!("{head}{kept}{tail}"),
+        _ => english(),
+    }
 }
 
 /// [`message_keeping`] in the current language, remembering the last translation as [`msg`] does.
 pub fn msg_keeping(before: &str, kept: &str, after: &str) -> String {
     // U+FFFC cannot start a message, so the key never equals one [`msg`] remembers.
     remembered(&format!("\u{FFFC}{before}\u{FFFC}{kept}\u{FFFC}{after}"), |lang| message_keeping(lang, before, kept, after))
+}
+
+/// Translate a thrown script error around its literal script name and error text.
+pub(crate) fn msg_keeping_script_name(name: &str, before: &str, kept: &str, after: &str) -> String {
+    const NAME: char = '\u{F0000}';
+    let Some(location) = before.strip_prefix(name).filter(|_| !name.is_empty()) else {
+        return msg_keeping(before, kept, after);
+    };
+    if before.contains(NAME) || kept.contains(NAME) || after.contains(NAME) {
+        return format!("{before}{kept}{after}");
+    }
+    let shown = msg_keeping(&format!("{NAME}{location}"), kept, after);
+    match shown.split_once(NAME) {
+        Some((head, tail)) if !tail.contains(NAME) => format!("{head}{name}{tail}"),
+        _ => format!("{before}{kept}{after}"),
+    }
 }
 
 /// [`trn`] in the current language.

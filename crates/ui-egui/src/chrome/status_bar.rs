@@ -898,7 +898,8 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     if let Some((before, kept, after)) = app.session.script_authored_failure()
         && is(&before, kept, &after)
     {
-        return crate::i18n::msg_keeping(&before, kept, &after);
+        let name = app.session.script_report().and_then(|report| report["name"].as_str()).unwrap_or_default();
+        return crate::i18n::msg_keeping_script_name(name, &before, kept, &after);
     }
     if let Some((before, kept, after)) = &app.ui.status_kept
         && is(before, kept, after)

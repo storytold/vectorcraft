@@ -3026,3 +3026,104 @@ fn catalog_membership_survives_an_early_font_failure() {
     note_served_face(URL, true);
     assert_eq!(failed.from_code("gu"), Some(gu));
 }
+
+#[test]
+fn swedish_statuses_preserve_user_names() {
+    let swedish = lang("sv");
+    let title = "No document";
+    assert_ne!(message(swedish, title), title);
+    for status in [
+        format!("Saved recovery data for {title}"),
+        format!("{title}: not saved, so not closed"),
+        format!("Saved to User Defined: {title}"),
+        format!("Imported library {title}"),
+        format!("Saved {title}"),
+        format!("Ran {title}"),
+        format!("no perspective grid preset called {title}"),
+        format!("the preset {title} is not a grid of that type"),
+        format!("Imported print presets: {title}"),
+    ] {
+        let shown = message(swedish, &status);
+        assert_ne!(shown, status);
+        assert!(shown.contains(title), "{shown}");
+    }
+}
+
+#[test]
+fn exported_file_counts_are_translated() {
+    for code in ["sv", "de"] {
+        let status = message(lang(code), "Exported 2 files");
+        assert!(status.contains('2') && !status.contains("2 files"), "{code}: {status}");
+    }
+}
+
+#[test]
+fn a_swedish_relink_report_preserves_missing_filenames() {
+    let name = "Cannot select my artwork.png";
+    let status = crate::panels::links::relinked_status_missed(2, &[name]);
+    let shown = message(lang("sv"), &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(name), "{shown}");
+}
+
+#[test]
+fn swedish_file_progress_and_errors_keep_user_names() {
+    let swedish = lang("sv");
+    let filename = "Cannot select PathItem my artwork.js";
+    for status in
+        [format!("Saving {filename}"), format!("Saving recovery data for {filename}"), format!("Exporting {filename}"), format!("Placing {filename}")]
+    {
+        let shown = message(swedish, &status);
+        assert!(shown.contains(filename), "{shown}");
+    }
+    let thrown = message_keeping(swedish, &format!("{filename}: "), "stop", " (thrown)");
+    assert!(thrown.contains(filename) && thrown.contains("stop"), "{thrown}");
+
+    let name = "Cannot duplicate PathItem demo.js";
+    let previous = current();
+    set_current(swedish);
+    let thrown = msg_keeping_script_name(name, &format!("{name}: "), "stop", " (thrown)");
+    let source_path = "lib is not available";
+    let output_path = "out is not available";
+    let before = format!("{name}: line 1, column 1 of {source_path}: ");
+    let after = format!(" (thrown) (these files stay written: {output_path})");
+    let included = msg_keeping_script_name(name, &before, "stop", &after);
+    set_current(previous);
+    assert!(thrown.starts_with(&format!("{name}: stop")) && !thrown.contains("(thrown)"), "{thrown}");
+    assert!(included.starts_with(name) && included.contains(source_path) && included.contains(output_path), "{included}");
+
+    let folder = "Cannot duplicate PathItem folder";
+    let status = format!("Packaging {folder}");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(folder), "{shown}");
+
+    let swatch = "Cannot select my blue";
+    let status = format!("Swatch named {swatch} already exists");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(swatch), "{shown}");
+
+    let status = format!("script file is not UTF-8 text: {name}");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(name), "{shown}");
+
+    let specifier = "../lib is not available";
+    let status = format!("script file read refused: {specifier}");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(specifier), "{shown}");
+}
+
+#[test]
+fn swedish_shape_errors_keep_the_schema_and_translate_the_reason() {
+    let swedish = lang("sv");
+    for (status, schema) in [
+        ("`items` must be an array of {id, corners?}, not false", "{id, corners?}"),
+        ("`items` must be a list of {id, anchors?}, not false", "{id, anchors?}"),
+    ] {
+        let shown = message(swedish, status);
+        assert!(shown.contains(schema) && shown.ends_with("inte false"), "{shown}");
+    }
+}
