@@ -802,6 +802,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{panel, anchor, zone?: tab|center|left|right|top|bottom|above|below, before?: panel, group?: bool, placement?} move a panel (with `group`, its whole group) into the group holding `anchor`: as a tab (before the `before` panel; null appends), a split beside it, or (`above` / `below`) a group of its own above or below it in its dock column or floating window; `placement` (a serialized Placement) replaces zone and before",
     ),
     ("window.panel.activate", "Activate Panel", "", "{panel} show and select a panel in its current group"),
+    (
+        "window.focusSelectionProperties",
+        "Focus Selection Properties",
+        "Alt+Shift+F9",
+        "{} show the Properties panel and give the selected artwork's Rotate field keyboard focus → {field: \"rotate\"}; requires selected artwork with editable transform properties; unavailable in Presentation Mode",
+    ),
     ("window.panel.close", "Close Panel", "", "{panel} hide a panel"),
     (
         "window.panel.collapse",
@@ -970,6 +976,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} → {current, units: the current workspace's units {stroke?, type?}, workspaces: every name, custom: the saved workspaces' records with their names}",
     ),
+    ("window.workspace.import", "Import Workspace…", "", "{path?} adds a saved workspace, keeping the current layout"),
+    ("window.workspace.export", "Export Workspace…", "", "{name, path?} writes a saved workspace file"),
     (
         "window.newWindow",
         "New Window",
@@ -1019,6 +1027,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} make the open document before the current one in tab order the current one, as a click on its tab does (before the first document it goes to the last, and from the Home screen to the last); each view window.newWindow opened is a step of its own; returns {index}, with `view` for a document with more than one view",
     ),
     ("tool.select", "Select Tool", "", "{tool: id} (see tools) → {tool}; a tool that cannot be chosen returns the error"),
+    (
+        crate::panels::transform::SCALE_PERCENTAGE,
+        "Scale by Percentage…",
+        "",
+        "{} open the Scale dialog from the Transform panel using its current reference point → {dialog: object.scale}. Enter percentages; turn off Uniform to scale width and height separately. Requires a selection",
+    ),
     (
         "tool.selectLastSelection",
         "Select Last Selection Tool",
@@ -1828,7 +1842,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.placementOptionsDialog",
         "Placement Options…",
         "",
-        "{ids?} open Placement Options for images `ids` (default: the selected ones; dialog `placementOptions`: preserve as in links.placementOptions, align as an index 0-8 row by row from the top left, clip; align and clip take input only while preserve is not bounds); OK runs links.placementOptions in the document it opened in, and refuses after that document is reverted or after an Undo, a Redo or a canceled edit that put back an earlier state there (reopen the dialog)",
+        "{ids?} open Placement Options for images `ids` (default: the selected ones; dialog `placementOptions`: preserve as in links.placementOptions, align as an index 0-8 row by row from the top left, clip; align and clip take input only while preserve is not bounds); OK runs links.placementOptions in the document it opened in, and refuses after that document is reverted or after an Undo, a Redo or a canceled edit that put back an earlier state there (reopen the dialog). OK refuses an `align` value that is not an integer from 0 to 8 and leaves the dialog open unless `preserve` is `bounds`. With `bounds`, OK omits an invalid `align` and keeps the saved alignment.",
     ),
     (
         "ui.relinkDialog",

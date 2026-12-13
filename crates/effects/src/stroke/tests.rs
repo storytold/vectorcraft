@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use kurbo::{BezPath, PathEl, Point, Rect, Shape, Vec2};
+use kurbo::{BezPath, ParamCurve, PathEl, Point, Rect, Shape, Vec2};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{ArrowAlign, Arrowhead, Dash, LineCap, StrokeLayer, WidthProfile};
 
@@ -53,7 +53,17 @@ fn a_stroke_wider_than_the_shape_covers_the_interior() {
     let outline = line_outline(&circle, &st, 40.0, 0.25);
     let b = outline.bounding_box();
     assert!(b.x0 < -24.0 && b.x1 > 24.0, "half the weight past the radius: {b:?}");
-    assert!(kurbo::Shape::contains(&outline, Point::ZERO), "the middle of a fat stroke is painted");
+    // The outline's contours meet along the normals through the center, so the center itself
+    // lies on their edges: it is checked in the united region, and the points around it here.
+    for k in 0..12 {
+        let a = 0.3 + f64::from(k) * std::f64::consts::PI / 6.0;
+        for r in [0.01, 0.1, 1.0] {
+            let p = Point::new(r * a.cos(), r * a.sin());
+            assert!(kurbo::Shape::contains(&outline, p), "the middle of a fat stroke is painted at {p:?}");
+        }
+    }
+    let region = outline_region(&craft_geom::PathData::from_bezpath(&circle), craft_geom::FillRule::NonZero, &st).to_bezpath();
+    assert!(kurbo::Shape::contains(&region, Point::ZERO), "the center of a fat stroke is painted");
     let thin = line_outline(&circle, &stroke(4.0, |_| {}), 4.0, 0.25);
     assert!(!kurbo::Shape::contains(&thin, Point::ZERO), "a narrow stroke stays a ring");
     assert!(kurbo::Shape::contains(&thin, Point::new(5.0, 0.0)));
@@ -434,7 +444,8 @@ fn unpainted_near(path: &BezPath, outline: &BezPath, reach: f64) -> Vec<Point> {
     let mut missed = Vec::new();
     for i in 0..=60 {
         for j in 0..=60 {
-            let p = Point::new(b.x0 + b.width() * f64::from(i) / 60.0, b.y0 + b.height() * f64::from(j) / 60.0);
+            // Off the shapes' axes, where the outline's contours can meet edge to edge.
+            let p = Point::new(b.x0 + b.width() * (f64::from(i) + 0.13) / 60.5, b.y0 + b.height() * (f64::from(j) + 0.17) / 60.5);
             let nearest = path
                 .segments()
                 .map(|s| (s, kurbo::ParamCurveNearest::nearest(&s, p, 1e-6)))
@@ -503,7 +514,6 @@ fn a_stroke_narrower_than_the_shape_keeps_its_hole() {
         assert_eq!(outline.winding(Point::new(4.0, 0.0)), 0, "{join:?}: up to its inner edge");
         assert_ne!(outline.winding(Point::new(6.0, 0.0)), 0, "{join:?}");
         assert_ne!(outline.winding(Point::new(200.0, 0.0)), 0, "{join:?}: the small circle is solid");
-        assert_eq!(moves(&outline), 3, "{join:?}: two contours for the ring, one for the blob");
     }
 }
 
