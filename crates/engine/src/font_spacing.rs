@@ -88,6 +88,7 @@ fn pair_adjustment(left: &BezPath, advance: u16, right: &BezPath, gap: u16, budg
 
 pub fn suggest_pairs(glyphs: &std::collections::BTreeMap<char, (BezPath, u16)>, sample: &str, existing: &str, gap: u16) -> Result<String, String> {
     let parsed = crate::font_design::parse_pairs(existing)?;
+    let mut remaining = crate::font_design::MAX_PAIRS - parsed.len();
     for ch in sample.chars().take(80) {
         if let Some((path, _)) = glyphs.get(&ch) {
             crate::font_design::validate_coordinates(path).map_err(|e| format!("{e}\n{ch}"))?;
@@ -100,6 +101,9 @@ pub fn suggest_pairs(glyphs: &std::collections::BTreeMap<char, (BezPath, u16)>, 
     let mut seen: std::collections::BTreeSet<_> = parsed.into_iter().map(|(a, b, _)| (a, b)).collect();
     let mut result = existing.to_owned();
     for (a, b) in sample.chars().take(79).zip(sample.chars().skip(1)) {
+        if remaining == 0 {
+            break;
+        }
         if !seen.insert((a, b)) {
             continue;
         }
@@ -111,6 +115,7 @@ pub fn suggest_pairs(glyphs: &std::collections::BTreeMap<char, (BezPath, u16)>, 
                 result.push_str(", ");
             }
             result.push_str(&format!("{a}{b} {delta}"));
+            remaining -= 1;
         }
     }
     Ok(result)
@@ -155,6 +160,8 @@ mod tests {
         let pairs = suggest_pairs(&glyphs, "AVAVA V?V", "AV -12", 80).unwrap_or_default();
         assert_eq!(pairs, "AV -12, VA -20");
         assert_eq!(suggest_pairs(&glyphs, "AVAVA", &pairs, 80).unwrap_or_default(), pairs);
+        let full = (0..10920).filter_map(|i| char::from_u32(0x4e00 + i)).map(|ch| format!("{ch}V -5")).collect::<Vec<_>>().join(", ");
+        assert!(suggest_pairs(&glyphs, "AV", &full, 80).is_ok_and(|pairs| pairs == full));
     }
     #[test]
     fn margins_translate_without_rescaling() -> Result<(), String> {

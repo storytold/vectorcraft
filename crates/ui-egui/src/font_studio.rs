@@ -31,7 +31,7 @@ pub(crate) struct Studio {
     #[serde(skip)]
     gap: Option<u16>,
     #[serde(skip)]
-    suggestion: Option<(bool, String)>,
+    suggestion: Option<(bool, String, bool)>,
     #[serde(skip)]
     error: String,
     #[serde(skip)]
@@ -50,16 +50,21 @@ fn proof(bytes: &[u8], sample: &str) -> Result<egui::ColorImage, String> {
 }
 
 impl Studio {
-    fn store(&self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
-        let mut value = serde_json::to_value(self).map_err(|e| e.to_string())?;
+    fn store(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
+        let mut value = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
         value["baseline"] = self.baseline.unwrap_or(800).into();
         session.execute("document.setFontSettings", &value).map(|_| ()).map_err(|e| match e {
             vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
             other => other.to_string(),
-        })
+        })?;
+        self.saved = session.active().and_then(|state| state.doc.unknown.get(KEY)).cloned();
+        Ok(())
     }
 
     fn build(&mut self, app: &mut VectorcraftApp, ext: &str) -> Result<(), String> {
+        if app.session.tool_editing() {
+            return Err("Finish the current tool edit before working with the font.".into());
+        }
         if ext == "kern" {
             let params = serde_json::json!({
                 "sample": self.sample, "pairs": self.pairs, "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800),
@@ -70,7 +75,8 @@ impl Studio {
                 other => other.to_string(),
             })?;
             let pairs = result["pairs"].as_str().ok_or("Missing kerning pairs.")?;
-            self.suggestion = Some((pairs != self.pairs, result["unmapped"].as_str().unwrap_or_default().to_owned()));
+            let missing = result["unmapped"].as_str().unwrap_or_default().to_owned();
+            self.suggestion = Some((pairs != self.pairs, missing, result["atCapacity"] == true));
             if pairs != self.pairs {
                 self.pairs = pairs.to_owned();
                 self.preview = None;
@@ -197,8 +203,14 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             let alt = format!("{} {}", tr("Font preview"), sample.chars().take(80).collect::<String>());
             ui.add(egui::Image::new((texture.id(), egui::vec2(420., 90.))).alt_text(alt));
         }
-        if let Some((added, missing)) = &s.suggestion {
-            let status = if *added { tr("The editor added kerning pairs.") } else { tr("The editor found no new kerning pairs.") };
+        if let Some((added, missing, full)) = &s.suggestion {
+            let status = if *full {
+                tr("The list contains the maximum of 10,920 kerning pairs.")
+            } else if *added {
+                tr("The editor added kerning pairs.")
+            } else {
+                tr("The editor found no new kerning pairs.")
+            };
             let message =
                 if missing.is_empty() { status.to_string() } else { format!("{status} {} {missing}", tr("The editor skipped unmapped characters.")) };
             Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
@@ -241,7 +253,7 @@ mod tests {
         assert_eq!(old_session.active().ok_or("Missing document")?.revision, rev);
         let mut session = vectorcraft_engine::Session::new();
         session.add_document(Document::new(300., 500.), None);
-        let settings = Studio { family: "Proof".into(), sequence: "A".into(), pairs: "AA -20".into(), baseline: Some(800), ..Default::default() };
+        let mut settings = Studio { family: "Proof".into(), sequence: "A".into(), pairs: "AA -20".into(), baseline: Some(800), ..Default::default() };
         settings.store(&mut session)?;
         let rev = session.active().ok_or("Missing document")?.revision;
         settings.store(&mut session)?;

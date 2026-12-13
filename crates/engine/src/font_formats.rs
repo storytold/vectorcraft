@@ -303,6 +303,12 @@ mod tests {
     }
     #[test]
     fn tiny_outlines_fail_after_point_rounding() {
+        let mut path = Rect::new(20., 0., 100., 100.).to_path(0.1);
+        path.extend(Rect::new(20., 0., 100.25, 100.).to_path(0.1).reverse_subpaths());
+        let canceled = Letters::from([('A', (path, 500))]);
+        for format in ["ttf", "woff", "woff2"] {
+            assert!(export(&canceled, "Proof", "", format).is_err(), "{format}");
+        }
         let letters = Letters::from([('A', (Rect::new(10.1, 10.1, 10.4, 10.4).to_path(0.1), 500))]);
         for format in ["ttf", "otf", "woff", "woff2"] {
             assert!(export(&letters, "Proof", "", format).is_err(), "{format}");

@@ -204,7 +204,8 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         let pairs = crate::font_spacing::suggest_pairs(&letters, &sample, pairs, gap as u16).map_err(|e| bad(cmd, e))?;
         validate(&letters, "Proof", &pairs).map_err(|e| bad(cmd, e))?;
         let unmapped: String = sample.chars().take(80).filter(|ch| *ch != ' ' && !letters.contains_key(ch)).collect();
-        return Ok(json!({"pairs":pairs, "unmapped":unmapped}));
+        let count = crate::font_design::parse_pairs(&pairs).map_err(|e| bad(cmd, e))?.len();
+        return Ok(json!({"pairs":pairs, "unmapped":unmapped, "atCapacity":count == crate::font_design::MAX_PAIRS}));
     }
     let family = text("family")?.ok_or_else(|| bad(cmd, "Specify a font family."))?;
     let bytes = if format == "png" {
@@ -257,7 +258,7 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
         let r = board.rect;
         let scale = 1000. / r.height();
         let width = (r.width() * scale).round();
-        if !r.is_finite() || r.height() <= 0. || r.width() <= 0. || !scale.is_finite() || (!auto_space && !(1.0..=16000.).contains(&width)) {
+        if !r.is_finite() || r.height() <= 0. || r.width() <= 0. || !scale.is_finite() {
             return Err(format!("The glyph artboard has an invalid size.\n{ch}"));
         }
         if letters.glyphs.insert(ch, (BezPath::new(), if auto_space { 1 } else { width as u16 })).is_some() {
@@ -271,6 +272,18 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
     if let Some(text) = sample {
         let used: String = if text.is_empty() { letters.keys().take(80).collect() } else { text.chars().take(80).collect() };
         boards.retain(|(ch, _, _)| used.contains(*ch));
+        for (ch, (_, advance)) in &mut letters.glyphs {
+            if !used.contains(*ch) {
+                *advance = 1;
+            }
+        }
+    }
+    if !auto_space {
+        for (ch, r, _) in &boards {
+            if !(1.0..=16000.).contains(&(r.width() * (1000. / r.height())).round()) {
+                return Err(format!("The glyph artboard has an invalid size.\n{ch}"));
+            }
+        }
     }
     let mut shapes = std::collections::BTreeMap::<char, Vec<(PathData, FillRule)>>::new();
     let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false)).collect();
@@ -287,13 +300,27 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
             || node.extras().mask.as_ref().is_some_and(|m| !m.disabled)
             || node.appearance.effects.iter().any(|effect| effect.visible)
             || node.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|effect| effect.visible));
+        let filled = node.appearance.items.iter().any(|item| {
+            let vectorcraft_doc::AppearanceItem::Fill(f) = item else { return false };
+            if !f.visible || f.opacity <= 0. || f.paint.is_none() {
+                return false;
+            }
+            let vectorcraft_color::Paint::Gradient(g) = &f.paint else { return true };
+            if g.gradient.kind == vectorcraft_color::GradientKind::Freeform
+                && let Some(mesh) = &g.freeform
+                && !mesh.points.is_empty()
+            {
+                return mesh.points.iter().any(|point| point.opacity > 0.);
+            }
+            g.gradient.stops.is_empty() || g.gradient.stops.iter().any(|stop| stop.opacity > 0.)
+        });
         if matches!(&node.kind, vectorcraft_doc::NodeKind::Group { .. } | vectorcraft_doc::NodeKind::Layer { .. }) {
-            let unsupported = clipped || node.appearance.has_drawn_fill() || node.appearance.has_drawn_stroke();
+            let unsupported = clipped || filled || node.appearance.has_drawn_stroke();
             stack.extend(node.drawn_children().map(|child| (child, unsupported)));
             continue;
         }
         let Some(b) = node.geometric_bounds_with(&symbols) else { continue };
-        if !clipped && path.is_some() && !node.appearance.has_drawn_fill() && !node.appearance.has_drawn_stroke() {
+        if !clipped && path.is_some() && !filled && !node.appearance.has_drawn_stroke() {
             continue;
         }
         let Some(&(ch, _, matrix)) = boards.iter().find(|(_, r, _)| r.contains(b.center())) else { continue };
@@ -304,7 +331,7 @@ fn collect_outlines(doc: &Document, sequence: &str, baseline: u16, auto_space: b
             return Err(format!("Expand group and layer appearances, traces, compound shapes and effects and flatten masks before exporting.\n{ch}"));
         }
         let p = path.ok_or_else(|| format!("Convert the artwork to paths.\n{ch}"))?;
-        if !node.appearance.has_drawn_fill() {
+        if !filled {
             if node.appearance.has_drawn_stroke() {
                 return Err(format!("Apply a fill or expand strokes before exporting.\n{ch}"));
             }
@@ -353,6 +380,37 @@ mod tests {
     use super::*;
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Node};
+    #[test]
+    fn sample_ignores_unused_advances_and_invisible_gradients() -> Result<(), String> {
+        use vectorcraft_color::{Gradient, GradientPaint, Paint};
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let mut gradient = Gradient::default();
+        for stop in &mut gradient.stops {
+            stop.opacity = 0.;
+        }
+        let invisible = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(gradient))), Paint::None, 0.);
+        for (i, art) in [Appearance::default_art(), invisible].into_iter().enumerate() {
+            let x = 20. + i as f64 * 300.;
+            let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 100., x + 150., 500.)), art);
+            doc.insert(Some(layer), i, node).map_err(|e| e.to_string())?;
+        }
+        let mut b = doc.artboards[0].clone();
+        b.id += 1;
+        b.name = "B".into();
+        b.rect = Rect::new(650., 0., 20650., 1000.);
+        doc.artboards.push(b);
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        for fit in [false, true] {
+            let params = json!({"sample":"AA","autoSpace":fit,"gap":50});
+            let result = session.execute("document.suggestKerning", &params).map_err(|e| e.to_string())?;
+            assert_eq!(result["pairs"], if fit { "AA -50" } else { "AA -400" });
+        }
+        Ok(())
+    }
+
     #[test]
     fn fitted_width_can_replace_an_oversized_advance() -> Result<(), String> {
         let mut doc = Document::new(1000., 50.);

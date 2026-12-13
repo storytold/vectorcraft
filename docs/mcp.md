@@ -109,7 +109,11 @@ the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
 pairs in `pairs` and lists skipped characters in `unmapped`. Review the pairs
 before passing them to `document.setFontSettings`. Wait for pending tool edits
 to finish before requesting suggestions. You can save spacing settings while
-glyphs are still blank. Export requires artwork for every mapped glyph.
+glyphs are still blank. Suggestions check the advances of sampled glyphs
+and stop at 10,920 total pairs. The result sets `atCapacity` to true at
+that limit. Export checks every mapped glyph. Fully
+transparent gradients contribute no ink. TrueType outlines must retain a
+filled area after rounding to font units.
 
 1. Draw each character with closed, filled paths on a separate artboard. Expand strokes
    and live objects and convert text to outlines first. Expand group and layer

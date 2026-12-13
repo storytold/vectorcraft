@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Suggest Kerning",
             [],
             None,
-            "{sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, gap?} returns {pairs, unmapped} for up to 80 left-to-right sample characters and keeps existing pairs. The target gap accepts 0 to 500 units and defaults to 50. Omitted font settings use saved values.",
+            "{sequence?, baseline?, pairs?, sample?, autoSpace?, margin?, gap?} returns {pairs, unmapped, atCapacity} for up to 80 left-to-right sample characters and keeps existing pairs. Suggestions stop at 10,920 total pairs. The target gap accepts 0 to 500 units and defaults to 50. Omitted font settings use saved values.",
             has_doc,
             crate::font_export::suggest
         ),
