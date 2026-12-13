@@ -3423,7 +3423,8 @@ through `$`:
   100), `blendingMode` (the object's own blend mode as a `BlendModes` value such as `"BlendModes.MULTIPLY"`
   (https://ai-scripting.docsforadobe.dev/jsobjref/scripting-constants/), set with `object.setProps`; `COLORBLEND` and `SATURATIONBLEND` are the Color and Saturation modes, and any other value
   throws `blendingMode needs a BlendModes value`), `position`, `left`, `top`, `width`, `height`, `geometricBounds`, `visibleBounds`, `controlBounds` (the
-  visible bounds with the anchors and direction handles of the shown paths in the item; a clip group or clipping
+  visible bounds with the anchors and direction handles of the shown paths in the item, and of every path of a
+  compound path, hidden ones included, since the compound path draws them; a clip group or clipping
   layer takes in only its clipping path's, and the source art a Shaper Group or a tracing keeps is left out; in a
   document in the back, type
   not measured yet is measured first, as the switch to that document would measure it; a valid
@@ -8802,7 +8803,9 @@ cut edges and a hard, unblurred cast shadow. The colors and shadow offsets are V
 `graphicStyle.saveLibrary {path?, names?, name?, user?}` writes the document's styles as a `.vcstyles` library (JSON:
 the styles unlinked from swatches, with their opacity, blend mode, isolate and knockout, and the patterns they paint
 with); without `path` it returns `{data}`, and `user: true` saves into the user library folder of the desktop app
-(category `user`, User Defined). `graphicStyle.loadLibrary {path? | data? | dataBase64?, name?}` loads a `.vcstyles`
+(category `user`, User Defined). A style whose pattern tile contains an image or placed document causes the library
+save to stop before writing. Save the drawing to keep the tile's artwork, or save a selection of styles that use other tiles.
+`graphicStyle.loadLibrary {path? | data? | dataBase64?, name?}` loads a `.vcstyles`
 file, or another document's graphic styles, as a library to add from (a `.ai` or EPS whose editing data holds graphic
 styles and no layers gives the styles of its style list, in that order); a file in the user library folder, or a file
 with the same extension and bytes as one there, loads as that User Defined library. A `.ai` or EPS style that paints a
@@ -10167,6 +10170,20 @@ filled anchor square in a larger hollow one. A drag from a focal point moves all
 moves that point alone as the focal point, with or without Shift (Shift keeps the drag's angle). After a drag the
 focal points stay highlighted where it left them; Escape during a drag puts the path back and keeps them, and
 switching to another tool clears them.
+
+In isolation mode, `path.knife`, `path.eraseRegion`, `path.eraseSegments`, `path.smoothRegion`, `path.joinScrub`,
+`path.blob`'s merge, `symbol.adjust` and `symbol.spray` with `alt` target geometry within the isolated object, and so
+do `object.liquify` and `shaper.scribble` without ids (`shaper.scribble` uses two or more selected objects as-is,
+bypassing isolation even when those objects are outside the isolated group; in Construction mode or with an original source isolated, a scribble replaces the enclosing Shaper Group
+and leaves source isolation). Shaper refuses isolated compound members; isolate the whole compound before scribbling.
+The tools that run these commands follow the same rule, and so do the Width, Mesh, Live Paint Bucket and Corner
+tools, the Extend Path tool, the Slide Anchor tool and the Shared Edge tool. The editing layer of an opacity mask, a
+pattern or a symbol counts as the isolated object. Width edits also require the shared stroke owner to be within isolation.
+For the Live Paint Bucket, this scope applies to painting existing faces and edges. Without a group,
+`livePaint.fill` can convert selected artwork outside isolation into a Live Paint group.
+When Knife cuts a compound member with a supported bounds-fitted gradient, it may update the enclosing compound's
+stored gradient fit to preserve its appearance.
+Splitting the isolated root path into sibling pieces ends that path’s isolation so all selected pieces remain editable.
 
 `path.freehand`, `brush.freehand`, `path.knife`, `path.eraseRegion`, `path.eraseSegments`, `path.smoothRegion`,
 `path.joinScrub` and `path.blob` refuse a pen `pressure` outside 0 to 1, a `tiltX` or `tiltY` outside -90 to 90, a

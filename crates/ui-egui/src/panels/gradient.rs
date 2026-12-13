@@ -360,6 +360,18 @@ fn announce_location_changes(app: &mut VectorcraftApp, ui: &Ui) {
     }
 }
 
+/// For a gradient, settles Location selections with [`announce_location_changes`] and returns the gradient read again
+/// afterwards, so the stops editor and the fields draw the stops the selection was settled against, even when an edit
+/// earlier in the pass (Reverse Gradient, a preset) changed them. Without a gradient, or when none is shown after
+/// settlement, `g` is returned unchanged.
+fn settle_location_changes(app: &mut VectorcraftApp, ui: &Ui, g: GradientPaint, is_grad: bool) -> GradientPaint {
+    if !is_grad {
+        return g;
+    }
+    announce_location_changes(app, ui);
+    current(app).unwrap_or(g)
+}
+
 /// Ends tracking of a non-retired Location gesture whose `event` belongs to it but must not write: its recorded
 /// interaction is no longer open, or the gradient it began on is no longer shown. In the first case the gesture
 /// settles its selection and retires. In the second case a preview the gesture opened and still owns ends on `Commit`
@@ -840,9 +852,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     let points = is_grad && edits_points(app, &g);
     if hidden {
         if !points {
-            if is_grad {
-                announce_location_changes(app, ui);
-            }
+            let g = settle_location_changes(app, ui, g, is_grad);
             stops_editor(app, ui, &g, is_grad);
         }
         return;
@@ -874,9 +884,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     // their fields.
     if freeform {
         draw_row(app, ui, shown_points(&g).mode);
-        if is_grad {
-            announce_location_changes(app, ui);
-        }
+        let g = settle_location_changes(app, ui, g, is_grad);
         stops_editor(app, ui, &g, is_grad);
         host_fields(app, ui, &g.gradient, is_grad);
         return;
@@ -901,9 +909,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
             aspect_field(app, ui, &g, placed);
         });
     });
-    if is_grad {
-        announce_location_changes(app, ui);
-    }
+    let g = settle_location_changes(app, ui, g, is_grad);
     stops_editor(app, ui, &g, is_grad);
     host_fields(app, ui, &g.gradient, is_grad);
     // Dither applies to gradient fills only: off and dimmed behind the Stroke proxy.

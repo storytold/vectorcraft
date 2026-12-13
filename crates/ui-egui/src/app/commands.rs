@@ -248,6 +248,10 @@ impl VectorcraftApp {
         if let Ok(r) = &result {
             crate::plugin_runs::show_notice(self, id, r);
         }
+        // A reveal requested inside a dock pass takes effect after that pass finishes.
+        if id != "window.focusSelectionProperties" {
+            crate::panels::properties::cancel_inactive_focus(self);
+        }
         placing::settle_swatch_paste(self);
         for (uid, from, to) in self.session.take_swatch_renames() {
             dialogs::gradient_stop::follow_swatch_rename(self, uid, &from, &to);

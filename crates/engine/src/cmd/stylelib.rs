@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
-use vectorcraft_doc::{Document, GraphicStyle, PatternDef, StyleLibrary};
+use vectorcraft_doc::{Document, GraphicStyle, NodeKind, PatternDef, StyleLibrary};
 
 use super::menucmds::squash;
 use super::swatchlib::{
@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Graphic Style Library…",
             ["Window", "Graphic Styles"],
             None,
-            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns they paint with) → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
+            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns they paint with); refuses to save a style whose pattern tile contains an image or placed document → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
             has_doc,
             save
         ),
@@ -227,9 +227,31 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
     let names = names_param(p, C)?;
     let lib = StyleLibrary::from_document(&st.doc, &names, name).map_err(|e| bad(C, e))?;
+    // The library has the tile art, but its file bytes live elsewhere in the document.
+    if let Some(tile) = lib.patterns.iter().find(|tile| pattern_tile_uses_files(tile))
+        && let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name))
+    {
+        return Err(bad(
+            C,
+            format!(
+                "Graphic style `{}` uses pattern tile `{}`, which contains an image or placed document. Save the drawing to keep the tile's artwork.",
+                style.name, tile.name
+            ),
+        ));
+    }
     let mut out = json!({ "count": lib.len() });
     s.style_libraries.write(p, &lib.name, STYLES_EXT, FileData::Text(style_libs::write(&lib)), &mut out, C)?;
     Ok(out)
+}
+
+fn pattern_tile_uses_files(tile: &PatternDef) -> bool {
+    tile.art.iter().any(|root| {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+            found |= matches!(node.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_));
+        });
+        found
+    })
 }
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
