@@ -338,6 +338,9 @@ pub(super) fn linked_pages(name: &str, bytes: &[u8], path: Option<&str>, o: &Loa
     }
     // The file is read once: every page is read from it.
     let opened = vectorcraft_pdf::open_pdf(bytes, None).map_err(err)?;
+    if super::load::editing_only_attachment(&opened).is_some() {
+        return Err(bad(C, format!("linkPages: `{file}` isn't a PDF or a PDF-compatible .ai file")));
+    }
     let count = opened.page_count();
     let picked = match &o.pages {
         None => (0..count).collect(),

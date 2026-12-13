@@ -99,7 +99,7 @@ fn by_name(shown: &[Shown]) -> HashMap<&str, &Shown> {
 }
 
 /// The cache key of the stroke preview of brush definition `def` in `doc` (`art`: its art): the
-/// definition and every resource of `doc` the art uses ([`art_resources`]: patterns with their
+/// color settings, definition and every resource of `doc` the art uses ([`art_resources`]: patterns with their
 /// options, symbols, swatches and colour groups, gradients, images, styles…), so the preview
 /// renders again when one of those changes and stays cached when anything else does. With what
 /// keeps the key's addresses from being reused.
@@ -111,6 +111,8 @@ fn preview_key(doc: &Document, def: &Value, art: Vec<&Node>) -> (u64, ArtResourc
     let mut h = std::collections::hash_map::DefaultHasher::new();
     def.to_string().hash(&mut h);
     deps.key.hash(&mut h);
+    with_preview_colors(doc, || vectorcraft_render::color_settings_key(&vectorcraft_color::cms::active())).hash(&mut h);
+    std::mem::discriminant(&doc.color_mode).hash(&mut h);
     (h.finish(), deps)
 }
 
@@ -149,14 +151,24 @@ impl ThumbSource<BrushThumb> for BrushPictures<'_> {
     fn render(&self, thumb: &BrushThumb, request: &ThumbRequest) -> ThumbRender {
         #[cfg(test)]
         counters::RENDERED.with(|r| r.set(r.get() + 1));
-        let side = request.side as f32;
-        let aspect = thumb.aspect as f32 / 1000.0;
-        let (w, h) = if aspect >= 1.0 { (side, side / aspect) } else { (side * aspect, side) };
-        match doc_image([w.round().max(1.0) as usize, h.round().max(1.0) as usize], |w, h| preview_doc(self.doc, self.def, w, h)) {
+        with_preview_colors(self.doc, || match doc_image(preview_size(thumb, request), |w, h| preview_doc(self.doc, self.def, w, h)) {
             Some(image) => ThumbRender::Ready(image),
             None => ThumbRender::Blank,
-        }
+        })
     }
+}
+
+/// Both preview display and sampling use the resource document's profiles, including library documents.
+fn with_preview_colors<T>(doc: &Document, render: impl FnOnce() -> T) -> T {
+    use vectorcraft_color::cms;
+    cms::with_active(cms::for_document(doc.color_profiles.rgb.as_deref(), doc.color_profiles.cmyk.as_deref()), render)
+}
+
+fn preview_size(thumb: &BrushThumb, request: &ThumbRequest) -> [usize; 2] {
+    let side = request.side as f32;
+    let aspect = thumb.aspect as f32 / 1000.0;
+    let (w, h) = if aspect >= 1.0 { (side, side / aspect) } else { (side * aspect, side) };
+    [w.round().max(1.0) as usize, h.round().max(1.0) as usize]
 }
 
 /// The stroke preview of brush definition `def` (with the resources of `doc`), stored by `key` ([`preview_key`]), on
@@ -199,6 +211,40 @@ pub(crate) fn paint_definition(cx: &ContentPainterCx, rect: Rect, doc: Option<&D
     });
 }
 
+/// Samples the preview geometry in working RGB, before display conversion or white-paper compositing.
+/// The number-preserving RGB proof renders working RGB channels directly, keeping colors outside sRGB.
+pub(crate) fn sample_definition(doc: &Document, def: &Value, rect: Rect, at: egui::Pos2, pixels_per_point: f32) -> Option<Color> {
+    use vectorcraft_color::cms::{ProofSetup, ProofTarget, SRGB};
+
+    if !rect.is_positive() || !rect.contains(at) {
+        return None;
+    }
+    with_preview_colors(doc, || {
+        let request = ThumbRequest::for_cell(rect.width().max(rect.height()), pixels_per_point);
+        let [width, height] = preview_size(&BrushThumb::of(0, rect), &request);
+        let mut preview = preview_doc(doc, def, width as f64, height as f64)?;
+        // The sample is RGB even in a CMYK document; the proof converts its inks to working RGB.
+        preview.color_mode = vectorcraft_doc::ColorMode::Rgb;
+        let opts = vectorcraft_render::RenderOptions {
+            skip_templates: true,
+            proof: Some(ProofSetup { target: ProofTarget::Rgb(SRGB.into()), preserve_numbers: true, ..Default::default() }),
+            ..Default::default()
+        };
+        let image = vectorcraft_render::Renderer::new().render_region_with(
+            &preview,
+            craft_geom::Rect::new(0.0, 0.0, width as f64, height as f64),
+            1.0,
+            &opts,
+        );
+        let x = ((at.x - rect.left()) / rect.width() * width as f32) as usize;
+        let y = ((at.y - rect.top()) / rect.height() * height as f32) as usize;
+        let offset = (y.min(height.checked_sub(1)?) * width + x.min(width.checked_sub(1)?)) * 4;
+        let pixel = image.pixels.get(offset..offset + 4)?;
+        let [r, g, b, a] = egui::Color32::from_rgba_premultiplied(pixel[0], pixel[1], pixel[2], pixel[3]).to_srgba_unmultiplied();
+        (a > 0).then(|| Color::rgb(f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0))
+    })
+}
+
 /// What a stroke preview of brush definition `def`, `w` × `h` pt, renders: a copy of `resources`
 /// (a document whose patterns, symbols, swatches and images the brush art may use) without its art,
 /// and a stroke painted with the brush across it. The stroke goes from light to heavy pen pressure
@@ -209,11 +255,9 @@ fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Docu
     let mut doc = resources.clone();
     let layer = doc.alloc_id();
     doc.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
-    doc.unknown.insert(vectorcraft_brush::DOC_KEY.into(), json!([def]));
-    let name = def["name"].as_str()?.to_string();
+    let brush = Brush::from_json(def.clone()).ok()?;
     let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     let st = ap.stroke_mut()?;
-    st.brush = Some(name);
     st.pressure = Some(PressureProfile::sample());
     st.tilt = Some(PressureProfile::sample());
     st.bearing = Some(AngleProfile::sample());
@@ -225,8 +269,17 @@ fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Docu
     let (x0, x1) = (margin, w - margin);
     bp.move_to((x0, h * 0.5));
     bp.curve_to((x0 + (x1 - x0) * 0.35, h * 0.1), (x0 + (x1 - x0) * 0.65, h * 0.9), (x1, h * 0.5));
-    let id = doc.alloc_id();
-    doc.insert(Some(layer), 0, Node::path(id, craft_geom::PathData::from_bezpath(&bp), ap)).ok()?;
+    // Expand directly with the original resources. A temporary library entry could shadow
+    // a brush name in the source artwork, including one that is intentionally unresolved.
+    let mut pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &bp, st);
+    // The renderer forces generated roots to draw. Ordinary group children must be visible here,
+    // while each root's descendants keep their own visibility.
+    for piece in &mut pieces {
+        piece.visible = true;
+    }
+    let art = Node::group(vectorcraft_doc::NodeId(0), pieces.into_iter().map(Arc::new).collect());
+    let art = doc.reid(&art);
+    doc.insert(Some(layer), 0, art).ok()?;
     Some(doc)
 }
 

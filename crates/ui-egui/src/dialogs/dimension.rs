@@ -1,7 +1,7 @@
 //! Dimension Tool Options, the tool's control strip, and the Properties panel's Dimension section.
 //! Dialog values are drafts until Save, which sets the style of new dimensions.
 use crate::chrome::rank;
-use crate::edits::{EditPath, apply_edits};
+use crate::edits::apply_number;
 use crate::font_menu::{picker_settings, store_picker_settings};
 use crate::panels::{live_run, stroke};
 use crate::{VectorcraftApp, i18n};
@@ -714,10 +714,7 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     // A scrub or a wheel run is one undo step: the whole style runs with the number it edits.
     for (slot, response) in &edited.numbers {
-        // PLAN: the sheet names `EditPath::Preview { label, cmd }`; widgets-w13's `EditPath::Preview` has no fields, so
-        // the closure names the command through `live_run`.
-        apply_edits(app, response, EditPath::Preview, |app, value: &Option<f64>, live| {
-            let Some(value) = *value else { return };
+        apply_number(app, response, |app, value, live| {
             let mut style = o.clone();
             *slot(&mut style) = value;
             match read(&style) {
