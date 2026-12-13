@@ -266,7 +266,9 @@ pub(crate) fn read_document(p: &PlacedDocument, bytes: &[u8]) -> Option<(Documen
     let _drawing = Drawing::enter()?;
     #[cfg(test)]
     DOCUMENT_READS.with(|n| n.set(n.get() + 1));
-    let a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
+    let mut a = document_art(p.link.name(), bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, "draw").ok()?;
+    // Resource preparation must also see placements kept only in stored brush art.
+    vectorcraft_brush::stored_art::StoredArt::read(&a.doc).mount_as_stored(&mut a.doc);
     Some((a.doc, group(a.nodes, a.clip), a.frame))
 }
 
@@ -375,7 +377,9 @@ fn read_source(
         }
         return Ok(s);
     }
-    let a = opened_document_art(name, (bytes, opened), path, page, bounding, page_box, cmd)?;
+    let mut a = opened_document_art(name, (bytes, opened), path, page, bounding, page_box, cmd)?;
+    // Primed reads need the same stored brush roots as reads through the loader.
+    vectorcraft_brush::stored_art::StoredArt::read(&a.doc).mount_as_stored(&mut a.doc);
     let bytes = shared.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec()));
     let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
     let shown = PlacedDocument {

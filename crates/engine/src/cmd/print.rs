@@ -2,10 +2,12 @@
 //! (`print.preview`) and the print settings saved with the document (`print.setup`,
 //! [`vectorcraft_doc::Document::print_setup`]).
 
+use std::sync::Arc;
+
 use craft_geom::{Affine, Rect};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, Node};
 use vectorcraft_eps::{Level, PrintFonts, PrintJob, PrintPage};
 use vectorcraft_pdf::{PrintLayers, PrintOptions, PrintPreview, PrintSettings};
 
@@ -330,12 +332,27 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // What the job loses, then the notes on the options: a reply lists them in that order.
     let (mut warnings, mut setting_notes) = (vec![], bitmap_notes);
-    let mut selected = doc.clone();
-    vectorcraft_pdf::keep_layers(&mut selected.layers, set.print_layers);
-    let transparent =
-        tile_images || selected.layers.iter().any(|l| l.shows_transparency()) || placed_art_shows_transparency(&selected, &FlattenOptions::default());
-    if !bitmap && transparent {
-        warnings.push("transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string());
+    if !bitmap {
+        fn omit_templates(nodes: &mut Vec<Arc<Node>>) {
+            nodes.retain_mut(|n| {
+                if n.is_template() {
+                    return false;
+                }
+                if let Some(children) = Arc::make_mut(n).children_mut() {
+                    omit_templates(children);
+                }
+                true
+            });
+        }
+        let mut selected = doc.clone();
+        vectorcraft_pdf::keep_layers(&mut selected.layers, set.print_layers);
+        omit_templates(&mut selected.layers);
+        let transparent = tile_images
+            || selected.layers.iter().any(|l| l.shows_transparency())
+            || placed_art_shows_transparency(&selected, &FlattenOptions::default());
+        if transparent {
+            warnings.push("transparency is flattened into opaque art and images (PostScript has none): see flattenerPreset".to_string());
+        }
     }
     if !set.color.profile.trim().is_empty() && set.output.mode == vectorcraft_pdf::OutputMode::Composite {
         setting_notes.push("the printer profile converts the colours of PDF output: PostScript prints the document's colours".to_string());

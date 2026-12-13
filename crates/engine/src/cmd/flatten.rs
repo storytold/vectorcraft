@@ -57,6 +57,11 @@ pub(crate) use apply::{
 };
 #[cfg(test)]
 pub(crate) use apply::{with_clips_ignored, with_every_region};
+#[cfg(test)]
+pub(crate) fn scratch_constructions() -> usize {
+    analysis::SCRATCH_CONSTRUCTIONS.with(std::cell::Cell::get)
+}
+
 pub use commands::specs;
 pub use options::FlattenOptions;
 pub use presets::{FlattenerPreset, PRESET_EXTS, PRESET_FORMAT};

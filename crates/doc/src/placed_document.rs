@@ -658,7 +658,8 @@ impl Document {
             let inner = std::iter::once(&e.art)
                 .chain(e.doc.symbols.iter().map(|s| &s.art))
                 .chain(e.doc.graph_designs.iter().map(|g| &g.art))
-                .chain(e.doc.patterns.iter().flat_map(|p| &p.art));
+                .chain(e.doc.patterns.iter().flat_map(|p| &p.art))
+                .chain(e.doc.mounted_art.iter().map(|(n, _)| n));
             for root in inner.filter(|_| reads < MAX_PLACED_READS) {
                 walk_all(root, &mut |n| {
                     if let NodeKind::PlacedDocument(q) = &n.kind {

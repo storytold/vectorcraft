@@ -99,7 +99,14 @@ impl Builder {
         if !n.visible {
             return None;
         }
-        let body = if masked(n) || has_effects(n) {
+        // A clipping path paints its fill below the clipped art and its stroke above,
+        // unclipped. Keep that order in the raster pass instead of dropping those paints.
+        let painted_clip = n.clips()
+            && n.children().and_then(|ch| ch.first()).is_some_and(|c| {
+                let paint = c.clip_paint();
+                paint.fill.is_some() || paint.stroke.is_some()
+            });
+        let body = if masked(n) || has_effects(n) || painted_clip {
             self.shape(shapes::rectangle(reach(n)?), FillRule::NonZero, Kind::Other)?;
             Body::Complex
         } else {

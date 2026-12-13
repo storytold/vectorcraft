@@ -9021,7 +9021,8 @@ white, which blend modes do not read; over nothing, keeping alpha, with `preserv
 opacity masks or raster effects reach (clipped to those regions with `clipComplexRegions`, a rectangle without).
 A placed document without a visible fill or stroke of its own flattens as the art it shows. Placements with their own
 visible fill or stroke stay single objects for flattening and are rasterized when affected. Subject to the raster/vector
-balance, solid paths become regions and gradients, images and other complex parts become an image. With `balance: 0`
+balance, solid paths become regions and gradients, images and other complex parts become an image. An affected group clipped by a filled or
+stroked path is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
 and `clipComplexRegions: false`, the whole affected group is rasterized, including solid paths. Object and paint
 transparency inside placed art, including symbols, pattern tiles, and outlined brush strokes, counts. Default flattening
 and preview do not count image pixel alpha alone, so a placed

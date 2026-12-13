@@ -108,18 +108,21 @@ struct Raster {
 /// they go). Fails only when an image can't be encoded.
 pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool) -> Result<Plan> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
+    let tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
     // Geometry effects first: what is left on the art are raster effects.
     let baked = effects::bake_document(&tmp).unwrap_or(tmp);
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
     let mut sc = Scratch::new(baked.clone(), o.clone());
     let plain: Vec<Node> = art.iter().map(|n| sc.plain(n)).collect();
+    sc.prepare_patterns();
     sc.refresh_image_alpha();
     let o = &sc.o;
     // Each object as its clip groups and clipping layers show it.
     let clipped: Vec<Node> = plain.iter().zip(roots).map(|(n, id)| clipped_by_ancestors(src, *id, n, None)).collect();
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
     // Baking the art placed documents show can have added images.
-    let see_through: Vec<bool> = plain.iter().map(|n| o.shows_transparency(&sc.doc, n) || o.draws_see_through_image(n)).collect();
+    let see_through: Vec<bool> =
+        plain.iter().map(|n| o.shows_transparency(&sc.doc, n) || o.draws_see_through_image(n) || shows_transparent_tiles(&sc.doc, n, o)).collect();
     let cmyk = src.color_mode == ColorMode::Cmyk;
     let mut out = Plan {
         flat: vec![],
@@ -683,6 +686,18 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
             coverage_doc.images = sc.doc.images;
             coverage_doc.patterns = sc.doc.patterns;
         }
+        if !coverage_doc.patterns.is_empty() {
+            // Retained tiles are resources, outside the root walk above. Prepare their art
+            // before removing opacity, including symbols and placements inside each tile.
+            let mut sc = Scratch::new(coverage_doc, FlattenOptions::default());
+            sc.prepare_patterns();
+            for p in &mut sc.doc.patterns {
+                for n in &mut p.art {
+                    opaque(Arc::make_mut(n));
+                }
+            }
+            coverage_doc = sc.doc;
+        }
         let cover = r.render_region(&isolated_doc(&coverage_doc, cover), region, scale, false);
         for (px, c) in img.pixels.as_chunks_mut::<4>().0.iter_mut().zip(cover.pixels.as_chunks::<4>().0) {
             let k = c[3];
@@ -827,6 +842,7 @@ fn has_layer_container_transparency(n: &Node) -> bool {
 
 /// Whether the art that the placed documents of `doc` show has transparency that `o` flattens.
 pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) -> bool {
+    let doc = crate::cmd::links::with_brush_art(doc);
     if !doc.has_placed() {
         return false;
     }

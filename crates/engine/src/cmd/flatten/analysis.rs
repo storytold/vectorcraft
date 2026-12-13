@@ -31,12 +31,22 @@ pub(super) struct Scratch {
 #[derive(Default)]
 struct ImageAlpha {
     checked: BTreeSet<String>,
+    #[cfg(test)]
+    scanned: usize,
 }
 
 impl ImageAlpha {
     fn extend(&mut self, d: &Document, o: &mut FlattenOptions, mut classify: impl FnMut(&ImageBlob) -> bool) {
         let Some(keys) = &mut o.no_transparency else { return };
+        // Scratch only adds image keys; unchanged length means every entry was visited.
+        if self.checked.len() == d.images.len() {
+            return;
+        }
         for (key, blob) in &d.images {
+            #[cfg(test)]
+            {
+                self.scanned += 1;
+            }
             if !self.checked.contains(key) {
                 self.checked.insert(key.clone());
                 if classify(blob) {
@@ -85,6 +95,16 @@ impl Scratch {
         let art = self.plain(n);
         (self.preparing, self.preserve_strokes) = previous;
         art
+    }
+
+    /// Expose resource art without expanding the repeated tiles over their painted areas.
+    pub(super) fn prepare_patterns(&mut self) {
+        let mut i = 0;
+        while i < self.doc.patterns.len() {
+            let art = self.doc.patterns[i].art.clone();
+            self.doc.patterns[i].art = art.iter().map(|n| Arc::new(self.prepared_art(n, false))).collect();
+            i += 1;
+        }
     }
 
     /// `n` as plain filled shapes: type outlined, symbol instances and placed documents replaced by
@@ -154,7 +174,7 @@ impl Scratch {
         };
         let previous = self.preserve_strokes;
         let preserve_strokes = previous || (self.preparing && vectorcraft_doc::live::is_drawn_live(&m));
-        let clips = self.preparing && m.clips();
+        let clips = m.clips();
         if !matches!(m.kind, NodeKind::Compound { .. })
             && let Some(ch) = m.children_mut()
         {
@@ -897,11 +917,15 @@ mod tests {
             let blob = ImageBlob::png(craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &Default::default()).unwrap());
             d.images.insert(key.clone(), blob);
             // Repeated placements reuse these resources; later effects add more image keys.
-            for _ in 0..3 {
+            for repeat in 0..3 {
+                let scanned = alpha.scanned;
                 alpha.extend(&d, &mut o, |b| {
                     *calls.entry(b.content_key()).or_insert(0) += 1;
                     see_through(b)
                 });
+                if repeat > 0 {
+                    assert_eq!(alpha.scanned, scanned, "unchanged resources need no key lookups");
+                }
             }
             assert_eq!(o.no_transparency.as_ref().unwrap().contains(&key), a < 255);
         }
@@ -922,7 +946,9 @@ mod tests {
         assert!(!o.no_transparency.as_ref().unwrap().contains("broken"));
         // Ordinary flattening has no pixel-alpha requirement.
         let mut ordinary = FlattenOptions::default();
-        ImageAlpha::default().extend(&d, &mut ordinary, |_| panic!("ordinary flattening must not classify pixels"));
+        let mut ordinary_alpha = ImageAlpha::default();
+        ordinary_alpha.extend(&d, &mut ordinary, |_| panic!("ordinary flattening must not classify pixels"));
+        assert_eq!(ordinary_alpha.scanned, 0, "ordinary flattening must not scan keys either");
     }
 
     /// What [`overlapping`] gives, comparing every pair.
