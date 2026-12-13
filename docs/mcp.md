@@ -2792,7 +2792,8 @@ message, as in `` `steps` must be a number, not "8" ``, and change nothing: `ste
 `object.mesh.create` leaves a path or compound path with more than one drawable subpath as it is
 ([help page](https://web.archive.org/web/20220302121432/https://helpx.adobe.com/illustrator/using/meshes.html), Create
 mesh objects). A compound path with a single drawable outline can still convert. A closed subpath with one anchor counts
-when a round or projecting stroke cap draws a dot there. On success, `ids` lists the converted objects. `skipped` lists
+when a round or projecting stroke cap draws a dot there. If the path's last nonempty subpath is closed, an inside-aligned
+dot counts only when its anchor lies in the path's fill area. On success, `ids` lists the converted objects. `skipped` lists
 objects left as they are because they have multiple drawable subpaths or are distorted images. Each entry has an `id`
 and a `reason`. For paths and compound paths, `reason` contains
 `` a path of several subpaths can't become a gradient mesh: release it first `` or

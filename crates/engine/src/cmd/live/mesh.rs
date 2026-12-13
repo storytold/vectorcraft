@@ -1,5 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use craft_geom::hit::fill_contains;
+use vectorcraft_doc::{LineCap, StrokeAlign};
+use vectorcraft_render::effects::stroke::is_closed;
+
 use super::common::{fix_ids, ids_json, is_mesh, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
@@ -54,14 +58,32 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             } else {
                 let Some(path) = outline_of(&n) else { continue };
+                let rule = match &n.kind {
+                    NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+                    _ => continue,
+                };
                 // A gradient mesh has one outline and no holes, so an object of more than one drawn
-                // subpath stays as it is instead of losing all but its largest subpath. A closed
-                // subpath of one anchor is drawn as the dot of a round or projecting cap.
-                let draws_dots = n
-                    .appearance
-                    .painted_strokes()
-                    .any(|s| s.width > 0.0 && s.opacity > 0.0 && matches!(s.cap, vectorcraft_doc::LineCap::Round | vectorcraft_doc::LineCap::Square));
-                let drawable_subpaths = path.subpaths.iter().filter(|sp| sp.anchors.len() >= 2 || (sp.anchors.len() == 1 && sp.closed && draws_dots));
+                // subpath stays as it is. A round or projecting cap can draw a closed one-anchor
+                // subpath as a dot. With inside alignment on a closed path, the anchor must lie
+                // in the fill area.
+                let mut bp = None;
+                let drawable_subpaths = path.subpaths.iter().filter(|sp| match (sp.anchors.len(), sp.anchors.first()) {
+                    (0, _) => false,
+                    (1, Some(anchor)) => {
+                        sp.closed
+                            && n.appearance
+                                .painted_strokes()
+                                .filter(|st| st.width > 0.0 && st.opacity > 0.0 && matches!(st.cap, LineCap::Round | LineCap::Square))
+                                .any(|st| {
+                                    if st.align != StrokeAlign::Inside {
+                                        return true;
+                                    }
+                                    let bp = bp.get_or_insert_with(|| path.to_bezpath());
+                                    !is_closed(bp) || fill_contains(bp, rule, anchor.p)
+                                })
+                    }
+                    _ => true,
+                });
                 if drawable_subpaths.take(2).count() > 1 {
                     let e = bad(
                         C,

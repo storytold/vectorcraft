@@ -1216,16 +1216,22 @@ fn create_gradient_mesh_refuses_a_compound_path_of_several_subpaths() {
     assert_eq!(r["warning"].as_str(), Some(skipped[&ring.0].as_str()), "{r}");
 }
 
-/// A closed one-anchor subpath that a round or projecting stroke cap draws as a dot counts as a
-/// second outline, so Create Gradient Mesh and a Mesh tool click leave the path as it is; a
-/// one-anchor subpath that draws nothing, and an empty one, do not stop the path converting.
+/// Create Gradient Mesh and a Mesh tool click refuse a second outline when a round or projecting
+/// stroke cap draws a dot at a closed one-anchor subpath. An inside-aligned dot outside the fill
+/// area, an undrawn one-anchor subpath, and an empty subpath allow conversion.
 #[test]
 fn create_gradient_mesh_keeps_a_path_with_a_stroked_dot() {
-    use vectorcraft_doc::LineCap;
+    use vectorcraft_doc::{LineCap, StrokeAlign};
 
-    for (closed, cap, draws_dot) in
-        [(true, LineCap::Round, true), (true, LineCap::Square, true), (true, LineCap::Butt, false), (false, LineCap::Round, false)]
-    {
+    for (closed, cap, align, x, draws_dot) in [
+        (true, LineCap::Round, StrokeAlign::Center, 140.0, true),
+        (true, LineCap::Square, StrokeAlign::Center, 140.0, true),
+        (true, LineCap::Butt, StrokeAlign::Center, 140.0, false),
+        (false, LineCap::Round, StrokeAlign::Center, 140.0, false),
+        (true, LineCap::Round, StrokeAlign::Outside, 140.0, true),
+        (true, LineCap::Round, StrokeAlign::Inside, 140.0, false),
+        (true, LineCap::Round, StrokeAlign::Inside, 40.0, true),
+    ] {
         let mut s = session();
         let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
         s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
@@ -1233,9 +1239,10 @@ fn create_gradient_mesh_keeps_a_path_with_a_stroked_dot() {
             let n = d.node_mut(id).unwrap();
             let stroke = n.appearance.stroke_mut().unwrap();
             stroke.cap = cap;
+            stroke.align = align;
             stroke.width = 4.0;
             let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
-            path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(140.0, 40.0)], closed));
+            path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(x, 40.0)], closed));
             path.subpaths.push(craft_geom::SubPath::new(Vec::new(), true));
             Ok(())
         })
