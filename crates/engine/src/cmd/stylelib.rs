@@ -11,7 +11,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
-use vectorcraft_doc::{Document, GraphicStyle, PatternDef, StyleLibrary};
+use vectorcraft_doc::{Document, GraphicStyle, NodeKind, PatternDef, StyleLibrary};
 
 use super::menucmds::squash;
 use super::swatchlib::{
@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Graphic Style Library…",
             ["Window", "Graphic Styles"],
             None,
-            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns they paint with) → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
+            "{path?, names?: [style names] (default: all), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's graphic styles as a .vcstyles library (JSON: the styles, unlinked from swatches, and the patterns they paint with); refuses to save a style whose pattern tile contains an image or placed document → {path, count, library?: id when saved to the user folder}; without path or user → {data: the file's text, count}",
             has_doc,
             save
         ),
@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcstyles library, or the graphic styles of any document VectorCraft opens (see document.formats), for the library panel (Window → Graphic Style Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library; a .ai or EPS style painting with one of the file's gradients by name takes it at the style's angle, fitted to each object it is applied to, VectorCraft's own placement) → {library: id, name, count}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcstyles library, or the graphic styles of any document VectorCraft opens (see document.formats), for the library panel (Window → Graphic Style Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library; a .ai or EPS style painting with one of the file's gradients by name takes it at the style's angle, fitted to each object it is applied to, VectorCraft's own placement; a .ai or EPS whose style list names styles none of which can be read is refused with its import notes) → {library: id, name, count}",
             always,
             load
         ),
@@ -227,9 +227,37 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
     let names = names_param(p, C)?;
     let lib = StyleLibrary::from_document(&st.doc, &names, name).map_err(|e| bad(C, e))?;
+    // The library has the tile art, but its file bytes live elsewhere in the document.
+    if let Some(tile) = lib.patterns.iter().find(|tile| pattern_tile_uses_files(tile))
+        && let Some(style) = lib.styles.iter().find(|style| style.patterns().any(|pattern| pattern == tile.name))
+    {
+        return Err(bad(
+            C,
+            format!(
+                "Graphic style `{}` uses pattern tile `{}`, which contains an image or placed document. Save the drawing to keep the tile's artwork.",
+                style.name, tile.name
+            ),
+        ));
+    }
     let mut out = json!({ "count": lib.len() });
     s.style_libraries.write(p, &lib.name, STYLES_EXT, FileData::Text(style_libs::write(&lib)), &mut out, C)?;
     Ok(out)
+}
+
+fn pattern_tile_uses_files(tile: &PatternDef) -> bool {
+    tile.art.iter().any(|root| {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |node| {
+            found |= matches!(node.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_));
+        });
+        found
+    })
+}
+
+/// Do `warnings` hold the file's own note that its listed graphic styles couldn't be read? A placed
+/// EPS file's note, which comes in prefixed, doesn't count.
+fn styles_unread(warnings: &[String]) -> bool {
+    warnings.iter().any(|w| w == vectorcraft_eps::STYLES_UNREAD)
 }
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
@@ -243,9 +271,25 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
                 if loaded.preview_only {
                     return Err(bad(C, "only this Affinity file's embedded preview could be read; use File › Open to see it with its warning"));
                 }
+                // Its listed styles couldn't be read: the document's are the default ones.
+                if styles_unread(&loaded.warnings) {
+                    return Err(bad(C, format!("no graphic styles could be read from `{file}`: {}", loaded.warnings.join("; "))));
+                }
                 StyleLibrary::from_document(&loaded.doc, &[], stem(file).to_string()).map_err(|e| bad(C, e))
             }
         }
     })?;
     Ok(json!({"library": shown_library_id(s, &info.id), "name": info.name, "count": lib.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::styles_unread;
+    use vectorcraft_eps::STYLES_UNREAD;
+
+    #[test]
+    fn only_the_files_own_unread_style_note_refuses_its_library() {
+        assert!(!styles_unread(&[format!("a placed EPS file: {STYLES_UNREAD}")]));
+        assert!(styles_unread(&[STYLES_UNREAD.to_string()]));
+    }
 }

@@ -1,0 +1,56 @@
+//! Headless frames of every panel the Window menu opens: each control a screen reader reaches has a name, and each
+//! control that takes a value reports it.
+
+use serde_json::json;
+
+use super::tests_appearance::{app_with_rect, run};
+use crate::VectorcraftApp;
+use crate::tests::panel_harness::Panel;
+
+/// A document with one selected rectangle, in a canvas view the Navigator panel shows.
+fn rectangle() -> VectorcraftApp {
+    let mut app = app_with_rect();
+    if let Some(view) = app.view_mut() {
+        view.rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(460.0, 260.0));
+    }
+    app
+}
+
+/// A document with selected point type, which the type panels edit.
+fn type_selected() -> VectorcraftApp {
+    let mut app = rectangle();
+    let id = run(&mut app, "text.create", json!({"x": 20, "y": 150, "text": "Ab", "size": 20}))["id"].clone();
+    run(&mut app, "select.set", json!({ "ids": [id] }));
+    app
+}
+
+/// The rectangle made into a pattern tile, in pattern editing mode, which the Pattern Options panel edits.
+fn pattern_editing() -> VectorcraftApp {
+    let mut app = rectangle();
+    app.run("object.pattern.make", json!({"name": "Dots", "width": 20, "height": 20})).unwrap_or_else(|e| panic!("object.pattern.make: {e}"));
+    app
+}
+
+/// A scene's name and the app it builds.
+type Scene = (&'static str, fn() -> VectorcraftApp);
+
+/// What each panel is shown over.
+const SCENES: [Scene; 3] = [("rectangle", rectangle), ("type", type_selected), ("pattern editing", pattern_editing)];
+
+#[test]
+fn every_panel_names_its_controls_and_reports_their_values() {
+    let mut found = Vec::new();
+    let mut without_controls: Vec<&str> = crate::state::all_panels().map(|(id, _)| id).collect();
+    for (scene, app) in SCENES {
+        for (id, _) in crate::state::all_panels() {
+            let mut panel = Panel::showing(app(), move |app, ui| crate::dock::panel_body(app, ui, id));
+            panel.frame();
+            found.extend(panel.unannounced().into_iter().map(|problem| format!("{id} ({scene}): {problem}")));
+            if panel.controls() > 0 {
+                without_controls.retain(|other| *other != id);
+            }
+        }
+    }
+    assert!(found.is_empty(), "controls a screen reader cannot announce in full:\n{}", found.join("\n"));
+    assert!(without_controls.is_empty(), "panels that showed no control in any scene, so none of theirs was checked: {without_controls:?}");
+}
