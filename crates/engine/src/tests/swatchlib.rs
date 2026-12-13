@@ -289,6 +289,39 @@ fn libraries_saved_in_the_user_folder_are_user_defined() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Refreshing User Defined keeps the parsed library while its bytes match and picks up replacements and removals.
+#[test]
+fn refreshing_user_libraries_reuses_only_the_same_contents() {
+    use std::sync::Arc;
+
+    let dir = temp_dir("user-library-refresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Colors.gpl");
+    let original = "GIMP Palette\nName: Warm\n255 0 0 Red\n";
+    let replacement = "GIMP Palette\nName: Cool\n0 0 255 Sky\n";
+    assert_eq!(original.len(), replacement.len());
+    std::fs::write(&path, original).unwrap();
+
+    let mut s = session();
+    s.swatch_libraries.set_user_dir(Some(dir.to_string_lossy().into_owned()));
+    let id = "user/Colors.gpl";
+    let (_, first) = s.swatch_libraries.get(id).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(Arc::ptr_eq(&first, &s.swatch_libraries.get(id).unwrap().1), "the unchanged palette is still parsed once");
+
+    std::fs::write(&path, replacement).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    let (info, replaced) = s.swatch_libraries.get(id).unwrap();
+    assert_eq!(info.name, "Cool");
+    assert!(replaced.swatch("Sky").is_some());
+    assert!(!Arc::ptr_eq(&first, &replaced));
+
+    std::fs::remove_file(&path).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_none(), "a removed file is no longer listed");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A library kind whose reader panics on a file that holds `trap`, as a parser bug would.
 #[derive(Default)]
 struct Trap(String);
