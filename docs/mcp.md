@@ -1593,7 +1593,10 @@ proxy's object drawn through an opacity mask that is not disabled, its own or th
 around it, since the mask sets how much of the color shows at each point; and with `"below"`, a color drawn with a
 blend mode other than Normal (its row's, the object's, or a group's or layer's) while the art read behind it (a 1 pt
 square at the center, as each level reads it) is not one color, since the mode mixes the color with each part of
-that art in its own way. `against` in the
+that art in its own way; and with `"below"`, art drawn after the topmost selected object (for a picked object of a
+dynamic symbol instance, also the objects drawn after it in the instance's art) that draws on that square. A clipping
+path's stroke draws after the clipped artwork, so that artwork can be the background when measuring the stroke;
+when measuring the clipping path's fill, the clipped artwork draws over it. `against` in the
 answer is the background as a working RGB `#rrggbb`, the form `against` takes; the sampled background is rounded to 8
 bits, so giving it back answers the same ratio, except when `opacity` is omitted and a group or layer around the
 object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
@@ -6505,15 +6508,16 @@ artboard guide: it runs across that artboard only, moves with it (`artboard.move
 deleted with it (`artboard.delete`); without, or with null, a canvas guide runs across the whole canvas. An `artboard`
 that is not a whole number of 0 or more fails with "`artboard` must be a whole number", and an index past the last
 artboard with `no such artboard`; neither adds a guide. `guide.list` →
-`[{index, id, vertical, pos, selected, artboard?, layer?, hidden, locked, shown, editable}…]` (`artboard` only for
-artboard guides; `id` is the guide's node and `layer` the layer it is on; `hidden` and `locked` are its own state,
+`[{index, id, vertical, pos, angle?, selected, artboard?, layer?, hidden, locked, shown, editable}…]` (`artboard` only for
+artboard guides; `angle` only for an angled guide, in degrees counter-clockwise from horizontal, whose `pos` is its
+line's distance from the page origin measured square to the line; `id` is the guide's node and `layer` the layer it is on; `hidden` and `locked` are its own state,
 `shown` and `editable` also take its layer into account). `layer.setProps {ids: [id…], visible?, locked?}` hides or
 locks guides on their own, as the eye and lock on a guide's row in the Layers panel do; a hidden guide is not drawn
 and does not snap, and a locked one is drawn and snaps but can't be selected, moved or deleted.
 `guide.select {indexes: [index…], toggle?}` selects guides on their own (the art is deselected; `toggle` adds or
 removes them) → `{selected}`. `guide.move {index, pos}` puts one guide somewhere, `guide.move {dx?, dy?, copy?}`
-moves the selected ones (vertical guides by `dx`, horizontal ones by `dy`; `copy` leaves them and selects the
-moved copies), and `guide.remove {index?, indexes?}` deletes one guide, the guides `indexes` (not with `index`; an
+moves the selected ones (vertical guides by `dx`, horizontal ones by `dy`, angled ones by the part of the move
+square to their line; `copy` leaves them and selects the moved copies), and `guide.remove {index?, indexes?}` deletes one guide, the guides `indexes` (not with `index`; an
 index given twice counts once; a hidden or locked guide among them is an error and nothing is deleted) or the
 selected ones → `{count}`; each is one undo step. An `indexes` list of `guide.select`, `guide.remove` or
 `guide.setLayer` holds at most 10,000 entries; a longer one is an error. With guides selected, `edit.clear` (Delete) deletes them and `object.nudge` (the
@@ -6548,20 +6552,31 @@ Copy) and `object.transformAgain`, also when no object is selected, in one undo 
 guide transforms as the line `view.guides.release` makes of it, and the default origin is the center of the selected
 objects' box and those lines together. A guide that ends up vertical or horizontal stays a ruler guide at its new
 place: a turn of 180° keeps it, and a turn of 90° makes a horizontal guide vertical. A guide at any other angle
-becomes a guide path along its line, on the guide's layer, and is selected as one; the reply's `ids` list it after
-the transformed objects. Locked or hidden guides do not
+stays a ruler guide at that angle (`angle` in `guide.list`) and still runs edge to edge: a canvas guide across the
+whole canvas, an artboard guide across its artboard. An angled guide is drawn, picked, dragged (square to its line),
+marquee-selected and saved as the other guides are, and with Snap to Point it pulls a point onto its line.
+Align, Distribute, and slices use only vertical and horizontal guides. With only guides selected, the Transform and
+Properties panels' X and Y fields move only guides aligned with the edited axis. `object.align` refuses an angled guide
+when aligning to the key. `object.distribute` and `object.distributeSpacing` refuse an angled guide when distributing
+from the key with `spacing`. An angled artboard guide that a move
+takes off its artboard is not drawn and cannot be picked until it crosses the artboard again. With Snap to Point
+and Smart Guides off, a dragged selection's grabbed point lands on an angled guide near it. Locked or hidden guides do not
 transform, nor do guides when `ids` is given or `objects` is false. `object.rotate` with `absolute` and only ruler
 guides selected is an error, as guides have no bounding box angle.
 
-A guide path made this way gets its bounding box turned by the transform as any object's box is, starting from 0°
-for the guide as it stood. After a rotation the box lies along the line at the angle turned, so the Rotate field
-shows that angle and `object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the
-box angle, unchanged. `guideBox: false` on the transform leaves the path's box square to the page instead, and
-Transform Again repeats the value. `object.rotate`, `object.scale`, `object.reflect`, `object.shear`,
-`object.transform`, `object.setBounds`, and `object.transformAgain` when it repeats a transform kept as a matrix, note the
-`guideBox` value used in their journal entries, whatever is selected. A saved step without `guideBox`, recorded
-before guide paths' boxes turned, leaves the box square to the page, so a later absolute rotation in the same
-recording turns as it did when recorded.
+`guideLines: false` on the transform makes a guide turned to any other angle a guide path along its line instead,
+on the guide's layer, selected as one (an angled artboard guide off its artboard, which has no line to make a path
+of, stays a ruler guide); the reply's `ids` list it after the transformed objects. Such a guide path
+gets its bounding box turned by the transform as any object's box is, starting from 0° for the guide as it stood.
+After a rotation the box lies along the line at the angle turned, so the Rotate field shows that angle and
+`object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the box angle,
+unchanged. `guideBox: false` on the transform leaves the path's box square to the page instead. Transform Again
+repeats both values. `object.rotate`, `object.scale`, `object.reflect`, `object.shear`, `object.transform`,
+`object.setBounds`, and `object.transformAgain` when it repeats a transform kept as a matrix, note the `guideBox`
+and `guideLines` values used in their journal entries, whatever is selected. A saved step without `guideLines`,
+recorded before ruler guides could be angled, makes guide paths as it did when recorded, and one without
+`guideBox`, recorded before guide paths' boxes turned, leaves the box square to the page, so a later absolute
+rotation in the same recording turns as it did when recorded.
 
 With only ruler guides selected, the Transform panel and the Properties panel's Transform section show a Rotate
 field at 0°. A committed angle turns the selected guides by that angle about the center of their lines, as
@@ -14412,8 +14427,20 @@ documents every field:
   unplaced, because placing its art would take the printed art past 16,000,000 objects or draw it deeper than 128
   levels, is judged by its symbol's own art instead. Only the printed copy is marked: the document and its own overprint settings do not change. Composite
   output ignores the option, and the Print dialog's Overprint Black checkbox is disabled unless Mode is Separations.
-- `graphics: {autoFlatness, flatness, fonts}` and `color: {intent, preserveNumbers}` (the intent colours separate
-  with; without preserveNumbers CMYK colours are separated again).
+- `graphics: {autoFlatness, flatness, fonts, postscript: "3"|"2", dataFormat: ascii|binary}` (the last two are the
+  language level and image data of a PostScript file) and `color: {intent, preserveNumbers}` (the intent colors
+  separate with; without preserveNumbers CMYK colors are separated again).
+- `ppd: {path, pageSize}` prints with a PostScript Printer Description (`.ppd`, at most 4 MB): the page size
+  `pageSize` names (a `*PageSize` keyword; empty: the PPD's `*DefaultPageSize`) is the paper instead of `media`, and
+  that size's `*ImageableArea` gives the edges the device can't print on each side instead of `margin`; `margin`
+  applies to a size without one. A PPD whose `*LanguageLevel` is below 3 prints PostScript at level 2, and
+  `file.print` refuses an explicit `level: 3` with it. `print.ppd {path}` → `{nickname, languageLevel,
+  resolution, defaultPageSize, pageSizes: [{name, label, width, height, edges}]}` lists what a PPD offers, and
+  `print.preview` answers `ppd` with the size it used and each sheet's `imageable` area on the page. The PPD syntax is
+  described at https://www.cups.org/doc/spec-ppd.html. The web build reads no files by path, so its Print dialog has
+  no PPD row and clears saved desktop PPD paths while keeping the other print settings. With a PPD, the Print
+  dialog asks a print queue for the driver's paper of the PPD page size, either way
+  up and to within half a point, and asks for no paper when the driver lists none.
 
 Halftone screens and a fixed flatness are not written to the PDF (the output device's apply): the warnings say so,
 as they do for art larger than the imageable area. Type in a font family that isn't available prints in the fallback
@@ -14435,10 +14462,15 @@ fit. Each kind keeps the order it is given in.
 ```
 
 Print to a PostScript file: `file.print {format: "postscript"}` (the default for a `.ps` path) writes the same job as
-PostScript, `level: 3` (default) or `2`, answering `format: "postscript"` (`"pdf"` otherwise; in the app the job is
-saved, not sent to a printer). The file follows the
-DSC: `%%Pages` is the page count (copies included), each `%%Page` sets its paper size, separations name their ink
-(`%%PlateColor`) and set its halftone screen (`frequency`, `angle`, a round dot), a fixed flatness is written
+PostScript, `level: 3` or `2` (default: the settings' `graphics.postscript`, or `2` with a PPD below level 3),
+answering `format: "postscript"` (`"pdf"` otherwise; in the app, PostScript File in the Printer list saves the job).
+`dataFormat: ascii|binary` (default: the settings' `graphics.dataFormat`, `ascii`) sends image data as ASCII85 text
+or as binary blocks.
+Binary output uses a `SubFileDecode` filter of the exact length inside `%%BeginData: <n> Binary Bytes` …
+`%%EndData` and reports when reused Level 2 images stay in ASCII85. The header says `%%DocumentData: Binary`
+when the file contains binary blocks. The file follows the DSC: `%%Pages` is the page count (copies included),
+each `%%Page` sets its paper size, separations name their ink (`%%PlateColor`) and set its halftone screen
+(`frequency`, `angle`, a round dot), a fixed flatness is written
 (`setflat`), negatives invert the transfer, and the marks print in Registration. PostScript has no transparency: it
 is flattened first with `flattenerPreset` (`medium` by default; `high`, `low` or a saved one), with a warning.
 
@@ -14458,6 +14490,8 @@ others as outlines, and `none` or `complete` adds a note saying so.
 
 ```json
 {"name":"run_command","arguments":{"command":"file.print","params":{"path":"/tmp/job.ps","level":2,"settings":{"output":{"mode":"separations"}}}}}
+{"name":"run_command","arguments":{"command":"print.ppd","params":{"path":"/tmp/imagesetter.ppd"}}}
+{"name":"run_command","arguments":{"command":"file.print","params":{"path":"/tmp/job.ps","settings":{"ppd":{"path":"/tmp/imagesetter.ppd","pageSize":"A4"},"graphics":{"dataFormat":"binary"}}}}}
 ```
 
 ## Data Recovery
@@ -16259,7 +16293,8 @@ matches in other fonts than that of the line before it, is also compared with th
 line's font closest to it in proportion when it does not join the line, and joins the line when one of them fits. A
 shape with an exact match, a shape split into several glyphs, a shape that matches no glyph at all and a shape after an
 unmatched shape are not compared again. It looks glyphs up for at most 1,024 distinct shapes and runs per command: every selected shape first, in
-selection order, then the runs of groups of the compound paths. Glyphs close only to the shapes and runs past that
+selection order, then the runs of groups of the compound paths. With letters of a selected image, the outlines and the
+letters each keep up to 512 of them when both have more, and either takes the room the other leaves. Glyphs close only to the shapes and runs past that
 limit are not looked up. At most 262,144 glyphs are drawn to check whether they could near match, and at most 32,768
 are indexed for it, each face taking an equal share of both; of a face's glyphs, those closest to the selected shapes
 in proportion are indexed. These limits apply to each set of up to 96 fonts compared and to each installed font read
@@ -16268,6 +16303,67 @@ found, and the limits start again for that match.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.retype","params":{"tolerance":0.02}}}
+```
+
+`type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
+applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
+255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves. The ink parts are
+then grouped into letters:
+
+- A part at most 0.4 times as tall as another part, overlapping it across by half the narrower width and at most 0.35
+  of the taller part's height above or below it, joins the nearest such part: the dot of an i or a j, an accent, the
+  dots of an umlaut.
+- A part whose bottom is within half its height of the bottom of a part beside it that is more than twice as tall (a
+  period, a comma, the dot of a ! or a ?) joins only a part above it, never a letter of the row below.
+- A small mark beside a letter more than twice its height joins a part of about its size under it when the two span
+  at most 1.2 of that letter's height (the dots of a colon, the dot and comma of a semicolon, the bars of an equals
+  sign), or a mark of about its size just right of it and level with it, above the middle of that letter (the strokes
+  of a double quotation mark). For quotation strokes entirely above lowercase letters, a letter below
+  can supply the context when it is taller, its top is below the stroke centers, the gap is at most half
+  its height, and it is within its height across from them. The stroke size, alignment and gap checks still apply.
+- A letter less than 0.3 of the median height both ways is a speck of ink and is dropped, unless a larger letter, or
+  two other letters as small (a row of small print), lie within two median heights of it. The median is taken over the
+  letters at least 0.3 as tall as the tallest.
+
+Letters are read in rows from the top, each row from the left. A letter joins the current row when it shares at least
+half the height of the lower of it and the row, so an apostrophe or a quotation mark stays in its row. A row of
+marks just above the next row (at most half as many as its letters, each shorter than it, centered above its top and within
+its width widened by its height on each side, and at most half its height above it) joins that row, so an apostrophe raised over lowercase letters reads in its place. Each letter is
+matched whole with `tolerance` (default 0.03 for an image's letters, while outlines selected with the image keep the
+exact default), the same up to uniform scale, rotation and move, as outlines are. It takes the glyphs near matching
+finds within the tolerance (within the limits above), even when one glyph fits exactly, and the glyphs around it decide
+which it is. A glyph must also paint the area the letter's ink paints under the even-odd rule, checked at twice the
+letter's leftover distance from the glyph (at most the tolerance), so a glyph that would fill a white counter is not
+taken. Letters that the fonts compared first do not match are compared with the other loaded fonts, 96 at a time. The
+installed fonts that are not loaded yet are searched for outlined shapes only; an image's letters are also compared
+with the fonts such a search loads. Families named in `fonts` can be loaded on demand and used for image letters.
+
+The image stays. The matched letters become point type just above it, one object per matched run of a row, filled
+with the mean color of the retained letters' solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
+is not grayscale, which draws without it), with the image's opacity and blend mode. The image leaves the selection
+when any of its text became type. Letters that touch trace as one shape and stay in the image, as does light lettering
+on a dark background. An unmatched letter ends the current run, so one row can produce several objects.
+`imageLettersUnmatched` counts only letters that entered matching and did not become type; letters omitted by either
+processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
+An image that is not editable (including through hidden or locked groups and layers), a distorted image, an image
+with its own opacity mask or effects, and an image in a clipped or masked group or layer or a group or layer with
+effects are not read: `imagesNotRead` lists them, and when nothing else is selected the command stops with an error
+that says so. At most 4,096 ink parts of one image are grouped;
+past that, whole rows from the bottom are left out and `truncated` is set. The row cutoff follows nearby stacked parts, punctuation pairs and the lower letters that supply raised-mark
+context. Parts sharing a taller letter's reading row do not use raised-mark context from the row below. Baseline punctuation does not extend a row downward. It can leave out extra rows to keep related parts together.
+A spatial index bounds each context lookup. When a lookup reaches its fixed work limit, a conservative reach
+from the remaining candidate regions may leave out extra rows while keeping punctuation pairs whole.
+Passing the ink-part limit truncates the image rather than failing. The cutoff search honors Cancel.
+If no text becomes type, the error reports when a processing limit omitted shapes or image parts.
+Image letters also share the command's 2,048-piece limit with selected outlines;
+that limit can stop within a row, even below 4,096 ink parts. An image skipped at threshold zero does not set
+`truncated`, because it cannot contribute ink. Readable images past that limit are skipped, but missing
+or unreadable image data still stops the command without changes. In the desktop app, image tracing runs in the
+background with Cancel, including with `installed: false`. Results apply only while the document and selection still
+match. Setting an image's text as new type, the trace settings, the grouping rules and the default tolerance are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"type.retype","params":{"threshold":140}}}
 ```
 
 `type.createOutlines` (Type › Create Outlines) and `effect.expandAppearance` (when it outlines type, as Expand
@@ -17606,8 +17702,9 @@ cancel) stops the search between files and leaves the document as it was; the fo
 loaded. In the app, Type › Retype and Find Matching Fonts (the Retype panel's button, or `retype.find` run from a
 menu or the command palette) search on a thread of their own: the
 status bar shows "Finding matching fonts…", and a progress window with Cancel (also Esc) opens when the search takes
-longer than 0.4 seconds. Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, after which Retype changes nothing
-and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts the
+longer than 0.4 seconds. Selected images are traced on that thread too, including with `installed: false`.
+Cancel runs `retype.cancelSearch {}` → `{cancelled: n}`, stopping image tracing at its next stage or font search
+before its next file, after which Retype changes nothing and the list stays as it was. When the search is done, Retype runs, or the panel lists the fonts, with the fonts the
 search found, without reading the installed fonts again. If the document or its selection changed meanwhile, nothing changes and the status bar says to run it
 again. `retype.find {installed: false}` lists the loaded fonts only. The control channel and scripts run the commands
 at once.
