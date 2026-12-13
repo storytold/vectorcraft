@@ -404,7 +404,14 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                 Some(clip) if is_clip_placement(clip) && !crate::effects::needs_bake(clip) => {
                     clip_placement_bounds(symbols, clip, clip.clip_paint().stroke.is_some(), keep)
                 }
-                _ => fx::plain_cull_bounds(symbols, art).and_then(keep),
+                Some(clip) => crate::effects::clip_outline(clip).and_then(|(outline, rule)| {
+                    let mut mask = Node::path(clip.id, craft_geom::PathData::from_bezpath(&outline), Default::default());
+                    if let NodeKind::Path { rule: fill_rule, .. } = &mut mask.kind {
+                        *fill_rule = rule;
+                    }
+                    piece_bounds(&mask, keep, &mut |p| p.geometric_bounds_with(symbols))
+                }),
+                None => None,
             };
             return craft_geom::union_opt(contours, painted);
         }
@@ -453,7 +460,10 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
             let bounds = match &c.kind {
                 NodeKind::Layer { template: true, .. } => None,
                 NodeKind::Layer { .. } if !c.visible => None,
-                NodeKind::Layer { .. } if c.appearance.items.iter().any(crate::effects::paints) => {
+                NodeKind::Layer { .. }
+                    if c.appearance.items.iter().any(crate::effects::paints)
+                        || c.appearance.effects.iter().any(|e| e.visible && !crate::effects::is_geometry_only(&e.id)) =>
+                {
                     drawn_bounds_with(symbols, c, Some(c), None).and_then(&mut *keep)
                 }
                 NodeKind::Layer { clip: false, .. } => {
@@ -568,7 +578,8 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
                             drawn_bounds_with(symbols, p, held, renderer.as_deref_mut())
                         })
                     } else if retained.contains(&Arc::as_ptr(c)) {
-                        drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()).and_then(&mut *keep)
+                        let painted = crate::bounds::painted_result_held(symbols.document(), c, renderer.as_deref_mut());
+                        drawn_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut()).and_then(&mut *keep)
                     } else {
                         piece_bounds(c, keep, &mut |p| fx::effect_cull_bounds(symbols, p))
                     };
@@ -659,9 +670,9 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
                         None => return members,
                     },
                 };
-                crate::bounds::container_result_pieces(n, &items)
-                    .filter(|c| crate::bounds::result_piece_paints(c))
-                    .fold(members, |acc, c| craft_geom::union_opt(acc, fx::cull_bounds(symbols, c)))
+                crate::bounds::container_result_pieces(n, &items).filter(|c| crate::bounds::result_piece_paints(c)).fold(members, |acc, c| {
+                    craft_geom::union_opt(acc, fx::effect_cull_bounds(symbols, &crate::bounds::painted_result_art(symbols.document(), c)))
+                })
             } else {
                 members
             }
@@ -674,7 +685,10 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
                     None => return fx::plain_cull_bounds(symbols, n),
                 },
             };
-            crate::bounds::clipping_result_bounds_with(symbols, n, &items, |c| drawn_bounds_with(symbols, c, Some(c), renderer.as_deref_mut()))
+            crate::bounds::clipping_result_bounds_with(symbols, n, &items, |c| {
+                let painted = crate::bounds::painted_result_held(symbols.document(), c, renderer.as_deref_mut());
+                drawn_bounds_with(symbols, &painted, Some(&painted), renderer.as_deref_mut())
+            })
         }
         _ => match (without_undrawn(n), held, renderer) {
             // A new object, measured once a pass by the one it was made from.

@@ -100,6 +100,7 @@ impl Renderer {
             measuring: false,
             pass_bounds: PtrMap::default(),
             pass_pieces: PtrMap::default(),
+            pass_result_art: PtrMap::default(),
             three_d_bounds: PtrMap::default(),
             three_d_kept: 0,
             #[cfg(test)]

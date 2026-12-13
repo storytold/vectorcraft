@@ -235,6 +235,9 @@ pub struct Renderer {
     /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
     /// layer held in its document: kept for a pass over artboards, let go when a frame ends.
     pub(crate) pass_pieces: PtrMap<usize, (Arc<Node>, Arc<[Rect]>)>,
+    /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
+    /// pass, with the same external-input invalidation as `pass_pieces`.
+    pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
     /// The 3D effects' art among the art `fx_art` made, by its address, with the art (weakly: what
     /// keeps the art is `fx_arts` and `measured`) and its bounds once measured. An entry is added
     /// for every 3D art made, measured or not. Entries whose art is gone are swept when a frame

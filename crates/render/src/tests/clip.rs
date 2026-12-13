@@ -296,14 +296,38 @@ fn rasterize_and_export_bounds_take_in_a_pathfinder_result_past_a_symbols_clip()
     let effects = effect_bounds(&symbols, top);
     assert!(reaches(effects), "effect bounds reach the symbol art's right edge: {effects:?}");
 
-    let mut renderer = Renderer::new();
-    let first = renderer.art_bounds_on(&d, Rect::new(60.0, 0.0, 90.0, 100.0));
-    assert!(reaches(first), "artboard bounds reach the symbol art's right edge: {first:?}");
-    let evaluated = renderer.live.evaluated;
-    assert!(evaluated > 0, "the first artboard evaluates the Pathfinder group");
-    let second = renderer.art_bounds_on(&d, Rect::new(70.0, 0.0, 100.0, 100.0));
-    assert!(reaches(second), "another artboard measures the same result: {second:?}");
-    assert_eq!(renderer.live.evaluated, evaluated, "another artboard reuses the Pathfinder result");
+    for invalidate in [false, true] {
+        let mut renderer = Renderer::new();
+        let revisions = || (vectorcraft_doc::placed_document::reads_revision(), vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+        let before = revisions();
+        let first = renderer.art_bounds_on(&d, Rect::new(60.0, 0.0, 90.0, 100.0));
+        assert!(reaches(first), "artboard bounds reach the symbol art's right edge: {first:?}");
+        let evaluated = renderer.live.evaluated;
+        assert!(evaluated > 0, "the first artboard evaluates the Pathfinder group");
+        if invalidate {
+            let file = vectorcraft_doc::PlacedDocument {
+                link: Default::default(),
+                key: "bounds-reuse-revision".into(),
+                bounding: false,
+                page_box: Default::default(),
+                width: 1.0,
+                height: 1.0,
+                xf: Affine::IDENTITY,
+                placement: Default::default(),
+            };
+            let doc = Document::new(1.0, 1.0);
+            let art = Node::group(vectorcraft_doc::NodeId(0), vec![]);
+            vectorcraft_doc::placed_document::prime(&file, Arc::new(vec![]), (doc, art, Rect::new(0.0, 0.0, 1.0, 1.0)));
+        }
+        let second = renderer.art_bounds_on(&d, Rect::new(70.0, 0.0, 100.0, 100.0));
+        assert!(reaches(second), "another artboard measures the same result: {second:?}");
+        if before == revisions() {
+            assert_eq!(renderer.live.evaluated, evaluated, "another artboard reuses the Pathfinder result");
+        }
+        if invalidate {
+            assert!(renderer.live.evaluated > evaluated, "a changed placed-read revision reevaluates the symbol-dependent result");
+        }
+    }
 }
 
 #[test]
@@ -1181,7 +1205,7 @@ fn empty_pathfinder_containers_with_a_shadow_have_no_output_bounds() {
 
 #[test]
 fn clipping_pathfinder_fit_tests_disjoint_mask_contours() {
-    for compound in [false, true] {
+    for (compound, evaluated) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut d = Document::new(400.0, 100.0);
         let mut data = rect(Rect::new(0.0, 0.0, 50.0, 100.0));
         data.subpaths.extend(rect(Rect::new(300.0, 0.0, 350.0, 100.0)).subpaths);
@@ -1192,6 +1216,10 @@ fn clipping_pathfinder_fit_tests_disjoint_mask_contours() {
             Arc::unwrap_or_clone(mask)
         };
         let l = d.layers[0].id;
+        let mut mask = mask;
+        if evaluated {
+            mask.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true });
+        }
         d.insert(Some(l), 0, mask).unwrap();
         let layer = Arc::make_mut(&mut d.layers[0]);
         layer.set_clips(true);
@@ -1304,6 +1332,11 @@ fn external_output_bounds_handle_missing_and_cyclic_symbols() {
         let expected = crate::effect_bounds(&symbols, top);
         assert!(expected.is_some_and(|b| b.area().is_finite()), "unavailable art keeps finite fallback bounds");
         assert_eq!(Renderer::new().effect_bounds(&symbols, top), expected, "unavailable art has the same fallback in both entry points");
+        for budget in [0, 1] {
+            let bounds = crate::fx::effect_cull_bounds_with_budget(&symbols, top, budget).unwrap();
+            assert!(bounds.area().is_finite(), "unavailable source art keeps finite bounds when work runs out");
+            assert!(bounds.union(expected.unwrap()) == bounds, "fallback contains the unavailable source's original frame");
+        }
     }
 }
 
@@ -2094,42 +2127,69 @@ fn a_clipping_trap_layers_export_bounds_leave_out_hidden_art_in_a_retained_group
 
 #[test]
 fn a_clipping_trap_layers_export_bounds_leave_out_a_retained_shaper_groups_source_art() {
-    let mut d = Document::new(600.0, 100.0);
-    let clip = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
-    let source = Node::path(d.alloc_id(), rect(Rect::new(500.0, 10.0, 600.0, 90.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
-    let mut sources = Node::group(d.alloc_id(), vec![Arc::new(source)]);
-    sources.name = Some(vectorcraft_doc::shaper::SOURCES.into());
-    let face = Node::path(d.alloc_id(), rect(Rect::new(10.0, 10.0, 40.0, 90.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-    let mut shaper = Node::group(d.alloc_id(), vec![Arc::new(sources), Arc::new(face)]);
-    shaper.extras_mut().shaper = Some(Box::default());
-    let l = d.layers[0].id;
-    d.insert(Some(l), 0, clip).unwrap();
-    d.insert(Some(l), 1, shaper).unwrap();
-    let layer = Arc::make_mut(&mut d.layers[0]);
-    layer.set_clips(true);
-    layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+    for (clips, move_y) in [(true, 0.0), (false, 200.0), (true, 200.0)] {
+        for face_right in [40.0_f64, 140.0] {
+            let mut d = Document::new(600.0, 100.0);
+            let clip = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+            let source = Node::path(d.alloc_id(), rect(Rect::new(500.0, 10.0, 600.0, 90.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+            let mut sources = Node::group(d.alloc_id(), vec![Arc::new(source)]);
+            sources.name = Some(vectorcraft_doc::shaper::SOURCES.into());
+            let face = Node::path(
+                d.alloc_id(),
+                rect(Rect::new(10.0, 10.0, face_right, 90.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            );
+            let mut shaper = Node::group(d.alloc_id(), vec![Arc::new(sources), Arc::new(face)]);
+            shaper.extras_mut().shaper = Some(Box::default());
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, clip).unwrap();
+            d.insert(Some(l), 1, shaper).unwrap();
+            let layer = Arc::make_mut(&mut d.layers[0]);
+            layer.set_clips(clips);
+            layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
 
-    // The face is inside the clip; only the transparent source reaches past it.
-    let symbols = d.symbol_boxes();
-    let fits = |b: Option<Rect>| b.is_some_and(|b| b.x0 >= 0.0 && b.x0 <= 10.0 && b.x1 >= 40.0 && b.x1 <= 50.0);
-    let art = crate::encode::art_bounds(&d);
-    assert!(fits(art), "export bounds include the face and leave out the Shaper source art: {art:?}");
-    let kept = Renderer::new().effect_bounds(&symbols, &d.layers[0]);
-    assert!(fits(kept), "a renderer's effect bounds leave out the Shaper source art: {kept:?}");
-    let on = Renderer::new().art_bounds_on(&d, Rect::new(0.0, 0.0, 600.0, 100.0));
-    assert!(fits(on), "Fit to Artwork Bounds leaves out the Shaper source art: {on:?}");
-    let mut outer = Node::group(d.alloc_id(), vec![d.layers[0].clone()]);
-    outer.appearance.effects.push(vectorcraft_doc::Effect {
-        id: "stylize.dropShadow".into(),
-        params: serde_json::json!({"x": 0, "y": 0, "blur": 0}),
-        visible: true,
-    });
-    let outer = Arc::new(outer);
-    let symbols = d.symbol_boxes();
-    for bounds in
-        [crate::effect_bounds(&symbols, &outer), Renderer::new().effect_bounds(&symbols, &outer), crate::encode::drawn_bounds(&symbols, &outer)]
-    {
-        assert!(fits(bounds), "a shadow ancestor also leaves out the transparent Shaper source art: {bounds:?}");
+            if move_y != 0.0 {
+                layer.appearance.effects.push(vectorcraft_doc::Effect {
+                    id: "distort.transform".into(),
+                    params: serde_json::json!({"moveV": move_y}),
+                    visible: true,
+                });
+            }
+
+            // An evaluated clipping Trap layer keeps its clip; other Trap results keep the whole face.
+            let painted_right = if clips && move_y != 0.0 { face_right.min(50.0) } else { face_right };
+            let symbols = d.symbol_boxes();
+            let fits = |b: Option<Rect>| b.is_some_and(|b| b.x0 >= 0.0 && b.x0 <= 10.0 && b.x1 >= painted_right && b.x1 <= painted_right.max(50.0));
+            let art = crate::encode::art_bounds(&d);
+            assert!(fits(art), "export bounds include the face and leave out the Shaper source art: {art:?}");
+            let kept = Renderer::new().effect_bounds(&symbols, &d.layers[0]);
+            assert!(fits(kept), "a renderer's effect bounds leave out the Shaper source art: {kept:?}");
+            let on = Renderer::new().art_bounds_on(&d, Rect::new(0.0, move_y, 600.0, 100.0 + move_y));
+            assert!(fits(on), "Fit to Artwork Bounds leaves out the Shaper source art: {on:?}");
+            let face_board = Rect::new(60.0, 10.0 + move_y, 130.0, 90.0 + move_y);
+            let on_face = crate::encode::art_bounds_on(&d, face_board);
+            assert_eq!(on_face, Renderer::new().art_bounds_on(&d, face_board), "both Fit entry points measure the first face");
+            assert_eq!(on_face.is_some(), painted_right > 50.0, "only a visible face past the clip gives this board art: {on_face:?}");
+            let source_board = Rect::new(510.0, 10.0 + move_y, 590.0, 90.0 + move_y);
+            assert!(crate::encode::art_bounds_on(&d, source_board).is_none(), "the source alone gives no export bounds");
+            assert!(Renderer::new().art_bounds_on(&d, source_board).is_none(), "the source alone gives no cached Fit bounds");
+            let mut outer = Node::group(d.alloc_id(), vec![d.layers[0].clone()]);
+            outer.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "stylize.dropShadow".into(),
+                params: serde_json::json!({"x": 0, "y": 0, "blur": 0}),
+                visible: true,
+            });
+            let outer = Arc::new(outer);
+            let symbols = d.symbol_boxes();
+            for bounds in [
+                crate::effect_bounds(&symbols, &outer),
+                Renderer::new().effect_bounds(&symbols, &outer),
+                crate::drawn_bounds(&d, &outer),
+                crate::encode::drawn_bounds(&symbols, &outer),
+            ] {
+                assert!(fits(bounds), "a shadow ancestor also leaves out the transparent Shaper source art: {bounds:?}");
+            }
+        }
     }
 }
 
@@ -2230,7 +2290,7 @@ fn clip_regions_are_cached_per_clipping_path() {
 
 #[test]
 fn retained_trap_containers_measure_painted_descendants() {
-    for painted in [false, true] {
+    for (painted, mixed) in [(false, false), (true, false), (false, true), (true, true)] {
         for layer in [false, true] {
             let mut d = clipping_layer_with("pathfinder.trap");
             let far = {
@@ -2239,7 +2299,9 @@ fn retained_trap_containers_measure_painted_descendants() {
                 far.appearance = Appearance::basic(if painted { Paint::solid(Color::BLACK) } else { Paint::None }, Paint::None, 0.0).into();
                 children[2].clone()
             };
-            let inner = Arc::new(Node::group(d.alloc_id(), vec![far]));
+            let near = d.layers[0].children().unwrap()[1].clone();
+            let children = if mixed { vec![near, far] } else { vec![far] };
+            let inner = Arc::new(Node::group(d.alloc_id(), children));
             let mut container = Node::group(d.alloc_id(), vec![inner]);
             if layer {
                 let mut kind = d.layers[0].kind.clone();
@@ -2255,6 +2317,7 @@ fn retained_trap_containers_measure_painted_descendants() {
                 crate::effect_bounds(&symbols, &d.layers[0]),
                 Renderer::new().effect_bounds(&symbols, &d.layers[0]),
                 crate::encode::art_bounds(&d),
+                crate::drawn_bounds(&d, &d.layers[0]),
                 Renderer::new().art_bounds_on(&d, Rect::new(450.0, 0.0, 650.0, 100.0)),
             ] {
                 assert_eq!(bounds.is_some_and(|b| b.x1 >= 600.0), painted, "only painted descendants extend output bounds: {bounds:?}");
@@ -2397,4 +2460,332 @@ fn retained_trap_mask_keeps_its_painted_effects() {
     let bounds = crate::encode::art_bounds_on(&d, board);
     assert!(bounds.is_some_and(|b| b.x1 >= 150.0), "the retained mask's painted effect gives the artboard bounds: {bounds:?}");
     assert_eq!(bounds, Renderer::new().art_bounds_on(&d, board), "both entry points keep the mask's painted effects");
+}
+
+#[test]
+fn retained_sublayer_effects_give_transformed_fit_bounds() {
+    for (shadow, visible) in [(false, true), (true, true), (true, false)] {
+        let mut d = Document::new(400.0, 400.0);
+        let path = Node::path(d.alloc_id(), rect(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut sublayer = Node::layer(d.alloc_id(), "Shadow", vectorcraft_doc::LayerColor::Preset(1));
+        sublayer.children_mut().unwrap().push(Arc::new(path));
+        sublayer.visible = visible;
+        if shadow {
+            sublayer.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "stylize.dropShadow".into(),
+                params: serde_json::json!({"x": 100, "y": 0, "blur": 0, "opacity": 100}),
+                visible: true,
+            });
+        }
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.children_mut().unwrap().push(Arc::new(sublayer));
+        layer.appearance.effects = vec![
+            vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true },
+            vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"moveV": 200}), visible: true },
+        ];
+        for (x, present) in [(30.0, visible), (145.0, shadow && visible), (300.0, false)] {
+            let board = Rect::new(x, 230.0, x + 10.0, 250.0);
+            let bounds = crate::encode::art_bounds_on(&d, board);
+            assert_eq!(bounds.is_some(), present, "retained sublayer effects contribute where they paint: {bounds:?}");
+            assert_eq!(bounds, Renderer::new().art_bounds_on(&d, board));
+        }
+    }
+}
+
+#[test]
+fn exhausted_symbol_extents_share_unmodified_sources_across_instances() {
+    let mut d = Document::new(400.0, 100.0);
+    let leaf = Node::path(d.alloc_id(), rect(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Leaf".into(), art: Arc::new(leaf) });
+    let children: Vec<_> = (0..16)
+        .map(|x| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Leaf".into(), xf: Affine::translate((f64::from(x), 0.0)) })))
+        .collect();
+    let members = children.len();
+    let source = Arc::new(Node::group(d.alloc_id(), children));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Many".into(), art: source.clone() });
+    let children: Vec<_> = (0..128)
+        .map(|x| {
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Many".into(), xf: Affine::translate((f64::from(x * 2), 0.0)) }))
+        })
+        .collect();
+    let placements = children.len();
+    let last = children.last().unwrap().geometric_bounds_with(&d.symbol_boxes()).unwrap();
+    let group = Node::group(d.alloc_id(), children);
+    let symbols = d.symbol_boxes();
+    let bounds = crate::fx::effect_cull_bounds_with_budget(&symbols, &group, 0).unwrap();
+    assert!(bounds.union(last) == bounds, "the final source placement stays in the fallback bounds");
+    assert!(
+        symbols.art_measured() < placements * members,
+        "exhaustion shares source measurements instead of expanding every placement: {}",
+        symbols.art_measured()
+    );
+}
+
+#[test]
+fn retained_result_descendants_evaluate_geometry_before_blank_pruning() {
+    for layer in [false, true] {
+        let mut d = Document::new(300.0, 150.0);
+        let near = Node::path(d.alloc_id(), rect(Rect::new(40.0, 40.0, 70.0, 90.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let far = path(&mut d, rect(Rect::new(220.0, 40.0, 250.0, 90.0)), FillRule::NonZero);
+        let mut inner =
+            if layer { Node::layer(d.alloc_id(), "Reflected", vectorcraft_doc::LayerColor::Preset(1)) } else { Node::group(d.alloc_id(), vec![]) };
+        *inner.children_mut().unwrap() = vec![Arc::new(near), far];
+        inner.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"reflectX": true}),
+            visible: true,
+        });
+        let mut outer = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+        outer.appearance.effects.extend([
+            vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true },
+            vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: serde_json::json!({"radius": 1}), visible: true },
+        ]);
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, outer).unwrap();
+        let top = &d.layers[0].children().unwrap()[0];
+        let image =
+            Renderer::new().render(&d, 300, 150, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
+        assert!(image.pixel(235, 60)[3] > 0, "the reflection uses the blank rectangle in its reference box");
+        assert_eq!(image.pixel(55, 60), CLEAR, "the painted rectangle moved away");
+        for bounds in [
+            crate::drawn_bounds(&d, top),
+            crate::effect_bounds(&d.symbol_boxes(), top),
+            Renderer::new().effect_bounds(&d.symbol_boxes(), top),
+            crate::encode::art_bounds(&d),
+        ] {
+            assert!(
+                bounds.is_some_and(|b| b.contains((235.0, 60.0)) && b.x0 > 100.0),
+                "measurement evaluates descendants before pruning their reference geometry: layer {layer}: {bounds:?}"
+            );
+        }
+        let board = Rect::new(230.0, 50.0, 240.0, 70.0);
+        assert!(crate::encode::art_bounds_on(&d, board).is_some(), "Fit includes the reflected art");
+        assert!(Renderer::new().art_bounds_on(&d, board).is_some(), "cached Fit includes the reflected art");
+    }
+}
+
+#[test]
+fn retained_result_paint_generators_keep_blank_source_geometry() {
+    for effect in ["cropMarks", "svg.filter"] {
+        for evaluated in [false, true] {
+            for (layer, operation) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut d = Document::new(300.0, 150.0);
+                let blank = path(&mut d, rect(Rect::new(100.0, 40.0, 160.0, 90.0)), FillRule::NonZero);
+                let mut inner = if layer {
+                    Node::layer(d.alloc_id(), "Generated paint", vectorcraft_doc::LayerColor::Preset(1))
+                } else {
+                    Node::group(d.alloc_id(), vec![])
+                };
+                *inner.children_mut().unwrap() = vec![blank];
+                if operation {
+                    inner.appearance.effects.push(vectorcraft_doc::Effect {
+                        id: "pathfinder.trap".into(),
+                        params: serde_json::json!({}),
+                        visible: true,
+                    });
+                }
+                inner.appearance.effects.push(vectorcraft_doc::Effect {
+                    id: effect.into(),
+                    params: if effect == "svg.filter" {
+                        serde_json::json!({"xml": "<filter id=\"Flood\" filterUnits=\"userSpaceOnUse\" x=\"100\" y=\"40\" width=\"60\" height=\"50\"><feFlood flood-color=\"red\"/></filter>"})
+                    } else {
+                        serde_json::json!({})
+                    },
+                    visible: true,
+                });
+                let mask = path(&mut d, rect(Rect::new(0.0, 0.0, 30.0, 30.0)), FillRule::NonZero);
+                let mut outer = if evaluated {
+                    Node::group(d.alloc_id(), vec![Arc::new(inner)])
+                } else {
+                    let mut n = Node::layer(d.alloc_id(), "Clipping Trap", vectorcraft_doc::LayerColor::Preset(1));
+                    *n.children_mut().unwrap() = vec![mask, Arc::new(inner)];
+                    if let NodeKind::Layer { clip, .. } = &mut n.kind {
+                        *clip = true;
+                    }
+                    n
+                };
+                outer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+                if evaluated {
+                    outer.appearance.effects.push(vectorcraft_doc::Effect {
+                        id: "stylize.dropShadow".into(),
+                        params: serde_json::json!({"x": 0, "y": 2, "blur": 0}),
+                        visible: true,
+                    });
+                }
+                let l = d.layers[0].id;
+                d.insert(Some(l), 0, outer).unwrap();
+                let top = &d.layers[0].children().unwrap()[0];
+                let image = Renderer::new().render(
+                    &d,
+                    300,
+                    150,
+                    Affine::IDENTITY,
+                    &RenderOptions { background: None, artboards: false, ..Default::default() },
+                );
+                // The flood has an explicit region: transparent input otherwise uses the whole
+                // offscreen raster as its box. Select solid paint for a one-pixel Fit artboard.
+                let alpha = if effect == "svg.filter" { 200 } else { 1 };
+                let (x, y) = (65..190)
+                    .find_map(|x| (10..120).find(|&y| image.pixel(x, y)[3] >= alpha).map(|y| (x, y)))
+                    .expect("the retained effect generates paint from blank geometry");
+                for bounds in [
+                    crate::drawn_bounds(&d, top),
+                    crate::effect_bounds(&d.symbol_boxes(), top),
+                    Renderer::new().effect_bounds(&d.symbol_boxes(), top),
+                    crate::encode::art_bounds(&d),
+                ] {
+                    assert!(
+                        bounds.is_some_and(|b| b.inflate(1.0, 1.0).contains((f64::from(x), f64::from(y)))),
+                        "measurement preserves paint-generating source geometry: {effect}, evaluated {evaluated}, layer {layer}, operation {operation}: {bounds:?}"
+                    );
+                }
+                let board = Rect::new(f64::from(x), f64::from(y), f64::from(x) + 1.0, f64::from(y) + 1.0);
+                assert!(
+                    crate::encode::art_bounds_on(&d, board).is_some(),
+                    "Fit includes generated paint: {effect}, evaluated {evaluated}, layer {layer}, operation {operation}"
+                );
+                assert!(Renderer::new().art_bounds_on(&d, board).is_some(), "cached Fit includes generated paint");
+            }
+        }
+    }
+}
+
+/// Repeated board measurements must reuse retained solids, including those inside a filtered
+/// result container. Blank reference geometry is still excluded from the output bounds.
+#[test]
+fn retained_result_measurements_reuse_solids_across_artboards() {
+    retained_result_reuse_solids(false);
+}
+
+#[test]
+fn evaluated_retained_results_reuse_solids_across_artboards() {
+    retained_result_reuse_solids(true);
+}
+
+fn retained_result_reuse_solids(evaluate: bool) {
+    let _fonts = crate::tests_fontchange::fonts_steady();
+    crate::tests_fontchange::with_fonts_unchanged(|| {
+        for container in ["leaf", "unchanged group", "filtered group"] {
+            let mut d = Document::new(400.0, 150.0);
+            let mut solid =
+                Node::path(d.alloc_id(), rect(Rect::new(60.0, 40.0, 90.0, 70.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            solid.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "threeD.extrude".into(),
+                params: serde_json::json!({"depth": 10, "position": "isometricTop"}),
+                visible: true,
+            });
+            let mut member = Arc::new(solid);
+            if container != "leaf" {
+                let mut children = vec![member];
+                if container == "filtered group" {
+                    children.push(path(&mut d, rect(Rect::new(300.0, 0.0, 350.0, 100.0)), FillRule::NonZero));
+                }
+                let mut group = Node::group(d.alloc_id(), children);
+                if evaluate {
+                    group.appearance.effects.push(vectorcraft_doc::Effect {
+                        id: "distort.transform".into(),
+                        params: serde_json::json!({"moveH": 15}),
+                        visible: true,
+                    });
+                }
+                member = Arc::new(group);
+            }
+            let mask = path(&mut d, rect(Rect::new(0.0, 0.0, 30.0, 100.0)), FillRule::NonZero);
+            let mut outer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+            *outer.children_mut().unwrap() = vec![mask, member];
+            outer.set_clips(true);
+            outer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, outer).unwrap();
+            let outer = &d.layers[0].children().unwrap()[0];
+            let symbols = d.symbol_boxes();
+            for export in [false, true] {
+                let mut r = Renderer::new();
+                let revisions =
+                    || (vectorcraft_doc::placed_document::reads_revision(), vectorcraft_text::layout_inputs(), crate::effects::plugin_revision());
+                let before = revisions();
+                let measure =
+                    |r: &mut Renderer| if export { r.art_bounds_on(&d, Rect::new(0.0, 0.0, 400.0, 150.0)) } else { r.effect_bounds(&symbols, outer) };
+                let first = measure(&mut r).unwrap();
+                let built = r.stats.three_d_built;
+                assert!(built > 0, "the retained solid is measured");
+                assert!(first.x1 > 60.0 && first.x1 < 300.0, "solid included, blank omitted: {first:?}");
+                for _ in 0..3 {
+                    assert_eq!(measure(&mut r), Some(first));
+                }
+                if revisions() == before {
+                    assert_eq!(
+                        r.stats.three_d_built, built,
+                        "reuse the solid across boards: container={container}, export={export}, evaluate={evaluate}"
+                    );
+                }
+                r.let_go_of_measured();
+                assert!(r.pass_result_art.is_empty(), "filtered trees go with the measurement pass");
+                assert_eq!(measure(&mut r), Some(first), "a released pass can be measured again");
+            }
+        }
+    });
+}
+
+/// A filtered evaluation depends on external art as well as its source address. An unavailable
+/// read may become available, and a later read may extend the artwork without editing the node.
+#[test]
+fn retained_result_filter_remeasures_changed_placed_art() {
+    for export in [false, true] {
+        let mut d = Document::new(400.0, 150.0);
+        let file = vectorcraft_doc::PlacedDocument {
+            link: Default::default(),
+            key: format!("retained-result-filter-reload-{export}"),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let placed = Arc::new(Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(file.clone()))));
+        let mut group = Node::group(d.alloc_id(), vec![placed]);
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+        let mask = path(&mut d, rect(Rect::new(0.0, 0.0, 10.0, 100.0)), FillRule::NonZero);
+        let mut outer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+        *outer.children_mut().unwrap() = vec![mask, Arc::new(group)];
+        outer.set_clips(true);
+        outer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true });
+        let layer = d.layers[0].id;
+        let id = d.insert(Some(layer), 0, outer).unwrap();
+        let mut r = Renderer::new();
+        let measure = |r: &mut Renderer, d: &Document| {
+            if export {
+                r.art_bounds_on(d, Rect::new(0.0, 0.0, 400.0, 150.0))
+            } else {
+                r.effect_bounds(&d.symbol_boxes(), &d.layers[0].children().unwrap()[0])
+            }
+        };
+        let unavailable = measure(&mut r, &d);
+        assert_eq!(unavailable, measure(&mut Renderer::new(), &d), "unavailable reads remain conservative");
+        let mut first = None;
+        for width in [80.0, 180.0] {
+            let source = Document::new(100.0, 100.0);
+            let art =
+                Node::path(NodeId(1), rect(Rect::new(20.0, 20.0, width, 60.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            vectorcraft_doc::placed_document::prime(&file, Arc::new(vec![]), (source, art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+            let bounds = measure(&mut r, &d).unwrap();
+            assert_eq!(Some(bounds), measure(&mut Renderer::new(), &d), "reload matches a fresh measurement");
+            if let Some(first) = first {
+                assert!(bounds.x1 > first, "new read extends the evaluated result: {bounds:?}");
+            }
+            first = Some(bounds.x1);
+        }
+        let before = measure(&mut r, &d).unwrap();
+        let outer = d.node_mut(id).unwrap();
+        let group = Arc::make_mut(&mut outer.children_mut().unwrap()[1]);
+        group.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: serde_json::json!({"moveH": 20}),
+            visible: true,
+        });
+        let after = measure(&mut r, &d).unwrap();
+        assert!(after.x1 > before.x1, "an edited source gets a separate evaluation");
+        assert_eq!(Some(after), measure(&mut Renderer::new(), &d));
+    }
 }

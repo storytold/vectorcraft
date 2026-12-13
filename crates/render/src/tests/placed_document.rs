@@ -2004,3 +2004,114 @@ fn placed_bitmaps_keep_the_source_effect_color_mode() {
     let blank = placed_document::render_inside(&mut Renderer::new(), &d, &empty, 64, 64, Affine::IDENTITY).unwrap();
     assert_eq!(blank.pixel(32, 32), [0; 4], "missing art stays transparent in display ink");
 }
+
+#[test]
+fn exhausted_placed_output_budget_keeps_loaded_art_past_the_frame() {
+    let _serial = serial();
+    for bytes in [b"tall".as_slice(), b"tall-clipped", b"bad"] {
+        let key = format!("budget-extent-{}", String::from_utf8_lossy(bytes));
+        let d = doc_with(&key, bytes);
+        let top = d.layers[0].children().unwrap()[0].clone();
+        let frame = top.geometric_bounds().unwrap();
+        for budget in [0, 1] {
+            let unread = crate::fx::effect_cull_bounds_with_budget(&d.symbol_boxes(), &top, budget).unwrap();
+            assert_eq!(unread, frame, "unread placements keep their frame");
+        }
+        let prepared = d.with_placed_art();
+        let symbols = prepared.symbol_boxes();
+        let precise = crate::fx::effect_cull_bounds_with_budget(&symbols, &top, 1).unwrap();
+        let exhausted = crate::fx::effect_cull_bounds_with_budget(&symbols, &top, 0).unwrap();
+        assert!(exhausted.union(precise) == exhausted, "exhaustion contains loaded paint in both dimensions: {exhausted:?}, {precise:?}");
+        assert_eq!(precise.y1 > frame.y1, bytes == b"tall", "only unclipped loaded art extends below the frame");
+        assert_eq!(exhausted, crate::fx::effect_cull_bounds_with_budget(&symbols, &top, 0).unwrap(), "repeated fallback keeps the extent");
+        let mut shifted = top.as_ref().clone();
+        shifted.id = NodeId(9001);
+        shifted.transform(Affine::translate((0.0, 100.0)), true);
+        let repeated = Node::group(NodeId(9002), vec![top.clone(), Arc::new(shifted)]);
+        let repeated_bounds = crate::fx::effect_cull_bounds_with_budget(&symbols, &repeated, 0).unwrap();
+        assert!(repeated_bounds.union(exhausted) == repeated_bounds, "the shared extent includes the first placement");
+        assert!(repeated_bounds.y1 >= precise.y1 + 100.0, "the cached extent follows the second placement");
+        let mut symbol_doc = prepared.clone().into_owned();
+        symbol_doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Budget placement".into(), art: top.clone() });
+        let instance = Node::new(NodeId(9003), NodeKind::SymbolInstance { symbol: "Budget placement".into(), xf: Affine::IDENTITY });
+        for budget in [0, 1] {
+            let fallback = crate::fx::effect_cull_bounds_with_budget(&symbol_doc.symbol_boxes(), &instance, budget).unwrap();
+            assert!(fallback.union(precise) == fallback, "symbol fallback keeps the loaded placement's painted reach: {fallback:?}, {precise:?}");
+        }
+
+        let mut shifted_symbol = instance.clone();
+        shifted_symbol.transform(Affine::translate((0.0, 100.0)), true);
+        let symbols_twice = Node::group(NodeId(9004), vec![Arc::new(instance.clone()), Arc::new(shifted_symbol)]);
+        let shared = crate::fx::effect_cull_bounds_with_budget(&symbol_doc.symbol_boxes(), &symbols_twice, 0).unwrap();
+        assert!(shared.y1 >= precise.y1 + 100.0, "cached symbol extents follow each placement");
+        symbol_doc.set_symbol_nine_slice("Budget placement", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        for xf in [Affine::IDENTITY, Affine::scale_non_uniform(1.5, 2.0)] {
+            let mut guided = instance.clone();
+            guided.transform(xf, true);
+            let precise = crate::fx::effect_cull_bounds_with_budget(&symbol_doc.symbol_boxes(), &guided, 1).unwrap();
+            let fallback = crate::fx::effect_cull_bounds_with_budget(&symbol_doc.symbol_boxes(), &guided, 0).unwrap();
+            assert!(fallback.union(precise) == fallback, "guided symbol fallback contains the loaded placements: {fallback:?}, {precise:?}");
+        }
+        if bytes == b"tall" {
+            let mut stroked = instance.clone();
+            stroked.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 50.0).into();
+            let precise = crate::fx::effect_cull_bounds_with_budget(&symbol_doc.symbol_boxes(), &stroked, 1).unwrap();
+            let fallback = crate::fx::effect_cull_bounds_with_budget(&symbol_doc.symbol_boxes(), &stroked, 0).unwrap();
+            assert!(fallback.union(precise) == fallback, "the instance's own stroke stays around loaded art beyond the frame");
+
+            let source =
+                Node::path(NodeId(9100), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::None, Paint::None, 50.0));
+            symbol_doc.symbols.push(vectorcraft_doc::Symbol { dynamic: true, name: "Override extent".into(), art: Arc::new(source.clone()) });
+            let ordinary = Node::new(NodeId(9101), NodeKind::SymbolInstance { symbol: "Override extent".into(), xf: Affine::IDENTITY });
+            let mut painted = ordinary.clone();
+            painted.id = NodeId(9102);
+            painted
+                .extras_mut()
+                .symbol_overrides
+                .push(vectorcraft_doc::symbol_overrides::SymbolOverride { stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+            let mut filled = ordinary.clone();
+            filled.id = NodeId(9104);
+            filled
+                .extras_mut()
+                .symbol_overrides
+                .push(vectorcraft_doc::symbol_overrides::SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), ..Default::default() });
+            let art = vectorcraft_doc::symbol_overrides::dynamic_art(&source, &painted);
+            let wide = crate::fx::effect_cull_bounds_with_budget(&symbol_doc.symbol_boxes(), &art, 0).unwrap();
+            assert!(wide.height() > source.geometric_bounds().unwrap().height(), "the override strokes past the source geometry");
+            let pair = Node::group(NodeId(9103), vec![Arc::new(ordinary), Arc::new(filled), Arc::new(painted)]);
+            let shared = crate::fx::effect_cull_bounds_with_budget(&symbol_doc.symbol_boxes(), &pair, 0).unwrap();
+            assert!(shared.union(wide) == shared, "a different instance's override gets its own source measurement: {shared:?}, {wide:?}");
+
+            for (id, params) in [
+                ("distort.transform", serde_json::json!({"moveH": 30, "moveV": 20})),
+                ("stylize.dropShadow", serde_json::json!({"x": 30, "y": 20, "blur": 0})),
+            ] {
+                let mut effected = top.as_ref().clone();
+                effected.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: params.clone(), visible: true });
+                let precise = crate::fx::effect_cull_bounds_with_budget(&symbols, &effected, 1).unwrap();
+                let fallback = crate::fx::effect_cull_bounds_with_budget(&symbols, &effected, 0).unwrap();
+                assert!(fallback.union(precise) == fallback, "fallback keeps the placement's own effect: {id}, {precise:?}, {fallback:?}");
+                let mut effected_symbol = instance.clone();
+                effected_symbol.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+                let precise = crate::fx::effect_cull_bounds_with_budget(&symbol_doc.symbol_boxes(), &effected_symbol, 1).unwrap();
+                let fallback = crate::fx::effect_cull_bounds_with_budget(&symbol_doc.symbol_boxes(), &effected_symbol, 0).unwrap();
+                assert!(fallback.union(precise) == fallback, "symbol fallback keeps its own effect: {id}, {precise:?}, {fallback:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn exhausted_placed_output_budget_stops_recursive_files() {
+    let _serial = serial();
+    let d = doc_with("recursive-output-budget", b"loop");
+    let prepared = d.with_placed_art();
+    let top = &d.layers[0].children().unwrap()[0];
+    let frame = top.geometric_bounds().unwrap();
+    let bounds = crate::fx::effect_cull_bounds_with_budget(&prepared.symbol_boxes(), top, 0).unwrap();
+    assert!(bounds.union(frame) == bounds, "recursive fallback includes the outer painted page");
+    assert!(
+        bounds.width() <= d.artboards[0].rect.width() && bounds.height() <= d.artboards[0].rect.height(),
+        "smaller nested pages stay inside the document: {bounds:?}"
+    );
+}
