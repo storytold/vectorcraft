@@ -15,7 +15,11 @@ use super::{
 pub(super) enum FilterReach {
     Clipped(Rect),
     Spreads(Rect),
+    PlainDropShadow(Rect),
 }
+
+const WIDE_DRAG_SHADOW_PIXEL_BUDGET: f64 = 500_000.0;
+const WIDE_DRAG_SHADOW_MIN_SIGMA: f64 = 64.0;
 
 /// A hash of the names of `doc`'s swatches and patterns, of the paints and spot flags of its global
 /// swatches, and of the Spot Colors option those colors depend on.
@@ -954,25 +958,44 @@ impl Renderer {
     ) {
         // A filter layer's coarser grid starts where its context does: at the corner of a context
         // drawn single-threaded, and at the frame's edge for a region cropped to the frame.
-        let (reach, clipped) = match reach {
-            FilterReach::Clipped(rect) => (rect, true),
-            FilterReach::Spreads(rect) => (rect, false),
+        let (reach, clipped, plain_shadow) = match reach {
+            FilterReach::Clipped(rect) => (rect, true, false),
+            FilterReach::Spreads(rect) => (rect, false, false),
+            FilterReach::PlainDropShadow(rect) => (rect, false, true),
         };
         let screen = Rect::new(0.0, 0.0, f64::from(ctx.width()), f64::from(ctx.height()));
-        if !f.mt || f.view.transform_rect_bbox(reach).union(screen) != screen {
+        let device_reach = f.view.transform_rect_bbox(reach);
+        let size = (ctx.width(), ctx.height());
+        let blur_pixels = blur / f.px;
+        if !f.mt || device_reach.union(screen) != screen {
             if clipped {
                 self.note_view_sized_clip(f, reach);
             } else {
                 self.stats.view_sized += 1;
             }
         }
-        let Some((x0, y0, w, h, k)) = filter_region(f.view.transform_rect_bbox(reach), (ctx.width(), ctx.height()), blur / f.px) else { return };
+        let Some((x0, y0, w, h, k)) = filter_region(device_reach, size, blur_pixels) else { return };
         if !f.mt && k == 1.0 {
             return self.inside_layer(|r| draw(r, ctx, f, composite));
         }
         self.stats.view_sized += usize::from(k < 1.0);
         // During a drag, the region holds at most `DRAG_PIXEL_BUDGET` pixels (#2558).
-        let drag = || filter_region_within(f.view.transform_rect_bbox(reach), (ctx.width(), ctx.height()), blur / f.px, DRAG_PIXEL_BUDGET);
+        let drag = || {
+            let region = filter_region_within(device_reach, size, blur_pixels, DRAG_PIXEL_BUDGET)?;
+            // A wide plain shadow's alpha is already smooth. Keep a wide kernel in the
+            // coarser preview raster and leave the still render and narrower shadows alone.
+            let sigma = blur_pixels * 0.5;
+            if plain_shadow
+                && f.mt
+                && sigma * region.4 >= WIDE_DRAG_SHADOW_MIN_SIGMA
+                && f64::from(region.2) * f64::from(region.3) > WIDE_DRAG_SHADOW_PIXEL_BUDGET
+                && let Some(coarse) = filter_region_within(device_reach, size, blur_pixels, WIDE_DRAG_SHADOW_PIXEL_BUDGET)
+                && sigma * coarse.4 >= WIDE_DRAG_SHADOW_MIN_SIGMA
+            {
+                return Some(coarse);
+            }
+            Some(region)
+        };
         let (x0, y0, w, h, k) = match f.opts.dragging.then(drag).flatten().filter(|r| r.4 < k) {
             Some(r) => {
                 self.stats.moved += 1;
@@ -1085,7 +1108,7 @@ impl Renderer {
                 bounds,
                 kept: None,
             };
-            self.raster_fx(ctx, f, &content, &rfx, &mut |r, c, fr| r.paint_item(c, fr, n, item, ig, rule, ib));
+            self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_item(c, fr, n, item, ig, rule, ib));
             ctx.set_transform(Affine::IDENTITY);
             if last {
                 break;

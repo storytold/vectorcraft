@@ -10,9 +10,10 @@ use crate::{AppearanceItem, Node, NodeKind};
 
 /// What a recolouring pass does to the colours it meets.
 pub trait ColorVisitor {
-    /// A fill's or stroke's paint (an object's, or a text run's): true when it changed.
+    /// A fill's or stroke's paint (an object's, or a text run's) or the solid paint of a
+    /// gradient-mesh point linked to a swatch: true when it changed.
     fn paint(&mut self, p: &mut Paint) -> bool;
-    /// One gradient-mesh point's colour.
+    /// The colour of one gradient-mesh point that isn't linked to a swatch.
     fn color(&mut self, c: Color) -> Color;
     /// The key of embedded image `key` recoloured, `None` when it stays as it is.
     fn image(&mut self, key: &str) -> Option<String>;
@@ -71,6 +72,14 @@ pub fn recolor_node(n: &mut Node, reach: Reach, v: &mut dyn ColorVisitor) -> usi
         NodeKind::Mesh(m) if reach.fill => {
             let mut ch = false;
             for p in &mut m.points {
+                if p.swatch.is_some() {
+                    let mut paint = p.paint();
+                    if v.paint(&mut paint) {
+                        p.set_paint(&paint);
+                        ch = true;
+                    }
+                    continue;
+                }
                 let c = v.color(p.color);
                 ch |= c != p.color;
                 p.color = c;
