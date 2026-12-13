@@ -891,6 +891,68 @@ fn a_press_just_outside_art_that_fills_an_artboard_moves_that_artboard() {
     assert!(matches!(a.first(), Some(Action::Exec(id, _)) if id == "artboard.new"), "{a:?}");
 }
 
+/// Existing-board targeting can read locked art, but fitting still requires editable art.
+#[test]
+fn matching_locked_art_is_targeted_without_making_it_fittable() {
+    for zoom in [1.0, 0.14] {
+        let (mut d, id) = doc_with_rect();
+        let fill = d.bounds_of(&[id], true).unwrap();
+        let mut board = d.artboards[0].clone();
+        board.rect = fill;
+        board.locked = true;
+        d.artboards.push(board);
+        let mut overlap = d.artboards[0].clone();
+        overlap.rect = Rect::new(120.0, 120.0, 180.0, 180.0);
+        d.artboards.push(overlap);
+        let (s, p) = (Selection::default(), paint());
+        let at = Point::new(150.0, 150.0);
+        let c = ToolContext { zoom, smart_guides: false, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool::default();
+        assert_eq!(art_press(&c, at), Some(ArtPress::Board(1)), "zoom {zoom}");
+        assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::Arrow);
+        assert!(t.pointer(&c, &ev(PointerKind::Down, at.x, at.y)).is_empty());
+        assert_eq!(t.active, 1);
+        assert!(t.pointer(&c, &ev(PointerKind::Up, at.x, at.y)).is_empty(), "no fitted duplicate");
+        t.pointer(&c, &ev(PointerKind::Down, at.x, at.y));
+        assert!(t.pointer(&c, &ev(PointerKind::Drag, at.x + 100.0, at.y)).is_empty(), "no move preview");
+        assert!(t.pointer(&c, &ev(PointerKind::Up, at.x + 100.0, at.y)).is_empty());
+        // Locked art without matching bounds must not become eligible for fitting.
+        d.artboards[1].rect = Rect::new(90.0, 90.0, 210.0, 210.0);
+        let c = ToolContext { zoom, ..cx(&d, &s, &p) };
+        assert_eq!(art_press(&c, at), None);
+        let mut t = ArtboardTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, at.x, at.y));
+        assert!(t.pointer(&c, &ev(PointerKind::Up, at.x, at.y)).is_empty());
+        // Hidden artwork never supplies a target, even when its bounds match.
+        d.artboards[1].rect = fill;
+        d.node_mut(id).unwrap().visible = false;
+        let c = ToolContext { zoom, ..cx(&d, &s, &p) };
+        assert_eq!(art_press(&c, at), None);
+    }
+}
+
+#[test]
+fn unmatched_locked_art_preserves_editable_art_targeting_beneath_it() {
+    let (mut d, id) = doc_with_rect();
+    let fill = d.bounds_of(&[id], true).unwrap();
+    let layer = d.layers[0].id;
+    let overlay = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(130.0, 130.0, 170.0, 170.0));
+    let mut node = vectorcraft_doc::Node::path(overlay, path, vectorcraft_doc::Appearance::default_art());
+    node.locked = true;
+    d.insert(Some(layer), 1, node).unwrap();
+    let (s, p) = (Selection::default(), paint());
+    let at = Point::new(150.0, 150.0);
+    let c = cx(&d, &s, &p);
+    assert_eq!(art_press(&c, at), Some(ArtPress::Fit(fill)), "fit the editable art, not the locked overlay");
+    d.artboards[0].rect = fill;
+    let c = cx(&d, &s, &p);
+    assert_eq!(art_press(&c, at), Some(ArtPress::Board(0)), "retain the editable art's matching board");
+    d.node_mut(id).unwrap().visible = false;
+    let c = cx(&d, &s, &p);
+    assert_eq!(art_press(&c, at), None, "no editable art remains to fit");
+}
+
 /// An artboard counts as having the art's bounds when each edge is within one screen pixel of
 /// them, so the reach in points grows as the view zooms out; of several such artboards, the press
 /// takes the topmost.

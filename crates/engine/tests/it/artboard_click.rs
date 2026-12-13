@@ -214,14 +214,17 @@ fn a_press_near_art_that_fills_an_artboard_moves_that_artboard_at_any_zoom() {
 #[test]
 fn a_press_on_art_that_fills_an_artboard_takes_that_artboard_under_a_later_overlapping_one() {
     let overlap = Rect::new(800.0, 200.0, 1000.0, 400.0);
-    for zoom in [1.0, 0.14] {
+    for (zoom, locked) in [(1.0, false), (0.14, false), (1.0, true), (0.14, true)] {
         let (mut s, group) = page_filling_art();
         s.execute("artboard.new", &json!({"x": overlap.x0, "y": overlap.y0, "width": overlap.width(), "height": overlap.height()})).unwrap();
+        s.execute("artboard.setProps", &json!({"index": 1, "locked": locked})).unwrap();
         s.set_tool_option("active", &json!(0));
         let view = ViewInfo { zoom, ..ViewInfo::default() };
         let at = |kind, x, y| PointerEvent::new(kind, x, y);
         // On the middle square, inside both artboard 2 and the later artboard 3.
         let (x, y) = (850.0, 250.0);
+        let before = json!(s.doc().unwrap().doc);
+        let history = s.doc().unwrap().history.undo.len();
         s.pointer(&at(PointerKind::Down, x, y), view).unwrap();
         s.pointer(&at(PointerKind::Up, x, y), view).unwrap();
         assert_eq!(s.doc().unwrap().doc.artboards.len(), 3, "zoom {zoom}");
@@ -230,6 +233,11 @@ fn a_press_on_art_that_fills_an_artboard_takes_that_artboard_under_a_later_overl
         s.pointer(&at(PointerKind::Drag, x, y + 600.0), view).unwrap();
         s.pointer(&at(PointerKind::Up, x, y + 600.0), view).unwrap();
         let st = s.doc().unwrap();
+        if locked {
+            assert_eq!(json!(st.doc), before, "zoom {zoom}: neither the locked board nor the overlapping board moves");
+            assert_eq!(st.history.undo.len(), history, "zoom {zoom}: no edit was recorded");
+            continue;
+        }
         assert_eq!(st.doc.artboards[1].rect, Rect::new(600.0, 600.0, 1100.0, 1100.0), "zoom {zoom}: artboard 2 moves");
         assert_eq!(st.doc.artboards[2].rect, overlap, "zoom {zoom}: artboard 3 stays");
         assert_eq!(st.doc.bounds_of(&[group], true), Some(Rect::new(600.0, 600.0, 1100.0, 1100.0)), "zoom {zoom}");
