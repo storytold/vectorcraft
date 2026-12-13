@@ -17,10 +17,12 @@ use serde::{Deserialize, Serialize};
 mod backdrop;
 mod path_layout;
 mod radial_layout;
+mod scatter_layout;
 
 pub use backdrop::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterBackdrop};
 pub use path_layout::{GuideShape, PathMode, RepeaterPath};
 pub use radial_layout::{RepeaterRadial, SpiralShape, SpiralSide};
+pub use scatter_layout::RepeaterScatter;
 
 fn hundred() -> f64 {
     100.0
@@ -56,11 +58,20 @@ pub enum RepeaterGeometry {
     PolygonalSpiral,
     SwirlingLines,
     Sunflower,
+    Random,
+    Dispersed,
+    Halton,
+    Hammersley,
+    Scattered,
 }
 
 impl RepeaterGeometry {
     pub fn is_radial(self) -> bool {
         matches!(self, Self::Concentric | Self::Spiral | Self::OffsetSpiral | Self::PolygonalSpiral | Self::SwirlingLines | Self::Sunflower)
+    }
+
+    pub fn is_scatter(self) -> bool {
+        matches!(self, Self::Random | Self::Dispersed | Self::Halton | Self::Hammersley | Self::Scattered)
     }
 }
 
@@ -93,6 +104,8 @@ pub struct RepeaterGrid {
     pub path_options: Box<RepeaterPath>,
     #[serde(default, skip_serializing_if = "RepeaterRadial::is_default")]
     pub radial_options: Box<RepeaterRadial>,
+    #[serde(default, skip_serializing_if = "RepeaterScatter::is_default")]
+    pub scatter_options: Box<RepeaterScatter>,
     /// The orientation already applied to the source by transforms of the whole Repeater.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub guide_art_angle: f64,
@@ -148,6 +161,7 @@ impl RepeaterGrid {
             geometry: RepeaterGeometry::Grid,
             path_options: Box::default(),
             radial_options: Box::default(),
+            scatter_options: Box::default(),
             guide_art_angle: 0.0,
             extent_w: w,
             extent_h: h,
@@ -184,6 +198,7 @@ impl RepeaterGrid {
             && self.backdrop.valid()
             && self.path_options.valid()
             && self.radial_options.valid()
+            && self.scatter_options.valid()
             && self.guide_art_angle.is_finite()
     }
 
@@ -248,6 +263,9 @@ impl RepeaterGrid {
                 let radius_scale = (sx * sy).sqrt();
                 self.radial_options.inner_radius = (self.radial_options.inner_radius * radius_scale).clamp(0.0, 1e6);
                 self.radial_options.gap = (self.radial_options.gap * radius_scale).clamp(0.001, 1e6);
+            }
+            if self.geometry.is_scatter() {
+                self.scatter_options.minimum_separation = (self.scatter_options.minimum_separation * (sx * sy).sqrt()).clamp(0.0, 1e6);
             }
         }
         // The across axis sets the angle, so a reflection reverses the remaining down axis.
@@ -821,7 +839,11 @@ fn guide_instances(
         let at = local_to_guide * place.at;
         let center = frame * at;
         let (scale, rotation, color) = backdrop_at(grid, center);
-        let tangent = if p.rotate_by_path { (grid.angle - grid.guide_art_angle).to_radians() + handedness * place.angle } else { 0.0 };
+        let tangent = if p.rotate_by_path && !grid.geometry.is_scatter() {
+            (grid.angle - grid.guide_art_angle).to_radians() + handedness * place.angle
+        } else {
+            0.0
+        };
         let transform =
             Affine::translate(center.to_vec2()) * Affine::rotate(rotation + tangent) * Affine::scale(p.scaling / 100.0 * scale) * to_origin;
         if !transform.is_finite() {
@@ -837,7 +859,15 @@ fn guide_instances(
         result.extend(instance(place, work)?);
         Some(result.len() < MAX_REPEATER_CELLS)
     };
-    if grid.geometry == RepeaterGeometry::Sunflower {
+    if grid.geometry.is_scatter() {
+        let tone_scale = if grid.backdrop.scaling == BackdropMode::BackdropContent { grid.backdrop.scale_max / 100.0 } else { 1.0 };
+        let footprint = source.width().hypot(source.height()) * p.scaling / 100.0 * tone_scale;
+        for place in grid.scatter_options.placements(grid.geometry, bounds, footprint) {
+            if !visit(place, &mut work_left)? {
+                break;
+            }
+        }
+    } else if grid.geometry == RepeaterGeometry::Sunflower {
         let mut exhausted = false;
         let places = grid.radial_options.sunflower_placements(bounds, p, source.height(), |place| {
             if exhausted {
@@ -1439,6 +1469,33 @@ mod tests {
         assert!(fit_scale(&g, src).is_none());
         assert!(repeater_transforms(&g, src, &square(Rect::new(0.0, 0.0, 100.0, 100.0)), FillRule::NonZero).is_empty());
         assert!(!repeater_transforms(&grid(10.0, 0.0), src, &square(Rect::new(0.0, 0.0, 100.0, 100.0)), FillRule::NonZero).is_empty());
+    }
+
+    #[test]
+    fn scattering_uses_the_same_centers_after_a_rotation_or_reflection() {
+        let source = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let boundary = square(Rect::new(0.0, 0.0, 100.0, 60.0));
+        for geometry in [
+            RepeaterGeometry::Random,
+            RepeaterGeometry::Dispersed,
+            RepeaterGeometry::Halton,
+            RepeaterGeometry::Hammersley,
+            RepeaterGeometry::Scattered,
+        ] {
+            let grid = RepeaterGrid { geometry, ..RepeaterGrid::for_source(source) };
+            let initial = centers(&repeater_transforms(&grid, source, &boundary, FillRule::NonZero), source);
+            assert!(initial.len() > 1);
+            for movement in [Affine::rotate(std::f64::consts::FRAC_PI_4), Affine::scale_non_uniform(-1.0, 1.0)] {
+                let mut turned = grid.clone();
+                turned.transform(movement);
+                let bounds = (turned.source_frame() * movement).transform_rect_bbox(source);
+                let copies = repeater_transforms(&turned, bounds, &(movement * boundary.clone()), FillRule::NonZero);
+                assert_eq!(copies.len(), initial.len(), "{geometry:?} keeps the same candidate count");
+                for (copy, center) in copies.iter().zip(&initial) {
+                    assert!((*copy * (movement * source.center()) - movement * *center).hypot() < 1e-7, "{geometry:?}");
+                }
+            }
+        }
     }
 
     #[test]

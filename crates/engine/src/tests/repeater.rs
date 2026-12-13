@@ -436,6 +436,47 @@ fn radial_geometries_generate_live_nondegenerate_layouts() {
 }
 
 #[test]
+fn scatter_geometry_and_randomize_are_seeded_undoable_and_saved() {
+    let mut s = session();
+    shapes(&mut s);
+    let r = id_of(&s.execute("object.repeater.make", &json!({"clipped": false})).unwrap());
+    let transforms = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &d.node(r).unwrap().kind else { panic!("a Repeat") };
+        spec.transforms(Some(d))
+    };
+    let mut previous = transforms(&s);
+    for geometry in ["random", "dispersed", "halton", "hammersley", "scattered"] {
+        s.execute(
+            "object.repeater.options",
+            &json!({
+                "geometry": geometry, "scatterOptions": {"seed": 42, "count": 24, "minimumSeparation": 5}
+            }),
+        )
+        .unwrap();
+        let copies = transforms(&s);
+        assert_eq!(copies.len(), 24, "{geometry}");
+        assert_ne!(copies, previous, "{geometry} uses a distinct distribution");
+        assert_eq!(transforms(&s), copies, "{geometry} repeats the same positions");
+        previous = copies;
+    }
+    let before = undo_steps(&s);
+    s.execute("object.repeater.options", &json!({"randomize": true})).unwrap();
+    assert_eq!(info(&mut s)["scatterOptions"]["seed"], 43);
+    let randomized = transforms(&s);
+    assert_ne!(randomized, previous);
+    assert_eq!(undo_steps(&s), before + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(transforms(&s), previous);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(transforms(&s), randomized);
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let mut opened = Session::new();
+    opened.execute("document.open", &json!({"name": "scattered.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    assert_eq!(transforms(&opened), randomized);
+}
+
+#[test]
 fn release_gives_back_the_shapes_and_the_boundary() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);

@@ -269,6 +269,40 @@ fn show_radial_options(ui: &mut Ui, layout: &str, options: &Value, lengths: Leng
     }
 }
 
+fn show_scatter_options(ui: &mut Ui, layout: &str, info: &Value, lengths: LengthUnits, edits: &mut Vec<Value>) {
+    let options = &info["scatterOptions"];
+    for (key, heading, show, range) in [
+        ("count", tl!("Count:"), true, 1.0..=100_000.0),
+        ("seed", tl!("Random Seed:"), true, 0.0..=f64::from(u32::MAX)),
+        ("baseX", tl!("Base X:"), layout == "halton", 2.0..=257.0),
+        ("baseY", tl!("Base Y:"), layout == "halton", 2.0..=257.0),
+    ] {
+        if show {
+            row(ui, heading, |ui, name| {
+                if let Some(v) = number(ui, name, options[key].as_f64().unwrap_or(0.0), "", range.clone()) {
+                    edits.push(json!({ "scatterOptions": {key: v.round() as u32} }));
+                }
+            });
+        }
+    }
+    row(ui, tl!("Minimum Separation:"), |ui, name| {
+        let value = options["minimumSeparation"].as_f64().unwrap_or(0.0);
+        let out = NumberField::length(name.to_owned(), Bind::given(Some(value)), lengths).range(0.0..=1e6).show(ui);
+        if let Some(v) = out.events.committed().copied().flatten() {
+            edits.push(json!({ "scatterOptions": { "minimumSeparation": v } }));
+        }
+    });
+    row(ui, tl!("Copy Scale:"), |ui, name| {
+        let value = info["pathOptions"]["scaling"].as_f64().unwrap_or(100.0);
+        if let Some(v) = number(ui, name, value, "%", 0.0..=1000.0) {
+            edits.push(json!({ "pathOptions": { "scaling": v } }));
+        }
+    });
+    if Button::new(tl!("Randomize")).show(ui).clicked() {
+        edits.push(json!({ "randomize": true }));
+    }
+}
+
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(r) = selected(app) else {
         idle(app, ui);
@@ -296,6 +330,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             Entry::new("polygonalSpiral".to_owned(), tl!("Polygonal Spiral")),
             Entry::new("swirlingLines".to_owned(), tl!("Swirling Lines")),
             Entry::new("sunflower".to_owned(), tl!("Sunflower")),
+            Entry::new("random".to_owned(), tl!("Random")),
+            Entry::new("dispersed".to_owned(), tl!("Dispersed")),
+            Entry::new("halton".to_owned(), tl!("Halton")),
+            Entry::new("hammersley".to_owned(), tl!("Hammersley")),
+            Entry::new("scattered".to_owned(), tl!("Scattered")),
         ];
         row(ui, tl!("Geometry:"), |ui, name| {
             let pick = Select::new(name.to_owned(), Bind::given(layout.to_owned()), &layouts).show(ui);
@@ -342,11 +381,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
             });
         } else {
-            let radial = serde_json::from_value::<vectorcraft_doc::repeater::RepeaterGeometry>(r["geometry"].clone())
-                .is_ok_and(vectorcraft_doc::repeater::RepeaterGeometry::is_radial);
-            show_path_options(ui, layout, radial, &r["pathOptions"], lengths, &mut edits);
-            if radial {
-                show_radial_options(ui, layout, &r["radialOptions"], lengths, &mut edits);
+            let geometry = serde_json::from_value::<vectorcraft_doc::repeater::RepeaterGeometry>(r["geometry"].clone()).unwrap_or_default();
+            if geometry.is_scatter() {
+                show_scatter_options(ui, layout, &r, lengths, &mut edits);
+            } else {
+                let radial = geometry.is_radial();
+                show_path_options(ui, layout, radial, &r["pathOptions"], lengths, &mut edits);
+                if radial {
+                    show_radial_options(ui, layout, &r["radialOptions"], lengths, &mut edits);
+                }
             }
             if layout != "alongPath" || r["pathOptions"]["shape"] != "default" {
                 row(ui, tl!("Rotation:"), |ui, name| {
