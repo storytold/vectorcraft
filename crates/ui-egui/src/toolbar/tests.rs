@@ -410,6 +410,73 @@ fn the_paint_and_drawing_mode_buttons_fit_the_toolbar_width() {
     assert_eq!(app.session.draw_mode, vectorcraft_engine::DrawMode::Behind);
 }
 
+/// In two columns the Fill and Stroke pair takes the width of the column of tools, as the Color, Gradient and None chips
+/// under it do, with Compact Tools off and on and at UI scales 1 and 2: its wells are larger than in one column, its
+/// Swap and Default buttons stay at its two ends, and a click on the Stroke well past the room one column has for it
+/// brings Stroke forward.
+#[test]
+fn the_fill_and_stroke_pair_takes_the_width_of_a_two_column_rail() {
+    let height = 2000.0;
+    for (scale, compact) in [(1.0, false), (1.0, true), (2.0, false)] {
+        let case = format!("scale {scale}, compact {compact}");
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        app.session.prefs.ui_scaling = scale;
+        app.run("window.toolbarCompact", json!({ "on": compact })).unwrap();
+        app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
+        let one = settled(&mut app, &ctx, 0.0, height);
+        app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+        let two = settled(&mut app, &ctx, 10.0, height);
+        let tools = cells(&app, &two).into_iter().reduce(egui::Rect::union).expect("the rail shows tools");
+        // The last chip stops at whole points, so it can end up to a point a chip before the row does.
+        let slack = 3.0;
+        for (what, first, last) in [("the pair", "Fill and Stroke", "Fill and Stroke"), ("the chips", "Color (, or Shift+,)", "None (/)")] {
+            let (first, last) = (named_rect(&two, first), named_rect(&two, last));
+            assert!(
+                (first.left() - tools.left()).abs() < 0.5 && last.right() <= tools.right() + 0.5 && last.right() > tools.right() - slack,
+                "{case}: {what} from {first:?} to {last:?} takes the width of {tools:?}"
+            );
+        }
+        let pair = named_rect(&two, "Fill and Stroke");
+        let [default, swap] = ["Default Fill and Stroke", "Swap Fill and Stroke"].map(|label| named_rect(&two, label));
+        assert!(default.left() < pair.center().x && swap.right() > pair.right() - 0.5, "{case}: {default:?} and {swap:?} at the ends of {pair:?}");
+        let well = |nodes: &[Node], label: &str| {
+            let node = nodes.iter().find(|n| n.role() == Role::RadioButton && n.label() == Some(label));
+            node.and_then(bounds).unwrap_or_else(|| panic!("{case}: the {label} well is drawn"))
+        };
+        for label in ["Fill", "Stroke"] {
+            assert!(well(&two, label).width() > well(&one, label).width(), "{case}: the {label} well grows");
+            assert!(pair.expand(0.5).contains_rect(well(&two, label)), "{case}: the {label} well is inside {pair:?}");
+        }
+        let modes = named_rect(&two, "Draw Normal (Shift+D)");
+        let chips = named_rect(&two, "None (/)");
+        assert!(pair.bottom() <= chips.top() && chips.bottom() <= modes.top(), "{case}: the pair, the chips and the modes are apart");
+        // The rail counts the grown pair in its height, so the last row of its footer shows whole.
+        let (screen, edit) = (named_rect(&two, "Change Screen Mode (F)"), named_rect(&two, "Edit Toolbar"));
+        assert!((edit.height() - screen.height()).abs() < 0.5 && screen.bottom() <= edit.top(), "{case}: {edit:?} shows whole under {screen:?}");
+        assert!(app.session.fill_active, "{case}: Fill starts in front");
+        let narrow = named_rect(&one, "Fill and Stroke").width();
+        let at = well(&two, "Stroke").right_bottom() - egui::vec2(2.0, 2.0);
+        assert!(at.x > pair.left() + narrow, "{case}: {at:?} is past the width of the one-column pair");
+        click(&mut app, &ctx, 20.0, at, height);
+        assert!(!app.session.fill_active, "{case}: the click brings Stroke forward");
+    }
+}
+
+/// The Fill and Stroke pair of a panel (Color Wheel, Gradient, Swatches) keeps its own size in a panel far wider than it.
+#[test]
+fn a_panels_fill_and_stroke_pair_does_not_grow_with_the_panel() {
+    let sizes = [200.0, 400.0].map(|width| {
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(width, 600.0))), ..Default::default() };
+        let mut out = crate::testing::part_frame(&mut app, &ctx, input, crate::panels::proxy);
+        let nodes: Vec<Node> = out.platform_output.accesskit_update.take().expect("nodes").nodes.into_iter().map(|(_, node)| node).collect();
+        named_rect(&nodes, "Fill and Stroke").size()
+    });
+    assert_eq!(sizes[0], sizes[1], "the same pair in a panel twice as wide");
+}
+
 /// In one column the Color, Gradient and None chips share one line, and one rule across the rail parts the controls
 /// under the tools from the tools: it lies between the last tool and Fill and Stroke, and no second rule doubles it.
 #[test]

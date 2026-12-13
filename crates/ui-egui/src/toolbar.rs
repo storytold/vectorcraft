@@ -868,15 +868,15 @@ fn quad_bounds(quad: &[Point; 4]) -> craft_geom::Rect {
 }
 
 /// The Fill/Stroke proxy, Color/Gradient/None, the drawing modes and screen mode under the rail's
-/// tools: in two columns the three drawing modes show, in one only the current one, which cycles
-/// them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
+/// tools: in two columns the proxy's wells grow to the rail's width and the three drawing modes
+/// show, in one only the current mode, which cycles them. A row the rail is too narrow for goes on in the next line. The All Tools drawer's Show
 /// section hides any of them. The rail draws the rule that parts them from the tools, and they scroll with the tools
 /// in a short rail.
 fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
     let two = footer.columns > 1;
     let show = app.ui.toolbar_show;
     if show.fill_stroke {
-        crate::panels::proxy(app, ui);
+        crate::panels::rail_proxy(app, ui, footer.columns);
     }
     // Color (the last solid colour), Gradient (the last gradient) and None, as commands, in small chips.
     if show.coloring {

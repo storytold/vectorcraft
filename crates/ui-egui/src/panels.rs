@@ -1064,6 +1064,16 @@ pub(crate) fn proxy_wells(app: &VectorcraftApp, ctx: &egui::Context) -> [PairWel
 /// the Swap and Default buttons. Its clicks run commands ([`proxy_events`]); a paint dropped on a
 /// well that is not "?" paints that proxy.
 pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
+    show_proxy(app, ui, false);
+}
+
+/// The [`proxy`] under the Tools rail's tools: in `columns` of two or more its wells grow to take the rail's width.
+pub(crate) fn rail_proxy(app: &mut VectorcraftApp, ui: &mut Ui, columns: usize) {
+    show_proxy(app, ui, columns > 1);
+}
+
+/// Shows the [`proxy`] at its own size, or with its wells grown to the width `ui` offers (`fill_width`).
+fn show_proxy(app: &mut VectorcraftApp, ui: &mut Ui, fill_width: bool) {
     let (fill, stroke) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
     let wells = proxy_wells(app, ui.ctx());
@@ -1073,6 +1083,7 @@ pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
         .swap_button(tl!("Swap Fill and Stroke"))
         .default_button(tl!("Default Fill and Stroke"))
         .popover(false)
+        .fill_width(fill_width)
         .drags([Some(PanelDrag::paint_from(fill, current.map(|c| c.0))), Some(PanelDrag::paint_from(stroke, current.map(|c| c.0)))])
         .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
         .show(ui);
