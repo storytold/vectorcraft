@@ -4306,6 +4306,61 @@ fn document_path_items_remove_all_refuses_when_only_blank_type_would_clip() {
     assert_eq!(undo_steps(&s), steps);
 }
 
+/// A composite font named `name` whose Roman part is set at `size` percent.
+fn composite_font(name: &str, size: u32) -> Value {
+    json!({"name": name, "parts": {"kanji": {"font": "Source Sans 3"}, "roman": {"font": "Source Sans 3", "size": size}}})
+}
+
+/// A document in the back lays out the type in its clipping paths in its own composite fonts, not in
+/// those of the front document, which defines the same name with Roman at four times the size: its
+/// `pathItems.removeAll()` deletes the paths of a clipping group whose type still draws glyphs.
+#[test]
+fn back_document_path_items_remove_all_lays_out_type_in_its_own_composite_fonts() {
+    let (mut s, a, b) = doc();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [composite_font("CF Remove All", 100)]})).unwrap();
+    let t = s
+        .execute("text.create", &json!({"x": 10, "y": 200, "text": "Ab", "size": 20, "font": "CF Remove All", "area": {"width": 100, "height": 30}}))
+        .unwrap()["id"]
+        .as_u64()
+        .map(NodeId)
+        .unwrap();
+    let u = NodeId(s.execute("text.create", &json!({"x": 10, "y": 280, "text": "yo"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [a.0, t.0]})).unwrap();
+    let mask = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.set", &json!({"ids": [mask.0, u.0]})).unwrap();
+    let outer = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Clip", |d, _| {
+        if let Some(NodeKind::Group { children, clip }) = d.node_mut(outer).map(|n| &mut n.kind) {
+            children.sort_by_key(|c| c.id != mask);
+            *clip = true;
+        }
+        Ok(())
+    })
+    .unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [composite_font("CF Remove All", 400)]})).unwrap();
+    let back = &s.documents()[0].doc;
+    let NodeKind::Text(tx) = &back.node(t).unwrap().kind else { panic!("not type") };
+    let glyphs =
+        |tx: &vectorcraft_doc::TextObject| !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), tx).to_bezpath().elements().is_empty();
+    assert!(!glyphs(tx), "the front document's font sets the type overset");
+    {
+        let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&back.composite_fonts);
+        assert!(glyphs(tx), "the back document's own font fits the type in its area");
+    }
+    let out = log(
+        &mut s,
+        "var d, m = '', i; for (i = 0; i < app.documents.length; i++) { if (app.documents[i].width == 400) d = app.documents[i]; }\
+         try { d.pathItems.removeAll(); } catch (e) { m = e.message; }\
+         vc.log(m); vc.log(d.pathItems.length);",
+    );
+    assert_eq!(out[0], json!(""), "{out:?}");
+    assert_eq!(out[1], json!(0));
+    let back = &s.documents()[0].doc;
+    assert!(back.node(a).is_none() && back.node(b).is_none());
+    assert!(back.node(t).is_some() && back.node(u).is_some());
+}
+
 /// A clipping group nested in a clipping mask clips by its first member only, so type it clips does
 /// not keep the outer mask's outline, and the document's `pathItems.removeAll()` names the outer
 /// mask too.
