@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use craft_geom::{BezPath, PathData, Point};
-use craft_svg::tree::usvg::roxmltree::{Document, Node, ParsingOptions};
 use craft_svg::path_data::parse_path_with_quads;
 use craft_svg::prefix_path::parse_path_data_bounded;
+use craft_svg::tree::usvg::roxmltree::{Document, Node, ParsingOptions};
 use vectorcraft_doc::{MAX_COORD, NodeId};
 
 pub const MAX_BYTES: usize = 1024 * 1024;
