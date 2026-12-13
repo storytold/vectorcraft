@@ -919,6 +919,7 @@ fn swedish_startup_status_keeps_script_names_after_the_round() {
     crate::script_runs::reply_notes(&mut app, &json!({"failed": [{"name": name, "error": error}], "truncated": true}));
     assert!(app.ui.startup_notes.is_empty());
     assert_eq!(app.ui.status, format!("{name}: {error}"));
+    crate::script_runs::reply_notes(&mut app, &json!({}));
 
     let previous = crate::i18n::current();
     crate::i18n::set_current(crate::i18n::Lang::from_code("sv").expect("Swedish is bundled"));
@@ -928,6 +929,27 @@ fn swedish_startup_status_keeps_script_names_after_the_round() {
     crate::i18n::set_current(previous);
     assert!(shown.starts_with(name) && shown != app.ui.status, "{shown}");
     assert!(hover.contains(&format!("• {shown}")), "{hover}");
+}
+
+#[test]
+fn swedish_startup_notes_keep_a_scripts_authored_error() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.script_frames = false;
+    let name = "script file read refused: now.js";
+    let error = "a new document has no artboard";
+    let result = app.run("script.run", json!({"name": name, "source": format!("throw {error:?}")})).unwrap_err();
+    crate::script_runs::ended_with_error(&mut app, true, result);
+    app.run("script.run", json!({"name": "next.js", "source": "1"})).unwrap();
+    crate::script_runs::stopped_between_runs(&mut app);
+
+    let previous = crate::i18n::current();
+    let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    assert_ne!(crate::i18n::message(swedish, error), error);
+    crate::i18n::set_current(swedish);
+    let notes = &app.ui.status_notes.as_ref().unwrap().1;
+    let hover = super::status_bar::listed_notes(&app.ui, notes, 5);
+    crate::i18n::set_current(previous);
+    assert!(hover.lines().any(|line| line.contains(name) && line.contains(error) && !line.contains("(thrown)")), "{hover}");
 }
 
 /// A plug-in run's notice shows in the status bar after the plug-in's name once its output is

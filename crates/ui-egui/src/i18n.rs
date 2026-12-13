@@ -726,19 +726,24 @@ pub fn msg_keeping(before: &str, kept: &str, after: &str) -> String {
 }
 
 /// Translate a thrown script error around its literal script name and error text.
-pub(crate) fn msg_keeping_script_name(name: &str, before: &str, kept: &str, after: &str) -> String {
+pub(crate) fn message_keeping_script_name(lang: Lang, name: &str, before: &str, kept: &str, after: &str) -> String {
     const NAME: char = '\u{F0000}';
     let Some(location) = before.strip_prefix(name).filter(|_| !name.is_empty()) else {
-        return msg_keeping(before, kept, after);
+        return message_keeping(lang, before, kept, after);
     };
     if before.contains(NAME) || kept.contains(NAME) || after.contains(NAME) {
         return format!("{before}{kept}{after}");
     }
-    let shown = msg_keeping(&format!("{NAME}{location}"), kept, after);
+    let shown = message_keeping(lang, &format!("{NAME}{location}"), kept, after);
     match shown.split_once(NAME) {
         Some((head, tail)) if !tail.contains(NAME) => format!("{head}{name}{tail}"),
         _ => format!("{before}{kept}{after}"),
     }
+}
+
+/// A thrown script error in the current language, cached for redraws.
+pub(crate) fn msg_keeping_script_name(name: &str, before: &str, kept: &str, after: &str) -> String {
+    remembered(&[name, before, kept, after], |lang| message_keeping_script_name(lang, name, before, kept, after))
 }
 
 /// [`trn`] in the current language.

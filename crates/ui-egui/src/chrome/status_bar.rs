@@ -911,14 +911,10 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     {
         return crate::i18n::msg_keeping(before, kept, after);
     }
-    if let Some(name) = startup_note_name(&app.ui, status) {
-        return crate::i18n::msg_keeping("", name, &status[name.len()..]);
+    if let Some(note) = app.ui.startup_note_text.get(status) {
+        return note.localized(crate::i18n::current(), status);
     }
     crate::i18n::msg(status)
-}
-
-fn startup_note_name<'a>(ui: &'a crate::state::UiState, status: &str) -> Option<&'a str> {
-    ui.startup_note_names.get(status).map(String::as_str)
 }
 
 /// Most notes the status message's hover and access information list.
@@ -941,8 +937,8 @@ pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: u
         .iter()
         .take(most)
         .map(|note| {
-            let shown = match startup_note_name(ui, note) {
-                Some(name) => crate::i18n::message_keeping(lang, "", name, &note[name.len()..]),
+            let shown = match ui.startup_note_text.get(note) {
+                Some(text) => text.localized(lang, note),
                 None => crate::i18n::message(lang, note),
             };
             format!("• {shown}")

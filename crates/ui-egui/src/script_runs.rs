@@ -186,10 +186,28 @@ fn startup_failures(app: &mut VectorcraftApp) {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct StartupNoteText {
+    name: String,
+    authored: Option<(String, String, String)>,
+}
+
+impl StartupNoteText {
+    pub(crate) fn localized(&self, lang: crate::i18n::Lang, note: &str) -> String {
+        if let Some((before, text, after)) = &self.authored {
+            return crate::i18n::message_keeping_script_name(lang, &self.name, before, text, after);
+        }
+        match note.strip_prefix(&self.name) {
+            Some(tail) => crate::i18n::message_keeping(lang, "", &self.name, tail),
+            None => crate::i18n::message(lang, note),
+        }
+    }
+}
+
 fn startup_failure_note(app: &mut VectorcraftApp, name: &str, error: &str) -> String {
     let note = format!("{name}: {error}");
     if !name.is_empty() {
-        app.ui.startup_note_names.insert(note.clone(), name.to_string());
+        app.ui.startup_note_text.insert(note.clone(), StartupNoteText { name: name.to_string(), authored: None });
     }
     note
 }
@@ -237,6 +255,8 @@ fn end_round(app: &mut VectorcraftApp) {
 /// them when there are several. Without notes the status bar keeps its message.
 fn show_notes(app: &mut VectorcraftApp, notes: Vec<String>) {
     if let Some(first) = notes.first().cloned() {
+        let shown: std::collections::HashSet<&str> = notes.iter().map(String::as_str).collect();
+        app.ui.startup_note_text.retain(|text, _| shown.contains(text.as_str()));
         crate::io::show_with_notes(app, first, notes);
     }
 }
@@ -320,7 +340,6 @@ pub(crate) fn run_chosen(app: &mut VectorcraftApp, params: Value) -> Result<Valu
 /// round's last run ends ([`end_round`]).
 pub(crate) fn reply_notes(app: &mut VectorcraftApp, reply: &Value) {
     app.ui.startup_notes.clear();
-    app.ui.startup_note_names.clear();
     let mut notes: Vec<String> = reply["failed"]
         .as_array()
         .into_iter()
@@ -365,7 +384,11 @@ pub(crate) fn ended_with_error(app: &mut VectorcraftApp, startup: bool, error: S
         if let Some(name) = app.session.script_report().and_then(|r| r["name"].as_str()).filter(|name| !name.is_empty())
             && app.ui.status.strip_prefix(name).is_some_and(|tail| tail.starts_with(": "))
         {
-            app.ui.startup_note_names.insert(app.ui.status.clone(), name.to_string());
+            let authored = app.session.script_authored_failure().and_then(|(before, text, after)| {
+                (app.ui.status.strip_prefix(&before).and_then(|tail| tail.strip_suffix(&after)) == Some(text))
+                    .then(|| (before, text.to_string(), after))
+            });
+            app.ui.startup_note_text.insert(app.ui.status.clone(), StartupNoteText { name: name.to_string(), authored });
         }
         app.ui.startup_notes.push(app.ui.status.clone());
     }
