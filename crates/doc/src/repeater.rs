@@ -9,8 +9,14 @@
 //! apart, and the source shapes are scaled to fit [`RepeaterGrid::content`] percent of a cell,
 //! keeping their proportions.
 
+use std::sync::Arc;
+
 use craft_geom::{Affine, BezPath, FillRule, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
+
+mod backdrop;
+
+pub use backdrop::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterBackdrop};
 
 fn hundred() -> f64 {
     100.0
@@ -92,6 +98,8 @@ pub struct RepeaterGrid {
     /// boundary are drawn, whole.
     #[serde(default = "yes")]
     pub clipped: bool,
+    #[serde(default, skip_serializing_if = "RepeaterBackdrop::is_default")]
+    pub backdrop: RepeaterBackdrop,
 }
 
 impl RepeaterGrid {
@@ -113,6 +121,7 @@ impl RepeaterGrid {
             vertical_first: false,
             flips: RepeaterFlips::default(),
             clipped: true,
+            backdrop: RepeaterBackdrop::default(),
         }
     }
 
@@ -131,6 +140,7 @@ impl RepeaterGrid {
             && (-MAX_REPEATER_SHIFT..=MAX_REPEATER_SHIFT).contains(&self.shift_x)
             && (-MAX_REPEATER_SHIFT..=MAX_REPEATER_SHIFT).contains(&self.shift_y)
             && (0.0..=1000.0).contains(&self.content)
+            && self.backdrop.valid()
     }
 
     /// The steps from one cell to the next across (x) and down (y), before Fixed Tile Count.
@@ -172,8 +182,16 @@ impl RepeaterGrid {
         if a.determinant() < 0.0 {
             self.shift_y = -self.shift_y;
             self.reverse_rows = !self.reverse_rows;
+            if self.backdrop.rotate_by_tone {
+                self.backdrop.tone_rotation = -self.backdrop.tone_rotation;
+            }
         }
         self.angle = across.y.atan2(across.x).to_degrees();
+        if let Some(sample) = &mut self.backdrop.sample
+            && !Arc::make_mut(sample).transform(a)
+        {
+            self.backdrop.sample = None;
+        }
     }
 }
 
@@ -680,6 +698,15 @@ pub fn repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: &BezPath
 /// traversal beyond the work limit returns `None` too, so edits cannot accept a partial layout.
 /// A valid layout with no eligible cells returns an empty vector.
 pub fn checked_repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: &BezPath, rule: FillRule) -> Option<Vec<Affine>> {
+    Some(checked_repeater_instances(grid, source, boundary, rule)?.into_iter().map(|instance| instance.transform).collect())
+}
+
+pub(crate) struct RepeatInstance {
+    pub transform: Affine,
+    pub color: Option<[u8; 3]>,
+}
+
+pub(crate) fn checked_repeater_instances(grid: &RepeaterGrid, source: Rect, boundary: &BezPath, rule: FillRule) -> Option<Vec<RepeatInstance>> {
     let size = source.size();
     if !grid.valid() || !(size.width.is_finite() && size.height.is_finite()) || (size.width <= 1e-9 && size.height <= 1e-9) {
         return None;
@@ -737,8 +764,14 @@ pub fn checked_repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: 
                 flip_y ^= f.columns_vertical;
             }
             let flip = Affine::scale_non_uniform(if flip_x { -1.0 } else { 1.0 }, if flip_y { -1.0 } else { 1.0 });
-            let m = Affine::translate((frame * c.at).to_vec2()) * rotate * flip * Affine::scale(s) * to_origin * unrotate;
-            m.as_coeffs().iter().all(|v| v.is_finite()).then_some(m)
+            let center = frame * c.at;
+            let backdrop = &grid.backdrop;
+            let rgb = backdrop.sample.as_ref().map_or([255; 3], |sample| sample.color(center));
+            let (scale, turn) = if backdrop.reads_art() { backdrop.modifiers(rgb) } else { (1.0, 0.0) };
+            let transform =
+                Affine::translate(center.to_vec2()) * rotate * Affine::rotate(turn) * flip * Affine::scale(s * scale) * to_origin * unrotate;
+            let color = (backdrop.colorizer == BackdropMode::BackdropContent).then_some(rgb);
+            transform.is_finite().then_some(RepeatInstance { transform, color })
         })
         .collect()
 }
@@ -1074,7 +1107,7 @@ mod tests {
         source.transform(Affine::rotate(std::f64::consts::FRAC_PI_4), false);
         let boundary = crate::Node::path(crate::NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), crate::Appearance::default_art());
         let mut r = crate::RepeatSpec::repeater(vec![std::sync::Arc::new(source)], std::sync::Arc::new(boundary));
-        r.kind = crate::RepeatKind::Repeater(g);
+        r.kind = crate::RepeatKind::Repeater(Box::new(g));
         assert!(!r.repeater_fit_valid());
         assert_eq!(r.instances(None), 0);
         let repeated = std::sync::Arc::new(crate::Node::new(crate::NodeId(3), crate::NodeKind::Repeat(r)));

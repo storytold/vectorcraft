@@ -9302,6 +9302,14 @@ the cell at the boundary's center. With `fixedTileCount` on, each row and column
 moves its cells along it. With `clipped: true` (the default) the copies are clipped to the boundary, and a
 cell is drawn when its center, a corner or the middle of an edge is inside it, or its box meets the bounds of a boundary
 segment. With `clipped: false` only the copies whose cell center is inside the boundary are drawn, whole.
+With `scaling: "backdropContent"`, each copy samples the boundary artwork at its center. White gives
+`scaleMin` (default 20 percent) and black gives `scaleMax` (default 100 percent), with intermediate
+tones scaled in between. The two percentages are clamped to 0–1000 and the minimum must be at most
+the maximum. `rotateByTone: true` adds a clockwise rotation from zero for white to `toneRotation`
+for black (45 degrees by default, clamped to −360–360). `colorizer: "backdropContent"` gives each vector
+copy the color it reads. For symbol instances it uses the symbol's full-strength tint on solid paints.
+`scaling: "none"` and `colorizer: "none"` are the defaults. The boundary is
+sampled over white, and its appearance is kept if the Repeater is released.
 A Repeater draws at most 100,000 copies; the cells past that, in drawing order, are left out. `object.repeater.make` rejects a boundary with no filled area, and a supplied
 `boundary: null` is invalid. These are VectorCraft's own rules and defaults.
 `object.repeater.options` sets the same options on the selected Repeaters (or `ids`) as one undo step and returns

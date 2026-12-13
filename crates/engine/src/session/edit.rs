@@ -154,6 +154,7 @@ impl Session {
                         Arc::make_mut(&mut st.doc).prune_variable_bindings();
                     }
                     st.inline_resolved = resolved;
+                    cmd::repeater::refresh_backdrops(&before, Arc::make_mut(&mut st.doc));
                     if let Err(e) = symbol_synced {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {

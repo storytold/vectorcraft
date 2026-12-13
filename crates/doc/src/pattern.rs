@@ -17,12 +17,12 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
-use vectorcraft_color::Paint;
+use vectorcraft_color::{Color, Paint};
 
 use crate::Document;
 use crate::appearance::AppearanceItem;
 use crate::node::{Node, NodeId, NodeKind};
-use crate::repeater::RepeaterGrid;
+use crate::repeater::{RepeatInstance, RepeaterGrid};
 
 fn half() -> f64 {
     0.5
@@ -447,6 +447,49 @@ fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling) 
     }
 }
 
+/// Change the visible paints of a generated copy without adding a fill or stroke.
+fn color_repeat_copy(node: &mut Node, color: &Paint) {
+    if matches!(node.kind, NodeKind::SymbolInstance { .. }) {
+        node.appearance.set_fill(color.clone());
+        if let Some(fill) = node.appearance.fill_mut() {
+            fill.visible = true;
+            fill.opacity = 1.0;
+            fill.source_inks = None;
+        }
+        return;
+    }
+    let colorize = |paint: &mut Paint, inks: &mut crate::PaintSources| {
+        if !paint.is_none() {
+            *paint = color.clone();
+            *inks = None;
+        }
+    };
+    if !node.appearance.items.is_empty() {
+        for item in &mut node.appearance.items {
+            match item {
+                AppearanceItem::Fill(fill) => colorize(&mut fill.paint, &mut fill.source_inks),
+                AppearanceItem::Stroke(stroke) => colorize(&mut stroke.paint, &mut stroke.source_inks),
+            }
+        }
+    }
+    if let NodeKind::Text(text) = &mut node.kind {
+        for run in &mut text.runs {
+            colorize(&mut run.style.fill, &mut run.style.fill_source_inks);
+            colorize(&mut run.style.stroke, &mut run.style.stroke_source_inks);
+        }
+    }
+    if let NodeKind::Mesh(mesh) = &mut node.kind {
+        for point in &mut mesh.points {
+            point.set_paint(color);
+        }
+    }
+    if let Some(children) = node.children_mut() {
+        for child in children {
+            color_repeat_copy(Arc::make_mut(child), color);
+        }
+    }
+}
+
 fn zero_ids(n: &mut Node) {
     n.id = NodeId(0);
     if let Some(ch) = n.children_mut() {
@@ -566,8 +609,8 @@ pub enum RepeatKind {
     /// (90 = vertical axis).
     Mirror { angle: f64, center: Point },
     /// Copies of the source shapes on a grid that fills the last source node, the boundary
-    /// ([`crate::repeater`]).
-    Repeater(RepeaterGrid),
+    /// ([`crate::repeater`]). Box the options so they do not enlarge every document node.
+    Repeater(Box<RepeaterGrid>),
 }
 
 impl RepeatKind {
@@ -877,6 +920,10 @@ impl RepeatSpec {
         self.laid_out_in(bounds, &NestedCount::new(None))
     }
     fn laid_out_in(&self, bounds: Option<Rect>, count: &NestedCount) -> Vec<Affine> {
+        self.placed_in(bounds, count).into_iter().map(|instance| instance.transform).collect()
+    }
+
+    fn placed_in(&self, bounds: Option<Rect>, count: &NestedCount) -> Vec<RepeatInstance> {
         match &self.kind {
             RepeatKind::Repeater(grid) => {
                 #[cfg(test)]
@@ -886,16 +933,20 @@ impl RepeatSpec {
                 else {
                     return vec![];
                 };
-                crate::repeater::repeater_transforms(grid, b, &path.to_bezpath(), rule)
+                crate::repeater::checked_repeater_instances(grid, b, &path.to_bezpath(), rule).unwrap_or_default()
             }
-            kind => repeat_transforms(kind, bounds),
+            kind => repeat_transforms(kind, bounds).into_iter().map(|transform| RepeatInstance { transform, color: None }).collect(),
         }
     }
     /// [`Self::transforms`] with the source's bounds (as [`Self::source_bounds`] measures them)
     /// already at hand: measuring them again, at every level of nested Repeats, doubles the work.
     fn transforms_from(&self, doc: Option<&Document>, bounds: Option<Rect>) -> Vec<Affine> {
+        self.instances_from(doc, bounds).into_iter().map(|instance| instance.transform).collect()
+    }
+
+    fn instances_from(&self, doc: Option<&Document>, bounds: Option<Rect>) -> Vec<RepeatInstance> {
         let count = NestedCount::new(doc);
-        let mut v = self.laid_out_in(bounds, count.geometry());
+        let mut v = self.placed_in(bounds, count.geometry());
         // Each instance draws the Repeats in the source again, so nested ones multiply (a 500 × 500
         // grid of one is 62.5 billion instances): keep the first that fit the budget.
         v.truncate(self.kept(count.nodes(self.repeated())));
@@ -960,13 +1011,21 @@ impl RepeatSpec {
         cost
     }
     /// One copy of the repeated art placed by `m` (ids 0).
-    fn copy(&self, m: Affine) -> Node {
+    fn copy(&self, instance: RepeatInstance) -> Node {
+        let paint = instance.color.map(|rgb| {
+            let rgb = rgb.map(|value| f32::from(value) / 255.0);
+            let lab = vectorcraft_color::cms::lab::srgb_to_lab(rgb);
+            Paint::solid(Color::lab(lab.l, lab.a, lab.b))
+        });
         let children = self
             .repeated()
             .iter()
             .map(|s| {
                 let mut n = (**s).clone();
-                n.transform(m, false);
+                n.transform(instance.transform, false);
+                if let Some(paint) = &paint {
+                    color_repeat_copy(&mut n, paint);
+                }
                 zero_ids(&mut n);
                 Arc::new(n)
             })
@@ -977,7 +1036,7 @@ impl RepeatSpec {
     /// as [`Self::transforms`] keeps for `doc`. A clipped Repeater gives one clip group instead:
     /// its boundary, unpainted, clipping the copies.
     pub fn expand(&self, doc: Option<&Document>) -> Vec<Node> {
-        let copies: Vec<Node> = self.transforms(doc).into_iter().map(|m| self.copy(m)).collect();
+        let copies: Vec<Node> = self.instances_from(doc, self.source_bounds()).into_iter().map(|instance| self.copy(instance)).collect();
         match (&self.kind, self.boundary()) {
             (RepeatKind::Repeater(g), Some(b)) if g.clipped && !copies.is_empty() => {
                 let mut clip = (**b).clone();
@@ -1077,7 +1136,7 @@ impl RepeatSpec {
         let b = crate::live::nodes_bounds(&shapes).unwrap_or(Rect::new(0.0, 0.0, 10.0, 10.0));
         let mut source = shapes;
         source.push(boundary);
-        Self { kind: RepeatKind::Repeater(RepeaterGrid::for_source(b)), source }
+        Self { kind: RepeatKind::Repeater(Box::new(RepeaterGrid::for_source(b))), source }
     }
     /// Default radial repeat around the source (centre below it, radius = its height × 1.2).
     pub fn radial(source: Vec<Arc<Node>>, instances: u32, radius: Option<f64>) -> Self {
@@ -1642,6 +1701,51 @@ mod tests {
     }
 
     #[test]
+    fn generated_nested_repeaters_keep_transformed_samples_with_stationary_patterns() {
+        use crate::OpacityMask;
+        use crate::repeater::BackdropSample;
+
+        let sample = Arc::new(BackdropSample::new(1, 1, Affine::IDENTITY, vec![[0, 0, 0]]).unwrap());
+        for placement in ["fill", "stroke", "compound", "mask", "disabled mask", "solid"] {
+            let mut r = repeater(false);
+            let boundary = Arc::make_mut(r.source.last_mut().unwrap());
+            let patterned = Appearance::basic(pattern_paint("Backdrop"), Paint::None, 0.0);
+            match placement {
+                "fill" => boundary.appearance = patterned.into(),
+                "stroke" => boundary.appearance = Appearance::basic(Paint::None, pattern_paint("Backdrop"), 1.0).into(),
+                "compound" => {
+                    let mut child = sq(0.0, 0.0, 100.0);
+                    Arc::make_mut(&mut child).appearance = patterned.into();
+                    boundary.kind = NodeKind::Compound { children: vec![child], rule: craft_geom::FillRule::NonZero };
+                }
+                "mask" | "disabled mask" => {
+                    let mut art = sq(0.0, 0.0, 100.0);
+                    Arc::make_mut(&mut art).appearance = patterned.into();
+                    let mut mask = OpacityMask::new((*art).clone(), true);
+                    mask.disabled = placement == "disabled mask";
+                    boundary.extras_mut().mask = Some(Box::new(mask));
+                }
+                _ => {}
+            }
+            if let RepeatKind::Repeater(g) = &mut r.kind {
+                g.backdrop.sample = Some(sample.clone());
+            }
+            let outer = RepeatSpec::grid(vec![Arc::new(Node::new(NodeId(3), NodeKind::Repeat(r)))], 10.0, 10.0);
+            let transforms = outer.transforms(None);
+            assert!(transforms.iter().any(|m| *m != Affine::IDENTITY));
+            let copies = outer.expand(None);
+            assert_eq!(copies.len(), transforms.len());
+            for (copy, transform) in copies.iter().zip(transforms) {
+                let [inner] = copy.children().unwrap().as_slice() else { panic!("one nested source") };
+                let NodeKind::Repeat(r) = &inner.kind else { panic!("a nested Repeat") };
+                let RepeatKind::Repeater(g) = &r.kind else { panic!("a Repeater") };
+                let expected = BackdropSample::new(1, 1, transform, vec![[0, 0, 0]]).unwrap();
+                assert_eq!(g.backdrop.sample.as_deref(), Some(&expected), "{placement}: generated copies retain their sampled pixels");
+            }
+        }
+    }
+
+    #[test]
     fn an_unclipped_repeater_expands_to_whole_copies() {
         let r = repeater(false);
         let out = r.expand(None);
@@ -1910,14 +2014,14 @@ mod tests {
         let mut source = sq(0.0, 0.0, 10.0);
         for depth in 1..=6 {
             let r = RepeatSpec {
-                kind: RepeatKind::Repeater(RepeaterGrid {
+                kind: RepeatKind::Repeater(Box::new(RepeaterGrid {
                     extent_w: 10.0,
                     extent_h: 10.0,
                     space_x: 0.0,
                     space_y: 0.0,
                     fixed_tile_count: true,
                     ..RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0))
-                }),
+                })),
                 source: vec![source, sq(0.0, 0.0, 20.0)],
             };
             SOURCE_LAYOUTS.with(|n| n.set(0));
@@ -1935,7 +2039,7 @@ mod tests {
         let mut source = sq(0.0, 0.0, 10.0);
         for depth in 1..=6 {
             let r = RepeatSpec {
-                kind: RepeatKind::Repeater(RepeaterGrid {
+                kind: RepeatKind::Repeater(Box::new(RepeaterGrid {
                     angle: depth as f64 * 7.0,
                     extent_w: 10.0,
                     extent_h: 10.0,
@@ -1943,7 +2047,7 @@ mod tests {
                     space_y: 0.0,
                     fixed_tile_count: true,
                     ..RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0))
-                }),
+                })),
                 source: vec![source, sq(0.0, 0.0, 20.0)],
             };
             SOURCE_LAYOUTS.with(|n| n.set(0));
@@ -1965,7 +2069,7 @@ mod tests {
                 let mut source = sq(0.0, 0.0, 10.0);
                 for depth in 1..=5 {
                     let r = RepeatSpec {
-                        kind: RepeatKind::Repeater(RepeaterGrid {
+                        kind: RepeatKind::Repeater(Box::new(RepeaterGrid {
                             clipped: false,
                             angle: if rotated { depth as f64 * 7.0 } else { 0.0 },
                             extent_w: 10.0,
@@ -1974,7 +2078,7 @@ mod tests {
                             space_y: 0.0,
                             fixed_tile_count: true,
                             ..RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0))
-                        }),
+                        })),
                         source: vec![source, sq(0.0, 0.0, 20.0)],
                     };
                     for entry in 0..4 {

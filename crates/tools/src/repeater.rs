@@ -67,7 +67,7 @@ impl RepeaterHandles {
         let step = grid.step();
         let h = Self {
             id: *id,
-            grid: grid.clone(),
+            grid: grid.as_ref().clone(),
             frame,
             spacing_at: frame * Point::new(step.x / 2.0, step.y / 2.0),
             shift_x_at: frame * Point::new(grid.shift_x / 100.0 * step.x, step.y),
