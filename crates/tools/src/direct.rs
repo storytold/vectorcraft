@@ -450,7 +450,7 @@ impl DirectSelectionTool {
 /// Whether `id` may be picked while `scope` is isolated: it is that object, or it sits inside it.
 /// With no isolation, everything may be picked.
 pub(crate) fn in_scope(doc: &vectorcraft_doc::Document, scope: Option<NodeId>, id: NodeId) -> bool {
-    scope.is_none_or(|scope| doc.ancestry(id).is_some_and(|anc| anc.contains(&scope)))
+    crate::in_isolation(doc, scope, id)
 }
 
 /// Visit the nodes Direct Selection may pick. In isolation mode that is the isolated object and
