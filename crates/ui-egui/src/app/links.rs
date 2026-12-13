@@ -100,9 +100,7 @@ impl VectorcraftApp {
                     if n("modified") > 0 {
                         self.status(dialogs::missing_links::changed_on_disk_status(n("modified")));
                     }
-                    if let Some(warning) = r["warnings"].as_array().and_then(|warnings| warnings.first()).and_then(serde_json::Value::as_str) {
-                        self.status(warning);
-                    }
+                    self.report_link_scan_warnings(&r);
                 }
                 Err(e) => self.status(e.to_string()),
             }
@@ -142,6 +140,19 @@ impl VectorcraftApp {
             // or a file placed and changed meanwhile is first seen after the change, which is then
             // never acted on.
             ctx.request_repaint_after(std::time::Duration::from_secs_f64((last + 2.0 - now).clamp(0.0, 2.0)));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn report_link_scan_warnings(&mut self, result: &serde_json::Value) {
+        use crate::io::save::{notes_of, show_with_notes};
+        let notes = notes_of(result);
+        if let Some(first) = notes.first() {
+            let status = match notes.len() - 1 {
+                0 => first.clone(),
+                more => format!("{first} (+{more})"),
+            };
+            show_with_notes(self, status, notes);
         }
     }
 }
@@ -205,5 +216,17 @@ mod tests {
         let ctx = crate::testing::ui_context();
         app.open_url("file:///tmp/out.svg");
         assert_eq!(opened_in_frame(&mut app, &ctx), ["file:///tmp/out.svg"]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn automatic_link_scan_keeps_every_warning_in_status_notes() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let warnings = ["one.tif: The plate names changed", "two.tif: The plate names changed"];
+
+        app.report_link_scan_warnings(&serde_json::json!({ "warnings": warnings }));
+
+        assert_eq!(app.ui.status, "one.tif: The plate names changed (+1)");
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), warnings.map(str::to_owned).to_vec())));
     }
 }
