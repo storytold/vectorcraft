@@ -1165,8 +1165,8 @@ fn a_mesh_tool_click_keeps_a_stars_points() {
 }
 
 /// Create Gradient Mesh leaves a compound path of several paths, and a path of several subpaths,
-/// as it is (a mesh has one outline and no holes), lists it in `skipped` when other objects
-/// convert, and fails with no undo step when nothing else does; a compound path of one path
+/// as it is (a mesh has one outline and no holes), lists it in `skipped` and gives the reasons in
+/// `warning` when other objects convert, and fails with no undo step when nothing else does; a compound path of one path
 /// still converts.
 #[test]
 fn create_gradient_mesh_refuses_a_compound_path_of_several_subpaths() {
@@ -1200,9 +1200,20 @@ fn create_gradient_mesh_refuses_a_compound_path_of_several_subpaths() {
     assert_eq!(skipped.len(), 2);
     assert!(skipped[&ring.0].contains("a compound path can't become a gradient mesh"), "{skipped:?}");
     assert!(skipped[&two.0].contains("a path of several subpaths can't become a gradient mesh"), "{skipped:?}");
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert_eq!(warning, format!("{}; {}", skipped[&ring.0], skipped[&two.0]), "{r}");
     assert!(matches!(node(&s, ring).kind, NodeKind::Compound { .. }));
     assert!(matches!(node(&s, two).kind, NodeKind::Path { .. }));
     assert!(matches!(node(&s, one).kind, NodeKind::Mesh(_)));
+    // Two compound paths skipped for the same reason give that reason once.
+    let (outer, inner) = (rect(&mut s, 0.0, 400.0, 100.0, 100.0), rect(&mut s, 25.0, 425.0, 50.0, 50.0));
+    sel(&mut s, &[outer, inner]);
+    let ring2 = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let plain2 = rect(&mut s, 200.0, 400.0, 100.0, 100.0);
+    sel(&mut s, &[ring, ring2, plain2]);
+    let r = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    assert_eq!(r["skipped"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(r["warning"].as_str(), Some(skipped[&ring.0].as_str()), "{r}");
 }
 
 /// A mesh point's `color` with an alpha part (`#rrggbbaa` or `#rgba`) is refused and changes

@@ -108,6 +108,15 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
         r["index"] = json!(i);
     }
     if !skipped.is_empty() {
+        // The status bar shows `warning`, so it also carries why the skipped objects stayed as they
+        // are, each reason once: objects skipped for one reason give one message.
+        let mut reasons: Vec<&str> = vec![];
+        for reason in skipped.iter().filter_map(|k| k["reason"].as_str()) {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+        r["warning"] = json!(reasons.join("; "));
         r["skipped"] = json!(skipped);
     }
     Ok(r)
