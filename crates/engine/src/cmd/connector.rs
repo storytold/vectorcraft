@@ -106,6 +106,7 @@ pub(crate) fn refresh(doc: &mut Arc<Document>, prior_edit: Option<(&Document, &S
     }
     let mut routes = Vec::new();
     let mut groups = Vec::new();
+    let mut shapers = Vec::new();
     doc.walk(|node| {
         if let Some(connector) = node.extras().connector {
             routes.push((node, PreparedRoute::new(node, connector, prior_edit)));
@@ -115,9 +116,12 @@ pub(crate) fn refresh(doc: &mut Arc<Document>, prior_edit: Option<(&Document, &S
         {
             groups.push((node.id, group.path));
         }
+        if let Some(sources) = super::shaper::source_group(node) {
+            shapers.push((node.id, sources.id));
+        }
     });
     let any = routes.iter().any(|(_, route)| route.connector.is_some());
-    if let Some(order) = PlacementOrder::new(doc, &routes, groups) {
+    if let Some(order) = PlacementOrder::new(doc, &routes, groups, shapers) {
         let routes: Vec<_> = routes.into_iter().map(|(_, route)| route).collect();
         return order.refresh(doc, &routes, selection);
     }
@@ -216,27 +220,30 @@ struct PlacementOrder {
     groups: Vec<(NodeId, usize)>,
     steps: Vec<usize>,
     cyclic: Vec<bool>,
-    waiting_for_placement: Vec<bool>,
+    waiting_for_dependency: Vec<bool>,
 }
 
 impl PlacementOrder {
-    fn new(doc: &Document, routes: &[(&Node, PreparedRoute)], groups: Vec<(NodeId, NodeId)>) -> Option<Self> {
-        if groups.is_empty() {
+    fn new(doc: &Document, routes: &[(&Node, PreparedRoute)], groups: Vec<(NodeId, NodeId)>, shapers: Vec<(NodeId, NodeId)>) -> Option<Self> {
+        if groups.is_empty() && shapers.is_empty() {
             return None;
         }
         let route_by_id: HashMap<_, _> =
             routes.iter().enumerate().filter(|(_, (_, route))| route.connector.is_some()).map(|(i, (_, route))| (route.id, i)).collect();
         let groups: Vec<_> = groups.into_iter().filter_map(|(group, path)| Some((group, *route_by_id.get(&path)?))).collect();
-        if groups.is_empty() {
+        if groups.is_empty() && shapers.is_empty() {
             return None;
         }
         let placement_by_id: HashMap<_, _> =
             groups.iter().enumerate().map(|(i, &(group, guide))| (group, (routes.len() + i, routes[guide].1.id))).collect();
-        let mut dependencies = vec![Vec::new(); routes.len() + groups.len()];
+        // Shaper rebuilds in the session, but its sources and generated art can close a route cycle.
+        let shaper_start = routes.len() + groups.len();
+        let shaper_by_id: HashMap<_, _> = shapers.iter().enumerate().map(|(i, &(group, source))| (group, (shaper_start + i, source))).collect();
+        let mut dependencies = vec![Vec::new(); shaper_start + shapers.len()];
         let mut ancestry = HashMap::new();
         for (i, (_, route)) in routes.iter().enumerate() {
             let Some(spec) = route.connector else { continue };
-            // A route waits for the path placement that moves it or either of its bound shapes.
+            // Follow dependencies of the route itself and of both attached objects.
             let nodes = [Some(route.id), spec.start.map(|binding| binding.object), spec.end.map(|binding| binding.object)];
             for id in nodes.into_iter().flatten() {
                 let ancestors = ancestry.entry(id).or_insert_with(|| doc.ancestry(id).unwrap_or_default());
@@ -246,6 +253,14 @@ impl PlacementOrder {
                     {
                         dependencies[i].push(placement);
                     }
+                    if let Some(&(shaper, sources)) = shaper_by_id.get(&pair[0]) {
+                        // The originals feed the Shaper. A port on a generated face follows its result.
+                        if id == route.id && pair[1] == sources {
+                            dependencies[shaper].push(i);
+                        } else if id != route.id && pair[1] != sources {
+                            dependencies[i].push(shaper);
+                        }
+                    }
                 }
             }
             dependencies[i].sort_unstable();
@@ -254,9 +269,17 @@ impl PlacementOrder {
         for (i, &(_, guide)) in groups.iter().enumerate() {
             dependencies[routes.len() + i].push(guide);
         }
-        let waiting_for_placement = dependencies[..routes.len()].iter().map(|after| !after.is_empty()).collect();
+        let route_dependencies = &dependencies[..routes.len()];
+        if groups.is_empty() && route_dependencies.iter().all(Vec::is_empty) {
+            return None;
+        }
         let (steps, cyclic) = dependency_order(&dependencies);
-        Some(Self { groups, steps, cyclic, waiting_for_placement })
+        // Acyclic Shapers are refreshed by the session. Their routes can use the batched pass.
+        if groups.is_empty() && !cyclic[..routes.len()].contains(&true) {
+            return None;
+        }
+        let waiting_for_dependency = route_dependencies.iter().map(|after| !after.is_empty()).collect();
+        Some(Self { groups, steps, cyclic, waiting_for_dependency })
     }
 
     fn refresh(self, doc: &mut Arc<Document>, routes: &[PreparedRoute], selection: &mut Selection) -> Option<Arc<Document>> {
@@ -266,13 +289,13 @@ impl PlacementOrder {
             let boxes = doc.symbol_boxes();
             routes
                 .iter()
-                .zip(&self.waiting_for_placement)
+                .zip(&self.waiting_for_dependency)
                 .map(|(route, &waiting)| if waiting { None } else { doc.node(route.id).and_then(|node| route.change(node, doc, &boxes, false)) })
                 .collect()
         };
         for step in self.steps {
             if let Some(route) = routes.get(step) {
-                let change = if self.waiting_for_placement[step] {
+                let change = if self.waiting_for_dependency[step] {
                     doc.node(route.id).and_then(|node| route.change(node, doc, &doc.symbol_boxes(), self.cyclic[step]))
                 } else {
                     ready[step].take()
@@ -282,8 +305,7 @@ impl PlacementOrder {
                     rerouted[step] = change.path.is_some();
                     change.apply(Arc::make_mut(doc), route.id, selection);
                 }
-            } else {
-                let (group, guide) = self.groups[step - routes.len()];
+            } else if let Some(&(group, guide)) = self.groups.get(step - routes.len()) {
                 if rerouted[guide] {
                     let doc = Arc::make_mut(doc);
                     let placed = super::objects_on_path::place_groups(doc, &[group]);
@@ -610,6 +632,140 @@ mod tests {
     }
 
     #[test]
+    fn a_connector_follows_the_fill_rebuilt_after_editing_a_shaper_original() {
+        let (mut session, group, original, fill) = shaper_original_move_case();
+        let binding = json!({"object": fill, "port": "left"});
+        let wire = session.execute("connector.create", &json!({"start": [250, 150], "end": binding})).unwrap()["id"].clone();
+        let check = |session: &mut Session, expected_x: f64| {
+            let doc = &session.doc().unwrap().doc;
+            let port = Binding { object: fill, port: Port::Left }.resolve(doc, &doc.symbol_boxes()).unwrap().0;
+            assert!((port.x - expected_x).abs() < 1e-6, "{port:?}");
+            let connector = session.execute("connector.get", &json!({"id": wire})).unwrap();
+            assert_eq!(connector["end"], binding);
+            assert_eq!(connector["points"][1], json!([port.x, port.y]));
+        };
+        enter_shaper_construction(&mut session, group, original);
+        check(&mut session, 0.0);
+        session.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        check(&mut session, 10.0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        check(&mut session, 0.0);
+        session.execute("edit.redo", &json!({})).unwrap();
+        check(&mut session, 10.0);
+    }
+
+    #[test]
+    fn a_dimension_measures_the_fill_rebuilt_after_editing_a_shaper_original() {
+        let (mut session, group, original, fill) = shaper_original_move_case();
+        let dimension = NodeId(
+            session
+                .execute(
+                    "dimension.create",
+                    &json!({"source": {"kind": "extent", "node": fill}, "orientation": "horizontal", "options": {"units": "pt"}}),
+                )
+                .unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        let check = |session: &Session, expected_width: f64| {
+            let doc = &session.doc().unwrap().doc;
+            let width = doc.node(fill).unwrap().geometric_bounds().unwrap().width();
+            assert!((width - expected_width).abs() < 1e-6, "fill width is {width}");
+            let measured = doc.node(dimension).unwrap().extras().dimension.as_deref().unwrap();
+            assert_eq!(measured.source.as_ref().unwrap().nodes(), vec![fill]);
+            assert!((measured.length - width).abs() < 1e-6, "dimension measures {}; fill width is {width}", measured.length);
+        };
+        enter_shaper_construction(&mut session, group, original);
+        check(&session, 150.0);
+        session.execute("object.move", &json!({"dx": 10, "dy": 0})).unwrap();
+        check(&session, 140.0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        check(&session, 150.0);
+        session.execute("edit.redo", &json!({})).unwrap();
+        check(&session, 140.0);
+    }
+
+    fn shaper_original_move_case() -> (Session, NodeId, NodeId, NodeId) {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 500})).unwrap();
+        let left = session.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        session.execute("paint.setFill", &json!({"ids": [left], "color": "#ff0000"})).unwrap();
+        let right = session.execute("shape.rectangle", &json!({"x": 50, "y": 0, "width": 100, "height": 100})).unwrap()["id"].clone();
+        session.execute("paint.setFill", &json!({"ids": [right], "color": "#0000ff"})).unwrap();
+        let group = NodeId(
+            session
+                .execute("shaper.scribble", &json!({"ids": [left, right], "points": [[25, 20], [75, 35], [30, 50], [125, 65], [75, 80], [125, 85]]}))
+                .unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        let fill = only_shaper_fill(&session, group);
+        (session, group, NodeId(left.as_u64().unwrap()), fill)
+    }
+
+    fn enter_shaper_construction(session: &mut Session, group: NodeId, original: NodeId) {
+        use crate::ViewInfo;
+        use vectorcraft_tools::{PointerEvent, PointerKind};
+
+        session.execute("select.set", &json!({"ids": [group]})).unwrap();
+        let view = ViewInfo { smart_guides: false, ..Default::default() };
+        session.select_tool("shaper", view).unwrap();
+        session.pointer(&PointerEvent::new(PointerKind::DoubleClick, 25.0, 50.0), view).unwrap();
+        session.select_tool("selection", view).unwrap();
+        assert_eq!(session.doc().unwrap().selection.objects, vec![original]);
+    }
+
+    /// These fixtures have one generated fill, and its identity survives a source edit.
+    fn only_shaper_fill(session: &Session, group: NodeId) -> NodeId {
+        let doc = &session.doc().unwrap().doc;
+        let mut fills = doc
+            .node(group)
+            .unwrap()
+            .children()
+            .unwrap()
+            .iter()
+            .filter(|node| node.name.as_deref().is_some_and(|name| name.starts_with(vectorcraft_doc::shaper::FILL_PREFIX)));
+        let fill = fills.next().unwrap().id;
+        assert!(fills.next().is_none());
+        fill
+    }
+
+    #[test]
+    fn a_connector_in_a_shaper_feedback_cycle_keeps_its_endpoints_and_binding() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
+        let shape = session.execute("shape.rectangle", &json!({"x": 150, "y": 140, "width": 100, "height": 120})).unwrap()["id"].clone();
+        session.execute("paint.setFill", &json!({"ids": [shape], "color": "#54c97c"})).unwrap();
+        let wire = NodeId(
+            session.execute("connector.create", &json!({"start": [100, 100], "end": [310, 300], "route": "elbow"})).unwrap()["id"].as_u64().unwrap(),
+        );
+        let group = NodeId(
+            session.execute("shaper.scribble", &json!({"ids": [shape, wire], "points": [[165, 176], [183, 184], [169, 197]]})).unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        let fill = only_shaper_fill(&session, group);
+        let binding = Binding { object: fill, port: Port::Left };
+        let doc = &session.doc().unwrap().doc;
+        let port = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
+        let original = ends(doc.node(wire).unwrap().path_data().unwrap()).unwrap();
+        assert!(original[1].distance(port) > 1.0);
+
+        session
+            .edit("Bind connector", |doc, _| {
+                doc.node_mut(wire).unwrap().extras_mut().connector.as_mut().unwrap().end = Some(binding);
+                Ok(())
+            })
+            .unwrap();
+        for x in [410, 450] {
+            session.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 10, "height": 20})).unwrap();
+            let connector = session.execute("connector.get", &json!({"id": wire})).unwrap();
+            assert_eq!(connector["end"], json!(binding));
+            assert_eq!(connector["points"], json!(original.map(|point| [point.x, point.y])));
+        }
+    }
+
+    #[test]
     fn an_ordinary_connector_move_updates_the_dimension_of_a_rebuilt_shaper_fill() {
         let mut session = Session::new();
         session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
@@ -624,19 +780,9 @@ mod tests {
             session.execute("shaper.scribble", &json!({"ids": [shape, wire], "points": [[165, 176], [183, 184], [169, 197]]})).unwrap()["id"]
                 .as_u64()
                 .unwrap();
-        let fill = {
-            let doc = &session.doc().unwrap().doc;
-            let mut fills = doc
-                .node(NodeId(shaper))
-                .unwrap()
-                .children()
-                .unwrap()
-                .iter()
-                .filter(|node| node.name.as_deref().is_some_and(|name| name.starts_with(vectorcraft_doc::shaper::FILL_PREFIX)));
-            let fill = fills.next().unwrap().id;
-            assert!(fills.next().is_none());
-            fill
-        };
+        let fill = only_shaper_fill(&session, NodeId(shaper));
+        let binding = json!({"object": fill, "port": "left"});
+        let outgoing = session.execute("connector.create", &json!({"start": [350, 130], "end": binding})).unwrap()["id"].clone();
         let dimension = session
             .execute(
                 "dimension.create",
@@ -645,20 +791,24 @@ mod tests {
             .unwrap()["id"]
             .as_u64()
             .unwrap();
-        let check_fill_and_measurement = |session: &Session, expected_left: f64| {
+        let check_fill_and_measurement = |session: &mut Session, expected_left: f64| {
             let doc = &session.doc().unwrap().doc;
             let bounds = doc.node(fill).unwrap().geometric_bounds().unwrap();
             assert!((bounds.min_x() - expected_left).abs() < 1e-6 && (bounds.max_x() - 250.0).abs() < 1e-6, "{bounds:?}");
             let d = doc.node(NodeId(dimension)).unwrap().extras().dimension.as_deref().unwrap();
             assert_eq!(d.source.as_ref().unwrap().nodes(), vec![fill]);
             assert!((d.length - bounds.width()).abs() < 1e-6, "dimension measures {}; fill width is {}", d.length, bounds.width());
+            let port = Binding { object: fill, port: Port::Left }.resolve(doc, &doc.symbol_boxes()).unwrap().0;
+            let connector = session.execute("connector.get", &json!({"id": outgoing})).unwrap();
+            assert_eq!(connector["end"], binding);
+            assert_eq!(connector["points"][1], json!([port.x, port.y]));
         };
-        check_fill_and_measurement(&session, 205.0);
+        check_fill_and_measurement(&mut session, 205.0);
         session.execute("object.move", &json!({"ids": [target], "dx": 20, "dy": 0})).unwrap();
-        check_fill_and_measurement(&session, 215.0);
+        check_fill_and_measurement(&mut session, 215.0);
         session.execute("edit.undo", &json!({})).unwrap();
-        check_fill_and_measurement(&session, 205.0);
+        check_fill_and_measurement(&mut session, 205.0);
         session.execute("edit.redo", &json!({})).unwrap();
-        check_fill_and_measurement(&session, 215.0);
+        check_fill_and_measurement(&mut session, 215.0);
     }
 }

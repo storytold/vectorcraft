@@ -19,14 +19,11 @@ pub(crate) fn previews_run() -> usize {
     PREVIEWS.get()
 }
 
-fn refresh_shaper(before: &Document, doc: &mut Arc<Document>, connector_changed: bool) -> Result<bool> {
-    // An ordinary connector move can rebuild the path a dimension measured earlier in this edit.
-    let before_shaper = (connector_changed && doc.dimensions).then(|| doc.clone());
-    let changed = cmd::shaper::refresh(before, Arc::make_mut(doc))?;
-    if changed && let Some(before_shaper) = before_shaper {
-        cmd::dimension::refresh(&before_shaper, Arc::make_mut(doc))?;
-    }
-    Ok(changed)
+fn refresh_shaper_and_dimensions(before: &Document, doc: &mut Document) -> Result<(bool, bool)> {
+    let shaper_changed = cmd::shaper::refresh(before, doc)?;
+    // A dimension on a generated face measures the geometry from this edit.
+    let dimension_changed = cmd::dimension::refresh(before, doc)?;
+    Ok((shaper_changed, dimension_changed))
 }
 
 impl Session {
@@ -154,8 +151,6 @@ impl Session {
         let before_sel = st.selection.clone();
         // The Global Edit members the edit reached besides the selection.
         let mut spread = vec![];
-        let mut dim_changed = false;
-        let mut connector_changed = false;
         // Objects attached to a path follow it, and dimensions follow the art they measure.
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection);
         let result = match edited.and_then(|v| {
@@ -173,17 +168,15 @@ impl Session {
             // Pixel-aligned members that placing moved go back on the pixel grid.
             cmd::keep_aligned_in(doc, &placed);
             if let Some(before_route) = cmd::connector::refresh(&mut st.doc, Some((&before, &before_sel)), &mut st.selection) {
-                connector_changed = true;
                 let doc = Arc::make_mut(&mut st.doc);
                 let placed = cmd::objects_on_path::refresh(&before_route, doc);
                 cmd::keep_aligned_in(doc, &placed);
             }
-            dim_changed = cmd::dimension::refresh(&before, Arc::make_mut(&mut st.doc))?;
             Ok(v)
         }) {
-            Ok(v) => match refresh_shaper(&before, &mut st.doc, connector_changed) {
+            Ok(v) => match refresh_shaper_and_dimensions(&before, Arc::make_mut(&mut st.doc)) {
                 Err(e) => Err(e),
-                Ok(shaper_changed) => {
+                Ok((shaper_changed, dim_changed)) => {
                     // Attached Shaper groups whose art was rebuilt go back on their path.
                     if shaper_changed || dim_changed {
                         let doc = Arc::make_mut(&mut st.doc);
@@ -239,9 +232,9 @@ impl Session {
                         }
                     }
                     let synced_art = symbol_synced.and_then(|()| {
-                        // Instances show the final edited symbol. Art built from or laid out
-                        // against a connector follows its final geometry.
-                        if st.doc.symbol_edit.is_some()
+                        // Final symbol art or a rebuilt Shaper face can move a port. Art built from
+                        // or laid out against a connector follows its final geometry.
+                        if (st.doc.symbol_edit.is_some() || shaper_changed)
                             && let Some(before_route) = cmd::connector::refresh(&mut st.doc, None, &mut st.selection)
                         {
                             let doc = Arc::make_mut(&mut st.doc);
