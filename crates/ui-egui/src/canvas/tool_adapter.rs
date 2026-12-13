@@ -262,6 +262,10 @@ impl<'a> SessionTool<'a> {
         if !busy_tool(&app) || !matches!(key, EngineKey::Left | EngineKey::Right | EngineKey::Up | EngineKey::Down | EngineKey::Digit(_)) {
             return false;
         }
+        // Quick Pen claims the plain arrows it uses. A modified arrow must not be retried as a plain one.
+        if app.session.tool_id() == vectorcraft_tools::quickpen::ID {
+            return true;
+        }
         let r = app.session.tool_key(key, Mods::default(), self.view);
         apply_requests(&mut app, r);
         true
@@ -535,10 +539,22 @@ impl CanvasTool for SessionTool<'_> {
                     (false, _, true) => (EngineKey::Up, Key::Up),
                     (false, _, false) => (EngineKey::Down, Key::Down),
                 };
+                let patterns_only = with.contains(&Key::Backtick);
+                let quick_pen_vertical =
+                    matches!(k, EngineKey::Up | EngineKey::Down) && self.app().session.tool_id() == vectorcraft_tools::quickpen::ID;
+                if quick_pen_vertical && fire_arrow_shortcut(&self.app(), *mods, arrow) {
+                    return true;
+                }
+                if quick_pen_vertical && patterns_only {
+                    if !self.busy_key(k) {
+                        crate::shortcuts::nudge(&mut self.app(), *direction, *mods, true);
+                    }
+                    return true;
+                }
                 if self.send_key(k, tool_mods(*mods, space)) || self.busy_key(k) {
                     return true;
                 }
-                canvas_arrow(&mut self.app(), *direction, *mods, arrow, with.contains(&Key::Backtick));
+                canvas_arrow(&mut self.app(), *direction, *mods, arrow, patterns_only);
                 true
             }
             ToolKey::Delete { forward, .. } => self.send_key(if *forward { EngineKey::Delete } else { EngineKey::Backspace }, held),
@@ -656,6 +672,13 @@ fn canvas_has_keys(app: &VectorcraftApp, canvas: egui::Id) -> bool {
 /// moves the selection, with Backtick held (`patterns_only`) only its pattern paint. A panel's own arrows (a page
 /// preview's) are not the canvas's.
 fn canvas_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::keymap::Mods, arrow: Key, patterns_only: bool) {
+    if !fire_arrow_shortcut(app, mods, arrow) {
+        crate::shortcuts::nudge(app, direction, mods, patterns_only);
+    }
+}
+
+/// Run the application's binding for a canvas arrow, if there is one.
+fn fire_arrow_shortcut(app: &VectorcraftApp, mods: craft::keymap::Mods, arrow: Key) -> bool {
     let chord = Chord::new(mods, arrow);
     let ctx = app.ui_ctx.clone();
     let bound = ctx.as_ref().and_then(craft::ui::runtime::commands::keymap).and_then(|keymap| {
@@ -669,12 +692,9 @@ fn canvas_arrow(app: &mut VectorcraftApp, direction: egui::Vec2, mods: craft::ke
             _ => None,
         }
     });
-    match ctx.zip(bound) {
-        Some((ctx, command)) => {
-            craft::ui::runtime::commands::fire(&ctx, command, craft::ui::runtime::commands::FireSource::Key);
-        }
-        None => crate::shortcuts::nudge(app, direction, mods, patterns_only),
-    }
+    let Some((ctx, command)) = ctx.zip(bound) else { return false };
+    craft::ui::runtime::commands::fire(&ctx, command, craft::ui::runtime::commands::FireSource::Key);
+    true
 }
 
 /// The selected Rotate View tool: the framework's [`craft::ui::canvas::RotateViewTool`] turns the view under a drag,

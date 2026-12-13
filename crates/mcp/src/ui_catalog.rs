@@ -756,7 +756,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "tool.quickPen.flipArc",
         "Flip Arc",
         "",
-        "{} flip the last sharp-corner arc of the path the Quick Pen tool is drawing to the other side of its chord, as C and the toolbar's Flip Arc button do, as one undo step; first finishes any pending tool edit (which can change the document), then returns false, changing nothing more, when the Quick Pen tool is not active, no path is being drawn or the last piece is not a sharp-corner arc",
+        "{} flip the Quick Pen arc to the other side of its chord, as C and the toolbar's Flip Arc button do. The aimed arc takes precedence over the last placed arc. Sharp-corner arcs and continuous arcs without an incoming direction can flip. Flipping a preview leaves the document alone, and flipping a placed arc adds one undo step. Finishes any pending tool edit first and returns false if no arc can flip",
     ),
     (
         "tool.quickPen.arcLarger",

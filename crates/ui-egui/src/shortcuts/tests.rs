@@ -1713,6 +1713,44 @@ fn brackets_size_the_quick_pen_arc_being_dragged() {
     assert_ne!(after[1], before[1], "the arc being dragged is drawn again with the new size");
 }
 
+/// Canvas arrows choose the side of an aimed Quick Pen arc. They still nudge a line, and a reassigned arrow runs its shortcut.
+#[test]
+fn quick_pen_arrows_choose_an_arc_side_with_nudge_and_shortcut_fallbacks() {
+    use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
+    let mut app = new_app();
+    app.select_tool(vectorcraft_tools::quickpen::ID);
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    let v = app.view_info();
+    let pointer = |app: &mut VectorcraftApp, kind, x| app.session.pointer(&PointerEvent::new(kind, x, 150.0), v).unwrap();
+    pointer(&mut app, PointerKind::Down, 100.0);
+    pointer(&mut app, PointerKind::Up, 100.0);
+    pointer(&mut app, PointerKind::Move, 200.0);
+    app.session.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "sharpArc"})).unwrap();
+    let art = app.session.active().unwrap().doc.clone();
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    assert_eq!(app.session.tool_key_toggle_state(ToolKey::Letter('c'), v), Some(true));
+    assert_eq!(app.session.active().unwrap().doc, art, "the aimed arc keeps the anchor in place");
+    bind(&mut app, "view.rulers", "Up");
+    key_frame(&mut app, &ctx, vec![]);
+    let rows = app.run("shortcuts.list", json!({"query": "view.rulers"})).unwrap();
+    assert_eq!(rows[0]["id"], "view.rulers");
+    assert_eq!(rows[0]["overridden"], true);
+    let rulers = app.ui.view.rulers;
+    key_frame(&mut app, &ctx, tap(Key::ArrowUp, Modifiers::NONE));
+    assert_ne!(app.ui.view.rulers, rulers, "the reassigned key toggled rulers");
+    assert_eq!(app.session.tool_key_toggle_state(ToolKey::Letter('c'), v), Some(true), "the reassigned key did not choose the other side");
+    // A line uses the regular canvas nudge.
+    app.session.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": "line"})).unwrap();
+    pointer(&mut app, PointerKind::Down, 200.0);
+    pointer(&mut app, PointerKind::Up, 200.0);
+    let ids = app.session.active().unwrap().selection.objects.clone();
+    let before = app.session.active().unwrap().doc.bounds_of(&ids, false);
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    let after = app.session.active().unwrap().doc.bounds_of(&ids, false);
+    assert_ne!(after, before, "Down nudges with Line selected");
+}
+
 /// With the Live Paint Bucket a plain Right picks the next swatch; Alt+Right and Shift+Right do not.
 #[test]
 fn live_paint_bucket_takes_only_plain_arrows_for_swatches() {

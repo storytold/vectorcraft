@@ -741,10 +741,8 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Ok(Value::Null)
         }
         "tool.quickPen.flipArc" => {
-            // C's flip, for the toolbar's Flip Arc button: false, with nothing changed beyond the
-            // edit finished first, while the last piece of the path being drawn is not a sharp-corner
-            // arc. Input held for an edit is finished first, so the key is made now rather than
-            // held; when that fails the error is returned and the flip is not made.
+            // The toolbar uses the same flip target as C. Settle queued input first so the command
+            // reports whether the flip was available when it ran.
             match app.session.finish_tool_edit() {
                 Ok(reqs) => crate::canvas::apply_requests(app, Ok(reqs)),
                 Err(e) => return Some(Err(e.to_string())),

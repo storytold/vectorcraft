@@ -1,5 +1,5 @@
 //! The Quick Pen toolbar: it shows while the Quick Pen tool is active, its buttons set the tool's
-//! action and flip the last sharp-corner arc, it follows the drawing beside the path's last point,
+//! action and flip arcs, it follows the drawing beside the path's last point,
 //! and its More Options menu's commands hide it, pin it and reset its place.
 
 use craft_geom::{Point, SubPath};
@@ -217,6 +217,35 @@ fn the_toolbar_follows_the_drawing_and_flips_the_last_arc() {
         escape(rig);
         let r = bar(rig).unwrap();
         assert!(rests(rig, r), "{r:?} is back at the bottom of the canvas");
+    });
+}
+
+/// The toolbar can flip the first Continuous Arc before placement, and reports the chosen preview side.
+#[test]
+fn the_toolbar_reports_the_preview_side_and_disables_tangent_flips() {
+    use craft::behavior::Mixed;
+    let mut app = app();
+    on_canvas(&mut app, |rig| {
+        rig.click("Continuous Arc");
+        click_doc(rig, 100.0, 150.0);
+        let flip = rig.target("Flip Arc").unwrap();
+        assert!(!rig.fx.tree().is_disabled_key(flip.node));
+        assert_eq!(rig.fx.tree().toggled_of(flip.node), Some(Mixed::Same(false)));
+        rig.click("Flip Arc");
+        let flip = rig.target("Flip Arc").unwrap();
+        assert_eq!(rig.fx.tree().toggled_of(flip.node), Some(Mixed::Same(true)));
+        click_doc(rig, 200.0, 150.0);
+        assert!(paths(&rig.app())[0].anchors[1].p.y > 150.0);
+        rig.click("Flip Arc");
+        let flip = rig.target("Flip Arc").unwrap();
+        assert_eq!(rig.fx.tree().toggled_of(flip.node), Some(Mixed::Same(false)), "the state follows the placed arc too");
+        assert!(paths(&rig.app())[0].anchors[1].p.y < 150.0);
+        let mut app = rig.app();
+        let view = app.view_info();
+        app.session.pointer(&PointerEvent::new(PointerKind::Move, 250.0, 190.0), view).unwrap();
+        drop(app);
+        let flip = rig.target("Flip Arc").unwrap();
+        assert!(rig.fx.tree().is_disabled_key(flip.node), "the next arc has to follow the incoming tangent");
     });
 }
 

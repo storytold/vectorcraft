@@ -134,6 +134,71 @@ fn c_flips_and_brackets_size_the_last_sharp_arc() {
     assert!(!s.tool_claims_key(ToolKey::Letter('c'), view()));
 }
 
+/// C changes the first arc before it is placed and can flip that same arc after placement.
+#[test]
+fn c_flips_the_first_arc_before_and_after_placement() {
+    for (action, rubber_band) in [("sharpArc", true), ("continuousArc", true), ("continuousArc", false)] {
+        let mut s = session();
+        quick_pen(&mut s);
+        s.prefs.pen_rubber_band = rubber_band;
+        s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": action})).unwrap();
+        click(&mut s, 100.0, 300.0);
+        let undo = undo_steps(&s);
+        s.pointer(&PointerEvent::new(PointerKind::Move, 300.0, 300.0), view()).unwrap();
+        let preview = s.overlays(view());
+        assert!(s.tool_claims_key(ToolKey::Letter('c'), view()), "{action} can flip before placement");
+        key(&mut s, ToolKey::Letter('c'));
+        assert_eq!(undo_steps(&s), undo, "flipping a preview leaves the document alone");
+        if rubber_band {
+            assert_ne!(s.overlays(view()), preview, "{action} shows the flipped preview without another pointer move");
+        }
+        click(&mut s, 300.0, 300.0);
+        assert!(only_path(&s).anchors.get(1).unwrap().p.distance(pt(200.0, 400.0)) < 1e-9, "{action} was placed below the chord");
+        assert!(s.tool_claims_key(ToolKey::Letter('c'), view()));
+        key(&mut s, ToolKey::Letter('c'));
+        assert!(only_path(&s).anchors.get(1).unwrap().p.distance(pt(200.0, 200.0)) < 1e-9, "{action} was flipped back above the chord");
+        assert_eq!(undo_steps(&s), undo + 2);
+    }
+}
+
+/// Arrows choose a side even when the chord reverses, and leave a tangent-following arc alone.
+#[test]
+fn arrows_choose_the_aimed_or_dragged_arc_side() {
+    for (start, end, down) in [
+        (pt(100.0, 300.0), pt(300.0, 300.0), pt(200.0, 400.0)),
+        (pt(300.0, 300.0), pt(100.0, 300.0), pt(200.0, 400.0)),
+        (pt(200.0, 200.0), pt(200.0, 400.0), pt(300.0, 300.0)),
+    ] {
+        let mut s = session();
+        quick_pen(&mut s);
+        key(&mut s, ToolKey::AltTap);
+        click(&mut s, start.x, start.y);
+        let undo = undo_steps(&s);
+        s.pointer(&PointerEvent::new(PointerKind::Move, end.x, end.y), view()).unwrap();
+        assert!(s.tool_claims_key(ToolKey::Up, view()));
+        assert!(!s.tool_claims_key_with(ToolKey::Up, Mods { shift: true, ..Mods::default() }, view()));
+        key(&mut s, ToolKey::Up);
+        let up = s.overlays(view());
+        key(&mut s, ToolKey::Up);
+        assert_eq!(s.overlays(view()), up, "Up leaves the arc on the chosen side");
+        key(&mut s, ToolKey::Down);
+        assert_ne!(s.overlays(view()), up);
+        s.pointer(&PointerEvent::new(PointerKind::Down, end.x, end.y), view()).unwrap();
+        assert!(only_path(&s).anchors.get(1).unwrap().p.distance(down) < 1e-9);
+        key(&mut s, ToolKey::Up);
+        let other_side = pt(start.x + end.x - down.x, start.y + end.y - down.y);
+        assert!(only_path(&s).anchors.get(1).unwrap().p.distance(other_side) < 1e-9);
+        key(&mut s, ToolKey::Down);
+        s.pointer(&PointerEvent::new(PointerKind::Up, end.x, end.y), view()).unwrap();
+        assert!(only_path(&s).anchors.get(1).unwrap().p.distance(down) < 1e-9);
+        assert_eq!(undo_steps(&s), undo + 1);
+        s.pointer(&PointerEvent::new(PointerKind::Move, end.x + 40.0, end.y + 40.0), view()).unwrap();
+        for k in [ToolKey::Up, ToolKey::Down, ToolKey::Letter('c')] {
+            assert!(!s.tool_claims_key(k, view()), "the next arc follows the incoming curve");
+        }
+    }
+}
+
 /// The drawing end (where the Quick Pen toolbar sits beside) is the path's last point with the
 /// direction it arrives in: none before the first click, no direction for one point, and none
 /// once Escape ends the path.
