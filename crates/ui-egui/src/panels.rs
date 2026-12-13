@@ -854,7 +854,7 @@ pub(crate) struct PaintInputs {
     /// Whether a selected object is a gradient mesh or could hold one, which the document revision
     /// and the selection settle.
     may_hold_mesh: bool,
-    mesh_points: Option<Value>,
+    mesh_points: Option<vectorcraft_tools::meshedit::MeshPointSelection>,
     defaults: (Paint, Paint),
 }
 
@@ -872,7 +872,7 @@ impl PaintInputs {
             item: s.appearance_item(),
             tool: (s.tool_paints(false), s.tool_paints(true)),
             may_hold_mesh,
-            mesh_points: mesh_picks(app, may_hold_mesh),
+            mesh_points: mesh_picks(app, may_hold_mesh).cloned(),
             defaults: (s.paint.fill.clone(), s.paint.stroke.clone()),
         })
     }
@@ -892,18 +892,20 @@ impl PaintInputs {
             && self.selection.3 == st.selection.on_path_member
             && (!defaults || (self.defaults.0 == s.paint.fill && self.defaults.1 == s.paint.stroke))
             // The revision and selection match, so `may_hold_mesh` still holds.
-            && self.mesh_points == mesh_picks(app, self.may_hold_mesh)
+            && match (&self.mesh_points, mesh_picks(app, self.may_hold_mesh)) {
+                (Some(then), Some(now)) => Arc::ptr_eq(then, now),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 
-/// The active tool's picked gradient mesh points (its `meshPoints` option); `None` for a tool that
-/// picks none or unless `may_hold_mesh`, when the options are not read.
-fn mesh_picks(app: &VectorcraftApp, may_hold_mesh: bool) -> Option<Value> {
-    let s = &app.session;
-    if !may_hold_mesh || !vectorcraft_engine::Session::picks_mesh_points(s.tool_id()) {
+/// The point selection matters to the proxies only when selected artwork can hold a gradient mesh.
+fn mesh_picks(app: &VectorcraftApp, may_hold_mesh: bool) -> Option<&vectorcraft_tools::meshedit::MeshPointSelection> {
+    if !may_hold_mesh {
         return None;
     }
-    s.tool_options().get("meshPoints").cloned()
+    app.session.tool_mesh_points()
 }
 
 #[cfg(test)]

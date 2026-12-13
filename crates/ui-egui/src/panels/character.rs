@@ -713,6 +713,9 @@ pub(crate) fn preview_base(app: &VectorcraftApp) -> Option<&vectorcraft_doc::Doc
 
 /// The text object the Type tool is editing and its selection, clamped to that object's text in `doc`.
 fn editing_in(app: &VectorcraftApp, doc: &vectorcraft_doc::Document) -> Option<(NodeId, usize, usize)> {
+    if !app.session.tool_has_text_selection() {
+        return None;
+    }
     let o = app.session.tool_options();
     let id = NodeId(o.get("editing")?.as_u64()?);
     let len = match &doc.node(id)?.kind {
