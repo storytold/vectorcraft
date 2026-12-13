@@ -85,7 +85,7 @@ impl Session {
             let placed = cmd::objects_on_path::refresh(&before, doc);
             // Pixel-aligned members that placing moved go back on the pixel grid.
             cmd::keep_aligned_in(doc, &placed);
-            cmd::connector::refresh(&before, doc, &before_sel);
+            cmd::connector::refresh(doc, Some((&before, &before_sel)), &mut st.selection);
             dim_changed = cmd::dimension::refresh(&before, doc)?;
             Ok(v)
         }) {
@@ -145,6 +145,10 @@ impl Session {
                                 cmd::threads::reflow(&resynced, Arc::make_mut(&mut st.doc));
                             }
                         }
+                    }
+                    // Instances now show the final edited symbol, so their attached paths use its new bounds.
+                    if symbol_synced.is_ok() && st.doc.symbol_edit.is_some() {
+                        cmd::connector::refresh(Arc::make_mut(&mut st.doc), None, &mut st.selection);
                     }
                     // Asset Export: assets let go of deleted art.
                     if !st.doc.assets.is_empty() {

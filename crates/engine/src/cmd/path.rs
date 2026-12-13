@@ -1234,6 +1234,12 @@ fn reverse(s: &mut Session, p: &Value) -> Result<Value> {
         // The stroke's width profile and pen recordings turn with the path, read before it turns.
         if let Some(n) = d.node_mut(*id) {
             vectorcraft_doc::blend::reverse_stroke_records(n, &flip);
+            if flip.first() == Some(&true)
+                && let Some(mut connector) = n.extras().connector
+            {
+                std::mem::swap(&mut connector.start, &mut connector.end);
+                n.extras_mut().connector = Some(connector);
+            }
         }
         let path = path_mut(&mut d, *id)?;
         for (sp, f) in path.subpaths.iter_mut().zip(&flip) {

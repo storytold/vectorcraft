@@ -95,7 +95,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Keep updates in the same history step as the edit that moved a bound object. An ordinary
 /// anchor edit can detach one end; unrelated edits leave the connector's geometry alone.
-pub(crate) fn refresh(before: &Document, doc: &mut Document, selection: &Selection) {
+pub(crate) fn refresh(doc: &mut Document, prior_edit: Option<(&Document, &Selection)>, selection: &mut Selection) {
     if !doc.connectors {
         return;
     }
@@ -113,9 +113,12 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document, selection: &Selecti
             return;
         };
         any = true;
-        if let Some(old_path) = before.node(node.id).and_then(Node::path_data)
+        if let Some((before, selected)) = prior_edit
+            && let Some(old) = before.node(node.id)
+            && old.extras().connector == Some(connector)
+            && let Some(old_path) = old.path_data()
             && let Some([old_a, old_b]) = ends(old_path)
-            && let Some(anchors) = selection.anchors.get(&node.id)
+            && let Some(anchors) = selected.anchors.get(&node.id)
         {
             if a != old_a && anchors.contains(&(0, 0)) {
                 connector.start = None;
@@ -143,9 +146,25 @@ pub(crate) fn refresh(before: &Document, doc: &mut Document, selection: &Selecti
         if let Some((_, Some(new))) = edit
             && let Some(path) = node.path_data_mut()
         {
+            if let (Some(old_last), Some(new_last)) = (last_anchor(path), last_anchor(&new))
+                && old_last != new_last
+            {
+                if let Some(anchors) = selection.anchors.get_mut(&id)
+                    && anchors.remove(&(0, old_last))
+                {
+                    anchors.insert((0, new_last));
+                }
+                if selection.key_anchor == Some((id, (0, old_last))) {
+                    selection.key_anchor = Some((id, (0, new_last)));
+                }
+            }
             *path = new;
         }
     }
+}
+
+fn last_anchor(path: &PathData) -> Option<usize> {
+    path.subpaths.first()?.anchors.len().checked_sub(1)
 }
 
 #[cfg(test)]
