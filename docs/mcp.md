@@ -11418,6 +11418,9 @@ optional: `ui.newSwatch`, `ui.newColorGroup`, `ui.colorGroupOptions`, `ui.newBru
 params, as `{}` does: it opens the dialog for the selection or the current item, or the status bar shows why it cannot,
 for example "no brush selected".
 
+In `ui.brushOptions`, art, scatter and pattern brushes in Hue Shift mode show a live brush preview. With
+the Key Color eyedropper active, click the preview artwork to sample its source color and return to the previous tool.
+
 Edit › Keyboard Shortcuts and `shortcuts.list` leave out a command with no default shortcut when a key press cannot
 run it: no item of the menu bar runs it, it opens no dialog when run without params, and it is one of these:
 
