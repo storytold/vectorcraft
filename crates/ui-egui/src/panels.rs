@@ -1760,6 +1760,8 @@ mod tests {
     }
 }
 #[cfg(test)]
+mod tests_access_names;
+#[cfg(test)]
 mod tests_appearance;
 #[cfg(test)]
 mod tests_asset_export;

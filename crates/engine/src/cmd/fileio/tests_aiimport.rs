@@ -627,6 +627,28 @@ fn a_graphic_style_library_in_a_ai_file_without_layers_loads_its_styles() {
     assert_eq!(styles, [("Red", 1), ("Green", 2), ("Blue", 3), ("Red outline", 4)], "{r}");
 }
 
+/// Other Library… on a `.ai` whose style list names styles none of which can be read (its art style
+/// section has an unbalanced `(`) is refused with the reader's note, and nothing is listed; the file
+/// still opens, with the default graphic styles and the note.
+#[test]
+fn a_ai_style_library_whose_styles_cant_be_read_is_refused() {
+    let style = "/KnownStyle :\n(Red( /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 0 0 1 0 0 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
+    let styles = format!("%AI9_BeginArtStyles\n{style}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Red)\n%AI9_EndArtStyleList\n");
+    let file = ai::ai(&compressed(ai::editing_data(200.0, 100.0, &styles).as_bytes()), "1 0 0 rg 10 50 30 40 re f");
+    let mut s = Session::new();
+    let p = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "broken.ai"});
+    let e = s.execute("graphicStyle.loadLibrary", &p).unwrap_err().to_string();
+    assert!(e.contains("`broken.ai`") && e.contains(vectorcraft_eps::STYLES_UNREAD), "{e}");
+    let list = s.execute("graphicStyle.libraries", &json!({})).unwrap();
+    assert!(list["libraries"].as_array().unwrap().iter().all(|l| l["category"] != "loaded"), "{list}");
+    let r = open(&mut s, "broken.ai", &file, json!({})).unwrap();
+    let defaults: Vec<String> = vectorcraft_doc::Document::new(1.0, 1.0).graphic_styles.iter().map(|g| g.name.clone()).collect();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.graphic_styles.iter().map(|g| g.name.clone()).collect::<Vec<_>>(), defaults, "{r}");
+    assert!(r.to_string().contains(vectorcraft_eps::STYLES_UNREAD), "{r}");
+}
+
 /// A `.ai` graphic style library's styles that paint with one of the file's gradients by name (a
 /// fill style's, and the fill or stroke of a style of one paint) load with that gradient at the
 /// style's angle, fitted to the bounds of each object the style is applied to; one naming a gradient
@@ -1303,9 +1325,12 @@ const PLACEHOLDER: &str = "BT /F1 12 Tf 10 50 Td (Saved without its PDF part) Tj
 #[test]
 fn an_ai_file_saved_without_its_pdf_part_opens_from_its_editing_data() {
     let mut s = Session::new();
-    let r = open(&mut s, "art.ai", &ai::ai(&compressed(&ai::sample_data()), PLACEHOLDER), json!({})).unwrap();
-    assert_eq!(r["format"], json!("ai"), "{r}");
-    check_sample(&s);
+    let file = ai::ai(&compressed(&ai::sample_data()), PLACEHOLDER);
+    for options in [json!({}), json!({"cropTo": "crop"})] {
+        let r = open(&mut s, "art.ai", &file, options).unwrap();
+        assert_eq!(r["format"], json!("ai"), "{r}");
+        check_sample(&s);
+    }
     // Its editing data damaged: it says so (the placeholder isn't the art).
     let e = open(&mut s, "damaged.ai", &ai::ai(b"%AI12_CompressedData not zlib", PLACEHOLDER), json!({})).unwrap_err().to_string();
     assert!(e.contains("without PDF compatibility") && e.contains("zlib"), "{e}");
@@ -1559,7 +1584,8 @@ fn an_ai_file_whose_pdf_part_is_cropped_to_its_art_opens_from_its_layers() {
     let data = ai::editing_data_in([100.0, 50.0, 300.0, 150.0], [0.0, 0.0, 400.0, 200.0], &art);
     let page = "1 0 0 rg 0 0 80 100 re f 120 0 80 100 re f";
     let mut s = Session::new();
-    let r = open(&mut s, "cropped.ai", &ai::ai(&compressed(data.as_bytes()), page), json!({})).unwrap();
+    let file = ai::ai(&compressed(data.as_bytes()), page);
+    let r = open(&mut s, "cropped.ai", &file, json!({})).unwrap();
     assert!(!r["warnings"].to_string().contains("weren't read"), "{r}");
     let doc = &s.doc().unwrap().doc;
     assert_eq!(names(&doc.layers), ["Art"]);
@@ -1569,6 +1595,44 @@ fn an_ai_file_whose_pdf_part_is_cropped_to_its_art_opens_from_its_layers() {
     assert_eq!(bars.len(), 2);
     let b = bars[0].geometric_bounds().unwrap();
     assert!((b.x0 - 100.0).abs() < 0.01 && (b.y0 - 50.0).abs() < 0.01, "where the artboard has it: {b:?}");
+
+    open(&mut s, "cropped.ai", &file, json!({"cropTo": "crop"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards.len(), 1);
+    assert_eq!(doc.artboards[0].rect, craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0), "the explicit Crop Box uses the PDF page");
+}
+
+#[test]
+fn an_explicit_crop_box_keeps_native_layers_when_the_artboard_matches() {
+    let mut s = Session::new();
+    let file = ai::ai(&compressed(&ai::sample_data()), ai::page_pdf());
+    open(&mut s, "art.ai", &file, json!({"cropTo": "crop", "editingData": "always"})).unwrap();
+    check_sample(&s);
+}
+
+#[test]
+fn an_explicit_crop_box_keeps_editable_artboards_with_a_different_page_layout() {
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    doc.artboards[0].name = "Top".into();
+    doc.artboards.push(vectorcraft_doc::Artboard {
+        id: 7,
+        name: "Bottom".into(),
+        rect: craft_geom::Rect::new(0.0, 150.0, 100.0, 250.0),
+        ..doc.artboards[0].clone()
+    });
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    for y in [20, 170] {
+        s.execute("shape.rectangle", &json!({"x": 20, "y": y, "width": 60, "height": 60})).unwrap();
+    }
+    let saved = s.execute("document.save", &json!({"format": "ai"})).unwrap();
+    let file = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let opts = LoadOptions { explicit_crop_box: true, trust_editing_data: true, ..Default::default() };
+    let loaded = load_with("stacked.ai", &file, &opts).unwrap();
+    assert!(loaded.editing_data, "the matching pages keep their native editing data");
+    let boards = &loaded.doc.artboards;
+    assert_eq!(boards.iter().map(|board| board.name.as_str()).collect::<Vec<_>>(), ["Top", "Bottom"]);
+    assert!(boards[1].rect.y0 >= boards[0].rect.y1 && boards[1].rect.x0 == boards[0].rect.x0);
 }
 
 #[test]
