@@ -14,7 +14,7 @@ use vectorcraft_text::{FontDb, FontMatch, TextLayout, edit};
 
 use crate::cmd::fonts::{art_texts_of, edit_art_texts_of};
 use crate::cmd::textedit::{editing_range, editing_story};
-use crate::cmd::typecmd::refresh_bounds;
+use crate::cmd::typecmd::{realign_in_place, refresh_bounds};
 use crate::cmd::{CommandSpec, bad, checked_ids_or_selection, cmd, has_doc, has_selection, switch_or, text_param};
 use crate::{EngineError, Result, Session};
 
@@ -959,15 +959,11 @@ fn align_in_place(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let mut changed = vec![];
     for id in ids {
-        let Some(t) = text_of(d, id).filter(|t| !t.vertical && t.para_styles().any(|para| para.justify != justify)) else { continue };
-        let was = layout(t);
-        // The longest line stays where it is.
-        let Some((i, line)) = was.lines.iter().enumerate().max_by(|a, b| (a.1.x1 - a.1.x0).total_cmp(&(b.1.x1 - b.1.x0))) else { continue };
+        let Some(t) = text_of(d, id).filter(|t| !t.vertical) else { continue };
         let mut n = t.clone();
-        n.edit_paras(None, |para| para.justify = justify);
-        let Some(now) = layout(&n).lines.get(i).map(|l| l.x0) else { continue };
-        n.xf *= Affine::translate((line.x0 - now, 0.0));
-        changed.push((id, n));
+        if realign_in_place(&mut n, None, justify) {
+            changed.push((id, n));
+        }
     }
     if changed.is_empty() {
         return Err(EngineError::Other("The point type is aligned that way already".into()));
