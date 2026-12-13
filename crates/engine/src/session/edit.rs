@@ -67,12 +67,13 @@ impl Session {
         let st = self.doc_mut()?;
         let before = st.doc.clone();
         let before_sel = st.selection.clone();
-        let doc = Arc::make_mut(&mut st.doc);
         // The Global Edit members the edit reached besides the selection.
         let mut spread = vec![];
         let mut dim_changed = false;
         // Objects attached to a path follow it, and dimensions follow the art they measure.
-        let result = match f(doc, &mut st.selection).and_then(|v| {
+        let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection);
+        let result = match edited.and_then(|v| {
+            let doc = Arc::make_mut(&mut st.doc);
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
                 let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };

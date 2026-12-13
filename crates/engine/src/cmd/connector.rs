@@ -280,10 +280,8 @@ mod tests {
     fn objects_on_a_connector_follow_an_ordinary_port_move() {
         let mut session = Session::new();
         let (_, target) = two_boxes(&mut session);
-        let path = session
-            .execute("connector.create", &json!({"start": [100, 270], "end": {"object": target, "port": "right"}}))
-            .unwrap()["id"]
-            .clone();
+        let path =
+            session.execute("connector.create", &json!({"start": [100, 270], "end": {"object": target, "port": "right"}})).unwrap()["id"].clone();
         let [first, last] = attach_members(&mut session, &path);
         assert_eq!(member_center(&session, last), Point::new(400.0, 270.0));
 
