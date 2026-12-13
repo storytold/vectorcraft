@@ -12,7 +12,8 @@ pub(super) struct Scratch {
 impl Scratch {
     /// `n` as plain filled shapes: type outlined, symbol instances replaced by their art, live
     /// objects evaluated and strokes outlined (brush strokes as their art), each keeping the
-    /// object's transparency.
+    /// object's transparency. A path or compound clipping path stays intact: outlining its
+    /// strokes would change the clip region and lose which paint belongs inside or outside it.
     pub(super) fn plain(&mut self, n: &Node) -> Node {
         if !n.visible {
             return n.clone();
@@ -39,10 +40,14 @@ impl Scratch {
             Some(m) => m,
             None => n.clone(),
         };
+        let clips = m.clips();
         if !matches!(m.kind, NodeKind::Compound { .. })
             && let Some(ch) = m.children_mut()
         {
-            for c in ch.iter_mut() {
+            for (i, c) in ch.iter_mut().enumerate() {
+                if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                    continue;
+                }
                 *c = Arc::new(self.plain(c));
             }
         }
