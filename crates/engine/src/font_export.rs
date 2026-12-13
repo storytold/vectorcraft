@@ -39,6 +39,7 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
     image.fill(tiny_skia::Color::WHITE);
     let mut x = 0.;
     let mut left = 0.0_f32;
+    let mut right = 0.0_f32;
     let mut positions = Vec::new();
     let bounds = face.global_bounding_box();
     let mut top = f32::from(bounds.y_max.max(face.ascender()));
@@ -88,6 +89,7 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
                 let mut place = |glyph, color| {
                     if let Some(b) = face.glyph_bounding_box(glyph) {
                         left = left.min(origin + f32::from(b.x_min));
+                        right = right.max(origin + f32::from(b.x_max));
                         top = top.max(offset + f32::from(b.y_max));
                         bottom = bottom.min(offset + f32::from(b.y_min));
                     }
@@ -104,7 +106,7 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
             }
         }
     }
-    let scale = 140. / (top - bottom);
+    let scale = (140. / (top - bottom)).min(816. / (right - left).max(1.));
     for (id, position, offset, [r, g, b]) in positions {
         let x = 12. + (position - left) * scale;
         let baseline = 20. + (top - offset) * scale;
@@ -453,6 +455,21 @@ mod tests {
     use super::*;
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Node};
+
+    #[test]
+    fn proof_fits_both_glyphs_with_a_wide_space() -> Result<(), String> {
+        let mut letters = Letters::from([('A', (Rect::new(0., 0., 420., 600.).to_path(0.1), 500))]);
+        let features =
+            Features { font_metrics: crate::font_opentype::FontMetrics { space_advance: 16000, ..Default::default() }, ..Default::default() };
+        features.apply(&mut letters)?;
+        let bytes = export(&letters, "Proof", "", "ttf")?;
+        let image = proof(&bytes, "A A", &letters, &features)?;
+        let mut rows = image.pixels().chunks_exact(image.width() as usize);
+        assert!(rows.clone().any(|row| row[..80].iter().any(|pixel| pixel.red() < 128)));
+        assert!(rows.any(|row| row[760..].iter().any(|pixel| pixel.red() < 128)));
+        Ok(())
+    }
+
     #[test]
     fn sample_ignores_unused_advances_and_invisible_gradients() -> Result<(), String> {
         use vectorcraft_color::{Gradient, GradientPaint, Paint};

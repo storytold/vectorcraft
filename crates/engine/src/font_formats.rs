@@ -274,6 +274,10 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     let plist = |body: &str| format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">{body}</plist>"#);
     put("metainfo.plist", plist("<dict><key>formatVersion</key><integer>3</integer></dict>"));
     put("layercontents.plist", plist("<array><array><string>public.default</string><string>glyphs</string></array></array>"));
+    let (win_ascent, win_descent) = letters.iter().fold((ascent, -descent), |(above, below), (_, (path, _))| {
+        let bounds = path.control_box();
+        (above.max(bounds.y1.ceil() as i16), below.max(-bounds.y0.floor() as i16))
+    });
     let mut vertical_info = String::new();
     for (key, value) in [
         ("capHeight", metrics.cap_height),
@@ -284,6 +288,8 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
         ("openTypeOS2TypoAscender", Some(ascent)),
         ("openTypeOS2TypoDescender", Some(descent)),
         ("openTypeOS2TypoLineGap", Some(metrics.line_gap)),
+        ("openTypeOS2WinAscent", Some(win_ascent)),
+        ("openTypeOS2WinDescent", Some(win_descent)),
     ] {
         if let Some(value) = value {
             let _ = write!(vertical_info, "<key>{key}</key><integer>{value}</integer>");

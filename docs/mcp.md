@@ -93,7 +93,7 @@ to overwrite a source file after a lossy import. The command accepts `ttf`, `otf
 `svg` and `ufoz` as the format. It uses saved values for omitted `family`,
 `sequence`, `pairs`, `baseline`, `autoSpace` and `margin` settings. Supply a family if none is saved.
 Use `"format":"png"` with optional `sample` text for an 840 by 180 pixel
-proof. The proof shows up to 80 characters and clips text at the right edge.
+proof. The proof fits up to 80 sample characters within the image.
 
 Use `document.setFontSettings` with `family` and optional `sequence`, `pairs`,
 `sample`, `baseline`, `autoSpace` and `margin` to replace the document settings.
