@@ -54,6 +54,65 @@ fn compound_appearance_keeps_a_selected_groups_contents_edit_scoped() {
 }
 
 #[test]
+fn compound_appearance_targets_the_selected_groups_direct_children() {
+    let mut s = session();
+    let (a, b, other) = (rect(&mut s, 10.0), rect(&mut s, 30.0), rect(&mut s, 55.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [group, other.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    run(&mut s, "select.set", json!({"ids": [group]}));
+    assert_eq!(run(&mut s, "appearance.targetContents", json!({}))["ids"], json!([a.0, b.0]));
+}
+
+fn compound_with_color_rows(s: &mut Session) -> (NodeId, NodeId) {
+    let (a, b) = (rect(s, 10.0), rect(s, 30.0));
+    run(s, "select.set", json!({"ids": [a.0, b.0]}));
+    let owner = NodeId(run(s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    for (index, color) in [(2, "#ff0000"), (3, "#0000ff")] {
+        run(s, "appearance.addFill", json!({"ids": [owner.0]}));
+        run(s, "appearance.setItem", json!({"ids": [owner.0], "index": index, "color": color}));
+    }
+    (a, owner)
+}
+
+#[test]
+fn compound_appearance_contrast_measures_the_active_fill() {
+    let mut s = session();
+    let (member, _) = compound_with_color_rows(&mut s);
+    run(&mut s, "select.set", json!({"ids": [member.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    let red = run(&mut s, "color.contrast", json!({"color": "#ff0000", "against": "#ffffff"}));
+    let active = run(&mut s, "color.contrast", json!({"against": "#ffffff"}));
+    assert_eq!(active["ratio"], red["ratio"]);
+}
+
+#[test]
+fn compound_appearance_select_same_uses_the_active_fill() {
+    let mut s = session();
+    let (member, _) = compound_with_color_rows(&mut s);
+    let (red, blue) = (rect(&mut s, 210.0), rect(&mut s, 280.0));
+    for (id, color) in [(red, "#ff0000"), (blue, "#0000ff")] {
+        run(&mut s, "appearance.setItem", json!({"ids": [id.0], "index": 0, "color": color}));
+    }
+    run(&mut s, "select.set", json!({"ids": [member.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    run(&mut s, "select.same.appearanceAttribute", json!({}));
+    let selected = &s.doc().unwrap().selection.objects;
+    assert!(selected.contains(&red) && !selected.contains(&blue), "{selected:?}");
+}
+
+#[test]
+fn compound_appearance_can_reorder_effects_for_selected_members() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 10.0), rect(&mut s, 30.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    run(&mut s, "object.compoundShape.make", json!({}));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    assert!(s.can_reorder_selected_effects());
+}
+
+#[test]
 fn stroke_set_with_item_changes_only_that_stroke() {
     let mut s = session();
     let id = rect(&mut s, 100.0);
