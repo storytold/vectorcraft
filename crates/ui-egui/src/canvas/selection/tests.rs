@@ -1975,6 +1975,26 @@ fn the_canvas_builds_the_selection_marks_once_per_change() {
     assert_eq!(frames(&mut app, 5), 1, "another tool builds the marks once");
 }
 
+#[test]
+fn closing_the_last_document_releases_reusable_selection_marks() {
+    let (mut app, curve) = scene();
+    let ctx = crate::testing::ui_context();
+    let frame = |app: &mut VectorcraftApp| {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 850.0));
+        crate::testing::app_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() });
+    };
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    frame(&mut app);
+    app.run("select.none", json!({})).unwrap();
+    frame(&mut app);
+    assert!(app.canvas.selection_marks.is_some(), "deselection keeps reusable marks for the open drawing");
+    app.session.execute("file.close", &json!({})).unwrap();
+    assert!(app.session.active().is_none());
+    frame(&mut app);
+    assert!(app.canvas.selection_marks.is_none(), "the closed drawing's marks are released");
+}
+
 /// Every point of the outlines, the anchors and their handles, and the dots, in order.
 fn points_of(outlines: &[Outlined], anchors: &Anchors, dots: &Dots) -> Vec<Point> {
     let mut out = vec![];
