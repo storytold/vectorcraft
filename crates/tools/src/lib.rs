@@ -87,13 +87,16 @@ pub enum Overlay {
     SelectionMarquee { rect: Rect, enclosed: bool, pointer: Point },
     /// A path preview (e.g. pen rubber band) in a colour (RGB).
     Path { path: BezPath, color: [u8; 3], width: f32, dashed: bool },
-    /// A path preview that later calls return again, as the same shared `path`, for as long as it
-    /// does not change (the settled outline of a long Blob Brush or Eraser drag, the pieces of a long
-    /// drag's line). The host can keep what it built to draw it while `path` is the same allocation.
-    /// With `dash`, it is dashed as a dashed [`Overlay::Path`] is, from `dash` document units along
-    /// the dash pattern: the pieces of one line, each starting where the one before it ends, dash
-    /// as the whole line does.
-    SharedPath { path: std::sync::Arc<BezPath>, color: [u8; 3], width: f32, dash: Option<f64> },
+    /// A hairline path preview that later calls return again, as the same shared `path`, for as long
+    /// as it does not change (the settled outline of a long Blob Brush or Eraser drag, the pieces of a
+    /// long drag's line). The host can keep what it built to draw it while `path` is the same
+    /// allocation. With `dash`, it is dashed, from `dash` document units along the dash pattern: the
+    /// pieces of one line, each starting where the one before it ends, dash as the whole line does.
+    SharedPath { path: std::sync::Arc<BezPath>, color: [u8; 3], dash: Option<f64> },
+    /// The area a round tip `width` screen points wide covers along the open polyline `path`: an opaque
+    /// line with round ends, so a piece that starts where another ends joins it without a gap. `path` is
+    /// shared from call to call as a [`Overlay::SharedPath`]'s is.
+    Band { path: std::sync::Arc<BezPath>, color: [u8; 3], width: f32 },
     /// Thin solid outlines of many objects in one color (the objects Global Edit takes). Later calls
     /// return the same `paths` with the same `revision` for as long as the outlines do not change, and
     /// a new `revision` when they do. The host strokes them again only when `revision` or the view
@@ -177,6 +180,11 @@ pub trait Tool: Send {
     fn options(&self) -> Value {
         Value::Null
     }
+    /// The selected mesh points exposed in this tool's options, without encoding them as JSON.
+    fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
+        None
+    }
+
     fn set_option(&mut self, _key: &str, _value: &Value) {}
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
     /// option the tool doesn't have, a value of the wrong type or a number out of range
@@ -477,6 +485,25 @@ pub(crate) mod testutil {
         let id = d.alloc_id();
         d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
         (d, id)
+    }
+
+    /// Adds to `d`'s first layer, on top, page 1 of file `path` linked as a placed document, in the
+    /// box `r`; returns its id. Its file is never read.
+    pub fn add_linked_page(d: &mut Document, r: Rect, path: &str) -> NodeId {
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo { page: Some(1), ..vectorcraft_doc::LinkInfo::new(path) },
+            key: "linked-page".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: r.width(),
+            height: r.height(),
+            xf: craft_geom::Affine::translate((r.x0, r.y0)),
+            placement: Default::default(),
+        };
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        d.insert(Some(l), usize::MAX, Node::new(id, vectorcraft_doc::NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        id
     }
 
     /// #8531: 21 polygons of 1000 sides at (40, 30)–(80, 70), 21,000 anchors (more than the
