@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Export Font",
             [],
             None,
-            "{format: ttf|otf|woff|woff2|svg|ufoz|png, family?, sequence?, baseline?, pairs?, sample?, path?, acknowledgeLoss?} exports character artboards or a PNG proof with optional sample text. Omitted settings use saved values. The family is required unless saved. The baseline defaults to 800 of 1,000 units. Omit path for dataBase64.",
+            "{format: ttf|otf|woff|woff2|svg|ufoz|png, family?, sequence?, baseline?, pairs?, sample?, path?, acknowledgeLoss?} exports character artboards or a PNG proof with optional sample text. Omitted settings use saved values. The family is required unless saved. The baseline defaults to 800 of 1,000 units. Choose a path other than an open drawing or omit path for dataBase64.",
             has_doc,
             crate::font_export::command
         ),

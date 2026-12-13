@@ -134,7 +134,13 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
     let format = p.get("format").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(|| bad(CMD, "Specify a font format."))?;
     let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "Specify a nonempty path."))).transpose()?;
     if let Some(dest) = path {
-        fileio::check_not_lossy_overwrite(st, dest, p, CMD)?;
+        crate::file_access::check_write_unrecorded(dest).map_err(crate::EngineError::Other)?;
+        if session.documents().iter().filter_map(|doc| doc.path.as_deref().or(doc.links_from.as_deref())).any(|path| fileio::same_file(path, dest)) {
+            return Err(bad(CMD, "Choose a font destination other than an open drawing."));
+        }
+        for doc in session.documents() {
+            fileio::check_not_lossy_overwrite(doc, dest, p, CMD)?;
+        }
     }
     let baseline = p
         .get("baseline")
@@ -211,17 +217,20 @@ pub fn collect(doc: &Document, sequence: &str, baseline: u16) -> Result<Letters,
             || node.appearance.effects.iter().any(|effect| effect.visible)
             || node.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|effect| effect.visible));
         if matches!(&node.kind, vectorcraft_doc::NodeKind::Group { .. } | vectorcraft_doc::NodeKind::Layer { .. }) {
-            stack.extend(node.drawn_children().map(|child| (child, clipped)));
+            let unsupported = clipped || node.appearance.has_drawn_fill() || node.appearance.has_drawn_stroke();
+            stack.extend(node.drawn_children().map(|child| (child, unsupported)));
             continue;
         }
         let Some(b) = node.geometric_bounds_with(&symbols) else { continue };
-        let mut hits = boards.iter().filter(|(_, r, _)| r.contains(b.center()));
-        let Some(&(ch, _, matrix)) = hits.next() else { continue };
-        if hits.next().is_some() {
+        if !clipped && path.is_some() && !node.appearance.has_drawn_fill() && !node.appearance.has_drawn_stroke() {
+            continue;
+        }
+        let Some(&(ch, _, matrix)) = boards.iter().find(|(_, r, _)| r.contains(b.center())) else { continue };
+        if doc.artboards.iter().filter(|board| board.rect.contains(b.center())).nth(1).is_some() {
             return Err(format!("Overlapping artboards make the mapping ambiguous.\n{ch}"));
         }
         if clipped {
-            return Err(format!("Expand traces, compound shapes and effects and flatten masks before exporting.\n{ch}"));
+            return Err(format!("Expand group and layer appearances, traces, compound shapes and effects and flatten masks before exporting.\n{ch}"));
         }
         let p = path.ok_or_else(|| format!("Convert the artwork to paths.\n{ch}"))?;
         if !node.appearance.has_drawn_fill() {
@@ -281,13 +290,46 @@ mod tests {
         }
         let mut session = crate::Session::new();
         session.add_document(doc.clone(), None);
+        let settings = json!({"family":"Example"});
+        session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        let steps = session.journal.len();
+        session.execute("document.setFontSettings", &settings).map_err(|e| e.to_string())?;
+        assert_eq!(session.journal.len(), steps);
         let result = session.execute("document.exportFont", &json!({"format":"otf","family":"Example"})).map_err(|e| e.to_string())?;
         assert!(result["dataBase64"].as_str().is_some_and(|s| s.starts_with("T1RU")));
         assert!(session.execute("document.exportFont", &json!({"format":"ttf","family":"Example","baseline":1001})).is_err());
         let letters = collect(&doc, "", 800)?;
         assert!(letters[&'A'].0.contains(craft_geom::Point::new(150., 550.)));
+        let mut overlap = doc.clone();
+        let mut reference = overlap.artboards[0].clone();
+        reference.name = "Reference artwork".into();
+        overlap.artboards.push(reference);
+        assert!(collect(&overlap, "", 800).is_err());
+        let mut painted = doc.clone();
+        std::sync::Arc::make_mut(&mut painted.layers[0]).appearance = Appearance::default_art().into();
+        assert!(collect(&painted, "", 800).is_err());
         std::sync::Arc::make_mut(&mut doc.layers[0]).set_clips(true);
         assert!(collect(&doc, "", 800).is_err());
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn font_export_preserves_the_open_drawing() -> Result<(), String> {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10., 20., 100., 200.)), Appearance::default_art());
+        doc.insert(Some(layer), 0, node).map_err(|e| e.to_string())?;
+        let path = std::env::temp_dir().join(format!("vc-font-source-{}.vectorcraft", std::process::id()));
+        std::fs::File::create_new(&path).map_err(|e| e.to_string())?;
+        let mut session = crate::Session::new();
+        session.add_document(doc, Some(path.to_string_lossy().into_owned()));
+        let result = session.execute("document.exportFont", &json!({"format":"otf","family":"Example","path":path,"acknowledgeLoss":true}));
+        let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+        std::fs::remove_file(path).map_err(|e| e.to_string())?;
+        assert!(result.is_err());
+        assert_eq!(size, 0);
         Ok(())
     }
 }

@@ -85,7 +85,13 @@ fn outline(path: &BezPath) -> Result<SimpleGlyph, String> {
         return Err("Remove stray points and collapsed contours.".into());
     }
     let glyph = SimpleGlyph::from_bezpath(&out).map_err(|e| format!("Invalid outline: {e:?}"))?;
-    if glyph.contours.is_empty() || glyph.contours.iter().any(|c| c.len() < 3) {
+    let collapsed = glyph.contours.iter().any(|contour| {
+        let mut points = contour.iter().map(|p| (i64::from(p.x), i64::from(p.y)));
+        let Some(a) = points.next() else { return true };
+        let Some(b) = points.find(|p| *p != a) else { return true };
+        points.all(|c| (b.0 - a.0) * (c.1 - a.1) == (b.1 - a.1) * (c.0 - a.0))
+    });
+    if glyph.contours.is_empty() || collapsed {
         return Err("Remove stray points and collapsed contours.".into());
     }
     Ok(glyph)
@@ -98,7 +104,7 @@ pub(crate) fn parse_pairs(mut input: &str) -> Result<Vec<(char, char, i16)>, Str
         let mut chars = input.trim_start().chars();
         let a = chars.next().ok_or(invalid)?;
         let b = chars.next().ok_or(invalid)?;
-        if !chars.as_str().starts_with(char::is_whitespace) {
+        if a.is_whitespace() || b.is_whitespace() || !chars.as_str().starts_with(char::is_whitespace) {
             return Err(invalid.into());
         }
         let (amount, rest) = match chars.as_str().split_once(',') {
@@ -227,6 +233,13 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let count = metrics.len() as u16;
     let (glyf, loca, format) = builder.build();
     let cmap = Cmap::from_mappings(ids.iter().map(|(&c, &id)| (c, GlyphId::new(id.into())))).map_err(|e| format!("{e:?}"))?;
+    for record in &cmap.encoding_records {
+        if let write_fonts::tables::cmap::CmapSubtable::Format4(table) = &*record.subtable
+            && 16 + 8 * table.end_code.len() + 2 * table.glyph_id_array.len() > usize::from(u16::MAX)
+        {
+            return Err("Use fewer separate Unicode ranges for this font.".into());
+        }
+    }
     let timestamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
     let date = write_fonts::types::LongDateTime::new(timestamp as i64 + 2_082_844_800);
     let head = Head {

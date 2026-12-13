@@ -234,6 +234,7 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     }
     let slug = family.replace(' ', "");
     if format == "svg" {
+        let descent = 1000 - ascent;
         let mut svg = format!(
             r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><font id="font-{slug}-Regular" horiz-adv-x="600"><font-face font-family="{family}" units-per-em="1000" ascent="{ascent}" descent="{descent}"/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="300"/>"#
         );
@@ -301,6 +302,26 @@ mod tests {
         Letters::from([('A', (p, 600))])
     }
     #[test]
+    fn tiny_outlines_fail_after_point_rounding() {
+        let letters = Letters::from([('A', (Rect::new(10.1, 10.1, 10.4, 10.4).to_path(0.1), 500))]);
+        for format in ["ttf", "otf", "woff", "woff2"] {
+            assert!(export(&letters, "Proof", "", format).is_err(), "{format}");
+        }
+    }
+    #[test]
+    fn kerning_requires_two_mapped_characters() {
+        for format in ["ttf", "otf", "woff", "woff2", "svg", "ufoz"] {
+            assert!(export(&sample(), "Proof", "A  -20", format).is_err(), "{format}");
+        }
+    }
+    #[test]
+    fn sparse_character_map_returns_an_error() {
+        let mut letters = sample();
+        let glyph = letters[&'A'].clone();
+        letters.glyphs = (0..8188).filter_map(|n| char::from_u32(0x3400 + 2 * n)).map(|ch| (ch, glyph.clone())).collect();
+        assert!(export(&letters, "Proof", "", "ttf").is_err());
+    }
+    #[test]
     fn commas_can_be_kerned_on_either_side() -> Result<(), String> {
         let mut letters = sample();
         letters.glyphs.insert(',', letters[&'A'].clone());
@@ -340,6 +361,7 @@ mod tests {
         assert_eq!(&bytes("woff")?[..4], b"wOFF");
         let svg = String::from_utf8(bytes("svg")?).map_err(|e| e.to_string())?;
         assert!(svg.contains("<glyph ") && svg.contains("<hkern "));
+        assert!(svg.contains(r#"descent="200""#));
         let data = bytes("ufoz")?;
         let files = crate::cmd::fileio::zip::Archive::open(&data, 20).map_err(|e| format!("{e:?}"))?;
         assert!(files.contains("Proof.ufo/glyphs/uni0041.glif"));

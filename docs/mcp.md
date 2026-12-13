@@ -87,7 +87,8 @@ In an open window, `type.createFont` with `{}` opens **Type > Create Font**.
 Use `document.exportFont` to export without opening the editor. For example,
 `{"format":"otf","family":"Poster","sequence":"AV","pairs":"AV -60"}`
 returns the font in `dataBase64` for a two-artboard document. Include `path`
-to write a file instead. Set `acknowledgeLoss` to `true` only if you intend
+to write a file instead. The destination must differ from every open drawing.
+Set `acknowledgeLoss` to `true` only if you intend
 to overwrite a source file after a lossy import. The command accepts `ttf`, `otf`, `woff`, `woff2`,
 `svg` and `ufoz` as the format. It uses saved values for omitted `family`,
 `sequence`, `pairs` and `baseline` settings. Supply a family if none is saved.
@@ -99,10 +100,12 @@ Use `document.setFontSettings` with `family` and optional `sequence`, `pairs`,
 default to empty strings. The baseline defaults to 800.
 
 1. Draw each character with closed, filled paths on a separate artboard. Expand strokes
-   and live objects and convert text to outlines first. Flatten clipping masks before exporting.
+   and live objects and convert text to outlines first. Expand group and layer
+   appearances and flatten clipping masks before exporting.
    The editor uses the fill outline and ignores any stroke on a filled path.
    The editor combines overlapping filled outlines. It uses the center of each
-   path or compound path's bounds to assign it to an artboard.
+   path or compound path's bounds to assign it to an artboard. If that center
+   also lies on another artboard, move the artboards apart before exporting.
 2. Name each artboard with one character or a Unicode value such as `U+0041`.
    The editor skips other names. To override the names, enter one character
    per artboard in **Characters**, in artboard order.
