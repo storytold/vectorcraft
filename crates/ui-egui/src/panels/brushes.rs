@@ -240,7 +240,7 @@ fn brush_actions(app: &VectorcraftApp) -> (bool, bool) {
     let Some(st) = app.session.active() else { return (false, false) };
     let mut remove = false;
     let mut expand = false;
-    for n in vectorcraft_engine::cmd::brush_targets(&st.doc, st.selection.subjects()).into_iter().filter_map(|id| st.doc.node(id)) {
+    for n in vectorcraft_engine::cmd::brush_targets(&st.doc, &st.selection.objects).into_iter().filter_map(|id| st.doc.node(id)) {
         remove |= n.appearance.items.iter().any(|item| matches!(item, AppearanceItem::Stroke(row) if row.brush.is_some()));
         expand |= vectorcraft_brush::has_brush(n);
     }

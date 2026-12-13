@@ -1354,3 +1354,25 @@ fn options_of_selected_object_change_nothing_after_another_document_became_activ
     app.run("document.activate", json!({"index": 0})).unwrap();
     assert_eq!(own_options(&app, a), json!({}), "the first document's path keeps the brush's settings");
 }
+
+#[test]
+fn object_options_follow_targeted_layers_selected_objects() {
+    let mut app = app();
+    let path = NodeId(brushed_line(&mut app, 40.0, "Arrow"));
+    app.run("brush.setCurrent", json!({"name": "Dots"})).unwrap();
+    let layer = app.session.active().unwrap().doc.parent_of(path).unwrap();
+    for (visible, locked, available) in [(true, false, true), (false, false, false), (true, true, false)] {
+        app.session
+            .edit("Object availability", |d, _| {
+                let n = d.node_mut(path).unwrap();
+                n.visible = visible;
+                n.locked = locked;
+                Ok(())
+            })
+            .unwrap();
+        app.run("layer.target", json!({"id": layer.0})).unwrap();
+        assert_eq!(object_available(&app), available, "visible={visible}, locked={locked}");
+        assert_eq!(target(&app).as_deref(), Some(if available { "Arrow" } else { "Dots" }));
+        assert_eq!(app.run("brush.objectOptions", json!({})).is_ok(), available);
+    }
+}

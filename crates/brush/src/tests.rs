@@ -3342,6 +3342,7 @@ fn expanding_composites_each_stroke_row_once_and_keeps_piece_transparency() {
             assert_eq!(children.len(), 1, "a row composites all pieces together");
             let row = &children[0];
             assert_eq!((row.opacity, row.blend), (opacity, blend));
+            assert!(row.isolate, "a live stroke row starts from transparency before its pieces blend");
             assert_eq!(row.children().unwrap().iter().map(AsRef::as_ref).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
         } else {
             assert_eq!(children.iter().map(AsRef::as_ref).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());

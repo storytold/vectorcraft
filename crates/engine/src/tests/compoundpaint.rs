@@ -984,9 +984,11 @@ fn expanding_keeps_hidden_sources_hidden_and_can_show_the_base() {
                 .unwrap();
                 let before = s.doc().unwrap().doc.clone();
                 let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0, loose.0]}));
+                assert_eq!(out["ids"].as_array().unwrap().len(), 2, "both brushed targets expand");
                 for id in out["ids"].as_array().unwrap() {
                     let n = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
                     assert_eq!(n.visible, visible);
+                    assert!(!n.children().unwrap().is_empty(), "the expanded group contains its base and brush art");
                     assert!(n.children().unwrap().iter().all(|c| c.visible), "showing the group shows its base too");
                 }
                 run(&mut s, "edit.undo", json!({}));
@@ -1015,6 +1017,7 @@ fn expanding_a_compound_composites_stroke_rows_with_and_without_effects() {
         let n = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
         let row = n.children().unwrap().iter().find(|c| !c.is_compound_shape()).unwrap();
         assert_eq!((row.opacity, row.blend), (0.5, BlendMode::Multiply));
+        assert!(row.isolate, "evaluated and unevaluated compounds preserve the live row backdrop");
         assert!(row.children().unwrap().len() > 1, "all scatter copies share a row composite");
         assert!(row.children().unwrap().iter().all(|c| c.opacity == 1.0 && c.blend == BlendMode::Normal));
     }

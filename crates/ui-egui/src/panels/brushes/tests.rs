@@ -1017,3 +1017,35 @@ fn brush_actions_find_lower_rows_across_all_selected_targets() {
     t.run("select.none", json!({}));
     check_menu(&t, false, false);
 }
+
+/// Layer targeting filters hidden and locked objects before brush commands gather their targets.
+#[test]
+fn brush_actions_follow_targeted_layers_selected_objects() {
+    let mut t = Trial::new();
+    let path = rect(&t, 10.0);
+    t.run("brush.apply", json!({"name": "3 pt. Round"}));
+    let layer = t.app().session.active().unwrap().doc.parent_of(path).unwrap();
+    for (visible, locked, enabled) in [(true, false, true), (false, false, false), (true, true, false)] {
+        t.app()
+            .session
+            .edit("Object availability", |d, _| {
+                let n = d.node_mut(path).unwrap();
+                n.visible = visible;
+                n.locked = locked;
+                Ok(())
+            })
+            .unwrap();
+        t.run("layer.target", json!({"id": layer.0}));
+        t.fixture.settle();
+        assert_eq!(brush_actions(&t.app()), (enabled, enabled), "visible={visible}, locked={locked}");
+        let mut states = CommandStates::new();
+        menu_states(&t.app(), &mut states);
+        for (id, label) in [("brush.remove", "Remove Brush Stroke"), ("object.expandBrush", "Expand Brush Strokes")] {
+            assert_eq!(states.get(&CommandRef::new(id)), Some(&CommandState::new().enabled(enabled)));
+            assert_eq!(t.enabled(&t.target(label)), enabled);
+        }
+        if !enabled {
+            assert!(t.app().run("object.expandBrush", json!({})).is_err());
+        }
+    }
+}

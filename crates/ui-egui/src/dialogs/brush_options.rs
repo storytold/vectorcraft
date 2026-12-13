@@ -271,7 +271,7 @@ pub fn available(app: &VectorcraftApp) -> bool {
 /// The brush Brush Options opens on without a name: the selected path's brush, else the current one.
 fn target(app: &VectorcraftApp) -> Option<String> {
     let st = app.session.active()?;
-    let selected = st.selection.subjects().first().and_then(|id| vectorcraft_engine::cmd::drawn_brush(&st.doc, *id));
+    let selected = st.selection.objects.first().and_then(|id| vectorcraft_engine::cmd::drawn_brush(&st.doc, *id));
     selected.map(str::to_string).or_else(|| vectorcraft_brush::current(&st.doc))
 }
 
@@ -289,7 +289,7 @@ fn stroke_brush<'a>(app: &VectorcraftApp, lib: &'a [Brush], id: NodeId) -> Optio
 /// of one type, and can a path set options of its own for that type?
 pub fn object_available(app: &VectorcraftApp) -> bool {
     let Some(st) = app.session.active() else { return false };
-    let ids = st.selection.subjects();
+    let ids = &st.selection.objects;
     if ids.is_empty() {
         return false;
     }

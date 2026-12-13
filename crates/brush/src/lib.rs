@@ -1346,7 +1346,7 @@ fn leave_out_brushed(doc: &Document, nodes: &mut Vec<Node>, known: &mut Known) {
 }
 
 /// Pieces for every brushed stroke of `n` (a path or compound path), in appearance order.
-/// A stroke's pieces share one group when its opacity is below 1 or its blend is not Normal,
+/// A stroke's pieces share one isolated group when its opacity is below 1 or its blend is not Normal,
 /// preserving each piece's own transparency. `None` if nothing is brushed.
 pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
     let bp = node_bezpath(n)?;
@@ -1370,6 +1370,7 @@ pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
             let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
             row.opacity = st.opacity;
             row.blend = st.blend;
+            row.isolate = true;
             out.push(row);
         } else {
             out.extend(pieces);
