@@ -13,6 +13,11 @@ use super::{CommandSpec, Result, Session, bad, cmd, has_doc, switch_or};
 
 const CREATE: &str = "connector.create";
 
+#[cfg(test)]
+thread_local! {
+    static ROUTE_DISCOVERY_PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -101,10 +106,17 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 /// Keep updates in the same history step as the edit that moved a bound object. An ordinary
 /// anchor edit can detach one end; unrelated edits leave the connector's geometry alone.
 /// Returns the document before rerouting so that dependent art can follow the changed paths.
-pub(crate) fn refresh(doc: &mut Arc<Document>, prior_edit: Option<(&Document, &Selection)>, selection: &mut Selection) -> Option<Arc<Document>> {
+pub(crate) fn refresh(
+    doc: &mut Arc<Document>,
+    prior_edit: Option<(&Document, &Selection)>,
+    selection: &mut Selection,
+    bound_art: Option<&mut Vec<NodeId>>,
+) -> Option<Arc<Document>> {
     if !doc.connectors {
         return None;
     }
+    #[cfg(test)]
+    ROUTE_DISCOVERY_PASSES.set(ROUTE_DISCOVERY_PASSES.get() + 1);
     let mut routes = Vec::new();
     let mut groups = Vec::new();
     let mut shapers = Vec::new();
@@ -125,6 +137,18 @@ pub(crate) fn refresh(doc: &mut Arc<Document>, prior_edit: Option<(&Document, &S
             dimensions.push((node.id, source));
         }
     });
+    if let Some(bound_art) = bound_art
+        && (!shapers.is_empty() || doc.dimensions)
+    {
+        bound_art.extend(
+            routes
+                .iter()
+                .filter_map(|(_, route)| route.connector)
+                .flat_map(|connector| [connector.start, connector.end].into_iter().flatten().map(|binding| binding.object)),
+        );
+        bound_art.sort_unstable();
+        bound_art.dedup();
+    }
     let any = routes.iter().any(|(_, route)| route.connector.is_some());
     if let Some(order) = PlacementOrder::new(doc, &routes, groups, shapers, &dimensions) {
         let routes: Vec<_> = routes.into_iter().map(|(_, route)| route).collect();
@@ -760,6 +784,40 @@ mod tests {
     }
 
     #[test]
+    fn redrawing_an_unrelated_dimension_does_not_rescan_connectors() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
+        let measured = session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
+        let dimension = NodeId(
+            session
+                .execute(
+                    "dimension.create",
+                    &json!({"source": {"kind": "extent", "node": measured}, "orientation": "horizontal", "options": {"units": "pt"}}),
+                )
+                .unwrap()["id"]
+                .as_u64()
+                .unwrap(),
+        );
+        let line = horizontal_dimension_line(&session.doc().unwrap().doc, dimension);
+        let extent = |session: &Session| session.doc().unwrap().doc.node(line).unwrap().geometric_bounds().unwrap();
+        let first = extent(&session);
+        let no_connector = ROUTE_DISCOVERY_PASSES.get();
+        session.execute("object.move", &json!({"ids": [measured], "dx": 10, "dy": 0})).unwrap();
+        assert_eq!(ROUTE_DISCOVERY_PASSES.get() - no_connector, 0);
+        assert!((extent(&session).min_x() - first.min_x() - 10.0).abs() < 1e-6);
+
+        let other = session.execute("shape.rectangle", &json!({"x": 300, "y": 200, "width": 40, "height": 40})).unwrap()["id"].clone();
+        let connector =
+            session.execute("connector.create", &json!({"start": [400, 280], "end": {"object": other, "port": "right"}})).unwrap()["id"].clone();
+        let original = session.execute("connector.get", &json!({"id": connector})).unwrap();
+        let before_edit = ROUTE_DISCOVERY_PASSES.get();
+        session.execute("object.move", &json!({"ids": [measured], "dx": 15, "dy": 0})).unwrap();
+        assert_eq!(ROUTE_DISCOVERY_PASSES.get() - before_edit, 1);
+        assert!((extent(&session).min_x() - first.min_x() - 25.0).abs() < 1e-6);
+        assert_eq!(session.execute("connector.get", &json!({"id": connector})).unwrap(), original);
+    }
+
+    #[test]
     fn a_connector_in_a_dimension_feedback_cycle_keeps_its_endpoints_and_binding() {
         let mut session = Session::new();
         session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
@@ -841,7 +899,9 @@ mod tests {
             assert_eq!(connector["points"][1], json!([port.x, port.y]));
         };
         check(&mut session, 152.5);
+        let before_edit = ROUTE_DISCOVERY_PASSES.get();
         session.execute("object.move", &json!({"ids": [target], "dx": 20, "dy": 0})).unwrap();
+        assert_eq!(ROUTE_DISCOVERY_PASSES.get() - before_edit, 3);
         check(&mut session, 157.5);
         session.execute("edit.undo", &json!({})).unwrap();
         check(&mut session, 152.5);

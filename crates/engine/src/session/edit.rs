@@ -5,7 +5,7 @@ use super::{
     doc_sane, objects_in_range,
 };
 use crate::doc_state::{kept_from, objects_only};
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{Node, NodeId};
 
 #[cfg(test)]
 thread_local! {
@@ -27,7 +27,7 @@ fn refresh_shaper_and_dimensions(before: &Document, doc: &mut Document) -> Resul
 }
 
 fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selection) -> Result<()> {
-    let Some(mut before_route) = cmd::connector::refresh(doc, None, selection) else { return Ok(()) };
+    let Some(mut before_route) = cmd::connector::refresh(doc, None, selection, None) else { return Ok(()) };
     let first_route = before_route.clone();
     let mut remaining = None;
     loop {
@@ -52,7 +52,7 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
             });
             count
         });
-        let Some(previous) = cmd::connector::refresh(doc, None, selection) else { break };
+        let Some(previous) = cmd::connector::refresh(doc, None, selection, None) else { break };
         *budget = budget.checked_sub(1).ok_or_else(|| EngineError::Other("Connector dependencies did not settle".into()))?;
         before_route = previous;
     }
@@ -62,6 +62,21 @@ fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selecti
         cmd::threads::reflow(&first_route, current);
     }
     Ok(())
+}
+
+fn bound_art_changed(doc: &Document, before: &[(NodeId, Option<Arc<Node>>)]) -> bool {
+    before.iter().any(|(id, old)| match (old, doc.node(*id)) {
+        (Some(old), Some(new)) => !std::ptr::eq(old.as_ref(), new),
+        (None, None) => false,
+        _ => true,
+    })
+}
+
+fn bound_node(doc: &Document, id: NodeId) -> Option<Arc<Node>> {
+    let path = doc.index_path(id)?;
+    let (&index, parent) = path.split_last()?;
+    let siblings = if parent.is_empty() { &doc.layers } else { doc.node_at(parent)?.children()? };
+    siblings.get(index).cloned()
 }
 
 impl Session {
@@ -189,6 +204,7 @@ impl Session {
         let before_sel = st.selection.clone();
         // The Global Edit members the edit reached besides the selection.
         let mut spread = vec![];
+        let mut bound_art = vec![];
         // Objects attached to a path follow it, and dimensions follow the art they measure.
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection);
         let result = match edited.and_then(|v| {
@@ -205,14 +221,15 @@ impl Session {
             let placed = cmd::objects_on_path::refresh(&before, doc);
             // Pixel-aligned members that placing moved go back on the pixel grid.
             cmd::keep_aligned_in(doc, &placed);
-            if let Some(before_route) = cmd::connector::refresh(&mut st.doc, Some((&before, &before_sel)), &mut st.selection) {
+            if let Some(before_route) = cmd::connector::refresh(&mut st.doc, Some((&before, &before_sel)), &mut st.selection, Some(&mut bound_art)) {
                 let doc = Arc::make_mut(&mut st.doc);
                 let placed = cmd::objects_on_path::refresh(&before_route, doc);
                 cmd::keep_aligned_in(doc, &placed);
             }
-            Ok(v)
+            let bound_art = bound_art.into_iter().map(|id| (id, bound_node(&st.doc, id))).collect::<Vec<_>>();
+            Ok((v, bound_art))
         }) {
-            Ok(v) => match refresh_shaper_and_dimensions(&before, Arc::make_mut(&mut st.doc)) {
+            Ok((v, bound_art)) => match refresh_shaper_and_dimensions(&before, Arc::make_mut(&mut st.doc)) {
                 Err(e) => Err(e),
                 Ok((shaper_changed, dim_changed)) => {
                     // Attached Shaper groups whose art was rebuilt go back on their path.
@@ -271,7 +288,7 @@ impl Session {
                     }
                     let synced_art = symbol_synced.and_then(|()| {
                         // Final symbol art, Shaper fills and Dimension lines can move ports.
-                        if st.doc.symbol_edit.is_some() || shaper_changed || dim_changed {
+                        if st.doc.symbol_edit.is_some() || ((shaper_changed || dim_changed) && bound_art_changed(&st.doc, &bound_art)) {
                             refresh_connectors_after_art(&mut st.doc, &mut st.selection)?;
                         }
                         Ok(())
