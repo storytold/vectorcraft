@@ -167,6 +167,9 @@ impl Session {
             Ok(v) => match cmd::shaper::refresh(&before, Arc::make_mut(&mut st.doc)) {
                 Err(e) => Err(e),
                 Ok(shaper_changed) => {
+                    if shaper_changed {
+                        cmd::refresh_positional_masks(&before, Arc::make_mut(&mut st.doc));
+                    }
                     // Attached Shaper groups whose art was rebuilt go back on their path.
                     if shaper_changed || dim_changed {
                         let doc = Arc::make_mut(&mut st.doc);
