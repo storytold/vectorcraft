@@ -1106,6 +1106,42 @@ fn blur_glow_and_feather_soften() {
     assert_eq!(lum(feather.pixel(26, 50)), WHITE, "feather stays inside");
 }
 
+/// Shadows, outer glows, blurs and pixel effects filter the stroke's paint. Effects that clip
+/// their result or need Rasterize's image bounds still take the stroke outline.
+#[test]
+fn stroke_row_filters_build_only_the_outlines_their_effects_need() {
+    let cases = [
+        ("stylize.dropShadow", json!({"blur": 4}), false),
+        ("stylize.outerGlow", json!({"blur": 4}), false),
+        ("blur.gaussian", json!({"radius": 3}), false),
+        ("texture.craquelure", json!({}), false),
+        ("stylize.innerGlow", json!({"blur": 4}), true),
+        ("stylize.feather", json!({"radius": 3}), true),
+        ("rasterize", json!({"useDocumentResolution": true, "clippingMask": true}), true),
+    ];
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (effect, params, needs_outline) in cases {
+        let mut doc = doc_with(Rect::new(24.5, 28.75, 68.25, 71.0), Color::BLACK, vec![]);
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let appearance = &mut doc.node_mut(id).unwrap().appearance;
+        *appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 7.0).into();
+        appearance.stroke_mut().unwrap().effects.push(Effect { id: effect.into(), params, visible: true });
+        let opts = RenderOptions::default();
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let before = super::pixels::stroke_row_outlines();
+        let cold = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        let drawn = super::pixels::stroke_row_outlines();
+        let warm = renderer.render(&doc, 100, 100, Affine::IDENTITY, &opts);
+        assert!(cold.pixels.as_chunks::<4>().0.iter().any(|rgba| rgba[3] != 0), "{effect} shows the stroke");
+        assert!(warm.pixels == cold.pixels, "{effect}: the warm frame changes pixels");
+        actual.push((effect, drawn - before, super::pixels::stroke_row_outlines() - drawn));
+        expected.push((effect, usize::from(needs_outline), usize::from(needs_outline)));
+    }
+    assert_eq!(actual, expected);
+}
+
 #[test]
 fn an_outer_glow_blurs_a_solid_silhouette_of_faint_art() {
     // GUARDS: the glow's strength comes from where the art is, not how opaque it is (a glow round a glow relies on it).
