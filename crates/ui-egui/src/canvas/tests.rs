@@ -9008,7 +9008,7 @@ fn the_canvas_measures_the_document_once_per_drawing_snapshot() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     for i in 0..20 {
-        let x = f64::from(i) * 15.0;
+        let x = 10.0 + f64::from(i) * 15.0;
         app.session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
     }
     let ctx = crate::testing::ui_context();
