@@ -1593,7 +1593,10 @@ proxy's object drawn through an opacity mask that is not disabled, its own or th
 around it, since the mask sets how much of the color shows at each point; and with `"below"`, a color drawn with a
 blend mode other than Normal (its row's, the object's, or a group's or layer's) while the art read behind it (a 1 pt
 square at the center, as each level reads it) is not one color, since the mode mixes the color with each part of
-that art in its own way. `against` in the
+that art in its own way; and with `"below"`, art drawn after the topmost selected object (for a picked object of a
+dynamic symbol instance, also the objects drawn after it in the instance's art) that draws on that square. A clipping
+path's stroke draws after the clipped artwork, so that artwork can be the background when measuring the stroke;
+when measuring the clipping path's fill, the clipped artwork draws over it. `against` in the
 answer is the background as a working RGB `#rrggbb`, the form `against` takes; the sampled background is rounded to 8
 bits, so giving it back answers the same ratio, except when `opacity` is omitted and a group or layer around the
 object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
