@@ -566,6 +566,13 @@ pub fn read_cached(p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
     c.get(&p.key, false, None).or_else(|| c.get(&p.key, true, None))
 }
 
+/// `p`'s full file as read already from these exact `bytes`, without reading or parsing it.
+/// A preview has different bytes and is deliberately excluded. Callers must sample the preview
+/// stored in their own document when this lookup misses, rather than reuse an unchecked preview.
+pub fn read_cached_file(p: &PlacedDocument, bytes: &Arc<Vec<u8>>) -> Option<Arc<ReadDocument>> {
+    cache().get(&p.key, false, Some(bytes))
+}
+
 /// Keep `read` (what [`Loader`] gives), just read from `bytes` for `p` (when it was placed), so
 /// drawing it doesn't read it again.
 pub fn prime(p: &PlacedDocument, bytes: Arc<Vec<u8>>, (doc, art, frame): (Document, Node, Rect)) {

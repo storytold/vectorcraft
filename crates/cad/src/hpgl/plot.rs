@@ -37,6 +37,7 @@ pub(super) const TICKS: &str = "tick marks (XT, YT) were left out";
 pub(super) const RASTER: &str = "raster images in the file were left out";
 pub(super) const HATCHES: &str = "hatched and patterned fills are filled solid";
 pub(super) const WINDOW: &str = "the input window doesn't clip the art";
+const PLOT_SIZE: &str = "the declared plot size (PS) was ignored; drawing scale may differ";
 pub(super) const PAGES: &str = "the file has more than 1,000 pages: the art of the rest is drawn on the last artboard";
 pub(super) const CANVAS: &str = "pages that don't fit on the canvas were left out";
 pub(super) const FAR_AWAY: &str = "objects far outside the drawing were left out";
@@ -1218,6 +1219,11 @@ impl Plot {
             b"IW" => {
                 if lex.numbers(&mut v) == 4 {
                     self.warn(WINDOW);
+                }
+            }
+            b"PS" => {
+                if lex.params_have_numbers() {
+                    self.warn(PLOT_SIZE);
                 }
             }
             _ if super::IGNORED.contains(&op) => lex.params(),

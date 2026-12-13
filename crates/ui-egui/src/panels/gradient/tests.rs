@@ -11,6 +11,74 @@ use super::*;
 use crate::tests::panel_harness::{Place, Shown, floated};
 
 #[test]
+fn text_range_fill_drafts_use_only_selected_characters() {
+    for (start, end) in [(0, 2), (2, 4), (1, 3)] {
+        let mut app = app(json!({"gradient": {"stops": [
+            {"offset": 0, "color": "#ad173d"}, {"offset": 1, "color": "#0048bd"}
+        ]}}));
+        app.session.select_tool("type", Default::default()).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "ABCD"})).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "fill": "#20965f"})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 2, "end": 4, "fill": "#0048bd"})).unwrap();
+        app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        app.session.set_tool_option("select", &json!({"start": start, "end": end}));
+        let mixed = start == 1;
+        assert_eq!(matches!(fill_draft(&app), Some(FillDraft::Mixed)), mixed);
+        let expected = if mixed {
+            app.session.last_gradient.gradient.stops[0].color
+        } else if start == 0 {
+            Color::rgb8(32, 150, 95)
+        } else {
+            Color::rgb8(0, 72, 189)
+        };
+        let before = app.session.doc().unwrap().doc.clone();
+        let mut rig = Rig::new(app);
+        rig.click("Gradient Fill");
+        let mut app = rig.app();
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+        let paints: Vec<_> = text.runs.iter().flat_map(|run| run.text.chars().map(|_| run.style.fill.clone())).collect();
+        for (index, paint) in paints.iter().enumerate() {
+            if (start..end).contains(&index) {
+                assert!(matches!(paint, Paint::Gradient(g) if g.gradient.stops[0].color == expected), "selected character {index}");
+            } else {
+                let original = if index < 2 { Color::rgb8(32, 150, 95) } else { Color::rgb8(0, 72, 189) };
+                assert_eq!(*paint, Paint::solid(original), "unselected character {index}");
+            }
+        }
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn gradient_only_selected_characters_keep_the_existing_edit_path() {
+    for start in [0, 2] {
+        let mut app = app(json!({"gradient": {}}));
+        let ramp = current(&app).unwrap();
+        app.session.select_tool("type", Default::default()).unwrap();
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "ABCD"})).unwrap()["id"].as_u64().unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "fill": "#20965f"})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 2, "end": 4, "fill": "#0048bd"})).unwrap();
+        app.session
+            .edit("Text fixture", |doc, _| {
+                let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+                let mut offset = 0;
+                for run in &mut text.runs {
+                    if offset == start {
+                        run.style.fill = Paint::Gradient(Box::new(ramp.clone()));
+                    }
+                    offset += run.text.chars().count();
+                }
+                Ok(())
+            })
+            .unwrap();
+        app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+        app.session.set_tool_option("select", &json!({"start": start, "end": start + 1}));
+        assert!(fill_draft(&app).is_none(), "gradient-only characters retain the existing edit path");
+    }
+}
+
+#[test]
 fn add_to_swatches_requires_a_drawing_even_when_the_default_gradient_remains() {
     let enabled = |app: &VectorcraftApp| {
         let mut states = CommandStates::new();
@@ -117,6 +185,487 @@ fn app(fill: Value) -> VectorcraftApp {
     app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
     app.run("paint.setFill", fill).unwrap();
     app
+}
+
+// These regressions drive the full panel across gesture frames to check commits, cancellation,
+// and undo together. Full fixture setup and multiple selection cases can take over 0.1 seconds.
+#[test]
+fn gradient_controls_use_the_solid_fill_as_the_first_stop() {
+    let fill = Color::rgb8(32, 150, 95);
+    let mut rig = Rig::new(app(json!({ "color": "#20965f" })));
+    for (control, kind) in [("Gradient Fill", GradientKind::Linear), ("Radial Gradient", GradientKind::Radial)] {
+        rig.click(control);
+        let ramp = current(&rig.app()).expect("the selected artwork has a gradient");
+        assert_eq!(ramp.gradient.kind, kind);
+        assert_eq!(ramp.gradient.stops[0].color, fill);
+        assert_ne!(ramp.gradient.stops[1].color, fill);
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(active_paint(&rig.app()), Paint::solid(fill), "one undo restores the original fill");
+        rig.fixture.settle();
+    }
+}
+
+#[test]
+fn editing_the_gradient_slider_applies_the_displayed_fill_draft() {
+    let fill = Color::rgb8(32, 150, 95);
+    let mut rig = Rig::new(app(json!({ "color": "#20965f" })));
+    let first = rig.at("Color stop 1 of 2");
+    let last = rig.at("Color stop 2 of 2");
+    rig.drag(last, last - (last - first) * 0.25);
+    let ramp = current(&rig.app()).expect("editing the draft slider makes a gradient");
+    assert_eq!(ramp.gradient.stops[0].color, fill);
+    assert!(ramp.gradient.stops[1].offset < 0.9, "the draft keeps the slider edit");
+    rig.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(active_paint(&rig.app()), Paint::solid(fill));
+}
+
+#[test]
+fn editing_the_default_slider_keeps_the_edit_for_an_empty_fill_or_solid_stroke() {
+    for stroke in [false, true] {
+        let mut app = app(json!({ "none": true }));
+        if stroke {
+            app.run("paint.setStroke", json!({ "color": "#20965f" })).unwrap();
+            app.session.fill_active = false;
+        }
+        let before = active_paint(&app);
+        let mut rig = Rig::new(app);
+        let first = rig.at("Color stop 1 of 2");
+        let last = rig.at("Color stop 2 of 2");
+        rig.drag(last, last - (last - first) * 0.25);
+        let ramp = current(&rig.app()).expect("the active paint becomes a gradient");
+        assert!(ramp.gradient.stops[1].offset < 0.9, "the default slider keeps the edit");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(active_paint(&rig.app()), before);
+    }
+}
+
+#[test]
+fn editing_the_angle_applies_the_displayed_fill_draft() {
+    let fill = Color::rgb8(32, 150, 95);
+    let mut rig = Rig::new(app(json!({ "color": "#20965f" })));
+    rig.type_into("Angle", "65");
+    let ramp = current(&rig.app()).expect("editing the angle makes a gradient");
+    assert_eq!(ramp.gradient.stops[0].color, fill);
+    assert_eq!(ramp.angle, 65.0);
+    rig.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(active_paint(&rig.app()), Paint::solid(fill));
+}
+
+#[test]
+fn gradient_fill_uses_the_last_ramp_for_a_mixed_selection() {
+    let mut app = app(json!({ "gradient": { "stops": [
+        { "offset": 0, "color": "#ad173d" }, { "offset": 1, "color": "#0048bd" }
+    ] } }));
+    let first = app.session.active().unwrap().selection.objects[0];
+    app.run("paint.setFill", json!({ "color": "#20965f" })).unwrap();
+    let second = app.run("shape.rectangle", json!({ "x": 220, "y": 100, "width": 40, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({ "color": "#e6ad02" })).unwrap();
+    app.run("select.set", json!({ "ids": [first.0, second] })).unwrap();
+    let mut rig = Rig::new(app);
+    rig.click("Gradient Fill");
+    for id in [first.0, second] {
+        rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
+        let ramp = current(&rig.app()).expect("the selected rectangle has the last gradient");
+        assert_eq!(ramp.gradient.stops[0].color, Color::rgb8(173, 23, 61));
+        assert_eq!(ramp.gradient.stops[1].color, Color::rgb8(0, 72, 189));
+    }
+}
+
+/// Every text run participates in choosing the draft, including a later non-gradient run.
+#[test]
+fn text_run_fill_drafts_compare_every_run() {
+    for (different, invalid) in [(true, false), (false, false), (true, true)] {
+        let mut app = app(json!({"gradient": {"stops": [
+            {"offset": 0, "color": "#ad173d"}, {"offset": 1, "color": "#0048bd"}
+        ]}}));
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 0, "end": 2, "fill": "#20965f"})).unwrap();
+        app.run(
+            "text.setRangeStyle",
+            json!({"id": id, "start": 1, "end": 2,
+            "fill": if different { "#0048bd" } else { "#20965f" }, "size": 30}),
+        )
+        .unwrap();
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else {
+            panic!("text fixture")
+        };
+        assert_eq!(text.runs.len(), 2, "uniform fills still span distinct styles");
+        if invalid {
+            app.run("swatch.new", json!({"name": "Text ink", "color": {"c": 80, "m": 30, "y": 0, "k": 10}, "spot": true})).unwrap();
+            let stop = &mut app.session.last_gradient.gradient.stops[1];
+            stop.set_color(Color::cmyk(0.8, 0.3, 0.0, 0.1), Some(("Text ink".into(), 1.0)));
+            stop.plates = Some([f32::NAN, 0.0, 0.0, 0.0]);
+        }
+        let expected = if different { app.session.last_gradient.gradient.stops[0].color } else { Color::rgb8(32, 150, 95) };
+        let before = app.session.doc().unwrap().doc.clone();
+        let undo = app.session.doc().unwrap().history.undo.len();
+        let mut rig = Rig::new(app);
+        if invalid && different {
+            let first = rig.at("Color stop 1 of 2");
+            let last = rig.at("Color stop 2 of 2");
+            rig.drag(last, last - (last - first) * 0.25);
+            assert_eq!(rig.app().session.doc().unwrap().doc, before);
+            assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+            assert!(rig.app().ui.status.contains("plates"));
+        } else {
+            rig.click("Gradient Fill");
+            let app = rig.app();
+            let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else {
+                panic!("text remains editable")
+            };
+            assert!(text.runs.iter().all(|run| matches!(&run.style.fill, Paint::Gradient(g) if g.gradient.stops[0].color == expected)));
+            drop(app);
+            rig.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(rig.app().session.doc().unwrap().doc, before);
+        }
+    }
+}
+
+#[test]
+fn solid_fill_drafts_compare_swatch_links_and_tints() {
+    for difference in ["same", "link", "tint", "unlinked"] {
+        let mut app = app(json!({"gradient": {"stops": [
+            {"offset": 0, "color": "#ad173d"}, {"offset": 1, "color": "#0048bd"}
+        ]}}));
+        for name in ["Ink one", "Ink two"] {
+            app.run("swatch.new", json!({"name": name, "color": "#ffffff", "spot": true})).unwrap();
+        }
+        let first = app.session.active().unwrap().selection.objects[0].0;
+        app.run("paint.setFill", json!({"swatch": "Ink one", "tint": 45})).unwrap();
+        let fill = active_paint(&app);
+        let second = app.run("shape.rectangle", json!({"x": 220, "y": 100, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        let params = match difference {
+            "link" => json!({"swatch": "Ink two", "tint": 45}),
+            "tint" => json!({"swatch": "Ink one", "tint": 75}),
+            "unlinked" => json!({"color": "#ffffff"}),
+            _ => json!({"swatch": "Ink one", "tint": 45}),
+        };
+        app.run("paint.setFill", params).unwrap();
+        assert_eq!(active_paint(&app).color(), fill.color(), "only metadata differs");
+        app.run("select.set", json!({"ids": [first, second]})).unwrap();
+        let expected = if difference == "same" { app.session.gradient_from_fill_color(&fill).unwrap() } else { app.session.last_gradient.clone() };
+        let before = app.session.doc().unwrap().doc.clone();
+        let mut rig = Rig::new(app);
+        rig.click("Gradient Fill");
+        for id in [first, second] {
+            rig.app().run("select.set", json!({"ids": [id]})).unwrap();
+            assert_eq!(current(&rig.app()).unwrap().gradient.stops, expected.gradient.stops, "{difference}");
+        }
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(rig.app().session.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn text_run_fill_drafts_detect_a_gradient_followed_by_a_solid() {
+    for all_gradients in [false, true] {
+        let mut app = app(json!({"gradient": {}}));
+        let mut first = current(&app).unwrap();
+        first.gradient.stops[0].color = Color::rgb8(32, 150, 95);
+        let id = app.run("text.create", json!({"x": 20, "y": 50, "text": "AB"})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("text.setRangeStyle", json!({"id": id, "start": 1, "end": 2, "fill": "#0048bd", "size": 30})).unwrap();
+        app.session
+            .edit("Text fixture", |doc, _| {
+                let vectorcraft_doc::NodeKind::Text(text) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("text fixture") };
+                assert_eq!(text.runs.len(), 2);
+                text.runs[0].style.fill = Paint::Gradient(Box::new(first.clone()));
+                if all_gradients {
+                    text.runs[1].style.fill = Paint::Gradient(Box::new(first.clone()));
+                }
+                Ok(())
+            })
+            .unwrap();
+        let expected = app.session.last_gradient.gradient.stops.clone();
+        let before = app.session.doc().unwrap().doc.clone();
+        let mut rig = Rig::new(app);
+        rig.click("Gradient Fill");
+        if all_gradients {
+            assert_eq!(rig.app().session.doc().unwrap().doc, before, "existing text gradients keep their edit path");
+        } else {
+            let app = rig.app();
+            let vectorcraft_doc::NodeKind::Text(text) = &app.session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+                panic!("editable text")
+            };
+            assert!(text.runs.iter().all(|run| matches!(&run.style.fill, Paint::Gradient(g) if g.gradient.stops == expected)));
+            drop(app);
+            rig.app().run("edit.undo", json!({})).unwrap();
+            assert_eq!(rig.app().session.doc().unwrap().doc, before);
+        }
+    }
+}
+
+/// A placed radial ramp followed by a solid fill, selected in either order.
+fn mixed_gradient_app(gradient_first: bool) -> (VectorcraftApp, [u64; 2]) {
+    let mut app = app(json!({ "gradient": {
+        "kind": "radial", "start": [100, 100], "end": [200, 100], "aspect": 50,
+        "stops": [{ "offset": 0, "color": "#ad173d" }, { "offset": 1, "color": "#0048bd" }]
+    } }));
+    let first = app.session.active().unwrap().selection.objects[0].0;
+    let second = app.run("shape.rectangle", json!({ "x": 220, "y": 100, "width": 40, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({ "color": "#20965f" })).unwrap();
+    // Distinguish the remembered ramp from the first object's ramp.
+    app.session.last_gradient.gradient.stops[0].color = Color::rgb8(230, 173, 2);
+    app.run("swatch.new", json!({ "name": "Ramp ink", "color": { "c": 80, "m": 30, "y": 0, "k": 10 }, "spot": true })).unwrap();
+    let stop = &mut app.session.last_gradient.gradient.stops[1];
+    stop.set_color(Color::cmyk(0.8, 0.3, 0.0, 0.1).tinted(0.45), Some(("Ramp ink".into(), 0.45)));
+    stop.opacity = 0.6;
+    stop.midpoint = 0.35;
+    let remembered = app.session.last_gradient.clone();
+    let mut preset = crate::panels::swatch_paint_params(&Paint::Gradient(Box::new(remembered.clone())));
+    preset["name"] = json!("Remembered ramp");
+    app.run("swatch.new", preset).unwrap();
+    app.session.last_gradient = remembered;
+    app.session.last_gradient.swatch = Some("Remembered ramp".into());
+    let ids = if gradient_first { [first, second] } else { [second, first] };
+    app.run("select.set", json!({ "ids": ids })).unwrap();
+    (app, ids)
+}
+
+#[test]
+fn a_missing_fill_row_uses_the_mixed_gradient_draft_in_either_order() {
+    for gradient_first in [true, false] {
+        for invalid in [false, true] {
+            let (mut app, ids) = mixed_gradient_app(gradient_first);
+            let empty = ids[usize::from(gradient_first)];
+            app.run("select.set", json!({ "ids": [empty] })).unwrap();
+            let index = app.session.doc().unwrap().doc.node(NodeId(empty)).unwrap().appearance.items.iter().position(|row| row.is_fill()).unwrap();
+            app.run("appearance.removeItem", json!({ "index": index })).unwrap();
+            app.run("select.set", json!({ "ids": ids })).unwrap();
+            if invalid {
+                app.session.last_gradient.gradient.stops[1].plates = Some([f32::NAN, 0.0, 0.0, 0.0]);
+            }
+            let expected = app.session.last_gradient.gradient.stops.clone();
+            let before = app.session.doc().unwrap().doc.clone();
+            let undo = app.session.doc().unwrap().history.undo.len();
+            let mut rig = Rig::new(app);
+            if invalid {
+                let first = rig.at("Color stop 1 of 2");
+                let last = rig.at("Color stop 2 of 2");
+                rig.drag(last, last - (last - first) * 0.25);
+            } else {
+                rig.click("Gradient Fill");
+            }
+            if invalid {
+                assert_eq!(rig.app().session.doc().unwrap().doc, before);
+                assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+                assert!(rig.app().ui.status.contains("plates"), "an invalid draft reports its failure");
+            } else {
+                for id in ids {
+                    rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
+                    assert_eq!(current(&rig.app()).unwrap().gradient.stops, expected);
+                }
+                assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1);
+                rig.app().run("edit.undo", json!({})).unwrap();
+                assert_eq!(rig.app().session.doc().unwrap().doc, before, "Undo restores the absent fill row too");
+            }
+        }
+    }
+}
+
+#[test]
+fn different_existing_gradients_keep_the_edit_path() {
+    let (mut app, ids) = mixed_gradient_app(true);
+    app.run("select.set", json!({ "ids": [ids[1]] })).unwrap();
+    app.run("paint.setFill", json!({ "gradient": {} })).unwrap();
+    app.run("select.set", json!({ "ids": ids })).unwrap();
+    let before = app.session.doc().unwrap().doc.clone();
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let mut rig = Rig::new(app);
+    rig.click("Gradient Fill");
+    assert_eq!(rig.app().session.doc().unwrap().doc, before);
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn mixed_gradient_controls_apply_the_last_ramp_in_either_selection_order() {
+    for gradient_first in [false, true] {
+        for control in ["Gradient Fill", "Linear Gradient", "Radial Gradient", "slider", "Angle", "Aspect Ratio"] {
+            let (mut app, ids) = mixed_gradient_app(gradient_first);
+            let before = ids.map(|id| {
+                app.run("select.set", json!({ "ids": [id] })).unwrap();
+                active_paint(&app)
+            });
+            app.run("select.set", json!({ "ids": ids })).unwrap();
+            let expected = app.session.last_gradient.gradient.stops.clone();
+            let mut rig = Rig::new(app);
+            let undo = rig.app().session.doc().unwrap().history.undo.len();
+            match control {
+                "slider" => {
+                    let first = rig.at("Color stop 1 of 2");
+                    let last = rig.at("Color stop 2 of 2");
+                    rig.drag(last, last - (last - first) * 0.25);
+                }
+                "Angle" => rig.type_into(control, "65"),
+                "Aspect Ratio" => rig.type_into(control, "75"),
+                _ => rig.click(control),
+            }
+            assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "{control} applies in one undo step");
+            for id in ids {
+                rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
+                let ramp = current(&rig.app()).expect("each mixed fill becomes a gradient");
+                let mut expected = expected.clone();
+                if control == "slider" {
+                    assert!(ramp.gradient.stops[1].offset < 0.9, "the slider edit survives applying the draft");
+                    assert!(ramp.gradient.stops[1].offset > 0.6, "the moved stop stays inside the ramp");
+                    expected[1].offset = ramp.gradient.stops[1].offset;
+                }
+                assert_eq!(ramp.gradient.stops, expected, "{control}, gradient first: {gradient_first}");
+                assert_eq!(ramp.swatch.as_deref(), (control != "slider").then_some("Remembered ramp"));
+                assert_eq!(ramp.gradient.kind, if control == "Linear Gradient" { GradientKind::Linear } else { GradientKind::Radial });
+            }
+            rig.app().run("edit.undo", json!({})).unwrap();
+            for (id, paint) in ids.into_iter().zip(before) {
+                rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
+                assert_eq!(active_paint(&rig.app()), paint, "one undo restores both original fills");
+            }
+        }
+    }
+}
+
+#[test]
+fn returning_a_draft_stop_to_its_start_keeps_the_gradient_swatch() {
+    let (app, _) = mixed_gradient_app(true);
+    let expected = app.session.last_gradient.clone();
+    let mut rig = Rig::new(app);
+    let first = rig.at("Color stop 1 of 2");
+    let last = rig.at("Color stop 2 of 2");
+    rig.fixture.drag_hold_at(last, (first - last) * 0.25);
+    rig.fixture.release_at(last).settle();
+    let ramp = current(&rig.app()).expect("a committed draft becomes a gradient");
+    assert_eq!(ramp.gradient.stops, expected.gradient.stops);
+    assert_eq!(ramp.swatch, expected.swatch, "unchanged stops keep the gradient swatch");
+}
+
+#[test]
+fn canceling_a_draft_slider_drag_preserves_the_original_fills() {
+    for gradient_first in [false, true] {
+        let (mut app, ids) = mixed_gradient_app(gradient_first);
+        let before = ids.map(|id| {
+            app.run("select.set", json!({ "ids": [id] })).unwrap();
+            active_paint(&app)
+        });
+        app.run("select.set", json!({ "ids": ids })).unwrap();
+        let mut rig = Rig::new(app);
+        let undo = rig.app().session.doc().unwrap().history.undo.len();
+        let first = rig.at("Color stop 1 of 2");
+        let last = rig.at("Color stop 2 of 2");
+        let delta = (first - last) * 0.25;
+        rig.fixture.drag_hold_at(last, delta);
+        rig.fixture.key(Key::Escape, Modifiers::NONE).release_at(last + delta).settle();
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+        for (id, paint) in ids.into_iter().zip(before) {
+            rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
+            assert_eq!(active_paint(&rig.app()), paint);
+        }
+    }
+}
+
+#[test]
+fn a_failed_draft_slider_commit_keeps_the_original_fills() {
+    let (mut app, ids) = mixed_gradient_app(true);
+    app.session.last_gradient.gradient.stops[1].plates = Some([f32::NAN, 0.0, 0.0, 0.0]);
+    let remembered = app.session.last_gradient.swatch.clone();
+    let before = active_paint(&app);
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let mut rig = Rig::new(app);
+    let first = rig.at("Color stop 1 of 2");
+    let last = rig.at("Color stop 2 of 2");
+    rig.drag(last, last - (last - first) * 0.25);
+    assert_eq!(active_paint(&rig.app()), before);
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+    assert!(rig.app().ui.status.contains("plates"), "invalid ink metadata reports the failed commit");
+    assert_eq!(rig.app().session.last_gradient.swatch, remembered, "failure keeps the remembered gradient association");
+    rig.app().run("select.set", json!({ "ids": [ids[1]] })).unwrap();
+    assert_eq!(active_paint(&rig.app()), Paint::solid(Color::rgb8(32, 150, 95)));
+}
+
+#[test]
+fn mixed_gradient_fields_show_the_fitted_ramp_before_and_after_application() {
+    for gradient_first in [false, true] {
+        for control in ["Gradient Fill", "Radial Gradient", "Angle"] {
+            let (app, ids) = mixed_gradient_app(gradient_first);
+            assert!(app.session.last_gradient.geom.is_some(), "the remembered ramp has placement to discard");
+            let mut rig = Rig::new(app);
+            let aspect = rig.number("Aspect Ratio");
+            assert_eq!(aspect, Some(100.0), "the draft fits each object without the remembered aspect");
+            if control == "Angle" {
+                rig.type_into(control, "65");
+            } else {
+                rig.click(control);
+            }
+            for id in ids {
+                rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
+                rig.fixture.settle();
+                assert_eq!(rig.number("Aspect Ratio"), aspect, "application agrees with the preview");
+            }
+        }
+    }
+}
+
+#[test]
+fn uniform_gradient_keeps_its_placement_and_thumbnail_activation_is_a_noop() {
+    let mut rig = Rig::new(app(json!({ "gradient": {
+        "kind": "radial", "start": [100, 100], "end": [200, 100], "aspect": 50
+    } })));
+    let before = active_paint(&rig.app());
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+    assert_eq!(rig.number("Aspect Ratio"), Some(50.0));
+    rig.click("Gradient Fill");
+    assert_eq!(active_paint(&rig.app()), before);
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+}
+
+#[test]
+fn canceling_a_mixed_gradient_angle_preview_restores_both_fills() {
+    let (app, ids) = mixed_gradient_app(true);
+    let mut rig = Rig::new(app);
+    let undo = rig.app().session.doc().unwrap().history.undo.len();
+    let at = rig.at("Angle");
+    rig.fixture.drag_hold_at(at, vec2(25.0, 0.0));
+    assert_eq!(current(&rig.app()).unwrap().gradient.stops[0].color, Color::rgb8(230, 173, 2));
+    rig.fixture.key(Key::Escape, Modifiers::NONE).release_at(at + vec2(25.0, 0.0)).settle();
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+    rig.app().run("select.set", json!({ "ids": [ids[0]] })).unwrap();
+    assert_eq!(current(&rig.app()).unwrap().gradient.stops[0].color, Color::rgb8(173, 23, 61));
+    rig.app().run("select.set", json!({ "ids": [ids[1]] })).unwrap();
+    assert_eq!(active_paint(&rig.app()), Paint::solid(Color::rgb8(32, 150, 95)));
+}
+
+#[test]
+fn successive_draft_placement_previews_keep_the_ramp_and_fail_without_changing_the_fill() {
+    let mut app = app(json!({ "color": "#20965f" }));
+    let original = active_paint(&app);
+    let draft = app.session.gradient_from_fill_color(&original).unwrap();
+    edit_placement(&mut app, "angle", 20.0, Live::Dragging, Some(&draft));
+    edit_placement(&mut app, "angle", 45.0, Live::Dragging, None);
+    let shown = current(&app).unwrap();
+    assert_eq!(shown.gradient.stops, draft.gradient.stops);
+    assert_eq!(shown.angle, 45.0);
+    edit_placement(&mut app, "angle", 65.0, Live::Released, None);
+    assert_eq!(current(&app).unwrap().gradient.stops, draft.gradient.stops);
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(active_paint(&app), original, "the entire draft scrub is one undo step");
+    // A linear ramp cannot take a negative aspect. A failed draft leaves the original paint intact.
+    edit_placement(&mut app, "aspect", -75.0, Live::Released, Some(&draft));
+    assert_eq!(active_paint(&app), original);
+    assert!(!app.ui.status.is_empty(), "the failed draft reports its error");
+}
+
+#[test]
+fn the_seeded_gradient_stop_keeps_the_solid_fills_spot_ink_and_tint() {
+    let mut app = app(json!({ "color": "#20965f" }));
+    app.run("file.documentColorMode", json!({ "mode": "cmyk" })).unwrap();
+    app.run("swatch.new", json!({ "name": "Spot ink", "color": { "c": 0, "m": 80, "y": 60, "k": 10 }, "spot": true })).unwrap();
+    app.run("paint.setFill", json!({ "swatch": "Spot ink", "tint": 45 })).unwrap();
+    let Paint::Solid { color, swatch, tint } = active_paint(&app) else { panic!("a linked solid fill") };
+    let mut rig = Rig::new(app);
+    rig.click("Gradient Fill");
+    let ramp = current(&rig.app()).expect("the selected artwork has a gradient");
+    let first = &ramp.gradient.stops[0];
+    assert_eq!((first.color, &first.swatch, first.tint), (color, &swatch, tint));
+    assert!(ramp.gradient.stops[1].swatch.is_none(), "the far end uses process color");
 }
 
 /// The Gradient panel in a framework fixture over one app: the trials drive it through its
