@@ -409,16 +409,39 @@ pub fn is_drawn_live(n: &Node) -> bool {
 /// Mesh tessellation as flat-filled paths (no stroke): each patch cut `n`×`n`, its quads joined
 /// where the colour hardly changes ([`GradientMesh::pieces`]).
 pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
-    let sources = crate::symbol_overrides::source_inks(|| m.points.iter().map(|p| (p.color, None)).collect());
+    let mut patch = None;
+    let mut sources = None;
     m.pieces(n)
         .into_iter()
         .map(|q| {
+            // Pieces of one patch share attribution, including after envelopes move them.
+            if patch != Some(q.patch) {
+                let (r, c) = q.patch;
+                sources = crate::symbol_overrides::source_inks(|| {
+                    [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)]
+                        .into_iter()
+                        .map(|i| {
+                            let p = &m.points[i];
+                            (p.color, p.swatch.clone().filter(|_| p.tint > 0.0))
+                        })
+                        .collect()
+                });
+                patch = Some(q.patch);
+            }
+            let lost = sources
+                .as_ref()
+                .filter(|s| matches!(q.paint, Paint::Solid { swatch: None, .. }) && s.iter().any(|(_, name)| name.is_some()))
+                .cloned();
             let mut ap = Appearance::default();
-            let mut fl = FillLayer::new(Paint::solid(q.color));
+            let mut fl = FillLayer::new(q.paint);
             fl.source_inks = sources.clone();
             fl.opacity = q.opacity;
             ap.items.push(AppearanceItem::Fill(fl));
-            Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap)
+            let mut node = Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap);
+            if lost.is_some() {
+                node.extras_mut().mesh_ink_sources = lost;
+            }
+            node
         })
         .collect()
 }

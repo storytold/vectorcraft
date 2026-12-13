@@ -595,8 +595,9 @@ impl Tool for EyedropperTool {
                 let params = json!({ "index": index, "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
                 vec![Action::Exec("paint.freeform.setPoint".into(), params), Action::SwitchTool(back)]
             }
-            Click::MeshPoints(id, points, color) => {
-                let params = json!({ "id": id.0, "points": points, "color": color_json(&color), "keepModel": true });
+            Click::MeshPoints(id, points) => {
+                let mut params = json!({ "id": id.0, "points": points });
+                crate::params::add_point_paint(&mut params, cx.doc, &cx.paint.fill);
                 vec![Action::Exec("object.mesh.setPointColor".into(), params)]
             }
             Click::CopyFrom(src, how) => {
@@ -745,7 +746,7 @@ enum Click {
     /// This color, sampled from this object, goes to the armed freeform point.
     SamplePoint(Color, NodeId, usize, String),
     /// The fill color goes to these points of this selected gradient mesh.
-    MeshPoints(NodeId, Vec<usize>, Color),
+    MeshPoints(NodeId, Vec<usize>),
     /// `appearance.copyFrom` this source, with `reverse` or `append` or neither.
     CopyFrom(NodeId, Option<&'static str>),
     /// This color, sampled from `source`, goes to the picked points of `meshes`, else to the
@@ -806,10 +807,10 @@ impl EyedropperTool {
         if stop.is_none()
             && !mods.alt
             && !mods.shift
-            && let Paint::Solid { color, .. } = &cx.paint.fill
+            && matches!(cx.paint.fill, Paint::Solid { .. })
             && let Some((id, points)) = selected_mesh_points(cx, p)
         {
-            return Some(Click::MeshPoints(id, points, *color));
+            return Some(Click::MeshPoints(id, points));
         }
         // Reading a source is independent of its editability. Only Alt's reverse operation
         // writes to the clicked object; Shift+Alt appends its appearance to the selection.

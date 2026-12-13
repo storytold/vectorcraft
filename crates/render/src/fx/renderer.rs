@@ -256,8 +256,11 @@ impl Renderer {
         f: &Frame,
         fx: &RasterFx,
         reach: Rect,
+        only_effect: bool,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) {
+        use vectorcraft_doc::color::BlendMode;
+
         let (mode, opacity, dx, dy, blur, color, darkness) = match fx {
             RasterFx::DropShadow { mode, opacity, dx, dy, blur, color, darkness } => (*mode, *opacity, *dx, *dy, *blur, *color, *darkness),
             RasterFx::OuterGlow { mode, opacity, blur, color } => (*mode, *opacity, 0.0, 0.0, *blur, *color, None),
@@ -270,9 +273,11 @@ impl Renderer {
         // The offset moves the content rather than the filter: vello_cpu drops layer content
         // that lies entirely outside the viewport before filtering.
         let reach = reach + Vec2::new(dx, dy);
+        let plain = matches!(mode, BlendMode::Normal | BlendMode::Multiply) && matches!(fx, RasterFx::DropShadow { darkness: None, .. });
+        let reach = if only_effect && plain { FilterReach::PlainDropShadow(reach) } else { FilterReach::Spreads(reach) };
         #[cfg(test)]
         note_silhouette();
-        self.with_filters(ctx, f, FilterReach::Spreads(reach), blur, Some((mode, opacity)), |r, c, fr, comp| {
+        self.with_filters(ctx, f, reach, blur, Some((mode, opacity)), |r, c, fr, comp| {
             c.set_transform(fr.view);
             c.push_layer(None, comp.map(|m| blend_mode(m.0)), comp.map(|m| m.1), None, Some(filter));
             let ink = darkness.map_or(fr.ink, |d| fr.ink.darkened(d));
@@ -474,7 +479,7 @@ impl Renderer {
         let (slot, kept) = placement.as_ref().map_or((0, None), |(slot, kept)| (*slot, Some(&**kept)));
         let content = Content { node: n, owner: None, cache: Some(slot), reach, object: reach, outline: Some((g, rule)), bounds, kept };
         let mut items = items;
-        self.raster_fx(ctx, f, &content, &rfx, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
+        self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.paint_items(c, fr, paints, g, rule, &gctx, items.as_deref_mut()));
         ctx.set_transform(Affine::IDENTITY);
     }
 
@@ -634,7 +639,7 @@ impl Renderer {
                     bounds,
                     kept: None,
                 };
-                self.raster_fx(ctx, f, &content, &rfx, &mut |r, c, fr| r.draw_fx_art(c, fr, a, &art));
+                self.raster_fx(ctx, f, &content, &rfx, rfx.len() == 1, &mut |r, c, fr| r.draw_fx_art(c, fr, a, &art));
                 ctx.set_transform(Affine::IDENTITY);
             }
             _ => self.draw_fx_art(ctx, f, a, &art),
@@ -914,6 +919,7 @@ impl Renderer {
         f: &Frame,
         content: &Content,
         rfx: &[RasterFx],
+        only_effect: bool,
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) {
         if !rfx.is_empty() && f.reject_patch() {
@@ -1017,7 +1023,7 @@ impl Renderer {
                     bounds: spread,
                     kept: content.kept.filter(|_| split == at),
                 };
-                self.raster_fx(ctx, f, &outer, after, &mut |r, c, fr| r.raster_fx(c, fr, &inner, before, paint));
+                self.raster_fx(ctx, f, &outer, after, false, &mut |r, c, fr| r.raster_fx(c, fr, &inner, before, false, paint));
                 // The image made on its own grid is the one the other placements draw.
                 if let (Some(shared), Some(kept)) = (placements, &kept)
                     && shared.image.borrow().is_none()
@@ -1066,7 +1072,7 @@ impl Renderer {
                                 r.stats.moved += usize::from(s.moved);
                                 r.draw_shadow(c, s, to);
                             }
-                            None => r.draw_shadow_filter(c, fr, fx, reach, paint),
+                            None => r.draw_shadow_filter(c, fr, fx, reach, false, paint),
                         }
                     }
                     paint(r, c, fr);
@@ -1083,7 +1089,7 @@ impl Renderer {
         for (fx, s) in made.iter().rev() {
             match s {
                 Some(s) => self.draw_shadow(ctx, s, Affine::IDENTITY),
-                None => self.draw_shadow_filter(ctx, f, fx, reach, paint),
+                None => self.draw_shadow_filter(ctx, f, fx, reach, only_effect, paint),
             }
         }
         if let Some(f) = shadows_only {
@@ -1350,7 +1356,7 @@ mod tests {
         let fx =
             RasterFx::DropShadow { mode: BlendMode::Normal, opacity: 0.5, dx: 40.0, dy: 0.0, blur: 0.0, color: Color::BLACK, darkness: Some(0.25) };
         let source = Rect::new(10.0, 10.0, 30.0, 30.0);
-        r.draw_shadow_filter(&mut ctx, &frame, &fx, source, &mut |_, c, f| {
+        r.draw_shadow_filter(&mut ctx, &frame, &fx, source, true, &mut |_, c, f| {
             c.set_transform(f.view);
             c.set_paint(f.ink.color(&Color::rgb(0.8, 0.4, 0.2), 1.0));
             c.fill_rect(&source);
