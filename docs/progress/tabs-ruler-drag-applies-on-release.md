@@ -1,0 +1,1 @@
+A drag on the Tabs panel ruler applies on release in one undo step. Every paragraph that the Type tool selection touches gets the released indent, including paragraphs that move to the next frame. Changing the ruler's target cancels the drag and clears the guide. Dragging tab stops together preserves each stop's alignment, leader, and alignment character.

@@ -8,7 +8,7 @@ fn edit_ruler(app: &mut VectorcraftApp, f: impl FnOnce(&mut RulerValues)) {
     let before = ruler_values(&para, &para.tabs);
     let mut after = before.clone();
     f(&mut after);
-    apply_ruler_edit(app, &node, &para, span, &before, &after);
+    apply_ruler_edit(app, &node, &para, span, &before, &after, false);
 }
 
 /// Moves both indent markers by `by` points, as a drag of the lower marker with the box does: the
@@ -1125,6 +1125,147 @@ fn draft(panel: &mut crate::tests::panel_harness::Panel, label: &str, role: craf
     panel.click_role(label, role);
     panel.key(egui::Key::A, egui::Modifiers::COMMAND);
     panel.type_text(text);
+}
+
+/// The Left Indent drag sets each selected paragraph once on release, including any paragraph
+/// that the indent pushes into the next frame.
+#[test]
+fn a_left_indent_drag_at_a_threaded_frames_end_sets_every_selected_paragraph_on_release() {
+    for at_frame_end in [false, true] {
+        check_left_indent_drag(at_frame_end);
+    }
+}
+
+fn check_left_indent_drag(at_frame_end: bool) {
+    use craft::ui::contract::Role;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 1000})).unwrap();
+    let story = (1..=12).map(|i| format!("p{i} aaa bbb ccc")).collect::<Vec<_>>().join("\n");
+    let a = app.run("text.create", json!({"x": 10, "y": 10, "text": story, "size": 12, "area": {"width": 200, "height": 60}})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let b = app.run("text.thread.add", json!({"from": a, "rect": [300, 10, 200, 950]})).unwrap()["id"].as_u64().unwrap();
+    let shown = text_of(&app, a).plain_text();
+    let end = if at_frame_end { shown.len() } else { shown.rfind('\n').unwrap() };
+    let selected: Vec<_> = shown[..end].split('\n').enumerate().map(|(i, _)| format!("p{}", i + 1)).collect();
+    assert!(selected.len() >= 3, "{shown:?}");
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": a, "anchor": 0, "caret": end}));
+    let undo = undo_steps(&app);
+    // Each paragraph of the story by its first word, with its left indent; a paragraph continued
+    // from the frame before is counted once.
+    let lefts = |app: &VectorcraftApp| -> Vec<(String, f64)> {
+        [a, b]
+            .into_iter()
+            .flat_map(|id| {
+                let t = text_of(app, id);
+                t.plain_text()
+                    .split('\n')
+                    .enumerate()
+                    .filter(|(i, text)| !text.is_empty() && (*i > 0 || !t.first_para_continues))
+                    .map(|(i, text)| (text.split(' ').next().unwrap_or_default().to_string(), t.para_at(i).left_indent))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+
+    let before = lefts(&app);
+    let ruler = ruler_id(edited_paragraph(&app, &current_para(&app).unwrap().0));
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    let per_point = (panel.rect("Tabs").width() - 8.0) / 200.0;
+    let from = panel.rect_role("Left Indent", Role::SLIDER).center();
+    // Either position wraps every paragraph onto more lines, which pushes selected paragraphs into
+    // the next frame once it is applied.
+    panel.drag_hold_role("Left Indent", Role::SLIDER, egui::vec2(130.0 * per_point, 0.0));
+    panel.frame_with(vec![egui::Event::PointerMoved(from + egui::vec2(160.0 * per_point, 0.0))]);
+    let released = f64::from(TextRuler::dragging(panel.ctx(), ruler).unwrap().position);
+    assert!(released > 140.0, "the released position: {released}");
+    {
+        let app = panel.app();
+        assert_eq!(lefts(&app), before, "the held drag changes no paragraph");
+        assert_eq!(text_of(&app, a).plain_text(), shown, "the held drag moves no text into the next frame");
+        assert_eq!(undo_steps(&app), undo);
+    }
+    panel.release();
+
+    let app = panel.app();
+    let expected: Vec<_> = before
+        .into_iter()
+        .map(|(name, left)| {
+            let left = if selected.contains(&name) { released } else { left };
+            (name, left)
+        })
+        .collect();
+    assert_eq!(lefts(&app), expected, "selection ends at byte {end} of {shown:?}");
+    assert!(text_of(&app, a).plain_text().len() < end, "the indent pushes text into the next frame");
+    assert_eq!(undo_steps(&app), undo + 1);
+}
+
+/// A ruler drag that is released after the selection moved to another text whose ruler shows the
+/// same values sets neither text, also when the selection moved back before the release.
+#[test]
+fn a_ruler_drag_released_after_the_selection_moves_sets_no_text() {
+    use craft::ui::contract::Role;
+    for back in [false, true] {
+        let (app, ids) = decimal_stops_app(2, &[40.0]);
+        let old = ruler_id(edited_paragraph(&app, &current_para(&app).unwrap().0));
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        panel.drag_hold_role("Left Indent", Role::SLIDER, egui::vec2(40.0, 0.0));
+        assert!(TextRuler::dragging(panel.ctx(), old).is_some());
+        panel.app().run("select.set", json!({"ids": [ids[1]]})).unwrap();
+        panel.frame();
+        let current = {
+            let app = panel.app();
+            ruler_id(edited_paragraph(&app, &current_para(&app).unwrap().0))
+        };
+        assert!(TextRuler::dragging(panel.ctx(), current).is_none());
+        if back {
+            panel.app().run("select.set", json!({"ids": [ids[0]]})).unwrap();
+            panel.frame();
+            assert!(TextRuler::dragging(panel.ctx(), old).is_none());
+        }
+        panel.release();
+        let app = panel.app();
+        for id in &ids {
+            assert_eq!(text_of(&app, *id).para_at(0).left_indent, 0.0, "text {id}, selection moved back: {back}");
+        }
+    }
+}
+
+/// A group drag keeps each stop's attributes when it lands on another stop's old position.
+#[test]
+fn stops_dragged_together_keep_their_own_alignment_and_leader() {
+    for (first, second, end) in [(36.0, 72.0, 108.0), (31_000.002, 31_900.0, 32_800.0)] {
+        for move_all in [false, true] {
+            let mut app = guide_app(&[]);
+            app.run(
+                "text.tabs.set",
+                json!({"stops": [{"position": first, "align": "center", "leader": ".", "alignOn": ","}, {"position": second, "align": "right"}]}),
+            )
+            .unwrap();
+            let (node, para, span) = current_para(&app).unwrap();
+            let before = ruler_values(&para, &para.tabs);
+            let mut after = before.clone();
+            if move_all {
+                let shift = after.stops[1].position - after.stops[0].position;
+                for stop in &mut after.stops {
+                    stop.position += shift;
+                }
+            } else {
+                after.stops[0].position = end as f32;
+                after.stops.swap(0, 1);
+            }
+            apply_ruler_edit(&mut app, &node, &para, span, &before, &after, move_all);
+            let stops: Vec<_> = current(&app).unwrap().1.into_iter().map(|s| (s.position, s.align, s.leader, s.align_on)).collect();
+            let mut attributes = [(TabAlign::Center, ".".to_string(), ','), (TabAlign::Right, String::new(), '.')];
+            if !move_all {
+                attributes.swap(0, 1);
+            }
+            let expected = [second, end].into_iter().zip(attributes).map(|(at, (align, leader, on))| (at, align, leader, on)).collect::<Vec<_>>();
+            assert_eq!(stops, expected, "group drag: {move_all}");
+        }
+    }
 }
 
 /// A value typed in the X, Leader or Align On field and not yet entered is dropped when the
