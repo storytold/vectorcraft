@@ -725,6 +725,7 @@ pub(crate) mod testutil {
             outline: false,
             smart_guides: true,
             guides: true,
+            guides_visible: true,
             snap_to_grid: false,
             force_snap_to_grid: true,
             show_bbox: true,
