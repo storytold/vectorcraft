@@ -172,6 +172,8 @@ struct SavedAs {
 struct Extra<L> {
     info: LibraryInfo,
     path: Option<String>,
+    /// The hash of the bytes parsed from a User Defined file.
+    file_hash: Option<String>,
     lib: Arc<L>,
 }
 
@@ -253,10 +255,12 @@ impl<L: LibraryFile> Libraries<L> {
     /// Re-read the library files of the user library folder (unreadable ones are skipped). The
     /// folder is the app's own: automation roots don't apply to it ([`crate::file_access`]). Each
     /// file is read inside [`crate::guard::catch_panic`], and a file whose reading panics is
-    /// skipped too. A file this session saved, whose bytes are no longer the ones written, is
-    /// forgotten ([`Libraries::write`]); a missing file is left remembered until it is back.
+    /// skipped too. A file with the same bytes keeps its parsed library. A file this session saved,
+    /// whose bytes are no longer the ones written, is forgotten ([`Libraries::write`]); a missing
+    /// file is left remembered until it is back.
     pub fn rescan(&mut self) {
-        self.extra.retain(|e| e.info.category != "user");
+        let user_files = self.extra.extract_if(.., |entry| entry.info.category == "user");
+        let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib)))).collect();
         let Some(dir) = self.user_dir.clone() else { return };
         for path in library_files(&dir, L::EXTS) {
             let file = file_name(&path);
@@ -268,10 +272,16 @@ impl<L: LibraryFile> Libraries<L> {
             if self.saved_as.get(&id).is_some_and(|saved| saved.hash != hash) {
                 self.saved_as.remove(&id);
             }
-            let parsed = || L::read(&bytes, stem(&file)).ok();
-            let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else { continue };
+            let lib = match previous.remove(&path) {
+                Some((old_hash, lib)) if old_hash == hash => lib,
+                _ => {
+                    let parsed = || L::read(&bytes, stem(&file)).ok();
+                    let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else { continue };
+                    Arc::new(lib)
+                }
+            };
             let info = LibraryInfo { id: format!("user/{file}"), name: library_tab_name(&file, lib.name()), category: "user" };
-            self.extra.push(Extra { info, path: Some(path), lib: Arc::new(lib) });
+            self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib });
         }
     }
 
@@ -441,7 +451,7 @@ impl<L: LibraryFile> Libraries<L> {
         let info = LibraryInfo { id: format!("loaded/{}", path.unwrap_or(&file)), name: library_tab_name(&file, lib.name()), category: "loaded" };
         let lib = Arc::new(lib);
         self.extra.retain(|x| x.info.id != info.id);
-        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), lib: lib.clone() });
+        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash: None, lib: lib.clone() });
         Ok((info, lib))
     }
 
