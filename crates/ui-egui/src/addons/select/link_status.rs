@@ -128,8 +128,13 @@ pub struct Present {
 /// The statuses the rows of the `links.list` result `list` that can be selected hold, in
 /// [`STATUSES`] order.
 pub(crate) fn statuses_in(list: &Value) -> [bool; 4] {
-    let rows = canvas_rows(list);
-    STATUSES.map(|(status, ..)| rows.iter().any(|r| command_status(r) == status))
+    let mut present = [false; STATUSES.len()];
+    for row in list["links"].as_array().into_iter().flatten().filter(|row| row["owner"].is_null()) {
+        if let Some(index) = STATUSES.iter().position(|(status, ..)| *status == command_status(row)) {
+            present[index] = true;
+        }
+    }
+    present
 }
 
 /// The rows of the `links.list` result `list` of objects in the layer tree, which can be
