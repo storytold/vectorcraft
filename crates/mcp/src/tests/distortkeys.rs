@@ -128,3 +128,53 @@ fn cmd_a_while_the_type_tool_edits_selects_the_text() {
     assert_eq!(r["result"], json!({"editing": id, "start": 0, "end": 5}));
     assert_eq!(h.session.doc().unwrap().selection.objects, [vectorcraft_doc::NodeId(id)], "the art selection stays");
 }
+
+/// Enter must discard a pending circle after an external history change without an overlay read.
+#[test]
+fn circle_enter_discards_a_gesture_after_history_changes() {
+    let count = |h: &Headless| {
+        let mut n = 0;
+        h.session.doc().unwrap().doc.walk(|_| n += 1);
+        n
+    };
+    for history in ["none", "undo", "redo", "edit", "failed"] {
+        for type_after in [false, true] {
+            let mut h = session();
+            run(&mut h, "shape.rectangle", json!({"x":20,"y":20,"width":40,"height":40}));
+            if history == "redo" {
+                run(&mut h, "edit.undo", json!({}));
+            }
+            click(&mut h, "circle", 100.0, 100.0);
+            for key in ["4", "0"] {
+                ok(&mut h, "press_key", json!({"key":key}));
+            }
+            match history {
+                "undo" => {
+                    run(&mut h, "edit.undo", json!({}));
+                }
+                "redo" => {
+                    run(&mut h, "edit.redo", json!({}));
+                }
+                "edit" => {
+                    run(&mut h, "shape.rectangle", json!({"x":30,"y":30,"width":20,"height":20}));
+                }
+                "failed" => {
+                    assert!(
+                        call_tool(&mut h, "run_command", &json!({"command":"shape.circleThroughPoints","params":{"points":[[0,0]],"diameter":0}}))
+                            .is_error
+                    );
+                }
+                _ => {}
+            }
+            let after_history = count(&h);
+            if type_after {
+                ok(&mut h, "press_key", json!({"key":"5"}));
+            }
+            ok(&mut h, "press_key", json!({"key":"Enter"}));
+            let after = count(&h);
+            assert_eq!(after, after_history + usize::from(matches!(history, "none" | "failed")), "{history}, type_after={type_after}");
+            ok(&mut h, "press_key", json!({"key":"Enter"}));
+            assert_eq!(count(&h), after);
+        }
+    }
+}

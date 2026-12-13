@@ -10707,7 +10707,8 @@ dragged out, it draws the circle on the diameter it drags out.
 After the first point, a box on the canvas shows the Diameter, and after Tab the Angle of the line from that point,
 counterclockwise. What is typed goes to it with no click: digits, a decimal sign, `+ - * /` and, after a digit, the
 letters of a unit (`30`, `3cm`, `10+5`). A number without a unit is in the document's unit, as in the other length
-fields, except in picas with Numbers Without Units Are Points on (the default), when it is in points. Every other key
+fields, except in picas with Numbers Without Units Are Points on (the default), when it is in points. Changing that
+preference updates the preview and the committed size together; an explicit unit keeps its physical size. Every other key
 does what it does without the box. Until something is typed, the box follows the pointer. A typed Diameter holds the
 circle at that size in the pointer's direction, whatever the pointer snaps to and with Alt too. A typed Angle holds the
 direction, and the pointer's distance from the first point gives the size. With both typed, the circle does not depend

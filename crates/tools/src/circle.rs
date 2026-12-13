@@ -170,8 +170,8 @@ enum Press {
     /// a drag draws the circle on that diameter.
     First { at: Point, from: Point, dragged: bool },
     /// The second press, after a click placed the first point, with the pointer at `from` (before
-    /// snapping). `snapped` is the point it snapped to, and `at` that point with Alt's rounding of
-    /// the diameter. `aim` keeps its direction and snapping state for a release back at the press.
+    /// snapping). `snapped` is the point before size rules; `at` applies typed values and diameter
+    /// rounding. `aim` keeps its direction and snapping state for a release back at the press.
     /// A release without a drag draws the circle on the diameter to `at`; a drag
     /// places the third point and the circle passes through `snapped`. A press within
     /// [`REACH_PX`] of the first point, or one that snaps to it (`on_first`), is a press on it: let
@@ -327,11 +327,11 @@ impl CircleTool {
         self.snap.clear();
     }
 
-    /// The second point after an option change since the pointer last moved (`reaim`), from the
+    /// The second point with current typed units or an option change since the pointer last moved (`reaim`), from the
     /// pointer's aim or, during a second press not yet dragged, the press's own: the one Enter and
     /// the release draw. None where no circle is shown on two points.
     fn reaimed(&self, cx: &ToolContext) -> Option<Point> {
-        let ready = self.reaim && self.value_box_open() && self.pointer.is_some();
+        let ready = (self.reaim || self.values.is_typed()) && self.value_box_open() && self.pointer.is_some();
         let aim = match self.press {
             Some(Press::Second { on_first: true, dragged: false, .. }) if !self.values.is_typed() => None,
             Some(Press::Second { aim, dragged: false, .. }) => Some(aim),
@@ -340,10 +340,10 @@ impl CircleTool {
         self.first.zip(aim).filter(|_| ready).map(|(a, aim)| self.second_at(cx, a, aim))
     }
 
-    /// Where the pointer at `p`, snapped to `at`, puts the second point. A construction guide through
+    /// Where the last snap at `at` puts the second point. A construction guide through
     /// the first point sets only the direction, so a point on one alone is not snapped.
-    fn aim_at(&self, cx: &ToolContext, p: Point, at: Point, leave: Option<&Leave>, mods: Mods) -> Aim {
-        let snapped = self.snap.lands_on_snap_target(cx, p, leave.filter(|_| mods.shift));
+    fn aim_at(&self, at: Point, mods: Mods) -> Aim {
+        let snapped = self.snap.lands_on_snap_target();
         Aim { at, snapped, alt: mods.alt }
     }
 
@@ -381,11 +381,13 @@ impl CircleTool {
     fn retype(&mut self, cx: &ToolContext) {
         let (Some(a), Some(aim)) = (self.first, self.aim) else { return };
         let p = self.second_at(cx, a, aim);
-        // With dragThird off, a dragged second point keeps the latest aim.
+        // Returning to untyped second-point placement transfers the current aim and snap together.
         if !self.options.drag_third
-            && let Some(Press::Second { aim: pressed_aim, on_first: false, dragged: true, .. }) = &mut self.press
+            && !self.on_two_points()
+            && let Some(Press::Second { aim: pressed_aim, snapped, on_first: false, dragged: true, .. }) = &mut self.press
         {
             *pressed_aim = aim;
+            *snapped = aim.at;
         }
         // A release back at the press uses its saved aim with the current values.
         let pressed = match self.press {
@@ -489,7 +491,7 @@ impl CircleTool {
         out
     }
 
-    /// The preview's points, including an option change since the pointer last moved.
+    /// The preview's points, using the current units and options without requiring pointer movement.
     fn shown_points(&self, cx: &ToolContext) -> Vec<Point> {
         match self.reaimed(cx) {
             Some(second) => self.first.into_iter().chain([second]).collect(),
@@ -604,7 +606,7 @@ impl Tool for CircleTool {
                 // The typed values and the rounding of the diameter are for the second point only.
                 self.pointer = match self.first.filter(|_| self.second.is_none()) {
                     Some(a) => {
-                        let aim = self.aim_at(cx, ev.pos, p, leave.as_ref(), ev.mods);
+                        let aim = self.aim_at(p, ev.mods);
                         self.aim = Some(aim);
                         Some(self.second_at(cx, a, aim))
                     }
@@ -640,7 +642,7 @@ impl Tool for CircleTool {
                     Some(a) => {
                         let leave = self.leave(cx, ev.mods);
                         let snapped = self.snap.press(cx, ev.pos, &[], leave.as_ref());
-                        let aim = self.aim_at(cx, ev.pos, snapped, leave.as_ref(), ev.mods);
+                        let aim = self.aim_at(snapped, ev.mods);
                         self.aim = Some(aim);
                         let at = self.second_at(cx, a, aim);
                         let on_first = snapped == a || ev.pos.distance(a) <= cx.tol(REACH_PX);
@@ -663,7 +665,7 @@ impl Tool for CircleTool {
                         if *dragged {
                             let leave = first.map(|a| Leave::segment(cx, a, ev.mods.shift));
                             *snapped = self.snap.drag(cx, ev.pos, leave.as_ref());
-                            let aim = self.aim_at(cx, ev.pos, *snapped, leave.as_ref(), ev.mods);
+                            let aim = self.aim_at(*snapped, ev.mods);
                             self.aim = Some(aim);
                             *press_aim = aim;
                             *at = first.map_or(*snapped, |a| self.second_at(cx, a, aim));
@@ -681,7 +683,7 @@ impl Tool for CircleTool {
                         *dragged |= ev.pos.distance(*from) >= cx.tol(DRAG_PX);
                         let leave = Leave::segment(cx, *at, ev.mods.shift);
                         let p = self.snap.drag(cx, ev.pos, Some(&leave));
-                        let aim = self.aim_at(cx, ev.pos, p, Some(&leave), ev.mods);
+                        let aim = self.aim_at(p, ev.mods);
                         self.aim = Some(aim);
                         self.pointer = Some(self.second_at(cx, *at, aim));
                     }
@@ -692,7 +694,7 @@ impl Tool for CircleTool {
                         *dragged |= ev.pos.distance(*from) >= cx.tol(DRAG_PX);
                         let leave = first.map(|a| Leave::segment(cx, a, ev.mods.shift));
                         let p = self.snap.drag(cx, ev.pos, leave.as_ref());
-                        let aim = self.aim_at(cx, ev.pos, p, leave.as_ref(), ev.mods);
+                        let aim = self.aim_at(p, ev.mods);
                         self.aim = Some(aim);
                         self.pointer = Some(first.map_or(p, |a| self.second_at(cx, a, aim)));
                     }
@@ -849,14 +851,15 @@ impl Tool for CircleTool {
         // With an angle typed, what the pointer lines up with does not set the second point.
         let guides = if self.values.typed(cx, ANGLE) == Typed::Nothing { self.snap.guides() } else { &[] };
         let mut o = guides.to_vec();
-        if let Some(endpoint) = self.pointer
+        let points = self.shown_points(cx);
+        if let [_, endpoint] = points.as_slice()
             && o.iter().any(|overlay| matches!(overlay, Overlay::GridSnapGuide { .. }))
         {
-            // Alt can round the diameter after snapping the pointer.
+            // On two points, typed units or Alt can move the endpoint after snapping the pointer.
+            // On three points, the snap guides already follow the active third point.
             o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
-            o.extend(crate::guides::grid_snap_guides(cx, [endpoint]));
+            o.extend(crate::guides::grid_snap_guides(cx, [*endpoint]));
         }
-        let points = self.shown_points(cx);
         let color = crate::draw2::FEEDBACK;
         let circle = drawn_circle(&points, self.centered, self.options.standard_anchors);
         let label = |p: Point, text: String| Overlay::Measure { p: p + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text };

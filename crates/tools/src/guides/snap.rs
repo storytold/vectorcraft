@@ -229,17 +229,27 @@ impl PointSnap {
     /// Where a drawn point `p` leaving `from` goes ([`Targets::snap_from`]), and the guides
     /// showing why. Pixels and the grid round it before Shift turns it onto its angle.
     pub fn snap_from(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> (Point, Vec<Overlay>) {
+        let (q, guides, _) = self.drawing_hit(cx, p, from);
+        (q, guides)
+    }
+
+    /// The point, guides and target status from the same operation. A construction line alone
+    /// supplies a direction; a slide along it onto artwork also supplies a target.
+    fn drawing_hit(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> (Point, Vec<Overlay>, bool) {
         let keep = |q: Point| from.and_then(|f| f.constrained(q)).unwrap_or(q);
         if cx.snaps_to_pixel(self.op) {
-            return (keep(Point::new(p.x.round(), p.y.round())), vec![]);
+            return (keep(Point::new(p.x.round(), p.y.round())), vec![], true);
         }
         if cx.snap_to_grid {
-            let q = keep(cx.snap_grid_point(p));
-            return (q, grid_snap_guides(cx, [q]));
+            let raw = cx.snap_grid_point(p);
+            let q = keep(raw);
+            let step = cx.grid_step();
+            let hit = raw.x == craft_geom::snap::snap_to_grid(p.x, step, 0.0) || raw.y == craft_geom::snap::snap_to_grid(p.y, step, 0.0);
+            return (q, grid_snap_guides(cx, [q]), hit);
         }
         match &self.targets {
-            Some((t, tol)) => t.snap_from(p, from, cx.tol(*tol)),
-            None => (keep(p), vec![]),
+            Some((t, tol)) => t.drawing_hit(p, from, cx.tol(*tol)),
+            None => (keep(p), vec![], false),
         }
     }
 
@@ -410,6 +420,8 @@ pub struct DrawSnap {
     /// The targets, and what they were gathered for (none: for one drag only).
     targets: Option<(Option<SnapKey>, PointSnap)>,
     guides: Vec<Overlay>,
+    /// Whether the last snap reached a target beyond a construction direction alone.
+    target_hit: bool,
 }
 
 /// What a [`DrawSnap`]'s targets were gathered for: the document state, the art left out, the
@@ -597,20 +609,10 @@ impl DrawSnap {
         cx.smart_guides && !cx.snaps_to_pixel(*op) && !cx.snap_to_grid && t.snap_hit(p, from, cx.tol(*tol)).2
     }
 
-    /// Whether the last hover, press or drag at `p` landed on a target, including Snap to Point,
-    /// pixels and the grid. Shift's angle constraint alone does not count as a target.
-    pub(crate) fn lands_on_snap_target(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> bool {
-        let Some((_, snap)) = &self.targets else { return false };
-        if cx.snaps_to_pixel(snap.op) {
-            return true;
-        }
-        // The grid snaps instead of the targets, and only where it caught a coordinate: a point out of its reach
-        // stays where it is.
-        if cx.snap_to_grid {
-            let (q, step) = (cx.snap_grid_point(p), cx.grid_step());
-            return q.x == craft_geom::snap::snap_to_grid(p.x, step, 0.0) || q.y == craft_geom::snap::snap_to_grid(p.y, step, 0.0);
-        }
-        snap.targets.as_ref().is_some_and(|(t, tol)| t.snap_hit(p, from, cx.tol(*tol)).2)
+    /// Whether the last hover, press or drag landed on a target, including Snap to Point,
+    /// pixels and the grid. A construction direction alone does not count as a target.
+    pub(crate) fn lands_on_snap_target(&self) -> bool {
+        self.target_hit
     }
 
     /// The guides of the last snap.
@@ -626,6 +628,7 @@ impl DrawSnap {
 
     /// Hide the guides (the gesture ended).
     pub fn clear(&mut self) {
+        self.target_hit = false;
         self.guides.clear();
     }
 
@@ -655,11 +658,12 @@ impl DrawSnap {
     }
 
     fn snap(&mut self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> Point {
-        let (q, guides) = match &self.targets {
-            Some((_, t)) => t.snap_from(cx, p, from),
-            None => (p, vec![]),
+        let (q, guides, hit) = match &self.targets {
+            Some((_, t)) => t.drawing_hit(cx, p, from),
+            None => (p, vec![], false),
         };
         self.guides = guides;
+        self.target_hit = hit;
         q
     }
 }

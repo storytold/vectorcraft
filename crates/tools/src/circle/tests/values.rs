@@ -29,7 +29,9 @@ fn keys(t: &mut CircleTool, cx: &ToolContext, keys: &[&str]) -> Vec<Action> {
 
 /// The points of the circle `acts` draws in one command: the first point or the center, then the other one.
 fn ends(acts: &[Action]) -> (Point, Point) {
-    let [Action::Exec(_, p)] = acts else { panic!("one circle is drawn: {acts:?}") };
+    let [Action::Exec(command, p)] = acts else { panic!("one circle is drawn: {acts:?}") };
+    assert_eq!(command, "shape.circleThroughPoints");
+    assert_eq!(p["points"].as_array().unwrap().len(), if p.get("center").is_some() { 1 } else { 2 });
     let at = |v: &Value| Point::new(v[0].as_f64().unwrap(), v[1].as_f64().unwrap());
     match p.get("center") {
         Some(c) => (at(c), at(&p["points"][0])),
@@ -160,16 +162,19 @@ fn a_typed_radius_released_back_at_the_press_uses_its_direction() {
     let (d, _) = doc_with_rect();
     let (s, p) = (Selection::default(), paint());
     let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
-    let mut t = from_center();
-    click(&mut t, &cx, (300.0, 300.0));
-    t.pointer(&cx, &ev(PointerKind::Down, (350.0, 300.0), Mods::default()));
-    t.pointer(&cx, &ev(PointerKind::Drag, (300.0, 360.0), Mods::default()));
-    keys(&mut t, &cx, &["40"]);
-    let acts = t.pointer(&cx, &ev(PointerKind::Up, (350.0, 300.0), Mods::default()));
-    let (center, on) = ends(&acts);
-    assert!(close(center, Point::new(300.0, 300.0)));
-    assert!(on.x > center.x && (on.y - center.y).abs() < 1e-9);
-    assert!((center.distance(on) - 40.0).abs() < 1e-9);
+    for drag_third in [false, true] {
+        let mut t = from_center();
+        t.set_option("dragThird", &json!(drag_third));
+        click(&mut t, &cx, (300.0, 300.0));
+        t.pointer(&cx, &ev(PointerKind::Down, (350.0, 300.0), Mods::default()));
+        t.pointer(&cx, &ev(PointerKind::Drag, (300.0, 360.0), Mods::default()));
+        keys(&mut t, &cx, &["40"]);
+        let acts = t.pointer(&cx, &ev(PointerKind::Up, (350.0, 300.0), Mods::default()));
+        let (center, on) = ends(&acts);
+        assert!(close(center, Point::new(300.0, 300.0)));
+        assert!(on.x > center.x && (on.y - center.y).abs() < 1e-9);
+        assert!((center.distance(on) - 40.0).abs() < 1e-9);
+    }
 }
 
 /// Clearing a held press's typed radius shows and draws the pointer's distance.
@@ -759,5 +764,137 @@ fn round_sizes_keeps_a_snap_when_the_typed_angle_keeps_its_endpoint() {
         keys(&mut t, &cx, &["Tab", "270+"]);
         assert!(preview(&t.overlays(&cx)).is_none());
         assert!(keys(&mut t, &cx, &["Enter"]).is_empty());
+    }
+}
+
+/// A construction line alone rounds, but sliding along it to artwork preserves the target.
+#[test]
+fn circle_construction_slide_keeps_the_target_distance() {
+    let (mut d, id) = doc_with_rect();
+    d.artboards.clear();
+    d.node_mut(id).unwrap().transform(craft_geom::Affine::translate((2.0, 0.0)), vectorcraft_doc::Scaling::default());
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { unit: Unit::Points, snapping_tolerance: 4.0, ..cx(&d, &s, &p) };
+    for (pointer, expected, alt) in [((197.0, 3.0), 202.0, false), ((177.0, 3.0), 175.0, false), ((197.0, 3.0), 200.0, true)] {
+        let mut t = CircleTool::default();
+        t.set_option("roundSizes", &json!(true));
+        click(&mut t, &cx, (0.0, 0.0));
+        t.pointer(&cx, &ev(PointerKind::Move, pointer, Mods { alt, ..Mods::default() }));
+        assert!(close(t.points()[1], Point::new(expected, 0.0)), "{:?}", t.points());
+    }
+}
+
+/// Clearing the last value refreshes the release guard even without a final Drag event.
+#[test]
+fn circle_cleared_drag_refreshes_the_saved_snap() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    for x in [399.0, 300.0] {
+        let mut t = CircleTool::default();
+        t.set_option("dragThird", &json!(false));
+        click(&mut t, &cx, (300.0, 300.0));
+        t.pointer(&cx, &ev(PointerKind::Down, (400.0, 300.0), Mods::default()));
+        t.pointer(&cx, &ev(PointerKind::Drag, (300.0, 300.0), Mods::default()));
+        keys(&mut t, &cx, &["40"]);
+        t.pointer(&cx, &ev(PointerKind::Drag, (x, 300.0), Mods::default()));
+        keys(&mut t, &cx, &["Backspace", "Backspace"]);
+        assert!(t.pointer(&cx, &ev(PointerKind::Up, (x, 300.0), Mods::default())).is_empty());
+        assert_eq!(t.second.map(|(at, _)| at), (x != 300.0).then_some(Point::new(x, 300.0)));
+    }
+}
+
+/// Grid feedback follows the active third point, including a collinear preview that cannot draw.
+#[test]
+fn circle_grid_feedback_follows_the_active_third_point() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { snap_to_grid: true, force_snap_to_grid: false, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    for drag_third in [true, false] {
+        let mut t = CircleTool::default();
+        t.set_option("dragThird", &json!(drag_third));
+        click(&mut t, &cx, (300.0, 300.0));
+        t.pointer(&cx, &ev(PointerKind::Down, (380.0, 300.0), Mods::default()));
+        if !drag_third {
+            t.pointer(&cx, &ev(PointerKind::Up, (380.0, 300.0), Mods::default()));
+        }
+        for (at, snapped) in [((301.0, 361.0), true), ((309.0, 369.0), false), ((421.0, 301.0), true)] {
+            let kind = if drag_third { PointerKind::Drag } else { PointerKind::Move };
+            t.pointer(&cx, &ev(kind, at, Mods::default()));
+            let points = t.shown_points(&cx);
+            assert_eq!(points.len(), 3);
+            let overlays = t.overlays(&cx);
+            let markers: Vec<_> = overlays
+                .iter()
+                .filter_map(|o| match o {
+                    Overlay::GridSnapGuide { a, b, .. } => Some(a.midpoint(*b)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(!markers.is_empty(), snapped, "{drag_third}, {at:?}: {markers:?}");
+            assert!(markers.iter().all(|p| close(*p, points[2])), "{drag_third}, {at:?}: {markers:?}, {points:?}");
+            let hidden = ToolContext { alignment_guides: false, ..cx };
+            t.pointer(&hidden, &ev(kind, at, Mods::default()));
+            assert!(!t.overlays(&hidden).iter().any(|o| matches!(o, Overlay::GridSnapGuide { .. })));
+            if at == (421.0, 301.0) {
+                assert!(preview(&overlays).is_none(), "collinear points cannot draw a circle");
+            }
+        }
+    }
+}
+
+/// The preview and both commit paths read bare lengths in the current unit context.
+#[test]
+fn circle_unit_changes_refresh_preview_and_commit_together() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext {
+        unit: Unit::Picas,
+        bare_numbers_are_points: true,
+        snap_to_grid: true,
+        smart_guides: false,
+        snap_to_point: false,
+        ..cx(&d, &s, &p)
+    };
+    let changed = ToolContext { bare_numbers_are_points: false, ..cx };
+    for (text, size) in [("40", 480.0), ("40pt", 40.0), ("40+", 0.0)] {
+        for (held, release) in [(false, false), (true, false), (true, true)] {
+            let mut t = CircleTool::default();
+            click(&mut t, &cx, (300.0, 300.0));
+            if held {
+                t.pointer(&cx, &ev(PointerKind::Down, (400.0, 300.0), Mods::default()));
+            } else {
+                step(&mut t, &cx, (400.0, 300.0));
+            }
+            keys(&mut t, &cx, &[text]);
+            let overlays = t.overlays(&changed);
+            let shown = preview(&overlays);
+            if size > 0.0 {
+                let endpoint = Point::new(300.0 + size, 300.0);
+                let markers: Vec<_> = overlays
+                    .iter()
+                    .filter_map(|o| match o {
+                        Overlay::GridSnapGuide { a, b, .. } => Some(a.midpoint(*b)),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!markers.is_empty() && markers.iter().all(|p| close(*p, endpoint)), "{markers:?}");
+            }
+            if size > 0.0 {
+                assert!((shown.unwrap().width() - size).abs() < 1e-9);
+            } else {
+                assert!(shown.is_none());
+            }
+            let acts =
+                if release { t.pointer(&changed, &ev(PointerKind::Up, (400.0, 300.0), Mods::default())) } else { keys(&mut t, &changed, &["Enter"]) };
+            if size > 0.0 {
+                let (a, b) = ends(&acts);
+                assert!((a.distance(b) - size).abs() < 1e-9);
+            } else {
+                assert!(acts.is_empty() && t.busy());
+            }
+        }
     }
 }
