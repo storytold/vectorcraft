@@ -158,11 +158,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("scaleStrokes", "General", "Options", "Scale Strokes & Effects", bool),
     p!("zoomWithMouseWheel", "General", "Options", "Zoom with Mouse Wheel", bool),
     p!("ctrlWheelScrollsSideways", "General", "Options", "Scroll Sideways with Cmd/Ctrl + Wheel", bool),
+    p!("altSelectsMenuBar", "General", "Options", "Alt Key Selects the Menu Bar", bool),
     p!("scrubNumericFields", "General", "Options", "Scrub Numeric Fields by Dragging", bool),
     p!("trackpadRotateView", "General", "Options", "Trackpad Gesture to Rotate View", bool),
     p!("holdToolKeys", "General", "Options", "Hold a Tool Shortcut to Use the Tool Temporarily", bool),
     p!("holdShortcuts", "General", "Options", "Hold Shortcuts", bool),
     p!("keyHoldDelay", "General", "Options", "Hold Shortcut Delay", num(0.2, 1.0, "s")),
+    p!("escapeDeselects", "General", "Options", "Escape Deselects", bool),
     p!("boundingBoxWhileMovingAndDrawing", "General", "Options", "Show Bounding Box While Moving and Drawing", bool),
     // Selection & Anchor Display
     p!("selectionTolerance", "Selection & Anchor Display", "Selection", "Tolerance", num(1.0, 8.0, "px")),
@@ -174,10 +176,12 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("touching", "Touching"), ("enclosed", "Fully Enclosed"), ("directional", "Drag Direction")])
     ),
     p!("objectSelectionByPathOnly", "Selection & Anchor Display", "Selection", "Object Selection by Path Only", bool),
+    p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("snapToPointTolerance", "Selection & Anchor Display", "Selection", "Snap to Point", num(1.0, 8.0, "px")),
     p!("ctrlClickSelectsBehind", "Selection & Anchor Display", "Selection", "Command Click to Select Objects Behind", bool),
     p!("zoomToSelection", "Selection & Anchor Display", "Selection", "Zoom to Selection", bool),
     p!("moveLockedWithArtboard", "Selection & Anchor Display", "Selection", "Move Locked and Hidden Artwork with Artboard", bool),
+    p!("reshapeKeepsHandleAngles", "Selection & Anchor Display", "Selection", "Keep Handle Angles When Reshaping Segments", bool),
     p!("anchorSize", "Selection & Anchor Display", "Anchor Points, Handle, and Bounding Box Display", "Size", int(1, 7)),
     p!(
         "handleStyle",
@@ -218,6 +222,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("typeSelectionByPathOnly", "Type", "Options", "Type Object Selection by Path Only", bool),
     p!("fontNamesInEnglish", "Type", "Options", "Show Font Names in English", bool),
     p!("autoSizeAreaType", "Type", "Options", "Auto Size New Area Type", bool),
+    p!("keepPointTypeInPlace", "Type", "Options", "Keep Point Type in Place When Changing Alignment", bool),
     p!("fontPreview", "Type", "Options", "Enable in-menu font previews", bool),
     p!("fontSamplesOnWhite", "Type", "Options", "Show samples on white", bool),
     p!("fontPreviewSize", "Type", "Options", "Font Preview Size", choice(&[("small", "Small"), ("medium", "Medium"), ("large", "Large")])),
@@ -272,6 +277,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
+    p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
     p!("snapTangent", "Smart Guides", "Geometric Guides", "Snap to Tangent", bool),
     p!("snapPerpendicular", "Smart Guides", "Geometric Guides", "Snap to Perpendicular", bool),
@@ -369,8 +375,10 @@ pub const PREF_SPECS: &[PrefSpec] = &[
             ("darkGray", "Dark Gray")
         ])
     ),
+    p!("showArtboardShadows", "User Interface", "", "Show Artboard Shadows", bool),
     p!("autoCollapseIconPanels", "User Interface", "", "Auto-Collapse Iconic Panels", bool),
     p!("toolGroupLabels", "User Interface", "", "Show Tool Group Labels", bool),
+    p!("uiToolIcons", "User Interface", "", "Tool Icons", choice(&[("current", "Current"), ("classic", "Classic")])),
     p!("openDocumentsAsTabs", "User Interface", "", "Open Documents As Tabs", bool),
     p!("largeTabs", "User Interface", "", "Large Tabs", bool),
     p!("systemTitleBar", "User Interface", "", "System Title Bar", bool),
@@ -379,6 +387,13 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("scaleCursorWithUi", "User Interface", "UI Scaling", "Scale Cursor Proportional to UI", bool),
     // `auto` or a language code the shell registers (`zh-hant`); the shell shows it as a dropdown.
     p!("interfaceLanguage", "User Interface", "Language", "Language", text),
+    p!(
+        "uiDirection",
+        "User Interface",
+        "Language",
+        "Direction",
+        choice(&[("language", "Language"), ("ltr", "Left to Right"), ("rtl", "Right to Left")])
+    ),
     // Performance
     p!("gpuPerformance", "Performance", "GPU Performance", "GPU Performance", bool),
     p!("animatedZoom", "Performance", "GPU Performance", "Animated Zoom", bool),
@@ -400,6 +415,8 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("recentFilesCount", "File Handling", "Files", "Number of Recent Files to Display", int(0, 30)),
     p!("lowResProxyEps", "File Handling", "Files", "Use Low Resolution Proxy for Linked EPS", bool),
     p!("pdfImportEmbeddedFonts", "File Handling", "Files", "Use fonts embedded in imported PDFs", bool),
+    p!("svgImportStandardSizing", "File Handling", "Files", "Use standard sizing when opening SVG files", bool),
+    p!("smoothBitmaps", "File Handling", "Files", "Display Bitmaps as Anti-aliased Images", bool),
     p!("antiAliasedBitmaps", "File Handling", "Files", "Display Bitmaps as Anti-aliased Images in Pixel Preview", bool),
     p!(
         "updateLinks",
@@ -725,6 +742,8 @@ impl Session {
         for e in self.prefs.keep_folders(&mut p) {
             log::warn!("{e}");
         }
+        // Tool settings saved by an earlier version are updated once.
+        p.migrate_tool_settings();
         // Saved gradient presets get names no built-in preset or other saved one has.
         for (old, new) in super::gradpresets::rename_clashing_presets(&mut p.gradient_presets) {
             log::warn!("saved gradient preset {old} is listed as {new}: another preset has its name");
@@ -824,7 +843,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             set
         ),
-        cmd!(query "prefs.reset", "Reset Preferences", [], None, "{category?: string} reset one category (or everything, with category left out or null) to defaults; an unknown category or one that is not a string is an error", always, reset),
+        cmd!(query "prefs.reset", "Reset Preferences", [], None, "{category?: string} reset one category (or everything, with category left out) to defaults; an unknown category or one that is not a string is an error", always, reset),
         cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, …}] every preference; under automation read roots a folder preference's value outside them is null", always, list),
         cmd!(
             query "prefs.export",

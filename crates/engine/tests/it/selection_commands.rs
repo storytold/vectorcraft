@@ -119,11 +119,134 @@ fn remove_and_anchor_toggle_open_a_selected_group() {
     assert_eq!(sel.partial(a), Some(&[(0, 0), (0, 2), (0, 3)].into()));
     assert_eq!(sel.partial(b), Some(&[(0, 0), (0, 1), (0, 3)].into()), "the other anchors of b stay selected");
     assert_eq!(sel.partial(c), None);
+    // A member whose own anchors were picked while its group stays selected keeps them: a
+    // Shift-click on another of its anchors adds only that anchor.
+    reset(&mut s);
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 1]], "mode": "toggle"})).unwrap();
+    let sel = &s.active().unwrap().selection;
+    assert_eq!(sel.partial(a), Some(&[(0, 0), (0, 1)].into()), "only the clicked anchor of a joins its picked one");
+    assert_eq!((sel.objects.len(), sel.partial(b), sel.partial(c)), (3, None, None), "b and c stay selected whole");
     // An anchor of a path that is not selected joins the selection by itself.
     let d = NodeId(s.execute("shape.rectangle", &json!({"x": 60, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [c.0]})).unwrap();
     s.execute("select.anchors", &json!({"id": d.0, "anchors": [[0, 1]], "mode": "toggle"})).unwrap();
     assert_eq!(s.active().unwrap().selection.partial(d), Some(&[(0, 1)].into()));
+}
+
+#[test]
+fn remove_preserves_order_for_nested_targets() {
+    let (mut s, a, b) = session();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+
+    s.execute("select.remove", &json!({"ids": [a.0, group.0]})).unwrap();
+    assert_eq!(s.active().unwrap().selection.objects, [b]);
+
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    s.execute("select.remove", &json!({"ids": [group.0, a.0]})).unwrap();
+    assert!(s.active().unwrap().selection.objects.is_empty());
+}
+
+/// An Alt-drag of the Lasso round anchors of a group selected whole, and a Shift-drag of Direct
+/// Selection's marquee round them: `select.anchorsMany` with mode subtract or toggle deselects
+/// those anchors, and the rest of the group stays selected and moves without them.
+#[test]
+fn anchors_taken_out_of_a_selected_group_stay_in_place() {
+    for mode in ["subtract", "toggle"] {
+        let (mut s, a, b) = session();
+        let c = NodeId(s.execute("shape.rectangle", &json!({"x": 40, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [a.0, b.0, c.0]})).unwrap();
+        let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+        let many = |s: &mut Session, items: Value| s.execute("select.anchorsMany", &json!({"items": items, "mode": mode}));
+        let every = json!([[0, 0], [0, 1], [0, 2], [0, 3]]);
+        let at = |s: &Session, id: NodeId| {
+            let path = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap();
+            path.anchors().map(|(_, _, p)| (p.p.x, p.p.y)).collect::<Vec<_>>()
+        };
+        s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+        // An item that names none of the path's anchors leaves the group selected.
+        for none in [json!([]), json!([[0, 9], [3, 0]])] {
+            many(&mut s, json!([{"id": a.0, "anchors": none}])).unwrap();
+            assert_eq!(s.active().unwrap().selection.objects, [group], "{mode}");
+        }
+        // One anchor of a and two of b, then every anchor of c.
+        many(&mut s, json!([{"id": a.0, "anchors": [[0, 0]]}, {"id": b.0, "anchors": [[0, 1], [0, 2]]}])).unwrap();
+        let sel = &s.active().unwrap().selection;
+        assert_eq!(sel.objects, [a, b, c], "{mode}");
+        assert_eq!(sel.partial(a), Some(&[(0, 1), (0, 2), (0, 3)].into()), "{mode}");
+        assert_eq!(sel.partial(b), Some(&[(0, 0), (0, 3)].into()), "{mode}");
+        assert_eq!(sel.partial(c), None, "{mode}: c stays selected whole");
+        let before = [a, b, c].map(|id| at(&s, id));
+        s.execute("object.nudge", &json!({"dx": 5, "dy": 7})).unwrap();
+        let picked = [[false, true, true, true], [true, false, false, true], [true; 4]];
+        for ((id, was), picked) in [a, b, c].into_iter().zip(before).zip(picked) {
+            let want: Vec<_> = was.into_iter().zip(picked).map(|((x, y), p)| if p { (x + 5.0, y + 7.0) } else { (x, y) }).collect();
+            assert_eq!(at(&s, id), want, "{mode}: {id:?}");
+        }
+        // A member that loses every anchor leaves the selection.
+        s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+        many(&mut s, json!([{"id": b.0, "anchors": every}])).unwrap();
+        assert_eq!(s.active().unwrap().selection.objects, [a, c], "{mode}");
+        // A member selected beside its group leaves the group too.
+        s.execute("select.set", &json!({"ids": [group.0, b.0]})).unwrap();
+        many(&mut s, json!([{"id": b.0, "anchors": [[0, 0]]}])).unwrap();
+        let sel = &s.active().unwrap().selection;
+        assert_eq!((&sel.objects, sel.partial(b)), (&vec![a, c, b], Some(&[(0, 1), (0, 2), (0, 3)].into())), "{mode}");
+        // Items for the group and for one of its members: the group leaves the selection whole.
+        s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+        many(&mut s, json!([{"id": group.0, "anchors": []}, {"id": b.0, "anchors": [[0, 0]]}])).unwrap();
+        let left: &[NodeId] = if mode == "toggle" { &[b] } else { &[] };
+        assert_eq!(s.active().unwrap().selection.objects, left, "{mode}");
+        // `openGroups: false` leaves the group selected, and another value is an error.
+        s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+        let items = json!([{"id": b.0, "anchors": [[0, 0]]}]);
+        assert!(s.execute("select.anchorsMany", &json!({"items": items, "mode": mode, "openGroups": "no"})).is_err(), "{mode}");
+        assert_eq!(s.active().unwrap().selection.objects, [group], "{mode}");
+        s.execute("select.anchorsMany", &json!({"items": items, "mode": mode, "openGroups": false})).unwrap();
+        assert!(s.active().unwrap().selection.contains(group), "{mode}");
+    }
+}
+
+#[test]
+fn subtracting_an_anchorless_path_takes_it_out_of_a_selected_group() {
+    let (mut s, a, b) = session();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(a).unwrap().path_data_mut().unwrap().subpaths.clear();
+    s.execute("select.set", &json!({"ids": [group]})).unwrap();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": []}], "mode": "subtract"})).unwrap();
+    assert_eq!(s.active().unwrap().selection.objects, [b]);
+}
+
+/// Deselecting an anchor of a path inside an envelope does not take a selected envelope apart, but
+/// it opens a selected group inside the envelope.
+#[test]
+fn deselecting_an_anchor_opens_a_group_but_not_the_envelope_around_it() {
+    let (mut s, a, b) = session();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let envelope = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+    let envelope = NodeId(envelope["id"].as_u64().unwrap());
+    let params = json!({"items": [{"id": a.0, "anchors": [[0, 0]]}], "mode": "subtract"});
+    s.execute("select.set", &json!({"ids": [envelope.0]})).unwrap();
+    s.execute("select.anchorsMany", &params).unwrap();
+    assert_eq!(s.active().unwrap().selection.objects, [envelope]);
+    s.execute("object.envelope.editContents", &json!({"editing": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [group.0]})).unwrap();
+    s.execute("select.anchorsMany", &params).unwrap();
+    let sel = &s.active().unwrap().selection;
+    assert_eq!((&sel.objects, sel.partial(a)), (&vec![a, b], Some(&[(0, 1), (0, 2), (0, 3)].into())));
+}
+
+#[test]
+fn deselecting_an_anchor_keeps_objects_on_path_selected() {
+    let (mut s, a, b) = session();
+    let group = s.execute("object.objectsOnPath.attach", &json!({"path": a.0, "ids": [b.0]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [group]})).unwrap();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": a.0, "anchors": [[0, 0]]}], "mode": "subtract"})).unwrap();
+    assert_eq!(s.active().unwrap().selection.objects, [NodeId(group)]);
 }
 
 #[test]

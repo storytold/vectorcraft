@@ -458,8 +458,8 @@ pub(crate) fn footer(tree: &DocLayers, ui: &mut Ui, out: &mut Vec<(String, Value
             .takes_drops_disabled(true)
             .accepts_drops(move |d: &LayersDrag<RowId>| own(d) && !d.layers().is_empty())
             .also_accepts_drops(move |d: &PanelDrag| d.appearance_for(uid, reverts).is_some()),
-        FooterAction::new(icon("file-plus"), tl!("Create New Layer").to_string()).enabled(new_layer_ok).accepts_drops(duplicate),
-        FooterAction::new(icon("plus"), tl!("Create New Sublayer").to_string()).enabled(new_sublayer_ok),
+        FooterAction::new(icon("dc-new-item"), tl!("Create New Layer").to_string()).enabled(new_layer_ok).accepts_drops(duplicate),
+        FooterAction::new(icon("dc-new-sublayer"), tl!("Create New Sublayer").to_string()).enabled(new_sublayer_ok),
         FooterAction::new(icon("frame"), tl!("Make/Release Clipping Mask").to_string()),
         FooterAction::new(icon("search"), if layers_only { tl!("Locate Layer").to_string() } else { tl!("Locate Object").to_string() })
             .enabled(locate_ok),

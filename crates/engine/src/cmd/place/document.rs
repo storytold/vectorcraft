@@ -19,10 +19,10 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::links::hash_bytes;
 use vectorcraft_doc::placed_document::{PREVIEW_MAX, PREVIEW_PX_PER_PT, key_for};
 use vectorcraft_doc::{ColorMode, Document, ImageBlob, LinkInfo, Node, NodeKind, PageBox, PlacedDocument, PlacementOptions};
-use vectorcraft_geom::{Affine, Rect};
 use vectorcraft_pdf::CropTo;
 
 use super::super::fileio;
@@ -178,6 +178,10 @@ fn opened_document_art(
         super::super::links::resolve(&mut l.doc, super::super::links::LinkBase::file(path), false, false);
     }
     l.doc.drop_edit_modes();
+    // Measure and crop in this source's composite fonts, not those of the front document.
+    // The existing thread-local loan restores its caller's context on every return or unwind.
+    let source_fonts = l.doc.composite_fonts.clone();
+    let _source_fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&source_fonts);
     // The native file does not store type's layout bounds. Measure them before cropping or
     // copying the art, so the placed group keeps the positions of aligned point type.
     for warning in crate::Session::refresh_text_bounds(&mut l.doc) {
@@ -544,7 +548,7 @@ pub(crate) fn expand(d: &mut Document, id: NodeId, cmd: &str) -> Result<()> {
     let a = document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     let m = p.art_xf(a.frame).ok_or_else(|| bad(cmd, format!("object {} has no size", id.0)))?;
     let mut nodes = a.nodes;
-    super::adopt::adopt(d, &a.doc, &mut nodes);
+    super::adopt::adopt(d, &a.doc, &mut nodes, cmd)?;
     let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
     if let Some(r) = a.clip {
         children.insert(0, Arc::new(super::clip_path(d.alloc_id(), r)));

@@ -19,19 +19,19 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::{Affine, PathData, Point};
 use kurbo::{ParamCurveArclen, PathSeg};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    AreaOptions, Burasagari, CharStyle, Document, FirstBaseline, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId,
-    NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, TextKind, TextObject, VerticalAlign,
+    AreaOptions, Burasagari, CharPosition, CharStyle, DocSetup, Document, FirstBaseline, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin,
+    Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle, PathAlign, PathEffect, ScriptMetrics, TextKind, TextObject, VerticalAlign,
 };
-use vectorcraft_geom::{Affine, PathData, Point};
 
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation on or off, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tabs, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -425,8 +425,8 @@ fn plain_wrap_art(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
     let painted = || match super::visible_items(n).as_slice() {
         [] => true,
         [AppearanceItem::Fill(f)] => solid(&f.paint),
-        [AppearanceItem::Stroke(s)] => solid(&s.paint) && vectorcraft_effects::stroke::is_plain(s),
-        [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] => solid(&f.paint) && solid(&s.paint) && vectorcraft_effects::stroke::is_plain(s),
+        [AppearanceItem::Stroke(s)] => solid(&s.paint) && crate::ai_ops::plain_stroke(s),
+        [AppearanceItem::Fill(f), AppearanceItem::Stroke(s)] => solid(&f.paint) && solid(&s.paint) && crate::ai_ops::plain_stroke(s),
         _ => false,
     };
     let whole = |p: &PathData| p.subpaths.iter().all(|sp| sp.anchors.len() >= 2);
@@ -463,10 +463,8 @@ fn held_aki(v: f64) -> f64 {
 }
 
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
-/// fonts already resolved.
-fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Option<String>>) -> bool {
-    // Small capitals are read back at Document Setup's default size.
-    let default_small_caps = vectorcraft_doc::DocSetup::default().small_caps_size;
+/// fonts already resolved; `scripts` are the proportions the text settings hold.
+fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Option<String>>, scripts: Scripts) -> bool {
     // Is paint `p` held with its swatch link, by an art style ([`TextDoc::link`])?
     let linked = |p: &Paint| link_key(p).is_some_and(|k| matches!(links.get(&k), Some(Some(_))));
     // A run's style as the text document holds it: every other attribute at its default. A color
@@ -494,8 +492,15 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
             stroke_cap: if stroked { s.stroke_cap } else { CharStyle::default().stroke_cap },
             stroke_join: if stroked { s.stroke_join } else { CharStyle::default().stroke_join },
             stroke_miter_limit: if stroked { miter_limit(s.stroke_miter_limit) } else { CharStyle::default().stroke_miter_limit },
+            overprint_stroke: stroked && s.overprint_stroke,
             all_caps: s.all_caps,
-            small_caps: s.small_caps.filter(|v| *v == default_small_caps),
+            // Small capitals and a position are read back at the text settings' proportions.
+            small_caps: s.small_caps.filter(|v| *v == scripts.small_caps),
+            position: match s.position {
+                p @ CharPosition::Superscript(m) if m == scripts.superscript => p,
+                p @ CharPosition::Subscript(m) if m == scripts.subscript => p,
+                _ => CharPosition::Normal,
+            },
             tate_chu_yoko: s.tate_chu_yoko,
             // Key 35 holds one of the two: a Tate-chu-yoko run is read back without the other.
             standard_vertical_roman: s.standard_vertical_roman && !s.tate_chu_yoko,
@@ -506,7 +511,8 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
     };
     let mut run_lost = |s: &CharStyle| {
         let stroked = !s.stroke.is_none();
-        // Without a stroke, its weight, cap, join and miter limit draw nothing: nothing is lost.
+        // Without a stroke, its weight, cap, join, miter limit and overprint draw nothing: nothing
+        // is lost.
         let unstroked = CharStyle::default();
         let s = if stroked {
             s.clone()
@@ -516,6 +522,7 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
                 stroke_cap: unstroked.stroke_cap,
                 stroke_join: unstroked.stroke_join,
                 stroke_miter_limit: unstroked.stroke_miter_limit,
+                overprint_stroke: unstroked.overprint_stroke,
                 ..s.clone()
             }
         };
@@ -865,16 +872,44 @@ pub(in crate::ai_editing) struct TextDoc {
     /// holds each (a style of one paint, the color with its swatch, which key 5 of a run's paint
     /// names), `None` when the editing data can't hold it ([`super::Writer::link_type_colors`]).
     links: HashMap<LinkKey, Option<String>>,
+    /// The Superscript, Subscript and Small Caps proportions the text settings hold (keys 3 to 7),
+    /// which type is read back at.
+    scripts: Scripts,
+}
+
+/// Document Setup's Superscript, Subscript and Small Caps proportions, in percent of the font size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Scripts {
+    superscript: ScriptMetrics,
+    subscript: ScriptMetrics,
+    small_caps: f64,
+}
+
+impl Scripts {
+    fn of(setup: &DocSetup) -> Self {
+        Scripts { superscript: setup.superscript, subscript: setup.subscript, small_caps: setup.small_caps_size }
+    }
+}
+
+impl Default for Scripts {
+    fn default() -> Self {
+        Self::of(&DocSetup::default())
+    }
 }
 
 impl TextDoc {
+    /// The text document of a document whose Document Setup is `setup`.
+    pub(in crate::ai_editing) fn for_setup(setup: &DocSetup) -> Self {
+        TextDoc { scripts: Scripts::of(setup), ..TextDoc::default() }
+    }
+
     pub(in crate::ai_editing) fn is_empty(&self) -> bool {
         self.stories.is_empty()
     }
 
     /// Has type `t` attributes the text document leaves out ([`loses`])?
     pub(in crate::ai_editing) fn loses(&mut self, t: &TextObject) -> bool {
-        loses(t, &mut self.resolved, &self.links)
+        loses(t, &mut self.resolved, &self.links, self.scripts)
     }
 
     /// The colors of type whose swatch links are still to be looked at: the fills and strokes of
@@ -966,6 +1001,13 @@ impl TextDoc {
             0
         };
         d.push((12, V::Int(caps)));
+        // The position at the document's proportions, which the text settings' keys 3 to 6 hold.
+        let position = match st.position {
+            CharPosition::Normal => 0,
+            CharPosition::Superscript(_) => 1,
+            CharPosition::Subscript(_) => 2,
+        };
+        d.push((13, V::Int(position)));
         d.push((35, V::Int(baseline_direction(st))));
         // Insert Aki Left and Right in 1/1000 em, as the reader reads keys 49 and 50. No key is no
         // space added: neither the stories' character attributes nor `[Normal Character Style]` set one.
@@ -988,6 +1030,10 @@ impl TextDoc {
         }
         d.extend([(56, V::Bool(fill.is_some())), (57, V::Bool(stroke.is_some()))]);
         if stroke.is_some() {
+            // Overprint Stroke, as the reader reads key 60.
+            if st.overprint_stroke {
+                d.push((60, V::Bool(true)));
+            }
             d.extend([
                 (61, V::Int(cap_code(st.stroke_cap))),
                 (62, V::Int(join_code(st.stroke_join))),
@@ -1314,7 +1360,7 @@ impl TextDoc {
                 if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) || !self.room(&whole, texts.len()) {
                     return None;
                 }
-                let lost = split_differs || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links));
+                let lost = split_differs || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts));
                 let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
                 let story = self.story(&whole, &frames, scale);
                 if !self.fits(mark) {

@@ -3,9 +3,9 @@
 //! CJK.
 use super::{area, db, point, serif, style};
 use crate::*;
+use craft_geom::PathData;
 use kurbo::Shape;
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextRun, WarichuAlign};
-use vectorcraft_geom::PathData;
 
 fn marked(size: f64) -> CharStyle {
     CharStyle { warichu: true, ..style(size) }

@@ -6,9 +6,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use craft_geom::{FillRule, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, Document, LAYER_COLORS, LayerColor, Node, NodeId, NodeKind};
-use vectorcraft_geom::{FillRule, Rect, shapes};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::*;
@@ -221,7 +221,7 @@ fn duplicate_of_50000_objects_takes_few_tree_walks() {
     assert!(ids_in(&r) == copies);
     assert!(layer(&s, 0) == in_turn(&ids, &copies), "each copy directly above its object");
     assert!(selected(&s, &copies));
-    assert_eq!(bounds(&s, copies[0]), square_at(0) + vectorcraft_geom::Vec2::new(5.0, 0.0));
+    assert_eq!(bounds(&s, copies[0]), square_at(0) + craft_geom::Vec2::new(5.0, 0.0));
     undo_gives_back(&mut s, &before);
 }
 
@@ -235,7 +235,7 @@ fn transform_with_copy_of_50000_objects_takes_few_tree_walks() {
     assert!(layer(&s, 0) == in_turn(&ids, &copies), "each copy directly above its object");
     assert!(selected(&s, &copies));
     let last = ids.len() - 1;
-    assert_eq!(bounds(&s, copies[last]), square_at(last) + vectorcraft_geom::Vec2::new(5.0, 0.0));
+    assert_eq!(bounds(&s, copies[last]), square_at(last) + craft_geom::Vec2::new(5.0, 0.0));
     assert_eq!(bounds(&s, ids[last]), square_at(last));
     undo_gives_back(&mut s, &before);
 }
@@ -249,8 +249,26 @@ fn transform_each_with_copy_of_50000_objects_takes_few_tree_walks() {
     assert!(ids_in(&r) == copies);
     assert!(layer(&s, 0) == in_turn(&ids, &copies), "each copy directly above its object");
     assert!(selected(&s, &copies));
-    assert_eq!(bounds(&s, copies[1]), square_at(1) + vectorcraft_geom::Vec2::new(5.0, 0.0));
+    assert_eq!(bounds(&s, copies[1]), square_at(1) + craft_geom::Vec2::new(5.0, 0.0));
     undo_gives_back(&mut s, &before);
+}
+
+/// A move of 10,000 selected objects walks the tree once for the paint order and the top-level
+/// objects, once for Transform Patterns and the edit, and once for the selection's check after the
+/// edit. It reads each object's compound path at the object's place, so the only lookups by id are
+/// the range check's, one per object.
+#[test]
+fn moving_10000_selected_objects_walks_the_tree_three_times() {
+    let n = 10_000;
+    let mut s = session(n, square);
+    let ids = layer(&s, 0);
+    let (walks, lookups) = (vectorcraft_doc::tree_walks(), vectorcraft_doc::path_lookups());
+    s.execute("object.move", &json!({"dx": 3, "dy": 0})).unwrap();
+    let (walks, lookups) = (vectorcraft_doc::tree_walks() - walks, vectorcraft_doc::path_lookups() - lookups);
+    assert_eq!(walks, 3, "walked the tree {walks} times");
+    assert!(lookups <= n as u64, "{lookups} lookups by id for {n} objects");
+    assert_eq!(bounds(&s, ids[n - 1]), square_at(n - 1) + craft_geom::Vec2::new(3.0, 0.0));
+    assert!(selected(&s, &ids));
 }
 
 #[test]
@@ -417,12 +435,61 @@ fn alt_drag_of_30000_objects_takes_few_tree_walks() {
     assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Copy"));
     // The squares stay; their copies move together.
     let moved = bounds(&s, copies[0]).origin() - square_at(0).origin();
-    assert!(moved.x > 0.0, "{moved:?}");
+    assert!((moved.x - 80.0).abs() < 1e-6 && moved.y.abs() < 1e-6, "the copies move by the drag: {moved:?}");
     for (k, (id, copy)) in ids.iter().zip(&copies).enumerate() {
         assert_eq!(bounds(&s, *id), square_at(k));
         assert_eq!(bounds(&s, *copy), square_at(k) + moved);
     }
     undo_gives_back(&mut s, &before);
+}
+
+/// A Pencil stroke of 100 moves over 20,000 squares previews the path at every move. Each preview
+/// starts again from the document as it was at the press, whose lookup cache does not hold the new
+/// path; the first preview finds the path by walking the tree, and the later ones find it at the
+/// place that walk found. The release leaves one new path, selected, as one undo step; Group puts it
+/// in a group, and Undo puts it back and then removes it. A stroke canceled part way leaves no path.
+#[test]
+fn pencil_previews_find_the_new_path_without_walking_the_tree() {
+    let mut s = session(20_000, square);
+    s.execute("select.none", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let first = before.peek_next_id();
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    s.select_tool("pencil", v).unwrap();
+    let at = |kind, i: usize| PointerEvent::new(kind, 10.0 + 3.0 * i as f64, 50.0 + 20.0 * (i as f64 / 10.0).sin());
+    s.pointer(&at(PointerKind::Down, 0), v).unwrap();
+    s.pointer(&at(PointerKind::Drag, 1), v).unwrap();
+    let (walks, revision) = (vectorcraft_doc::tree_walks(), s.doc().unwrap().revision);
+    for i in 2..=100 {
+        s.pointer(&at(PointerKind::Drag, i), v).unwrap();
+    }
+    let (walks, previews) = (vectorcraft_doc::tree_walks() - walks, (s.doc().unwrap().revision - revision) / 2);
+    assert!(previews >= 99, "{previews} previews for 99 moves");
+    assert!(walks <= 2, "{previews} previews walked the tree {walks} times");
+    s.pointer(&at(PointerKind::Up, 100), v).unwrap();
+    let path = NodeId(first);
+    assert_eq!(layer(&s, 0).len(), 20_001);
+    assert!(s.doc().unwrap().doc.node(path).is_some_and(|n| matches!(n.kind, NodeKind::Path { .. })));
+    assert!(selected(&s, &[path]));
+    let layer_id = before.layers[0].id;
+    let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+    assert_eq!(s.doc().unwrap().doc.ancestry(path), Some(vec![layer_id, group, path]));
+    assert_eq!(children(&s, group), [path]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.ancestry(path), Some(vec![layer_id, path]));
+    assert!(s.doc().unwrap().doc.node(group).is_none());
+    undo_gives_back(&mut s, &before);
+    assert!(s.doc().unwrap().doc.node(path).is_none());
+
+    // The same stroke, canceled after 50 moves.
+    s.pointer(&at(PointerKind::Down, 0), v).unwrap();
+    for i in 1..=50 {
+        s.pointer(&at(PointerKind::Drag, i), v).unwrap();
+    }
+    assert!(s.doc().unwrap().doc.node(path).is_some(), "the preview holds the path");
+    s.cancel_interaction().unwrap();
+    assert!(*s.doc().unwrap().doc == *before, "Cancel gives back the document");
+    assert!(s.doc().unwrap().doc.node(path).is_none() && s.doc().unwrap().doc.index_path(path).is_none());
 }
 
 /// The ids under `n`: a child that can hold children is a list of its id and theirs.
@@ -610,7 +677,7 @@ fn artboard_copies_and_cut_keep_order_and_ids() {
     let copies = json!([n, n + 1, n + 2, n + 3, n + 7, n + 8]);
     let copied = [json!([a, n, b, n + 1, c, n + 2, [group, d, e, f], [n + 3, n + 4, n + 5, n + 6]]), json!([g, n + 7, h, n + 8, off])];
     // The copy of h, the last object on the artboard, sits where h sits, moved by `dx`.
-    let moved_by = |s: &Session, dx: f64| bounds(s, NodeId(n + 8)) == bounds(s, NodeId(h)) + vectorcraft_geom::Vec2::new(dx, 0.0);
+    let moved_by = |s: &Session, dx: f64| bounds(s, NodeId(n + 8)) == bounds(s, NodeId(h)) + craft_geom::Vec2::new(dx, 0.0);
 
     // Duplicate Artboard places the copy 20 pt right of the last artboard.
     let right = before.artboards.iter().map(|ab| ab.rect.x1).fold(f64::MIN, f64::max);
@@ -796,7 +863,7 @@ fn deselecting_type_of_many_runs_reads_the_objects_left() {
     let mut s = session(3, |d, k| match k {
         0 => {
             let style = vectorcraft_doc::CharStyle::default();
-            let mut t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(10.0, 40.0), "x", style.clone());
+            let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 40.0), "x", style.clone());
             t.runs = (0..10_000).map(|_| vectorcraft_doc::TextRun::new("x", style.clone())).collect();
             Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
         }

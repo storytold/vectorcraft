@@ -1,6 +1,6 @@
-//! Marks on the art: the hidden characters of Show Hidden Characters, Auto Spell Check's waves, Draw
-//! Inside's corner arms, Simplify's original-path band, the print tiling, the slices and the
-//! artboards' fade, bleed and marks. [`marks_of`] gathers what one pass shows; [`show`] puts it on the
+//! Marks on the art: what live-effect plug-ins show besides their geometry, the hidden characters of
+//! Show Hidden Characters, Auto Spell Check's waves, Draw Inside's corner arms, Simplify's
+//! original-path band, the print tiling, the slices and the artboards' fade, bleed and marks. [`marks_of`] gathers what one pass shows; [`show`] puts it on the
 //! canvas through the framework's controls. Threads and Live Paint gaps stay lists of [`Overlay`]s
 //! for the tool adapter's painter.
 
@@ -17,14 +17,15 @@ use craft::ui::canvas::CanvasSpace;
 use craft::ui::canvas_controls::{SelectionOutline, path_runs};
 use craft::ui::contract::{Common, Component, Cx, MeasureCx, PaintUi, Props, Role, Show as _};
 use craft::ui::fonts::FontRef;
-use craft::ui::primitives::{DocRun, DocText, Draw, PaintShape, StrokeWidth};
+use craft::ui::primitives::{DataWidth, DocRun, DocText, Draw, PaintShape, StrokeWidth};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
+use craft_geom::{BezPath, Point, Rect};
 use egui::{Color32, Pos2, Response, Vec2};
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 use vectorcraft_engine::DocState;
-use vectorcraft_geom::{BezPath, Point, Rect};
 use vectorcraft_pdf::TilingPage;
+use vectorcraft_plugins::overlay::Overlay as PluginOverlay;
 use vectorcraft_tools::Overlay;
 
 use super::BodyKind;
@@ -65,6 +66,11 @@ const WAVE_MAX: usize = 4_000;
 /// The most words underlined in one text object: past it the rest of the object isn't checked, so a
 /// long story of unknown words costs one check's worth.
 const MAX_UNDERLINED: usize = 1_000;
+
+/// The radius of a missing link's badge and the size of its question mark, in screen points: the
+/// same at every zoom.
+const MISSING_BADGE_RADIUS: f32 = 7.0;
+const MISSING_BADGE_TEXT: f32 = 11.0;
 
 /// The marks Show Hidden Characters drew on each text object in the last pass
 /// ([`crate::CanvasCache::hidden_chars`]). Each is kept with the node it was laid out from: an edited
@@ -135,6 +141,9 @@ pub(crate) struct Tile {
 /// Everything one pass shows on the art, in the order the pass gathers it.
 #[derive(Default)]
 pub(crate) struct Marks {
+    /// What live-effect plug-ins show besides their geometry, for the frame shown, in stacking
+    /// order ([`super::plugin_overlays`]), in document space.
+    pub(crate) plugin: Vec<Arc<PluginOverlay>>,
     /// The hidden-character marks of the type in view, in document space.
     pub(crate) hidden: Vec<PlacedMark>,
     /// The Auto Spell Check segments of the type in view, in document space.
@@ -158,6 +167,9 @@ pub(crate) struct Marks {
     fade: Vec<[Pos2; 4]>,
     bleed: Vec<BezPath>,
     artboard_marks: Vec<BezPath>,
+    /// View › Show Missing Links: each visible missing linked image or placed document in view, as
+    /// its box on the screen and where its badge sits (the box's top left corner in the document).
+    pub(crate) missing: Vec<([Pos2; 4], Pos2)>,
 }
 
 /// Drops the hidden-character and spelling memos and the text nodes they hold.
@@ -170,7 +182,7 @@ pub(crate) fn release_text_marks(app: &mut VectorcraftApp) {
 /// The marks of one canvas pass over `view`. The memos of [`crate::CanvasCache`] are kept while their
 /// gate is on and dropped, with the text nodes they hold, when it is off.
 pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
-    let mut m = Marks { original: original_band(app), ..Marks::default() };
+    let mut m = Marks { plugin: plugin_marks(app), original: original_band(app), ..Marks::default() };
     let revolve_edit = super::revolve_editing(app);
     let edges = app.ui.view.edges && !revolve_edit;
     let hidden_gate = edges && app.ui.view.hidden_chars;
@@ -194,6 +206,8 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         return m;
     };
     let key = (st.uid, st.revision);
+    // The link watcher's last scan: nothing here reads files.
+    m.missing = missing_links(st, view);
     if fades && let Some(shown) = app.view() {
         m.fade = artboards::fade_quads(view, &artboards::frames(app, st, shown, shown.outline));
     }
@@ -249,13 +263,32 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
     m
 }
 
+/// What live-effect plug-ins show besides their geometry over the art of the frame shown, when it
+/// is the active document's ([`super::plugin_overlays`]); kept in [`crate::CanvasCache::plugin_overlays`].
+fn plugin_marks(app: &mut VectorcraftApp) -> Vec<Arc<PluginOverlay>> {
+    let uid = app.session.active().map(|st| st.uid as usize);
+    let frame = app.canvas.shown.as_ref().filter(|_| uid.is_some() && app.canvas.key.as_ref().map(|k| k.doc) == uid);
+    let Some((doc, opts)) = frame else {
+        app.canvas.plugin_overlays = None;
+        return Vec::new();
+    };
+    let o = super::plugin_overlays::PluginOverlays::of_frame(app.canvas.plugin_overlays.take(), doc, opts, OVERLAY_MAX_ANCHORS);
+    let shown = o.overlays().cloned().collect();
+    app.canvas.plugin_overlays = Some(o);
+    shown
+}
+
 /// Puts the marks of one pass on the canvas body of `space`, over the art and under the tool's
-/// widgets. Nothing shows in Presentation Mode. The marks follow the active document in every body.
+/// widgets. Presentation Mode shows only what live-effect plug-ins show. The marks follow the active
+/// document in every body.
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, _win: Win, _kind: BodyKind) {
+    let view = space.view;
     if app.ui.screen_mode == 3 {
+        // What live-effect plug-ins show belongs with the art, which Presentation Mode shows.
+        let marks = Marks { plugin: plugin_marks(app), ..Marks::default() };
+        ArtMarks::new("Art marks", view, &marks).show_at(ui, ui.max_rect());
         return;
     }
-    let view = space.view;
     let marks = marks_of(app, &view);
     let rect = ui.max_rect();
     ArtMarks::new("Art marks", view, &marks).show_at(ui, rect);
@@ -308,6 +341,18 @@ fn text_nodes(layers: &[Arc<Node>]) -> Vec<Arc<Node>> {
     let mut out = Vec::new();
     walk(layers, &mut out);
     out
+}
+
+/// The missing links [`DocState::marked_missing_links`] marks in view: each one's box on the screen
+/// (following a turned view) and its badge's place.
+fn missing_links(st: &DocState, view: &CanvasView) -> Vec<([Pos2; 4], Pos2)> {
+    st.marked_missing_links()
+        .into_iter()
+        .filter_map(|id| st.doc.node(id))
+        .filter(|n| in_view(n, view))
+        .filter_map(|n| n.geometric_bounds())
+        .map(|b| (view.quad(b), view.to_screen(Point::new(b.x0, b.y0))))
+        .collect()
 }
 
 /// Whether `n`'s box meets the part of the document the view shows (the box round the view's
@@ -447,7 +492,7 @@ impl HiddenMarks {
         // The ascent of the line holding `byte`, which sizes the mark.
         let ascent = |byte: usize| lay.lines.iter().find(|l| (l.start..l.end).contains(&byte)).or(lay.lines.first()).map_or(0.0, |l| l.ascent);
         let place = |mark: HiddenMark, at: Point, anchor: MarkAnchor, byte: usize| PlacedMark::new(mark, tx.xf * at, anchor, ascent(byte));
-        let along = |angle: f64| vectorcraft_geom::Vec2::new(angle.cos(), angle.sin());
+        let along = |angle: f64| craft_geom::Vec2::new(angle.cos(), angle.sin());
         let mut out = vec![];
         // A list marker's glyphs and a hyphen the layout adds at a break (length 0) stand for no
         // character. Glyphs before the start of an open path draw nothing. A character drawn with
@@ -536,6 +581,8 @@ pub(crate) struct ArtMarks<'a> {
     common: Common,
     /// The view that maps document points to the screen.
     view: CanvasView,
+    /// What live-effect plug-ins show besides their geometry, in document space.
+    plugin: &'a [Arc<PluginOverlay>],
     /// The fade outside the artboards, the bleed and the artboards' marks.
     fade: &'a [[Pos2; 4]],
     bleed: &'a [BezPath],
@@ -549,6 +596,8 @@ pub(crate) struct ArtMarks<'a> {
     arm_color: [u8; 3],
     /// The print tiles.
     tiles: &'a [Tile],
+    /// The missing links' boxes and badges.
+    missing: &'a [([Pos2; 4], Pos2)],
 }
 
 impl<'a> ArtMarks<'a> {
@@ -557,6 +606,7 @@ impl<'a> ArtMarks<'a> {
         ArtMarks {
             common: Common::new(),
             view,
+            plugin: &marks.plugin,
             fade: &marks.fade,
             bleed: &marks.bleed,
             artboard_marks: &marks.artboard_marks,
@@ -565,6 +615,7 @@ impl<'a> ArtMarks<'a> {
             arms: &marks.arms,
             arm_color: marks.arm_color,
             tiles: &marks.tiles,
+            missing: &marks.missing,
         }
         .label(label)
     }
@@ -600,9 +651,9 @@ impl Component for ArtMarks<'_> {
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let style = &cx.style;
         let draw = ui.draw();
-        for quad in self.fade {
-            draw.data_fill(&PaintShape::Polygon(quad.to_vec()), FADE_OUTSIDE);
-        }
+        let pieces: Vec<_> = self.fade.iter().map(|quad| quad.to_vec()).collect();
+        draw.data_fill_tiled(&pieces, FADE_OUTSIDE);
+        paint_plugin_lines(&draw, &self.view, self.plugin);
         let bleed = self.bleed.iter().map(|path| (path, style.bleed));
         for (path, color) in bleed.chain(self.artboard_marks.iter().map(|path| (path, style.marks))) {
             for (points, closed) in path_runs(&self.view, path) {
@@ -625,10 +676,29 @@ impl Component for ArtMarks<'_> {
         for tile in self.tiles {
             paint_tile(&draw, tile);
         }
+        for (quad, at) in self.missing {
+            paint_missing(&draw, quad, *at, style.bad);
+        }
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> Response {
         cx.response.clone()
+    }
+}
+
+/// What live-effect plug-ins show besides their geometry, as they draw it: at most
+/// [`OVERLAY_MAX_ANCHORS`] points, in stacking order, as for selection outlines. Widths in points
+/// scale with the zoom, as strokes do, and 0 is one screen point wide at any zoom.
+fn paint_plugin_lines(draw: &Draw<'_>, view: &CanvasView, overlays: &[Arc<PluginOverlay>]) {
+    let mut left = OVERLAY_MAX_ANCHORS;
+    for line in overlays.iter().flat_map(|o| &o.lines) {
+        let Some(rest) = left.checked_sub(line.points.len()) else { break };
+        left = rest;
+        let [r, g, b, a] = line.color;
+        let color = DataColor::new(Color32::from_rgba_unmultiplied(r, g, b, a));
+        let points = PaintShape::Path(line.points.iter().map(|q| view.to_screen(Point::new(f64::from(q[0]), f64::from(q[1])))).collect());
+        let width = if line.width > 0.0 { (f64::from(line.width) * view.zoom).max(1.0) as f32 } else { 1.0 };
+        draw.stroke(&points, DataWidth::points(width), color);
     }
 }
 
@@ -652,6 +722,16 @@ fn paint_tile(draw: &Draw<'_>, tile: &Tile) {
     draw.stroke(&PaintShape::Path(tile.edge.clone()), StrokeWidth::Hairline, color);
     let run = [DocRun::new(tile.label.as_str(), FontRef::proportional(), TILE_NUMBER_SIZE, color)];
     let room = egui::Rect::from_min_size(tile.at, Vec2::new(TILE_NUMBER_SIZE * 0.7 * tile.label.len().max(1) as f32, TILE_NUMBER_SIZE * 1.4));
+    draw.doc(room, &DocText::new(&run));
+}
+
+/// One missing link: a thick outline round its box and, at the box's corner, a filled badge with a
+/// question mark, so the mark doesn't rely on its colour alone.
+fn paint_missing(draw: &Draw<'_>, quad: &[Pos2; 4], at: Pos2, color: StyleColor) {
+    draw.stroke(&PaintShape::Path(ring(quad.to_vec(), true)), StrokeWidth::Thick, color);
+    draw.fill(&PaintShape::Circle(at, MISSING_BADGE_RADIUS), color);
+    let run = [DocRun::new("?", FontRef::proportional(), MISSING_BADGE_TEXT, DataColor::new(Color32::WHITE))];
+    let room = egui::Rect::from_min_size(at - Vec2::new(MISSING_BADGE_TEXT * 0.3, MISSING_BADGE_TEXT * 0.7), Vec2::splat(MISSING_BADGE_TEXT * 1.4));
     draw.doc(room, &DocText::new(&run));
 }
 
@@ -834,4 +914,66 @@ pub(in crate::canvas) fn live_paint_gap_overlays(app: &mut VectorcraftApp) -> Ve
         }
     };
     gaps.to_vec()
+}
+
+/// Teeth View → Show Curvature Comb draws on each segment.
+const COMB_SAMPLES: usize = 16;
+/// The comb's length at zoom 1, in screen points squared: a curve that bends with a radius of
+/// 100 screen points has teeth 20 screen points long at any zoom. VectorCraft's own value.
+const COMB_SCALE: f64 = 2000.0;
+
+/// View → Show Curvature Comb: on each selected path, and each path of a selected compound path, a
+/// tooth along the normal at evenly spaced points of every segment, as long as the curvature there,
+/// and a line through the teeth's tips, in the path's layer color. At most
+/// [`craft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
+/// number of segments, so a large selection gets fewer teeth everywhere.
+pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64) -> Vec<Overlay> {
+    use craft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
+    let Some(st) = app.session.active() else { return vec![] };
+    if !(zoom.is_finite() && zoom > 0.0) {
+        return vec![];
+    }
+    let scale = COMB_SCALE / (zoom * zoom);
+    let mut paths = vec![];
+    for &id in &st.selection.objects {
+        let Some(n) = st.doc.node(id).filter(|n| !n.is_guide()) else { continue };
+        let color = st.doc.layer_color(id);
+        match &n.kind {
+            NodeKind::Compound { children, .. } => paths.extend(children.iter().filter_map(|c| c.path_data()).map(|pd| (pd, color))),
+            _ => paths.extend(n.path_data().map(|pd| (pd, color))),
+        }
+    }
+    let all: Vec<_> =
+        paths.iter().flat_map(|(pd, color)| pd.subpaths.iter().map(move |sp| (sp, *color))).filter(|(sp, _)| sp.segment_count() > 0).collect();
+    // With more subpaths than the teeth allow 2 each, every k-th subpath gets a comb.
+    let stride = (all.len() * 2).div_ceil(MAX_COMB_TEETH).max(1);
+    let chosen: Vec<_> = all.into_iter().step_by(stride).collect();
+    // Each chosen subpath has 2 teeth set aside; the rest are shared by number of segments.
+    let total: usize = chosen.iter().map(|(sp, _)| sp.segment_count()).sum();
+    let spare = MAX_COMB_TEETH.saturating_sub(2 * chosen.len());
+    let mut o = vec![];
+    for (sp, color) in chosen {
+        let extra = (spare as u128) * (sp.segment_count() as u128) / (total.max(1) as u128);
+        let share = 2usize.saturating_add(usize::try_from(extra).unwrap_or(usize::MAX));
+        let teeth = curvature_comb(sp, COMB_SAMPLES, scale, share);
+        let mut envelope = BezPath::new();
+        for t in &teeth {
+            o.push(Overlay::Line { a: t.at, b: t.tip, color, dashed: false });
+            if t.start {
+                envelope.move_to(t.tip);
+            } else {
+                envelope.line_to(t.tip);
+            }
+        }
+        // A closed subpath combed all the way round ends where it starts: the line closes there.
+        if let Some(first) = teeth.first()
+            && comb_closes(sp, &teeth)
+        {
+            envelope.line_to(first.tip);
+        }
+        if teeth.len() > 1 {
+            o.push(Overlay::Path { path: envelope, color, width: 1.0, dashed: false });
+        }
+    }
+    o
 }

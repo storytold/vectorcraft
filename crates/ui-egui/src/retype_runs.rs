@@ -130,7 +130,7 @@ fn stop(app: &mut VectorcraftApp) {
 /// Runs the command of the search that is done (each frame). Not while a dialog is open, nor while
 /// an interaction is open or a tool drags with the pointer button held, as [`crate::trace_runs::poll`].
 pub fn poll(app: &mut VectorcraftApp) {
-    if app.any_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
+    if app.asking_dialog_open() || app.session.in_interaction() || (app.session.tool_busy() && app.session.pointer_held()) {
         return;
     }
     let Some(r) = &app.retype_runs.running else { return };

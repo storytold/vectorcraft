@@ -1,12 +1,22 @@
 use super::run::{normalize_panel, toolbar_double, toolbar_panel};
-use super::slots::{perspective_grid, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
+use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
 use craft::keymap::{Chord, CommandRef};
 use craft::ui::runtime::commands;
 
-/// Checked state for toggle items.
+/// Whether toggle `id` (params `p`) is on, as a button that shows it pressed reads it: the state a Show or Hide item's
+/// label follows ([`super::labels::flip_state`]), else its [`checked`] state.
+pub(crate) fn toggle_on(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
+    super::labels::flip_state(app, id).or_else(|| checked(app, id, p))
+}
+
+/// Checked state for toggle items. An item whose label flips between what it does (Show Rulers and Hide Rulers) is
+/// not a check item: its label shows the state ([`toggle_on`] reads it).
 pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
+    if super::labels::flips_label(id) {
+        return None;
+    }
     if id == "app.language" {
         let lang = p.get("lang").and_then(Value::as_str).unwrap_or("");
         let pref = app.session.prefs.interface_language.as_str();
@@ -47,7 +57,6 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         // Dynamic Text of the first selected type, which the item turns the other way (point type
         // counts as off: the item turns it into area type with Block on).
         "type.dynamicText" => selected_text(|_| true).is_some_and(|t| t.dynamic_text && !matches!(t.kind, vectorcraft_engine::doc::TextKind::Point)),
-        "view.outline" => app.outline_view(),
         "view.pixelPreview" => v.pixel_preview,
         "view.trimView" => v.trim_view,
         "view.snapToPixel" => v.snap_to_pixel,
@@ -57,10 +66,8 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
         "view.smartGuides" => v.smart_guides,
         "edit.autoSpellCheck" => v.auto_spell_check,
-        "view.grid" => v.grid,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
-        "view.rulers" => v.rulers,
         // A View › Rotate View item is checked when the active view is turned to its angle; without
         // a document no item is checked.
         "view.rotate" => app.view().zip(p.get("angle").and_then(Value::as_f64)).is_some_and(|(view, a)| (view.rotation - a).abs() < 1e-9),
@@ -153,13 +160,14 @@ pub(super) fn hidden_when_disabled(id: &str) -> bool {
 
 /// Menu items another item stands in for right now: Envelope Distort's Reset with Warp and Reset
 /// with Mesh take the place of Make with Warp and Make with Mesh while an envelope is selected.
-fn swapped_out(app: &VectorcraftApp, id: &str) -> bool {
+/// `why_off` answers [`why_off`] for Release's id.
+fn swapped_out(id: &str, why_off: &mut dyn FnMut(&str) -> Option<Option<String>>) -> bool {
     let reset = match id {
         "object.envelope.makeWithWarp" | "object.envelope.makeWithMesh" => false,
         "object.envelope.resetWithWarp" | "object.envelope.resetWithMesh" => true,
         _ => return false,
     };
-    enabled(app, "object.envelope.release") != reset
+    why_off("object.envelope.release").is_none() != reset
 }
 
 /// Menu items shown only with Preferences › Type › Show East Asian Options on: Type › Composite
@@ -169,20 +177,36 @@ fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
 }
 
 /// How the menus show item `id` (params `p`) now: (enabled, checked: `Some` for an item that is on
-/// or off), or `None` while they leave it out: an empty slot ([`hidden_when_disabled`]), an item
-/// another stands in for ([`swapped_out`]) or an East Asian item with those options hidden
-/// ([`east_asian_hidden`]).
+/// or off), or `None` while they leave it out: an empty slot ([`hidden_when_disabled`]), a Recent
+/// Fonts slot past the fonts listed, an item another stands in for ([`swapped_out`]) or an East
+/// Asian item with those options hidden ([`east_asian_hidden`]), or a disabled type conversion.
 pub fn shown_state(app: &VectorcraftApp, id: &str, p: &Value) -> Option<(bool, Option<bool>)> {
-    shown_state_with(app, id, p, &why_off(app, id))
+    shown_state_with(app, id, p, &mut |id| why_off(app, id))
 }
 
-/// [`shown_state`] from `why`, what [`why_off`] answered for `id`: a caller that also writes the reason a dimmed row
-/// gives runs the command's check once.
-pub(crate) fn shown_state_with(app: &VectorcraftApp, id: &str, p: &Value, why: &Option<Option<String>>) -> Option<(bool, Option<bool>)> {
-    let en = why.is_none()
+/// [`shown_state`] with `why_off` answering [`why_off`] for each command id it asks about: a caller that keeps the
+/// answers runs each command's check once.
+pub(crate) fn shown_state_with(
+    app: &VectorcraftApp,
+    id: &str,
+    p: &Value,
+    why_off: &mut dyn FnMut(&str) -> Option<Option<String>>,
+) -> Option<(bool, Option<bool>)> {
+    let en = why_off(id).is_none()
+        && (id != "ui.menuDialog"
+            || if p.get("command").and_then(Value::as_str) == Some("addon.arrange.artboardGuides") {
+                why_off("addon.arrange.artboardGuides").is_none()
+            } else {
+                app.session.active().is_some_and(|d| !d.selection.is_empty())
+            })
         && (id != crate::addons::select::link_status::COMMAND || crate::addons::select::link_status::enabled(app, p))
+        && (id != "effect.dialog" || crate::dialogs::effect::can_open(app, p.get("effect").and_then(Value::as_str).unwrap_or_default()))
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
-    if (!en && hidden_when_disabled(id)) || swapped_out(app, id) || east_asian_hidden(app, id) {
+    // Keep conversion labels in the catalog while leaving unavailable rows out of the Type menu.
+    let hide_disabled = hidden_when_disabled(id) || matches!(id, "type.convertToAreaType" | "type.convertToPointType");
+    // A Recent Fonts slot past the fonts listed is left out; a listed font stays, dimmed, while no document is open.
+    let unused_font_slot = id.starts_with("type.recentFont") && recent_font_slot(app, id).is_none();
+    if (!en && hide_disabled) || unused_font_slot || swapped_out(id, why_off) || east_asian_hidden(app, id) {
         return None;
     }
     Some((en, checked(app, id, p)))
@@ -245,7 +269,7 @@ pub(crate) fn waits_for_ime(app: &VectorcraftApp, id: &str) -> bool {
 /// targeted layer, group or object, else the selection). Without `ids` (or with an empty list) and
 /// without a subject they are off, as the panel's buttons are: in menus, in the command palette and
 /// on their keys.
-pub(super) const SUBJECT_COMMANDS: [&str; 3] = ["appearance.addFill", "appearance.addStroke", "svgFilter.apply"];
+pub(super) const SUBJECT_COMMANDS: [&str; 4] = ["appearance.addFill", "appearance.addStroke", "effect.apply", "svgFilter.apply"];
 
 /// Is there an Appearance panel subject: a targeted layer, group or object, or a selected one?
 pub(super) fn has_subject(app: &VectorcraftApp) -> bool {
@@ -286,8 +310,14 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
     if let Some(b) = crate::panels::align::button(id) {
         return crate::panels::align::why_off(app, &b);
     }
+    if id == "path.join" {
+        return vectorcraft_engine::cmd::can_join_selection(&app.session).err().map(Some);
+    }
     if let Some(c) = vectorcraft_engine::find_command(id) {
         return match (c.enabled)(&app.session) {
+            Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
+                (!vectorcraft_engine::has_graph_selection(&app.session)).then(|| Some("select a graph".into()))
+            }
             Ok(()) => None,
             // The system clipboard's contents can be pasted into an open document with an empty
             // internal clipboard.
@@ -295,14 +325,44 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
             Err(why) => Some(Some(why)),
         };
     }
+    if id == "ui.expandDialog" {
+        return expand_dialog_off(app);
+    }
     (!ui_enabled(app, id)).then_some(None)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`expand_dialog_off`] walked the selection's appearance on this thread.
+    pub(crate) static APPEARANCE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Why Object › Expand… can't open now: dimmed with nothing selected, with `object.expand`'s refusal of an object
+/// selected in a dynamic symbol instance's art, with [`crate::dialogs::expand::appearance_first`] for appearance attributes, which Expand Appearance expands first
+/// (#3089), and with `object.expand`'s own reason when none of Object, Fill and Stroke has anything to expand in the
+/// selection, as the dialog's options say (#11253). The selection is checked once, for the row's state and its tooltip
+/// together.
+fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
+    use vectorcraft_engine::cmd::expand;
+    if !app.session.active().is_some_and(|d| !d.selection.is_empty()) {
+        return Some(None);
+    }
+    if let Some(why) = expand::selection_refused(&app.session) {
+        return Some(Some(why));
+    }
+    #[cfg(test)]
+    APPEARANCE_WALKS.set(APPEARANCE_WALKS.get() + 1);
+    if expand::has_appearance(&app.session) {
+        return Some(Some(crate::dialogs::expand::appearance_first().to_string()));
+    }
+    (!expand::has_expandable(&app.session)).then(|| Some(expand::NOTHING_TO_EXPAND.to_string()))
 }
 
 /// Can UI command `id` run now?
 fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
     match id {
         // Presentation Mode shows no panel.
-        "window.panel" => app.ui.screen_mode < 3,
+        "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
         // Save is off for a clean document that already has its own file.
         "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || d.is_dirty()),
         "type.bold"
@@ -319,7 +379,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         "file.reveal" => app.services.reveal.is_some() && app.session.active().is_some_and(|d| d.path.is_some()),
         "file.cancelExport" | "file.exportInBackground" => app.background.running(crate::background::Kind::Export),
         "file.cancelSave" | "file.saveInBackground" => app.background.running(crate::background::Kind::Save),
-        "file.cancelOpen" => !app.opening.pending.is_empty(),
+        "file.cancelOpen" => crate::opening::can_cancel(app),
         "file.openInBackground" => crate::opening::any_shown(app),
         "file.cancelPlace" => crate::placing::can_cancel(app),
         crate::dialogs::failed_plugins::COMMAND => vectorcraft_engine::cmd::plugin::failed_load_count(&app.session) > 0,
@@ -350,9 +410,15 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         }
         id if saved_selection_slot(id).is_some() => saved_selection_name(app, id).is_some(),
         id if saved_view_slot(id).is_some() => saved_view(app, id).is_some(),
-        "effect.dialog" | "ui.recolorDialog" | "ui.effectGalleryDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "ui.livePaintGapOptions" => crate::dialogs::live_paint_gaps::can_open(app),
+        "effect.dialog" => has_subject(app),
+        "ui.recolorDialog" | "ui.effectGalleryDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
         "ui.cropImage" => selected_image(app, |_| true),
-        "effect.applyLast" | "effect.last" => app.last_effect.is_some() && app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        crate::panels::concept_vector::OPEN => crate::panels::concept_vector::eligible(app).is_ok(),
+        crate::panels::concept_vector::GENERATE => crate::panels::concept_vector::eligible(app).is_ok(),
+        crate::panels::concept_vector::CANCEL => app.concept_runs.busy(),
+        "effect.applyLast" => app.last_effect.is_some() && has_subject(app),
+        "effect.last" => app.last_effect.as_ref().is_some_and(|(effect, _)| has_subject(app) && crate::dialogs::effect::can_open(app, effect)),
         "pathfinder.repeat" => app.last_pathfinder.as_ref().is_some_and(|op| {
             let min = crate::panels::pathfinder::minimum_operands(op);
             crate::panels::pathfinder::operands(app) >= min
@@ -388,12 +454,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         id if id.starts_with(crate::panels::symbols::USER_SLOT) => crate::panels::symbols::user_library(app, id).is_some(),
         "ui.saveBrushLibrary" => crate::panels::brushes::has_brushes(app),
         id if id.starts_with(crate::panels::brushes::USER_SLOT) => crate::panels::brushes::user_library(app, id).is_some(),
-        // Dimmed for appearance attributes, which Expand Appearance expands first (#3089).
-        "ui.expandDialog" => {
-            app.session.active().is_some_and(|d| !d.selection.is_empty()) && !vectorcraft_engine::cmd::expand::has_appearance(&app.session)
-        }
         "ui.spotColors" => app.session.active().is_some(),
-        "ui.menuDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "ui.menuDialog" => app.session.active().is_some_and(|d| !d.selection.is_empty() || !d.doc.artboards.is_empty()),
         "ui.simplifyAuto" | "ui.simplifyMoreOptions" => crate::dialogs::simplify_slider::showing(app),
         "ui.smoothAuto" => crate::dialogs::smooth_slider::showing(app),
         "ui.recolorUndo" => crate::dialogs::recolor::can_step(app, true),
@@ -405,7 +467,8 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         "links.copyInfo" => !crate::panels::links::selected_rows_of_app(app).is_empty(),
         "ui.relinkDialog" => crate::file_asks::can(app, craft::host::PickKind::Open) && (selected_image(app, |_| true) || selected_placed(app)),
         "ui.findLinksInFolder" => app.session.active().is_some(),
-        "ui.packageDialog" | "docInfo.save" => app.session.active().is_some(),
+        "ui.packageDialog" | "docInfo.save" | "ui.cutDialog" => app.session.active().is_some(),
+        "ui.cutDryRun" => crate::dialogs::cut::is_open(app),
         "ui.batchDialog" => !app.ui.actions.actions().is_empty(),
         "ui.epsOptionsDialog" | "ui.hpglOptionsDialog" => app.session.active().is_some(),
         "file.saveForWeb" => app.session.active().is_some(),

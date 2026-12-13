@@ -203,6 +203,41 @@ fn grid_repeat_handles_set_rows_and_spacing_in_one_undo_step_each() {
     assert_eq!(grid_of(&app, id).0, rows, "and the rows theirs");
 }
 
+/// At Selection & Anchor Display › Size 7 the bounding box's handles are drawn bigger, and the repeat grid's controls
+/// leave the whole drawn square of each handle to the handle, its corners included.
+#[test]
+fn grid_repeat_controls_leave_a_large_handles_whole_square_to_it() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 40, "height": 40})).unwrap();
+    app.run("object.repeat.grid", json!({"hSpacing": 10, "vSpacing": 10})).unwrap();
+    app.run("prefs.set", json!({"key": "anchorSize", "value": 7})).unwrap();
+    let (v, info) = (view(&app), app.view_info());
+    let (handles, half) = app.session.with_tool_context(info, |cx| {
+        let points: Vec<Pos2> = select::bbox_handle_points(cx).into_iter().map(|p| v.to_screen(p)).collect();
+        (points, (cx.box_handle_side() / 2.0) as f32)
+    });
+    assert!(!handles.is_empty(), "the selection shows its bounding box");
+    let l = layout(&mut app, ALL);
+    let holes: Vec<(Pos2, f32)> = l
+        .items
+        .iter()
+        .filter(|i| i.widget == Widget::Grid)
+        .filter_map(|i| match &i.hit {
+            HitShape::Excluding { holes, .. } => Some(holes.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(!holes.is_empty(), "the grid controls leave room for the box's handles");
+    for h in &handles {
+        let corner = *h + Vec2::splat(half);
+        assert!(
+            holes.iter().any(|(c, r)| c.distance(*h) < 0.01 && c.distance(corner) <= *r),
+            "the drawn corner {corner:?} of the handle at {h:?} is left to the handle"
+        );
+    }
+}
+
 #[test]
 fn radial_repeat_handles_set_instances_and_radius_in_one_undo_step_each() {
     let mut app = app();

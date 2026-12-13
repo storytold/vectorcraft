@@ -458,7 +458,7 @@ impl TextObject {
     }
     /// Move the out (`out`) or in direction handle of anchor `ai` of subpath `si` of type on a
     /// path's path to `pos` in document space, as a path's anchor takes it
-    /// ([`vectorcraft_geom::Anchor::set_handle`]; `independent`: that side only, the anchor a
+    /// ([`craft_geom::Anchor::set_handle`]; `independent`: that side only, the anchor a
     /// corner): a Direct Selection drag of a handle (#3565). The handle is set in document space,
     /// so a smooth anchor keeps its other handle's length as drawn; the brackets keep their
     /// fractions of the path. False, changing nothing, for other type, when the anchor doesn't
@@ -484,6 +484,16 @@ impl TextObject {
                     if out { drawn.h_in = opposite } else { drawn.h_out = opposite }
                 }
                 *a = drawn.transform(to_text);
+                true
+            })
+    }
+    /// Replace type on a path's path with `path`, given in document space; the brackets keep their
+    /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
+    /// that would not be finite.
+    pub fn set_type_path(&mut self, path: &PathData) -> bool {
+        matches!(self.kind, TextKind::OnPath { .. })
+            && self.reshape_local(|frame, to_text| {
+                *frame = path.transformed(to_text);
                 true
             })
     }

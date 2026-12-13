@@ -292,6 +292,31 @@ fn restoring_one_document_shows_its_notes_after_the_count() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// While a panel shows in its icon column's flyout, the launch offers the copies a crash left, and the restored
+/// document's question about its missing linked file follows. Neither waits for the flyout to close.
+#[test]
+fn the_recovery_questions_ask_while_a_panel_shows_in_its_flyout() {
+    let dir = scratch("restore-flyout");
+    let store = crashed_with_lost_images(&dir, 1);
+    let mut app = VectorcraftApp::new(Session::new(), Services { recovery_store: Some(store.clone()), ..Default::default() });
+    app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+    // The launch looks for copies only once the flyout shows.
+    recovery::set_checked(&mut app, true);
+    let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    recovery::set_checked(&mut app, false);
+    frame(&mut app);
+    frame(&mut app);
+    assert!(is_open::<RecoveryDialog>(&app), "the copy is offered");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+    answer::<RecoveryDialog>(&mut app, None);
+    frame(&mut app);
+    frame(&mut app);
+    assert!(is_open::<MissingLinksDialog>(&app), "the missing file's question");
+    assert_eq!(app.session.doc().unwrap().title(), "Untitled-1 [Recovered]");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A copy that can't be restored after another was: the status bar shows the error, and its hover
 /// still lists the count and the notes of the document that was restored.
 #[test]
@@ -335,6 +360,37 @@ fn discard_at_launch_deletes_the_copies_and_cancel_keeps_them() {
     answer_each(&mut app, Some("discard"));
     assert_eq!(copies(&store), 0);
     assert!(app.session.documents().is_empty());
+}
+
+const CONTROL_RECOVERY: &str = "key null and one field, `choice`: `recover` (the default) or `discard`";
+
+/// The Data Recovery question as docs/control-protocol.md describes it, answered with requests sent as an agent
+/// sends them: listed with key null and the one field `choice`; confirm restores the copy, and `discard` then
+/// confirm deletes it.
+#[test]
+fn the_documented_recovery_answers_restore_or_delete_the_copy() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../docs/control-protocol.md"), &[CONTROL_RECOVERY]);
+    for (requests, restored) in [
+        (vec![("ui.dialog.confirm", json!({}))], true),
+        (vec![("ui.dialog.set", json!({"field": "choice", "value": "discard"})), ("ui.dialog.confirm", json!({}))], false),
+    ] {
+        let store = Arc::new(MemoryStore::default());
+        let mut crashed = app_with(&store, Services::default());
+        crashed.run("file.recovery.save", json!({})).unwrap();
+        drop(crashed);
+        let mut app = launch(&store);
+        assert!(recovery::offer(&mut app));
+        frame(&mut app);
+        let ctx = app.ui_ctx.clone().expect("an app with a window");
+        let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("the question is listed");
+        assert_eq!((listed["key"].clone(), listed["fields"].clone()), (json!(null), json!({"choice": "recover"})), "{listed}");
+        for (method, params) in requests {
+            let r = crate::testing::control_reply(&mut app, method, params.clone());
+            assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+        }
+        assert!(!is_open::<RecoveryDialog>(&app));
+        assert_eq!((app.session.documents().len(), copies(&store)), if restored { (1, 1) } else { (0, 0) }, "restored: {restored}");
+    }
 }
 
 #[test]

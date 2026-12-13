@@ -9,9 +9,9 @@
 //! the proportions and Alt resizes about the center), opens Slice Options on a double click and
 //! deletes the selected slices with Delete. Hidden or locked slices (View menu) can't be picked.
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, OrientedBox, SliceSource};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag};
 use crate::guides::{DrawSnap, PointSnap, Targets};

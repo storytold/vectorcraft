@@ -15,9 +15,10 @@
 //! displacement field weighted by a smooth falloff `(1 − r²)²` inside the (elliptical, rotated)
 //! brush. Noise for Scallop/Crystallize/Wrinkle is a hash of the dab and anchor indices.
 
+use craft_geom::kurbo::ParamCurveArclen;
+use craft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_geom::kurbo::ParamCurveArclen;
-use vectorcraft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, Vec2};
+use vectorcraft_doc::NodeId;
 
 use super::ellipse_path;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -382,9 +383,9 @@ fn subdivide(sp: &mut SubPath, prm: &LiquifyParams, c: Point, spacing: f64) {
             return;
         }
         let cub = sp.segment(seg);
-        let sb = vectorcraft_geom::kurbo::ParamCurveExtrema::bounding_box(&cub);
+        let sb = craft_geom::kurbo::ParamCurveExtrema::bounding_box(&cub);
         let touched = sb.intersect(bb).area() > 0.0 || (sb.width() == 0.0 || sb.height() == 0.0) && sb.inflate(1e-6, 1e-6).intersect(bb).area() > 0.0;
-        if !touched || !(0..=8).any(|i| prm.falloff(c, vectorcraft_geom::kurbo::ParamCurve::eval(&cub, i as f64 / 8.0)) > 0.0) {
+        if !touched || !(0..=8).any(|i| prm.falloff(c, craft_geom::kurbo::ParamCurve::eval(&cub, i as f64 / 8.0)) > 0.0) {
             seg += 1;
             continue;
         }
@@ -711,13 +712,15 @@ impl LiquifyTool {
     }
 
     /// The command + params for the stroke so far (with each sample's pressure while Use Pressure
-    /// Pen is on).
+    /// Pen is on). Only the selected objects inside the isolated object are named; with none of
+    /// them, the command takes its own targets.
     pub fn command(&self, cx: &ToolContext) -> (String, Value) {
         let mut v = self.params.to_json();
         let pressure = self.params.use_pressure;
         v["points"] = Value::Array(self.points.iter().map(|(p, f)| if pressure { json!([p.x, p.y, f]) } else { json!([p.x, p.y]) }).collect());
-        if !cx.selection.is_empty() {
-            v["ids"] = crate::json_ids(&cx.selection.objects);
+        let ids: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| crate::in_isolation(cx.doc, cx.isolation, *id)).collect();
+        if !ids.is_empty() {
+            v["ids"] = crate::json_ids(&ids);
         }
         ("object.liquify".into(), v)
     }
@@ -929,7 +932,7 @@ impl Tool for LiquifyTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     fn square() -> PathData {
         shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0))

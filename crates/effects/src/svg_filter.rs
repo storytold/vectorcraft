@@ -8,12 +8,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use craft_geom::{Affine, Rect, Vec2};
 use craft_svg::tree::draw::{resvg, tiny_skia};
 use craft_svg::tree::usvg;
 use serde_json::Value;
 use usvg::roxmltree;
 use vectorcraft_doc::SvgFilter;
-use vectorcraft_geom::{Affine, Rect, Vec2};
 
 use crate::pixel::PixelSpace;
 use crate::util::{num, text};

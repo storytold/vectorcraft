@@ -133,7 +133,7 @@ fn parallel(a: Vec2, b: Vec2) -> bool {
 /// control points lie on that line and that stays between its ends (a straight path with its
 /// handles drawn out along it).
 fn straight(seg: PathSeg) -> Option<Line> {
-    use vectorcraft_geom::kurbo::ParamCurveExtrema;
+    use craft_geom::kurbo::ParamCurveExtrema;
     let (l, ctrl) = match seg {
         PathSeg::Line(l) => return Some(l),
         PathSeg::Quad(q) => (Line::new(q.p0, q.p2), [q.p1, q.p1]),
@@ -152,7 +152,7 @@ fn straight(seg: PathSeg) -> Option<Line> {
 
 /// Does the curve `seg` run around `center` the whole way, as an arc of a circle about it drawn
 /// with curves does: nearly square to the center all along, and its distance from the center
-/// varying by no more than 0.03%? A circle drawn with four curves ([`vectorcraft_geom::shapes::ellipse`])
+/// varying by no more than 0.03%? A circle drawn with four curves ([`craft_geom::shapes::ellipse`])
 /// strays outward from its radius by up to 0.0273%, so an ellipse whose axes differ by less than
 /// that cannot be told from one. A circle around the center then lies along the curve.
 fn runs_round(seg: &PathSeg, center: Point) -> bool {
@@ -738,11 +738,11 @@ impl Targets {
     }
 
     /// The gridlines (one every `step` from the page's origin, as
-    /// [`vectorcraft_geom::snap::snap_to_grid`] places them) at and either side of the nearest one
+    /// [`craft_geom::snap::snap_to_grid`] places them) at and either side of the nearest one
     /// to each of `points`, as lines to line up with.
     pub(super) fn grid_lines(points: impl IntoIterator<Item = Point>, step: f64) -> Self {
         let mut t = Targets::default();
-        let line = |v: f64, k: i32| vectorcraft_geom::snap::snap_to_grid(v, step, 0.0) + f64::from(k) * step;
+        let line = |v: f64, k: i32| craft_geom::snap::snap_to_grid(v, step, 0.0) + f64::from(k) * step;
         for p in points {
             for k in -1..=1 {
                 let (x, y) = (line(p.x, k), line(p.y, k));

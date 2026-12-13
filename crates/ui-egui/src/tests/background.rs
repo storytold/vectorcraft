@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use craft::automation::ControlRequest;
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, Document, Node};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::{Rect, shapes};
 
 use super::nativeoptions::{answer, host, pass, replace_files};
 use crate::{Services, VectorcraftApp, background, io};
@@ -27,6 +27,18 @@ impl Gate {
         while !self.0.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    /// Open the gate once this thread starts to wait for a background job ([`background::wait_until`]).
+    /// The flag returned says whether it did.
+    pub(crate) fn open_on_wait(&self) -> std::rc::Rc<std::cell::Cell<bool>> {
+        let (gate, opened) = (self.clone(), std::rc::Rc::new(std::cell::Cell::new(false)));
+        let flag = opened.clone();
+        background::ON_WAIT.set(Some(Box::new(move || {
+            flag.set(true);
+            gate.open();
+        })));
+        opened
     }
 }
 
@@ -347,14 +359,10 @@ fn quitting_waits_for_background_saves() {
     let (mut app, files) = app(gate.clone());
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     app.run("file.save", json!({"path": "/docs/q.vectorcraft"})).unwrap();
-    let opener = gate.clone();
-    let release = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        opener.open();
-    });
+    let waited = gate.open_on_wait();
     // Without waiting, the document would still count as modified and Quit would ask about it.
     let r: Value = app.run("app.quit", json!({})).unwrap();
-    release.join().unwrap();
+    assert!(waited.get(), "Quit waited for the save");
     assert!(r.is_null(), "{r}");
     assert_eq!(app.ui.status, "quit");
     assert_eq!(written(&files), ["/docs/q.vectorcraft"]);

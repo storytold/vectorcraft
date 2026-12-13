@@ -11,11 +11,11 @@ use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::PanelRow;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
+use craft_geom::Point;
 use egui::Ui;
 use serde_json::Value;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{NodeKind, Unit};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::Readout;
 
 use super::{current_paints, mixed_paints, swatches};

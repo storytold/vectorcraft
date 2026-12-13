@@ -204,6 +204,8 @@ fn relative(f: &DialogFields) -> bool {
 
 /// Largest scale (%) the fields take (as `object.transformEach` and the Transform effect).
 const MAX_SCALE: f64 = 100_000.0;
+/// The most decimals a percent Scale field shows and keeps (99.8%).
+const SCALE_DECIMALS: usize = 3;
 /// Largest width or height (pt) the Scale fields take with Absolute (as `object.transformEach`).
 const MAX_ABSOLUTE: f64 = 1.0e7;
 /// The Scale sliders' rails: percentages, and points with Absolute (the fields take values past
@@ -312,7 +314,7 @@ enum Measure {
 /// One captioned side: a slider over `rail` and a number field in ±`limit`, `value` being none
 /// while the objects differ (the field reads Mixed). `caption` is the row (Scale or Move) and the
 /// visible label; the label repeats in each row, so it only describes the controls, and their
-/// names start with the row. Returns the value the user set this pass.
+/// names start with the row. Returns the value the user set this pass, or the value a canceled typing gives back.
 fn side(
     ui: &mut Ui,
     key: &'static str,
@@ -334,10 +336,10 @@ fn side(
                 .value()
                 .copied();
             let field = match measure {
-                Measure::Percent => NumberField::new(name.clone(), Bind::given(shown)).unit_kind(UnitKind::Percent),
+                Measure::Percent => NumberField::new(name.clone(), Bind::given(shown)).unit_kind(UnitKind::Percent).max_decimals(SCALE_DECIMALS),
                 Measure::Length(lengths) => NumberField::length(name.clone(), Bind::given(shown), lengths),
             };
-            let typed = field.range(-limit..=limit).id_salt("field").show(ui).edit.value().cloned().flatten();
+            let typed = field.range(-limit..=limit).id_salt("field").show(ui).edit.events.landed().cloned().flatten();
             edit = typed.or(dragged);
         });
     });
@@ -361,8 +363,14 @@ fn rotate_row(ui: &mut Ui, angle: f64) -> Option<f64> {
     Field::new(tl!("Angle:")).id_salt("rotate").show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
             let dialed = AngleDial::new(Bind::given(angle)).label(tl!("Angle:")).range(-360.0..=360.0).show(ui).value().copied();
-            let typed =
-                NumberField::new(tl!("Angle:"), Bind::given(Some(angle))).unit_kind(UnitKind::Degrees).show(ui).edit.value().cloned().flatten();
+            let typed = NumberField::new(tl!("Angle:"), Bind::given(Some(angle)))
+                .unit_kind(UnitKind::Degrees)
+                .show(ui)
+                .edit
+                .events
+                .landed()
+                .cloned()
+                .flatten();
             edit = typed.or(dialed);
         });
     });
@@ -493,7 +501,7 @@ fn form(fields: &mut DialogFields, shared: Shared, lengths: LengthUnits) -> Para
     ParamDialog::new(KEY, tl!("Transform Each"), dialog_params(lengths))
         .values(Bind::bound(fields))
         .previews(true)
-        .extra_buttons(vec![(COPY.to_string(), FooterButton::new(tl!("Copy"), DialogRole::Other))])
+        .extra_buttons(vec![(COPY.to_string(), FooterButton::new(tl!("Copy"), DialogRole::Other).stays_open(true))])
 }
 
 /// Opens Transform Each on the values it was last confirmed with.
@@ -509,7 +517,11 @@ pub(crate) fn open(app: &mut VectorcraftApp) {
         }
     }
     apply_links(&mut f, shared);
-    let dialog = HostedParamDialog::new(&ctx, KEY, f, move |fields| form(fields, shared, lengths));
+    let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
+    let dialog = HostedParamDialog::new(&ctx, KEY, f, move |fields| match canvas {
+        Some(canvas) => form(fields, shared, lengths).canvas(canvas),
+        None => form(fields, shared, lengths),
+    });
     let options = HeldOptions { cancel: Some(Box::new(cancel)), ..Default::default() };
     if let Some(id) = open_held_with(app, dialog, move |app, result| ok(app, &ctx, result), options) {
         app.object_dialogs.each =

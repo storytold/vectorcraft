@@ -299,9 +299,17 @@ pub(crate) fn split_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(split) = selected_split(app) else { return };
     // The canvas sets the divider to a ten-thousandth: a hundredth of a percent.
     let pct = (split * 10_000.0).round() / 100.0;
+    // A value typed for one object and not yet committed is dropped when another is selected.
+    let target = crate::panels::selection_target(app);
     let edit = Field::new(tl!("Divider"))
         .show(ui, |ui, _| {
-            SliderField::new(tl!("Divider"), Bind::given(pct), 0.0..=100.0).layout(SliderFieldLayout::Inline).step(1.0).unit("%").show(ui).edit
+            SliderField::new(tl!("Divider"), Bind::given(pct), 0.0..=100.0)
+                .layout(SliderFieldLayout::Inline)
+                .step(1.0)
+                .unit("%")
+                .edit_target(&target)
+                .show(ui)
+                .edit
         })
         .inner;
     let Some(edit) = edit else { return };
@@ -458,7 +466,7 @@ fn start_ignore_sampler(app: &mut VectorcraftApp) {
 
 /// Match Image Trace's input bytes, not the current canvas result or the working-space colour.
 fn sampled_ignore_color(app: &VectorcraftApp, s: &crate::state::TraceIgnoreSampler, p: &Value) -> Option<String> {
-    let point = vectorcraft_geom::Point::new(p["point"][0].as_f64()?, p["point"][1].as_f64()?);
+    let point = craft_geom::Point::new(p["point"][0].as_f64()?, p["point"][1].as_f64()?);
     if !point.x.is_finite() || !point.y.is_finite() {
         return None;
     }
@@ -1031,7 +1039,7 @@ fn show_settings(app: &mut VectorcraftApp, ui: &mut Ui, st: &mut TraceUi, list: 
     }
     split_row(app, ui);
 
-    let data = RowsData::of(app);
+    let data = RowsData::of_selection(app);
     let sampler = Sampler { enabled: t.is_trace || t.is_image, armed: app.ui.trace_ignore_sampler.is_some() };
     let (main, advanced) = rows::settings_group(ui, |ui| {
         let main = rows::main_rows(ui, &mut st.params, &data, RowsHost::Panel);

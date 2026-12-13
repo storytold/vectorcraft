@@ -392,7 +392,7 @@ fn the_bleed_warning_changes_no_geometry_and_no_page_box() {
 }
 
 /// The ink amounts (0..1) `doc` shows at `p` in its images (the topmost image there).
-fn image_inks_at(doc: &vectorcraft_doc::Document, p: vectorcraft_geom::Point) -> Option<[f32; 4]> {
+fn image_inks_at(doc: &vectorcraft_doc::Document, p: craft_geom::Point) -> Option<[f32; 4]> {
     fn visit(n: &vectorcraft_doc::Node, out: &mut Vec<vectorcraft_doc::ImageObject>) {
         if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
             out.push((**im).clone());
@@ -467,7 +467,7 @@ fn pdfx_1a_flattening_keeps_the_inks_behind_an_image_in_a_cmyk_document() {
     let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
     let back = vectorcraft_pdf::import(&bytes).unwrap();
     // Behind the image's see-through half: the panel's own inks, K included.
-    let ink = image_inks_at(&back, vectorcraft_geom::Point::new(88.0, 50.0)).expect("a CMYK image behind the see-through pixels");
+    let ink = image_inks_at(&back, craft_geom::Point::new(88.0, 50.0)).expect("a CMYK image behind the see-through pixels");
     assert!(ink.iter().zip(teal).all(|(a, b)| (a - b).abs() <= 1.5 / 255.0), "{ink:?} is not {teal:?}");
 }
 
@@ -610,7 +610,7 @@ fn differ(a: &vectorcraft_render::Rendered, b: &vectorcraft_render::Rendered) ->
 /// The width and height of what each of `doc`'s images shows: its frame inside the clipping
 /// paths around it.
 pub(super) fn shown_image_sizes(doc: &vectorcraft_doc::Document) -> Vec<(f64, f64)> {
-    use vectorcraft_geom::Rect;
+    use craft_geom::Rect;
     fn visit(n: &vectorcraft_doc::Node, clip: Option<Rect>, out: &mut Vec<(f64, f64)>) {
         let within = |r: Rect| clip.map_or(r, |c| c.intersect(r));
         if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
@@ -691,10 +691,10 @@ fn flattening_cropped_art_for_pdfx_keeps_the_art_under_its_hidden_part() {
             let doc = s.doc_mut().unwrap();
             let mut d = (*doc.doc).clone();
             let clip = d.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[0].id;
-            let mut ring = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(50.0, 50.0, 130.0, 110.0));
-            ring.subpaths.extend(vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(70.0, 65.0, 110.0, 95.0)).subpaths);
+            let mut ring = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 50.0, 130.0, 110.0));
+            ring.subpaths.extend(craft_geom::shapes::rectangle(craft_geom::Rect::new(70.0, 65.0, 110.0, 95.0)).subpaths);
             if let vectorcraft_doc::NodeKind::Path { path, rule, .. } = &mut d.node_mut(clip).unwrap().kind {
-                (*path, *rule) = (ring, vectorcraft_geom::FillRule::EvenOdd);
+                (*path, *rule) = (ring, craft_geom::FillRule::EvenOdd);
             }
             doc.doc = d.into();
         }),

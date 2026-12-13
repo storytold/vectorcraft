@@ -33,10 +33,10 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, FillRule, Point, Rect};
 use kurbo::PathEl;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes};
-use vectorcraft_geom::{Affine, BezPath, FillRule, Point, Rect};
 
 use crate::MAX_NEST;
 use clip::Region;
@@ -642,7 +642,7 @@ impl<'a> Walk<'a> {
             self.warn(MASKS);
         }
         let raster = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| raster(i.effects())) {
+        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
             self.warn(RASTER_FX);
         }
         match &n.kind {
@@ -913,7 +913,7 @@ impl<'a> Walk<'a> {
         };
         let (made, taken) = (std::cell::Cell::new(0usize), std::cell::Cell::new(0usize));
         let elements = bp.iter().take_while(|_| made.get() < budget).inspect(|_| taken.set(taken.get() + 1));
-        vectorcraft_geom::flatten(elements, self.tolerance, |el| {
+        craft_geom::flatten(elements, self.tolerance, |el| {
             made.set(made.get() + 1);
             match el {
                 PathEl::MoveTo(p) => {

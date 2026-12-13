@@ -200,6 +200,15 @@ pub fn printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> Cow<'a, D
     Cow::Owned(d)
 }
 
+/// The plate of ink `ink` in a separation of `doc` with `set`, as the printed page draws it: the
+/// document as it prints ([`printed_document`]), every color the gray of that ink's coverage.
+/// The caller must render raster effects first, as for [`printed_document`], and render the
+/// returned document with character overprints enabled.
+pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Document {
+    let printed = printed_document(doc, set);
+    Separator::new(&printed, set, false).plate(ink)
+}
+
 /// Output › Overprint Black in separations: every fill and stroke of solid 100% process black or
 /// 100% gray, each to within half a percent ([`vectorcraft_doc::overprint::is_black_ink`]), or a
 /// gradient whose every stop is (every point of a freeform one), the characters' too, overprints. Rich black, RGB and Lab black,
@@ -441,6 +450,18 @@ fn composite_pdf(set: &PrintSettings) -> (OutputSettings, AdvancedSettings) {
 pub fn print_regions(doc: &Document, set: &PrintSettings) -> Result<Vec<(Option<usize>, kurbo::Rect)>, PdfError> {
     set.check()?;
     layout::regions(&printed_document(doc, set), set)
+}
+
+/// The scale `set` prints the region `r` of `printed` (a document as [`printed_document`] gives
+/// it, `r` one of [`print_regions`]) at on paper (1 = 100%): its horizontal and vertical scales,
+/// with Fit to Page worked out for that region. `None` when it prints on no page.
+pub fn print_region_scale(printed: &Document, set: &PrintSettings, r: kurbo::Rect) -> Option<(f64, f64)> {
+    layout::region_scale(printed, set, r)
+}
+
+/// Is there art that prints in `r` of `printed`, a document as [`printed_document`] gives it?
+pub fn prints_art_in(printed: &Document, r: kurbo::Rect) -> bool {
+    layout::has_art(printed, r)
 }
 
 impl<'a> Job<'a> {

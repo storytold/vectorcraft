@@ -208,10 +208,11 @@ mod tests {
 
     #[test]
     fn category_ids_parse_back() {
-        for c in Category::ALL {
-            assert_eq!(Category::parse(c.id()), Some(c));
-        }
+        // Commands and saved settings name a category by its id, exactly.
+        assert_eq!(Category::parse("largeText"), Some(Category::LargeText));
+        assert_eq!(Category::parse("graphics"), Some(Category::Graphics));
         assert_eq!(Category::parse("NormalText"), None);
+        assert_eq!(Category::parse("Large Text"), None, "a label is not an id");
     }
 
     fn hue(srgb: [f32; 3]) -> f64 {

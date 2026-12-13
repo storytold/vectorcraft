@@ -1,8 +1,8 @@
 use super::plain::{char_range_to_bytes, plain_ceil_boundary, plain_chars_after, plain_chars_before, plain_floor_boundary, plain_len};
 use super::ports::{ported, ports, ports_shown};
 use super::{
-    Action, BezPath, Cursor, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect, Shape, SurroundingUnit, TextKind,
-    TextRun, Tool, ToolContext, ToolKey, TypeTool, Value, edit, json,
+    Action, BezPath, Cursor, HoverTarget, Mode, Mods, NodeId, Overlay, Point, PointerEvent, PointerKind, Preedit, Range, Rect, Shape,
+    SurroundingUnit, TextKind, TextRun, Tool, ToolContext, ToolKey, TypeTool, Value, edit, json,
 };
 
 impl Tool for TypeTool {
@@ -18,6 +18,9 @@ impl Tool for TypeTool {
     }
     fn busy(&self) -> bool {
         self.press.is_some() || self.selecting
+    }
+    fn edits_on_release(&self) -> bool {
+        self.press.is_some()
     }
     fn wants_text(&self) -> bool {
         self.editing.is_some()
@@ -123,6 +126,7 @@ impl Tool for TypeTool {
         }
     }
     fn text_input(&mut self, cx: &ToolContext, s: &str) -> Vec<Action> {
+        let insert_font = self.insert_font.take();
         if self.editing.is_none() {
             return vec![];
         }
@@ -139,6 +143,14 @@ impl Tool for TypeTool {
         }
         let Some(s) = self.input_text(cx, s) else { return vec![] };
         self.clicks = (None, 0);
+        if let Some((family, style)) = insert_font
+            && let Some(t) = self.current(cx)
+        {
+            let (start, end) = self.sel();
+            let own = edit::insertion_style(&t.runs, start, end);
+            let style = edit::with_insert_font(own, family, style);
+            return self.replace(cx, "", Some(vec![TextRun::new(s, style)]));
+        }
         // Pasting what we copied keeps its formatting (unless pasted text is kept plain).
         let clip: String = self.clipboard.iter().map(|r| r.text.as_str()).collect();
         if !committing && !s.is_empty() && s == clip && !cx.paste_plain_text {
@@ -156,6 +168,14 @@ impl Tool for TypeTool {
     fn key(&mut self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Vec<Action> {
         // The IME owns the keys while it composes (the UI doesn't send them; this is a guard).
         if self.preedit.is_some() {
+            return vec![];
+        }
+        // Escape during a press that would make type cancels it: the release makes none, and type
+        // being edited stays in editing.
+        if key == ToolKey::Escape && self.press.is_some() {
+            (self.press, self.held, self.drag) = (None, None, None);
+            self.before_press = None;
+            self.snap.clear();
             return vec![];
         }
         let Some(t) = self.current(cx) else {
@@ -324,6 +344,7 @@ impl Tool for TypeTool {
         // text that is no longer there. The commit that follows resets the session; do not delete
         // from the wrong text in the meantime.
         if let Some(t) = Self::text(cx, id)
+            && !cx.deferred_text_preview
             && self.typing.as_ref().is_some_and(|ty| ty.cur != t.runs)
         {
             return vec![];
@@ -424,11 +445,17 @@ impl Tool for TypeTool {
         self.finish(cx)
     }
     /// After `text.create` / `text.createInPath` the engine selects the new object; edit it. After
-    /// `edit.undo` / `edit.redo` the caret goes to where the step changed the edited text. The
+    /// `edit.undo` / `edit.redo` the caret goes to where the step changed the edited text. After
+    /// `text.relayout` (type laid out again in other fonts), and `text.relayoutAfterCommand` (after
+    /// a command whose change the tool notes itself), the caret stays within the edited text. The
     /// `batch.*` notices keep what a failed `command.batch` changed from staying ([`TypeTool::batch_notice`]).
     fn notify(&mut self, cx: &ToolContext, what: &str) {
         if matches!(what, "edit.undo" | "edit.redo") {
             self.after_history_step(cx, what == "edit.undo");
+        } else if what == "text.relayout" {
+            self.after_relayout(cx, true);
+        } else if what == "text.relayoutAfterCommand" {
+            self.after_relayout(cx, false);
         } else if what.starts_with("batch.") {
             self.batch_notice(what);
         } else if what == "text.editNew"
@@ -473,6 +500,13 @@ impl Tool for TypeTool {
     /// (the answer to the question about type in missing fonts; never a saved setting).
     fn set_option(&mut self, key: &str, v: &Value) {
         match key {
+            "insertFont" => {
+                self.insert_font = v
+                    .get("family")
+                    .and_then(Value::as_str)
+                    .zip(v.get("style").and_then(Value::as_str))
+                    .map(|(family, style)| (family.to_owned(), style.to_owned()));
+            }
             "missingFontEdit" => {
                 if let (Some(token), Some(ok)) = (v.get("token").and_then(Value::as_u64), v.get("ok").and_then(Value::as_bool)) {
                     self.answer_edit(token, ok);
@@ -573,7 +607,7 @@ impl Tool for TypeTool {
         if let (Some((_, s)), Some(d)) = (self.press, self.drag) {
             // The area being drawn (along the Constrain Angle's axes when one is set, as `on_up`
             // makes it) and its size.
-            let size = match vectorcraft_geom::constrain_axes(cx.constrain_angle) {
+            let size = match craft_geom::constrain_axes(cx.constrain_angle) {
                 None => {
                     let r = Rect::from_points(s, d);
                     o.push(Overlay::Marquee(r));
@@ -626,7 +660,7 @@ impl Tool for TypeTool {
             let under = |o: &mut Vec<Overlay>, r: Range<usize>, width: f32| {
                 for q in vectorcraft_text::selection_quads(&lay, r.start.min(len), r.end.min(len)) {
                     let (l, rr) = (t.xf * q[3], t.xf * q[2]);
-                    o.push(Overlay::Path { path: vectorcraft_geom::Line::new(l, rr).to_path(0.1), color: [0, 0, 0], width, dashed: false });
+                    o.push(Overlay::Path { path: craft_geom::Line::new(l, rr).to_path(0.1), color: [0, 0, 0], width, dashed: false });
                 }
             };
             under(&mut o, pe.range.clone(), 1.0);
@@ -669,9 +703,7 @@ impl Tool for TypeTool {
             (Some(_), Some(held)) => held,
             _ => self.acting(m),
         };
-        // While type is being edited a click on a path only ends the editing.
-        let in_path = if self.editing.is_some() { None } else { Self::in_path(cx, p, mode) };
-        match (in_path, vertical) {
+        match (self.click_path(cx, p, mode), vertical) {
             (Some((_, false)), false) => Cursor::TypeArea,
             (Some((_, false)), true) => Cursor::TypeAreaVertical,
             (Some((_, true)), false) => Cursor::TypeOnPath,
@@ -679,5 +711,12 @@ impl Tool for TypeTool {
             (None, false) => Cursor::Text,
             (None, true) => Cursor::TypeVertical,
         }
+    }
+    /// The path a click there would set type in or along, with an arrow to the side the type takes
+    /// when it goes along the path ([`PathSide::arrow`]).
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
+        let (id, on_path) = self.click_path(cx, p, self.acting(mods).0)?;
+        let arrow = if on_path { Self::side_of(cx, id, p).map(|s| s.arrow(cx.zoom)) } else { None };
+        Some(HoverTarget { id, arrow })
     }
 }

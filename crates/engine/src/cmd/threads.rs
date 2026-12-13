@@ -509,6 +509,17 @@ impl<'a> ThreadIndex<'a> {
     pub(crate) fn threaded(&self, id: NodeId) -> bool {
         self.first.get(&id).and_then(|i| self.live.get(*i)).is_some_and(|n| *n >= 2) && text_of(self.doc, id).is_some()
     }
+
+    /// The index in the document's threads of the first thread that lists `id`.
+    pub(crate) fn first_thread_index(&self, id: NodeId) -> Option<usize> {
+        self.first.get(&id).copied()
+    }
+
+    /// [`story_of`] for `id`, its thread found through the index.
+    pub(crate) fn story(&self, id: NodeId) -> Vec<NodeId> {
+        let Some(thread) = self.first.get(&id).and_then(|i| self.doc.text_threads.get(*i)) else { return vec![] };
+        story_in(self.doc, thread, id)
+    }
 }
 
 /// `ids` followed by the other frames of the threads they are in, each once, in thread order.
@@ -690,9 +701,9 @@ fn frame_from_path(n: &Node, style: vectorcraft_doc::CharStyle, system_layout: b
     if !path.subpaths.first().is_some_and(|s| s.closed) {
         return None;
     }
-    let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "", style);
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "", style);
     t.kind = TextKind::Area { frame: path.clone() };
-    t.xf = vectorcraft_geom::Affine::IDENTITY;
+    t.xf = craft_geom::Affine::IDENTITY;
     t.system_layout = system_layout;
     refresh_bounds(&mut t);
     Some(Node::new(n.id, NodeKind::Text(Box::new(t))))
@@ -789,8 +800,8 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let [x, y, w, h] = finite_numbers(v)
                 .filter(|[_, _, w, h]| *w > 0.0 && *h > 0.0)
                 .ok_or_else(|| bad(C, "`rect` must be [x, y, width, height] with a positive size"))?;
-            let frame = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, w, h));
-            (NodeId(0), Some(empty_frame(src, style.clone(), TextKind::Area { frame }, vectorcraft_geom::Affine::translate((x, y)))))
+            let frame = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, w, h));
+            (NodeId(0), Some(empty_frame(src, style.clone(), TextKind::Area { frame }, craft_geom::Affine::translate((x, y)))))
         }
         (None, None, Some(v)) => {
             let [x, y] = finite_numbers(v).ok_or_else(|| bad(C, "`at` must be [x, y]"))?;
@@ -800,7 +811,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 TextKind::Point => return Err(bad(C, "`from` must be area type or type on a path")),
             };
             let b = shape.bounds().map(|b| src.xf.transform_rect_bbox(b)).ok_or_else(|| bad(C, "`from` has an empty frame"))?;
-            let xf = vectorcraft_geom::Affine::translate((x - b.x0, y - b.y0)) * src.xf;
+            let xf = craft_geom::Affine::translate((x - b.x0, y - b.y0)) * src.xf;
             (NodeId(0), Some(empty_frame(src, style.clone(), src.kind.clone(), xf)))
         }
         _ => return Err(bad(C, "give one of `to`, `rect` or `at`")),
@@ -852,7 +863,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// An empty frame of `kind` (area type or type on a path) placed by `xf`, with the type options of
 /// `src`.
-fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKind, xf: vectorcraft_geom::Affine) -> TextObject {
+fn empty_frame(src: &TextObject, style: vectorcraft_doc::CharStyle, kind: TextKind, xf: craft_geom::Affine) -> TextObject {
     let mut t = src.clone();
     t.runs = vec![TextRun { text: String::new(), style, inline: None }];
     t.set_all_paras(src.para_at(0).clone());

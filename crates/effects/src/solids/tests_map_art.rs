@@ -1,6 +1,6 @@
+use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::Symbol;
-use vectorcraft_geom::shapes;
 
 use super::super::super::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, solid_art_in, validate_three_d_at_in, validate_three_d_in};
 use super::*;
@@ -201,6 +201,7 @@ fn art_on_a_facet_with_a_curved_edge_is_clipped_to_that_edge() {
         illumination: [1.0; 3],
         normal: [0.0, 0.0, 1.0],
         rgb_gradient: None,
+        highlight: None,
         outline: Some(PathData::from_bezpath(&curved)),
         side: true,
         away: false,
@@ -224,8 +225,8 @@ fn art_on_a_facet_with_a_curved_edge_is_clipped_to_that_edge() {
     };
     let (mut budget, mut copies) = (MapBudget::default(), 0);
     let out = cell_art(NodeId(1), &[art], &cell, &facet, &|c| c, &mut budget, &mut copies).unwrap();
-    let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| vectorcraft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
-    let want = vectorcraft_geom::kurbo::Shape::area(&curved).abs();
+    let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
+    let want = craft_geom::kurbo::Shape::area(&curved).abs();
     assert!((area - want).abs() < 1e-2, "{area} drawn, {want} inside the curved edge");
 }
 
@@ -246,6 +247,7 @@ fn art_on_a_facet_whose_curved_edge_bows_out_covers_the_whole_facet() {
         illumination: [1.0; 3],
         normal: [0.0, 0.0, 1.0],
         rgb_gradient: None,
+        highlight: None,
         outline: Some(PathData::from_bezpath(&curved)),
         side: true,
         away: false,
@@ -271,8 +273,8 @@ fn art_on_a_facet_whose_curved_edge_bows_out_covers_the_whole_facet() {
     };
     let (mut budget, mut copies) = (MapBudget::default(), 0);
     let out = cell_art(NodeId(1), &[art], &cell, &facet, &|c| c, &mut budget, &mut copies).unwrap();
-    let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| vectorcraft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
-    let want = vectorcraft_geom::kurbo::Shape::area(&curved).abs();
+    let area: f64 = out.iter().filter_map(|n| n.path_data()).map(|p| craft_geom::kurbo::Shape::area(&p.to_bezpath()).abs()).sum();
+    let want = craft_geom::kurbo::Shape::area(&curved).abs();
     assert!((area - want).abs() < 1e-2, "{area} drawn, {want} inside the curved edge");
 }
 
@@ -286,6 +288,7 @@ fn the_bounds_tests_of_contours_away_from_a_cell_count_as_cuts() {
         illumination: [1.0; 3],
         normal: [0.0, 0.0, 1.0],
         rgb_gradient: None,
+        highlight: None,
         outline: None,
         side: true,
         away: false,
@@ -657,8 +660,8 @@ fn a_mapped_symbol_whose_curves_cut_into_too_many_pieces_is_refused() {
         let mut b = BezPath::new();
         for k in 0..count {
             let r = 1e5;
-            let circle = vectorcraft_geom::kurbo::Circle::new((k as f64 * 2.1 * r, 0.0), r);
-            b.extend(vectorcraft_geom::kurbo::Shape::path_elements(&circle, 0.1));
+            let circle = craft_geom::kurbo::Circle::new((k as f64 * 2.1 * r, 0.0), r);
+            b.extend(craft_geom::kurbo::Shape::path_elements(&circle, 0.1));
         }
         let art = Node::path(NodeId(0), PathData::from_bezpath(&b), Appearance::basic(Paint::solid(RED), Paint::None, 0.0));
         Symbol { dynamic: false, name: name.into(), art: Arc::new(art) }

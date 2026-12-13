@@ -36,6 +36,10 @@ fn one() -> f32 {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FillLayer {
     pub paint: Paint,
+    /// Transient source inks retained while exporting generated art. Copies keep attribution
+    /// independently of object ids; serialization and paint evaluation leave it out.
+    #[serde(skip)]
+    pub source_inks: super::PaintSources,
     #[serde(default = "one", skip_serializing_if = "crate::skip::is_one")]
     pub opacity: f32,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -52,13 +56,17 @@ pub struct FillLayer {
 
 impl FillLayer {
     pub fn new(paint: Paint) -> Self {
-        Self { paint, opacity: 1.0, blend: BlendMode::Normal, visible: true, effects: vec![], overprint: false }
+        Self { paint, source_inks: None, opacity: 1.0, blend: BlendMode::Normal, visible: true, effects: vec![], overprint: false }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StrokeLayer {
     pub paint: Paint,
+    /// Transient source inks retained while exporting generated art. Copies keep attribution
+    /// independently of object ids; serialization and paint evaluation leave it out.
+    #[serde(skip)]
+    pub source_inks: super::PaintSources,
     /// Weight in points.
     pub width: f64,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
@@ -181,6 +189,7 @@ impl StrokeLayer {
     pub fn new(paint: Paint, width: f64) -> Self {
         Self {
             paint,
+            source_inks: None,
             width,
             cap: LineCap::Butt,
             join: LineJoin::Miter,
@@ -259,7 +268,7 @@ impl StrokeLayer {
         (side * miter.max(cap)).max(self.arrow_reach())
     }
     /// The box an unplaced gradient on this stroke fits to (see [`stroke_paint_bounds`]).
-    pub fn paint_bounds(&self, geometric: vectorcraft_geom::Rect) -> vectorcraft_geom::Rect {
+    pub fn paint_bounds(&self, geometric: craft_geom::Rect) -> craft_geom::Rect {
         stroke_paint_bounds(geometric, self.width)
     }
     /// The gradient this stroke lays along or across its path: its linear or radial gradient
@@ -278,6 +287,6 @@ impl StrokeLayer {
 
 /// The box an unplaced gradient on a stroke of `width` fits to: the geometric bounds grown by half
 /// the weight (object strokes and type strokes alike, on screen and in exports).
-pub fn stroke_paint_bounds(geometric: vectorcraft_geom::Rect, width: f64) -> vectorcraft_geom::Rect {
+pub fn stroke_paint_bounds(geometric: craft_geom::Rect, width: f64) -> craft_geom::Rect {
     geometric.inflate(width / 2.0, width / 2.0)
 }

@@ -1,0 +1,97 @@
+//! The order paths are cut in: inner paths first, then the nearest path next.
+
+use std::collections::BTreeSet;
+
+use craft_plotter::Path;
+use craft_plotter::hpgl::write::nest;
+
+/// The most work finding which paths lie inside others may take: one for each box or point
+/// compared ([`nest::outer`]).
+const NEST_WORK: u64 = if cfg!(test) { 2_000_000 } else { 200_000_000 };
+/// The most work picking the nearest next path may take: one for each path weighed.
+const PICK_WORK: u64 = if cfg!(test) { 20_000 } else { 200_000_000 };
+/// Units per millimeter that paths are compared in, for finding which lie inside others.
+const UNITS_PER_MM: f64 = 1000.0;
+
+/// The warning when finding which paths lie inside others ran out of work.
+pub(crate) const UNNESTED: &str = "the job has too many paths to find which lie inside others: they are cut in the order they come";
+/// The warning when picking the nearest next path ran out of work.
+pub(crate) const UNSORTED: &str =
+    "the job has too many paths to cut the nearest one next throughout: the rest are cut in the order they come, each after the paths inside it";
+
+/// `paths` (media mm) in the order a blade cuts them, and a warning when the order was found only
+/// in part. A path is cut only after every path that lies inside it ([`nest::outer`]: a letter's
+/// counter before the letter, a hole before the part). Of the paths free to cut, the next is the
+/// one that starts nearest where the blade stopped, starting from the media's origin; an open path
+/// may be cut from its other end, and a closed path starts at its own first point. Ties go to the
+/// path that came first. Past the work limit the paths keep the order they came in, each still
+/// after the paths inside it when that was found.
+pub fn order(paths: Vec<Path>) -> (Vec<Path>, Option<&'static str>) {
+    let n = paths.len();
+    let units: Vec<Vec<(i64, i64)>> = paths.iter().map(|p| p.iter().map(|&(x, y)| (unit(x), unit(y))).collect()).collect();
+    let boxes: Vec<[i64; 4]> = units.iter().map(|p| nest::bounds(p)).collect();
+    let mut work = NEST_WORK;
+    let (outer, mut warning) = match nest::outer(&units, &boxes, &mut work) {
+        Some(outer) => (outer, None),
+        None => (vec![vec![]; n], Some(UNNESTED)),
+    };
+    let mut work = PICK_WORK;
+    // How many paths inside each are still to cut.
+    let mut waiting = vec![0usize; n];
+    for &r in outer.iter().flatten() {
+        if let Some(w) = waiting.get_mut(r) {
+            *w += 1;
+        }
+    }
+    let mut ready: BTreeSet<usize> = (0..n).filter(|&i| waiting.get(i) == Some(&0)).collect();
+    let mut paths: Vec<Option<Path>> = paths.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(n);
+    let mut at = (0.0, 0.0);
+    while !ready.is_empty() {
+        let nearest = if warning.is_some() || work < ready.len() as u64 {
+            if warning.is_none() {
+                warning = Some(UNSORTED);
+            }
+            ready.first().map(|&i| (i, false))
+        } else {
+            work -= ready.len() as u64;
+            ready
+                .iter()
+                .filter_map(|&i| paths.get(i)?.as_ref().map(|p| (i, p)))
+                .filter_map(|(i, p)| {
+                    let (first, last) = (*p.first()?, *p.last()?);
+                    let from_end = first != last && dist2(at, last) < dist2(at, first);
+                    Some((dist2(at, if from_end { last } else { first }), i, from_end))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
+                .map(|(_, i, from_end)| (i, from_end))
+        };
+        let Some((i, from_end)) = nearest else { break };
+        ready.remove(&i);
+        let Some(mut path) = paths.get_mut(i).and_then(Option::take) else { continue };
+        if from_end {
+            path.reverse();
+        }
+        at = path.last().copied().unwrap_or(at);
+        out.push(path);
+        for &r in outer.get(i).into_iter().flatten() {
+            if let Some(w) = waiting.get_mut(r) {
+                *w = w.saturating_sub(1);
+                if *w == 0 {
+                    ready.insert(r);
+                }
+            }
+        }
+    }
+    // Every path is cut, also one the rules above never freed.
+    out.extend(paths.into_iter().flatten());
+    (out, warning)
+}
+
+fn unit(mm: f64) -> i64 {
+    (mm * UNITS_PER_MM).round() as i64
+}
+
+fn dist2(a: (f64, f64), b: (f64, f64)) -> f64 {
+    (b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)
+}

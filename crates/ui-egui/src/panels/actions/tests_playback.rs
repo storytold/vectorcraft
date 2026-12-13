@@ -2,7 +2,7 @@ use super::tests_support::*;
 use super::*;
 use craft::automation::actions::{Action, ActionList, ActionStep};
 use craft::quit::CloseAnswer;
-use craft::ui::dialog::{DialogHost, UnsavedChangesDialog};
+use craft::ui::dialog::{DialogHost, HostedUnsavedChangesDialog};
 use vectorcraft_engine::Session;
 
 /// The list index of the first action of the first set: the action the fixtures build and these tests edit.
@@ -89,7 +89,9 @@ fn actions_play_on_the_artboard_active_when_they_play() {
         app.ui.actions.push(Action { set, ..Action::new(name, steps) }).unwrap();
         set_actions(app, 0).len() - 1
     };
+    app.view_mut().unwrap().artboard = 1;
     app.run("edit.copy", json!({})).unwrap();
+    app.view_mut().unwrap().artboard = 0;
     let align = record(&mut app, "Align Left", "object.align", json!({"horizontal": "left", "to": "artboard"}));
     assert_eq!(bounds(&app, &[rect]).x0, boards[0].x0, "aligned to artboard 0 while recording");
     let paste = record(&mut app, "Paste in Place", "edit.pasteInPlace", json!({}));
@@ -505,8 +507,8 @@ fn closing_the_playing_document_ends_a_paced_playback() {
     let close = |app: &mut VectorcraftApp, p: Value| {
         assert_eq!(app.run("file.close", p).unwrap(), json!({"pending": crate::unsaved::KIND}));
         on_host(app, |host, ctx| {
-            host.get_mut::<UnsavedChangesDialog>().unwrap().set_answer(CloseAnswer::DontSave);
-            host.confirm::<UnsavedChangesDialog>(ctx)
+            host.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(CloseAnswer::DontSave);
+            host.confirm::<HostedUnsavedChangesDialog>(ctx)
         });
     };
     // Step by Step, the only document closed: no document is active when the next step is due.

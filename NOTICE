@@ -35,6 +35,12 @@ based in part on the work of the Independent JPEG Group.
 WebAssembly plug-ins run in the wasmi interpreter (MIT OR Apache-2.0); its wasmparser dependency is
 under the Apache License 2.0 with the LLVM exception.
 
+DWG drawings are read by the acadrust crate 0.6.6 (https://crates.io/crates/acadrust/0.6.6), through
+craft-dwg from https://github.com/storytold/craft-libs. acadrust is used unmodified under the Mozilla
+Public License 2.0; its source is available at that address. Its license text and its third-party
+notices (code adapted from ACadSharp, Copyright (c) 2021 Albert Domenech, MIT License) are in
+licenses/acadrust-0.6.6/.
+
 The .cdr reader (crates/cdr) reads the record layouts that the Kaitai Struct specification
 coreldraw_cdr.ksy (https://github.com/kaitai-io/coreldraw_cdr.ksy, MIT License) and its fork by Zach
 Wolfe (https://github.com/filestar/coreldraw_cdr.ksy, branch new_stuff, MIT License) describe. No part

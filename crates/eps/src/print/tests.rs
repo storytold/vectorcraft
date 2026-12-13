@@ -1,11 +1,11 @@
 //! PostScript print jobs: DSC page comments, the setup of each sheet, and a file the PostScript
 //! reader reads back.
 
+use craft_geom::{Affine, Point, Rect, Vec2, shapes};
 use vectorcraft_color::{
     Color, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, Paint, Swatch,
 };
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, StrokeGradientMode, TextObject};
-use vectorcraft_geom::{Affine, Point, Rect, Vec2, shapes};
 use vectorcraft_testkit::raster::{Image, render_region};
 
 use super::*;

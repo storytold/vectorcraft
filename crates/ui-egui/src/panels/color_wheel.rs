@@ -100,7 +100,7 @@ use vectorcraft_color::oklab::{self, CHROMA_FULL};
 use vectorcraft_color::wcag::{self, Category};
 use vectorcraft_color::{Color, Paint, hsb_to_rgb, hsl_to_rgb, rgb_to_hsb, rgb_to_hsl};
 use vectorcraft_doc::{ColorMode, NodeId};
-use vectorcraft_engine::cmd::{Backdrop, contrast_measure, contrast_pick_backdrop};
+use vectorcraft_engine::cmd::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast_shown};
 
 // PLAN: assumed `crate::edits::{apply_edits, EditPath}` (wg.A16, widgets-w13) and `crate::panels::Live` (co.A2, hub-w2).
 use super::color::{Target, apply, gamut, target_now, wheel_target};
@@ -333,14 +333,18 @@ fn deserialize_category<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Catego
     Ok(v.as_str().and_then(Category::parse).unwrap_or_default())
 }
 
-/// A pinned background as saved (`{model, …}`) or as `ui.colorWheel` takes it (any color the
-/// paint commands take); anything else reads as no pin.
+/// A pinned background as `ui.colorWheel` takes it (any color the paint commands take, read as
+/// they read it, so `{model: "cmyk", c: 100, …}` is in percent);
+/// anything else, a color with a component too large to store included, reads as no pin.
 fn background_value(v: &Value) -> Option<Color> {
-    serde_json::from_value(v.clone()).ok().or_else(|| vectorcraft_engine::cmd::color_value(v))
+    vectorcraft_engine::cmd::color_value(v)
 }
 
 fn deserialize_background<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Color>, D::Error> {
-    Ok(background_value(&<Value as Deserialize>::deserialize(d)?))
+    let v = <Value as Deserialize>::deserialize(d)?;
+    // Tagged colors are saved components, already scaled by the command reader. Older untagged
+    // pins use the command format; malformed tagged colors must not fall back to that format.
+    Ok(if v.get("model").is_some() { serde_json::from_value(v).ok().filter(vectorcraft_engine::cmd::color_is_finite) } else { background_value(&v) })
 }
 
 /// Serde reader for the saved settings ([`crate::UiState::color_wheel`]): a value that is not an
@@ -618,14 +622,15 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
 /// without a solid color, and CSS oklch() also while the active document's RGB space is not sRGB.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let srgb = cms::active().rgb_is_srgb();
-    for item in items(&app.ui.color_wheel, srgb, target_now(app).color()) {
+    let color = target_now(app).color();
+    for item in items(&app.ui.color_wheel, srgb, color) {
         let mut state = CommandState::new().title(item.label).enabled(item.enabled).checked(item.checked);
         if let Some(hint) = item.hint {
             state = state.hint(hint);
         }
         states.set(CommandRef::new(row_id(&item.id)), state);
     }
-    let has_color = target_now(app).color().is_some();
+    let has_color = color.is_some();
     for (notation, label) in copy_notations() {
         let oklch = notation == "oklch";
         let mut state = CommandState::new().title(label.to_string()).enabled(has_color && (srgb || !oklch));
@@ -970,6 +975,9 @@ pub(super) struct RatioKey {
     /// The active proxy's paint; with nothing selected it is the default for new art, which no
     /// revision counts.
     pub(super) paint: String,
+    /// With nothing selected, how new art draws the paint (its appearance, opacity and blend mode,
+    /// and the layer or group it goes into), which no revision counts either.
+    pub(super) new_art: Option<String>,
     /// The document and its revision.
     pub(super) doc: Option<(u64, u64)>,
     pub(super) selection: Vec<NodeId>,
@@ -1193,7 +1201,7 @@ fn chain(segments: Vec<[FieldPoint; 2]>) -> Vec<Vec<FieldPoint>> {
 
 /// The contrast lines of the wheel's square or the box's field on HSB `hsb`, kept per [`LinesKey`]:
 /// where a pick there, stored as the wheel stores it in place of `tgt`'s color, meets each minimum
-/// of the chosen category against `backdrop`. While a drag is live and the field differs from the
+/// of the chosen category against `backdrop`, rated as `color.contrast` rates it ([`Backdrop::rated`]). While a drag is live and the field differs from the
 /// one the kept lines were found for, the lines are found coarsely ([`COARSE_LINE_SAMPLES`]), and
 /// in full once the drag ends.
 fn lines_for(app: &VectorcraftApp, panel: &mut WheelUi, backdrop: &Backdrop, cx: &Pick) -> Lines {
@@ -1211,7 +1219,7 @@ fn lines_for(app: &VectorcraftApp, panel: &mut WheelUi, backdrop: &Backdrop, cx:
     {
         return lines.clone();
     }
-    let ratio_at = |x: f32, y: f32| backdrop.ratio(backdrop.shown(cx.cms, &stored(cx.cms, field_pick(ch, x, y, hsb), was.as_ref(), cx.cmyk_doc)));
+    let ratio_at = |x: f32, y: f32| backdrop.rated(backdrop.shown(cx.cms, &stored(cx.cms, field_pick(ch, x, y, hsb), was.as_ref(), cx.cmyk_doc)));
     let (aa, aaa) = category.minimums();
     let minimums: Vec<f64> = std::iter::once(aa).chain(aaa).collect();
     let samples = if dragging { COARSE_LINE_SAMPLES } else { LINE_SAMPLES };
@@ -1292,12 +1300,15 @@ fn measure(app: &VectorcraftApp, panel: &mut WheelUi) -> Measured {
     let key = RatioKey {
         background: pinned.map_or_else(|| "below".to_string(), |bg| format!("{bg:?}")),
         paint: format!("{:?}", super::active_paint(app)),
+        new_art: st
+            .filter(|d| d.selection.objects.is_empty())
+            .map(|_| format!("{:?}", (app.session.new_art(), app.session.new_art_transparency(), app.session.new_art_parent()))),
         doc: st.map(|d| (d.uid, d.revision)),
         selection: st.map(|d| d.selection.objects.clone()).unwrap_or_default(),
         symbol_part: st.and_then(picked_part),
         fill_active: app.session.fill_active,
         appearance_item: app.session.appearance_item(),
-        stop: app.session.selected_stop(),
+        stop: app.session.shown_stop(),
         freeform_point: app.session.selected_freeform_point(),
         black_on_screen: app.session.prefs.black_on_screen.clone(),
         under: under(),
@@ -1339,9 +1350,12 @@ fn contrast_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cms:
     let answer = m.answer.as_ref();
     let against = answer.and_then(|r| r["against"].as_str().map(str::to_string)).or_else(|| m.backdrop.as_ref().map(Backdrop::against_hex));
     let measured = against.as_deref().and_then(Color::from_hex);
-    let chip = match measured.or(pinned) {
-        Some(c) => Some(c),
-        None => background(app, panel),
+    // A pin with no measurement shows as `color.contrast` measures it (a pinned 100 % K as black
+    // with a rich black Appearance of Black).
+    let chip = match (measured, pinned) {
+        (Some(c), _) => Some(cms.display_rgb(&c)),
+        (None, Some(c)) => Some(contrast_shown(&app.session, cms, &c)),
+        (None, None) => background(app, panel).map(|c| cms.display_rgb(&c)),
     };
     let mut tip = tl!(
         "WCAG 2.2 contrast minimums: normal text AA 4.5:1 (1.4.3) and AAA 7:1 (1.4.6), large text AA 3:1 and AAA 4.5:1, graphics and controls AA 3:1 (1.4.11)."
@@ -1351,7 +1365,7 @@ fn contrast_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cms:
         tip.push(' ');
         tip.push_str(tl!("The background is read at the center of the selection."));
     }
-    let entries = [(Label::from(tl!("Background").to_string()), chip.map_or(Srgba::new(0.0, 0.0, 0.0, 0.0), |c| srgb(cms.display_rgb(&c))))];
+    let entries = [(Label::from(tl!("Background").to_string()), chip.map_or(Srgba::new(0.0, 0.0, 0.0, 0.0), srgb))];
     ui.horizontal(|ui| {
         // The chip holds no selection: a click reports one the row ignores.
         let _ = SwatchTable::new(tl!("Contrast Background").to_string(), &entries)
@@ -1364,7 +1378,10 @@ fn contrast_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut Ui, cms:
             return None;
         };
         Text::new(wcag::ratio_text(ratio)).tooltip(tip.clone()).show(ui);
-        let (aa, aaa) = category.passes(ratio);
+        // The results `color.contrast` answers for the category, which also rate the color as the
+        // canvas paints it at 8 bits per channel.
+        let rating = answer.map_or(&Value::Null, |r| &r[category.id()]);
+        let (aa, aaa) = (rating["aa"].as_bool() == Some(true), rating["aaa"].as_bool());
         let result = |pass: bool| if pass { tl!("Pass") } else { tl!("Fail") };
         Text::new(format!("AA {}", result(aa))).tooltip(tip.clone()).show(ui);
         if let Some(aaa) = aaa {

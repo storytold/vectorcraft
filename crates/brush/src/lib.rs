@@ -9,6 +9,7 @@
 //! [`stroke_pieces`] is the single source of brush geometry: the renderer paints the pieces it
 //! returns (caching them per node) and `object.expandBrush` inserts them as real objects.
 #![forbid(unsafe_code)]
+#![doc(test(attr(forbid(unsafe_code))))]
 
 mod calli;
 mod colorize;
@@ -20,10 +21,10 @@ mod warp;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{BezPath, Rect};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{BezPath, Rect};
 
 pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
@@ -173,7 +174,7 @@ impl Calligraphic {
         if !x.is_finite() {
             value.clamp(lo, hi)
         } else if i == 0 {
-            vectorcraft_geom::normalize_deg(x)
+            craft_geom::normalize_deg(x)
         } else {
             x.clamp(lo, hi)
         }
@@ -1197,7 +1198,39 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke),
     };
     let colorization = brush.kind.colorization();
+    // Attribution follows only solid paints that colorization changes. Gradient and pattern
+    // paints keep their own inks, and omitted pieces are never reported by the exporter.
+    fn attribute(n: &mut Node, sources: &vectorcraft_doc::PaintSources, mode: Colorization) {
+        let used = |paint: &Paint| paint.color().is_some_and(|c| colorize::uses_stroke(&c, mode)).then(|| sources.clone()).flatten();
+        for item in &mut n.appearance.items {
+            if matches!(item.paint(), Paint::Solid { .. }) {
+                match item {
+                    vectorcraft_doc::AppearanceItem::Fill(f) => f.source_inks = used(&f.paint),
+                    vectorcraft_doc::AppearanceItem::Stroke(s) => s.source_inks = used(&s.paint),
+                }
+            }
+        }
+        if let NodeKind::Text(t) = &mut n.kind {
+            for run in &mut t.runs {
+                if matches!(run.style.fill, Paint::Solid { .. }) {
+                    run.style.fill_source_inks = used(&run.style.fill);
+                }
+                if matches!(run.style.stroke, Paint::Solid { .. }) {
+                    run.style.stroke_source_inks = used(&run.style.stroke);
+                }
+            }
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            attribute(Arc::make_mut(child), sources, mode);
+        }
+    }
+    let uses_color = matches!(stroke.paint, Paint::Solid { .. })
+        && (colorization != Colorization::None || matches!(brush.kind, BrushKind::Calligraphic(_) | BrushKind::Bristle(_)));
+    let sources = vectorcraft_doc::symbol_overrides::paint_sources(&stroke.paint, &stroke.source_inks);
     for n in &mut out {
+        if uses_color {
+            attribute(n, &sources, colorization);
+        }
         colorize(n, colorization, &stroke.paint);
     }
     // One piece per copy, in the order the copies run along the path.
@@ -1423,7 +1456,7 @@ pub fn expand(doc: &Document, n: &Node) -> Option<Node> {
 }
 
 /// A filled path node painted with `paint` (brush output).
-pub(crate) fn filled(path: vectorcraft_geom::PathData, paint: &Paint) -> Node {
+pub(crate) fn filled(path: craft_geom::PathData, paint: &Paint) -> Node {
     Node::path(NodeId(0), path, Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(paint.clone()))], ..Default::default() })
 }
 
@@ -1438,7 +1471,7 @@ pub fn preview_path(w: f64, h: f64) -> BezPath {
 
 /// Union of the geometric bounds of `nodes`.
 pub fn pieces_bounds(nodes: &[Node]) -> Option<Rect> {
-    nodes.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.visual_bounds()))
+    nodes.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds()))
 }
 
 #[cfg(test)]

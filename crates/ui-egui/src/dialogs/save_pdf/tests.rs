@@ -7,8 +7,8 @@ use vectorcraft_engine::Session;
 use super::super::tests_export::save_panel;
 use super::*;
 use crate::Services;
-use craft::ui::dialog::{DialogHost, DialogId};
-use craft::ui::patterns::form_dialogs::{HostedPdfExport, PdfExportWords};
+use craft::ui::dialog::{DialogHost, DialogId, HeldOk};
+use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, HostedPdfExport, ParamDialog, PdfExportWords};
 
 type Log = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
 
@@ -264,6 +264,87 @@ fn save_summary_compares_against_a_replaced_preset() {
     assert_eq!(matches, save_summary_to(&mut app, &written, "/tmp/c.txt"), "compared against the replaced preset");
 }
 
+/// A preset replaced with no frame before `ui.pdfSummary.save` is still the one the Summary compares with.
+#[test]
+fn save_summary_compares_against_a_preset_replaced_since_the_last_frame() {
+    let (mut app, written) = app();
+    app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": true})).unwrap();
+    app.run("ui.savePdfDialog", json!({"preset": "Mine"})).unwrap();
+    set_field(&app, "thumbnails", json!(false));
+    pump(&mut app);
+    let differs = save_summary_to(&mut app, &written, "/tmp/a.txt");
+    app.run("pdf.preset.save", json!({"name": "Mine", "thumbnails": false})).unwrap();
+    let matches = save_summary_to(&mut app, &written, "/tmp/b.txt");
+    assert!(line_count(&differs) > line_count(&matches), "{differs}\n{matches}");
+    cancel(&mut app);
+    app.run("ui.savePdfDialog", json!({"preset": "Mine"})).unwrap();
+    assert_eq!(matches, save_summary_to(&mut app, &written, "/tmp/c.txt"), "compared against the replaced preset");
+}
+
+/// `ui.pdfSummary.save` right after another flattener preset is chosen, with no frame between, drops the Custom…
+/// options as the dialog's own frame does, and writes what it writes after a frame.
+#[test]
+fn save_summary_drops_custom_options_when_another_preset_is_chosen() {
+    let summary_after = |frame: bool| {
+        let (mut app, written) = app();
+        transparent_overlap(&mut app);
+        open_advanced(&mut app, json!({"compatibility": "1.3"}));
+        let child = open_custom(&mut app);
+        set_at(&app, child, "balance", json!(0)).unwrap();
+        confirm_id(&mut app, child);
+        assert!(job_flattener(&app).is_some(), "Custom… options are set");
+        set_field(&app, "flattenerPreset", json!("Low Resolution"));
+        if frame {
+            pump(&mut app);
+        }
+        let text = save_summary_to(&mut app, &written, "/tmp/preset.txt");
+        assert_eq!(job_flattener(&app), None, "choosing a preset drops the Custom… options (frame: {frame})");
+        text
+    };
+    assert_eq!(summary_after(false), summary_after(true), "the same Summary with or without a frame between");
+}
+
+/// A Custom… option set through `ui.dialog.set` right after another flattener preset is chosen, with no frame
+/// between, goes over the newly chosen preset and stays after the next frame.
+#[test]
+fn a_custom_option_set_after_another_preset_goes_over_that_preset() {
+    let (mut app, _) = app();
+    transparent_overlap(&mut app);
+    open_advanced(&mut app, json!({"compatibility": "1.3"}));
+    dialog_set(&mut app, "flattener.lineArtPpi", json!(600));
+    pump(&mut app);
+    set_field(&app, "flattenerPreset", json!("Low Resolution"));
+    dialog_set(&mut app, "flattener.gradientPpi", json!(200));
+    pump(&mut app);
+    let options = job_flattener(&app).expect("the option set after the preset change stays");
+    let mut expected = FlattenOptions::preset("Low Resolution").unwrap();
+    assert_ne!(expected.line_art_ppi, 600.0, "Low Resolution's line art resolution differs from the dropped option");
+    expected.gradient_ppi = 200.0;
+    assert_eq!(options, serde_json::to_value(expected).unwrap(), "the custom option goes over Low Resolution's options");
+}
+
+/// Save PDF opened with Custom… options drops them when another flattener preset is chosen before its first frame.
+#[test]
+fn a_preset_chosen_before_the_first_frame_drops_the_options_given() {
+    let (mut app, written) = app();
+    app.run("ui.savePdfDialog", json!({"compatibility": "1.3", "flattener": {"lineArtPpi": 600}})).unwrap();
+    assert!(job_flattener(&app).is_some(), "opened with Custom… options");
+    set_field(&app, "flattenerPreset", json!("Low Resolution"));
+    save_summary_to(&mut app, &written, "/tmp/first.txt");
+    assert_eq!(job_flattener(&app), None, "choosing a preset drops the Custom… options");
+}
+
+/// The first frame drops the opening Custom… options when another flattener preset was chosen before it.
+#[test]
+fn the_first_frame_drops_the_options_given_when_another_preset_is_chosen() {
+    let (mut app, _) = app();
+    app.run("ui.savePdfDialog", json!({"compatibility": "1.3", "flattener": {"lineArtPpi": 600}})).unwrap();
+    assert!(job_flattener(&app).is_some(), "opened with Custom… options");
+    set_field(&app, "flattenerPreset", json!("Low Resolution"));
+    pump(&mut app);
+    assert_eq!(job_flattener(&app), None, "choosing a preset drops the Custom… options on the first frame");
+}
+
 /// The settings are checked again when the saved flattener preset the dialog names is deleted while
 /// the dialog stays open: they are then refused, and nothing is written.
 #[test]
@@ -436,6 +517,9 @@ fn save_pdf_and_summary_wait_for_the_drawing_that_opened_them() {
     app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.5"})).unwrap();
     app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    pump(&mut app);
+    assert!(summary(&app).contains("original drawing"));
     let error = app.run(SAVE_SUMMARY, json!({"path": "/tmp/summary.txt"})).unwrap_err();
     assert!(error.contains("original drawing"), "{error}");
     confirm(&mut app);
@@ -444,6 +528,8 @@ fn save_pdf_and_summary_wait_for_the_drawing_that_opened_them() {
     assert_eq!(fget(&app, "compatibility"), "1.5");
 
     app.run("document.activate", json!({"index": 0})).unwrap();
+    pump(&mut app);
+    assert!(!summary(&app).contains("original drawing"));
     confirm(&mut app);
     assert!(!is_open(&app));
     let w = written.borrow();
@@ -561,6 +647,96 @@ fn a_page_of_the_arts_bounds_shows_the_title_only_when_it_is_the_documents_own()
         assert!(!pdf.contains("/DisplayDocTitle true"), "useArtboards {artboards}");
     }
     assert!(texts[2].contains("/Title(Spring Sale)") && texts[2].contains("/DisplayDocTitle true"));
+}
+
+#[test]
+fn changing_compression_dpi_does_not_encode_pdf_pages_on_the_ui_thread() {
+    use std::cell::Cell;
+    use std::io::Cursor;
+    use std::sync::Arc;
+
+    use craft::pdf::syntax::object::{Name, Object};
+    use craft_geom::Affine;
+    use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
+
+    let mut edit_page_counts = Vec::new();
+    for with_image in [true, false] {
+        let (mut app, written) = app();
+        if with_image {
+            const PIXELS: u32 = 2048;
+            let rgb = RgbImage::from_fn(PIXELS, PIXELS, |x, y| Rgb([(x % 256) as u8, (y % 256) as u8, ((x * y) % 251) as u8]));
+            let mut png = Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(rgb).write_to(&mut png, ImageFormat::Png).unwrap();
+            app.session
+                .edit("Place", |doc, _| {
+                    let key = "dpi-witness";
+                    doc.images.insert(key.into(), ImageBlob::png(png.into_inner()));
+                    let image = ImageObject {
+                        key: key.into(),
+                        width: PIXELS,
+                        height: PIXELS,
+                        xf: Affine::scale(72.0 / f64::from(PIXELS)),
+                        link: None,
+                        placement: Default::default(),
+                        pixels: None,
+                    };
+                    let id = doc.alloc_id();
+                    doc.insert(doc.default_layer(), 0, Node::new(id, NodeKind::Image(Box::new(image))))?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        app.run(
+            "ui.savePdfDialog",
+            json!({
+                "path": "/tmp/dpi-witness.pdf",
+                "range": "1",
+                "compression": {"color": {"downsample": "bicubic", "ppi": 300, "abovePpi": 450, "compression": "zip"}}
+            }),
+        )
+        .unwrap();
+        set_field(&app, "section", json!("compression"));
+        pump(&mut app);
+
+        // The PDF writer reports page starts through a thread-local sink. A worker's reports cannot reach this one.
+        let counts = [300, 150, 150].map(|ppi| {
+            set_field(&app, "compression.color.ppi", json!(ppi));
+            assert_eq!(fget(&app, "compression.color.ppi").as_f64(), Some(f64::from(ppi)));
+            let pages = Rc::new(Cell::new(0));
+            let seen = pages.clone();
+            let progress: ProgressSink = Rc::new(move |_, _, step| {
+                if step.starts_with("Writing page ") {
+                    seen.set(seen.get() + 1);
+                }
+            });
+            scope(&CancelToken::new(), Some(progress), || pump(&mut app));
+            pages.get()
+        });
+        assert!(written.borrow().is_empty(), "DPI edits never write the final file");
+        edit_page_counts.push(counts);
+
+        confirm(&mut app);
+        let files = written.borrow();
+        assert_eq!(files.len(), 1, "Export writes exactly one file");
+        assert_eq!(files[0].0, "/tmp/dpi-witness.pdf");
+        let pdf = craft::pdf::syntax::Pdf::new(Arc::new(files[0].1.clone())).unwrap();
+        let sizes: Vec<_> = pdf
+            .objects()
+            .into_iter()
+            .filter_map(|object| match object {
+                Object::Stream(stream) if stream.dict().get::<Name<'_>>(b"Subtype").is_some_and(|name| name.as_ref() == b"Image") => {
+                    Some((stream.dict().get::<u32>(b"Width").unwrap(), stream.dict().get::<u32>(b"Height").unwrap()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sizes, if with_image { vec![(150, 150)] } else { vec![] }, "Export uses the final DPI");
+    }
+
+    assert_eq!(edit_page_counts, [[0; 3]; 2], "same, changed, and repeated DPI should not encode on the UI thread, with or without an image");
 }
 
 #[test]
@@ -718,6 +894,115 @@ fn a_settings_object_keeps_the_options_it_leaves_out() {
         assert!(r["error"].as_str().is_some_and(|e| e.contains("`bleed` must be an object of options")), "{bad}: {r}");
         assert_eq!(fields(&app), before, "{bad}");
     }
+}
+
+/// The Save PDF key, fields and values in docs/control-protocol.md that the test's requests use.
+const CONTROL_PDF: [&str; 4] =
+    ["Save PDF dialog (`pdf-export`", "`artboards` (`all` or `range`) and `range`", "`section` (`general`, `compression`, `marks`", "`bleedLinked`"];
+
+#[test]
+fn the_documented_artboards_section_and_bleed_link_fields_set_save_pdf() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../../docs/control-protocol.md"), &CONTROL_PDF);
+    let (mut app, _) = app();
+    app.run("pdf.preset.save", json!({"name": "Uneven", "bleed": {"useDocument": false, "top": 3, "bottom": 5, "left": 7, "right": 9}})).unwrap();
+    app.run("ui.savePdfDialog", json!({"preset": "Uneven"})).unwrap();
+    let before = bleed_sides(&app);
+    assert_eq!(before, [3.0, 5.0, 7.0, 9.0].map(Value::from));
+    assert_eq!(fget(&app, "bleed.useDocument"), false);
+    assert_eq!(fget(&app, "bleedLinked"), false);
+    for (field, value) in [("artboards", json!("range")), ("range", json!("1,3")), ("section", json!("marks")), ("bleedLinked", json!(true))] {
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+        assert_eq!(r["ok"], true, "ui.dialog.set {field} {value} is refused: {r}");
+    }
+    assert_eq!(
+        bleed_sides(&app),
+        [before[0].clone(), before[0].clone(), before[0].clone(), before[0].clone()],
+        "linking gives every side the top value"
+    );
+    let ctx = app.ui_ctx.clone().unwrap();
+    let listed = crate::control::inspect(&app, &ctx)["dialogs"].as_array().and_then(|d| d.last().cloned()).expect("Save PDF is listed");
+    assert_eq!(listed["key"], PDF_KEY, "{listed}");
+    let f = &listed["fields"];
+    assert_eq!(
+        (f["artboards"].clone(), f["range"].clone(), f["section"].clone(), f["bleedLinked"].clone()),
+        (json!("range"), json!("1,3"), json!("marks"), json!(true))
+    );
+}
+
+/// Save PDF lists no `__` field for the artboards, the section, the bleed link, the art bounds or a preset name:
+/// `ui.dialog.set` of each is refused and changes nothing, and the documented fields stand in for them.
+#[test]
+fn save_pdf_takes_none_of_the_undocumented_dialog_fields() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../../docs/control-protocol.md"), &CONTROL_PDF);
+    let (mut app, _) = app();
+    app.run("ui.savePdfDialog", json!({})).unwrap();
+    let before = fields(&app);
+    for (field, value) in [
+        ("__savePresetAs", json!("Proofs")),
+        ("__allArtboards", json!(false)),
+        ("__section", json!("Marks and Bleeds")),
+        ("__bleedLinked", json!(true)),
+        ("__artBounds", json!(true)),
+    ] {
+        assert!(before.get(field).is_none(), "Save PDF lists {field}: {before}");
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": field, "value": value}));
+        assert_eq!(r["ok"], false, "Save PDF takes {field}: {r}");
+        assert_eq!(r["error"], format!("unknown field `{field}`"), "{r}");
+    }
+    assert_eq!(fields(&app), before, "the refused fields change nothing");
+    assert!(app.session.prefs.pdf_presets.is_empty(), "no preset was saved");
+}
+
+/// A dialog over Save PDF whose held OK the app accepted closes at the next pass. Until then `"top"` names Save PDF,
+/// so a Custom… flattener option and a settings object set on `"top"` reach it, but Save PDF is not confirmed or
+/// canceled.
+#[test]
+fn top_names_save_pdf_while_an_accepted_dialog_over_it_closes() {
+    let (mut app, _) = app();
+    app.run("pdf.preset.save", json!({"name": "Marked", "marks": {"trim": true, "offset": 9}})).unwrap();
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "preset": "Marked"})).unwrap();
+    pump(&mut app);
+    let pdf = pdf_id(&app);
+    let ctx = app.ui_ctx.clone().expect("a UI context");
+    let over = HostedParamDialog::new(&ctx, "over", DialogFields::new(), |_| ParamDialog::new("over", "Over", vec![]));
+    let options = crate::dialogs::host::HeldOptions { parent: Some(pdf), cancel: None };
+    let over = crate::dialogs::host::open_held_with(&mut app, over, |_, _| Ok(()), options).unwrap();
+    assert!(!host(&app, |h, c| h.confirm_by_id(c, over)), "OK waits for the app's answer");
+    for _ in 0..2 {
+        crate::dialogs::host::pump(&mut app, &ctx);
+    }
+    assert_eq!(host(&app, |h, _| h.held_state(over)), Some(HeldOk::Accepted), "the app accepted the OK");
+
+    dialog_set(&mut app, "flattener.lineArtPpi", json!(600));
+    assert_eq!(job_flattener(&app).and_then(|f| f["lineArtPpi"].as_f64()), Some(600.0), "the Custom… option went to Save PDF");
+    // The id `ui.inspect` lists, a decimal string, names Save PDF too.
+    let r = dialog_request(&mut app, json!({"dialog": pdf.value().to_string(), "field": "flattener.gradientPpi", "value": 200}));
+    assert_eq!(r["result"]["id"], json!(pdf.value().to_string()), "the reply is the dialog set: {r}");
+    assert_eq!(job_flattener(&app).and_then(|f| f["gradientPpi"].as_f64()), Some(200.0), "the listed id names Save PDF");
+    // `field` beside `fields` is refused before any option changes.
+    let mixed = json!({"dialog": pdf.value().to_string(), "field": "flattener.gradientPpi", "value": 300, "fields": []});
+    assert_eq!(dialog_request(&mut app, mixed)["ok"], false);
+    assert_eq!(job_flattener(&app).and_then(|f| f["gradientPpi"].as_f64()), Some(200.0), "a refused request changes nothing");
+    // An unknown key is refused before any option changes.
+    let extra = json!({"dialog": pdf.value().to_string(), "field": "flattener.gradientPpi", "value": 300, "choice": "x"});
+    assert_eq!(dialog_request(&mut app, extra)["ok"], false);
+    assert_eq!(job_flattener(&app).and_then(|f| f["gradientPpi"].as_f64()), Some(200.0), "an unknown key changes nothing");
+    // A `null` `fields` is omitted.
+    let omitted = json!({"dialog": "top", "field": "flattener.gradientPpi", "value": 250, "fields": null});
+    assert_eq!(dialog_request(&mut app, omitted)["ok"], true);
+    assert_eq!(job_flattener(&app).and_then(|f| f["gradientPpi"].as_f64()), Some(250.0), "a null `fields` is omitted");
+    dialog_set(&mut app, "marks", json!({"weight": 0.5}));
+    assert_eq!((fget(&app, "marks.trim"), fget(&app, "marks.offset"), fget(&app, "marks.weight")), (json!(true), json!(9.0), json!(0.5)));
+    // Save PDF cannot be answered while the dialog over it closes: a set that would confirm it changes nothing, and a
+    // cancel leaves the accepted answer in place.
+    let confirm = json!({"dialog": "top", "field": "marks", "value": {"weight": 2.0}, "action": "confirm"});
+    assert_eq!(dialog_request(&mut app, confirm)["ok"], false);
+    assert_eq!(fget(&app, "marks.weight"), json!(0.5), "a refused answer sets no field");
+    let (req, _) = craft::automation::ControlRequest::new("ui.dialog.cancel", json!({"dialog": pdf.value()}));
+    let craft::automation::Reply::Done(r) = crate::control::handle(&mut app, &ctx, &req) else { panic!("ui.dialog.cancel answered later") };
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(host(&app, |h, _| h.held_state(over)), Some(HeldOk::Accepted), "the dialog over it keeps the accepted answer");
+    assert!(is_open(&app), "Save PDF stays open");
 }
 
 /// The preset editor's settings objects keep the options they leave out too.
@@ -928,24 +1213,33 @@ fn save_pdf_flattens_transparent_document_without_modal_prompt() {
 
 #[test]
 fn summary_warnings_include_flattener_resolutions_when_flattening_transparency() {
-    let (mut app, _) = app();
+    let (mut app, written) = app();
     app.run("transparency.set", json!({"opacity": 50})).unwrap();
 
     app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+    set_field(&app, "section", json!("summary"));
     pump(&mut app);
     let text = summary(&app);
     assert!(text.contains("1200") && text.contains("300"), "{text}");
 
     // With a custom flattener override, the resolution in the warning reflects the options
+    set_field(&app, "section", json!("advanced"));
     dialog_set(&mut app, "flattener.lineArtPpi", json!(600));
     dialog_set(&mut app, "flattener.gradientPpi", json!(200));
     pump(&mut app);
-    let text = summary(&app);
-    assert!(text.contains("600") && text.contains("200"), "{text}");
+    assert!(!summary(&app).contains("1200"), "the hidden Summary must drop its old document report");
+
+    let saved = save_summary_to(&mut app, &written, "/tmp/flattener-summary.txt");
+    assert!(saved.contains("600") && saved.contains("200") && !saved.contains("1200"), "{saved}");
+    pump(&mut app);
+    set_field(&app, "section", json!("summary"));
+    pump(&mut app);
+    assert_eq!(summary(&app), saved);
 
     // An opaque document is not flattened, so there is nothing to warn about.
     let (mut plain, _) = app_without_transparency();
     plain.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf", "compatibility": "1.3"})).unwrap();
+    set_field(&plain, "section", json!("summary"));
     pump(&mut plain);
     assert!(!summary(&plain).contains("1200"));
 }
@@ -1174,4 +1468,18 @@ fn the_range_bleed_and_subset_fields_are_named() {
             assert!(names.iter().any(|n| n == name), "{section}: {name} in {names:?}");
         }
     }
+}
+
+/// `ui.pdfPresetDialog` opens the preset editor whose `key` its params text names, as `ui.inspect` lists it.
+#[test]
+fn preset_editor_params_text_names_the_dialog_key_ui_inspect_lists() {
+    const COMMAND: &str = "ui.pdfPresetDialog";
+    let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
+    let (mut app, _) = app();
+    app.run(COMMAND, json!({})).unwrap();
+    let ctx = app.ui_ctx.clone().unwrap();
+    let ui = crate::control::inspect(&app, &ctx);
+    let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+    assert_eq!(key, PDF_KEY);
+    assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
 }

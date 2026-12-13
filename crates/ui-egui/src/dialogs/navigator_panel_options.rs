@@ -208,4 +208,18 @@ mod tests {
         let old: crate::UiState = serde_json::from_value(json!({})).unwrap();
         assert_eq!(old.navigator_panel, crate::panels::navigator::PanelOptions::default(), "UI state saved without them");
     }
+
+    /// `ui.navigatorPanelOptions` without options opens the dialog whose `key` its params text names, as `ui.inspect`
+    /// lists it.
+    #[test]
+    fn panel_options_params_text_names_the_dialog_key_ui_inspect_lists() {
+        let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == KEY).expect("registered").3;
+        let mut app = app();
+        app.run(KEY, json!({})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let ui = crate::control::inspect(&app, &ctx);
+        let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+        assert_eq!(key, KEY);
+        assert!(doc.contains(&format!("dialog `{key}`")), "{KEY} opens `{key}`, which its params text does not name");
+    }
 }

@@ -35,6 +35,22 @@ pub(crate) fn preset_of(params: &mut Map<String, Value>) {
     params.insert("resolutionPreset".into(), Value::String(id));
 }
 
+/// Shows `values` (after [`preset_of`]) with Other as the preset, unless they use the document's
+/// resolution, and says whether it did: the Appearance panel's inline editor keeps Other picked
+/// this way, since the effect stores no preset.
+pub(crate) fn keep_other(values: &mut Map<String, Value>) -> bool {
+    let own = values.get("useDocumentResolution").and_then(Value::as_bool) != Some(true);
+    if own {
+        values.insert("resolutionPreset".into(), Value::String("other".into()));
+    }
+    own
+}
+
+/// Whether `fields` have Other as the resolution preset.
+pub(crate) fn is_other(fields: &craft::ui::patterns::form_dialogs::DialogFields) -> bool {
+    fields.text("resolutionPreset") == Some("other")
+}
+
 /// Turns `resolutionPreset` back into `resolution` and `useDocumentResolution`, and removes it.
 /// `useDocumentResolution` is written only for the Rasterize effect, whose values carry it.
 // PLAN: effects-w4's `effect::command` calls this when the Rasterize effect's params are built.
@@ -216,5 +232,19 @@ mod tests {
         assert!(p.get("resolutionPreset").is_none());
         assert!(matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }), "the rectangle stays a path");
         assert_eq!(st.history.undo.len(), steps + 1);
+    }
+
+    /// `ui.rasterEffectsSettingsDialog` opens the dialog whose `key` its params text names, as `ui.inspect` lists it.
+    #[test]
+    fn settings_dialog_params_text_names_the_dialog_key_ui_inspect_lists() {
+        const COMMAND: &str = "ui.rasterEffectsSettingsDialog";
+        let doc = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == COMMAND).expect("registered").3;
+        let mut app = app();
+        app.run(COMMAND, json!({})).unwrap();
+        let ctx = app.ui_ctx.clone().unwrap();
+        let ui = crate::control::inspect(&app, &ctx);
+        let key = ui["dialogs"].as_array().and_then(|d| d.last()).and_then(|d| d["key"].as_str()).expect("a dialog with a key");
+        assert_eq!(key, super::CMD);
+        assert!(doc.contains(&format!("dialog `{key}`")), "{COMMAND} opens `{key}`, which its params text does not name");
     }
 }

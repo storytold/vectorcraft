@@ -1,4 +1,4 @@
-use super::exporter::{UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, q, writable, xf};
+use super::exporter::{UNCONVERTED, UNDECODED, UNWRITABLE_IMAGE, over_budget, q, scaled_down, too_large, writable, xf};
 use super::{Arc, BlendMode, Color, Exporter, Image, Node, NodeKind, Paint, Rect, Size, Surface, cmyk, krilla};
 use krilla::color::device_n::{Colorant, DeviceNSpace, Process};
 use krilla::image::{BitsPerComponent, CustomImage, ImageColorspace};
@@ -11,11 +11,13 @@ fn tinted_color_len(samples: usize, pixels: usize) -> Option<usize> {
     (u64::try_from(bytes).ok()? <= vectorcraft_doc::MAX_RASTER_ALLOC).then_some(bytes)
 }
 
-/// A colorized image's pixels: one color in every pixel, shown as much as its soft mask says.
+/// A colorized image's pixels: one color in every pixel, shown as much as its soft mask says, or,
+/// opaque, each pixel the color at its own tint, with the pixels' own alpha as the soft mask when
+/// they have one.
 #[derive(Clone, Hash)]
 struct Tinted {
     color: Arc<Vec<u8>>,
-    alpha: Arc<Vec<u8>>,
+    alpha: Option<Arc<Vec<u8>>>,
     width: u32,
     height: u32,
     space: ImageColorspace,
@@ -28,7 +30,7 @@ impl CustomImage for Tinted {
     }
 
     fn alpha_channel(&self) -> Option<&[u8]> {
-        Some(&self.alpha)
+        self.alpha.as_deref().map(Vec::as_slice)
     }
 
     fn bits_per_component(&self) -> BitsPerComponent {
@@ -67,14 +69,27 @@ impl Exporter<'_> {
     /// pixel is covered or not ([`crate::images::bilevel_coverage`]). With `overprint`
     /// a gray or CMYK color is written as a DeviceN space of the process inks it holds, so the plates it
     /// leaves at zero keep the inks below: the nonzero overprint mode does not apply to an image's
-    /// samples (ISO 32000-1 §8.6.7).
-    pub(super) fn colorized_image(&mut self, im: &vectorcraft_doc::ImageObject, paint: &Paint, interpolate: bool, overprint: bool) -> Option<Image> {
+    /// samples (ISO 32000-1 §8.6.7). With `opaque` ([`vectorcraft_doc::NodeExtras::colorize_opaque`])
+    /// each pixel is the color at the tint its darkness gives, so a white pixel puts no ink down and
+    /// knocks out the inks below, as an image in one ink does; its soft mask is the alpha of its own
+    /// pixels, and it has none when they are opaque.
+    pub(super) fn colorized_image(
+        &mut self,
+        im: &vectorcraft_doc::ImageObject,
+        paint: &Paint,
+        interpolate: bool,
+        overprint: bool,
+        opaque: bool,
+    ) -> Option<Image> {
         let Paint::Solid { color, swatch, tint } = paint else { return None };
         let size = self.image_size(im);
         let interpolate = interpolate && self.interpolate;
         let mut cache = format!("{}\u{0}{paint:?}", im.key);
         if overprint {
             cache.push_str("\u{0}overprint");
+        }
+        if opaque {
+            cache.push_str("\u{0}opaque");
         }
         if self.downsampled() {
             cache.push_str(&format!("\u{0}{:.3}x{:.3}", size.0, size.1));
@@ -86,21 +101,29 @@ impl Exporter<'_> {
             return i.clone();
         }
         let doc = self.doc;
-        let Some((width, height, alpha)) = doc
-            .image_blob(im)
-            .filter(|_| !self.left_out.contains(&im.key))
-            .and_then(|b| b.coverage())
-            .and_then(|(w, h, cover)| crate::images::coverage_sized(w, h, cover, size, self.compression))
-        else {
+        let compression = self.compression;
+        let sized = |w, h, values| crate::images::coverage_sized(w, h, values, size, compression);
+        let blob = doc.image_blob(im).filter(|_| !self.left_out.contains(&im.key));
+        // How much of the color each pixel shows, and the image's own alpha: an opaque image's
+        // darkness and alpha ([`vectorcraft_doc::ImageBlob::darkness_and_alpha`]), which is `None`
+        // when every pixel is opaque; another image's coverage, which is also its soft mask.
+        let read = if opaque {
+            blob.and_then(vectorcraft_doc::ImageBlob::darkness_and_alpha)
+                .and_then(|(w, h, dark, alpha)| crate::images::darkness_sized(w, h, dark, alpha, size, compression))
+        } else {
+            blob.and_then(vectorcraft_doc::ImageBlob::coverage).and_then(|(w, h, cover)| sized(w, h, cover)).map(|(w, h, c)| (w, h, c, None))
+        };
+        let Some((width, height, cover, own_alpha)) = read else {
             self.images.insert(cache, None);
             return None;
         };
         // A mask that only covers or doesn't, a 1-bit image mask as both importers open one, is
         // never smoothed: a RIP that smooths it greys its edges, so where the same mask is drawn
         // over itself in another ink the ink below shows at the edges. krilla has no 1-bit soft
-        // mask or /ImageMask, so it stays an 8-bit mask that isn't smoothed.
-        let interpolate = interpolate && !crate::images::bilevel_coverage(&alpha);
-        let n = alpha.len();
+        // mask or /ImageMask, so it stays an 8-bit mask that isn't smoothed. An opaque image's
+        // samples are its tints, not a mask.
+        let interpolate = interpolate && (opaque || !crate::images::bilevel_coverage(&cover));
+        let n = cover.len();
         let registration = swatch.as_deref() == Some(vectorcraft_color::swatch::REGISTRATION);
         let inks: Vec<(String, [f32; 4])> = if registration {
             let spots: Vec<String> = doc.swatches_iter().filter(|w| w.spot).map(|w| w.name.clone()).collect();
@@ -108,6 +131,7 @@ impl Exporter<'_> {
         } else {
             swatch.as_deref().and_then(|name| self.spot_ink(name)).into_iter().collect()
         };
+        let direct_tints = registration || !inks.is_empty();
         let spot_colorants =
             inks.into_iter().map(|(name, full)| Colorant::Spot { name, alternate: cmyk::Color::new_f32(full[0], full[1], full[2], full[3]) });
         let device_n = if registration {
@@ -139,8 +163,45 @@ impl Exporter<'_> {
             self.images.insert(cache, None);
             return None;
         }
-        let color = Arc::new(samples.repeat(n));
-        let img = Image::from_custom(Tinted { color, alpha: Arc::new(alpha), width, height, space, device_n }, interpolate).ok();
+        let (color, alpha) = if opaque {
+            // Paper is white in gray and RGB and no ink in the ink spaces; each pixel goes from paper
+            // to the color as its darkness does. The image's own alpha, if any, is its soft mask.
+            let paper = if matches!(space, ImageColorspace::Luma | ImageColorspace::Rgb) { 255.0 } else { 0.0 };
+            let mut tints: [Option<Vec<u8>>; 256] = std::array::from_fn(|_| None);
+            let mut tinted = Vec::with_capacity(samples.len() * n);
+            for &dark in &cover {
+                let d = f32::from(dark) / 255.0;
+                let pixel = tints[usize::from(dark)].get_or_insert_with(|| {
+                    if direct_tints {
+                        samples.iter().map(|&s| (paper + (f32::from(s) - paper) * d).round() as u8).collect()
+                    } else {
+                        match self.page_color(&color.tinted(d)) {
+                            Color::Gray { k } if matches!(space, ImageColorspace::DeviceN) => vec![q(k)],
+                            Color::Gray { k } => vec![q(1.0 - k)],
+                            Color::Cmyk { c, m, y, k } if matches!(space, ImageColorspace::DeviceN) => device_n
+                                .as_ref()
+                                .into_iter()
+                                .flat_map(|d| d.colorants())
+                                .filter_map(|ink| match ink {
+                                    Colorant::Process(Process::Cyan) => Some(q(c)),
+                                    Colorant::Process(Process::Magenta) => Some(q(m)),
+                                    Colorant::Process(Process::Yellow) => Some(q(y)),
+                                    Colorant::Process(Process::Black) => Some(q(k)),
+                                    _ => None,
+                                })
+                                .collect(),
+                            Color::Cmyk { c, m, y, k } => [c, m, y, k].map(q).to_vec(),
+                            other => other.to_rgb().map(q).to_vec(),
+                        }
+                    }
+                });
+                tinted.extend_from_slice(pixel);
+            }
+            (tinted, own_alpha.map(Arc::new))
+        } else {
+            (samples.repeat(n), Some(Arc::new(cover)))
+        };
+        let img = Image::from_custom(Tinted { color: Arc::new(color), alpha, width, height, space, device_n }, interpolate).ok();
         self.images.insert(cache, img.clone());
         img
     }
@@ -150,7 +211,12 @@ impl Exporter<'_> {
     /// own setting), viewers may smooth it. `None`, with [`UNDECODED`] among the warnings, for an
     /// image that is missing, can't be decoded or is in [`Self::left_out`]; `None`, with
     /// [`UNCONVERTED`], for one whose colors the Output settings convert but that can only be
-    /// written in its own ([`crate::images::Recoded::unconverted`]).
+    /// written in its own ([`crate::images::Recoded::unconverted`]). An image of more pixels than
+    /// are written ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
+    /// [`scaled_down`] among the warnings, and is `None`, with [`too_large`], when it can't be. An
+    /// image the memory budget refuses is `None`, with [`over_budget`], whether it was being
+    /// recoded or decoded to be written as it is ([`embed_or_refusal`]); neither a too large nor a
+    /// refused image is written as it is instead.
     fn load_image(&mut self, im: &vectorcraft_doc::ImageObject, size: (f64, f64), interpolate: bool) -> Option<Image> {
         let key = im.key.as_str();
         let c = self.compression;
@@ -169,6 +235,8 @@ impl Exporter<'_> {
         let grey = out.converts_grey_images();
         let to_srgb = out.image_srgb_intent().map(|intent| crate::images::ToSrgb { intent, sixteen_bit: self.sixteen_bit, then, grey });
         let mut unconverted = false;
+        let mut budget_refused = None;
+        let mut oversize = None;
         let img = doc.image_blob(im).filter(|_| !self.left_out.contains(key)).and_then(|blob| {
             let cmyk_image = blob.is_cmyk();
             // RGB images of a CMYK document go to CMYK only with a CMYK destination; grey ones stay
@@ -180,18 +248,38 @@ impl Exporter<'_> {
                 let icc = out.cmyk_image_icc(blob);
                 crate::images::recode_cmyk(blob, size, c, interpolate, out.cmyk_pixels(), None, out.cmyk_tag(icc.as_deref()))
             } else {
-                crate::images::recode(&blob.bytes, size, c, interpolate, out.pixels(), profiles, to_srgb)
+                crate::images::recode(
+                    &blob.bytes,
+                    size,
+                    c,
+                    interpolate,
+                    out.pixels(),
+                    crate::images::ImageOutput { profiles, to_srgb, sixteen_bit: self.sixteen_bit },
+                )
             };
-            if r.unconverted {
+            budget_refused = r.budget_refused;
+            oversize = r.oversize;
+            let keep_original = budget_refused.is_none() && oversize.is_none();
+            let left_unconverted = r.unconverted && budget_refused.is_none();
+            // The image as it is, when the budget allows the decoding that takes; a refusal is
+            // reported as one, like the recoder's.
+            let mut original = || match embed_or_refusal(blob, interpolate, self.sixteen_bit, profiles) {
+                Ok(img) => Some(img),
+                Err(refused) => {
+                    budget_refused = refused;
+                    None
+                }
+            };
+            if left_unconverted {
                 // The source image would be written in its own colors: it is left out, with a
                 // warning that names the conversion when it could have been written.
-                unconverted = embed(blob, interpolate, self.sixteen_bit, profiles).is_some();
+                unconverted = keep_original && original().is_some();
                 return None;
             }
             // An RGB image of a CMYK document is counted once it is written: converted when the
             // recoded image goes to CMYK, kept when it is written in RGB, as it is or recoded.
             let converted = to_cmyk && r.image.is_some();
-            let img = r.image.or_else(|| embed(blob, interpolate, self.sixteen_bit, profiles));
+            let img = r.image.or_else(|| keep_original.then(original).flatten());
             if rgb_in_cmyk && img.is_some() {
                 let set = if converted { &mut self.rgb_in_cmyk.converted } else { &mut self.rgb_in_cmyk.kept };
                 set.insert(key.to_string());
@@ -202,8 +290,12 @@ impl Exporter<'_> {
             }
             img
         });
-        if unconverted {
+        if let Some(source) = budget_refused {
+            self.warn(over_budget(source));
+        } else if unconverted {
             self.warn(UNCONVERTED);
+        } else if let Some(source) = oversize {
+            self.warn(img.as_ref().map_or_else(|| too_large(source), |i| scaled_down(source, i.size())));
         } else if img.is_none() {
             self.warn(UNDECODED);
         }
@@ -391,56 +483,53 @@ fn placed_size(im: &vectorcraft_doc::ImageObject) -> (f64, f64) {
 
 /// Does PNG `bytes` have 16 bits a sample: the bit depth of its IHDR chunk, which follows the
 /// signature?
+#[cfg(test)]
 pub(super) fn png_16_bit(bytes: &[u8]) -> bool {
     bytes.get(12..16) == Some(b"IHDR".as_slice()) && bytes.get(24) == Some(&16)
 }
 
-/// PNG `bytes` at 8 bits a sample: decoded, and encoded again as gray or RGB, with alpha when the
-/// source has it, and with the source's ICC profile. `None` when it can't be decoded.
-pub(super) fn png_8_bit(bytes: &[u8]) -> Option<Vec<u8>> {
-    use image::{ColorType, DynamicImage, ImageDecoder, ImageEncoder};
-    let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes)).ok()?;
-    let icc = decoder.icc_profile().ok().flatten();
-    let img = DynamicImage::from_decoder(decoder).ok()?;
-    let img = match img.color() {
-        ColorType::L8 | ColorType::L16 => DynamicImage::ImageLuma8(img.into_luma8()),
-        ColorType::La8 | ColorType::La16 => DynamicImage::ImageLumaA8(img.into_luma_alpha8()),
-        ColorType::Rgb8 | ColorType::Rgb16 => DynamicImage::ImageRgb8(img.into_rgb8()),
-        _ => DynamicImage::ImageRgba8(img.into_rgba8()),
-    };
-    let mut png = vec![];
-    let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
-    if let Some(icc) = icc {
-        encoder.set_icc_profile(icc).ok()?;
-    }
-    img.write_with_encoder(encoder).ok()?;
-    Some(png)
+/// [`embed_or_refusal`] without the reason it gives no image.
+pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixteen_bit: bool, profiles: SourceProfiles) -> Option<Image> {
+    embed_or_refusal(blob, interpolate, sixteen_bit, profiles).ok()
 }
 
-/// Image `blob` as it is: PNG, JPEG, GIF and WebP through the PDF writer (JPEG data unchanged),
-/// other formats (a TIFF) decoded with their 16-bit samples and, when `profiles` keeps it (not in
-/// PDF/X-1a), the ICC profile they carry ([`crate::images::decoded_image`]). When `profiles`
-/// doesn't keep it, an image that carries a gray or RGB profile is written without it, and so is
-/// one whose gray or RGB profile is malformed ([`crate::images::valid_icc`]): a JPEG with its data
-/// unchanged, an image of another format decoded. With [`SourceProfiles::Remove`], an image that
+/// Image `blob` as it is: a JPEG through the PDF writer with its data unchanged; PNG, GIF, WebP and
+/// other formats (a TIFF) decoded and packed within the shared image budget, with their 16-bit
+/// samples when `sixteen_bit` allows them (PDF 1.5 and later, else at 8 bits) and, when `profiles`
+/// keeps it (not in PDF/X-1a), the ICC profile they carry
+/// ([`crate::images::decoded_image_or_refusal`]). When `profiles` doesn't keep it, an image that
+/// carries a gray or RGB profile is written without it, and so is one whose gray or RGB profile is
+/// malformed ([`crate::images::valid_icc`]). With [`SourceProfiles::Remove`], an image that
 /// carries any profile is written without it, a JPEG without its `ICC_PROFILE` segments (decoded
-/// when those can't be taken out). Without `sixteen_bit` (a file before PDF 1.5), a PNG or another
-/// image of 16 bits a sample is written at 8 bits ([`png_8_bit`]).
-pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixteen_bit: bool, profiles: SourceProfiles) -> Option<Image> {
+/// when those can't be taken out). `Err` with the size its header declares when the budget refuses
+/// the decoding, and `Err` with `None` when the image can't be written.
+/// Retained DeviceGray and DeviceRGB JPEGs use this profile policy with or without an opacity mask;
+/// import preserves their embedded profiles so export can honor Keep, Remove, and Untag alike.
+pub(super) fn embed_or_refusal(
+    blob: &vectorcraft_doc::ImageBlob,
+    interpolate: bool,
+    sixteen_bit: bool,
+    profiles: SourceProfiles,
+) -> Result<Image, Option<(u32, u32)>> {
     // The header's size first: the writer's decoders allocate what it declares, and the encoded
-    // bytes of an image that is far larger than any the app reads may be a few kilobytes.
-    let size = image::ImageReader::new(std::io::Cursor::new(blob.bytes.as_slice())).with_guessed_format().ok()?.into_dimensions();
-    if size.is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > crate::images::MAX_EMBED_PIXELS) {
-        return None;
+    // bytes of an image that is far larger than any the app reads may be a few kilobytes. A PNG's,
+    // JPEG's or GIF's size is read from its bytes, without a decoder that would copy its metadata.
+    let size = crate::images::header_size(&blob.bytes);
+    if size.is_some_and(|(w, h)| u64::from(w) * u64::from(h) > crate::images::max_embed_pixels()) {
+        return Err(None);
+    }
+    // Only a JPEG's data is written without decoding it. The PDF writer decodes the pixels of the
+    // other formats, so they are decoded within the budget instead, before a profile is read.
+    if !matches!(blob.mime.as_str(), "image/jpeg" | "image/jpg") {
+        return crate::images::decoded_image_or_refusal(&blob.bytes, interpolate, sixteen_bit, profiles);
     }
     let bytes = blob.bytes.as_ref().clone();
     // The PDF writer keeps a gray or RGB image's ICC profile: unless `profiles` keeps it, or when
-    // the profile is malformed, such a JPEG is written without its profile, and an image of another
-    // format is decoded and written without it. The color space is read from the header's bytes
-    // 16..20 even in a profile cut short, as the PDF writer reads it. With `Remove`, a JPEG's
-    // `ICC_PROFILE` segments are taken out also when they don't make up a profile the decoder reads.
+    // the profile is malformed, such a JPEG is written without its profile. The color space is read
+    // from the header's bytes 16..20 even in a profile cut short, as the PDF writer reads it. With
+    // `Remove`, a JPEG's `ICC_PROFILE` segments are taken out also when they don't make up a
+    // profile the decoder reads.
     let remove = profiles == SourceProfiles::Remove;
-    let jpeg = matches!(blob.mime.as_str(), "image/jpeg" | "image/jpg");
     let unkept = crate::images::source_icc(&bytes).is_some_and(|icc| match icc.get(16..20) {
         _ if remove => true,
         Some(space @ (b"GRAY" | b"RGB ")) => {
@@ -448,28 +537,20 @@ pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixtee
         }
         _ => false,
     });
-    let strip = (remove && jpeg) || unkept;
-    let direct = match blob.mime.as_str() {
-        "image/jpeg" | "image/jpg" if strip => {
-            crate::images::jpeg_data(&bytes, remove).and_then(|data| Image::from_jpeg_with_icc(data.into(), None, interpolate).ok())
-        }
-        _ if strip => None,
-        "image/png" if !sixteen_bit && png_16_bit(&bytes) => png_8_bit(&bytes).and_then(|png| Image::from_png(png.into(), interpolate).ok()),
-        "image/png" => Image::from_png(bytes.clone().into(), interpolate).ok(),
-        "image/jpeg" | "image/jpg" => Image::from_jpeg(bytes.clone().into(), interpolate).ok(),
-        "image/gif" => Image::from_gif(bytes.clone().into(), interpolate).ok(),
-        "image/webp" => Image::from_webp(bytes.clone().into(), interpolate).ok(),
-        _ => None,
+    let direct = if remove || unkept {
+        crate::images::jpeg_data(&bytes, remove).and_then(|data| Image::from_jpeg_with_icc(data.into(), None, interpolate).ok())
+    } else {
+        Image::from_jpeg(bytes.clone().into(), interpolate).ok()
     };
-    direct.or_else(|| crate::images::decoded_image(&bytes, interpolate, sixteen_bit, profiles))
+    direct.map_or_else(|| crate::images::decoded_image_or_refusal(&bytes, interpolate, sixteen_bit, profiles), Ok)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Exporter, tinted_color_len};
+    use craft_geom::Affine;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Document, ImageBlob, ImageObject};
-    use vectorcraft_geom::Affine;
 
     #[test]
     fn an_image_whose_header_declares_far_more_pixels_than_the_app_reads_is_left_out() {
@@ -481,6 +562,77 @@ mod tests {
             !png[12..29].iter().fold(!0u32, |c, b| (0..8).fold(c ^ u32::from(*b), |c, _| if c & 1 == 1 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 }));
         png[29..33].copy_from_slice(&crc.to_be_bytes());
         assert!(super::embed(&ImageBlob::png(png), false, true, super::SourceProfiles::Keep).is_none());
+    }
+
+    #[test]
+    fn fallback_decoding_reserves_tiff_profiles_before_probing_them() {
+        use super::SourceProfiles;
+        use crate::images::{TEST_RECODE_BYTES, TEST_RECODE_PROFILE_READS};
+        use image::ImageEncoder;
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::tiff::TiffEncoder::new(std::io::Cursor::new(&mut bytes));
+        encoder.set_icc_profile(vec![0; 1 << 20]).unwrap();
+        encoder.write_image(&[60, 120, 200].repeat(16 * 16), 16, 16, image::ExtendedColorType::Rgb8).unwrap();
+        let blob = ImageBlob::new("image/tiff", bytes);
+        for (profiles, budget, writes) in
+            [(SourceProfiles::Keep, 512 << 10, false), (SourceProfiles::Remove, 512 << 10, true), (SourceProfiles::Keep, 8 << 20, true)]
+        {
+            let before = TEST_RECODE_PROFILE_READS.get();
+            let old = TEST_RECODE_BYTES.replace(budget);
+            let image = super::embed(&blob, false, true, profiles);
+            assert_eq!(TEST_RECODE_BYTES.replace(old), budget);
+            assert_eq!(image.is_some(), writes);
+            if !writes || profiles == SourceProfiles::Remove {
+                assert_eq!(TEST_RECODE_PROFILE_READS.get(), before);
+            }
+        }
+        let broken = ImageBlob::new("image/tiff", b"II*\0\0\0\0\0".to_vec());
+        assert!(super::embed(&broken, false, true, SourceProfiles::Keep).is_none());
+    }
+
+    #[test]
+    fn untagging_a_retained_device_jpeg_preserves_its_profile_segments_with_or_without_a_mask() {
+        use craft::pdf::syntax::Pdf;
+        use craft::pdf::syntax::object::{Name, Object};
+        use craft::pdf::write::backend as krilla;
+        use vectorcraft_color::cms;
+
+        use crate::tests::jpegimages::{jpeg, pdf_with_placements, stream};
+
+        for (space, channels, profile_name) in [("DeviceRGB", 3, cms::WIDE_GAMUT_RGB), ("DeviceGray", 1, cms::GRAY)] {
+            let profile = cms::icc_bytes(profile_name).unwrap();
+            let bytes = vectorcraft_doc::cmyk::jpeg_with_icc(&jpeg(2, 2, channels), &profile).unwrap();
+            for mask in ["", "/SMask 6 0 R"] {
+                let source = pdf_with_placements(
+                    &[(format!("/Width 2 /Height 2 /ColorSpace /{space} {mask}"), bytes.clone())],
+                    &[stream("/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8", &[255, 128, 255, 128])],
+                    1,
+                );
+                let doc = crate::import(&source).unwrap();
+                let blob = doc.images.values().find(|b| b.mime == "image/jpeg").unwrap();
+                let image = super::embed(blob, false, true, super::SourceProfiles::Untag).unwrap();
+                let mut pdf = krilla::Document::new();
+                let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(50.0, 50.0).unwrap());
+                let mut surface = page.surface();
+                surface.draw_image(image, krilla::geom::Size::from_wh(50.0, 50.0).unwrap());
+                surface.finish();
+                page.finish();
+                let pdf = Pdf::new(std::sync::Arc::new(pdf.finish().unwrap())).unwrap();
+                let written: Vec<_> = pdf
+                    .objects()
+                    .into_iter()
+                    .filter_map(|o| match o {
+                        Object::Stream(s) if s.dict().get::<Name<'_>>(b"Subtype").is_some_and(|n| n.as_ref() == b"Image") => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(!written.is_empty());
+                for s in written {
+                    assert_eq!(s.raw_data().as_ref(), bytes.as_slice());
+                    assert_eq!(s.dict().get::<Name<'_>>(b"ColorSpace").unwrap().as_ref(), space.as_bytes());
+                }
+            }
+        }
     }
 
     #[test]
@@ -496,10 +648,10 @@ mod tests {
         for key in ["missing", "bad", "left-out"] {
             let image =
                 ImageObject { key: key.into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
-            assert!(exporter.colorized_image(&image, &paint, true, false).is_none(), "{key}");
+            assert!(exporter.colorized_image(&image, &paint, true, false, false).is_none(), "{key}");
             let cache = format!("{key}\u{0}{paint:?}");
             assert!(matches!(exporter.images.get(&cache), Some(None)), "rejection for {key} was not cached");
-            assert!(exporter.colorized_image(&image, &paint, true, false).is_none(), "second call for {key}");
+            assert!(exporter.colorized_image(&image, &paint, true, false, false).is_none(), "second call for {key}");
         }
         assert_eq!(exporter.images.len(), 3);
     }
@@ -531,7 +683,7 @@ mod tests {
             pixels: None,
         };
         for scale in [10.0, 20.0] {
-            assert!(exporter.colorized_image(&image("pic", scale), &paint, true, false).is_some(), "colorized at {scale}");
+            assert!(exporter.colorized_image(&image("pic", scale), &paint, true, false, false).is_some(), "colorized at {scale}");
             let art = vectorcraft_doc::Node::new(doc.layers[0].id, vectorcraft_doc::NodeKind::Image(Box::new(image("alpha", scale))));
             let mask = vectorcraft_doc::OpacityMask::new(art, true);
             let inks = image("inks", scale);

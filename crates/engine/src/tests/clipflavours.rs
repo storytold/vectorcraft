@@ -1,12 +1,12 @@
 //! Clipboard flavours (M4.57): PNG, PDF and plain text out; bitmaps, plain text and PDF in; the
 //! Clipboard Handling preferences.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TextObject};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
-use crate::cmd::clipboard::{AI, BITMAP, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour};
+use crate::cmd::clipboard::{AI, BITMAP, EMF, EPS, FILE_HEAD, PASTE_ORDER, PDF, PNG, SVG, TEXT, file_flavour};
 use crate::*;
 
 fn session() -> Session {
@@ -131,7 +131,7 @@ fn the_png_and_pdf_say_when_an_image_or_a_font_is_missing() {
     let pdf = warnings(&run(&mut s, "clipboard.exportPdf", json!({})));
     assert!(pdf.iter().any(|w| w.contains("Nonexistent Sans Probe")), "{pdf:?}");
     // Copy's formats carry the notes of both, each once.
-    let (flavours, notes) = s.clipboard.flavours_with_warnings(false, true);
+    let (flavours, notes) = s.clipboard.flavours_with_warnings(false, true, false);
     assert_eq!(flavours.iter().map(|f| f.mime).collect::<Vec<_>>(), [TEXT, PDF, PNG]);
     for w in png.iter().chain(&pdf) {
         assert_eq!(notes.iter().filter(|n| *n == w).count(), 1, "{w} in {notes:?}");
@@ -141,7 +141,7 @@ fn the_png_and_pdf_say_when_an_image_or_a_font_is_missing() {
     run(&mut s, "select.set", json!({"ids": [image.0]}));
     run(&mut s, "edit.copy", json!({}));
     assert_eq!(warnings(&run(&mut s, "clipboard.exportPng", json!({}))), [NOTE]);
-    let (flavours, notes) = s.clipboard.flavours_with_warnings(false, false);
+    let (flavours, notes) = s.clipboard.flavours_with_warnings(false, false, false);
     assert_eq!(flavours.iter().map(|f| f.mime).collect::<Vec<_>>(), [PNG]);
     assert_eq!(notes, [NOTE]);
 }
@@ -289,7 +289,7 @@ fn a_pasted_bitmap_is_drawn_without_decoding_it_again() {
     let d = s.doc().unwrap().doc.clone();
     assert!(vectorcraft_render::image_cached(&d.images[&im.key]), "kept before it is drawn");
     let decodes = vectorcraft_render::image_decodes();
-    let r = vectorcraft_render::Renderer::new().render(&d, 400, 300, vectorcraft_geom::Affine::IDENTITY, &Default::default());
+    let r = vectorcraft_render::Renderer::new().render(&d, 400, 300, craft_geom::Affine::IDENTITY, &Default::default());
     assert_eq!(vectorcraft_render::image_decodes(), decodes, "drawn without a decode");
     let at = im.xf * Point::new(150.0, 100.0);
     let px = r.pixel(at.x as u32, at.y as u32);
@@ -512,15 +512,15 @@ fn copy_leaves_out_the_png_of_art_too_large_to_scale_down() {
     let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 1_000_000, "height": 1_000_000}))["id"].clone();
     run(&mut s, "select.set", json!({"ids": [id]}));
     run(&mut s, "edit.copy", json!({}));
-    assert!(!s.clipboard.flavour_types(false, false).contains(&PNG), "not offered either");
-    let (flavours, notes) = s.clipboard.flavours_with_warnings(false, false);
+    assert!(!s.clipboard.flavour_types(false, false, false).contains(&PNG), "not offered either");
+    let (flavours, notes) = s.clipboard.flavours_with_warnings(false, false, false);
     assert!(flavours.iter().all(|f| f.mime != PNG));
     assert!(notes.iter().any(|n| n.contains("too large to copy as a picture")), "{notes:?}");
     // Art that fits at that scale still gets its PNG, at most 4096 pixels a side.
     let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 200_000, "height": 100}))["id"].clone();
     run(&mut s, "select.set", json!({"ids": [id]}));
     run(&mut s, "edit.copy", json!({}));
-    let png = s.clipboard.flavours(false, false).into_iter().find(|f| f.mime == PNG).expect("a PNG");
+    let png = s.clipboard.flavours(false, false, false).into_iter().find(|f| f.mime == PNG).expect("a PNG");
     let img = craft_image_codecs::decode(&png.data)
         .map(|__cimg| {
             let (__w, __h) = __cimg.dimensions();
@@ -548,15 +548,15 @@ fn copy_offers_flavours_by_the_preferences() {
     assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([]));
     copy_red_square(&mut s);
     let mimes = |s: &Session| s.clipboard_flavours().iter().map(|f| f.mime).collect::<Vec<_>>();
-    // Defaults: Include SVG Code on, PDF off.
-    assert_eq!(mimes(&s), [TEXT, SVG, PNG]);
-    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([TEXT, SVG, PNG]));
+    // Defaults: Include SVG Code on, PDF on.
+    assert_eq!(mimes(&s), [TEXT, SVG, PDF, PNG]);
+    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([TEXT, SVG, PDF, PNG]));
     let f = s.clipboard_flavours();
     assert!(String::from_utf8_lossy(&f[0].data).contains("<svg") && f[0].data == f[1].data);
-    assert!(f[2].data.starts_with(b"\x89PNG"));
-    run(&mut s, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
-    assert_eq!(mimes(&s), [TEXT, SVG, PDF, PNG]);
-    assert!(s.clipboard_flavours()[2].data.starts_with(b"%PDF"));
+    assert!(f[2].data.starts_with(b"%PDF"));
+    assert!(f[3].data.starts_with(b"\x89PNG"));
+    run(&mut s, "prefs.set", json!({"key": "copyAsPdf", "value": false}));
+    assert_eq!(mimes(&s), [TEXT, SVG, PNG]);
     run(&mut s, "prefs.set", json!({"values": {"copyAsSvg": false, "copyAsPdf": false}}));
     assert_eq!(mimes(&s), [PNG]);
     // Type only: its text is the plain text, even without SVG.
@@ -566,6 +566,36 @@ fn copy_offers_flavours_by_the_preferences() {
     run(&mut s, "prefs.set", json!({"key": "copyAsSvg", "value": true}));
     let f = s.clipboard_flavours();
     assert_eq!((f[0].data.as_slice(), f[1].mime), (b"Words".as_slice(), SVG));
+}
+
+/// Where the system clipboard carries enhanced metafiles, Copy offers an EMF of the copied objects
+/// after the PDF and before the PNG, and pasting that EMF gives the copied path back, not a picture.
+#[test]
+fn copy_offers_a_metafile_where_the_system_clipboard_carries_one() {
+    let mut s = session();
+    copy_red_square(&mut s);
+    let mimes = |s: &Session| s.clipboard_flavour_types();
+    assert!(!mimes(&s).contains(&EMF), "off by default");
+    s.clipboard_metafile = true;
+    run(&mut s, "prefs.set", json!({"key": "copyAsPdf", "value": true}));
+    assert_eq!(mimes(&s), [TEXT, SVG, PDF, EMF, PNG]);
+    assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!([TEXT, SVG, PDF, EMF, PNG]));
+    let emf = s.clipboard_flavours().into_iter().find(|f| f.mime == EMF).expect("an EMF");
+    let r = run(&mut s, "clipboard.importEmf", json!({"dataBase64": vectorcraft_format::base64_encode(&emf.data), "center": [200, 150]}));
+    assert_eq!(r["count"], 1);
+    run(&mut s, "edit.paste", json!({"center": [200, 150]}));
+    let pasted = pasted(&s);
+    assert_eq!(pasted.len(), 1);
+    let node = &pasted[0];
+    let (mut paths, mut images) = (0, 0);
+    node.walk(&mut |n| match n.kind {
+        NodeKind::Path { .. } => paths += 1,
+        NodeKind::Image(_) => images += 1,
+        _ => {}
+    });
+    assert_eq!((paths, images), (1, 0), "a path, not a picture");
+    let b = node.geometric_bounds().unwrap();
+    assert!((b.width() - 40.0).abs() < 0.05 && (b.height() - 40.0).abs() < 0.05, "{b:?}");
 }
 
 /// A PNG of `side` × `side` noise pixels: noise keeps it about `side² × 3` bytes, as a photo.
@@ -631,7 +661,7 @@ fn a_copy_with_a_large_image_offers_no_svg_text() {
         run(&mut s, "clipboard.importImage", json!({"dataBase64": vectorcraft_format::base64_encode(&png)}));
         run(&mut s, "edit.paste", json!({}));
         run(&mut s, "edit.copy", json!({}));
-        let want: &[&str] = if text { &[TEXT, SVG, PNG] } else { &[SVG, PNG] };
+        let want: &[&str] = if text { &[TEXT, SVG, PDF, PNG] } else { &[SVG, PDF, PNG] };
         assert_eq!(mimes(&s), want, "{side} px");
         assert_eq!(run(&mut s, "clipboard.flavours", json!({}))["flavours"], json!(want), "{side} px");
         // The SVG still embeds the picture, for apps that read it.

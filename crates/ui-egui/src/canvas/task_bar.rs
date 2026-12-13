@@ -1,20 +1,22 @@
 use craft::behavior::CanvasView;
 use craft::behavior::{IconId, Mixed};
 use craft::color_ui::ui::{PaintChip, PaintChipSize};
+use craft::i18n::WordSet as _;
 use craft::theme::{Srgba, Variant};
+use craft::ui::bars::BarEdge;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::canvas::CanvasSpace;
-use craft::ui::canvas_controls::{TaskBar, TaskBarGrip, TaskBarHang};
+use craft::ui::canvas_controls::{CanvasControlWords, TaskBar, TaskBarGrip, TaskBarHang};
 use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::display::Text;
 use craft::ui::menu::PanelRow;
 use craft::ui::popover::Popover;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Label, WordRows, WordsOverride, with_env};
+use craft_geom::{Point, Rect};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_doc::text::TextKind;
-use vectorcraft_geom::{Point, Rect};
 
 use super::{Ui, VectorcraftApp, json};
 
@@ -59,7 +61,7 @@ fn picked_artboards_bounds(app: &VectorcraftApp) -> Option<Rect> {
 
 /// The Type tools whose Contextual Task Bar shows the text formatting controls. The Touch Type
 /// tool has no bar: its own handles take the place of one.
-const TYPE_TOOLS: [&str; 6] = ["type", "areaType", "typeOnPath", "verticalType", "verticalAreaType", "verticalTypeOnPath"];
+pub(super) const TYPE_TOOLS: [&str; 6] = ["type", "areaType", "typeOnPath", "verticalType", "verticalAreaType", "verticalTypeOnPath"];
 
 /// Whether every selected object is a type object, with no anchors picked out.
 fn only_type_selected(app: &VectorcraftApp) -> bool {
@@ -191,7 +193,7 @@ fn task_bar_shows_type(app: &VectorcraftApp) -> bool {
 /// A basic shape selected with the Selection tool shows a Shape Properties button in place of Lock.
 /// While a basic shape tool (Rectangle, Rounded Rectangle, Ellipse, Polygon or Star) has one closed
 /// path selected, as after it draws one, the bar offers Edit Path, Fill and Stroke, and Shape
-/// Properties for a live rectangle, rounded rectangle, ellipse or polygon; with nothing selected, or
+/// Properties for a live rectangle, rounded rectangle, ellipse, polygon or star; with nothing selected, or
 /// any other selection, those tools show no bar. While the Smooth tool has a path it can smooth
 /// selected, the bar shows the tool's Fidelity field and Tool Options…; with no such path it shows
 /// no bar. Selected type also shows the font family, font style and Font Size controls before its Fill.
@@ -237,7 +239,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         && first.as_ref().is_some_and(|f| {
             f.name.as_deref() == Some("Image Trace") && f.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
         });
-    // A basic shape (a live rectangle, rounded rectangle, ellipse or polygon) selected whole with the
+    // A basic shape (a live rectangle, rounded rectangle, ellipse, polygon or star) selected whole with the
     // Selection tool or a basic shape tool: its properties take the place of Lock, as the help page
     // describes (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/contextual-task-bar-overview.html>).
     use vectorcraft_doc::LiveShape;
@@ -247,7 +249,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
                 && st.selection.anchors.is_empty()
                 && (app.session.tool_id() == "selection" || shaping)
                 && matches!(&f.kind, NodeKind::Path { live: Some(l), .. }
-                    if matches!(**l, LiveShape::Rectangle { .. } | LiveShape::Ellipse { .. } | LiveShape::Polygon { .. }))
+                    if matches!(**l, LiveShape::Rectangle { .. } | LiveShape::Ellipse { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. }))
         })
         .cloned()
         .map(std::sync::Arc::new);
@@ -278,6 +280,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             items.push((tl!("Image Trace"), "image", TASK_BAR_IMAGE_TRACE, none()));
             items.push((tl!("Crop Image"), "dc-pf-crop", "ui.cropImage", none()));
             items.push((tl!("Remove Background"), "eraser", crate::addons::image::REMOVE_BACKGROUND, none()));
+            items.push((tl!("Concept to Vector"), "sparkles", crate::panels::concept_vector::OPEN, none()));
         }
         // Direct-selected anchors take the place of a path's Offset Path and Simplify. For them the bar
         // offers Remove, Connect, Cut and Convert to corner or smooth, as the reference app does
@@ -307,6 +310,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             }
         } else if is_trace {
             items.push((tl!("Expand"), "maximize-2", "imageTrace.expand", none()));
+            items.push((tl!("Concept to Vector"), "sparkles", crate::panels::concept_vector::OPEN, none()));
         } else if is_clip_group {
             items.push((tl!("Edit Clipping Path"), "dc-direct", "object.clippingMask.editMask", none()));
             items.push((tl!("Release Clipping Mask"), "ungroup", "object.clippingMask.release", none()));
@@ -442,12 +446,43 @@ fn more_rows(offer: &Offer) -> Vec<PanelRow> {
     ]
 }
 
+/// VectorCraft's words for a canvas bar's More Options button, its grip (`grip`) and the rows the framework puts in
+/// More Options (`hide`, and the commands `pin` and `reset`, named by their titles), over the framework's words. Outside
+/// English, a word the language's catalog does not translate keeps the framework's translation.
+pub(crate) fn bar_words(lang: crate::i18n::Lang, grip: &'static str, hide: &'static str, pin: &str, reset: &str) -> WordRows {
+    fn plain(lang: crate::i18n::Lang, english: &'static str) -> (&'static str, &'static str) {
+        (english, crate::i18n::tr(lang, english))
+    }
+    fn command(lang: crate::i18n::Lang, id: &str) -> (&'static str, &'static str) {
+        let english = crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map_or("", |c| c.1);
+        (english, crate::i18n::tr_id(lang, id, english))
+    }
+    let words = [
+        ("taskBar.more", plain(lang, "More Options")),
+        ("taskBar.move", plain(lang, grip)),
+        ("taskBar.hide", plain(lang, hide)),
+        ("taskBar.pin", command(lang, pin)),
+        ("taskBar.reset", command(lang, reset)),
+    ];
+    words
+        .into_iter()
+        .filter(|(_, (english, shown))| !english.is_empty() && (lang == crate::i18n::Lang::EN || shown != english))
+        .filter_map(|(id, (_, shown))| Some((CanvasControlWords::word(id)?, shown)))
+        .fold(WordRows::new(), |rows, (word, shown)| rows.row(word, shown))
+}
+
 /// The Contextual Task Bar: a floating pill under the selection with the most likely next actions
 /// ([`offered`]). Its grip drags it anywhere on the canvas; unpinned it keeps that offset as it follows the
 /// selection, pinned it stays put ([`super::bar_place::KeyedPlace`]). More Options › Bar Actions turns each action
 /// and chip the bar offers on or off ([`TASK_BAR_ACTIONS`], [`TASK_BAR_CHIPS`]); with every one of them off, the
 /// bar still shows its grip and More Options, where they turn back on. Returns the bar's rect on screen.
 pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
+    let words = bar_words(app.ui_language(), "Move Bar", "Hide Bar", "window.taskBar.pin", "window.taskBar.reset");
+    with_env(ui, |env| env.words = Some(WordsOverride::Overlay(words)), |ui| shown_task_bar(app, ui, space))
+}
+
+/// The Contextual Task Bar of [`task_bar`], in a scope with the bar's words.
+fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) -> Option<egui::Rect> {
     let offer = offered(app)?;
     let key = (app.session.active()?.uid, false);
     let mut local = app.ui.task_bar_place.for_key(key);
@@ -456,12 +491,14 @@ pub(super) fn task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpac
     let has_shape = offer.shape.is_some();
     let mut run: Option<(&'static str, serde_json::Value)> = None;
     let mut show_swatches = false;
+    let area = super::bar_area(app, ui, space.view.rect);
     let shown = TaskBar::new(tl!("Contextual Task Bar"), &offer.anchor, Bind::bound(&mut local))
         .grip(TaskBarGrip::Bar)
         .member_gap(Gap::Item)
         .hang_gap(TaskBarHang::ClearOfHandles)
+        .edge(BarEdge::Accent)
         .more_rows(more_rows(&offer))
-        .show(ui, space.view.rect, |ui, _| {
+        .show(ui, area, |ui, _| {
             for (label, icon, cmd, params) in &offer.actions {
                 if *cmd == TASK_BAR_FIDELITY {
                     // The Smooth tool's Fidelity, labeled, sets the tool's option once a typed or stepped value is
@@ -606,10 +643,11 @@ impl Chip {
 /// (`window.taskBar.actions {action, visible?}`): each action's id, the command its button runs and
 /// the `tool` that command names, if any. An action that is off stays out of the bar, and More
 /// Options does not list it either; turning one off changes only the bar. Every action starts on.
-pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 37] = [
+pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 38] = [
     ("imageTrace", TASK_BAR_IMAGE_TRACE, None),
     ("cropImage", "ui.cropImage", None),
     ("removeBackground", crate::addons::image::REMOVE_BACKGROUND, None),
+    ("conceptToVector", crate::panels::concept_vector::OPEN, None),
     ("removeAnchorPoints", "path.removeAnchors", None),
     ("join", "path.join", None),
     ("cutPath", "path.cutAtAnchors", None),

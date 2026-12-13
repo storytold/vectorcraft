@@ -78,6 +78,70 @@ fn the_console_footer_buttons_run_their_commands_at_minimum_width() {
 }
 
 #[test]
+fn the_row_menu_copies_its_line_or_the_selected_range_while_output_arrives() {
+    let mut app = app();
+    run(&mut app, "$.writeln('one'); $.writeln('two'); $.writeln('three')");
+    let mut panel = Panel::new(app, show);
+    panel.click("#1 c.js: one");
+    panel.click_with("#1 c.js: three", egui::Modifiers::SHIFT);
+    panel.secondary_click("#1 c.js: two");
+    run(&mut panel.app(), "$.writeln('later')");
+    panel.frame();
+    panel.click_menu_item("Copy Line");
+    assert_eq!(panel.app().clipboard_out.take().as_deref(), Some("#1 c.js: two"));
+
+    panel.secondary_click("#1 c.js: two");
+    panel.click_menu_item("Copy Selected");
+    assert_eq!(panel.app().clipboard_out.take().as_deref(), Some("#1 c.js: one\n#1 c.js: two\n#1 c.js: three"));
+
+    panel.secondary_click("#2 c.js: later");
+    panel.click_menu_item("Copy Selected");
+    assert_eq!(panel.app().clipboard_out.take().as_deref(), Some("#2 c.js: later"));
+
+    panel.secondary_click("#1 c.js: two");
+    panel.app().run("script.console.clear", json!({})).unwrap();
+    run(&mut panel.app(), "$.writeln('replacement')");
+    panel.frame();
+    assert!(!panel.shows("Copy Line"), "a replacement at the same row cannot inherit the menu");
+}
+
+#[test]
+fn copy_line_follows_its_number_when_older_output_is_dropped() {
+    let mut app = app();
+    run(&mut app, "$.writeln('first'); $.writeln('target'); $.writeln('next')");
+    let mut panel = Panel::new(app, show);
+    panel.secondary_click("#1 c.js: target");
+
+    // Fill the console and evict its first line while the menu is open.
+    let free = vectorcraft_engine::script::console::MAX_CONSOLE_LINES - panel.app().session.script_console().lines().len();
+    // Each run also writes a start, an end and a report.
+    run(&mut panel.app(), &format!("for (var i = 0; i < {}; i++) $.writeln(i)", free - 2));
+    assert_eq!(panel.app().session.script_console().first_number(), 1);
+    panel.frame();
+    panel.click_menu_item("Copy Line");
+    assert_eq!(panel.app().clipboard_out.take().as_deref(), Some("#1 c.js: target"));
+}
+
+#[test]
+fn the_focused_console_row_opens_its_menu_from_the_keyboard() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+
+    let mut app = app();
+    run(&mut app, "$.writeln('one')");
+    let mut panel = Panel::new(app, show);
+    panel.click("#1 c.js: one");
+    let list_focus = panel.ctx().memory(|memory| memory.focused()).expect("the console list has focus");
+
+    panel.key(Key::F10, Modifiers::SHIFT);
+    assert!(panel.menu_item_enabled("Copy Line"));
+    assert!(panel.menu_item_enabled("Copy Selected"));
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert!(!panel.shows_role("Copy Line", Role::MENU_ITEM));
+    assert_eq!(panel.ctx().memory(|memory| memory.focused()), Some(list_focus));
+}
+
+#[test]
 fn clear_works_during_a_run_and_the_run_goes_on_writing() {
     let mut app = app();
     app.session.script_frames = true;

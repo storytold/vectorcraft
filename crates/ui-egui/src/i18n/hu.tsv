@@ -3036,6 +3036,9 @@ file-filter	Templates	Sablonok
 	No document open.	Nincs megnyitott dokumentum.
 	No downsampling	Nincs alulmintavételezés
 	No filter plug-ins installed	Nincs telepített szűrőbővítmény
+	No panel plug-ins installed	Nincs telepített panelbővítmény
+	This plug-in is no longer installed.	Ez a bővítmény már nincs telepítve.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	A fájl nagyobb 4 MiB-nál, ennél többet egy bővítménypanel nem kaphat.
 	No fonts are available.	Nincs elérhető betűtípus.
 	No gradient swatches	Nincs színátmenet-színminta
 	No graphic styles	Nincs grafikai stílus
@@ -3451,6 +3454,8 @@ diagnostics	ui	felület
 	Append adds the default set after the current sets instead.	A Hozzáfűzés ehelyett az aktuális készletek után adja hozzá az alapértelmezett készletet.
 	Append	Hozzáfűzés
 	Plug-in Info	Bővítmény adatai
+	Plug-in Panel	Bővítménypanel
+	Plug-in Panel Event	Bővítménypanel-esemény
 	Plug-ins	Bővítmények
 	Plug-in…	Bővítmény…
 	Plus	Plusz
@@ -5804,6 +5809,7 @@ imageTrace	Outline	Körvonal
 @msg	a drag or an undo group is open; finish it before running a script	húzás vagy visszavonási csoport van folyamatban; fejezze be a parancsfájl futtatása előtt
 @msg	the script left a document that cannot be kept	a parancsfájl olyan dokumentumot hagyott hátra, amely nem tartható meg
 @msg	the script is no longer in the Scripts folder	a parancsfájl már nincs a Scripts mappában
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	A parancsfájl ki szeretné kapcsolni azt a figyelmeztetést, amely a Fájl › Szkriptek › Másik szkript… paranccsal kiválasztott parancsfájl futása előtt jelenik meg. A később kiválasztott parancsfájlok ezután nélküle futnának. Kikapcsolja a figyelmeztetést?
 	Some scripts were not listed	Néhány szkript nem szerepel a listában
 	The Scripts folder cannot be read	A Scripts mappa nem olvasható
 	Loading scripts…	Szkriptek betöltése…
@@ -9017,6 +9023,8 @@ breakText	Glyphs	Glifák
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors`: horgonypont-indexek listája kell (0, 1, 2…), ez nem az: {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	`answer`: ennél a párbeszédablaknál ({kind}) ezek egyike kell: {_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers`: több mint {MAX_ANSWERS} választ tartalmaz
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	már {MAX_WAITING} parancsfájlpaletta-esemény várakozik; ez nem lett megtartva
+@msg	The list's items changed before the choice was taken	A lista elemei megváltoztak, mielőtt a választás érvénybe lépett
 @msg	`answers` is larger than 1 MiB	`answers`: nagyobb 1 MiB-nál
 @msg	`answers` must be a list of answers	`answers`: válaszok listája kell
 @msg	`artboard` must be the index of an artboard of the document	`artboard`: a dokumentum egyik rajztáblájának indexe kell

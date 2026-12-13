@@ -132,6 +132,77 @@ fn clicking_a_preflight_finding_selects_and_zooms_to_its_artwork() {
 }
 
 #[test]
+fn a_finding_menu_can_be_opened_dismissed_and_run_from_the_keyboard() {
+    use egui::{Key, Modifiers};
+
+    let (mut app, id) = app();
+    app.run("select.set", json!({ "ids": [] })).unwrap();
+    big_canvas(&mut app);
+    let overflow = row(&mut app, "overflow");
+    let mut panel = Panel::new(app, show);
+    panel.focus(&overflow);
+    assert!(panel.focused(&overflow));
+
+    panel.key(Key::F10, Modifiers::SHIFT);
+    panel.frame();
+    panel.frame();
+    assert!(panel.focused("Select and Zoom"));
+    assert!(panel.app().session.active().unwrap().selection.objects.is_empty());
+
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    panel.frame();
+    assert!(!panel.shows("Select and Zoom"));
+    assert!(panel.focused(&overflow));
+
+    panel.key(Key::F10, Modifiers::SHIFT);
+    panel.frame();
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    app_frame(&mut panel.app());
+    let app = panel.app();
+    assert_eq!(app.session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(id.as_u64().unwrap())]);
+    assert!(app.view().unwrap().fitted);
+}
+
+#[test]
+fn a_finding_menu_stays_on_its_original_finding_after_recheck() {
+    let (mut app, first) = app();
+    let second = app.run("text.create", json!({ "x": 120, "y": 10, "text": "Ab\nCd\nEf\nGh", "font": "Preflight UI Missing 917", "size": 12, "area": { "width": 100, "height": 20 } })).unwrap()["id"].clone();
+    app.run("object.setProps", json!({ "ids": [second], "name": "Back page" })).unwrap();
+    app.run("select.set", json!({ "ids": [] })).unwrap();
+    let overflow = |name: &str| format!("{name}, {}, Warning", reason("overflow"));
+    let mut panel = Panel::new(app, show);
+    panel.secondary_click(&overflow("Back page"));
+    panel.frame();
+    assert!(panel.shows("Select and Zoom"));
+
+    panel.app().run("text.areaOptions", json!({ "ids": [first], "height": 150 })).unwrap();
+    panel.frame();
+    assert!(!panel.shows(&overflow("Delivery headline")));
+    panel.click_menu_item("Select and Zoom");
+    assert_eq!(panel.app().session.active().unwrap().selection.objects, vec![vectorcraft_doc::NodeId(second.as_u64().unwrap())]);
+}
+
+#[test]
+fn switching_documents_dismisses_the_finding_menu() {
+    let (mut app, _) = app();
+    let font = row(&mut app, "missingFont");
+    let mut panel = Panel::new(app, show);
+    panel.secondary_click(&font);
+    panel.frame();
+    assert!(panel.shows_role("Find Font…", craft::ui::contract::Role::MENU_ITEM));
+
+    panel.app().run("file.new", json!({ "width": 500, "height": 400 })).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Select and Zoom"));
+    panel.app().run("document.activate", json!({ "index": 0 })).unwrap();
+    panel.frame();
+    assert!(panel.shows(&font));
+    assert!(!panel.shows("Select and Zoom"));
+}
+
+#[test]
 fn clicking_a_preflight_finding_on_a_locked_artboard_reports_the_problem() {
     let (mut app, id) = app();
     app.run("select.set", json!({ "ids": [] })).unwrap();
@@ -218,8 +289,29 @@ fn preflight_panel_rechecks_missing_files_on_its_timer_and_on_request() {
     panel.frame();
     assert!(panel.shows(&missing));
     assert_eq!(rev, panel.app().session.active().unwrap().revision);
+    panel.secondary_click(&missing);
+    panel.frame();
+    assert!(panel.shows_role("Relink…", craft::ui::contract::Role::MENU_ITEM));
     std::fs::write(&path, &bytes).unwrap();
-    panel.click("Recheck");
+    panel.advance(2.0);
+    panel.frame();
+    assert!(!panel.shows("Select and Zoom"), "the timer dismissed the menu for a resolved finding");
     assert!(!panel.shows(&missing));
     std::fs::remove_file(&path).unwrap();
+    panel.click("Recheck");
+    assert!(panel.shows(&missing), "Recheck notices a newly missing file before the timer");
+}
+
+/// The Screen output never shows the blend mode's translation of the plain "Screen" row: it shows
+/// its own `preflight-output` row, or English without one.
+#[test]
+fn screen_output_does_not_borrow_the_blend_mode_translation() {
+    use crate::i18n::{Lang, LangExt as _, tr, tr_ctx_row};
+    let de = Lang::from_code("de").unwrap();
+    assert_ne!(tr(de, "Screen"), "Screen", "the test language translates the plain row");
+    for lang in Lang::all() {
+        let shown = output_names(lang)[2];
+        assert_eq!(shown, tr_ctx_row(lang, "preflight-output", "Screen").unwrap_or("Screen"), "{lang:?}");
+    }
+    assert_ne!(output_names(de)[2], tr(de, "Screen"));
 }

@@ -25,10 +25,10 @@ mod trim;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use craft_geom::{PathData, Point, SubPath};
+use craft_pathops::addons::{self as po, pathtools as pt};
 use serde_json::{Value, json};
 use vectorcraft_doc::{AnchorRef, Appearance, AppearanceItem, Document, LineCap, NodeId, NodeKind};
-use vectorcraft_geom::{PathData, Point, SubPath};
-use vectorcraft_pathops::addons::{self as po, pathtools as pt};
 
 use super::super::draw2::{replace_with_pieces, usize_opt};
 use super::super::pathops::Beside;

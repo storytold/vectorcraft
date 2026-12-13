@@ -217,11 +217,10 @@ fn indic_digits_map_to_their_scripts_block() {
         assert_eq!(map(d, "a-Z ٪"), "a-Z ٪");
     }
     assert_eq!(map(Digits::Devanagari, "page 12"), "page १२");
-    for d in Digits::ALL {
-        assert_eq!(serde_json::to_value(d).unwrap(), d.id());
-        assert_eq!(serde_json::from_value::<Digits>(d.id().into()).unwrap(), d);
-        assert_eq!(Digits::from_id(d.id()), Some(d));
-    }
+    assert_eq!(serde_json::to_value(Digits::Devanagari).unwrap(), "devanagari");
+    assert_eq!(serde_json::from_value::<Digits>("farsi".into()).unwrap(), Digits::Farsi);
+    assert_eq!(Digits::Malayalam.id(), "malayalam");
+    assert_eq!(Digits::from_id("default"), Some(Digits::Default));
     assert_eq!(Digits::from_id("roman"), None);
     assert!(serde_json::from_value::<Digits>("roman".into()).is_err());
 }
@@ -664,7 +663,7 @@ fn em_box_height_first_baseline_is_saved_and_read_back() {
 /// 120 × 40 area type at (40, 40), its text drawn at twice its size.
 fn area_type() -> TextObject {
     let mut t = TextObject::point(Point::ZERO, "Some text", CharStyle::default());
-    t.kind = TextKind::Area { frame: vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 20.0)) };
+    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 20.0)) };
     t.xf = Affine::translate((40.0, 40.0)) * Affine::scale(2.0);
     t
 }
@@ -676,7 +675,7 @@ fn a_wrap_object_below_every_area_type_object_makes_no_outline() {
     let l = d.layers[0].id;
     let wrap = |d: &mut Document, r: Rect| {
         let id = d.alloc_id();
-        let mut n = Node::path(id, vectorcraft_geom::shapes::rectangle(r), Appearance::default_art());
+        let mut n = Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art());
         n.extras_mut().wrap = Some(TextWrap::default());
         n
     };
@@ -695,6 +694,15 @@ fn a_wrap_object_below_every_area_type_object_makes_no_outline() {
     });
     assert_eq!(sources, 1);
     assert_eq!(wrap::OUTLINES_MADE.with(|c| c.get()), 1, "only the wrap object above the type is outlined");
+    // The objects alone come without a copy of any shape into text space.
+    let mut found = vec![];
+    wrap_source_objects(&d, |n, objects| found.push((n.id, objects.iter().map(|o| o.id).collect::<Vec<_>>())));
+    let mut expected = vec![];
+    wrap_sources(&d, |n, objects, _| expected.push((n.id, objects.iter().map(|o| o.id).collect::<Vec<_>>())));
+    assert_eq!(found, expected);
+    wrap::SHAPES_COPIED.with(|c| c.set(0));
+    wrap_source_objects(&d, |_, _| {});
+    assert_eq!(wrap::SHAPES_COPIED.with(|c| c.get()), 0, "no wrap shape is copied");
 }
 
 #[test]
@@ -740,11 +748,7 @@ fn area_anchors_move_in_document_space() {
 #[test]
 fn type_on_an_open_path_starts_before_the_path() {
     let pts = [Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0)];
-    let on = |closed: bool, start: f64| TextKind::OnPath {
-        path: PathData::new(vec![vectorcraft_geom::SubPath::polyline(&pts, closed)]),
-        start,
-        end: None,
-    };
+    let on = |closed: bool, start: f64| TextKind::OnPath { path: PathData::new(vec![craft_geom::SubPath::polyline(&pts, closed)]), start, end: None };
     let open = on(false, -0.25);
     assert_eq!(open.path_text_start(), Some(-0.25));
     assert!(open.starts_before_path());

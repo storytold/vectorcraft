@@ -36,6 +36,7 @@ impl Serialize for Node {
             e.wrap.is_none(),
             e.graph.is_none(),
             e.series_index.is_none(),
+            is_default(&e.graph_design_art),
             is_default(&e.type_outlines),
             is_default(&e.pixelated),
             e.shaper.is_none(),
@@ -53,6 +54,7 @@ impl Serialize for Node {
             e.objects_on_path.is_none(),
             e.colorize.is_none(),
             is_default(&e.colorize_overprint),
+            is_default(&e.colorize_opaque),
             is_default(&e.compound_shape),
             is_default(&e.shape_mode),
             e.symbol_overrides.is_empty(),
@@ -61,7 +63,10 @@ impl Serialize for Node {
             e.color_mask.is_none(),
             is_default(&e.warp_piece),
             is_default(&e.clip_pieces),
+            is_default(&e.clip_intersect),
+            is_default(&e.clip_wrapper),
             e.image_quad.is_none(),
+            is_default(&e.embedded_profile),
             generated.is_none(),
         ];
         let mut st = s.serialize_struct("Node", skips.iter().filter(|s| !**s).count())?;
@@ -86,6 +91,7 @@ impl Serialize for Node {
         field!("wrap", &e.wrap);
         field!("graph", &e.graph);
         field!("series_index", &e.series_index);
+        field!("graph_design_art", &e.graph_design_art);
         field!("type_outlines", &e.type_outlines);
         field!("pixelated", &e.pixelated);
         field!("shaper", &e.shaper);
@@ -105,6 +111,7 @@ impl Serialize for Node {
         field!("objects_on_path", &e.objects_on_path);
         field!("colorize", &e.colorize);
         field!("colorize_overprint", &e.colorize_overprint);
+        field!("colorize_opaque", &e.colorize_opaque);
         field!("compound_shape", &e.compound_shape);
         field!("shape_mode", &e.shape_mode);
         field!("symbol_overrides", &e.symbol_overrides);
@@ -113,7 +120,10 @@ impl Serialize for Node {
         field!("color_mask", &e.color_mask);
         field!("warp_piece", &e.warp_piece);
         field!("clip_pieces", &e.clip_pieces);
+        field!("clip_intersect", &e.clip_intersect);
+        field!("clip_wrapper", &e.clip_wrapper);
         field!("image_quad", &e.image_quad);
+        field!("embedded_profile", &e.embedded_profile);
         field!("generated", &generated.map(|g| crate::generated::Wire::of(g, self)));
         st.end()
     }
@@ -121,7 +131,7 @@ impl Serialize for Node {
 
 /// Most objects [`with_node_budget`] lets a document read: 4M (about 1 GB of the smallest
 /// objects), 512K in the web build. Paths have their own anchor budget
-/// ([`vectorcraft_geom::path::MAX_READ_ANCHORS`]); this one bounds the objects themselves.
+/// ([`craft_geom::path::MAX_READ_ANCHORS`]); this one bounds the objects themselves.
 pub const MAX_READ_NODES: usize = if cfg!(target_arch = "wasm32") { 512 << 10 } else { 4 << 20 };
 
 std::thread_local! {
@@ -220,6 +230,8 @@ pub(super) struct NodeWire {
     #[serde(default)]
     series_index: Option<u32>,
     #[serde(default)]
+    graph_design_art: bool,
+    #[serde(default)]
     type_outlines: bool,
     #[serde(default)]
     pixelated: bool,
@@ -253,6 +265,8 @@ pub(super) struct NodeWire {
     #[serde(default)]
     colorize_overprint: bool,
     #[serde(default)]
+    colorize_opaque: bool,
+    #[serde(default)]
     compound_shape: bool,
     #[serde(default)]
     shape_mode: crate::ShapeMode,
@@ -268,8 +282,15 @@ pub(super) struct NodeWire {
     warp_piece: bool,
     #[serde(default)]
     clip_pieces: bool,
+    #[serde(default)]
+    clip_intersect: bool,
+    #[serde(default)]
+    clip_wrapper: bool,
     #[serde(default, deserialize_with = "image_corners")]
-    image_quad: Option<Box<[vectorcraft_geom::Point; 4]>>,
+    image_quad: Option<Box<[craft_geom::Point; 4]>>,
+    /// Kept for images only.
+    #[serde(default)]
+    embedded_profile: bool,
     /// Read as it is and checked against the node's kind and art ([`crate::generated`]).
     #[serde(default, deserialize_with = "present_value")]
     generated: Option<serde_json::Value>,
@@ -285,10 +306,10 @@ fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<serde_
 /// is not a list, or a list with an entry that is not a point, is none too. Values that are not
 /// taken are skipped as they are read, without being kept in memory, and at most four entries of a
 /// longer list are decoded.
-fn image_corners<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<[vectorcraft_geom::Point; 4]>>, D::Error> {
+fn image_corners<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<[craft_geom::Point; 4]>>, D::Error> {
+    use craft_geom::Point;
     use serde::de::{Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
     use std::fmt::{Formatter, Result as FmtResult};
-    use vectorcraft_geom::Point;
 
     /// Skips the rest of a list; true when it held another entry.
     fn rest_of_list<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<bool, A::Error> {
@@ -475,12 +496,15 @@ impl From<NodeWire> for Node {
             _ => None,
         };
         let extras = NodeExtras {
+            mesh_ink_sources: None,
             mask: w.mask,
             trace: w.trace,
             wrap: w.wrap,
             graph: w.graph,
             series_index: w.series_index,
+            graph_design_art: w.graph_design_art,
             type_outlines: w.type_outlines,
+            converted_type: false,
             pixelated: w.pixelated,
             shaper: w.shaper,
             graphic_style: w.graphic_style,
@@ -495,6 +519,7 @@ impl From<NodeWire> for Node {
             objects_on_path: w.objects_on_path,
             colorize: w.colorize,
             colorize_overprint: w.colorize_overprint,
+            colorize_opaque: w.colorize_opaque,
             compound_shape: w.compound_shape,
             shape_mode: w.shape_mode,
             symbol_overrides: w.symbol_overrides,
@@ -503,7 +528,12 @@ impl From<NodeWire> for Node {
             color_mask: w.color_mask,
             warp_piece: w.warp_piece,
             clip_pieces: w.clip_pieces,
+            // Only a plain group clips by its members' overlap, and only a clip group is taken
+            // apart by Release.
+            clip_intersect: w.clip_intersect && matches!(w.kind, NodeKind::Group { clip: false, .. }),
+            clip_wrapper: w.clip_wrapper && matches!(w.kind, NodeKind::Group { clip: true, .. }),
             image_quad,
+            embedded_profile: w.embedded_profile && matches!(w.kind, NodeKind::Image(_)),
             generated: w.generated.and_then(|g| crate::generated::read(g, &mut w.kind)),
         };
         Node {

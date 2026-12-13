@@ -16,8 +16,8 @@ use craft::ui::canvas::CanvasSpace;
 use craft::ui::contract::{Common, Component, Cx, MeasureCx, Outcome, PaintUi, PartsCx, Pointer as _, Props as _, Role, Show as _};
 use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx};
+use craft_geom::{Point, Vec2 as DocVec};
 use egui::{Color32, CornerRadius, Pos2, Rect, Response, Vec2};
-use vectorcraft_geom::{Point, Vec2 as DocVec};
 use vectorcraft_tools::{Action, Mods, PointerEvent, PointerKind, ToolContext};
 use vectorcraft_tools::{mirror, repeat_grid, repeat_radial, select, shaperwidget, trace_split};
 
@@ -27,9 +27,6 @@ use crate::cursors::tool_cursor;
 
 #[cfg(test)]
 mod tests;
-
-/// Where a press on a bounding-box handle still counts: the circle around the handle that holds its square reach.
-const BOX_HANDLE_REACH: f32 = 5.0 * std::f32::consts::SQRT_2;
 
 /// Which widgets the app's state shows, before the document says which exist.
 #[derive(Clone, Copy, Debug)]
@@ -136,7 +133,9 @@ impl Layout {
     pub(super) fn of(cx: &ToolContext, view: &CanvasView, show: Show) -> Self {
         let mut l = Layout::default();
         let at = |p: Point| view.to_screen(p);
-        let boxes: Vec<(Pos2, f32)> = select::bbox_handle_points(cx).into_iter().map(|p| (at(p), BOX_HANDLE_REACH)).collect();
+        // Where a press on a bounding-box handle still counts: the circle around the handle that holds its square reach.
+        let box_reach = (select::bbox_handle_reach(cx) * std::f64::consts::SQRT_2) as f32;
+        let boxes: Vec<(Pos2, f32)> = select::bbox_handle_points(cx).into_iter().map(|p| (at(p), box_reach)).collect();
         let centre_reach = (cx.point_tol() * cx.zoom) as f32;
         let centres = select::shown_centers(cx).into_iter().map(|(_, p)| (at(p), centre_reach));
         let move_cursor = tool_cursor(vectorcraft_tools::Cursor::Move);

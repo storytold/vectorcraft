@@ -60,7 +60,9 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         non_printing: set.include_non_printing || set.create_layers,
         hidden_objects: false,
     };
-    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
+    // Geometry effects can expand meshes before the page walk. Keep their diagnostic sources
+    // on the baked pieces so only pieces that survive export report lost ink.
+    let baked = vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::bake_document_placing_symbols(doc, true, layers));
     // Baking stops early when cancelled, leaving a half-baked copy that must not be written.
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let doc = baked.as_ref().unwrap_or(doc);
@@ -84,8 +86,16 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
             "PDF 1.5 has no UserUnit, which a page longer than 14,400 pt (200 in) needs to keep its size: the file is written as PDF 1.6".into()
         });
     }
-    let native = opts.native.as_deref().filter(|_| set.preserve_editing);
-    if let Some(native) = native {
+    let given = opts.native.as_deref().filter(|_| set.preserve_editing);
+    // A native document the reader can't read back isn't embedded (nor its hash written).
+    let native = given.filter(|n| crate::editing::fits(n.len()));
+    if let Some(large) = given.filter(|_| native.is_none()) {
+        settings.push(format!(
+            "Preserve editing keeps a native document of at most {}, and this one is {}: the PDF reopens as plain artwork",
+            crate::pages::decoded_size(crate::streams::MAX_EDITING_DECODED),
+            crate::pages::decoded_size(large.len())
+        ));
+    } else if let Some(native) = native {
         w.pdf.document_mut().embed_file(crate::editing::embedded_file(native, set.compression.compress_text, now.map(date_time)));
     } else if set.preserve_editing {
         settings.push("Preserve editing needs the native document, which wasn't given: the PDF reopens as plain artwork".into());
@@ -385,6 +395,10 @@ pub(crate) struct RgbInCmyk {
     pub(super) kept: HashSet<String>,
 }
 
+/// The start of the export's warning about a CMYK document's RGB colors and images
+/// ([`RgbInCmyk::warning`]).
+pub const CMYK_DOCUMENT: &str = "this CMYK document has ";
+
 /// `n` `thing`s, in the plural unless `n` is 1.
 fn count(n: usize, thing: &str) -> String {
     format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
@@ -415,6 +429,6 @@ impl RgbInCmyk {
                 count(k, "RGB image")
             ));
         }
-        (!sentences.is_empty()).then(|| format!("this CMYK document has {}", sentences.join("; and ")))
+        (!sentences.is_empty()).then(|| format!("{CMYK_DOCUMENT}{}", sentences.join("; and ")))
     }
 }

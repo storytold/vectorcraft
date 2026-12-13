@@ -17,10 +17,15 @@ thread_local! {
 
 // ---------- Image Trace ----------
 
-fn is_trace_group(n: &Node) -> bool {
+pub(crate) fn is_trace_group(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Group { clip: false, .. })
         && n.name.as_deref() == Some(TRACE_NAME)
         && n.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
+}
+
+/// Whether object `id` of `d` is the source image an Image Trace object keeps as its first child.
+pub(crate) fn is_trace_source(d: &Document, id: NodeId) -> bool {
+    d.parent_of(id).and_then(|g| d.node(g)).is_some_and(|g| is_trace_group(g) && g.children().and_then(|c| c.first()).is_some_and(|f| f.id == id))
 }
 
 /// The name of the clip group that holds an Abutting trace's seam fills (see [`tr::seam_fills`]).
@@ -32,7 +37,7 @@ const SEAM_FILLS_NAME: &str = "Seam Fills";
 /// it is renamed or its strokes are edited. (Auto Grouping groups are not clip groups.) Traces made
 /// before the seam fills were clipped hold a group without a clip: one named as seam fills, or one
 /// of stroked paths without fills. (Auto Grouping groups hold filled paths.)
-fn is_seam_fills(n: &Node) -> bool {
+pub(crate) fn is_seam_fills(n: &Node) -> bool {
     let path = |m: &Arc<Node>| matches!(m.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let stroke_only = |m: &Arc<Node>| path(m) && m.appearance.fill_paint() == Paint::None && m.appearance.stroke_paint() != Paint::None;
     let fill_only = |m: &Arc<Node>| path(m) && m.appearance.fill_paint() != Paint::None && m.appearance.stroke_paint() == Paint::None;
@@ -332,6 +337,22 @@ pub(super) fn trace_presets_import(s: &mut Session, p: &Value) -> Result<Value> 
         };
         presets.push(TracePreset { name: name.to_string(), params });
     }
+    // `names` limits the import to those presets of the file, every one of which must be in it.
+    if let Some(names) = p.get("names").filter(|v| !v.is_null()) {
+        let names = names.as_array().ok_or_else(|| bad(C, "`names` must be an array of preset names"))?;
+        if names.is_empty() {
+            return Err(bad(C, "`names` is empty: give at least one preset name, or leave `names` out"));
+        }
+        let mut wanted: Vec<&str> = Vec::with_capacity(names.len());
+        for n in names {
+            let n = n.as_str().map(str::trim).ok_or_else(|| bad(C, "`names` must hold preset names"))?;
+            if !presets.iter().any(|q| q.name.eq_ignore_ascii_case(n)) {
+                return Err(bad(C, format!("the file holds no preset named `{n}`")));
+            }
+            wanted.push(n);
+        }
+        presets.retain(|q| wanted.iter().any(|n| q.name.eq_ignore_ascii_case(n)));
+    }
     let added = presets.iter().filter(|q| s.trace_preset_index(&q.name).is_none()).count();
     if s.prefs.trace_presets.len() + added > TRACE_PRESET_MAX_COUNT {
         return Err(bad(
@@ -493,8 +514,8 @@ pub const MAX_TRACE_ANCHORS: usize = 8_000_000;
 pub const MAX_TRACE_ANCHORS: usize = 2_000_000;
 
 /// The live shape for a shape the tracer found (in the image's pixels), placed in the document by `xf`.
-fn traced_shape(shape: tr::TracedShape, xf: vectorcraft_geom::Affine) -> LiveShape {
-    use vectorcraft_geom::Affine;
+fn traced_shape(shape: tr::TracedShape, xf: craft_geom::Affine) -> LiveShape {
+    use craft_geom::Affine;
     let about = |c: Point, deg: f64| Affine::translate(c.to_vec2()) * Affine::rotate(deg.to_radians());
     let mut live = match shape {
         tr::TracedShape::Rectangle { center, width, height, radius, rotation } => LiveShape::Rectangle {
@@ -519,7 +540,7 @@ fn traced_shape(shape: tr::TracedShape, xf: vectorcraft_geom::Affine) -> LiveSha
 
 /// The gradient fill for a linear gradient the tracer found (in the image's pixels), placed in the
 /// document by `xf`.
-fn traced_gradient(g: &tr::TracedGradient, xf: vectorcraft_geom::Affine) -> Paint {
+fn traced_gradient(g: &tr::TracedGradient, xf: craft_geom::Affine) -> Paint {
     use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
     let stops = g.stops.iter().map(|&(at, c)| GradientStop::new(at as f32, Color::rgb8(c[0], c[1], c[2]))).collect();
     let mut paint = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
@@ -774,8 +795,12 @@ pub fn image_trace_target(s: &Session, p: &Value) -> Result<NodeId> {
 fn target_image(s: &Session, c: &str, p: &Value) -> Result<(NodeId, Box<ImageObject>)> {
     let roots = root_ids(s, p)?;
     let d = &s.doc()?.doc;
+    // The source image an Image Trace object keeps is traced through that object, so it is never
+    // the object traced, and naming only such images is an error.
+    let source = |r: &NodeId| is_trace_source(d, *r);
     roots
         .iter()
+        .filter(|r| !source(r))
         .find_map(|r| {
             let n = d.node(*r)?;
             match &n.kind {
@@ -787,7 +812,10 @@ fn target_image(s: &Session, c: &str, p: &Value) -> Result<(NodeId, Box<ImageObj
                 _ => None,
             }
         })
-        .ok_or_else(|| bad(c, "select an image (or an Image Trace group)"))
+        .ok_or_else(|| match roots.iter().find(|r| source(r)) {
+            Some(r) => bad(c, format!("object {} is the source image of an Image Trace object: trace that object", r.0)),
+            None => bad(c, "select an image (or an Image Trace group)"),
+        })
 }
 
 /// What command `c` with params `p` traces, and how, from the session: everything but the trace.
@@ -874,15 +902,15 @@ fn trace_now(inputs: &TraceInputs, params: &tr::TraceParams, steps: &(dyn Fn(u64
 }
 
 /// Pixel space of a `size` raster decoded from `img` → the image object's pixel space → document.
-fn raster_xf(img: &ImageObject, size: (u32, u32)) -> vectorcraft_geom::Affine {
+fn raster_xf(img: &ImageObject, size: (u32, u32)) -> craft_geom::Affine {
     let sx = img.width.max(1) as f64 / size.0.max(1) as f64;
     let sy = img.height.max(1) as f64 / size.1.max(1) as f64;
-    img.xf * vectorcraft_geom::Affine::scale_non_uniform(sx, sy)
+    img.xf * craft_geom::Affine::scale_non_uniform(sx, sy)
 }
 
 /// Whether `xf` scales every direction alike (turning and mirroring allowed): its axes keep equal
 /// lengths and stay at right angles.
-fn scales_alike(xf: vectorcraft_geom::Affine) -> bool {
+fn scales_alike(xf: craft_geom::Affine) -> bool {
     let [a, b, c, d, _, _] = xf.as_coeffs();
     let (across, down) = (a * a + b * b, c * c + d * d);
     let t = across + down;
@@ -891,7 +919,7 @@ fn scales_alike(xf: vectorcraft_geom::Affine) -> bool {
 
 /// The smallest length that `xf` scales a unit vector to (its smaller singular value): the
 /// difference of the lengths of its turning part and its stretching part.
-fn least_scale(xf: vectorcraft_geom::Affine) -> f64 {
+fn least_scale(xf: craft_geom::Affine) -> f64 {
     let [a, b, c, d, _, _] = xf.as_coeffs();
     let turning = ((a + d) / 2.0).hypot((b - c) / 2.0);
     let stretching = ((a - d) / 2.0).hypot((b + c) / 2.0);
@@ -905,7 +933,7 @@ fn least_scale(xf: vectorcraft_geom::Affine) -> f64 {
 /// down, as each side is rounded.) `None` when `img_xf` stretches one direction more than another
 /// or is degenerate, where a stroke of any one width would cover more pixels across some edges
 /// than across others.
-fn seam_unit(img_xf: vectorcraft_geom::Affine, xf: vectorcraft_geom::Affine) -> Option<f64> {
+fn seam_unit(img_xf: craft_geom::Affine, xf: craft_geom::Affine) -> Option<f64> {
     let least = least_scale(xf);
     (scales_alike(img_xf) && least.is_finite() && least > 0.0).then_some(least)
 }
@@ -983,7 +1011,7 @@ const SEAM_OUTLINE_ANCHORS: usize = 6;
 /// butt caps and round joins, as the strokes have.
 fn outlined_seam(tp: &mut tr::TracedPath) {
     if let Some(width) = tp.stroke.take() {
-        tp.path = vectorcraft_pathops::outline_stroke(&tp.path, width, vectorcraft_pathops::Cap::Butt, vectorcraft_pathops::Join::Round, 4.0);
+        tp.path = craft_pathops::outline_stroke(&tp.path, width, craft_pathops::Cap::Butt, craft_pathops::Join::Round, 4.0);
     }
 }
 
@@ -1076,10 +1104,12 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         let recorded = serde_json::to_value(&q.params).map_err(|e| EngineError::Other(e.to_string()))?;
         s.note_journal("savedPreset", recorded);
     }
-    // A trace handed in for these very inputs ([`TraceRun`]), else one made now.
+    // A trace handed in for these very inputs ([`TraceRun`]), else one made now. A script's trace
+    // stops when the script is asked to stop.
+    let stop = s.script_in_run.then(|| s.script_interrupt());
     let Traced { raster, res, seams: seam_fills, .. } = match s.trace_hand_off.take() {
         Some(traced) if traced.inputs == inputs => traced,
-        _ => trace_now(&inputs, &trace, &|_, _| true)?,
+        _ => trace_now(&inputs, &trace, &|_, _| stop.as_ref().is_none_or(|i| !i.is_set()))?,
     };
     let TraceInputs { target, image: img, .. } = inputs;
     let mut warnings = keep_warnings(&trace, &res);
@@ -1098,8 +1128,13 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
     for (rgb, paint) in &library {
         by_color.entry(*rgb).or_insert(paint);
     }
+    // A stop asked for after the trace's last check, or while a handed-in trace is applied, does
+    // not commit the trace.
+    if stop.as_ref().is_some_and(|i| i.is_set()) {
+        return Err(EngineError::Cancelled);
+    }
     let id = s.edit(label, |d, sel| {
-        let src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
+        let mut src = d.node(target).cloned().ok_or(EngineError::NoNode(target))?;
         let mut image = if is_trace_group(&src) {
             src.children()
                 .and_then(|c| c.first())
@@ -1189,7 +1224,7 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
             let corners: Vec<Point> = f.clip.subpaths.iter().flat_map(|sp| sp.anchors.iter().map(|a| xf * a.p)).collect();
             let inside = within_box(&corners, art);
             if inside.len() >= 3 {
-                let mut clip = shape_node(d, vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&inside, true)), None);
+                let mut clip = shape_node(d, craft_geom::PathData::single(craft_geom::SubPath::polyline(&inside, true)), None);
                 if let NodeKind::Path { clipping, .. } = &mut clip.kind {
                     *clipping = true;
                 }
@@ -1206,6 +1241,24 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
         let gid = d.alloc_id();
         let mut g = Node::group(gid, children);
         g.name = if expand { None } else { Some(TRACE_NAME.into()) };
+        // Tracing again keeps the tracing's note, tags and URL, including when expanding.
+        // Without expansion, it also keeps the tracing's other object settings.
+        if is_trace_group(&src) {
+            // The attributes move from `src`, this edit's own copy of the tracing, without another copy.
+            if src.extras().attrs.is_some() {
+                g.extras_mut().attrs = src.extras_mut().attrs.take();
+            }
+            if !expand {
+                g.visible = src.visible;
+                g.locked = src.locked;
+                g.opacity = src.opacity;
+                g.blend = src.blend;
+                g.isolate = src.isolate;
+                g.knockout = src.knockout;
+                g.knockout_shape = src.knockout_shape;
+                g.appearance = src.appearance.clone();
+            }
+        }
         if !expand {
             // Tracing again keeps the object's view unless another is asked for, and the Split
             // view's divider.
@@ -1215,6 +1268,10 @@ pub(super) fn trace_make(s: &mut Session, p: &Value, expand: bool) -> Result<Val
                 t["split"] = split.clone();
             }
             g.extras_mut().trace = Some(Box::new(t));
+            // Records the objects this trace made: every object in the tracing.
+            let mut made = vec![];
+            g.walk(&mut |n| made.push(n.id));
+            g.set_trace_made(&vectorcraft_doc::TraceMade::of(made.into_iter().filter(|i| *i != gid)));
         }
         let (par, idx, _) = d.position(target).ok_or(EngineError::NoNode(target))?;
         d.remove(target)?;
@@ -1386,7 +1443,8 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
             n.name = None;
             n.extras_mut().trace = None;
             if let Some(ch) = n.children_mut() {
-                ch.retain(|c| !matches!(c.kind, NodeKind::Image(_)));
+                let source = ch.first().map(|c| c.id);
+                ch.retain(|c| Some(c.id) != source);
             }
             if by_color {
                 let items = d.node(*g).and_then(Node::children).cloned().unwrap_or_default();
@@ -1407,7 +1465,7 @@ pub(super) fn trace_expand(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod color_group_tests {
     use super::*;
-    use vectorcraft_geom::{PathData, SubPath};
+    use craft_geom::{PathData, SubPath};
 
     fn area(d: &mut Document, x0: f64, y0: f64, x1: f64, y1: f64, color: Color) -> Arc<Node> {
         let path = PathData::single(SubPath::polyline(&[Point::new(x0, y0), Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)], true));
@@ -1586,6 +1644,8 @@ mod trace_limit_tests {
         // anchors each.
         let strokes = |f: &tr::SeamFills| f.strokes.iter().map(|tp| tp.path.anchor_count()).sum::<usize>();
         let outlined = seams_within(&res, &params, (24, 16), MAX_TRACE_ANCHORS, true, &go).unwrap().unwrap();
+        assert!(!outlined.strokes.is_empty(), "{res:?}");
+        assert_eq!(outlined.strokes.len(), all.as_ref().unwrap().strokes.len(), "one outline for each seam fill: {outlined:?}");
         assert!(outlined.strokes.iter().all(|tp| tp.stroke.is_none() && !tp.path.is_empty()), "{outlined:?}");
         let n = strokes(all.as_ref().unwrap());
         assert!(strokes(&outlined) <= SEAM_OUTLINE_ANCHORS * n, "{} outline anchors, {n} stroke anchors", strokes(&outlined));
@@ -1618,7 +1678,7 @@ mod trace_limit_tests {
 
     #[test]
     fn within_box_cuts_a_turned_box_to_a_box() {
-        use vectorcraft_geom::{Point, Rect};
+        use craft_geom::{Point, Rect};
         // A square turned by 45° in a smaller box: each side cuts a corner off, 8 corners.
         let diamond = [Point::new(0.0, -10.0), Point::new(10.0, 0.0), Point::new(0.0, 10.0), Point::new(-10.0, 0.0)];
         let cut = super::within_box(&diamond, Rect::new(-6.0, -6.0, 6.0, 6.0));
@@ -1634,7 +1694,7 @@ mod trace_limit_tests {
     #[test]
     fn seams_are_strokes_only_where_the_image_is_scaled_alike_every_way() {
         use super::seam_unit;
-        use vectorcraft_geom::Affine;
+        use craft_geom::Affine;
         assert_eq!(seam_unit(Affine::scale(2.0), Affine::scale(2.0)), Some(2.0));
         assert_eq!(seam_unit(Affine::new([-2.0, 0.0, 0.0, 2.0, 5.0, 7.0]), Affine::new([-2.0, 0.0, 0.0, 2.0, 5.0, 7.0])), Some(2.0));
         // Turned and scaled alike at any angle, rounding included.

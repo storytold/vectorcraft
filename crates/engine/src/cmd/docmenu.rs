@@ -5,9 +5,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::Vec2;
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, Guide, Node, NodeId, NodeKind, SavedSelection, Selection, TextKind};
-use vectorcraft_geom::Vec2;
 
 use super::edit::selected_roots;
 use super::panelcmds::artboard_at;
@@ -202,7 +202,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Guide",
             [],
             None,
-            "{vertical: bool, pos: pt (x for vertical, y for horizontal), artboard?: index (0-based whole number; an artboard guide: it runs across that artboard only and moves, is copied and is deleted with it; default, or null, a canvas guide, across the whole canvas), layer?: id (the layer it is on, shown, hidden, locked and deleted with it; default the current layer)} → {index}",
+            "{vertical: bool, pos: pt (x for vertical, y for horizontal), artboard?: index (0-based whole number; an artboard guide: it runs across that artboard only and moves, is copied and is deleted with it; default: a canvas guide, across the whole canvas), layer?: id (the layer it is on, shown, hidden, locked and deleted with it; default the current layer)} → {index}",
             has_doc,
             guide_add
         ),
@@ -754,7 +754,7 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         for &(_, parent, a, b) in &lines {
             let id = d.alloc_id();
             let look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
-            d.insert(parent, usize::MAX, Node::path(id, vectorcraft_geom::shapes::line(a, b), look))?;
+            d.insert(parent, usize::MAX, Node::path(id, craft_geom::shapes::line(a, b), look))?;
             made.push(id);
         }
         d.retain_guides(sel, |g| !lines.iter().any(|l| Some(l.0) == g.id));
@@ -990,14 +990,7 @@ pub(crate) fn guide_move(s: &mut Session, p: &Value) -> Result<Value> {
     switch_or(p, "interpolate", false, "guide.move")?;
     if !s.doc()?.selection.is_empty() {
         let ids = super::edit::selected_roots(s)?;
-        return super::object::apply_transform(
-            s,
-            if copy { "Copy Guide" } else { "Move Guide" },
-            ids,
-            vectorcraft_geom::Affine::translate((dx, dy)),
-            p,
-            true,
-        );
+        return super::object::apply_move(s, if copy { "Copy Guide" } else { "Move Guide" }, ids, (dx, dy), p);
     }
     s.edit(if copy { "Copy Guide" } else { "Move Guide" }, |d, sel| {
         let mut copies = vec![];

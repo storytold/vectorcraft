@@ -79,6 +79,7 @@ fn file_names(dir: &std::path::Path) -> Vec<String> {
 
 /// Windows does not allow replacing a read-only file or writing into it, so the write fails.
 #[cfg(windows)]
+// test-lint: allow never-run Windows only; CI runs tests on Linux and FreeBSD
 #[test]
 fn a_rename_that_only_changes_case_and_cannot_be_written_keeps_the_old_file() {
     let root = fresh_dir("rename-case-fails");
@@ -155,6 +156,24 @@ fn a_write_reads_the_file_it_replaces_only_one_byte_past_the_new_length() {
     assert!(!holds(&[1, 2, 3, 4][..], &[1, 2, 3]));
     assert!(!holds(&[1, 2][..], &[1, 2, 3]));
     assert!(holds(&[][..], &[]));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_plain_capped_read_refuses_a_link_and_reads_a_plain_file() {
+    use crate::store::{NOT_PLAIN, read_capped_plain};
+    let root = fresh_dir("plain-read");
+    let target = root.join("target.bin");
+    std::fs::write(&target, b"outside").unwrap();
+    let link = root.join("profile.vectorcraft");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_eq!(read_capped_plain(&link, 100), Err(NOT_PLAIN.to_string()));
+    let folder = root.join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    assert_eq!(read_capped_plain(&folder, 100), Err(NOT_PLAIN.to_string()));
+    assert_eq!(read_capped_plain(&target, 100), Ok(b"outside".to_vec()));
+    assert_eq!(read_capped_plain(&target, 7), Ok(b"outside".to_vec()));
+    assert!(read_capped_plain(&target, 6).is_err());
 }
 
 #[test]

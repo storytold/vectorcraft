@@ -4,16 +4,16 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
+use craft_geom::{Anchor, CubicBez, PathData, Point, SubPath};
 use serde_json::Value;
 use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineJoin, Node, NodeId, StrokeLayer};
-use vectorcraft_geom::{Anchor, CubicBez, PathData, Point, SubPath};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, LineJoin, Node, NodeId, RasterColorModel, StrokeLayer};
 use vectorcraft_three_d::Facet;
 
 use super::{
     CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE, INFLATE, Profile, ROTATE, built_solids, facets, geometry, has_solid, is_container, is_plane,
-    is_three_d, label_of, members, object_profile, region, reshape_members, resolve, resolve_for, solid, solid_paint_sources, solid_parts,
-    union_bounds,
+    is_three_d, label_of, members, object_face_limit, object_profile, region, reshape_members, resolve, resolve_for, solid, solid_paint_sources,
+    solid_parts, union_bounds,
 };
 use crate::{GeomContext, is_geometry};
 
@@ -21,12 +21,98 @@ use crate::{GeomContext, is_geometry};
 pub(crate) const MAX_WIRE_EDGES: usize = 1_000_000;
 
 /// The parameter that holds a 3D effect's render settings: an object whose `mode` is one of
-/// [`RENDER_MODES`].
+/// [`RENDER_MODES`], with the rendered image's `quality` ([`RENDER_QUALITIES`]), `resolution`,
+/// `background` ([`RENDER_BACKGROUNDS`]) and `colorModel` ([`RENDER_COLOR_MODELS`]).
 pub const RENDER: &str = "render";
 
 /// The render modes of a 3D effect: `shaded` draws the lit faces, `wireframe` the edges of every
-/// face ([`renders_wireframe`]).
-pub const RENDER_MODES: [&str; 2] = ["shaded", "wireframe"];
+/// face ([`renders_wireframe`]), and `rendered` an image of the lit solid with the shadows of its
+/// lights ([`render_settings`]).
+pub const RENDER_MODES: [&str; 3] = ["shaded", "wireframe", "rendered"];
+
+/// The qualities of the rendered image, from fastest to finest: 1, 2 × 2 and 3 × 3 samples a pixel
+/// ([`RenderSettings::samples`]). VectorCraft's own values.
+pub const RENDER_QUALITIES: [&str; 3] = ["low", "medium", "high"];
+
+/// What the rendered image shows where no surface is: nothing, or white.
+pub const RENDER_BACKGROUNDS: [&str; 2] = ["transparent", "white"];
+
+/// The color models of the rendered image, the ids of [`RasterColorModel`]: RGB pixels in every
+/// document, grayscale, or two pixel values, black and white on a white background and black and
+/// transparent on a transparent one.
+pub const RENDER_COLOR_MODELS: [&str; 3] = ["document", "grayscale", "bitmap"];
+
+/// The index in [`RENDER_QUALITIES`] of the quality a `render` without one takes (VectorCraft's own
+/// default).
+const DEFAULT_QUALITY: usize = 1;
+
+/// The settings of a 3D effect's rendered image ([`render_settings`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RenderSettings {
+    /// The quality, as an index into [`RENDER_QUALITIES`] (0 low, 1 medium, 2 high).
+    pub quality: usize,
+    /// Pixels per inch, 1 to 2400; `None` takes Document Raster Effects Settings › Resolution.
+    pub resolution: Option<f64>,
+    /// A white background, which makes the image opaque; otherwise it is transparent where no
+    /// surface or shadow is.
+    pub white: bool,
+    /// The image's color model, applied after the background.
+    pub color_model: RasterColorModel,
+}
+
+impl RenderSettings {
+    /// The samples a pixel takes along each side at this quality: 1, 2 or 3.
+    pub fn samples(&self) -> u32 {
+        self.quality.min(2) as u32 + 1
+    }
+}
+
+/// The settings of the image 3D effect `id` with parameters `p` draws, when its `render` passes
+/// [`validate_render`] and sets `mode` to `rendered`; `None` otherwise, when the effect draws its
+/// shaded faces or its wireframe (a loaded file whose `render` breaks the rules draws shaded).
+pub fn render_settings(id: &str, p: &Value) -> Option<RenderSettings> {
+    let render = p.get(RENDER).filter(|_| TAKES_RENDER.contains(&id))?;
+    if check_render(render).is_err() || render.get("mode").and_then(Value::as_str) != Some("rendered") {
+        return None;
+    }
+    let quality = render.get("quality").and_then(Value::as_str).and_then(|q| RENDER_QUALITIES.iter().position(|k| *k == q));
+    Some(RenderSettings {
+        quality: quality.unwrap_or(DEFAULT_QUALITY),
+        resolution: render.get("resolution").and_then(Value::as_f64),
+        white: render.get("background").and_then(Value::as_str) == Some("white"),
+        color_model: render
+            .get("colorModel")
+            .and_then(Value::as_str)
+            .and_then(|m| RasterColorModel::ALL.into_iter().find(|c| c.id() == m))
+            .unwrap_or_default(),
+    })
+}
+
+/// Does effect `fx` draw as a rendered image ([`render_settings`])?
+pub fn renders_image(fx: &Effect) -> bool {
+    render_settings(&fx.id, &fx.params).is_some()
+}
+
+/// The message a `render` that breaks the rules of [`validate_render`] is refused with.
+const RENDER_RULES: &str = "`render` must be an object holding only mode (shaded, wireframe or rendered), quality (low, medium or high), \
+                            resolution (null or a number from 1 to 2400), background (transparent or white) and colorModel \
+                            (document, grayscale or bitmap)";
+
+/// Check one `render` value against [`RENDER_RULES`].
+fn check_render(render: &Value) -> Result<(), String> {
+    let one_of = |v: &Value, list: &[&str]| v.as_str().is_some_and(|s| list.contains(&s));
+    let valid = render.as_object().is_some_and(|fields| {
+        fields.iter().all(|(key, value)| match key.as_str() {
+            "mode" => one_of(value, &RENDER_MODES),
+            "quality" => one_of(value, &RENDER_QUALITIES),
+            "background" => one_of(value, &RENDER_BACKGROUNDS),
+            "colorModel" => one_of(value, &RENDER_COLOR_MODELS),
+            "resolution" => value.is_null() || value.as_f64().is_some_and(|r| (1.0..=2400.0).contains(&r)),
+            _ => false,
+        })
+    });
+    if valid { Ok(()) } else { Err(RENDER_RULES.into()) }
+}
 
 /// The 3D effects that take [`RENDER`]: the 3D and Materials panel's Extrude & Bevel, Revolve,
 /// Inflate and Rotate. The 3D (Classic) effects have their own Wireframe surface.
@@ -50,17 +136,15 @@ pub(crate) fn wireframe_params(id: &str, p: &Value) -> bool {
 }
 
 /// Check the render settings in 3D effect `id`'s parameters `p`: `render`, when given to one of the
-/// effects in [`TAKES_RENDER`], is an object that holds only `mode`, one of [`RENDER_MODES`] (a
-/// missing `mode` is `shaded`). The 3D (Classic) effects refuse it as a parameter they do not take.
+/// effects in [`TAKES_RENDER`], is an object that holds only `mode` (one of [`RENDER_MODES`]),
+/// `quality` (one of [`RENDER_QUALITIES`]), `resolution` (`null`, or a number from 1 to 2400 pixels
+/// per inch), `background` (one of [`RENDER_BACKGROUNDS`]) and `colorModel` (one of
+/// [`RENDER_COLOR_MODELS`]). A key left out takes its default: `shaded`, `medium`, the document's
+/// raster effects resolution, `transparent` and `document`. The 3D (Classic)
+/// effects refuse it as a parameter they do not take.
 pub(crate) fn validate_render(id: &str, p: &Value) -> Result<(), String> {
     let Some(render) = p.get(RENDER).filter(|_| TAKES_RENDER.contains(&id)) else { return Ok(()) };
-    let valid = render
-        .as_object()
-        .is_some_and(|fields| fields.iter().all(|(key, value)| key == "mode" && value.as_str().is_some_and(|m| RENDER_MODES.contains(&m))));
-    if !valid {
-        return Err("`render` must be an object holding only `mode`, set to shaded or wireframe".into());
-    }
-    Ok(())
+    check_render(render)
 }
 
 /// The art a 3D effect in wireframe mode draws for object `id` in place of its shaded faces: a group
@@ -243,7 +327,11 @@ fn solid_face_paths(doc: Option<&Document>, n: &Node) -> Result<FacesAndShadow, 
 pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFace>, String> {
     let label = label_of(&fx.id);
     let b = union_bounds(shapes).ok_or_else(|| format!("{label} requires a shape with at least two anchors"))?;
-    let p = crate::merged_params(&fx.id, &fx.params);
+    let mut p = crate::merged_params(&fx.id, &fx.params);
+    // The edges are those of the faces the default material builds, whatever the effect's material.
+    if let Some(material) = p.get_mut(super::MATERIAL) {
+        *material = Value::Object(serde_json::Map::new());
+    }
     let classic = fx.id == CLASSIC_EXTRUDE || fx.id == CLASSIC_ROTATE;
     let face = |f: &Facet| WireFace { path: f.path(), stroke: if classic { super::classic::stroke_width(f, &p) } else { super::seam_width(f) } };
     let mut out = vec![];
@@ -258,7 +346,7 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFac
     }
     let (parts, bounds) = solid_parts(shapes, b);
     // The solids the art draws, each past the limits of the object's solids together as it is.
-    for f in built_solids(&fx.id, &p, &parts, bounds, vectorcraft_three_d::MAX_OBJECT_FACES) {
+    for f in built_solids(&fx.id, &p, &parts, bounds, object_face_limit()) {
         out.extend(f?.iter().flatten().map(face));
     }
     Ok(out)

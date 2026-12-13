@@ -181,7 +181,9 @@ fn plugins_are_listed_in_the_object_and_effect_menus() {
 
 #[test]
 fn filter_dialog_previews_and_commits_one_undo_step() {
-    let mut h = window(app());
+    let mut app = app();
+    app.canvas.worker_started = true; // Canvas uploads finish within the frame being asserted.
+    let mut h = window(app);
     h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(DESATURATE)})).unwrap();
     let id = red_rect(h.state_mut());
     let undo = h.state().session.doc().unwrap().history.undo.len();
@@ -189,12 +191,38 @@ fn filter_dialog_previews_and_commits_one_undo_step() {
     step(&mut h);
     assert!(top(h.state()).is_some(), "dialog open");
     assert_eq!(fields(h.state())["amount"], json!(100.0));
+    // A click in the visible slider must reach the same values the live preview reads.
+    use egui_kittest::kittest::Queryable as _;
+    // Let the modal finish its opening placement before reading a widget's screen bounds.
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    let at = h.get_by_role(egui::accesskit::Role::Dialog).get_by_role(egui::accesskit::Role::Slider).rect().center();
+    h.input_mut().events.push(egui::Event::PointerMoved(at));
+    step(&mut h);
+    for pressed in [true, false] {
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        step(&mut h);
+    }
+    let clicked = fields(h.state());
+    assert!(clicked["amount"].as_f64().is_some_and(|amount| amount > 0.0 && amount < 100.0), "slider at {at:?}: {clicked}");
     // Agents set fields like `ui.dialog.set` does; the frame previews them.
     set_field(&mut h, "amount", json!(50)).unwrap();
     step(&mut h);
     assert!(h.state().session.in_interaction(), "previewing");
-    let [r, g, _] = fill_rgb(h.state(), id);
-    assert!(r < 1.0 && g > 0.0, "half desaturated on the canvas: {r} {g}");
+    let [r, g, b] = fill_rgb(h.state(), id);
+    for (got, want) in [(r, 0.6063), (g, 0.1063), (b, 0.1063)] {
+        assert!((got - want).abs() < 1e-4, "half desaturated on the canvas: {r} {g} {b}");
+    }
+    step(&mut h);
+    let (shown, _) = h.state().canvas.shown.as_ref().expect("a rendered canvas frame");
+    let shown_fill = shown.node(id).unwrap().appearance.fill_paint().color().unwrap().to_rgb_uncalibrated();
+    assert_eq!(shown_fill, fill_rgb(h.state(), id), "the canvas showed the preview before OK");
     answer(&mut h, true);
     assert!(top(h.state()).is_none());
     let st = h.state().session.doc().unwrap();
@@ -904,6 +932,97 @@ fn a_plugin_command_given_other_params_opens_no_dialog() {
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
+/// One control request to the app `h` draws, answered once its frames have run it.
+fn control(h: &mut Window, tx: &std::sync::mpsc::Sender<craft::automation::ControlRequest>, method: &str, params: Value) -> Value {
+    let ctx = h.ctx.clone();
+    let (req, reply) = craft::automation::ControlRequest::new(method, params);
+    tx.send(req).unwrap();
+    for _ in 0..8 {
+        h.state_mut().run_control(&ctx);
+        step(h);
+        if let Ok(r) = reply.try_recv() {
+            return r;
+        }
+    }
+    reply.try_recv().unwrap()
+}
+
+/// `ui.menu.invoke` on a plug-in command with parameters opens its dialog, as a click on its menu
+/// item does, and so does `ui.paramDialog` given no params: the manifest's rows at their defaults,
+/// and OK runs the command as one undo step. `engine.execute` runs it at once.
+#[test]
+fn control_requests_open_a_plugin_commands_dialog() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h = window(app().with_control(rx));
+    let id = "test.ui.cmds.control";
+    let size = vectorcraft_engine::cmd::plugin::command_id(id, "size");
+    h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&commands_plugin(id))})).unwrap();
+    let undos = |h: &Window| h.state().session.doc().unwrap().history.undo.len();
+    let requests = [
+        ("ui.menu.invoke", json!({"command": size, "params": {}})),
+        ("ui.menu.invoke", json!({"command": size, "params": {"ids": null}})),
+        ("engine.execute", json!({"command": "ui.paramDialog", "params": {"command": size, "label": "Size", "params": {}}})),
+        ("engine.execute", json!({"command": "ui.paramDialog", "params": {"command": size, "label": "Size", "params": {"ids": null}}})),
+    ];
+    for (method, params) in requests {
+        let undo = undos(&h);
+        let r = control(&mut h, &tx, method, params);
+        assert_eq!(r["ok"], true, "{method}: {r}");
+        assert!(h.state().plugin_dialog.is_some(), "{method} opens the command's own dialog");
+        assert_eq!(dialog_runs(h.state()), Some((size.clone(), None)));
+        assert_eq!(fields(h.state())["by"], json!(2.0), "{method}: the manifest's row at its default");
+        assert_eq!(undos(&h), undo, "{method}: nothing runs before OK");
+        answer(&mut h, true);
+        let st = h.state().session.doc().unwrap();
+        assert_eq!((st.history.undo.len(), st.history.undo.last().unwrap().label.as_str()), (undo + 1, "Size"), "{method}");
+    }
+    let undo = undos(&h);
+    let r = control(&mut h, &tx, "engine.execute", json!({"command": size, "params": {}}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(h.state().plugin_dialog.is_none(), "engine.execute opens no dialog");
+    assert_eq!(undos(&h), undo + 1, "engine.execute runs the command");
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+#[test]
+fn control_plugin_confirmation_reports_failure_and_keeps_fields() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut h = window(app().with_control(rx));
+    let id = "test.ui.cmds.control.failure";
+    let size = vectorcraft_engine::cmd::plugin::command_id(id, "size");
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Retry","kind":"filter","commands":[{{"id":"size","label":"Size","params":{{"by":{{"type":"number","min":0,"max":10,"default":2}}}}}}]}}"#
+    );
+    let triangle = r#"{"objects":[{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[5,0]},{"p":[5,5]}]}]}}]}"#;
+    let wasm =
+        wat::parse_str(tpl::when_given_else(&manifest, tpl::Given::Params, r#""by":2"#, r#"{"error":"Choose another size"}"#, triangle)).unwrap();
+    h.state_mut().run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    red_rect(h.state_mut());
+    for (method, params) in [
+        ("ui.menu.invoke", json!({"command": size, "params": {}})),
+        ("engine.execute", json!({"command": "ui.paramDialog", "params": {"command": size, "params": {}}})),
+    ] {
+        let undo = h.state().session.doc().unwrap().history.undo.len();
+        assert_eq!(control(&mut h, &tx, method, params)["ok"], true);
+        let dialog = top(h.state()).unwrap();
+        let r = control(&mut h, &tx, "ui.dialog.confirm", json!({"dialog": "top"}));
+        assert_eq!(r["ok"], false, "{method}: {r}");
+        assert!(r.to_string().contains("Choose another size"), "{r}");
+        assert_eq!(top(h.state()), Some(dialog));
+        assert_eq!(fields(h.state())["by"], json!(2.0));
+        assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo);
+        set_field(&mut h, "by", json!(3)).unwrap();
+        let r = control(&mut h, &tx, "ui.dialog.confirm", json!({"dialog": "top"}));
+        assert_eq!(r["ok"], true, "{r}");
+        answer(&mut h, true);
+        assert!(top(h.state()).is_none());
+        assert!(!h.state().session.in_interaction());
+        assert_eq!(h.state().session.doc().unwrap().history.undo.len(), undo + 1);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+    }
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+}
+
 /// The `grant` and `allowHeavy` that `ui.installPlugin` is given approve nothing: it asks all the
 /// same, and what OK would approve comes from the manifest. A module with nothing to approve
 /// installs without either.
@@ -1024,6 +1143,83 @@ fn opening_a_javascript_manifest_by_path_does_not_read_it_first() {
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(r, Ok(Value::Null));
     assert_eq!(vectorcraft_plugins::registry::get(id).and_then(|p| p.script().map(str::to_string)).as_deref(), Some("open.js"));
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// A selection made in the UI pass, after the frame's background work (as a click on the canvas or
+/// a panel makes it), reaches a plug-in that reacts to `selection.changed` before that pass ends:
+/// nothing is left for a later delivery.
+#[test]
+fn a_change_made_in_a_ui_pass_is_delivered_in_that_pass() {
+    let mut app = app();
+    app.session.allow_plugin_grants_from_requests();
+    let id = "test.UI.ui_pass_events";
+    let grant = json!(["progress", "events"]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Pass Events","kind":"filter","api":2,"permissions":{grant},"events":["selection.changed"]}}"#);
+    // The handler writes the event as an information line, which the status bar does not show, so
+    // the plug-in leaves the status bar of other tests' sessions alone.
+    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})).unwrap();
+    let r = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("select.none", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+    let pass = |app: &mut VectorcraftApp, select: bool| {
+        crate::testing::part_frame(app, &ctx, egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |app, ui| {
+            app.tick(ui.ctx());
+            if select {
+                app.session.execute("select.set", &json!({"ids": [r]})).unwrap();
+            }
+            app.ui(ui);
+        });
+    };
+    // The window lays itself out in the first two passes.
+    pass(&mut app, false);
+    pass(&mut app, false);
+    let _ = VectorcraftApp::take_event_notices_taken();
+    pass(&mut app, true);
+    let ran = VectorcraftApp::take_event_notices_taken().into_iter().filter(|n| n.plugin == id && n.event == "selection.changed").count();
+    assert_eq!(ran, 1, "the handler ran in the pass that made the change");
+    app.session.deliver_plugin_events();
+    let left: Vec<String> = app.session.take_plugin_event_notices().into_iter().filter(|n| n.plugin == id).map(|n| n.text).collect();
+    assert!(left.is_empty(), "delivered in the pass that made the change, not later: {left:?}");
+    assert_eq!(app.session.doc().unwrap().selection.objects.len(), 1, "the selection was made");
+    app.run("plugin.remove", json!({"id": id})).unwrap();
+}
+
+/// Escape leaving isolation mode restores the selection from before entry after the window's
+/// panels and dialogs are drawn; the plug-in that reacts to `selection.changed` is still given the
+/// change in that pass.
+#[test]
+fn a_selection_a_window_key_changes_is_delivered_in_that_pass() {
+    let mut app = app();
+    app.session.allow_plugin_grants_from_requests();
+    let id = "test.UI.window_key_events";
+    let grant = json!(["progress", "events"]);
+    let manifest = format!(r#"{{"id":"{id}","name":"Key Events","kind":"filter","api":2,"permissions":{grant},"events":["selection.changed"]}}"#);
+    let wasm = wat::parse_str(tpl::reacting(&manifest, tpl::HOST_IMPORTS, tpl::LOG_EVENT)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant, "replace": true})).unwrap();
+    let a = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    let b = app.run("shape.rectangle", json!({"x": 40, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let g = app.run("object.group", json!({})).unwrap()["id"].clone();
+    app.run("object.isolate", json!({"id": g})).unwrap();
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    super::synthetic::key_frame(&mut app, &ctx, vec![]);
+    super::synthetic::key_frame(&mut app, &ctx, vec![]);
+    app.session.deliver_plugin_events();
+    let _ = app.session.take_plugin_event_notices();
+    let _ = VectorcraftApp::take_event_notices_taken();
+    let before = app.session.doc().unwrap().selection.objects.clone();
+    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    super::synthetic::key_frame(&mut app, &ctx, vec![esc]);
+    assert_ne!(app.session.doc().unwrap().selection.objects, before, "Escape left isolation and restored the selection");
+    let ran = VectorcraftApp::take_event_notices_taken().into_iter().filter(|n| n.plugin == id && n.event == "selection.changed").count();
+    assert_eq!(ran, 1, "the handler ran in the pass of the key");
+    app.session.deliver_plugin_events();
+    let left: Vec<String> = app.session.take_plugin_event_notices().into_iter().filter(|n| n.plugin == id).map(|n| n.text).collect();
+    assert!(left.is_empty(), "delivered in the pass of the key, not later: {left:?}");
     app.run("plugin.remove", json!({"id": id})).unwrap();
 }
 

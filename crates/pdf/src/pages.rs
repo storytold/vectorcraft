@@ -131,16 +131,19 @@ const UNREADABLE_NOTE: &str = "an array in it is damaged and can't be read";
 /// functions, color spaces or calculator procedures nested too deep ([`NESTED_NOTE`]). Every
 /// object is looked at, and every array, dictionary and stream written inside one, wherever it
 /// is used from: the interpreter builds functions and color spaces from resources, shadings,
-/// images, patterns, masks and graphics states alike.
+/// images, patterns, masks and graphics states alike. The stream holding the editing data is
+/// decoded only within its own limit ([`crate::streams::editing_refused`]), so a native document
+/// past 256 MB doesn't refuse the file.
 fn hostile(pdf: &Pdf) -> Option<String> {
     let xref = pdf.xref();
     let mut known = HashMap::new();
+    let editing = crate::editing::editing_stream_id(pdf);
     // The objects of the file, then what each holds directly (64 deep at most: the reader's cap).
     let mut pending: Vec<Object<'_>> = pdf.objects().into_iter().collect();
     while let Some(o) = pending.pop() {
         // A stream's own checks come first: a calculator function is decoded below.
         if let Object::Stream(s) = &o
-            && let Some(r) = refused(s)
+            && let Some(r) = if Some(s.obj_id()) == editing { crate::streams::editing_refused(s) } else { refused(s) }
         {
             return Some(stream_note(pdf, s, r));
         }
@@ -179,8 +182,8 @@ fn stream_note(pdf: &Pdf, s: &Stream<'_>, r: Refusal) -> String {
 }
 
 /// What the stream `id` with dictionary `dict` holds, for [`stream_note`]: an image (and its size
-/// in pixels), a form, a page's content, the editing data an `.ai` keeps in its first page's
-/// `PieceInfo`, or another stream.
+/// in pixels), a form, the editing data a PDF saved with Preserve Editing carries, a page's
+/// content, the editing data an `.ai` keeps in its first page's `PieceInfo`, or another stream.
 fn stream_kind(pdf: &Pdf, id: ObjectIdentifier, dict: &Dict<'_>) -> String {
     let subtype = dict.get::<Name<'_>>(b"Subtype");
     let subtype_is = |v: &[u8]| subtype.as_ref().is_some_and(|n| n.as_ref() == v);
@@ -190,6 +193,9 @@ fn stream_kind(pdf: &Pdf, id: ObjectIdentifier, dict: &Dict<'_>) -> String {
     }
     if subtype_is(b"Form") {
         return "a form in it".to_string();
+    }
+    if crate::editing::editing_stream_id(pdf) == Some(id) {
+        return "its editing data".to_string();
     }
     let is = |m: Option<MaybeRef<Object<'_>>>| matches!(m, Some(MaybeRef::Ref(r)) if ObjectIdentifier::from(r) == id);
     let pages = pdf.pages();
@@ -368,14 +374,33 @@ pub(crate) fn open_with_options(bytes: &[u8], password: Option<&str>, options: &
     })
 }
 
-/// How many times each buffer has been read as a PDF, by its address (tests).
+/// The number the next read as a PDF gets, and every read of a buffer by the buffer's address with
+/// its number (tests). A freed buffer's reads stay under its address, so a later buffer at the same
+/// address starts with them: count from a [`read_mark`] taken before that buffer exists.
 #[cfg(any(test, feature = "read-count"))]
-static READS: std::sync::Mutex<std::collections::BTreeMap<usize, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+type Reads = (u64, std::collections::BTreeMap<usize, Vec<u64>>);
+
+#[cfg(any(test, feature = "read-count"))]
+static READS: std::sync::Mutex<Reads> = std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
 
 /// How many times `bytes`, at its address, has been read as a PDF on any thread (tests).
 #[cfg(any(test, feature = "read-count"))]
 pub fn reads_of(bytes: &[u8]) -> usize {
-    READS.lock().ok().and_then(|r| r.get(&(bytes.as_ptr() as usize)).copied()).unwrap_or(0)
+    READS.lock().ok().and_then(|r| r.1.get(&(bytes.as_ptr() as usize)).map(Vec::len)).unwrap_or(0)
+}
+
+/// The number the next read as a PDF gets, for [`reads_of_since`] (tests).
+#[cfg(any(test, feature = "read-count"))]
+pub fn read_mark() -> u64 {
+    READS.lock().map(|r| r.0).unwrap_or(0)
+}
+
+/// How many times `bytes`, at its address, has been read as a PDF on any thread since `mark` was
+/// taken with [`read_mark`] (tests). Reads made before `mark`, such as reads of a freed buffer
+/// that had the same address, are not counted.
+#[cfg(any(test, feature = "read-count"))]
+pub fn reads_of_since(bytes: &[u8], mark: u64) -> usize {
+    READS.lock().ok().and_then(|r| r.1.get(&(bytes.as_ptr() as usize)).map(|reads| reads.iter().filter(|&&n| n >= mark).count())).unwrap_or(0)
 }
 
 /// [`open_with_options`] without looking at the file's objects ([`hostile`]): the reader builds its
@@ -384,8 +409,9 @@ pub fn reads_of(bytes: &[u8]) -> usize {
 fn open_structural_with_options(bytes: &[u8], password: Option<&str>, options: &craft::pdf::OpenOptions) -> Result<Pdf, PdfError> {
     #[cfg(any(test, feature = "read-count"))]
     if let Ok(mut reads) = READS.lock() {
-        let n = reads.entry(bytes.as_ptr() as usize).or_default();
-        *n = n.saturating_add(1);
+        let n = reads.0;
+        reads.0 = n.saturating_add(1);
+        reads.1.entry(bytes.as_ptr() as usize).or_default().push(n);
     }
     if is_postscript(bytes) {
         return Err(PdfError::PostScript);
@@ -762,5 +788,19 @@ mod tests {
         assert_eq!(super::decoded_size(418 << 20), "418 MB");
         assert_eq!(super::decoded_size(1 << 30), "1 GB");
         assert_eq!(super::decoded_size((1 << 30) + (1 << 20)), "1025 MB");
+    }
+
+    /// Reads made before a mark, as of a freed buffer whose address a new one takes, are not
+    /// counted from that mark; reads after it are.
+    #[test]
+    fn reads_since_a_mark_leave_out_earlier_reads_at_the_same_address() {
+        let bytes = b"not a pdf".to_vec();
+        let start = super::read_mark();
+        let _ = super::open_structural_with_options(&bytes, None, &super::open_options());
+        let mark = super::read_mark();
+        assert_eq!(super::reads_of_since(&bytes, start), 1, "the read from the start");
+        assert_eq!(super::reads_of_since(&bytes, mark), 0, "the read before the mark");
+        let _ = super::open_structural_with_options(&bytes, None, &super::open_options());
+        assert_eq!(super::reads_of_since(&bytes, mark), 1, "the read after the mark");
     }
 }

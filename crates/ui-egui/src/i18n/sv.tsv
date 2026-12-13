@@ -2504,6 +2504,9 @@ font-technology	Variable	Variabla
 	No document open	Inget dokument är öppet
 	No document open.	Inget dokument är öppet.
 	No filter plug-ins installed	Inga filterplugins är installerade
+	No panel plug-ins installed	Inga panelplugins är installerade
+	This plug-in is no longer installed.	Det här pluginet är inte längre installerat.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	Filen är större än 4 MiB, det mesta en pluginpanel får.
 	No fonts are available.	Inga typsnitt är tillgängliga.
 	No gradient swatches	Inga gradientfärgrutor
 	No graphic styles	Inga grafikstilar
@@ -2819,6 +2822,8 @@ font-technology	Variable	Variabla
 	Append adds the default set after the current sets instead.	Lägg till lägger i stället till standarduppsättningen efter de aktuella uppsättningarna.
 	Append	Lägg till
 	Plug-in Info	Information om plugin
+	Plug-in Panel	Pluginpanel
+	Plug-in Panel Event	Händelse i pluginpanel
 	Plug-ins	Plugins
 	Plug-in…	Plugin…
 	Point Sample	Punktsampling
@@ -4842,6 +4847,7 @@ axis	Both	Båda
 @msg	a drag or an undo group is open; finish it before running a script	en dragning eller ångragrupp är öppen; avsluta den innan du kör ett skript
 @msg	the script left a document that cannot be kept	skriptet lämnade ett dokument som inte kan behållas
 @msg	the script is no longer in the Scripts folder	skriptet finns inte längre i mappen Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Skriptet vill stänga av varningen som visas innan ett skript som valts med Fil › Skript › Annat skript… körs. Skript som väljs senare skulle då köras utan den. Stänga av varningen?
 	Some scripts were not listed	Vissa skript visas inte i listan
 	The Scripts folder cannot be read	Mappen Scripts kan inte läsas
 	Loading scripts…	Läser in skript…
@@ -4987,6 +4993,8 @@ liquify-list-end	{0}, {1}	{0} och {1}
 @msg	there is no script engine named {name}	det finns ingen skriptmotor med namnet {name}
 @msg	`answers` must be a list of answers	`answers` måste vara en lista med svar
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` har fler än {MAX_ANSWERS} svar
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} händelser från skriptpaletter väntar redan; den här sparades inte
+@msg	The list's items changed before the choice was taken	Listans objekt ändrades innan valet togs emot
 @msg	`answers` is larger than 1 MiB	`answers` är större än 1 MiB
 @msg	`answers[{i}]` {e}	`answers[{i}]` {e}
 @msg	must be an object with `kind` and `value`	måste vara ett objekt med `kind` och `value`

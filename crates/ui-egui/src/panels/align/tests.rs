@@ -252,7 +252,7 @@ fn a_shortcut_runs_its_align_panel_button() {
     app.ui.align_to = AlignTo::Selection;
     app.ui.align_to = AlignTo::Selection;
     app.run("align.distributeHorizontalSpace", json!({})).unwrap();
-    assert_eq!(sent(&app), ("object.distributeSpacing".to_string(), json!("selection"), Some(Value::Null)));
+    assert_eq!(sent(&app), ("object.distributeSpacing".to_string(), json!("selection"), None));
     assert_eq!(edges(&app, false), [10.0, 55.0, 120.0], "25 pt gaps: {}", app.ui.status);
 }
 

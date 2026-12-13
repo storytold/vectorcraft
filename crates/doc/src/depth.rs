@@ -613,6 +613,7 @@ mod tests {
             d.limit_depth_noting(&mut warnings);
             assert_eq!(warnings, [symbols_note()]);
             assert!(!d.too_deep(None), "{count} {last}");
+            assert_eq!(d.symbols.len(), count, "every symbol is kept");
             assert!(d.symbols.iter().all(|s| s.art.children().is_some()), "the art is still a group");
         }
         // An edit that makes one hold itself is seen, whatever else stayed as it was.

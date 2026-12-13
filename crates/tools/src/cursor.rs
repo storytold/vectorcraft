@@ -15,8 +15,12 @@ pub enum Cursor {
     ReshapeSegment,
     /// The Group Selection tool, and Direct Selection with Alt held: the white arrow with a plus.
     GroupSelection,
+    /// The Select by Path tool: a hollow arrow with a curved selection path.
+    SelectByPath,
     /// Alt-dragging a copy with the Selection or Direct Selection tool: a double arrowhead.
     SelectionCopy,
+    /// The Selection arrow over movable artwork.
+    SelectionMove,
     Move,
     Crosshair,
     ResizeH,
@@ -108,32 +112,40 @@ pub enum Cursor {
     /// The Pencil tool.
     Pencil,
     /// The Pencil tool before a press that draws a new freehand path: the pointer is not over a
-    /// selected path that the press would continue or redraw. A crosshair with a small star.
+    /// selected path that the press would continue or redraw. The pencil with a small star.
     PencilNew,
     /// The Pencil tool with Alt pressed after the drag starts and Alt key toggles to Smooth Tool off:
     /// releasing the mouse button with Alt still held closes the path. A drag started with Shift or
     /// Alt held draws an open straight line instead. Also while a freehand stroke is drawn back near
     /// its start, or a stroke continuing a selected path near that path's other end, where
-    /// releasing the mouse button closes the path. A crosshair with a ring.
+    /// releasing the mouse button closes the path. The pencil with a ring.
     PencilClose,
-    /// The Pencil tool before a press that draws a straight line (Shift or Alt held). A crosshair with a
+    /// The Pencil tool before a press that draws a straight line (Shift or Alt held). The pencil with a
     /// short level line.
     PencilStraight,
     /// The Pencil tool before a press over an end of a selected open path: the stroke, freehand or a
     /// straight line, continues the path from that end. Also while a continuing stroke ends near an
     /// open end of another path selected at the press, where releasing the mouse button connects the
-    /// two. A crosshair with a short line rising to the right.
+    /// two. The pencil with a short line rising to the right.
     PencilContinue,
     /// Use Precise Cursors on (or Caps Lock), for the Pencil where its cursor has no badge (before a
     /// press that draws a new path, while a stroke is drawn, and over a selected path the press would
     /// redraw) and for the Paintbrush in every state. A cross turned 45°, so it differs at a glance
     /// from the crosshair the Pencil's closing, continuing and straight-line cursors keep.
     PreciseCross,
+    /// [`Cursor::PencilClose`] with Use Precise Cursors on (or Caps Lock): a crosshair with a ring.
+    PencilClosePrecise,
+    /// [`Cursor::PencilStraight`] with Use Precise Cursors on (or Caps Lock): a crosshair with a short
+    /// level line.
+    PencilStraightPrecise,
+    /// [`Cursor::PencilContinue`] with Use Precise Cursors on (or Caps Lock): a crosshair with a short
+    /// line rising to the right.
+    PencilContinuePrecise,
     /// The Paintbrush tool.
     Paintbrush,
     /// The Paintbrush tool with Alt held: releasing the mouse button with Alt still held closes
     /// the path. Also while a stroke is drawn back near its start, where releasing the mouse button
-    /// closes the path. A crosshair with a ring.
+    /// closes the path. The paintbrush with a ring.
     PaintbrushClose,
     /// The Blob Brush tool: a dot at the brush's centre, the tool drawing the tip's outline round
     /// it on the canvas.
@@ -266,13 +278,12 @@ impl Cursor {
     }
 
     /// General › Use Precise Cursors: the drawing tools' pointers (the Pen's in every state, the
-    /// Anchor Point and Curvature tools', the Eyedropper's, the Slice and Blend tools', the Live
-    /// Paint tools') become a plain crosshair at the hotspot. The Paintbrush's cursors, and the
-    /// Pencil's own and new-path ones, become the precise cross ([`Cursor::PreciseCross`]). The
-    /// Pencil's closing, continuing and straight-line
-    /// cursors are a crosshair already, with a badge that says what the release or the press will do
-    /// (close the path, carry it on, draw a straight line): the badge stays, as it says nothing about
-    /// where the pointer is.
+    /// Anchor Point and Curvature tools', the Eyedropper's, the Slice and Blend tools', the Objects
+    /// on Path tool's, the Live Paint tools') become a plain crosshair at the hotspot. The Paintbrush's
+    /// cursors, and the Pencil's own and new-path ones, become the precise cross
+    /// ([`Cursor::PreciseCross`]). The Pencil's closing, continuing and straight-line cursors become a
+    /// crosshair that keeps their badge, which says what the release or the press will do (close the
+    /// path, carry it on, draw a straight line): the badge says nothing about where the pointer is.
     pub fn precise(self) -> Self {
         match self {
             Cursor::Pen
@@ -290,6 +301,7 @@ impl Cursor {
             | Cursor::Blend
             | Cursor::BlendObject
             | Cursor::BlendAnchor
+            | Cursor::ObjectsOnPath
             | Cursor::ShapeBuilder
             | Cursor::ShapeBuilderErase
             | Cursor::Lasso
@@ -329,48 +341,10 @@ impl Cursor {
             | Cursor::SharedEdge
             | Cursor::SmartPen => Cursor::Crosshair,
             Cursor::Pencil | Cursor::PencilNew | Cursor::Paintbrush | Cursor::PaintbrushClose => Cursor::PreciseCross,
+            Cursor::PencilClose => Cursor::PencilClosePrecise,
+            Cursor::PencilStraight => Cursor::PencilStraightPrecise,
+            Cursor::PencilContinue => Cursor::PencilContinuePrecise,
             c => c,
-        }
-    }
-
-    /// The cursor this one borrows until it's drawn: the generic crosshair for the
-    /// tools, the I-beam for vertical type, the Pen's add cursor for the Mesh tool and Puppet
-    /// Warp, not-allowed for the Scissors away from a path. `None` for a cursor with a look of
-    /// its own.
-    pub fn stand_in(self) -> Option<Self> {
-        match self {
-            Cursor::Lasso
-            | Cursor::MagicWand
-            | Cursor::Pencil
-            | Cursor::Paintbrush
-            | Cursor::Smooth
-            | Cursor::PathEraser
-            | Cursor::Join
-            | Cursor::Shaper
-            | Cursor::Measure
-            | Cursor::ObjectsOnPath
-            | Cursor::PrintTiling
-            | Cursor::SymbolSprayer
-            | Cursor::SymbolShifter
-            | Cursor::SymbolScruncher
-            | Cursor::SymbolSizer
-            | Cursor::SymbolSpinner
-            | Cursor::SymbolStainer
-            | Cursor::SymbolScreener
-            | Cursor::SymbolStyler
-            | Cursor::Scissors
-            | Cursor::AnchorEraser
-            | Cursor::ExtendPath
-            | Cursor::MeasureInspect
-            | Cursor::ParametricShape
-            | Cursor::CornerTool
-            | Cursor::SlideAnchor
-            | Cursor::SharedEdge => Some(Cursor::Crosshair),
-            Cursor::TypeVertical => Some(Cursor::Text),
-            Cursor::MeshAdd | Cursor::PuppetPin => Some(Cursor::PenAdd),
-            Cursor::SmartPen => Some(Cursor::Pen),
-            Cursor::ScissorsNotAllowed => Some(Cursor::NotAllowed),
-            _ => None,
         }
     }
 }

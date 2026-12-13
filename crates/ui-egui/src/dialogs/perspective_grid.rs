@@ -21,7 +21,7 @@ use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
-use craft::ui::form::{Field, SliderField, SliderFieldLayout};
+use craft::ui::form::{Field, FieldGroup, SliderField, SliderFieldLayout};
 use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource, PresetState};
@@ -273,8 +273,13 @@ impl Pass<'_> {
     /// The rows; whether the draft can be accepted. `save` is set when Save Preset… was pressed.
     fn body(&self, ui: &mut egui::Ui, draft: &mut GridDraft, picker: &mut PresetState<String>, save: &mut bool) -> bool {
         self.name(ui, draft, picker, save);
-        crate::panels::section(word("Perspective Grid Settings")).id_salt("settings").show(ui, |ui, _| self.settings(ui, draft));
-        crate::panels::section(word("Grid Color & Opacity")).id_salt("colors").show(ui, |ui, _| colors(ui, draft));
+        // Each section's labels share one column, so its controls start at one x.
+        crate::panels::section(word("Perspective Grid Settings"))
+            .id_salt("settings")
+            .show(ui, |ui, _| FieldGroup::new(word("Perspective Grid Settings")).show(ui, |ui, _| self.settings(ui, draft)));
+        crate::panels::section(word("Grid Color & Opacity"))
+            .id_salt("colors")
+            .show(ui, |ui, _| FieldGroup::new(word("Grid Color & Opacity")).show(ui, |ui, _| colors(ui, draft)));
         let valid = draft.def.validate();
         if let Err(why) = &valid {
             Text::new(why.clone()).role(TypeRole::Caption).tone(Tone::Bad).show(ui);
@@ -328,7 +333,7 @@ impl Pass<'_> {
             Row::new().id_salt("custom-scale").show(ui, |ui, _| {
                 for (i, label) in [word("Artboard:"), word("Real World:")].into_iter().enumerate() {
                     let field = NumberField::new(label, Bind::given(Some(scale[i]))).range(SCALE_RANGE).show(ui);
-                    if let Some(v) = field.edit.value().copied().flatten() {
+                    if let Some(v) = field.edit.events.landed().copied().flatten() {
                         draft.def.scale[i] = v;
                     }
                 }
@@ -346,7 +351,7 @@ impl Pass<'_> {
         let label = word("Viewing Angle:");
         row(ui, &label, "angle", |ui| {
             let field = NumberField::new(label.clone(), Bind::given(Some(draft.def.angle))).unit_kind(UnitKind::Degrees);
-            if let Some(v) = field.range(0.01..=89.99).enabled(kind != 1).show(ui).edit.value().copied().flatten() {
+            if let Some(v) = field.range(0.01..=89.99).enabled(kind != 1).show(ui).edit.events.landed().copied().flatten() {
                 draft.def.angle = v;
             }
         });
@@ -357,7 +362,7 @@ impl Pass<'_> {
             Row::new().id_salt("third-vp-row").show(ui, |ui, _| {
                 for (i, axis) in ["X:", "Y:"].into_iter().enumerate() {
                     let field = NumberField::length(word(axis), Bind::given(Some(draft.def.third_vp[i])), lengths).enabled(kind == 3);
-                    if let Some(v) = field.show(ui).edit.value().copied().flatten() {
+                    if let Some(v) = field.show(ui).edit.events.landed().copied().flatten() {
                         draft.def.third_vp[i] = v;
                     }
                 }
@@ -386,7 +391,7 @@ fn choose<T: craft::behavior::Value>(ui: &mut egui::Ui, name: &str, salt: &str, 
 fn length(ui: &mut egui::Ui, name: &str, salt: &str, value: &mut f64, lengths: LengthUnits) {
     let label = word(name);
     row(ui, &label, salt, |ui| {
-        if let Some(v) = NumberField::length(label.clone(), Bind::given(Some(*value)), lengths).show(ui).edit.value().copied().flatten() {
+        if let Some(v) = NumberField::length(label.clone(), Bind::given(Some(*value)), lengths).show(ui).edit.events.landed().copied().flatten() {
             *value = v;
         }
     });

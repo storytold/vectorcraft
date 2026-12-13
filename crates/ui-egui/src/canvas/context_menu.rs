@@ -1,10 +1,12 @@
+use craft::behavior::IconId;
+use craft::menu::Item;
 use craft::ui::canvas::CanvasSpace;
 use craft::ui::contract::overlay::Anchor;
 use craft::ui::contract::{Bind, ShowContainer as _, Trigger};
 use craft::ui::menu::Menu;
+use craft_geom::Point;
 use egui::Pos2;
 use serde_json::json;
-use vectorcraft_geom::Point;
 
 use super::marks;
 use super::outline::{hit_with, selection_hit_at};
@@ -47,7 +49,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         .opened_by(opener, Trigger::Manual)
         .anchor(Anchor::Point(at))
         .open(Bind::bound(&mut open))
-        .show(ui, |ui, _| craft::menu::context::rows(ui, &nodes));
+        .show(ui, |ui, _| craft::menu::context::rows_with_icons(ui, &nodes, canvas_icon));
     if shown.output.closed.is_some() || !open {
         app.ui.context_menu_at = None;
         app.ui.context_locked = None;
@@ -55,6 +57,54 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
         app.ui.context_artboards = None;
         app.ui.context_spelling = None;
     }
+}
+
+/// The icon each canvas menu command shows in this menu, so a row can be found by its shape (#4602). A command
+/// left out has no glyph that says what it does here, and shows its catalog icon, if any, or none.
+const ICONS: &[(&str, &str)] = &[
+    ("edit.undo", "undo-2"),
+    ("edit.redo", "redo-2"),
+    ("edit.cut", "scissors"),
+    ("edit.copy", "copy"),
+    ("edit.paste", "clipboard-paste"),
+    ("edit.clear", "trash-2"),
+    ("object.group", "group"),
+    ("object.ungroup", "ungroup"),
+    ("object.path.smooth", "dc-smooth"),
+    ("object.objectsOnPath.attach", "dc-objects-on-path"),
+    ("path.join", "dc-join"),
+    ("type.applyBullets", "dc-para-bullets"),
+    ("type.applyNumbers", "dc-para-numbers"),
+    ("view.grid", "grid-3x3"),
+    ("view.rulers", "ruler"),
+    ("view.guides.lock", "lock"),
+    ("view.fitArtboard", "maximize-2"),
+    ("artboard.new", "file-plus"),
+    ("artboard.duplicate", "copy"),
+    ("artboard.copy", "copy"),
+    ("artboard.cut", "scissors"),
+    ("artboard.delete", "trash-2"),
+    ("artboard.rearrange", "dc-rearrange"),
+    ("file.exportSelection", "share-2"),
+    ("file.exportForScreens", "share-2"),
+];
+
+/// The icons of rows whose command alone doesn't say what they do: Artboard Options (`tool.options` for the
+/// Artboard tool) and the Lock Artboards and Unlock Artboards rows (`artboard.setProps` with `locked`).
+const ARTBOARD_OPTIONS_ICON: &str = "dc-artboard-options";
+const LOCK_ICON: &str = "lock";
+const UNLOCK_ICON: &str = "lock-open";
+
+/// The canvas menu's icon for `item`: Artboard Options' and the artboard lock rows' by their parameters, otherwise
+/// its command's entry in [`ICONS`].
+fn canvas_icon(item: &Item) -> Option<IconId> {
+    let params = &item.command.params;
+    let icon = match item.command.id.as_str() {
+        "tool.options" => (params["tool"] == "artboard").then_some(ARTBOARD_OPTIONS_ICON),
+        "artboard.setProps" => params["artboards"][0]["locked"].as_bool().map(|locked| if locked { LOCK_ICON } else { UNLOCK_ICON }),
+        id => ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon),
+    };
+    icon.map(IconId::new)
 }
 
 /// The one-shot work of a request at screen point `at`: the facts the menu's rows read, and the selection.
@@ -113,4 +163,48 @@ fn prepare_key(app: &mut VectorcraftApp, space: &CanvasSpace) -> Pos2 {
         crate::panels::artboards::measure_menu(app, view.to_doc(at));
     }
     at
+}
+
+#[cfg(test)]
+mod tests {
+    use craft::behavior::IconId;
+    use craft::ui::primitives::has_icon;
+
+    use craft::menu::Node;
+    use serde_json::json;
+
+    use super::{ARTBOARD_OPTIONS_ICON, ICONS, LOCK_ICON, UNLOCK_ICON, canvas_icon};
+    use crate::menus::cp;
+
+    /// Each canvas menu icon names a drawn icon and a command: a misspelt icon would leave its row's icon slot
+    /// empty, and a renamed command would quietly lose its icon.
+    #[test]
+    fn every_canvas_menu_icon_is_an_icon_of_a_command() {
+        crate::icons::register();
+        for (id, icon) in ICONS {
+            assert!(has_icon(&IconId::new(icon)), "{id}'s icon {icon} isn't an icon");
+            let ui_command = crate::menus::UI_COMMANDS.iter().any(|c| c.0 == *id);
+            assert!(vectorcraft_engine::find_command(id).is_some() || ui_command, "{id} isn't a command");
+        }
+        for icon in [ARTBOARD_OPTIONS_ICON, LOCK_ICON, UNLOCK_ICON] {
+            assert!(has_icon(&IconId::new(icon)), "{icon} isn't an icon");
+        }
+    }
+
+    /// Rows that share a command take their icon from their parameters: the Artboard Options glyph goes on
+    /// Artboard Options (`tool.options` for the Artboard tool), not on another tool's options, and the Lock
+    /// Artboards and Unlock Artboards rows (`artboard.setProps`) show a closed and an open lock.
+    #[test]
+    fn rows_that_share_a_command_take_their_icon_from_its_parameters() {
+        let icon = |node: Node| match node {
+            Node::Item(item) => canvas_icon(&item),
+            _ => None,
+        };
+        let lock = |locked| cp("Lock All", "artboard.setProps", json!({ "artboards": [{ "index": 0, "locked": locked }] }));
+        assert_eq!(icon(cp("Artboard Options", "tool.options", json!({ "tool": "artboard" }))), Some(IconId::new(ARTBOARD_OPTIONS_ICON)));
+        assert_eq!(icon(cp("Options", "tool.options", json!({ "tool": "pen" }))), None);
+        assert_eq!(icon(lock(true)), Some(IconId::new(LOCK_ICON)));
+        assert_eq!(icon(lock(false)), Some(IconId::new(UNLOCK_ICON)));
+        assert_ne!(icon(lock(true)), icon(lock(false)));
+    }
 }

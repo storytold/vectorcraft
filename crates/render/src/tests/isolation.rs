@@ -2,10 +2,10 @@
 //! the art below the group unless Isolate Blending is on (checked against the reference formulas).
 
 use crate::*;
+use craft_geom::shapes;
 use vectorcraft_color::blend::{blend_rgb, composite};
 use vectorcraft_color::{BlendMode as Blend, Color, Paint};
 use vectorcraft_doc::{Appearance, Knockout, Node};
-use vectorcraft_geom::shapes;
 
 /// The backdrop colour (a full-page rectangle) and the blended child's colour.
 const B: [f32; 3] = [0.8, 0.6, 0.2];
@@ -326,7 +326,7 @@ fn objects_that_copy_their_backdrop_draw_as_they_do_alone() {
     let (all, none) = (objects_apart(|_| true), objects_apart(|_| false));
     let alone: Vec<Document> = (0..9).map(|i| objects_apart(|j| j == i)).collect();
     let (plain, precise) = (RenderOptions::default(), RenderOptions { precise: true, ..Default::default() });
-    let turned = Affine::rotate_about(0.35, vectorcraft_geom::Point::new(150.0, 150.0));
+    let turned = Affine::rotate_about(0.35, craft_geom::Point::new(150.0, 150.0));
     let zoomed = Affine::translate((150.0, 150.0)) * Affine::scale(6.0) * Affine::translate((-35.0, -35.0));
     for (what, threads, view, opts, isolate) in [
         ("one thread", 0, Affine::IDENTITY, &plain, false),

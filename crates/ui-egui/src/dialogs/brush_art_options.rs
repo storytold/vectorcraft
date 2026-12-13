@@ -839,7 +839,7 @@ pub(super) fn tip_doc(def: &Value, ty: &str, method: Colorization, w: f64, h: f6
     def.insert("colorization".into(), serde_json::to_value(method).ok()?);
     let brush: Brush = serde_json::from_value(Value::Object(def)).ok()?;
     let ap = Appearance::basic(Paint::None, Paint::solid(TIP_STROKE), 1.0);
-    let mut bp = vectorcraft_geom::BezPath::new();
+    let mut bp = craft_geom::BezPath::new();
     bp.move_to((0.0, 20.0));
     bp.curve_to((35.0, 6.0), (65.0, 34.0), (100.0, 20.0));
     let pieces = vectorcraft_brush::stroke_pieces(&Document::new(w, h), &brush, &bp, ap.stroke()?);
@@ -855,9 +855,7 @@ fn tile_doc(art: &Node, w: f64, h: f64) -> Option<Document> {
     }
     let mut doc = Document::new(w, h);
     let mut n = doc.reid(art);
-    let xf = vectorcraft_geom::Affine::translate((w / 2.0, h / 2.0))
-        * vectorcraft_geom::Affine::scale(k)
-        * vectorcraft_geom::Affine::translate(-b.center().to_vec2());
+    let xf = craft_geom::Affine::translate((w / 2.0, h / 2.0)) * craft_geom::Affine::scale(k) * craft_geom::Affine::translate(-b.center().to_vec2());
     n.transform(xf, true);
     let l = doc.layers.first()?.id;
     doc.insert(Some(l), 0, n).ok()?;

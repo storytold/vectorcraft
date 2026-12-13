@@ -64,6 +64,7 @@
 @msg	a drag or an undo group is open; finish it before running a script	er is nog een sleepbeweging of een groep voor ongedaan maken open; rond die af voordat je een script uitvoert
 @msg	the script left a document that cannot be kept	het script heeft een document achtergelaten dat niet kan worden behouden
 @msg	the script is no longer in the Scripts folder	het script staat niet meer in de map Scripts
+@msg	The script asks to turn off the warning shown before a script picked with File › Scripts › Other Script… runs. Scripts picked later would then run without it. Turn the warning off?	Het script vraagt de waarschuwing uit te zetten die wordt getoond voordat een script wordt uitgevoerd dat is gekozen met Bestand › Scripts › Ander script… Scripts die later worden gekozen, worden dan zonder waarschuwing uitgevoerd. Waarschuwing uitzetten?
 @msg	the script's run is no longer available	de uitvoering van het script is niet meer beschikbaar
 @msg	a failed command changed undo steps that could not be put back, so the script was stopped	een mislukte opdracht heeft stappen voor ongedaan maken gewijzigd die niet konden worden teruggezet, dus is het script gestopt
 @msg	a recovery copy could not be written, so the script was not run	er kon geen herstelkopie worden geschreven, dus is het script niet uitgevoerd
@@ -1071,6 +1072,9 @@ liquify-list-end	{0}, {1}	{0} en {1}
 	As Multiple Assets	Als meerdere assets
 	Plug-ins	Plug-ins
 	No filter plug-ins installed	Geen filterplug-ins geïnstalleerd
+	No panel plug-ins installed	Geen paneelplug-ins geïnstalleerd
+	This plug-in is no longer installed.	Deze plug-in is niet meer geïnstalleerd.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	Het bestand is groter dan 4 MiB, het maximum dat een plug-inpaneel krijgt.
 	Install Plug-in…	Plug-in installeren…
 	Open this setting's help page	Helppagina van deze instelling openen
 	Reload Plug-ins	Plug-ins opnieuw laden
@@ -4666,6 +4670,8 @@ theme	Appearance	Vormgeving
 	Install Plug-in	Plug-in installeren
 	List Plug-ins	Plug-ins weergeven
 	Plug-in Info	Plug-in-info
+	Plug-in Panel	Plug-inpaneel
+	Plug-in Panel Event	Gebeurtenis van plug-inpaneel
 	Remove Plug-in	Plug-in verwijderen
 	Run Plug-in	Plug-in uitvoeren
 	Smooth	Gladmaken
@@ -6644,6 +6650,8 @@ imageTrace	Outline	Contour
 @msg	`anchors` must list anchor indices (0, 1, 2…), not {v}	`anchors` moet ankerindexen bevatten (0, 1, 2…), niet {v}
 @msg	`answer` for this {kind} dialog must be one of: {_1}	`answer` voor dit dialoogvenster {kind} moet een van de volgende zijn: {_1}
 @msg	`answers` has more than {MAX_ANSWERS} answers	`answers` heeft meer dan {MAX_ANSWERS} antwoorden
+@msg	{MAX_WAITING} script palette events already wait; this one was not kept	er wachten al {MAX_WAITING} gebeurtenissen van scriptpaletten; deze is niet bewaard
+@msg	The list's items changed before the choice was taken	De items van de lijst zijn gewijzigd voordat de keuze werd overgenomen
 @msg	`answers` is larger than 1 MiB	`answers` is groter dan 1 MiB
 @msg	`answers` must be a list of answers	`answers` moet een lijst met antwoorden zijn
 @msg	`artboard` must be the index of an artboard of the document	`artboard` moet de index van een tekengebied van het document zijn

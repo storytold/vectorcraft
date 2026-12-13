@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, Weak};
 
-use vectorcraft_geom::{Affine, Rect};
+use craft_geom::{Affine, Rect};
 
 use crate::symbols::SymbolNames;
 use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject};
@@ -308,16 +308,8 @@ fn resolve_kids(
     layout: &mut dyn FnMut(&mut TextObject),
     changed: &mut Vec<NodeId>,
 ) -> Vec<(usize, Arc<Node>)> {
-    let mut by_id: Option<HashMap<NodeId, &Arc<Node>>> = None;
     let mut out = vec![];
-    for (i, c) in kids.iter().enumerate() {
-        let o = old.and_then(|old| match old.get(i) {
-            Some(b) if b.id == c.id => Some(b),
-            _ => by_id.get_or_insert_with(|| old.iter().map(|b| (b.id, b)).collect()).get(&c.id).copied(),
-        });
-        if o.is_some_and(|o| Arc::ptr_eq(o, c)) {
-            continue;
-        }
+    for (i, c, o) in crate::changed_nodes(old.unwrap_or_default(), kids) {
         let mut c = c.clone();
         if resolve_since(o.map(|o| &**o), &mut c, bounds, layout, changed) {
             out.push((i, c));
@@ -675,8 +667,8 @@ mod tests {
     /// and only the groups on the way to it are copied.
     #[test]
     fn resolving_deeply_nested_type_visits_each_node_once() {
+        use craft_geom::Point;
         use std::cell::Cell;
-        use vectorcraft_geom::Point;
 
         let mut t = TextObject::point(Point::ZERO, "Type", crate::CharStyle::default());
         t.runs.push(crate::TextRun::new("", crate::CharStyle::default()));
@@ -735,7 +727,7 @@ mod tests {
     fn stroked(d: &mut Document, r: Rect) -> Arc<Node> {
         use vectorcraft_color::{Color, Paint};
         let look = crate::Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0);
-        Arc::new(Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(r), look))
+        Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), look))
     }
 
     fn instance(d: &mut Document, symbol: &str, xf: Affine) -> Arc<Node> {
@@ -807,7 +799,7 @@ mod tests {
     /// Type showing the symbol named `symbol` inline.
     fn showing(d: &mut Document, symbol: &str) -> Arc<Node> {
         let style = crate::CharStyle::default();
-        let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "Type", style.clone());
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Type", style.clone());
         t.runs.push(crate::TextRun::new("", style));
         t.runs[1].inline = Some(crate::InlineArt { symbol: symbol.into(), scale: 1.0, baseline_shift: 0.0, bounds: None });
         Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))))

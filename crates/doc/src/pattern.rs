@@ -15,9 +15,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use vectorcraft_color::Paint;
-use vectorcraft_geom::{Affine, Point, Rect, Vec2};
 
 use crate::Document;
 use crate::appearance::AppearanceItem;
@@ -109,6 +109,29 @@ impl TileType {
             _ => (w, h),
         }
     }
+}
+
+/// Do boxes `a` and `b` touch or overlap?
+fn near(a: Rect, b: Rect) -> bool {
+    a.x0 <= b.x1 && a.x1 >= b.x0 && a.y0 <= b.y1 && a.y1 >= b.y0
+}
+
+/// Instance indices `(i0, i1, j0, j1)`: columns `i0..=i1` of rows `j0..=j1`.
+type IndexRange = (i64, i64, i64, i64);
+
+/// The integers in the closed ranges `spans`, each once, ascending (`up`) or descending.
+fn walk(spans: impl IntoIterator<Item = (i64, i64)>, up: bool) -> Vec<i64> {
+    let mut spans: Vec<(i64, i64)> = spans.into_iter().collect();
+    spans.sort_unstable();
+    let mut out: Vec<i64> = vec![];
+    for (a, b) in spans {
+        let a = out.last().map_or(a, |&l| a.max(l + 1));
+        out.extend(a..=b);
+    }
+    if !up {
+        out.reverse();
+    }
+    out
 }
 
 /// Position of instance (column `i`, row `j`) for a `w`×`h` tile. `(0, 0)` is at the origin.
@@ -223,7 +246,7 @@ impl PatternDef {
     }
     /// Visual bounds of the art (stroke included).
     pub fn art_bounds(&self) -> Option<Rect> {
-        self.art.iter().fold(None, |acc, n| vectorcraft_geom::union_opt(acc, n.visual_bounds()))
+        self.art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.visual_bounds()))
     }
     /// Re-derive the tile from the art (Size Tile to Art).
     pub fn fit_tile_to_art(&mut self) {
@@ -251,40 +274,80 @@ impl PatternDef {
     /// Offsets (pattern space) of every instance whose art touches `region` (pattern space), in
     /// paint order: the instances "in front" per [`Overlap`] come last.
     pub fn offsets_covering(&self, region: Rect) -> Vec<Vec2> {
-        let (w, h) = (self.width(), self.height());
-        // Art extent relative to the tile's origin (at least the tile itself).
-        let ab = self.art_bounds().unwrap_or(self.tile).union(self.tile) - self.tile.origin().to_vec2();
-        let (sx, sy) = self.tile_type.steps(w, h);
-        // Shifts of brick/hex rows or columns are < one tile.
-        // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
-        // one with more than 250,000 positions or none.
-        let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
-        let (Some(i0), Some(i1), Some(j0), Some(j1)) = (
-            index(((region.x0 - ab.x1 - w) / sx).floor()),
-            index(((region.x1 - ab.x0 + w) / sx).ceil()),
-            index(((region.y0 - ab.y1 - h) / sy).floor()),
-            index(((region.y1 - ab.y0 + h) / sy).ceil()),
-        ) else {
+        let Some((boxes, ranges)) = self.covering_ranges(region) else {
             return vec![];
         };
-        let (i0, i1, j0, j1) = (i0 - 1, i1 + 1, j0 - 1, j1 + 1);
-        let (ni, nj) = (i1.saturating_sub(i0), j1.saturating_sub(j0));
-        if ni < 1 || nj < 1 || ni.saturating_mul(nj) > 250_000 {
-            return vec![];
-        }
-        let mut out = vec![];
-        let rows: Vec<i64> = if self.overlap.bottom_in_front { (j0..=j1).collect() } else { (j0..=j1).rev().collect() };
-        for &j in &rows {
-            let cols: Vec<i64> = if self.overlap.right_in_front { (i0..=i1).collect() } else { (i0..=i1).rev().collect() };
-            for i in cols {
-                let o = self.offset(i, j);
+        let hits = |o: Vec2| {
+            boxes.iter().any(|&ab| {
                 let r = ab + o;
-                if r.x0 < region.x1 && r.x1 > region.x0 && r.y0 < region.y1 && r.y1 > region.y0 {
+                r.x0 < region.x1 && r.x1 > region.x0 && r.y0 < region.y1 && r.y1 > region.y0
+            })
+        };
+        // Paint order: rows, then columns, each in the order [`Overlap`] puts in front last. The
+        // walk visits each position of the boxes' ranges once, and none between them; the hits come
+        // in that order, with no set and no sort of the hits.
+        let mut out = vec![];
+        for j in walk(ranges.iter().map(|r| (r.2, r.3)), self.overlap.bottom_in_front) {
+            let cols = ranges.iter().filter(|r| (r.2..=r.3).contains(&j)).map(|r| (r.0, r.1));
+            for i in walk(cols, self.overlap.right_in_front) {
+                let o = self.offset(i, j);
+                if hits(o) {
                     out.push(o);
                 }
             }
         }
         out
+    }
+    /// The boxes (pattern space, relative to an instance's offset) [`Self::offsets_covering`]
+    /// tests against `region`, with the index ranges `(i0, i1, j0, j1)` it walks for each, or
+    /// `None` where it places nothing.
+    fn covering_ranges(&self, region: Rect) -> Option<(Vec<Rect>, Vec<IndexRange>)> {
+        let (w, h) = (self.width(), self.height());
+        let origin = self.tile.origin().to_vec2();
+        // An instance is counted where the box round its art and its tile reaches the region: the
+        // art's own box can fall short of what the art paints (effects, symbol instances measured
+        // without their symbols), and the box round both reaches farther.
+        // Art that lies more than a tile's size from its tile (images in the tiles of some .ai
+        // files come in thousands of points away) is counted where its own box or the tile
+        // reaches the region, each apart: the box round both would count every position in
+        // between, thousands of instances whose art lies far outside the region. There, what
+        // paints outside both boxes isn't counted.
+        let tile = self.tile - origin;
+        let boxes = match self.art_bounds().map(|b| b - origin) {
+            Some(art) if near(art, tile.inflate(w, h)) => vec![art.union(tile)],
+            Some(art) => vec![art, tile],
+            None => vec![tile],
+        };
+        let (sx, sy) = self.tile_type.steps(w, h);
+        // Shifts of brick/hex rows or columns are < one tile.
+        // A region whose tile indices do not fit in integers (or are not finite) gives none, as does
+        // one with no positions, or whose walk would visit more than 250,000 positions for any box
+        // or for all boxes together (positions both boxes' ranges hold count once). Ranges are
+        // inclusive: `i0..=i1` is `i1 - i0 + 1` columns.
+        let index = |v: f64| (v.abs() < 9.0e18).then_some(v as i64);
+        let mut ranges: Vec<IndexRange> = Vec::with_capacity(boxes.len());
+        let mut total = 0i64;
+        for ab in &boxes {
+            let (Some(i0), Some(i1), Some(j0), Some(j1)) = (
+                index(((region.x0 - ab.x1 - w) / sx).floor()),
+                index(((region.x1 - ab.x0 + w) / sx).ceil()),
+                index(((region.y0 - ab.y1 - h) / sy).floor()),
+                index(((region.y1 - ab.y0 + h) / sy).ceil()),
+            ) else {
+                return None;
+            };
+            let (i0, i1, j0, j1) = (i0 - 1, i1 + 1, j0 - 1, j1 + 1);
+            let span = |a: i64, b: i64| b.saturating_sub(a).saturating_add(1).max(0);
+            let (ni, nj) = (span(i0, i1), span(j0, j1));
+            // Each box is checked alone first: counts that saturate would cancel in the total.
+            if i1 <= i0 || j1 <= j0 || ni.saturating_mul(nj) > 250_000 {
+                return None;
+            }
+            let shared: i64 = ranges.iter().map(|r| span(i0.max(r.0), i1.min(r.1)).saturating_mul(span(j0.max(r.2), j1.min(r.3)))).sum();
+            total = total.saturating_add(ni.saturating_mul(nj)).saturating_sub(shared);
+            ranges.push((i0, i1, j0, j1));
+        }
+        (total <= 250_000).then_some((boxes, ranges))
     }
     /// Offsets of the pattern-editing preview copies (`copies`×`copies` around the tile, the
     /// centre `(0, 0)` excluded), in row-major order (not paint order).
@@ -727,7 +790,7 @@ impl RepeatSpec {
     pub(crate) fn copies_bounds(&self, source: Rect, doc: Option<&Document>) -> Option<Rect> {
         // Without a document the source's bounds are the ones `source` is: not measured twice.
         let transforms = if doc.is_none() { self.transforms_from(None, Some(source)) } else { self.transforms(doc) };
-        transforms.into_iter().fold(None, |acc, m| vectorcraft_geom::union_opt(acc, Some(m.transform_rect_bbox(source))))
+        transforms.into_iter().fold(None, |acc, m| craft_geom::union_opt(acc, Some(m.transform_rect_bbox(source))))
     }
     /// Apply a document transform (source + arrangement parameters).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<crate::node::Scaling>) {
@@ -783,7 +846,7 @@ pub fn is_repeat(n: &Node) -> bool {
 mod tests {
     use super::*;
     use crate::Appearance;
-    use vectorcraft_geom::shapes;
+    use craft_geom::shapes;
 
     fn sq(x: f64, y: f64, s: f64) -> Arc<Node> {
         Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(x, y, x + s, y + s)), Appearance::default()))
@@ -888,6 +951,140 @@ mod tests {
         let mut d2 = def.clone();
         d2.overlap = Overlap { right_in_front: true, bottom_in_front: true };
         assert!(close(*d2.offsets_covering(Rect::new(0.0, 0.0, 30.0, 20.0)).last().unwrap(), Vec2::new(20.0, 10.0)));
+    }
+
+    /// Art far from its tile is placed only where it touches the region: the positions between
+    /// the tile and the art don't count.
+    #[test]
+    fn art_far_from_its_tile_covers_only_where_it_touches() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        let region = Rect::new(0.0, 0.0, 30.0, 20.0);
+        let (near, far) = (near.offsets_covering(region), far.offsets_covering(region));
+        assert!(!far.is_empty() && far.len() <= 2 * near.len(), "{} vs {}", far.len(), near.len());
+    }
+
+    /// The 250,000-position budget is shared by the art's box and the tile's: a region each box
+    /// alone could count, but not both, gives none.
+    #[test]
+    fn far_art_and_its_tile_share_one_position_budget() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        // Far enough that the two boxes' index ranges don't overlap.
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-10000.0, -10000.0, 10.0)]) };
+        // 160,801 positions for each box, 321,602 for both.
+        let big = Rect::new(0.0, 0.0, 3950.0, 3950.0);
+        assert!(!near.offsets_covering(big).is_empty());
+        assert!(far.offsets_covering(big).is_empty());
+        assert!(!far.offsets_covering(Rect::new(0.0, 0.0, 3000.0, 3000.0)).is_empty());
+    }
+
+    /// Positions in both boxes' ranges count once: art whose range overlaps the tile's is placed
+    /// where the union of the two ranges fits under the budget, though the ranges add up to more.
+    #[test]
+    fn positions_both_far_boxes_reach_count_once_in_the_budget() {
+        let near = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let far = PatternDef { tile: near.tile, ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        // 160,801 positions for each box, 231,001 for both together.
+        assert_eq!(far.offsets_covering(Rect::new(0.0, 0.0, 3950.0, 3950.0)).len(), 225_025);
+    }
+
+    /// The cap bounds the positions the walk visits, both ends of each range included: a region
+    /// whose ranges hold exactly 250,000 positions is placed, one whose ranges hold 250,001 isn't.
+    #[test]
+    fn the_position_cap_counts_every_position_the_walk_visits() {
+        let def = PatternDef::new("p", vec![sq(0.0, 0.0, 10.0)]);
+        let count = |r: Rect| def.covering_ranges(r).map(|(_, v)| v.iter().map(|r| (r.1 - r.0 + 1) * (r.3 - r.2 + 1)).sum::<i64>());
+        // 500 x 500 positions.
+        let full = Rect::new(0.0, 0.0, 4940.0, 4940.0);
+        assert_eq!(count(full), Some(250_000));
+        assert!(!def.offsets_covering(full).is_empty());
+        // 53 x 4,716 = 249,948 positions; one row more is 53 x 4,717 = 250,001.
+        assert_eq!(count(Rect::new(0.0, 0.0, 470.0, 47_100.0)), Some(249_948));
+        assert!(def.offsets_covering(Rect::new(0.0, 0.0, 470.0, 47_110.0)).is_empty());
+    }
+
+    /// A region far too large to count for either box gives none, though the two boxes' counts
+    /// and the positions they share are all too large to hold. Checked on the ranges, not by
+    /// walking them, so a regression fails instead of running out of memory.
+    #[test]
+    fn far_art_in_a_region_too_large_for_either_box_has_no_offsets() {
+        let far = PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("far", vec![sq(-1000.0, -1000.0, 10.0)]) };
+        assert!(far.covering_ranges(Rect::new(0.0, 0.0, 1e12, 1e12)).is_none());
+    }
+
+    /// Where the art's box and the tile's both reach the region, each instance comes once, in
+    /// paint order.
+    #[test]
+    fn far_art_instances_come_once_in_paint_order() {
+        let base = PatternDef::new("near", vec![sq(0.0, 0.0, 10.0)]);
+        let region = Rect::new(0.0, 0.0, 2000.0, 20.0);
+        // Art in the tile's rows, and art 3 rows up, so some rows are in only one box's range.
+        // The tile reaches the region from (0, 0), the art up to `last`.
+        let cases = [(-1000.0, 0.0, Vec2::new(2990.0, 10.0)), (-1000.0, -30.0, Vec2::new(2990.0, 40.0))];
+        for ((x, y, last), (right, down)) in
+            cases.into_iter().flat_map(|c| [(false, false), (true, false), (false, true), (true, true)].map(|o| (c, o)))
+        {
+            let far = PatternDef {
+                tile: base.tile,
+                overlap: Overlap { right_in_front: right, bottom_in_front: down },
+                ..PatternDef::new("far", vec![sq(x, y, 10.0)])
+            };
+            let offs = far.offsets_covering(region);
+            assert!(offs.contains(&Vec2::ZERO) && offs.contains(&last), "{y}");
+            for p in offs.windows(2) {
+                let row = if down { p[0].y.total_cmp(&p[1].y) } else { p[1].y.total_cmp(&p[0].y) };
+                let col = if right { p[0].x.total_cmp(&p[1].x) } else { p[1].x.total_cmp(&p[0].x) };
+                assert_eq!(row.then(col), std::cmp::Ordering::Less, "{y} {right} {down}: {:?}", p);
+            }
+        }
+    }
+
+    /// A symbol instance is measured without its symbol's art: where its tile reaches the region,
+    /// the instance is counted though its measured box doesn't.
+    #[test]
+    fn a_symbol_instance_in_the_tile_is_counted_where_its_tile_reaches() {
+        let inst = Arc::new(Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: Default::default() }));
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![inst]) };
+        assert!(def.offsets_covering(Rect::new(50.0, 50.0, 60.0, 60.0)).contains(&Vec2::ZERO));
+    }
+
+    /// An effect paints past the art's box (which leaves effects out): where the tile reaches the
+    /// region, the instance is placed there.
+    #[test]
+    fn art_whose_shadow_paints_in_the_tile_is_placed_where_the_tile_reaches() {
+        let mut dot = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        dot.appearance.effects.push(crate::Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({"x": 50, "y": 0, "blur": 0}),
+            visible: true,
+        });
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![Arc::new(dot)]) };
+        assert_eq!(def.instances_in(Affine::IDENTITY, Rect::new(52.0, 2.0, 58.0, 8.0)).len(), 1);
+    }
+
+    /// Art crossing the tile's edge whose drop shadow paints outside both the art's box and the
+    /// tile: the copy whose shadow reaches the region is placed, as the box round art and tile
+    /// places it.
+    #[test]
+    fn a_shadow_of_art_crossing_the_tile_edge_is_placed_where_it_paints() {
+        let mut dot = Node::path(NodeId(1), shapes::rectangle(Rect::new(90.0, 40.0, 110.0, 50.0)), Appearance::default());
+        dot.appearance.effects.push(crate::Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({"x": 7, "y": 7, "blur": 0}),
+            visible: true,
+        });
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![Arc::new(dot)]) };
+        // The copy one tile left paints its shadow at (-3, 47)-(17, 57).
+        assert!(def.offsets_covering(Rect::new(0.0, 52.0, 300.0, 300.0)).contains(&Vec2::new(-100.0, 0.0)));
+    }
+
+    /// A symbol instance on the tile's edge, measured without its symbol as a small square: the
+    /// copy one tile left, whose symbol may paint in the region, is placed.
+    #[test]
+    fn a_symbol_instance_on_the_tile_edge_is_placed_where_its_symbol_may_paint() {
+        let inst = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: Affine::translate((100.0, 50.0)) });
+        let def = PatternDef { tile: Rect::new(0.0, 0.0, 100.0, 100.0), ..PatternDef::new("p", vec![Arc::new(inst)]) };
+        assert!(def.offsets_covering(Rect::new(0.0, 65.0, 300.0, 300.0)).contains(&Vec2::new(-100.0, 0.0)));
     }
 
     #[test]

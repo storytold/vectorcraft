@@ -16,11 +16,12 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Appearance, DEFAULT_GRAPHIC_STYLE, Document, GraphicStyle, Node, NodeId, NodeKind, Shared};
-use vectorcraft_geom::Rect;
 
+use super::paint::expands;
 use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, index_opt, object_param, ok, str_param, unique_name};
 use crate::EngineError;
 
@@ -148,22 +149,12 @@ pub fn specs() -> Vec<CommandSpec> {
 
 // ---------- links ----------
 
-/// Does a style applied to `n` (`top`: `n` is the target itself) descend into its children? Groups
-/// and layers style their contents, and so do other containers (blends…) inside them, while a
-/// compound path takes it as a whole, as with paint commands ([`leaf_targets`]).
-fn descends(n: &Node, top: bool) -> bool {
-    match n.kind {
-        NodeKind::Group { .. } | NodeKind::Layer { .. } => true,
-        NodeKind::Compound { .. } => false,
-        _ => !top && n.is_container(),
-    }
-}
-
-/// The objects whose appearance a style applied to `n` sets: `n`, or its painted contents.
+/// The objects whose appearance a style applied to `n` (`top`: `n` is the target itself) sets: `n`, or
+/// its painted contents, as with the paint commands ([`expands`]).
 fn painted<'a>(n: &'a Node, top: bool, out: &mut Vec<&'a Node>) {
     match n.children() {
         // A layer's ruler guides have no appearance to set.
-        Some(ch) if descends(n, top) => ch.iter().filter(|c| !c.is_ruler_guide()).for_each(|c| painted(c, false, out)),
+        Some(ch) if expands(n, top) => ch.iter().filter(|c| !c.is_ruler_guide()).for_each(|c| painted(c, false, out)),
         _ => out.push(n),
     }
 }
@@ -257,7 +248,12 @@ pub(crate) fn captured(n: &Node) -> Appearance {
 /// fills, and their stroke when it has strokes.
 fn override_chars(n: &mut Node, ap: &Appearance) {
     let NodeKind::Text(t) = &mut n.kind else { return };
-    let (fills, strokes) = (ap.items.iter().any(|i| i.is_fill()), ap.items.iter().any(|i| !i.is_fill()));
+    override_text_chars(t, ap, true);
+}
+
+/// [`override_chars`] for type `t`; with `fill` false its characters keep their fill.
+pub(crate) fn override_text_chars(t: &mut vectorcraft_doc::TextObject, ap: &Appearance, fill: bool) {
+    let (fills, strokes) = (fill && ap.items.iter().any(|i| i.is_fill()), ap.items.iter().any(|i| !i.is_fill()));
     for r in &mut t.runs {
         if fills {
             r.style.fill = Paint::None;

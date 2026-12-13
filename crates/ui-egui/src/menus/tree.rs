@@ -1,6 +1,6 @@
-use super::slots::{PERSPECTIVE_SLOTS, RECENT_FONT_IDS, RECENT_IDS, SAVED_SELECTION_IDS, SAVED_VIEW_IDS};
+use super::slots::{NO_RECENT_FONTS, PERSPECTIVE_SLOTS, RECENT_FONT_IDS, RECENT_IDS, SAVED_SELECTION_IDS, SAVED_VIEW_IDS};
 use super::submenus::{INSERT_BREAK, INSERT_SPECIAL, INSERT_WHITESPACE, PATH_EFFECTS, TYPE_SIZES, effect_menu, font_items, insert_items};
-use super::{Node, Sep, c, cp, json, sub};
+use super::{Node, Sep, c, cp, json, placeholder, sub};
 use craft::keymap::CommandRef;
 use craft::menu::{Item, ItemRole, Platforms};
 
@@ -31,6 +31,8 @@ pub struct Listed {
     pub toolbars: Vec<String>,
     /// Effect › SVG Filters: the active document's filters that are not a default's.
     pub svg_filters: Vec<String>,
+    /// Type › Recent Fonts: the font names in slot order. While the list is empty, a disabled "No Recent Fonts" row shows.
+    pub recent_fonts: Vec<String>,
 }
 
 impl Listed {
@@ -40,6 +42,7 @@ impl Listed {
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
             svg_filters: app.session.active().map(|st| crate::dialogs::svg_filter::own_names(&st.doc.svg_filters)).unwrap_or_default(),
+            recent_fonts: app.recent_fonts().to_vec(),
         }
     }
 }
@@ -111,9 +114,18 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         cp("RGB Color", "file.documentColorMode", json!({"mode": "rgb"})),
                     ],
                 ),
+                // The New Document profiles, in New Document's order: each gives the open document its default fill,
+                // stroke and font.
+                sub(
+                    "Use Profile Defaults",
+                    vectorcraft_engine::cmd::newdoc::profile_names()
+                        .map(|name| cp(name, "file.newProfiles.applyDefaults", json!({ "name": name })))
+                        .collect(),
+                ),
                 c("File Info…", "file.info"),
                 Sep,
                 c("Print…", "file.print"),
+                c("Cut…", "ui.cutDialog"),
                 Sep,
                 c("Exit", "app.quit").role(ItemRole::Quit),
             ],
@@ -259,6 +271,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 ),
                 c("Vector Halftone…", "object.vectorHalftone"),
                 c("Create Trim Marks", "object.createTrimMarks"),
+                sub("Cutting", vec![c("Add Registration Marks", "cut.marks")]),
                 c("Flatten Transparency…", "ui.flattenTransparencyDialog"),
                 Sep,
                 c("Make Pixel Perfect", "object.makePixelPerfect"),
@@ -398,6 +411,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                         c("Expand", "imageTrace.expand"),
                     ],
                 ),
+                // Opens the Concept to Vector panel for the selected image or Image Trace object.
+                c("Concept to Vector…", crate::panels::concept_vector::OPEN),
                 sub(
                     "Text Wrap",
                     vec![
@@ -455,7 +470,15 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             "Type",
             vec![
                 sub("Font", font_items(english_names)),
-                sub("Recent Fonts", RECENT_FONT_IDS.iter().map(|id| c("Recent Font", id)).collect()),
+                // With no font used yet, the submenu still opens, to its disabled "No Recent Fonts" row.
+                sub("Recent Fonts", {
+                    let mut v: Vec<Node> = RECENT_FONT_IDS.iter().map(|id| c("Recent Font", id)).collect();
+                    if listed.recent_fonts.is_empty() {
+                        v.push(placeholder(NO_RECENT_FONTS));
+                    }
+                    v
+                })
+                .open_with_disabled_children(true),
                 sub(
                     "Size",
                     TYPE_SIZES
@@ -674,10 +697,12 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 ),
                 c("Hide Bounding Box", "view.boundingBox"),
                 c("Show Transparency Grid", "view.transparencyGrid"),
+                c("Show Missing Links", "view.showMissingLinks"),
                 c("Hide Text Threads", "view.textThreads"),
                 c("Hide Gradient Annotator", "view.gradientAnnotator"),
                 c("Hide Corner Widget", "view.cornerWidget"),
                 c("Show Live Paint Gaps", "view.livePaintGaps"),
+                c("Show Curvature Comb", "view.curvatureComb"),
                 Sep,
                 sub(
                     "Guides",
@@ -770,6 +795,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Color Guide", "colorGuide"),
                 panel("Color Themes", "colorThemes"),
                 panel("Color Wheel", crate::panels::color_wheel::ID),
+                panel("Concept to Vector", crate::panels::concept_vector::ID),
                 panel("CSS Properties", crate::panels::css_properties::ID),
                 panel("Document Info", "docInfo"),
                 panel("Flattener Preview", crate::panels::flattener_preview::ID),
@@ -793,6 +819,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 panel("Separations Preview", "separations"),
                 panel("Stroke", "stroke"),
                 panel("SVG Interactivity", crate::panels::svg_interactivity::ID),
+                panel("Swatch Strip", crate::panels::swatch_strip::ID),
                 panel("Swatches", "swatches"),
                 panel("Symbols", "symbols"),
                 panel("Transform", "transform"),
@@ -823,6 +850,8 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
             ];
             sort_by_localized_label(&mut lib_items, lang);
             window_items.extend(lib_items);
+            window_items.push(Sep);
+            window_items.push(sub("Plug-ins", crate::panels::plugin_panel::window_menu()));
             window_items
         }),
         (
@@ -858,6 +887,7 @@ pub(super) fn transform_items() -> Vec<Node> {
         c("Shear…", "object.shear"),
         Sep,
         c("Transform Each…", "object.transformEach"),
+        c("Step and Repeat…", "object.stepAndRepeat"),
         Sep,
         c("Reset Bounding Box", "object.resetBoundingBox"),
         cp("Rotate Bounding Box…", "object.rotateBoundingBox", json!({"angle": 0})),

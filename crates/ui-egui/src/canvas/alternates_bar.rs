@@ -24,9 +24,9 @@ use craft::ui::popover::Popover;
 use craft::ui::runtime::env::{Direction, Env, Label};
 use craft::ui::style::SurfaceKind;
 use craft::ui::tile_grid::{CaptionPlace, Tile, TileGrid};
+use craft_geom::Point;
 use egui::{Pos2, Rect, Ui};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::Point;
 use vectorcraft_text::FontDb;
 
 use super::CanvasSpace;
@@ -109,7 +109,11 @@ pub(super) fn alternates_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &Canv
         return;
     }
     let place = Place::anchored(Anchor::Rect(sel), side(sel, vertical, task_bar, Env::of(ui).direction), Align::Center);
-    let bounds = space.view.rect.shrink(4.0);
+    let bounds = super::clear_of_scroll_bars(app, ui, space.view.rect).shrink(4.0);
+    // A canvas this small has no room for the row.
+    if !bounds.is_positive() {
+        return;
+    }
     let source = found.source();
     let (family, style) = (found.face().family.clone(), found.face().style.clone());
     let ctx = ui.ctx().clone();
