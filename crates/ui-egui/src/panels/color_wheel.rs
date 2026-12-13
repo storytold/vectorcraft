@@ -713,11 +713,11 @@ struct UsedCache {
 /// A color of the row: the color, its hex value, how many times the art uses it, and the global
 /// swatch it is linked to with the tint (0..1) of that swatch it is.
 #[derive(Clone, Debug, PartialEq)]
-struct Used {
-    color: Color,
-    hex: String,
-    count: u64,
-    link: Option<(String, f32)>,
+pub(crate) struct Used {
+    pub(crate) color: Color,
+    pub(crate) hex: String,
+    pub(crate) count: u64,
+    pub(crate) link: Option<(String, f32)>,
 }
 
 impl Used {
@@ -835,7 +835,7 @@ fn document_colors_row(app: &mut VectorcraftApp, panel: &mut WheelUi, ui: &mut U
 /// Apply a color of the Show Document Colors row as a pick does, to the inactive proxy when
 /// `behind`. A color linked to a swatch stays linked at its tint, except at a freeform gradient's
 /// point, which takes the color alone.
-fn apply_used(app: &mut VectorcraftApp, tgt: &Target, u: &Used, behind: bool) {
+pub(crate) fn apply_used(app: &mut VectorcraftApp, tgt: &Target, u: &Used, behind: bool) {
     let Some((name, tint)) = &u.link else { return apply(app, tgt, u.color, Live::Released, behind) };
     match tgt {
         Target::Stop { paint: Paint::Gradient(g), index, .. } if !behind => {
@@ -843,7 +843,7 @@ fn apply_used(app: &mut VectorcraftApp, tgt: &Target, u: &Used, behind: bool) {
             if let Some(s) = stops.get_mut(*index) {
                 s.set_color(u.color, Some((name.clone(), *tint)));
             }
-            super::gradient::set_stops(app, &stops, None, Live::Released);
+            let _ = super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, false, Live::Released));
         }
         Target::Point { .. } if !behind => apply(app, tgt, u.color, Live::Released, behind),
         _ => {
@@ -1866,7 +1866,7 @@ fn shown_opacity(app: &VectorcraftApp, tgt: &Target) -> (f32, bool) {
 /// Set the opacity (0 to 1) of what the row edits for `tgt`: a stop through the Gradient panel's
 /// edit, a freeform point through `paint.freeform.setPoint`, else the fill or stroke item through
 /// `paint.setFill` or `paint.setStroke`. A drag previews and commits as one undo step.
-fn apply_opacity(app: &mut VectorcraftApp, tgt: &Target, o: f32, phase: Live) {
+pub(crate) fn apply_opacity(app: &mut VectorcraftApp, tgt: &Target, o: f32, phase: Live) {
     let o = o.clamp(0.0, 1.0);
     match tgt {
         Target::Stop { paint: Paint::Gradient(g), index, .. } => {
@@ -1874,7 +1874,7 @@ fn apply_opacity(app: &mut VectorcraftApp, tgt: &Target, o: f32, phase: Live) {
             if let Some(s) = stops.get_mut(*index) {
                 s.opacity = o;
             }
-            super::gradient::set_stops_keeping_models(app, &stops, None, phase);
+            let _ = super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, true, phase));
         }
         Target::Point { index, .. } => {
             let p = json!({"index": index, "opacity": o, "stroke": !app.session.fill_active});
@@ -1958,7 +1958,7 @@ pub(crate) fn hex_text(color: Option<&Color>, o: Option<f32>) -> String {
 /// Apply `c`, typed into the hex field, to `tgt` in one undo step, as a pick applies a color; the
 /// alpha `alpha` (0 to 1) also sets the opacity of what the row of Show Opacity edits, when it has
 /// something to edit.
-fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alpha: Option<f32>) {
+pub(crate) fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alpha: Option<f32>) {
     let alpha = alpha.filter(|_| shown_opacity(app, tgt).1).map(|a| a.clamp(0.0, 1.0));
     match tgt {
         Target::Stop { paint: Paint::Gradient(g), index, .. } => {
@@ -1969,7 +1969,7 @@ fn apply_typed(app: &mut VectorcraftApp, tgt: &Target, c: Color, alpha: Option<f
                     s.opacity = a;
                 }
             }
-            super::gradient::set_stops_keeping_models(app, &stops, None, Live::Released);
+            let _ = super::color::recolor_stop(app, *index, |app| super::gradient::try_set_stops(app, &stops, true, Live::Released));
         }
         Target::Point { index, .. } => {
             let mut p = json!({"index": index, "color": super::color_json(&c), "stroke": !app.session.fill_active, "keepModel": true});
