@@ -7385,7 +7385,9 @@ already walks Image Trace. Short agent entry points:
   aligns to the key object fails in playback when the selection has no key then. In an action with `automaticAlignTo`
   on (`ui.action.new`), playback sends `to: "auto"` for every `object.align` step instead. With anchor points selected the click
   sends no `to`, and neither does the step. These are VectorCraft's own rules. A
-  View menu step plays as `ui.action.play` describes. With `set` and `action`, the
+  View menu step plays as `ui.action.play` describes. Object › Collect for Export's As Single Asset and As Multiple
+  Assets insert `assets.add {multiple: false}` and `assets.add {multiple: true}` respectively. Playback collects the
+  current selection; ordinary menu clicks also show Asset Export through `ui.collectForExport`. With `set` and `action`, the
   step goes into that action, after step `step`, else after its last step, becomes the panel's selected step, and the
   command returns `{set, action, step}`. Without them it goes into the recording in progress and returns
   `{recording: true}`. A command no such item runs, params that are not an object, an index past the last set, action
