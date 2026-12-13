@@ -6106,7 +6106,8 @@ other object, the command clears the selection.
 
 `shaper.releaseSource {source, group?}` takes the original shape `source` out of its Shaper Group: the shape becomes a
 path just above the group with its own fill and stroke, and is selected. The group's result is computed again from the
-original shapes left, and a group left with none is removed. When `group` is given, it must be the Shaper Group that
+original shapes left, and a group left with none is removed. Removing a group that serves as a clipping path also
+releases the clipping mask. When `group` is given, it must be the Shaper Group that
 holds `source`. A source that is not an original shape of an editable Shaper Group is an error, and the document and its
 undo history stay as they were. The command returns `{id}`, the shape's id, and records one undo step, Remove from Shaper
 Group. Construction mode ends when the group was in it.
