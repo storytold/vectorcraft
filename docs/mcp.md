@@ -12948,6 +12948,9 @@ An eligible group goes with the artboard as a unit, including any locked or hidd
 cut, or resize with `scaleArt` leaves artwork that also overlaps another locked artboard in place. A copy can take
 that artwork. Newly drawn or pasted art on a locked artboard is exempt from the locked-artboard rule while it stays
 selected and can go with another unlocked artboard if it meets the ownership and artwork rules above.
+`artboard.move {moveArt: true, matchedArt: id}` also carries the named artwork with the first artboard,
+subject to the same lock and visibility rules. The Artboard tool uses this for artwork whose visible bounds match
+the pressed artboard within one screen pixel. The parameter has no effect with `copy` or without `moveArt`.
 `artboard.move {copy: true, moveArt: true}` is the Artboard tool's Alt-drag. `artboard.duplicate` and `artboard.move`
 also move the pattern tiles of the copies when `patterns` is true (default: prefs `transformPatternTiles`);
 `edit.paste` leaves the tiles of a pasted artboard's art where they were.

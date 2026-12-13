@@ -317,3 +317,146 @@ fn double_click_on_empty_artboard_space_opens_options_and_changes_nothing() {
     assert_eq!(json!(s.doc().unwrap().doc), json!(before));
     assert_eq!(s.doc().unwrap().history.undo.len(), history);
 }
+
+fn inset_match(inset: f64) -> (Session, NodeId) {
+    let (mut s, id) = fixture(100.0, 100.0);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("artboard.new", &json!({"x": 100.0 + inset, "y": 100.0 + inset, "width": 100.0 - 2.0 * inset, "height": 60.0 - 2.0 * inset})).unwrap();
+    s.execute("artboard.new", &json!({"x": 90, "y": 90, "width": 120, "height": 80})).unwrap();
+    s.set_tool_option("active", &json!(0));
+    (s, id)
+}
+
+#[test]
+fn matched_artboard_drag_carries_exact_and_inset_art_and_undo_restores_both() {
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };
+    for inset in [0.0, 0.5] {
+        for move_art in [true, false] {
+            let (mut s, id) = inset_match(inset);
+            s.set_tool_option("moveArt", &json!(move_art));
+            let before = s.doc().unwrap().doc.clone();
+            let history = s.doc().unwrap().history.undo.len();
+            for (kind, x) in [(PointerKind::Down, 150.0), (PointerKind::Drag, 350.0), (PointerKind::Drag, 400.0), (PointerKind::Up, 400.0)] {
+                s.pointer(&PointerEvent::new(kind, x, 130.0), view).unwrap();
+            }
+            let d = &s.doc().unwrap().doc;
+            assert_eq!(d.artboards[1].rect, before.artboards[1].rect + craft_geom::Vec2::new(250.0, 0.0));
+            assert_eq!(d.artboards[0].rect, before.artboards[0].rect);
+            assert_eq!(d.artboards[2].rect, before.artboards[2].rect);
+            let bounds = before.bounds_of(&[id], true).unwrap();
+            assert_eq!(
+                d.bounds_of(&[id], true),
+                Some(if move_art { bounds + craft_geom::Vec2::new(250.0, 0.0) } else { bounds }),
+                "inset {inset}, moveArt {move_art}"
+            );
+            assert_eq!(s.doc().unwrap().history.undo.len(), history + 1);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(json!(s.doc().unwrap().doc), json!(before));
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc.artboards[1].rect, before.artboards[1].rect + craft_geom::Vec2::new(250.0, 0.0));
+        }
+    }
+}
+
+#[test]
+fn matched_artboard_drag_cancellation_restores_art_and_does_not_leak_to_next_drag() {
+    let (mut s, id) = inset_match(0.5);
+    s.execute("artboard.new", &json!({"x": 600, "y": 0, "width": 100, "height": 100})).unwrap();
+    let before = json!(s.doc().unwrap().doc);
+    let view = ViewInfo { smart_guides: false, snap_to_point: false, ..ViewInfo::default() };
+    s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 130.0), view).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Drag, 350.0, 130.0), view).unwrap();
+    s.tool_key(ToolKey::Escape, Mods::default(), view).unwrap();
+    assert_eq!(json!(s.doc().unwrap().doc), before);
+    // An empty board must not carry the previously matched art.
+    for (kind, x) in [(PointerKind::Down, 650.0), (PointerKind::Drag, 850.0), (PointerKind::Up, 850.0)] {
+        s.pointer(&PointerEvent::new(kind, x, 50.0), view).unwrap();
+    }
+    assert_eq!(s.doc().unwrap().doc.bounds_of(&[id], true), Some(Rect::new(100.0, 100.0, 200.0, 160.0)));
+}
+
+#[test]
+fn matched_artboard_move_validates_extra_art_and_keeps_lock_protections() {
+    for protection in ["object", "layer", "hidden", "board", "none"] {
+        for all in [false, true] {
+            let (mut s, id) = inset_match(0.5);
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            match protection {
+                "object" => d.node_mut(id).unwrap().locked = true,
+                "layer" => std::sync::Arc::make_mut(&mut d.layers[0]).locked = true,
+                "hidden" => d.node_mut(id).unwrap().visible = false,
+                "board" => d.artboards[2].locked = true,
+                _ => {}
+            }
+            let before = d.bounds_of(&[id], true);
+            let result =
+                s.execute("artboard.move", &json!({"index": 1, "dx": 200, "moveArt": true, "matchedArt": id.0, "lockedAndHidden": all})).unwrap();
+            let moved = all || protection == "none";
+            assert_eq!(result["moved"].as_array().unwrap().contains(&json!(id.0)), moved, "{protection}, all {all}");
+            if !moved {
+                assert_eq!(s.doc().unwrap().doc.bounds_of(&[id], true), before);
+            }
+        }
+    }
+    let (mut s, id) = inset_match(0.5);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    for invalid in [json!("bad"), json!(null), json!(-1), json!(0.5), json!(999999999), json!(layer.0)] {
+        let before = json!(s.doc().unwrap().doc);
+        assert!(s.execute("artboard.move", &json!({"index": 1, "dx": 200, "moveArt": true, "matchedArt": invalid})).is_err());
+        assert_eq!(json!(s.doc().unwrap().doc), before);
+    }
+    let before = s.doc().unwrap().doc.bounds_of(&[id], true);
+    s.execute("artboard.move", &json!({"index": 1, "dx": 200, "moveArt": true, "matchedArt": id.0, "copy": true})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.bounds_of(&[id], true), before, "copies leave original artwork in place");
+}
+
+#[test]
+fn matched_art_member_keeps_its_containing_groups_locked_artboard_protection() {
+    for depth in [1, 2] {
+        for locked in [false, true] {
+            for all in [false, true] {
+                let (mut s, id) = inset_match(0.5);
+                let sibling = s.execute("shape.rectangle", &json!({"x": 300, "y": 100, "width": 20, "height": 60})).unwrap()["id"].clone();
+                s.execute("select.set", &json!({"ids": [id.0, sibling]})).unwrap();
+                for _ in 0..depth {
+                    s.execute("object.group", &json!({})).unwrap();
+                }
+                s.execute("artboard.new", &json!({"x": 300, "y": 90, "width": 100, "height": 80})).unwrap();
+                std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[3].locked = locked;
+                let before = s.doc().unwrap().doc.clone();
+                let locks = before.locked_artboards_except(1);
+                assert!(!locks.holds(before.node(id).unwrap()), "the member itself is clear of the locked board");
+                assert_eq!(locks.holds_id(id), locked, "the containing object reaches the other board");
+                let result =
+                    s.execute("artboard.move", &json!({"index": 1, "dx": 200, "moveArt": true, "matchedArt": id.0, "lockedAndHidden": all})).unwrap();
+                let moved = !locked || all;
+                assert_eq!(result["moved"].as_array().unwrap().contains(&json!(id.0)), moved, "depth {depth}, locked {locked}, all {all}");
+                let bounds = before.bounds_of(&[id], true).unwrap();
+                let d = &s.doc().unwrap().doc;
+                assert_eq!(d.bounds_of(&[id], true), Some(if moved { bounds + craft_geom::Vec2::new(200.0, 0.0) } else { bounds }));
+                assert_eq!(d.bounds_of(&[NodeId(sibling.as_u64().unwrap())], true), before.bounds_of(&[NodeId(sibling.as_u64().unwrap())], true));
+                assert_eq!(d.artboards[1].rect, before.artboards[1].rect + craft_geom::Vec2::new(200.0, 0.0));
+                assert_eq!(d.artboards[3].rect, before.artboards[3].rect);
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(json!(s.doc().unwrap().doc), json!(before));
+            }
+        }
+    }
+}
+
+#[test]
+fn matched_art_already_carried_by_a_selected_board_or_ancestor_moves_only_once() {
+    for grouped in [false, true] {
+        let (mut s, id) = inset_match(0.5);
+        if grouped {
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        for indices in [json!([1]), json!([1, 2])] {
+            let before = s.doc().unwrap().doc.bounds_of(&[id], true).unwrap();
+            s.execute("artboard.move", &json!({"indices": indices, "dx": 200, "moveArt": true, "matchedArt": id.0})).unwrap();
+            assert_eq!(s.doc().unwrap().doc.bounds_of(&[id], true), Some(before + craft_geom::Vec2::new(200.0, 0.0)));
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+    }
+}

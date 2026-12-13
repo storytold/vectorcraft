@@ -876,7 +876,7 @@ fn a_press_just_outside_art_that_fills_an_artboard_moves_that_artboard() {
     let mut t = ArtboardTool::default();
     let near = Point::new(fill.x1 + 1.0, 150.0);
     assert_eq!(d.artboard_at(near), None, "the pointer is outside every artboard");
-    assert_eq!(art_press(&c, near), Some(ArtPress::Board(1)));
+    assert_eq!(art_press(&c, near), Some(ArtPress::Board(1, id)));
     assert_eq!(t.cursor(&c, near, Mods::default()), Cursor::Move);
     let alt = Mods { alt: true, ..Default::default() };
     assert_eq!(t.cursor(&c, near, alt), Cursor::Crosshair);
@@ -908,7 +908,7 @@ fn matching_locked_art_is_targeted_without_making_it_fittable() {
         let at = Point::new(150.0, 150.0);
         let c = ToolContext { zoom, smart_guides: false, ..cx(&d, &s, &p) };
         let mut t = ArtboardTool::default();
-        assert_eq!(art_press(&c, at), Some(ArtPress::Board(1)), "zoom {zoom}");
+        assert_eq!(art_press(&c, at), Some(ArtPress::Board(1, id)), "zoom {zoom}");
         assert_eq!(t.cursor(&c, at, Mods::default()), Cursor::Arrow);
         assert!(t.pointer(&c, &ev(PointerKind::Down, at.x, at.y)).is_empty());
         assert_eq!(t.active, 1);
@@ -947,7 +947,7 @@ fn unmatched_locked_art_preserves_editable_art_targeting_beneath_it() {
     assert_eq!(art_press(&c, at), Some(ArtPress::Fit(fill)), "fit the editable art, not the locked overlay");
     d.artboards[0].rect = fill;
     let c = cx(&d, &s, &p);
-    assert_eq!(art_press(&c, at), Some(ArtPress::Board(0)), "retain the editable art's matching board");
+    assert_eq!(art_press(&c, at), Some(ArtPress::Board(0, id)), "retain the editable art's matching board");
     d.node_mut(id).unwrap().visible = false;
     let c = cx(&d, &s, &p);
     assert_eq!(art_press(&c, at), None, "no editable art remains to fit");
@@ -974,14 +974,14 @@ fn an_artboard_has_the_arts_bounds_within_one_screen_pixel() {
             }
             d.artboards[1].rect = r;
             let c = ToolContext { zoom, ..cx(&d, &s, &p) };
-            let want = if board { ArtPress::Board(1) } else { ArtPress::Fit(fill) };
+            let want = if board { ArtPress::Board(1, id) } else { ArtPress::Fit(fill) };
             assert_eq!(art_press(&c, on_art), Some(want), "edge {edge} {off} pt out at zoom {zoom}");
         }
     }
     d.artboards[1].rect = fill;
     d.artboards.push(d.artboards[1].clone());
     let c = cx(&d, &s, &p);
-    assert_eq!(art_press(&c, on_art), Some(ArtPress::Board(2)), "the topmost of two");
+    assert_eq!(art_press(&c, on_art), Some(ArtPress::Board(2, id)), "the topmost of two");
 }
 
 /// Artboards share the axis-distance grid reach with selection moves, including copies.
@@ -1017,5 +1017,39 @@ fn a_proximity_grid_shift_artboard_move_uses_axis_distance() {
         let forced = ToolContext { force_snap_to_grid: true, ..zoomed };
         let m = t.snap_move_along(&forced, r, Vec2::new(8.0, 8.0), copy);
         assert!(near((m.x, m.y), (0.0, 0.0)), "forced mode keeps reaching across the cell: {m:?}");
+    }
+}
+
+#[test]
+fn matched_art_is_excluded_from_move_snapping_but_remains_a_copy_target() {
+    for (locked, move_art, all, other_locked) in [
+        (false, true, false, false),
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, true, true, false),
+        (false, true, false, true),
+        (false, true, true, true),
+    ] {
+        let (mut d, id) = doc_with_rect();
+        let fill = d.bounds_of(&[id], true).unwrap();
+        let mut board = d.artboards[0].clone();
+        board.rect = fill.inflate(-0.5, -0.5);
+        d.artboards.push(board);
+        d.node_mut(id).unwrap().locked = locked;
+        d.artboards[0].locked = other_locked;
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { smart_guides: true, move_locked_with_artboard: all, ..cx(&d, &s, &p) };
+        let mut t = ArtboardTool { move_art, ..Default::default() };
+        t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+        let params = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 154.0, 150.0)));
+        if move_art && (all || (!locked && !other_locked)) {
+            assert_eq!(params["dx"], json!(4.0), "moving art must not snap to itself: {params}");
+        } else {
+            assert_ne!(params["dx"], json!(4.0), "stationary art remains a snap target: {params}");
+        }
+        let alt = Mods { alt: true, ..Default::default() };
+        let params = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 154.0, 150.0).with_mods(alt)));
+        assert_ne!(params["dx"], json!(4.0), "a copy can snap to the stationary original: {params}");
+        assert!(params.get("matchedArt").is_none(), "Alt keeps the ordinary copy collection");
     }
 }
