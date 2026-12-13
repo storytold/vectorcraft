@@ -695,13 +695,14 @@ fn artboard_move(s: &mut Session, p: &Value) -> Result<Value> {
         let locks = d.locked_artboards_except(indices[0]);
         // A group member shares its containing layer object's locked-artboard protection.
         let eligible = d.ancestry(id).is_some_and(|a| a.iter().all(|id| d.node(*id).is_some_and(|n| n.rides_with_artboard(locked_art))))
-            && (locked_art || !locks.holds_id(id));
+            && (locked_art || !locks.holds_id(id))
+            // Managed members travel only through the group collected for its owner above.
+            && d.screen_print_marks_owner(id).is_none();
         if move_art && !copy && eligible && !arts.iter().any(|(_, art)| art.iter().any(|other| d.ancestry(id).is_some_and(|a| a.contains(other)))) {
             // An object already carried directly or through an ancestor must move only once.
             if let Some((_, art)) = arts.first_mut() {
                 art.push(id);
             }
-            arts = super::panelcmds::marks_with_owners(d, arts, |i, id| !locked_art && d.locked_artboards_except(i).holds_id(id));
         }
     }
     let ids: Vec<NodeId> = arts.iter().flat_map(|(_, a)| a.iter().copied()).collect();

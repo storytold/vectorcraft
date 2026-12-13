@@ -490,3 +490,46 @@ fn matched_managed_marks_stay_snap_targets_until_their_owner_moves() {
         assert_eq!(json!(s.doc().unwrap().doc), json!(before));
     }
 }
+
+#[test]
+fn matched_mark_descendants_move_only_with_their_managed_group() {
+    for depth in [1, 2] {
+        for (managed, owner_exists, owner_moves, locked, all) in [
+            (true, true, false, false, false),
+            (true, true, false, false, true),
+            (true, true, true, false, false),
+            (true, true, true, true, false),
+            (true, true, true, true, true),
+            (false, true, false, false, false),
+            (true, false, false, false, false),
+        ] {
+            let (mut s, id) = inset_match(0.5);
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            for _ in 0..depth {
+                s.execute("object.group", &json!({})).unwrap();
+            }
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let group = d.ancestry(id).unwrap()[1];
+            let layer = d.layers[0].id;
+            let owner = if owner_exists { d.artboards[0].id.to_string() } else { "99999".into() };
+            d.node_mut(group).unwrap().edit_attrs(|a| a.data.push(("vc-screen-print-marks".into(), owner)));
+            if managed {
+                d.node_mut(layer).unwrap().edit_attrs(|a| a.data.push(("vc-screen-print-marks".into(), "layer".into())));
+            }
+            d.node_mut(layer).unwrap().locked = locked;
+            d.artboards[0].rect = Rect::new(1000.0, 1000.0, 1500.0, 1500.0);
+            let before = s.doc().unwrap().doc.clone();
+            let indices = if owner_moves { json!([1, 0]) } else { json!([1]) };
+            s.execute("artboard.move", &json!({"indices": indices, "dx": 200, "moveArt": true, "matchedArt": id.0, "lockedAndHidden": all})).unwrap();
+            let carried = (!managed || !owner_exists || owner_moves) && (!locked || all);
+            let bounds = before.bounds_of(&[id], true).unwrap();
+            assert_eq!(
+                s.doc().unwrap().doc.bounds_of(&[id], true),
+                Some(if carried { bounds + craft_geom::Vec2::new(200.0, 0.0) } else { bounds }),
+                "depth={depth}, managed={managed}, owner_moves={owner_moves}, locked={locked}, all={all}"
+            );
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(json!(s.doc().unwrap().doc), json!(before));
+        }
+    }
+}

@@ -222,7 +222,10 @@ impl ArtboardTool {
             // geometrically collected art, regardless of marks ownership.
             if art_moves && is_move {
                 let owners = cx.doc.screen_print_marks_owners();
-                art.retain(|id| owners.get(id).is_none_or(|owner| !cx.doc.artboards.iter().any(|a| a.id == *owner)));
+                art.retain(|id| {
+                    let owner = cx.doc.ancestry(*id).and_then(|a| a.into_iter().find_map(|id| owners.get(&id)));
+                    !owner.is_some_and(|owner| cx.doc.artboards.iter().any(|a| a.id == *owner))
+                });
                 for (id, owner) in owners {
                     let owner = cx.doc.artboards.iter().position(|a| a.id == owner);
                     let Some(owner) = owner else { continue };
@@ -455,7 +458,8 @@ impl ArtboardTool {
                 None
             }
             ArtPress::Board(i, id) => {
-                self.matched_art = Some(id);
+                // Managed members travel through their whole group with its recorded owner.
+                self.matched_art = cx.doc.screen_print_marks_owner(id).is_none().then_some(id);
                 Some(i)
             }
         }

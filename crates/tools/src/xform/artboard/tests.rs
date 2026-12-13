@@ -1168,3 +1168,59 @@ fn a_locked_board_keeps_managed_marks_as_snap_targets_when_their_owner_moves() {
         assert_eq!(params["dx"] == json!(4.0), all, "only including protected artwork removes the stationary target: {params}");
     }
 }
+
+#[test]
+fn isolated_mark_descendants_preserve_move_ownership_and_snap_targets() {
+    use std::sync::Arc;
+    use vectorcraft_doc::Node;
+    for depth in [1, 2] {
+        for (managed, owner_exists, owner_moves, locked, all) in [
+            (true, true, false, false, false),
+            (true, true, false, false, true),
+            (true, true, true, false, false),
+            (true, true, true, true, false),
+            (true, true, true, true, true),
+            (false, true, false, false, false),
+            (true, false, false, false, false),
+        ] {
+            let (mut d, id) = doc_with_rect();
+            let bounds = d.bounds_of(&[id], true).unwrap();
+            let layer = d.layers[0].id;
+            let mut node = (*d.remove(id).unwrap()).clone();
+            let mut isolation = id;
+            for _ in 0..depth {
+                isolation = d.alloc_id();
+                node = Node::group(isolation, vec![Arc::new(node)]);
+            }
+            let owner = if owner_exists { d.artboards[0].id.to_string() } else { "99999".into() };
+            node.edit_attrs(|a| a.data.push(("vc-screen-print-marks".into(), owner)));
+            d.insert(Some(layer), 0, node).unwrap();
+            if managed {
+                d.node_mut(layer).unwrap().edit_attrs(|a| a.data.push(("vc-screen-print-marks".into(), "layer".into())));
+            }
+            d.node_mut(layer).unwrap().locked = locked;
+            let mut board = d.artboards[0].clone();
+            board.id += 1;
+            board.rect = bounds.inflate(-0.75, -0.75);
+            d.artboards.push(board);
+            d.artboards[0].rect = Rect::new(1000.0, 1000.0, 1500.0, 1500.0);
+            let (s, p) = (Selection::default(), paint());
+            let c = ToolContext { isolation: Some(isolation), smart_guides: true, move_locked_with_artboard: all, ..cx(&d, &s, &p) };
+            let mut t = ArtboardTool { active: 1, others: if owner_moves { vec![0] } else { vec![] }, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, 150.0, 150.0));
+            let params = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 154.0, 150.0)));
+            let carried = (!managed || !owner_exists || owner_moves) && (!locked || all);
+            assert_eq!(
+                params["dx"] == json!(4.0),
+                carried,
+                "depth={depth}, managed={managed}, owner_moves={owner_moves}, locked={locked}, all={all}: {params}"
+            );
+            assert_eq!(params.get("matchedArt").is_some(), !(managed && owner_exists), "managed members must move only through their group");
+            // The snap collector also guards an explicit matched member.
+            t.matched_art = Some(id);
+            let moving = t.movable(&c, 1, owner_moves);
+            t.begin_snapping(&c, 1, &moving, true, true);
+            assert_eq!(t.snap_move(&c, d.artboards[1].rect, Vec2::new(4.0, 0.0), false).x == 4.0, carried);
+        }
+    }
+}

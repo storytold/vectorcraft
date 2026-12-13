@@ -311,6 +311,14 @@ impl Document {
             .collect()
     }
 
+    /// The existing artboard owning managed marks containing `id`, including the marks group
+    /// itself. Descendants move only through that group. Marks whose owner was deleted, or
+    /// whose group left the managed layer, are ordinary artwork.
+    pub fn screen_print_marks_owner(&self, id: NodeId) -> Option<u32> {
+        let owners = self.screen_print_marks_owners();
+        self.ancestry(id)?.into_iter().find_map(|id| owners.get(&id).copied()).filter(|owner| self.artboards.iter().any(|a| a.id == *owner))
+    }
+
     /// Put the ruler guide nodes a file holds where ruler guides go: directly in a layer or
     /// sublayer, above its art. A ruler guide below art in a layer moves up to the layer's other
     /// guides, keeping their order. A ruler guide anywhere else (at the top level, in a group or
