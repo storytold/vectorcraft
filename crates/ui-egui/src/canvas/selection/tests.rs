@@ -1406,14 +1406,19 @@ fn object_center_dots_skip_hidden_roots_and_keep_visible_locked_objects() {
     let hidden = id_of(&app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20})).unwrap());
     let hidden_layer = app.session.active().unwrap().doc.layers[0].id;
     app.run("layer.setProps", json!({"id": hidden_layer.0, "visible": false})).unwrap();
+    let template_layer = id_of(&app.run("layer.new", json!({"name": "Template"})).unwrap());
+    let template_art = id_of(&app.run("shape.rectangle", json!({"x": 60, "y": 20, "width": 20, "height": 20})).unwrap());
+    app.run("layer.setProps", json!({"id": template_layer.0, "template": true})).unwrap();
     let visible_layer = id_of(&app.run("layer.new", json!({"name": "Visible"})).unwrap());
     let locked = id_of(&app.run("shape.rectangle", json!({"x": 100, "y": 40, "width": 30, "height": 30})).unwrap());
     app.run("object.setProps", json!({"ids": [locked.0], "locked": true})).unwrap();
     app.run("select.none", json!({})).unwrap();
     app.run("view.objectCenters", json!({})).unwrap();
+    app.ui.view.templates = false;
 
     let dots = dots(&app, app.session.active().unwrap());
     assert!(!dots.center_ids.contains(&hidden), "an invisible root and its contents are not drawn");
+    assert!(!dots.center_ids.contains(&template_art), "a root hidden by the current view and its contents are not drawn");
     assert!(dots.center_ids.contains(&locked), "locked art on a visible root remains drawn");
     assert!(app.session.active().unwrap().doc.node(visible_layer).unwrap().visible);
 }

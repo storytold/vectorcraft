@@ -625,7 +625,7 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
         for layer in &st.doc.layers {
             // `drawn_children` applies visibility below a root layer. Root layers are iterated
             // directly, so apply the same visibility rule here before walking their contents.
-            if layer.visible {
+            if layer.visible && !layer.hidden_by_view(hides.templates, hides.guides) {
                 walk_visible_centers(layer, hides, &mut add);
             }
         }
