@@ -958,7 +958,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let to = name_param(p, "newName").filter(|n| *n != name).map_or_else(|| name.clone(), |n| d.free_swatch_name(&n));
     let relink = Relink { from: name.clone(), to: to.clone(), color: color.filter(|_| global).map(|c| d.linked_color(c, spot)), keep: global };
     let colorized_ok = super::paint::check_colorized(d).is_ok();
-    let relinked = s.edit("Swatch Options", |d, _| {
+    let relinked = s.edit_swatch_rename("Swatch Options", &name, &to, |d, _| {
         let w = d.swatch_mut(&name).ok_or_else(|| bad(C, format!("no swatch `{name}`")))?;
         w.name = to.clone();
         w.spot = spot;
@@ -978,13 +978,6 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(relinked)
     })?;
     relink.defaults(s)?;
-    if to != name && !s.previewing {
-        let uid = s.doc()?.uid;
-        if s.swatch_renames.len() == crate::MAX_SWATCH_RENAMES {
-            s.swatch_renames.remove(0);
-        }
-        s.swatch_renames.push((uid, name, to.clone()));
-    }
     Ok(json!({"name": to, "relinked": relinked}))
 }
 
@@ -1340,12 +1333,16 @@ pub(super) struct GroupEdit {
     name: String,
     swatches: Vec<String>,
     relinks: Vec<Relink>,
+    removed: Vec<String>,
     relinked: usize,
 }
 
 impl GroupEdit {
-    /// Apply the link changes to the default fill and stroke for new art.
-    pub(super) fn defaults(&self, s: &mut Session) -> Result<()> {
+    /// Apply link changes to new-art paints and record replacements only for a committed rewrite.
+    pub(super) fn defaults(&self, s: &mut Session, committed: bool) -> Result<()> {
+        if committed {
+            s.record_swatch_replacements(&self.removed)?;
+        }
         if self.relinks.is_empty() {
             return Ok(());
         }
@@ -1404,12 +1401,17 @@ pub(super) fn rewrite_group(
     let old = std::mem::take(&mut d.swatch_groups[gi].swatches);
     // The swatches that stay, each with its new color (none for one kept as it is).
     let mut kept: Vec<(Swatch, Option<Color>)> = vec![];
+    let mut removed = vec![];
     for (w, place) in old.into_iter().zip(places) {
         match (place, new_color(place)) {
             (None, _) => kept.push((w, None)),
             (_, Some(c)) => kept.push((w, Some(c))),
-            (_, None) if w.global => relinks.push(Relink { from: w.name.clone(), to: w.name, color: None, keep: false }),
-            (_, None) => {}
+            (_, None) => {
+                removed.push(w.name.clone());
+                if w.global {
+                    relinks.push(Relink { from: w.name.clone(), to: w.name, color: None, keep: false });
+                }
+            }
         }
     }
     let mut swatches = Vec::with_capacity(kept.len());
@@ -1438,7 +1440,7 @@ pub(super) fn rewrite_group(
     let names = g.swatches.iter().map(|w| w.name.clone()).collect();
     let relinked = if relinks.is_empty() { 0 } else { map_swatch_links(d, &mut |c, l, t| relinks.iter().any(|r| r.apply(c, l, t))) };
     super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(cmd, e))?;
-    Ok(GroupEdit { name, swatches: names, relinks, relinked })
+    Ok(GroupEdit { name, swatches: names, relinks, removed, relinked })
 }
 
 fn swatch_edit_group(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1484,6 +1486,6 @@ fn swatch_edit_group(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"name": group, "swatches": g.swatches.iter().map(|w| w.name.clone()).collect::<Vec<_>>(), "relinked": 0}));
     }
     let e = s.edit("Edit Color Group", |d, _| rewrite_group(d, group, &colors, false, rename, C))?;
-    e.defaults(s)?;
+    e.defaults(s, true)?;
     Ok(json!({"name": e.name, "swatches": e.swatches, "relinked": e.relinked}))
 }

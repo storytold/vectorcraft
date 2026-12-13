@@ -460,10 +460,7 @@ fn eraser_release_fits_only_effectively_fixed_tips() {
                     let tolerance = params["fidelity"].as_f64();
                     if mode == Variation::Fixed || variation == 0.0 {
                         let tolerance = tolerance.expect("an effectively fixed tip requests fitting");
-                        assert!((super::super::MIN_FIT_TOLERANCE..=ERASER_MAX_FIT_TOLERANCE).contains(&tolerance));
-                        if zoom > 4.0 {
-                            assert!(tolerance < ERASER_MAX_FIT_TOLERANCE, "higher zoom requests a closer fit");
-                        }
+                        assert!((tolerance * zoom - 1.0).abs() < 1e-9, "a screen pixel at zoom {zoom}, not {tolerance} pt");
                     } else {
                         assert!(tolerance.is_none(), "{mode_key}: active {mode:?} variation stays sampled");
                     }
@@ -2551,7 +2548,7 @@ fn knife_points(acts: &[Action]) -> Vec<(f64, f64)> {
 
 fn overlay_points(t: &GestureTool, cx: &ToolContext) -> Vec<(f64, f64)> {
     let o = t.overlays(cx);
-    let Some(Overlay::Path { path, dashed: true, .. }) = o.last() else { panic!("{o:?}") };
+    let Some(Overlay::SharedPath { path, dash: Some(_), .. }) = o.last() else { panic!("{o:?}") };
     path.elements().iter().filter_map(|e| e.end_point()).map(|q| (q.x, q.y)).collect()
 }
 
@@ -2717,7 +2714,7 @@ fn knife_alt_cut_snaps_where_smart_guides_snap() {
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 101.0, 99.0).with_mods(alt));
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 201.0, 198.0).with_mods(alt));
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 101.2, 99.0).with_mods(alt));
-    assert!(!t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Path { dashed: true, .. })), "the line goes");
+    assert!(!t.overlays(&cx).iter().any(|o| matches!(o, Overlay::SharedPath { dash: Some(_), .. })), "the line goes");
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 101.2, 99.0).with_mods(alt)), vec![]);
     // A freehand cut keeps its press.
     let acts = drag(&mut t, &cx, &[(101.0, 99.0), (150.0, 120.0), (201.0, 198.0)], Mods::default());
@@ -2795,7 +2792,7 @@ fn the_eraser_sends_its_tip_and_shows_the_area_it_covers() {
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 150.0));
     t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 150.0, 150.0));
     let round = t.overlays(&cx);
-    assert!(matches!(&round[..], [Overlay::Path { width, .. }] if *width == 20.0), "{round:?}");
+    assert!(matches!(&round[..], [Overlay::Band { width, .. }] if *width == 20.0), "{round:?}");
     t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 250.0, 150.0));
     for (angle, roundness, sent) in [(90.0, 25.0, (90.0, 25.0)), (400.0, 0.0, (180.0, 1.0)), (-400.0, 250.0, (-180.0, 100.0))] {
         t.set_option("angle", &json!(angle));
@@ -3060,11 +3057,14 @@ fn the_line_of_a_long_drag_is_the_same_shared_pieces_each_frame() {
     s.set([id]);
     let p = paint();
     let cx = ToolContext { precise_cursors: true, ..cx(&d, &s, &p) };
-    let shared = |o: &[Overlay]| -> Vec<(std::sync::Arc<BezPath>, f32, Option<f64>)> {
+    // Each shared path with its width when it is a band, and where its dashes start.
+    let shared = |o: &[Overlay]| -> Vec<(std::sync::Arc<BezPath>, Option<f32>, Option<f64>)> {
         o.iter()
-            .filter_map(
-                |o| if let Overlay::SharedPath { path, width, dash, .. } = o { Some((std::sync::Arc::clone(path), *width, *dash)) } else { None },
-            )
+            .filter_map(|o| match o {
+                Overlay::SharedPath { path, dash, .. } => Some((std::sync::Arc::clone(path), None, *dash)),
+                Overlay::Band { path, width, .. } => Some((std::sync::Arc::clone(path), Some(*width), None)),
+                _ => None,
+            })
             .collect()
     };
     let points_of = |p: &BezPath| -> Vec<Point> { p.elements().iter().filter_map(|e| e.end_point()).collect() };
@@ -3082,9 +3082,9 @@ fn the_line_of_a_long_drag_is_the_same_shared_pieces_each_frame() {
         assert!(t.overlays(&cx).iter().all(|o| !matches!(o, Overlay::Path { .. })), "{id}: no path of the drag is built for the call alone");
         if pressure {
             assert_eq!(first.len(), n - 1, "{id}: a path for each step");
-            for (j, (path, _, dash)) in first.iter().enumerate() {
+            for (j, (path, width, _)) in first.iter().enumerate() {
                 assert_eq!(points_of(path), t.points[j..=j + 1], "{id}: step {j}");
-                assert_eq!(*dash, None);
+                assert!(width.is_some(), "{id}: step {j} is a band");
             }
         } else {
             assert!(first.len() > 1, "{id}: {} pieces", first.len());
@@ -3092,7 +3092,7 @@ fn the_line_of_a_long_drag_is_the_same_shared_pieces_each_frame() {
             for (k, (path, width, dash)) in first.iter().enumerate() {
                 let got = points_of(path);
                 assert_eq!(got, piece_points(&t.points, k, k + 1 < first.len()), "{id}: piece {k}");
-                assert_eq!(*width, if id == "eraser" { 10.0 } else { 1.0 }, "{id}");
+                assert_eq!(*width, (id == "eraser").then_some(10.0), "{id}: only the Eraser shows the band its tip covers");
                 match dash {
                     Some(at) => assert!(id == "knife" && (at - along).abs() < 1e-6, "{id}: piece {k} dashes from {at}, not {along}"),
                     None => assert_ne!(id, "knife"),
@@ -3864,7 +3864,7 @@ fn the_eraser_drag_area_follows_its_variation_modes() {
             near(bounds(&t), want);
         } else {
             let o = t.overlays(&cx);
-            assert!(matches!(&o[..], [Overlay::Path { width, .. }] if *width == 28.0), "{o:?}");
+            assert!(matches!(&o[..], [Overlay::Band { width, .. }] if *width == 28.0), "{o:?}");
         }
         press(&mut t, upright, PointerKind::Up, 150.0);
     }
@@ -4059,7 +4059,7 @@ fn a_round_eraser_drag_step_is_as_wide_as_the_tip_halfway_along_it() {
     t.pointer(&cx, &PointerEvent { pressure: 0.0, ..PointerEvent::new(PointerKind::Down, 50.0, 150.0) });
     t.pointer(&cx, &PointerEvent { pressure: 1.0, ..PointerEvent::new(PointerKind::Drag, 150.0, 150.0) });
     let o = t.overlays(&cx);
-    assert!(matches!(&o[..], [Overlay::Path { width, .. }] if (*width - 10.0).abs() < 1e-4), "{o:?}");
+    assert!(matches!(&o[..], [Overlay::Band { width, .. }] if (*width - 10.0).abs() < 1e-4), "{o:?}");
     t.pointer(&cx, &PointerEvent { pressure: 1.0, ..PointerEvent::new(PointerKind::Up, 150.0, 150.0) });
 }
 

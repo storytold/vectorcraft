@@ -2262,11 +2262,13 @@ fn discard_empty(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"removed": false}));
     }
     // The newest step whose document lacks the text created it: when the document now is that one
-    // plus the text (and its id), roll back to it without a trace.
+    // plus the text (and its id), roll back to it without a trace. Intervening identity edits
+    // keep their history even when the palette's final values match the earlier snapshot.
     let st = s.doc_mut()?;
     if st.interaction.is_none()
         && let Some(k) = st.history.undo.iter().rposition(|e| e.doc.node_uncached(id).is_none())
         && let Some(created) = st.history.undo.get(k)
+        && st.history.undo[k..].iter().all(|e| e.swatch_edits.is_empty())
     {
         let mut now = (*st.doc).clone();
         let mut before = (*created.doc).clone();

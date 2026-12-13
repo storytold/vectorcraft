@@ -425,3 +425,35 @@ fn proxy_mixed_timing() {
         }
     }
 }
+
+/// The unchanged-paint check reads complete picked mesh paints, and invalid picks fall back to the
+/// object's paint without indexing outside the mesh.
+#[test]
+fn proxy_shows_all_compares_picked_mesh_points() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let mesh = rect(&mut s, 10.0, "#ff0000", "#000000");
+    s.execute("object.mesh.create", &json!({"ids": [mesh.0], "rows": 1, "cols": 1})).unwrap();
+    s.select_tool("directSelection", Default::default()).unwrap();
+    for index in [0, 1] {
+        s.execute("object.mesh.setPointColor", &json!({"id": mesh.0, "index": index, "color": "#ff0000"})).unwrap();
+    }
+    s.set_tool_option("meshPoints", &json!([{"id": mesh.0, "index": 0}, {"id": mesh.0, "index": 1}]));
+    assert_eq!(s.fill_mesh_points(), vec![(mesh, vec![0, 1])]);
+    assert!(s.proxy_shows_all(false));
+    s.execute("object.mesh.setPointColor", &json!({"id": mesh.0, "index": 1, "color": "#0000ff"})).unwrap();
+    assert!(!s.proxy_shows_all(false));
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#ff0000", "global": true})).unwrap();
+    for index in [0, 1] {
+        s.execute("object.mesh.setPointColor", &json!({"id": mesh.0, "index": index, "swatch": "Ink", "tint": 40})).unwrap();
+    }
+    assert!(s.proxy_shows_all(false), "matching linked points share the complete proxy paint");
+    let color = s.proxy_paints().0.color().unwrap();
+    s.execute("object.mesh.setPointColor", &json!({"id": mesh.0, "index": 1, "color": color.to_rgb()})).unwrap();
+    let NodeKind::Mesh(points) = &s.doc().unwrap().doc.node(mesh).unwrap().kind else { panic!("a gradient mesh") };
+    assert_eq!(points.points[0].paint().color(), points.points[1].paint().color());
+    assert!(!s.proxy_shows_all(false), "equal colors with different swatch links are different paints");
+    s.set_tool_option("meshPoints", &json!([{"id": mesh.0, "index": 999_999}]));
+    assert!(s.fill_mesh_points().is_empty());
+    assert!(s.proxy_shows_all(false), "invalid picks leave the proxy on the whole object's paint");
+}
