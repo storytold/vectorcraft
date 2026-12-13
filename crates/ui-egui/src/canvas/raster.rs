@@ -615,7 +615,7 @@ pub(super) fn cache_key(
         dragging: app.session.in_interaction() && in_gesture(app, ctx),
         three_d_draft: crate::panels::three_d::drafting(app) && app.session.active().is_some_and(|active| active.uid == st.uid),
         trace_source: app.ui.trace_hold_source.clone(),
-        // Preferences › Performance › Use Monitor Profile for Canvas.
+        // Preferences › User Interface › Use Monitor Profile for Canvas.
         display: app.display_profile.key(app.session.prefs.monitor_profile_display),
         backdrop: backdrop(app, st, app.outline_view()),
         color: color_key(),
