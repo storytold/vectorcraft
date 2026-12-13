@@ -247,7 +247,10 @@ fn end_round(app: &mut VectorcraftApp) {
             notes.extend(more);
         }
         _ if app.ui.status.is_empty() || notes.contains(&app.ui.status) => {}
-        _ => notes.push(app.ui.status.clone()),
+        _ => {
+            note_text.push(failure_note_text(app));
+            notes.push(app.ui.status.clone());
+        }
     }
     show_notes(app, notes, note_text);
     app.ui.script_print_failure_notes = failures;
@@ -384,17 +387,22 @@ pub fn run_at_launch(app: &mut VectorcraftApp) {
 pub(crate) fn ended_with_error(app: &mut VectorcraftApp, startup: bool, error: String) {
     failed(app, error);
     if startup {
-        let name = app.session.script_report().and_then(|r| r["name"].as_str()).filter(|name| !name.is_empty());
-        let text = name.filter(|name| app.ui.status.strip_prefix(*name).is_some_and(|tail| tail.starts_with(": "))).map(|name| {
-            let authored = app.session.script_authored_failure().and_then(|(before, text, after)| {
-                (app.ui.status.strip_prefix(&before).and_then(|tail| tail.strip_suffix(&after)) == Some(text))
-                    .then(|| (before, text.to_string(), after))
-            });
-            StartupNoteText { name: name.to_string(), authored }
-        });
+        let text = failure_note_text(app);
         app.ui.startup_notes.push(app.ui.status.clone());
         app.ui.startup_note_text.push(text);
     }
+}
+
+fn failure_note_text(app: &VectorcraftApp) -> Option<StartupNoteText> {
+    let name = app.session.script_report()?.get("name")?.as_str().filter(|name| !name.is_empty())?;
+    app.ui.status.strip_prefix(name)?.strip_prefix(": ")?;
+    let authored = app.session.script_authored_failure().and_then(|(before, text, after)| {
+        (app.ui.status.strip_prefix(&before).and_then(|tail| tail.strip_suffix(&after)) == Some(text)).then(|| (before, text.to_string(), after))
+    });
+    if authored.is_none() && app.session.script_failure_text().as_deref() != Some(app.ui.status.as_str()) {
+        return None;
+    }
+    Some(StartupNoteText { name: name.to_string(), authored })
 }
 
 /// Shows why a run ended without its changes. A stopped run that wrote no file says only that it
@@ -439,5 +447,31 @@ pub(crate) fn stopped_between_runs(app: &mut VectorcraftApp) {
         app.status(message);
     } else {
         show_notes(app, notes, text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::i18n::{Lang, LangExt, message};
+
+    #[test]
+    fn chosen_script_errors_keep_authored_text_after_startup_notes() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.session.script_frames = false;
+        app.ui.startup_notes.push(STARTUP_TRUNCATED.to_string());
+        app.ui.startup_note_text.push(None);
+
+        let error = "Open a document before drawing a graph";
+        let result = app.run("script.run", json!({"name": "chosen.js", "source": format!("throw {error:?}")})).unwrap_err();
+        ended_with_error(&mut app, false, result);
+        end_round(&mut app);
+
+        let notes = &app.ui.status_notes.as_ref().unwrap().1;
+        let swedish = Lang::from_code("sv").expect("Swedish is bundled");
+        assert_ne!(message(swedish, error), error);
+        let text = app.ui.status_startup_note_text[1].as_ref().expect("the chosen script retains its literal text");
+        let shown = text.localized(swedish, &notes[1]);
+        assert!(shown.starts_with("chosen.js: ") && shown.contains(error) && !shown.contains("(thrown)"), "{shown}");
     }
 }

@@ -3188,4 +3188,11 @@ fn swedish_print_messages_keep_the_queue_name_and_translate_the_default() {
     assert_ne!(translated, default);
     let shown = message(swedish, &format!("Sent “Proof” to {default}"));
     assert!(shown.contains(&translated), "{shown}");
+
+    let queue = "step";
+    assert_ne!(message(swedish, queue), queue);
+    let status = format!("The printer {queue} is no longer installed: the script's print jobs were not sent");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(queue), "{shown}");
 }

@@ -544,6 +544,7 @@ pub fn message(lang: Lang, s: &str) -> String {
                 | "Packaging {_1}"
                 | "Installed plug-in {_1}"
                 | "the font {_1} is not available"
+                | "The printer {_1} is no longer installed: the script's print jobs were not sent"
         ) =>
         {
             Some(value.to_string())
