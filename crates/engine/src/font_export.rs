@@ -1,6 +1,6 @@
 use crate::cmd::{bad, fileio};
 pub use crate::font_design::Letters;
-pub use crate::font_opentype::Features;
+pub use crate::font_opentype::{Features, Style};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
@@ -32,8 +32,21 @@ impl ttf_parser::OutlineBuilder for Pen {
 
 pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<tiny_skia::Pixmap, String> {
     let mut face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
+    let mut variations = Vec::new();
     if !letters.plan.masters.is_empty() {
-        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), f32::from(features.preview_weight)).ok_or("The weight axis is missing.")?;
+        let weight = f32::from(features.preview_weight);
+        let coordinate = ((weight - 400.) * 16384. / 500.).round();
+        let weight = if (400. ..900.).contains(&weight) && weight > 400. { 400. + (coordinate + 0.25) * 500. / 16384. } else { weight };
+        variations.push((*b"wght", weight));
+    }
+    if features.width_axis {
+        variations.push((*b"wdth", f32::from(features.preview_width)));
+    }
+    if features.slant_axis {
+        variations.push((*b"slnt", f32::from(features.preview_slant)));
+    }
+    for (tag, value) in &variations {
+        face.set_variation(ttf_parser::Tag::from_bytes(tag), *value).ok_or("A variation axis is missing.")?;
     }
     let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
     image.fill(tiny_skia::Color::WHITE);
@@ -45,8 +58,8 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
     let mut bottom = f32::from(bounds.y_min.min(face.descender()));
     let hb = harfrust::FontRef::from_index(bytes, 0).map_err(|e| e.to_string())?;
     let data = harfrust::ShaperData::new(&hb);
-    let weight = harfrust::ShaperInstance::from_variations(&hb, [(harfrust::Tag::new(b"wght"), f32::from(features.preview_weight))]);
-    let shaper = data.shaper(&hb).instance(Some(&weight)).build();
+    let instance = harfrust::ShaperInstance::from_variations(&hb, variations.into_iter().map(|(tag, value)| (harfrust::Tag::new(&tag), value)));
+    let shaper = data.shaper(&hb).instance(Some(&instance)).build();
     let text: String = sample.chars().take(80).collect();
     let layers: std::collections::BTreeMap<_, _> =
         letters.plan.layers.iter().filter_map(|(ch, colors)| Some((face.glyph_index(*ch)?.0, colors))).collect();
