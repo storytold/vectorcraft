@@ -52,7 +52,7 @@ use vectorcraft_doc::{Node, NodeId, NodeKind, OrientedBox};
 use crate::bbox::{Handle, in_rotate_zone, move_delta, rotate_for_drag, scale_for_drag, slide_along};
 use crate::blendwidget::{self, BlendWidgetDrag};
 use crate::corners::{self, CornerDrag, over_widget};
-use crate::guides::{PointSnap, Targets, distance_guides, hold_on_path};
+use crate::guides::{PointSnap, RotationEdges, Targets, distance_guides, hold_on_path};
 use crate::objects_on_path::{MemberDrag, MoveAllDrag, RotateAllDrag, SpaceDrag, WidgetDrag, WidgetKind, member_hover, widget_at};
 use crate::pathtype::{self, BracketDrag, over_bracket};
 use crate::pie::{self, PieDrag};
@@ -207,6 +207,7 @@ pub struct SelectionTool {
     state: State,
     measure: Option<(Point, String)>,
     guides: Vec<Overlay>,
+    rotation_edges: Option<RotationEdges>,
     /// What a bounding-box handle being dragged snaps to.
     targets: Option<PointSnap>,
     moving: Option<MoveSnap>,
@@ -1283,6 +1284,7 @@ impl Tool for SelectionTool {
             self.state = State::Idle;
             self.measure = None;
             self.guides.clear();
+            self.rotation_edges = None;
             (self.targets, self.moving, self.snapped) = (None, None, false);
             return vec![Action::Cancel];
         }
@@ -1529,6 +1531,9 @@ impl Tool for SelectionTool {
                 self.last_box_alt = m.alt;
                 let (a, deg) = rotate_for_drag(center, start, p, m.shift);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
+                self.guides.clear();
+                let edges = self.rotation_edges.as_mut().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, m.alt));
+                self.guides.extend(edges.into_iter().flatten());
                 // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.
                 let mut params = json!({ "matrix": matrix_json(a), "copy": m.alt });
                 if m.alt {
@@ -1647,6 +1652,7 @@ impl Tool for SelectionTool {
                 self.state = State::Idle;
                 self.measure = None;
                 self.guides.clear();
+                self.rotation_edges = None;
                 self.targets = None;
                 out.push(Action::Commit);
                 out
@@ -2232,6 +2238,7 @@ impl SelectionTool {
                     self.last_backquote = false;
                     self.last_box_alt = false;
                     self.last_box_pos = None;
+                    self.rotation_edges = RotationEdges::begin(cx);
                     self.state = State::Rotating { center: rotate_pivot(cx, &bx), start: p };
                     return Some(vec![Action::Begin("Rotate".into())]);
                 }

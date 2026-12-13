@@ -871,3 +871,166 @@ fn file_fonts_draw_type_only_while_its_text_is_the_files() {
     t.file_fonts.as_mut().unwrap().fonts = vec![font; MAX_FILE_FONTS + 5];
     assert_eq!(t.file_fonts_in_use().len(), MAX_FILE_FONTS);
 }
+
+/// Clipboard conversion preserves small dimensions and removes only negligible rounding noise.
+#[test]
+fn fragment_scaling_keeps_small_positive_dimensions() {
+    for scale in [1e-10, 1e-8, 3e-8, 4e-8, 7e-8] {
+        let mut t = TextObject::point(Point::ZERO, "a", CharStyle { size: 20.0, ..Default::default() });
+        t.xf = Affine::scale(scale);
+        t.runs[0].style.baseline_shift = -20.0;
+        t.runs[0].style.leading = Some(20.0);
+        t.para.left_indent = 20.0;
+        let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ruby: vec![] };
+        let shown = t.fragment_to_document(f.clone());
+        assert!((shown.runs[0].style.size / (20.0 * scale) - 1.0).abs() < 1e-9);
+        assert_eq!(shown.runs[0].style.baseline_shift, -shown.runs[0].style.size);
+        assert_eq!(shown.runs[0].style.leading, Some(shown.runs[0].style.size));
+        assert_eq!(shown.paras[0].left_indent, shown.runs[0].style.size);
+        assert_eq!(shown.runs[0].style.tcy_up_down, 0.0);
+        let restored = t.fragment_from_document(shown);
+        assert!((restored.runs[0].style.size / f.runs[0].style.size - 1.0).abs() < 1e-9);
+        assert!((restored.paras[0].left_indent / f.paras[0].left_indent - 1.0).abs() < 1e-9);
+        t.xf = Affine::scale_non_uniform(scale, 1.0);
+        let shown = t.fragment_to_document(f.clone());
+        assert!((shown.runs[0].style.h_scale / (f.runs[0].style.h_scale * scale) - 1.0).abs() < 1e-9);
+        assert!((t.fragment_from_document(shown).runs[0].style.h_scale - f.runs[0].style.h_scale).abs() < 1e-9);
+    }
+    // Ordinary floating-point noise still disappears at normal dimensions.
+    let mut t = TextObject::point(Point::ZERO, "a", CharStyle { size: 20.0, ..Default::default() });
+    t.xf = Affine::scale(2.0 + 1e-12);
+    let shown = t.fragment_to_document(TypeFragment { runs: t.runs.clone(), ..Default::default() });
+    assert_eq!(shown.runs[0].style.size, 40.0);
+}
+
+/// Inline art's extra raise is independent of character size in either writing direction.
+#[test]
+fn fragment_scaling_keeps_inline_art_raise() {
+    for vertical in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.vertical = vertical;
+        t.xf = Affine::scale(2.0);
+        let mut art = InlineArt::new("mark");
+        art.baseline_shift = -4.0;
+        let f = TypeFragment { runs: vec![TextRun::inline(art, CharStyle::default())], paras: vec![], ruby: vec![] };
+        let shown = t.fragment_to_document(f.clone());
+        assert_eq!(shown.runs[0].inline.as_ref().unwrap().baseline_shift, -8.0);
+        assert_eq!(t.fragment_from_document(shown), f);
+        t.xf = Affine::IDENTITY;
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+    }
+}
+
+/// Clipboard distances may exceed local storage limits before destination conversion.
+#[test]
+fn fragment_scaling_keeps_large_intermediate_distances() {
+    for (vertical, xf, along, between) in [
+        (false, Affine::scale(2.0), 2.0, 2.0),
+        (false, Affine::scale_non_uniform(4.0, 2.0), 4.0, 2.0),
+        (true, Affine::scale_non_uniform(4.0, 2.0), 2.0, 4.0),
+    ] {
+        let mut t = TextObject::point(Point::ZERO, "a", CharStyle::default());
+        t.xf = xf;
+        t.vertical = vertical;
+        t.runs[0].style.size = crate::MAX_COORD * 0.8;
+        t.para.left_indent = crate::MAX_COORD * 0.8;
+        t.para.space_before = 5.0;
+        t.para.tabs = vec![TabStop { position: 80_000.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+        let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ruby: vec![RubySpan::new(0, 1, "aye")] };
+        let shown = t.fragment_to_document(f.clone());
+        assert_eq!(shown.paras[0].tabs[0].position, f.paras[0].tabs[0].position * along);
+        assert_eq!(shown.paras[0].space_before, f.paras[0].space_before * between);
+        assert!(shown.paras[0].tabs[0].position > 100_000.0);
+        assert!(shown.runs[0].style.size > crate::MAX_COORD);
+        assert!(shown.paras[0].left_indent > crate::MAX_COORD);
+        assert_eq!(t.fragment_from_document(shown.clone()), f);
+        let identity = TextObject::point(Point::ZERO, "", CharStyle::default());
+        assert_eq!(identity.fragment_from_document(shown).paras[0].tabs[0].position, 100_000.0);
+        // Unrepresentable transforms leave the fragment unchanged.
+        t.xf = Affine::scale(0.0);
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+        assert_eq!(t.fragment_from_document(f.clone()), f);
+        t.xf = Affine::scale(1e308);
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+    }
+}
+
+#[test]
+fn fragment_append_ignores_invalid_ruby_ranges() {
+    let style = CharStyle::default();
+    let first_reading = RubySpan::new(0, "漢".len(), "かん");
+    let next_reading = RubySpan::new(0, "字".len(), "じ");
+    let mut first = TypeFragment { runs: vec![TextRun::new("漢", style.clone())], ruby: vec![first_reading.clone()], ..Default::default() };
+    let next = TypeFragment {
+        runs: vec![TextRun::new("字", style)],
+        ruby: vec![next_reading.clone(), RubySpan::new(usize::MAX, 0, "invalid"), RubySpan::new(0, "字".len() + 1, "outside")],
+        ..Default::default()
+    };
+    first.append(next);
+    assert_eq!(first.text(), "漢字");
+    assert_eq!(first.ruby, [first_reading, RubySpan { start: "漢".len(), end: "漢字".len(), ..next_reading }]);
+}
+
+/// Nested lists scale their effective indent and keep identity and same-object conversions.
+#[test]
+fn fragment_scaling_keeps_nested_list_indent() {
+    for vertical in [false, true] {
+        for level in [1, 2, 4] {
+            let mut t = TextObject::point(Point::ZERO, "a", CharStyle::default());
+            t.vertical = vertical;
+            let mut list = ParaList::bulleted(Bullet::Dot);
+            list.level = level;
+            t.para.list = Some(list);
+            t.para.left_indent = 18.0;
+            let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ..Default::default() };
+            assert_eq!(t.fragment_to_document(f.clone()), f);
+            t.xf = Affine::scale(2.0);
+            let shown = t.fragment_to_document(f.clone());
+            assert_eq!(shown.paras[0].laid_out_left_indent(), t.para.laid_out_left_indent() * 2.0);
+            assert_eq!(t.fragment_from_document(shown), f);
+            t.xf = Affine::scale(0.0);
+            assert_eq!(t.fragment_to_document(f.clone()), f);
+            // A change only across lines keeps even a tiny along-line indent exactly.
+            t.xf = if vertical { Affine::scale_non_uniform(2.0, 1.0) } else { Affine::scale_non_uniform(1.0, 2.0) };
+            let mut tiny = f;
+            tiny.paras[0].left_indent = 1e-10;
+            assert_eq!(t.fragment_to_document(tiny.clone()).paras[0].left_indent, tiny.paras[0].left_indent);
+        }
+    }
+}
+
+/// Implicit grids survive serialization; invalid saved intervals use the standard grid.
+#[test]
+fn paragraph_tab_interval_validates_saved_values() {
+    for value in [None, Some(0.0), Some(-1.0), Some(f64::INFINITY), Some(f64::NAN)] {
+        let p = ParaStyle { default_tab_interval: value, ..Default::default() };
+        assert_eq!(p.tab_interval(), DEFAULT_TAB_INTERVAL);
+    }
+    let p = ParaStyle { default_tab_interval: Some(72.0), ..Default::default() };
+    let saved = serde_json::to_string(&p).unwrap();
+    assert_eq!(serde_json::from_str::<ParaStyle>(&saved).unwrap(), p);
+    let old: ParaStyle = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.tab_interval(), DEFAULT_TAB_INTERVAL);
+}
+
+/// Small nested-list distances survive conversion without being rounded to zero.
+#[test]
+fn fragment_scaling_keeps_tiny_effective_list_indent() {
+    for vertical in [false, true] {
+        for scale in [1e-10, 3e-8, 1.3, 2.0] {
+            let mut t = TextObject::point(Point::ZERO, "a", CharStyle::default());
+            t.vertical = vertical;
+            t.xf = Affine::scale(scale);
+            let mut list = ParaList::bulleted(Bullet::Dot);
+            list.level = 2;
+            t.para.list = Some(list);
+            t.para.left_indent = 18.0;
+            let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ..Default::default() };
+            let shown = t.fragment_to_document(f.clone());
+            let expected = t.para.laid_out_left_indent() * scale;
+            assert!((shown.paras[0].laid_out_left_indent() / expected - 1.0).abs() < 1e-6);
+            let restored = t.fragment_from_document(shown);
+            assert!((restored.paras[0].left_indent / f.paras[0].left_indent - 1.0).abs() < 1e-6);
+        }
+    }
+}

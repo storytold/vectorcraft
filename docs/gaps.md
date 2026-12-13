@@ -245,12 +245,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Improved:** Curvature uses circular point markers without direction handles or duplicate markers
   (#1236, in part); real egui frames cover creation, existing paths, Anchor Size and Hide Edges.
-  The request to change interpolation of existing paths remains open.
+  Dragging on an ordinary path also reflows the neighboring smooth points (#9762).
 - **Improved:** the Curvature tool's curve: each stretch of three points follows the circle through
   them (handles along its tangent, `chord / (3 cos²(α/2))` long) and the ends of an open path mirror
   their neighbour's tangent, so a J or a U curves evenly, a turn tighter than 30° comes to a point,
   and uneven spacing doesn't loop (#1236, in part). The rubber band, dragged, inserted and converted
-  points use the same rule. Re-curving a dragged point's neighbours on an existing path remains open.
+  points use the same rule. Authored neighboring handles transition smoothly on ordinary path drags. Live shapes retain neighboring tangents.
 - **Improved:** Eyedropper has an original pipette cursor at its sampling tip; Use Precise
   Cursors keeps the crosshair. Bitmap/DPI and preference checks cover the distinction (#1269).
   OS cursor display and Caps Lock remain unverified.
