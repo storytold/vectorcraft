@@ -16124,8 +16124,8 @@ An image that is not editable (including through hidden or locked groups and lay
 with its own opacity mask or effects, and an image in a clipped or masked group or layer or a group or layer with
 effects are not read: `imagesNotRead` lists them, and when nothing else is selected the command stops with an error
 that says so. At most 4,096 ink parts of one image are grouped;
-past that, whole rows from the bottom are left out and `truncated` is set. The row cutoff includes the space a
-punctuation pair can span, using a nearby taller letter as context; it can leave out extra rows to keep both parts together.
+past that, whole rows from the bottom are left out and `truncated` is set. The row cutoff follows nearby stacked parts, punctuation pairs and the lower letters that supply raised-mark
+context. Parts sharing a taller letter's reading row do not use raised-mark context from the row below. Baseline punctuation does not extend a row downward. It can leave out extra rows to keep related parts together.
 A spatial index bounds each context lookup. When a lookup reaches its fixed work limit, a conservative reach
 from the remaining candidate regions may leave out extra rows while keeping punctuation pairs whole.
 Passing the ink-part limit truncates the image rather than failing. The cutoff search honors Cancel.

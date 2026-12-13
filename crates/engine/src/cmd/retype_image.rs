@@ -144,28 +144,14 @@ pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath])
     for path in letters {
         vectorcraft_doc::cancel::check()?;
         let b = path.bounding_box();
-        let mut lines = Vec::new();
-        let (mut start, mut at) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
-        kurbo::flatten(path.iter(), 0.1, |el| match el {
-            kurbo::PathEl::MoveTo(p) => (start, at) = (p, p),
-            kurbo::PathEl::LineTo(p) => {
-                lines.push((at, p));
-                at = p;
-            }
-            kurbo::PathEl::ClosePath => {
-                lines.push((at, start));
-                at = start;
-            }
-            _ => {}
-        });
-        // Scan spans once per row, rather than checking every curve for every pixel.
+        let mut edges = InkEdges::new(path);
+        // Only edges crossing this row participate, including edges of holes.
         for y in b.y0.max(0.0) as u32..(b.y1.ceil().max(0.0) as u32).min(raster.height) {
             vectorcraft_doc::cancel::check()?;
             let cy = f64::from(y) + 0.5;
-            let mut xs: Vec<f64> =
-                lines.iter().filter(|(a, b)| (a.y <= cy) != (b.y <= cy)).map(|(a, b)| a.x + (cy - a.y) / (b.y - a.y) * (b.x - a.x)).collect();
+            let mut xs: Vec<f64> = edges.crossings(cy).collect();
             xs.sort_by(f64::total_cmp);
-            for span in xs.chunks_exact(2) {
+            for span in xs.as_chunks::<2>().0 {
                 let from = (span[0] - 0.5).ceil().max(0.0) as u32;
                 let to = ((span[1] - 0.5).ceil().max(0.0) as u32).min(raster.width);
                 for x in from..to {
@@ -195,6 +181,53 @@ pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath])
     }
     let mean = |s: u64| u8::try_from((s + count / 2) / count).unwrap_or(u8::MAX);
     Ok(Color::rgb8(mean(r), mean(g), mean(b)))
+}
+
+/// Edges ordered by their first scan row, with only crossing edges kept active.
+/// Call `crossings` in increasing y order.
+pub(super) struct InkEdges {
+    pending: std::vec::IntoIter<(kurbo::Point, kurbo::Point)>,
+    active: Vec<(kurbo::Point, kurbo::Point)>,
+}
+
+impl InkEdges {
+    pub(super) fn new(path: &BezPath) -> Self {
+        let mut edges = Vec::new();
+        let (mut start, mut at) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
+        let mut edge = |a: kurbo::Point, b: kurbo::Point| {
+            if a.y < b.y {
+                edges.push((a, b));
+            } else if b.y < a.y {
+                edges.push((b, a));
+            }
+        };
+        kurbo::flatten(path.iter(), 0.1, |el| match el {
+            kurbo::PathEl::MoveTo(p) => (start, at) = (p, p),
+            kurbo::PathEl::LineTo(p) => {
+                edge(at, p);
+                at = p;
+            }
+            kurbo::PathEl::ClosePath => {
+                edge(at, start);
+                at = start;
+            }
+            _ => {}
+        });
+        edges.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+        Self { pending: edges.into_iter(), active: vec![] }
+    }
+
+    pub(super) fn crossings(&mut self, cy: f64) -> impl ExactSizeIterator<Item = f64> + '_ {
+        self.active.retain(|(_, b)| cy < b.y);
+        while self.pending.as_slice().first().is_some_and(|(a, _)| a.y <= cy) {
+            if let Some((a, b)) = self.pending.next()
+                && cy < b.y
+            {
+                self.active.push((a, b));
+            }
+        }
+        self.active.iter().map(move |(a, b)| a.x + (cy - a.y) / (b.y - a.y) * (b.x - a.x))
+    }
 }
 
 /// Whether part `small`'s box lies just above or below part `large`'s, over it: the dot of an i or
@@ -231,11 +264,11 @@ pub(super) fn letter_beside(small: Rect, boxes: &[Rect]) -> Option<Rect> {
         .copied()
 }
 
-/// Whether part `upper` lies over part `lower`, a mark beside `letter` with a part of about its
-/// size under it, the two at most 1.2 of the letter's height from top to bottom: the dots of a
+/// Whether part `upper` lies over part `lower`, a mark beside a letter of `letter_height` with a
+/// part of about its size under it, the two at most 1.2 of the letter's height from top to bottom: the dots of a
 /// colon, the dot and comma of a semicolon, the bars of an equals sign. `Some(gap)` between them
 /// when it does.
-fn paired(upper: Rect, lower: Rect, letter: Rect) -> Option<f64> {
+fn paired(upper: Rect, lower: Rect, letter_height: f64) -> Option<f64> {
     let (hu, hl) = (upper.height(), lower.height());
     let overlap = upper.x1.min(lower.x1) - upper.x0.max(lower.x0);
     let gap = lower.y0 - upper.y1;
@@ -243,8 +276,8 @@ fn paired(upper: Rect, lower: Rect, letter: Rect) -> Option<f64> {
         && hl <= 3.0 * hu
         && overlap >= 0.5 * upper.width().min(lower.width())
         && gap >= 0.0
-        && lower.y1 - upper.y0 <= 1.2 * letter.height())
-    .then_some(gap)
+        && lower.y1 - upper.y0 <= 1.2 * letter_height)
+        .then_some(gap)
 }
 
 /// Whether part `right` lies just right of part `left`, a mark of about its size and level with
@@ -263,6 +296,15 @@ fn side_by_side(left: Rect, right: Rect, letter: Rect) -> Option<f64> {
         .then_some(gap)
 }
 
+/// Local lowercase-letter context for a mark raised above its reading row.
+fn raised_context(mark: Rect, letter: Rect) -> bool {
+    letter.height() > mark.height()
+        && mark.center().y < letter.y0
+        && letter.y0 - mark.y1 <= 0.5 * letter.height()
+        && mark.x0 >= letter.x0 - letter.height()
+        && mark.x1 <= letter.x1 + letter.height()
+}
+
 /// The part part `i` of `boxes` joins, if any: the nearest part it is [`stacked`] on, or else, for
 /// a mark beside or raised over a letter, the nearest part it is [`paired`] with or [`side_by_side`] with. A part
 /// [`on_baseline`] (a period, a comma, the dot of a ! or a ?) joins only a part above it, never a
@@ -277,17 +319,11 @@ fn join_of(i: usize, boxes: &[Rect], letters: &[Option<Rect>]) -> Option<usize> 
     let letter = letters.get(i).copied().flatten();
     // Raised quotation strokes can have only lowercase letters below them as context.
     // Use that context only for the horizontal pair, never for stacked punctuation.
-    let raised = || {
-        boxes.iter().copied().find(|o| {
-            o.height() > b.height()
-                && b.center().y < o.y0
-                && o.y0 - b.y1 <= 0.5 * o.height()
-                && b.x0 >= o.x0 - o.height()
-                && b.x1 <= o.x1 + o.height()
-        })
-    };
+    let raised = || boxes.iter().copied().find(|o| raised_context(b, *o));
     let quote_letter = letter.or_else(raised);
-    stack.or_else(|| nearest(&|o| if low { None } else { paired(b, o, letter?) })).or_else(|| nearest(&|o| side_by_side(b, o, quote_letter?)))
+    stack
+        .or_else(|| nearest(&|o| if low { None } else { paired(b, o, letter?.height()) }))
+        .or_else(|| nearest(&|o| side_by_side(b, o, quote_letter?)))
 }
 
 /// A balanced spatial tree avoids enumerating empty cells or inserting very wide boxes into
@@ -354,8 +390,18 @@ impl PartNeighbors {
             && (self.bounds.x0 - small.x1).max(small.x0 - self.bounds.x1) <= 2.0 * self.tallest
     }
 
-    fn stacked_reach(&self, small: Rect) -> (f64, f64) {
+    /// Follow actual joining parts and raised-mark context, rather than padding every row.
+    /// For exact matches, baseline marks reach only upward, and parts sharing a taller
+    /// letter's reading row do not borrow raised-mark context from the row below.
+    fn row_reach(&self, small: Rect, reading_box: Rect) -> (f64, f64) {
+        let height = match self.neighbor(small) {
+            Neighbor::Exact(o) => o.map_or(0.0, |o| o.height()),
+            Neighbor::Conservative(height) => height,
+        };
         let mut reach = (small.y0, small.y1);
+        let mut pair_bottom = small.y1;
+        let mut context_bottom = small.y1;
+        let mut baseline = false;
         let mut pending = vec![self];
         let mut visited = 0;
         while let Some(node) = pending.pop() {
@@ -368,24 +414,45 @@ impl PartNeighbors {
                 break;
             }
             visited += 1;
-            if node.tallest < 2.5 * small.height()
-                || node.bounds.x0 >= small.x1
-                || node.bounds.x1 <= small.x0
-                || node.bounds.y0 > small.y1 + 0.35 * node.tallest
-                || node.bounds.y1 < small.y0 - 0.35 * node.tallest
-            {
+            let stack = node.tallest >= 2.5 * small.height()
+                && node.bounds.x0 < small.x1
+                && node.bounds.x1 > small.x0
+                && node.bounds.y0 <= small.y1 + 0.35 * node.tallest
+                && node.bounds.y1 >= small.y0 - 0.35 * node.tallest;
+            let raised = node.tallest > reading_box.height()
+                && node.bounds.y0 <= reading_box.y1 + 0.5 * node.tallest
+                && node.bounds.y1 > reading_box.center().y
+                && node.bounds.x0 - node.tallest <= reading_box.x0
+                && node.bounds.x1 + node.tallest >= reading_box.x1;
+            let pair = height > 0.0
+                && node.bounds.x0 < small.x1
+                && node.bounds.x1 > small.x0
+                && node.bounds.y1 >= small.y1
+                && node.bounds.y0 <= small.y0 + 1.2 * height;
+            let base = node.tallest > 2.0 * small.height()
+                && node.bounds.y0 <= small.y1 + 0.5 * small.height()
+                && node.bounds.y1 >= small.y1 - 0.5 * small.height()
+                && (node.bounds.x0 - small.x1).max(small.x0 - node.bounds.x1) <= 2.0 * node.tallest;
+            if !stack && !raised && !pair && !base {
                 continue;
             }
             if let Some(children) = &node.children {
                 pending.extend(children.iter());
             } else {
                 for &(_, large) in &node.boxes {
-                    if stacked(small, large).is_some() {
+                    baseline |= on_baseline(small, &[large]);
+                    if height > 0.0 && paired(small, large, height).is_some() {
+                        pair_bottom = pair_bottom.max(large.y1);
+                    }
+                    if stacked(small, large).is_some() || raised_context(reading_box, large) {
                         reach.0 = reach.0.min(large.y0);
-                        reach.1 = reach.1.max(large.y1);
+                        context_bottom = context_bottom.max(large.y1);
                     }
                 }
             }
+        }
+        if !baseline {
+            reach.1 = reach.1.max(pair_bottom).max(context_bottom);
         }
         reach
     }
@@ -446,6 +513,15 @@ pub(super) fn kept_parts(parts: Vec<BezPath>, max: usize) -> Result<(Vec<BezPath
         }
         boxes.push(p.bounding_box());
     }
+    // A lowercase letter sharing a row with capitals is not a raised mark of the
+    // row below, even when the nearest capital in its own row is far away.
+    let mut reading_boxes = boxes.clone();
+    for (span, row) in reading_rows(boxes.iter().copied().enumerate().map(|(i, b)| (b, i)).collect()) {
+        vectorcraft_doc::cancel::check()?;
+        for (b, i) in row {
+            reading_boxes[i] = Rect::new(b.x0, span.y0, b.x1, span.y1);
+        }
+    }
     let neighbors = PartNeighbors::new(&boxes)?;
     let mut boxed = Vec::with_capacity(parts.len());
     for (i, (p, b)) in parts.into_iter().zip(boxes).enumerate() {
@@ -454,12 +530,7 @@ pub(super) fn kept_parts(parts: Vec<BezPath>, max: usize) -> Result<(Vec<BezPath
             vectorcraft_doc::cancel::check()?;
         }
         let reach = if usable_box(b) {
-            let height = match neighbors.neighbor(b) {
-                Neighbor::Exact(o) => o.map_or(0.0, |o| o.height()),
-                Neighbor::Conservative(height) => height,
-            };
-            let (top, bottom) = neighbors.stacked_reach(b);
-            (top, bottom.max(b.y0 + 1.2 * height))
+            neighbors.row_reach(b, reading_boxes[i])
         } else {
             // Invalid geometry cannot supply context or safely define a row boundary.
             (f64::NEG_INFINITY, f64::INFINITY)
@@ -566,14 +637,9 @@ pub(super) fn grouped(parts: Vec<BezPath>) -> Vec<BezPath> {
     letters.into_iter().map(|(_, l)| l).collect()
 }
 
-/// `letters` in reading order: rows from the top (a letter that shares at least half the height of
-/// the lower of it and the row so far is on it, so a mark hanging from the top of a row, such as an
-/// apostrophe, is on the row), each row from the left. A row of marks raised over the next row
-/// ([`raised_over`]), such as an apostrophe over lowercase letters, is on that row.
-pub(super) fn reading_order(letters: Vec<BezPath>) -> Vec<BezPath> {
-    let mut boxed: Vec<(Rect, BezPath)> = letters.into_iter().map(|l| (l.bounding_box(), l)).collect();
+fn reading_rows<T>(mut boxed: Vec<(Rect, T)>) -> Vec<(Rect, Vec<(Rect, T)>)> {
     boxed.sort_by(|a, b| a.0.center().y.total_cmp(&b.0.center().y));
-    let mut found: Vec<(Rect, Vec<(Rect, BezPath)>)> = vec![];
+    let mut found: Vec<(Rect, Vec<(Rect, T)>)> = vec![];
     for (b, l) in boxed {
         match found.last_mut() {
             Some((span, row)) if b.y1.min(span.y1) - b.y0.max(span.y0) >= 0.5 * b.height().min(span.height()) => {
@@ -583,6 +649,15 @@ pub(super) fn reading_order(letters: Vec<BezPath>) -> Vec<BezPath> {
             _ => found.push((b, vec![(b, l)])),
         }
     }
+    found
+}
+
+/// `letters` in reading order: rows from the top (a letter that shares at least half the height of
+/// the lower of it and the row so far is on it, so a mark hanging from the top of a row, such as an
+/// apostrophe, is on the row), each row from the left. A row of marks raised over the next row
+/// ([`raised_over`]), such as an apostrophe over lowercase letters, is on that row.
+pub(super) fn reading_order(letters: Vec<BezPath>) -> Vec<BezPath> {
+    let found = reading_rows(letters.into_iter().map(|l| (l.bounding_box(), l)).collect());
     let mut rows: Vec<(Rect, Vec<(Rect, BezPath)>)> = vec![];
     let mut found = found.into_iter().peekable();
     while let Some((span, row)) = found.next() {

@@ -3703,7 +3703,7 @@ fn image_fill_ignores_discarded_dark_specks() {
         let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Type", "size": 36, "font": "Source Sans 3", "style": "Regular"}));
         let (png, _) = drawn(&outline_of(&s, g), 3.0, 20.0);
         let mut raster = vectorcraft_trace::Raster::decode_to_fit(&png).unwrap();
-        for pixel in raster.rgba.chunks_exact_mut(4) {
+        for pixel in raster.rgba.as_chunks_mut::<4>().0 {
             for channel in &mut pixel[..3] {
                 *channel = 80 + (u16::from(*channel) * 175 / 255) as u8;
             }
@@ -3862,6 +3862,105 @@ fn image_letter_room_excludes_omitted_ink_from_the_fill() {
         if let Some(first) = pieces.first() {
             let gray = if room == 1 { 80 } else { 0 };
             assert_eq!(first.appearance.fill_paint(), Paint::solid(Color::rgb8(gray, gray, gray)));
+        }
+    }
+}
+
+#[test]
+fn image_fill_visits_only_edges_crossing_each_scan_row() {
+    use kurbo::{Rect, Shape};
+    let mut path = Rect::new(0.0, 0.0, 20.0, 1000.0).to_path(0.1);
+    for y in (2..998).step_by(4) {
+        path.extend(Rect::new(2.0, f64::from(y), 18.0, f64::from(y + 1)).to_path(0.1).iter());
+    }
+    // This contour lies entirely between sample rows and contributes no crossings.
+    path.extend(Rect::new(2.0, 0.1, 18.0, 0.2).to_path(0.1).iter());
+    let mut edges = super::image::InkEdges::new(&path);
+    let mut visits = 0;
+    for y in 0..1000 {
+        let xs: Vec<_> = edges.crossings(f64::from(y) + 0.5).collect();
+        let hole = (2..998).contains(&y) && y % 4 == 2;
+        assert_eq!(xs.len(), if hole { 4 } else { 2 });
+        visits += xs.len();
+    }
+    assert!(visits < 3000, "inactive hole edges must not be visited: {visits}");
+    assert_eq!(edges.crossings(1000.5).count(), 0);
+    assert_eq!(super::image::InkEdges::new(&kurbo::BezPath::new()).crossings(0.5).count(), 0);
+    let raster = vectorcraft_trace::Raster::from_fn(20, 1000, |x, y| {
+        if (2..18).contains(&x) && (2..998).contains(&y) && y % 4 == 2 { [0, 0, 0, 255] } else { [80, 80, 80, 255] }
+    });
+    assert_eq!(super::image::ink_color(&raster, 128, &[path]).unwrap(), vectorcraft_color::Color::rgb8(80, 80, 80));
+}
+
+#[test]
+fn image_cutoff_retains_raised_marks_with_their_lowercase_context() {
+    use kurbo::{Rect, Shape};
+    let rect = |x0, y0, x1, y1| Rect::new(x0, y0, x1, y1).to_path(0.1);
+    for (gap, stroke_shift) in [(12.0, 0.0), (16.0, 0.0), (12.0, -1.0), (15.0, -1.0), (16.0, -1.0)] {
+        let mut parts: Vec<_> = (0..2047)
+            .flat_map(|i| {
+                let (x, y) = ((i % 64) as f64 * 30.0, (i / 64) as f64 * 70.0);
+                [rect(x, y, x + 10.0, y + 30.0), rect(x, y - 8.0, x + 10.0, y - 3.0)]
+            })
+            .collect();
+        let marks = [rect(0.0, 2600.0, 2.0, 2616.0), rect(4.0, 2600.0 + stroke_shift, 6.0, 2616.0 + stroke_shift)];
+        let lower = [rect(10.0, 2616.0 + gap, 20.0, 2646.0 + gap), rect(30.0, 2616.0 + gap, 40.0, 2646.0 + gap)];
+        parts.extend(marks);
+        parts.extend(lower);
+        let (kept, cut) = super::image::kept_parts(parts.clone(), 4096).unwrap();
+        assert!(cut);
+        assert_eq!(kept.len(), if gap <= 15.0 { 4094 } else { 4096 }, "gap {gap}");
+        assert_eq!(super::image::kept_parts(parts.clone(), parts.len()).unwrap(), (parts, false));
+    }
+}
+
+#[test]
+fn image_cutoff_baseline_punctuation_does_not_bridge_tight_rows() {
+    use kurbo::{Rect, Shape};
+    for paired in [false, true] {
+        let parts: Vec<_> = (0..65)
+            .flat_map(|row| {
+                (0..32).flat_map(move |col| {
+                    let (x, y) = (col as f64 * 40.0, row as f64 * 32.0);
+                    let mut row =
+                        vec![Rect::new(x, y, x + 10.0, y + 24.0).to_path(0.1), Rect::new(x + 15.0, y + 21.0, x + 18.0, y + 24.0).to_path(0.1)];
+                    if paired {
+                        row.push(Rect::new(x + 15.0, y + 4.0, x + 18.0, y + 7.0).to_path(0.1));
+                    }
+                    row
+                })
+            })
+            .collect();
+        let per_row = if paired { 96 } else { 64 };
+        let (kept, cut) = super::image::kept_parts(parts, 4096).unwrap();
+        assert!(cut);
+        assert_eq!(kept.len(), (4096 / per_row) * per_row);
+        for row in 0..65 {
+            let count = kept.iter().filter(|p| (p.bounding_box().y0 / 32.0).floor() == row as f64).count();
+            assert!(count == 0 || count == per_row, "row {row}: {count}");
+        }
+    }
+}
+
+#[test]
+fn image_cutoff_mixed_height_letters_do_not_bridge_tight_rows() {
+    use kurbo::{Rect, Shape};
+    for (lowercase_height, capital_every) in [(20.0, 2), (22.0, 2), (20.0, 64)] {
+        let parts: Vec<_> = (0..65)
+            .flat_map(|row| {
+                (0..64).map(move |col| {
+                    let (x, y) = (col as f64 * 20.0, row as f64 * 32.0);
+                    let height = if col % capital_every == 0 { 24.0 } else { lowercase_height };
+                    Rect::new(x, y + 24.0 - height, x + 10.0, y + 24.0).to_path(0.1)
+                })
+            })
+            .collect();
+        let (kept, cut) = super::image::kept_parts(parts, 4096).unwrap();
+        assert!(cut);
+        assert_eq!(kept.len(), 4096, "lowercase height {lowercase_height}");
+        for row in 0..65 {
+            let count = kept.iter().filter(|p| (p.bounding_box().y0 / 32.0).floor() == row as f64).count();
+            assert_eq!(count, if row < 64 { 64 } else { 0 }, "row {row}, lowercase height {lowercase_height}");
         }
     }
 }
