@@ -4,7 +4,18 @@ use craft_geom::{BezPath, PathEl, Point, Rect, Shape, kurbo::QuadBez};
 use std::fmt::Write as _;
 use write_fonts::tables::glyf::Bbox;
 
+impl Letters {
+    pub fn check_format(&self, format: &str) -> Result<(), String> {
+        match format {
+            "otf" if !self.plan.masters.is_empty() => Err("Choose TTF, WOFF or WOFF2 for variable weights.".into()),
+            "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
+            _ => Ok(()),
+        }
+    }
+}
+
 pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+    letters.check_format(format)?;
     let family = family.trim();
     for (&ch, (path, _)) in letters.iter() {
         if !path.is_finite() || path.area() == 0. {
@@ -150,7 +161,7 @@ pub(crate) fn cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
             other => other,
         })
         .collect();
-    if rounded.area() == 0. {
+    if !crate::font_design::has_fill(&rounded)? {
         return Err("Remove stray points and collapsed contours.".into());
     }
     let b = rounded.bounding_box().expand();
@@ -301,6 +312,18 @@ mod tests {
         p.close_path();
         Letters::from([('A', (p, 600))])
     }
+    #[test]
+    fn disjoint_rounded_contours_keep_their_fill() -> Result<(), String> {
+        let mut path = Rect::new(20., 0., 100., 100.).to_path(0.1);
+        path.extend(Rect::new(200., 0., 280.25, 100.).to_path(0.1).reverse_subpaths());
+        let letters = Letters::from([('A', (path, 500))]);
+        let bytes = export(&letters, "Proof", "", "otf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        let bounds = face.glyph_index('A').and_then(|id| face.glyph_bounding_box(id)).ok_or("Missing A")?;
+        assert_eq!((bounds.x_min, bounds.x_max), (20, 280));
+        Ok(())
+    }
+
     #[test]
     fn tiny_outlines_fail_after_point_rounding() {
         let mut path = Rect::new(20., 0., 100., 100.).to_path(0.1);

@@ -6,7 +6,7 @@ use craft::host::PickRequest;
 use craft::theme::variant::Tone;
 use craft::ui::contract::{Politeness, Show as _};
 use craft::ui::notices::{Notice, NoticeLayout};
-use vectorcraft_engine::font_export::{KEY, collect_spaced, export};
+use vectorcraft_engine::font_export::{Features, KEY, Letters, collect_spaced, export};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -20,6 +20,7 @@ pub(crate) struct Studio {
     #[serde(skip)]
     revision: u64,
     family: String,
+    features: Features,
     sequence: String,
     pairs: String,
     sample: String,
@@ -44,8 +45,8 @@ fn default_margin() -> u16 {
     50
 }
 
-fn proof(bytes: &[u8], sample: &str) -> Result<egui::ColorImage, String> {
-    let image = vectorcraft_engine::font_export::proof(bytes, sample)?;
+fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> Result<egui::ColorImage, String> {
+    let image = vectorcraft_engine::font_export::proof(bytes, sample, letters, features)?;
     Ok(egui::ColorImage::from_rgba_premultiplied([image.width() as usize, image.height() as usize], image.data()))
 }
 
@@ -84,14 +85,16 @@ impl Studio {
             return Ok(());
         }
         let doc = &app.session.active().ok_or("Open a document first.")?.doc;
-        let letters = collect_spaced(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin)?;
+        let mut letters = collect_spaced(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin)?;
+        self.features.apply(&mut letters)?;
         vectorcraft_engine::font_export::validate(&letters, &self.family, &self.pairs)?;
         self.mapped = letters.keys().take(80).collect();
         if ext.is_empty() {
             let bytes = export(&letters, &self.family, &self.pairs, "ttf")?;
-            self.preview = Some(proof(&bytes, if self.sample.is_empty() { &self.mapped } else { &self.sample })?.into());
+            self.preview = Some(proof(&bytes, if self.sample.is_empty() { &self.mapped } else { &self.sample }, &letters, &self.features)?.into());
             return Ok(());
         }
+        letters.check_format(ext)?;
         let request = PickRequest::save("font").file_name(format!("{}-Regular.{ext}", self.family.trim())).filter("Font", &[ext]);
         if app.files_host().files().browser_saves() {
             let bytes = export(&letters, &self.family, &self.pairs, ext)?;
@@ -100,6 +103,7 @@ impl Studio {
             let mut params = serde_json::json!({"format":ext,"family":self.family,"sequence":self.sequence,"baseline":self.baseline.unwrap_or(800),"pairs":self.pairs});
             params["autoSpace"] = self.auto_space.into();
             params["margin"] = self.margin.into();
+            params["features"] = serde_json::to_value(&self.features).map_err(|e| e.to_string())?;
             let revision = app.session.active().map(|st| st.revision);
             file_asks::ask(app, request, Owner::Document, move |app, picked| {
                 let Some(path) = picked.first_path() else { return Ok(serde_json::Value::Null) };
@@ -147,7 +151,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let tr = |v: &'static str| crate::i18n::tr(lang, v);
     let mut open = true;
     let mut action = None;
-    egui::Window::new(tr("Create Font")).open(&mut open).default_width(430.).show(ctx, |ui| {
+    egui::Window::new(tr("Create Font")).open(&mut open).default_width(480.).vscroll(true).show(ctx, |ui| {
         ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
         ui.label(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order."));
         let mut changed = false;
@@ -170,7 +174,27 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 action = Some("kern");
             }
         });
-        ui.label(tr("Suggestions add missing pairs from the first 80 sample characters and keep existing pairs."));
+        ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
+        ui.collapsing(tr("OpenType features"), |ui| {
+            ui.label(tr("Map each source and replacement to an artboard. Separate rules with commas."));
+            let f = &mut s.features;
+            for (title, field) in [
+                ("Ligatures (fi=ﬁ)", &mut f.ligatures),
+                ("Alternates (A=BC)", &mut f.alternates),
+                ("Color layers (A=B#FF0000+C#0066FF)", &mut f.layers),
+                ("Weight masters (A=B)", &mut f.weight_masters),
+            ] {
+                let label = ui.label(tr(title));
+                changed |= ui.text_edit_singleline(field).labelled_by(label.id).changed();
+            }
+            if !f.alternates.is_empty() {
+                changed |= ui.add(egui::Slider::new(&mut f.preview_alternate, 0..=32).text(tr("Preview alternate (0 for original)"))).changed();
+            }
+            if !f.weight_masters.is_empty() {
+                ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, WOFF or WOFF2."));
+                changed |= ui.add(egui::Slider::new(&mut f.preview_weight, 400..=900).text(tr("Preview weight"))).changed();
+            }
+        });
         if changed {
             s.suggestion = None;
             s.preview = None;
@@ -275,7 +299,7 @@ mod tests {
         assert_eq!(*width, 600);
         assert_eq!(p.bounding_box(), Rect::new(40., -40., 520., 700.));
         let bytes = export(&letters, "Demo", "", "ttf")?;
-        assert!(proof(&bytes, "A")?.pixels.contains(&egui::Color32::BLACK));
+        assert!(proof(&bytes, "A", &letters, &Features::default())?.pixels.contains(&egui::Color32::BLACK));
         assert!(collect(&doc, "AB", 800).is_err());
         doc.artboards.push(doc.artboards[0].clone());
         assert!(collect(&doc, "", 800).is_err());
