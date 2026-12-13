@@ -96,6 +96,26 @@ fn selected(app: &VectorcraftApp) -> Vec<u64> {
 }
 
 #[test]
+fn selecting_and_clearing_art_do_not_rescan_the_links_menu() {
+    let mut app = new_app();
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 40, "height": 50})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    let first = 1.0;
+    refresh(&mut app, first);
+
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(selected(&app).len(), 1);
+    refresh(&mut app, first + 1.0);
+    assert_eq!(app.ui.link_statuses.at, first, "Select All should keep the completed link scan");
+
+    app.run("select.none", json!({})).unwrap();
+    assert!(selected(&app).is_empty());
+    refresh(&mut app, first + 2.0);
+    assert_eq!(app.ui.link_statuses.at, first, "clearing the selection should keep the completed link scan");
+}
+
+#[test]
 fn canceling_a_keyboard_show_filter_restores_all_rows_before_selecting() {
     use craft::ui::contract::Role;
 
