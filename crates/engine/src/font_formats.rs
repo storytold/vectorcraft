@@ -279,6 +279,9 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
         (above.max(bounds.y1.ceil() as i16), below.max(-bounds.y0.floor() as i16))
     });
     let mut vertical_info = String::new();
+    if metrics.has_typographic_override() {
+        vertical_info.push_str("<key>openTypeOS2Selection</key><array><integer>7</integer></array>");
+    }
     for (key, value) in [
         ("capHeight", metrics.cap_height),
         ("xHeight", metrics.x_height),

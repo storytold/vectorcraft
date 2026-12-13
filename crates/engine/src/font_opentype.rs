@@ -34,6 +34,10 @@ impl Default for FontMetrics {
 }
 
 impl FontMetrics {
+    pub(crate) fn has_typographic_override(self) -> bool {
+        self.ascent.is_some() || self.descent.is_some() || self.line_gap != 0
+    }
+
     fn deserialize_object<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::{Deserialize as _, de::Error as _};
         let value = serde_json::Value::deserialize(deserializer)?;

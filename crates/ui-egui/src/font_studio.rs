@@ -257,7 +257,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             ui.label(&s.mapped);
         }
         if let Some(image) = &s.preview {
-            ui.label(tr("The preview shows up to 80 characters and clips text at the right edge."));
+            ui.label(tr("The preview fits up to 80 characters within the image."));
             let texture = ctx.load_texture_cached("font-proof", egui::Id::unique("font-proof"), image.clone(), egui::TextureOptions::LINEAR);
             let sample = if s.sample.is_empty() { &s.mapped } else { &s.sample };
             let alt = format!("{} {}", tr("Font preview"), sample.chars().take(80).collect::<String>());

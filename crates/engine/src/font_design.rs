@@ -380,7 +380,7 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let avg = metrics.iter().map(|m| u32::from(m.advance)).sum::<u32>() / u32::from(count);
     let ranges = unicode_ranges(ids.keys().copied());
     let kern_context = if pairs.trim().is_empty() { 1 } else { 2 };
-    let typographic = authored.ascent.is_some() || authored.descent.is_some() || authored.line_gap != 0;
+    let typographic = authored.has_typographic_override();
     let extended = typographic || authored.cap_height.is_some() || authored.x_height.is_some();
     let mut selection = SelectionFlags::REGULAR;
     if typographic {
