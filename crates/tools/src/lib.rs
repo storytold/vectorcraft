@@ -180,6 +180,11 @@ pub trait Tool: Send {
     fn options(&self) -> Value {
         Value::Null
     }
+    /// The selected mesh points exposed in this tool's options, without encoding them as JSON.
+    fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
+        None
+    }
+
     fn set_option(&mut self, _key: &str, _value: &Value) {}
     /// Whether [`Self::set_option`] takes `value` for option `key` as it is: an error names an
     /// option the tool doesn't have, a value of the wrong type or a number out of range

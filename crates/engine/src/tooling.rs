@@ -162,6 +162,11 @@ impl Session {
         self.tool.id()
     }
 
+    /// Whether the active tool can carry a text selection, including one held by the Eyedropper.
+    pub fn tool_has_text_selection(&self) -> bool {
+        matches!(self.tool_id(), "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" | "eyedropper")
+    }
+
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection), which
     /// `tool.selectLastSelection` chooses: the Selection tool until one is chosen.
     pub fn last_selection_tool(&self) -> &'static str {
@@ -1688,6 +1693,12 @@ impl Session {
     pub fn tool_options(&self) -> Value {
         self.tool.options()
     }
+
+    /// The active tool's mesh point selection, when any points are picked.
+    pub fn tool_mesh_points(&self) -> Option<&vectorcraft_tools::meshedit::MeshPointSelection> {
+        self.tool.mesh_point_selection().filter(|points| !points.is_empty())
+    }
+
     pub fn set_tool_option(&mut self, key: &str, v: &Value) {
         // The active tool's edit being computed is applied with the options it was started with. A
         // failure to apply it was the edit's own, and the option is set all the same.
