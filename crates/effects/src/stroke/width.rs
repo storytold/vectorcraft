@@ -642,7 +642,9 @@ impl<'a> Ctx<'a> {
     /// The points of one subpath, as closely as its stroke needs them ([`flatten`], [`refine`]).
     fn flatten(&self, segs: &[PathSeg], closed: bool) -> Flat {
         let flat = flatten(segs, closed, self.tol);
-        let reach = self.half * self.profile.points.iter().flat_map(|p| [p.1, p.2]).fold(0.0, f64::max);
+        // No points means unit width; explicit zero factors still mean zero reach.
+        let factor = if self.profile.points.is_empty() { 1.0 } else { self.profile.points.iter().flat_map(|p| [p.1, p.2]).fold(0.0, f64::max) };
+        let reach = self.half * factor;
         if reach > 0.0 && reach.is_finite() && flat.pts.len() > 1 { refine(flat, segs, reach, self.tol) } else { flat }
     }
 
@@ -1097,6 +1099,37 @@ mod tests {
         let mut st = StrokeLayer::new(vectorcraft_color::Paint::None, 10.0);
         st.cap = cap;
         st
+    }
+
+    #[test]
+    fn empty_profile_refines_like_unit_profile() {
+        // The centerline is shallow, but its wide offsets need finer samples.
+        let mut curve = BezPath::new();
+        curve.move_to((0.0, 0.0));
+        curve.curve_to((0.0, 0.04), (100.0, 0.04), (100.0, 0.0));
+        let empty = WidthProfile { points: vec![] };
+        let unit = WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 1.0, 1.0)] };
+        let st = capped(LineCap::Butt);
+        let expected = width_outline(&curve, 2000.0, &unit, &st, 0.05);
+        assert!(!expected.elements().is_empty());
+        assert_eq!(width_outline(&curve, 2000.0, &empty, &st, 0.05), expected);
+    }
+
+    #[test]
+    fn zero_profile_does_not_refine_and_empty_paths_stay_empty() {
+        let mut curve = BezPath::new();
+        curve.move_to((0.0, 0.0));
+        curve.curve_to((0.0, 0.04), (100.0, 0.04), (100.0, 0.0));
+        let zero = WidthProfile { points: vec![(0.0, 0.0, 0.0), (1.0, 0.0, 0.0)] };
+        let st = capped(LineCap::Butt);
+        let segs = segments(curve.elements());
+        let ctx = Ctx::new(2000.0, &zero, &st, 0.05);
+        assert_eq!(ctx.flatten(&segs, false).pts, flatten(&segs, false, 0.05).pts);
+        let empty = WidthProfile { points: vec![] };
+        assert!(width_outline(&BezPath::new(), 2000.0, &empty, &st, 0.05).elements().is_empty());
+        for width in [0.0, -1.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(Ctx::new(width, &empty, &st, 0.05).flatten(&segs, false).pts, flatten(&segs, false, 0.05).pts);
+        }
     }
 
     #[test]

@@ -27,8 +27,8 @@ const MIN_TURN: f64 = PI / 256.0;
 const PARTS: usize = 8;
 
 /// The outline of `path` stroked with `style`, flattened/fitted to `tol`, to fill with the non-zero
-/// rule: every contour is wound so that where parts of the stroke overlap they add up and never
-/// cancel.
+/// rule: segment bands, joins and caps add up where they overlap. Closed subpaths retain holes
+/// outside those bands.
 pub fn expand(path: &BezPath, style: &Stroke, tol: f64) -> BezPath {
     if !(style.width > 0.0 && style.width.is_finite()) {
         return BezPath::new();
