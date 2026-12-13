@@ -537,8 +537,12 @@ impl Tool for PenTool {
             // The segment a click at `h` adds, if any: it leaves the last anchor along its outgoing
             // handle and arrives at the anchor the click ends it on, with that anchor's handle.
             let raw = self.hover_raw.unwrap_or(h);
-            let segment =
-                if cx.pen_rubber_band || cx.measurement_labels { click_end(cx, (id, si, first, last), raw, h, self.hover_mods) } else { None };
+            let angle_guides = cx.smart_guides && cx.alignment_guides;
+            let segment = if cx.pen_rubber_band || cx.measurement_labels || angle_guides {
+                click_end(cx, (id, si, first, last), raw, h, self.hover_mods)
+            } else {
+                None
+            };
             if cx.pen_rubber_band
                 && let Some((end, end_h)) = segment
             {
@@ -550,6 +554,14 @@ impl Tool for PenTool {
                     bp.line_to(end);
                 }
                 o.push(Overlay::Path { path: bp, color: cx.doc.layer_color(id), width: 1.0, dashed: false });
+            }
+            if angle_guides
+                && let Some((end, end_handle)) = segment
+                && out.distance(last) <= 1e-9
+                && end_handle.distance(end) <= 1e-9
+                && let Some(lines) = self.snap.parallel_edge(cx, last, end)
+            {
+                o.extend(lines);
             }
             if cx.measurement_labels
                 && let Some((end, _)) = segment

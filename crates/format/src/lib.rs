@@ -607,7 +607,8 @@ fn load_unpacked(file: unpack::Unpacked<'_>, max_nodes: usize, max_values: usize
         // other error, such as a document past a budget, is returned without a second read.
         Err(ReadError::Json(e)) if e.is_data() && refused_preference_at(file.json(), &e) => {
             let f = within_budgets(max_nodes, max_values, || Contents::<Document>::read(file.json())).map_err(read_error)?;
-            let pdf_compatible = pdf_member(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
+            let (preference, present) = pdf_members(file.json()).map_err(|e| FormatError::NotVectorcraft(e.to_string()))?;
+            let pdf_compatible = preference.unwrap_or(present);
             (f, pdf_compatible)
         }
         Err(e) => return Err(read_error(e)),
@@ -774,20 +775,27 @@ fn refused_preference_at(json: &[u8], e: &serde_json::Error) -> bool {
         .is_err_and(|s| s.is_data() && s.line() == e.line() && s.column() == e.column())
 }
 
-/// The saved PDF preference, falling back to the presence of its payload without retaining or
+/// The explicitly saved PDF compatibility preference, without loading the document or its PDF.
+/// Older files that carry no preference return `None`, whether or not they hold a PDF.
+pub fn pdf_compatibility_preference(bytes: &[u8]) -> Option<bool> {
+    let file = unpack::Unpacked::open(bytes, ReadCaps::default()).ok()?;
+    pdf_members(file.json()).ok()?.0
+}
+
+/// The saved PDF preference and whether the file includes a PDF payload, without retaining or
 /// decoding it. The array form has neither member. Repeated members use their last value.
-fn pdf_member(json: &[u8]) -> Result<bool, serde_json::Error> {
+fn pdf_members(json: &[u8]) -> Result<(Option<bool>, bool), serde_json::Error> {
     #[cfg(test)]
     PDF_MEMBER_SCANS.with(|n| n.set(n.get() + 1));
     struct PdfMember;
     impl<'de> Visitor<'de> for PdfMember {
-        type Value = bool;
+        type Value = (Option<bool>, bool);
 
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("a native file envelope")
         }
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             let mut present = false;
             let mut preference = None;
             while let Some(key) = map.next_key::<String>()? {
@@ -799,12 +807,12 @@ fn pdf_member(json: &[u8]) -> Result<bool, serde_json::Error> {
                     }
                 }
             }
-            Ok(preference.unwrap_or(present))
+            Ok((preference, present))
         }
 
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             while seq.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(false)
+            Ok((None, false))
         }
     }
     serde_json::Deserializer::from_slice(json).deserialize_any(PdfMember)
@@ -1195,6 +1203,7 @@ mod tests {
                     let options = SaveOptions { version, compress, pdf: present.then(|| vec![7; 128 * 1024]), ..SaveOptions::default() };
                     let bytes = save_with(&d, &options).unwrap();
                     assert_eq!(load_info(&bytes).unwrap().1.pdf_compatible, present);
+                    assert_eq!(pdf_compatibility_preference(&bytes), None, "a payload is not an explicit preference");
                 }
             }
         }
@@ -1212,7 +1221,9 @@ mod tests {
             for (pdf, present) in [(serde_json::Value::Null, false), (serde_json::json!({"mime":"application/pdf"}), true)] {
                 value["pdf"] = pdf;
                 value["pdfCompatible"] = odd.clone();
-                assert_eq!(load_info(&serde_json::to_vec(&value).unwrap()).unwrap().1.pdf_compatible, present, "{odd}");
+                let bytes = serde_json::to_vec(&value).unwrap();
+                assert_eq!(load_info(&bytes).unwrap().1.pdf_compatible, present, "{odd}");
+                assert_eq!(pdf_compatibility_preference(&bytes), None, "{odd}");
             }
         }
     }
@@ -1280,11 +1291,15 @@ mod tests {
 
     #[test]
     fn file_info_keeps_the_pdf_preference_without_artboards() {
+        for bytes in [b"".as_slice(), b"not a native file", b"{\"pdfCompatible\":false,\"document\":", b"\x1f\x8b"] {
+            assert_eq!(pdf_compatibility_preference(bytes), None, "unreadable data has no preference");
+        }
         let mut d = Document::new(10.0, 10.0);
         d.artboards.clear();
         for compatible in [false, true] {
             let bytes = save_with(&d, &SaveOptions { pdf_compatible: Some(compatible), ..SaveOptions::default() }).unwrap();
             assert_eq!(load_info(&bytes).unwrap().1.pdf_compatible, compatible);
+            assert_eq!(pdf_compatibility_preference(&bytes), Some(compatible));
             assert!(pdf_content(&bytes).is_none());
         }
     }

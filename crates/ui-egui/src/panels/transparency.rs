@@ -13,7 +13,7 @@ use craft::behavior::Mixed;
 use craft::behavior::item_source::keyed;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, CollectionEvent, EditResponse, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
@@ -36,7 +36,7 @@ use vectorcraft_engine::cmd::TransparencyInfo;
 
 use super::{current_paints, current_transparency, live_run, selection_len};
 use crate::VectorcraftApp;
-use crate::edits::{EditPath, apply_edits};
+use crate::edits::apply_number;
 use crate::fields::blend_entries;
 
 /// The command ids of the menu's own rows.
@@ -225,6 +225,18 @@ fn mask_row(
         .events
 }
 
+/// Applies the edits of an Opacity field in percent to what [`super::transparency_target`] names: the art shows each
+/// value of a scrub or a wheel run as it comes, and the gesture is one undo step. With nothing selected (`selected` is
+/// false) a value sets nothing, and an edit that a deselection canceled still ends its preview. The panel's field and the
+/// Control bar's share it.
+pub(crate) fn apply_opacity(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, selected: bool) {
+    apply_number(app, edit, |app, percent, phase| {
+        if selected {
+            live_run(app, "Opacity", "transparency.set", json!({ "opacity": percent }), phase);
+        }
+    });
+}
+
 /// The Transparency panel: blend mode and opacity of the selection, or of the Appearance panel's active fill/stroke (whose object-only controls are greyed out), the opacity mask and the knockout options.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // While editing a mask the panel shows the masked object (the selection is its mask art).
@@ -268,11 +280,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.run("transparency.set", json!({"blend": b.label()})).ok();
     }
     if let Some(opacity) = opacity {
-        apply_edits(app, &opacity, EditPath::Preview, |app, v: &Option<f64>, phase| {
-            if let Some(percent) = v {
-                live_run(app, "Opacity", "transparency.set", json!({ "opacity": percent }), phase);
-            }
-        });
+        apply_opacity(app, &opacity, has);
     }
     Divider::horizontal().show(ui);
 
