@@ -163,6 +163,10 @@ color layers require separate authoring.
 `index`, the number of `glyphs`, and a `warning` about omitted font
 features. Local files may be up to 32 MiB.
 Use `path` for files that would exceed the transport's inline request limit.
+Export to a different file to preserve the original font. An inline
+import stores no source path. An import from `path` requires
+`acknowledgeLoss` to replace the source while the imported drawing
+remains open. Saving and reopening the drawing clears that source path.
 Font settings accept `features.glyphMetrics`, keyed by mapped character.
 An entry contains an integer `advance` from 0 to 16,000 and an integer
 `leftBearing` from -16,000 to 16,000. Both use font units. Custom metrics
@@ -173,7 +177,9 @@ margins again.
 
 Open **OpenType features** in **Create Font** or pass a `features` object to
 `document.setFontSettings` or `document.exportFont`. An explicit object replaces
-the saved rules for the operation. Use `{}` to export without the features.
+the saved rules for the operation. Use `{}` to export without the features
+and use the artboard widths or fitted margins. Copy `glyphMetrics` into
+the override to keep the saved advances and bearings.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
 one script and direction. Use the NFC spelling when the font maps all
 characters in the normalized sequence. Map each source and
