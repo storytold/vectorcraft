@@ -254,6 +254,10 @@ pub struct ParaStyle {
     /// with the Type tools and `text.create` takes [`Mojikumi::LineEndHalf`]; documents from before
     /// it and imported text (already set) keep [`Mojikumi::None`].
     pub mojikumi: Mojikumi,
+    /// Spacing between Japanese and Latin text in thousandths of a Japanese em.
+    /// Each unset side uses the selected Mojikumi set.
+    pub mojikumi_before_roman: Option<u16>,
+    pub mojikumi_after_roman: Option<u16>,
     /// Paragraph direction (Paragraph panel): the base direction of each paragraph for
     /// bidirectional text (UAX #9). None: from each paragraph's first strong character (Hebrew or
     /// Arabic: right to left).
@@ -319,6 +323,15 @@ impl ParaStyle {
         }
     }
 
+    /// Spacing before and after Latin text, in thousandths of a Japanese em.
+    pub fn mojikumi_roman_spacing(&self) -> (u16, u16) {
+        let preset = match self.mojikumi {
+            Mojikumi::None | Mojikumi::YakumonoZenkaku => 0,
+            _ => 250,
+        };
+        (self.mojikumi_before_roman.unwrap_or(preset).min(1000), self.mojikumi_after_roman.unwrap_or(preset).min(1000))
+    }
+
     /// The paragraph style attributes as a reusable text-style definition, including defaults
     /// omitted by saved paragraph JSON but understood by paraStyle.apply.
     pub fn style_attrs(&self) -> serde_json::Map<String, serde_json::Value> {
@@ -338,6 +351,8 @@ impl ParaStyle {
             ("default_tab_interval", serde_json::json!(self.default_tab_interval)),
             ("list", serde_json::json!(self.list)),
             ("mojikumi", serde_json::json!(self.mojikumi)),
+            ("mojikumi_before_roman", serde_json::json!(self.mojikumi_before_roman)),
+            ("mojikumi_after_roman", serde_json::json!(self.mojikumi_after_roman)),
             ("direction", serde_json::json!(self.direction)),
             ("leading_model", serde_json::json!(self.leading_model)),
             ("burasagari", serde_json::json!(self.burasagari)),
@@ -433,6 +448,10 @@ struct ParaStyleFile {
     #[serde(default, skip_serializing_if = "Mojikumi::is_none")]
     mojikumi: Mojikumi,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    mojikumi_before_roman: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mojikumi_after_roman: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     direction: Option<ParaDirection>,
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     leading_model: LeadingModel,
@@ -481,6 +500,8 @@ impl From<ParaStyle> for ParaStyleFile {
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
@@ -511,6 +532,8 @@ impl From<ParaStyle> for ParaStyleFile {
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
@@ -545,6 +568,8 @@ impl From<ParaStyleFile> for ParaStyle {
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
@@ -579,6 +604,8 @@ impl From<ParaStyleFile> for ParaStyle {
             list,
             style_name,
             mojikumi,
+            mojikumi_before_roman,
+            mojikumi_after_roman,
             direction,
             leading_model,
             burasagari,
