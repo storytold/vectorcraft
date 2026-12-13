@@ -224,7 +224,9 @@ pub(crate) fn squash(s: &mut Session, from: usize, label: &str) {
     if let Some(st) = s.active_mut() {
         let h = &mut st.history.undo;
         if h.len() > from {
-            h.truncate(from + 1);
+            let edits: Vec<_> = h.drain(from + 1..).flat_map(|e| e.swatch_edits).collect();
+            h[from].swatch_edits.extend(edits);
+            h[from].recost_paints();
             h[from].label = label.to_string();
             st.history.recost_last(&st.doc);
         }
