@@ -37,7 +37,7 @@ pub(crate) struct Studio {
     #[serde(skip)]
     suggestion: Option<(bool, String, bool)>,
     #[serde(skip)]
-    opened_glyph: Option<String>,
+    opened_glyph: Option<u32>,
     #[serde(skip)]
     error: String,
     #[serde(skip)]
@@ -384,6 +384,10 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let mut action = None;
     let mut jump = None;
     let mut add = None;
+    let active_board = app.view().and_then(|view| st.doc.artboards.get(view.artboard));
+    if active_board.map(|board| board.id) != s.opened_glyph {
+        s.opened_glyph = None;
+    }
     egui::Window::new(tr("Create Font")).open(&mut open).default_width(480.).vscroll(true).show(ctx, |ui| {
         ui.label(tr("Use closed paths on one artboard per glyph. The artboard width sets the default advance."));
         ui.label(tr("Name each artboard A, B, U+0043, etc. or enter the characters in order."));
@@ -499,8 +503,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 if missing.is_empty() { status.to_string() } else { format!("{status} {} {missing}", tr("The editor skipped unmapped characters.")) };
             Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         }
-        if let Some(name) = &s.opened_glyph {
-            let message = format!("{} {name}", tr("Active glyph artboard"));
+        if let Some(board) = active_board.filter(|board| Some(board.id) == s.opened_glyph) {
+            let message = format!("{} {}", tr("Active glyph artboard"), board.name);
             Notice::new(Tone::Good, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
         }
         if !s.error.is_empty() {
@@ -509,6 +513,9 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
         }
     });
+    if add.is_some() || jump.is_some() {
+        s.error.clear();
+    }
     if let Some(ch) = add {
         let name = format!("U+{:04X}", u32::from(ch));
         let right = app.session.active().and_then(|state| state.doc.artboards.iter().map(|board| board.rect.x1).reduce(f64::max));
@@ -560,7 +567,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if let Some(index) = jump {
         match app.run("view.goToArtboard", serde_json::json!({"index": index})) {
             Ok(_) => {
-                s.opened_glyph = app.session.active().and_then(|state| state.doc.artboards.get(index)).map(|board| board.name.clone());
+                s.opened_glyph = app.session.active().and_then(|state| state.doc.artboards.get(index)).map(|board| board.id);
                 ctx.request_repaint();
             }
             Err(error) => s.error = error,
