@@ -802,6 +802,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{panel, anchor, zone?: tab|center|left|right|top|bottom|above|below, before?: panel, group?: bool, placement?} move a panel (with `group`, its whole group) into the group holding `anchor`: as a tab (before the `before` panel; null appends), a split beside it, or (`above` / `below`) a group of its own above or below it in its dock column or floating window; `placement` (a serialized Placement) replaces zone and before",
     ),
     ("window.panel.activate", "Activate Panel", "", "{panel} show and select a panel in its current group"),
+    (
+        "window.focusSelectionProperties",
+        "Focus Selection Properties",
+        "Alt+Shift+F9",
+        "{} show the Properties panel and give the selected artwork's Rotate field keyboard focus → {field: \"rotate\"}; requires selected artwork with editable transform properties; unavailable in Presentation Mode",
+    ),
     ("window.panel.close", "Close Panel", "", "{panel} hide a panel"),
     (
         "window.panel.collapse",
@@ -1019,6 +1025,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} make the open document before the current one in tab order the current one, as a click on its tab does (before the first document it goes to the last, and from the Home screen to the last); each view window.newWindow opened is a step of its own; returns {index}, with `view` for a document with more than one view",
     ),
     ("tool.select", "Select Tool", "", "{tool: id} (see tools) → {tool}; a tool that cannot be chosen returns the error"),
+    (
+        crate::panels::transform::SCALE_PERCENTAGE,
+        "Scale by Percentage…",
+        "",
+        "{} open the Scale dialog from the Transform panel using its current reference point → {dialog: object.scale}. Enter percentages; turn off Uniform to scale width and height separately. Requires a selection",
+    ),
     (
         "tool.selectLastSelection",
         "Select Last Selection Tool",
