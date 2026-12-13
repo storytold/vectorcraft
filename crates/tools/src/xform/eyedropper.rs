@@ -9,7 +9,9 @@
 //! them), a pattern's tile art there (after the pattern's transform), a
 //! gradient mesh's interpolated patch color, or the art a blend or an envelope draws there (a
 //! blend's steps, an envelope's distorted contents). Clicking an image samples its pixels
-//! (averaged over the options' raster sample size; a CMYK image gives its ink amounts).
+//! (averaged over the options' raster sample size; a CMYK image gives its ink amounts). Clicking a
+//! placed document (a linked PDF page) samples the color its art shows there, the pixels of an
+//! image on the page included.
 //!
 //! With a gradient mesh selected, a click on one of its points gives that point the current solid
 //! fill color, and a click inside one of its patches gives it to the patch's four points
@@ -40,7 +42,7 @@
 //! The object a click at the pointer would act on, with the keys held, is the tool's hover object
 //! ([`Tool::hover_object`]), which Smart Guides › Object Highlighting outlines.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::hit::fill_contains;
@@ -49,7 +51,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, Cms};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test, hit_test_visible, hit_test_visible_skipping};
-use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::placed_document as placed;
+use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, PlacedDocument};
 
 use super::paint_owner;
 use crate::params::color_json;
@@ -146,6 +149,7 @@ const MAX_WORK: usize = 1_000_000;
 /// One color sample: the document, the hit options, the raster sample size and the work left.
 struct Sampler<'a> {
     doc: &'a Document,
+    placed: &'a dyn Fn(&PlacedDocument) -> Option<Arc<placed::ReadDocument>>,
     opts: HitOptions,
     raster_sample: u32,
     /// The objects in the art of the document's symbols, which a hit test may measure.
@@ -189,20 +193,48 @@ pub(crate) fn sample_source(cx: &ToolContext, p: Point) -> Option<(vectorcraft_d
 /// The visible color under `p`, including image pixels, pattern tiles, mesh colors, intermediate
 /// gradient colors, the steps a blend draws and an envelope's distorted contents.
 pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
-    sample_at(cx, p).map(|(c, _)| c)
+    sample_at(cx, p, true).map(|(c, _)| c)
 }
 
 /// [`sample_color_at`] with the object of the document that gives the color: the object hit, the
 /// blend or envelope whose art is sampled, or an object below them that was passed over to.
-fn sample_at(cx: &ToolContext, p: Point) -> Option<(Color, NodeId)> {
+/// The first sample records the placed documents it reaches. If it reaches any, the caller checks
+/// access to their cached bytes and samples again, using cached art when `read_files` is false or
+/// loading art from those bytes when it is true.
+fn sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Option<(Color, NodeId)> {
     let (doc, opts, raster_sample) = (cx.doc, sample_options(cx), cx.raster_sample);
-    vectorcraft_doc::depth::with_deep_stack(|| {
-        let symbol_nodes = doc.symbols.iter().map(|s| s.art.count()).sum();
-        let mut s = Sampler { doc, opts, raster_sample, symbol_nodes, work: MAX_WORK, exhausted: false, patterns: 0 };
-        let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
-        let c = color_under(&mut s, doc, &mut levels, p, opts);
-        c.filter(|_| !s.exhausted)
-    })
+    let sample = |reads: &HashMap<&str, Option<Arc<placed::ReadDocument>>>| {
+        vectorcraft_doc::depth::with_deep_stack(|| {
+            let unread = std::cell::RefCell::new(HashSet::new());
+            let placed = |pd: &PlacedDocument| {
+                let read = reads.get(pd.key.as_str()).cloned().flatten();
+                if read.is_none() {
+                    unread.borrow_mut().insert(pd.key.clone());
+                }
+                read
+            };
+            let symbol_nodes = doc.symbols.iter().map(|s| s.art.count()).sum();
+            let mut s = Sampler { doc, placed: &placed, opts, raster_sample, symbol_nodes, work: MAX_WORK, exhausted: false, patterns: 0 };
+            let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
+            let c = color_under(&mut s, doc, &mut levels, p, opts);
+            (c.filter(|_| !s.exhausted), unread.into_inner())
+        })
+    };
+    let mut reads = HashMap::new();
+    let (color, mut unread) = sample(&reads);
+    if unread.is_empty() {
+        return color;
+    }
+    doc.visit_placed(|_, pd| {
+        if unread.remove(&pd.key) {
+            let read = doc.images.get(&pd.key).and_then(|blob| {
+                let bytes = placed::full_bytes_cached(pd, blob)?;
+                if read_files { placed::read(pd, &bytes) } else { placed::read_cached(pd) }
+            });
+            reads.insert(pd.key.as_str(), read);
+        }
+    });
+    sample(&reads).0
 }
 
 /// The color the front-most object of `doc` hit at `p` with `opts` shows there, and that object. Where a stroke
@@ -311,8 +343,59 @@ fn node_color_at(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_
         }
         // The instance's fill only stains its art: where the art paints nothing, nothing shows.
         NodeKind::SymbolInstance { symbol, xf } => symbol_color_at(s, levels, n, symbol, *xf, p),
+        NodeKind::PlacedDocument(pd) => placed_color_at(s, levels, pd, p),
         _ => paint_sample(s, levels, n, on_stroke, p),
     }
+}
+
+/// The color the art of placed document `pd` (a linked PDF page, a placed `.ai` or VectorCraft
+/// file) shows at `p`. The sampler uses the file's own coordinates, images, symbols and patterns.
+/// A nested placed document uses cached art only if its parent file holds its full bytes. When
+/// the sampler has only the saved preview, it samples that pixel. The art counts as work and is
+/// sampled one level deeper.
+fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &PlacedDocument, p: Point) -> Option<Color> {
+    let Some(read) = (s.placed)(pd) else {
+        let blob = s.doc.images.get(&pd.key)?;
+        let bytes = if blob.is_proxy() { &blob.bytes } else { blob.proxy.as_ref()? };
+        let preview = pd.preview_image(bytes)?;
+        if preview.xf.determinant().abs() < 1e-12 {
+            return None;
+        }
+        let mime = if bytes.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
+        let preview_blob = ImageBlob { mime: mime.into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() };
+        return sample_image_blob(&preview_blob, preview.xf.inverse() * p, (preview.width, preview.height), s.raster_sample);
+    };
+    let to_doc = pd.art_xf(read.frame)?;
+    if to_doc.determinant().abs() < 1e-12 {
+        return None;
+    }
+    if levels.is_empty() {
+        s.exhausted = true;
+        return None;
+    }
+    s.spend(read.art.count())?;
+    let file = &*read.doc;
+    let symbol_nodes = file.symbols.iter().map(|x| x.art.count()).sum();
+    let nested = |pd: &PlacedDocument| {
+        let blob = file.images.get(&pd.key)?;
+        if blob.is_proxy() { None } else { placed::read_cached(pd) }
+    };
+    let mut inner = Sampler {
+        doc: file,
+        placed: &nested,
+        opts: s.opts,
+        raster_sample: s.raster_sample,
+        symbol_nodes,
+        work: s.work,
+        exhausted: false,
+        patterns: s.patterns,
+    };
+    // The scratch documents hold the sampled document's symbols: the file's art gets its own.
+    let mut deeper: Vec<Option<Document>> = (1..levels.len()).map(|_| None).collect();
+    let c = art_color_at(&mut inner, &mut deeper, [(*read.art).clone()], to_doc.inverse() * p);
+    s.work = inner.work;
+    s.exhausted |= inner.exhausted;
+    c
 }
 
 /// The color the art of symbol `name` shows at `p` as instance `inst` draws it: stained by the
@@ -539,12 +622,17 @@ fn image_color_at(s: &Sampler, n: &Node, p: Point) -> Option<Color> {
         im.xf.inverse() * p
     };
     let blob = s.doc.images.get(&im.key)?;
-    let object = (im.width, im.height);
-    if let Some(inks) = blob.sample_cmyk_object(px.x, px.y, object, s.raster_sample) {
+    sample_image_blob(blob, px, (im.width, im.height), s.raster_sample)
+}
+
+/// The color of `blob`'s pixels at `px`, in the pixel space of an image object `object` pixels in
+/// size, averaged over `raster_sample` pixels, as [`image_color_at`] gives it.
+fn sample_image_blob(blob: &ImageBlob, px: Point, object: (u32, u32), raster_sample: u32) -> Option<Color> {
+    if let Some(inks) = blob.sample_cmyk_object(px.x, px.y, object, raster_sample) {
         let [c, m, y, k] = inks.map(|v| f32::from(v) / 255.0);
         return Some(Color::cmyk(c, m, y, k));
     }
-    let [r, g, b, _] = blob.sample_object(px.x, px.y, object, s.raster_sample)?;
+    let [r, g, b, _] = blob.sample_object(px.x, px.y, object, raster_sample)?;
     let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb([r, g, b].map(|v| f32::from(v) / 255.0));
     Some(Color::rgb(r, g, b))
 }
@@ -573,7 +661,7 @@ impl Tool for EyedropperTool {
         if ev.kind != PointerKind::Down {
             return vec![];
         }
-        let Some(click) = self.click(cx, ev.pos, ev.mods) else { return vec![] };
+        let Some(click) = self.click(cx, ev.pos, ev.mods, true) else { return vec![] };
         match click {
             Click::ImageTrace(binding) => {
                 // The panel knows whether this hits an opaque source pixel. It clears the binding
@@ -623,7 +711,17 @@ impl Tool for EyedropperTool {
     /// The object a click there samples, recolors or copies attributes to, as [`Self::click`]
     /// finds it.
     fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
-        self.click(cx, p, mods)?.object().map(|id| HoverTarget { id, arrow: None })
+        // Name an uncached placed document without parsing its file on hover.
+        if !self.picking()
+            && !mods.alt
+            && picked_meshes(cx, &self.mesh_points).is_empty()
+            && let Some((id, _)) = sample_source(cx, p)
+            && let Some(NodeKind::PlacedDocument(pd)) = cx.doc.node(id).map(|n| &n.kind)
+            && placed::read_cached(pd).is_none()
+        {
+            return Some(HoverTarget { id, arrow: None });
+        }
+        self.click(cx, p, mods, false)?.object().map(|id| HoverTarget { id, arrow: None })
     }
 
     /// Expose a transient text range alongside gradient-stop and brush-key sampling state.
@@ -776,17 +874,17 @@ impl EyedropperTool {
     }
 
     /// What a click at `p` with `mods` does, or None when it does nothing.
-    fn click(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<Click> {
+    fn click(&self, cx: &ToolContext, p: Point, mods: Mods, read_files: bool) -> Option<Click> {
         if let Some(back) = &self.point {
             let Some(index) = cx.freeform_point else { return Some(Click::Back(back.clone())) };
-            let (color, source) = sample_at(cx, p)?;
+            let (color, source) = sample_at(cx, p, read_files)?;
             return Some(Click::SamplePoint(color, source, index, back.clone()));
         }
         if let Some(binding) = &self.image_trace_ignore_color {
             return Some(Click::ImageTrace(binding.clone()));
         }
         if self.brush_key_color {
-            let (c, source) = sample_at(cx, p)?;
+            let (c, source) = sample_at(cx, p, read_files)?;
             return Some(Click::BrushKeyColor(c, source));
         }
         // A pick for a stop of the gradient of a tool that paints with the chosen colors (the
@@ -824,7 +922,9 @@ impl EyedropperTool {
         if mods.alt && stop.is_none() {
             return Some(Click::CopyFrom(src, Some(if mods.shift { "append" } else { "reverse" })));
         }
-        let image = matches!(n.kind, NodeKind::Image(_));
+        // An image or a placed document (a linked PDF page) has no attributes to copy: a click
+        // samples the color it shows.
+        let image = matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_));
         // Picked mesh points take only a color sampled from other art or an image: the sample goes
         // to them as a fill, and to nothing else that is selected. A click on a mesh with picked
         // points is handled as before.
@@ -833,7 +933,7 @@ impl EyedropperTool {
         if !(mods.shift || stop.is_some() || image || !meshes.is_empty()) {
             return Some(Click::CopyFrom(src, None));
         }
-        let (color, source) = sample_at(cx, p)?;
+        let (color, source) = sample_at(cx, p, read_files)?;
         Some(Click::Sample { color, source, meshes, stop })
     }
 }
@@ -866,6 +966,7 @@ mod tests {
         let s = Selection::default();
         let p = paint();
         let cx = cx(&d, &s, &p);
+        assert_eq!(sample_at(&cx, Point::new(150.0, 150.0), false), Some((Color::WHITE, id)));
         let mut t = EyedropperTool::default();
         let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
         assert_eq!(a, vec![Action::Exec("appearance.copyFrom".into(), json!({"source": id.0}))]);
@@ -1247,6 +1348,125 @@ mod tests {
         d.node_mut(id).unwrap().set_image_corners(q).unwrap();
         let left = PointerEvent::new(PointerKind::Down, 4.0, 5.0);
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&crate::testutil::cx(&d, &s, &p), &left)), "#0000ff");
+    }
+
+    /// A linked PDF page (a placed document) gives the color its art shows under the pointer, to a
+    /// plain click as to a Shift-click: a filled path's color, and the pixel of an image on the
+    /// page at the image's own resolution.
+    #[test]
+    fn clicking_a_linked_page_samples_the_color_it_shows() {
+        use craft_geom::shapes::rectangle;
+        use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeKind, PlacedDocument};
+        // The page: 40 × 20 pt, an orange square at its left, then an image of two pixels, red and
+        // blue, 10 pt each.
+        let mut page = Document::new(40.0, 20.0);
+        page.layers.clear();
+        let img = craft_image_codecs::Image::from_raw(
+            2,
+            1,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            vec![255, 0, 0, 255, 0, 0, 255, 255],
+        )
+        .unwrap();
+        let png = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+        page.images.insert("px".into(), ImageBlob::png(png));
+        let orange = Color::rgb8(255, 128, 0);
+        let square = Node::path(NodeId(1), rectangle(Rect::new(0.0, 0.0, 15.0, 15.0)), Appearance::basic(Paint::solid(orange), Paint::None, 0.0));
+        let im = ImageObject {
+            key: "px".into(),
+            width: 2,
+            height: 1,
+            xf: Affine::translate((20.0, 0.0)) * Affine::scale_non_uniform(10.0, 20.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let art = Node::group(NodeId(0), vec![Arc::new(square), Arc::new(Node::new(NodeId(2), NodeKind::Image(Box::new(im))))]);
+        // Placed at twice its size, from (100, 100) to (180, 140).
+        let placed = PlacedDocument {
+            link: LinkInfo { page: Some(1), ..LinkInfo::new("/art/reference.pdf") },
+            key: "eyedropper-linked-page".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 80.0,
+            height: 40.0,
+            xf: Affine::translate((100.0, 100.0)),
+            placement: Default::default(),
+        };
+        let bytes = Arc::new(b"eyedropper-linked-page".to_vec());
+        vectorcraft_doc::placed_document::prime(&placed, bytes.clone(), (page, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let mut d = Document::new(500.0, 500.0);
+        // The document holds the very bytes the page was read from, as placing it leaves them.
+        d.images.insert(placed.key.clone(), ImageBlob { mime: "application/pdf".into(), bytes, proxy: None, file_font: Default::default() });
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let first = placed.clone();
+        d.insert(Some(l), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        let cx = cx(&d, &s, &p);
+        let shift = Mods { shift: true, ..Default::default() };
+        for mods in [Mods::default(), shift] {
+            let at = |x: f64| PointerEvent::new(PointerKind::Down, x, 120.0).with_mods(mods);
+            assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(120.0))), orange.to_hex(), "the square, {mods:?}");
+            assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(150.0))), "#ff0000", "the red pixel, {mods:?}");
+            assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(170.0))), "#0000ff", "the blue pixel, {mods:?}");
+        }
+        assert_eq!(EyedropperTool::default().hover_object(&cx, Point::new(150.0, 120.0), Mods::default()).map(|h| h.id), Some(id));
+        let blank = Point::new(120.0, 137.0);
+        let tool = EyedropperTool::default();
+        assert_eq!(sample_source(&cx, blank).map(|(id, _)| id), Some(id));
+        assert!(tool.click(&cx, blank, Mods::default(), true).is_none());
+        assert!(tool.hover_object(&cx, blank, Mods::default()).is_none());
+
+        // A page whose file can't be read shows its saved preview, and gives the preview's pixel.
+        let preview = craft_image_codecs::Image::from_raw(
+            2,
+            1,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            vec![0, 255, 0, 255, 255, 255, 0, 255],
+        )
+        .unwrap();
+        let png =
+            Arc::new(craft_image_codecs::encode(&preview, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap());
+        // Placed from (300, 100) to (380, 140), its file never read.
+        let unread = PlacedDocument { key: "eyedropper-unread-page".into(), xf: Affine::translate((300.0, 100.0)), ..first };
+        let mut d = d.clone();
+        let unread_key = unread.key.clone();
+        d.images
+            .insert(unread_key.clone(), ImageBlob { mime: "image/png".into(), bytes: png.clone(), proxy: Some(png), file_font: Default::default() });
+        let second = d.alloc_id();
+        d.insert(Some(l), usize::MAX, Node::new(second, NodeKind::PlacedDocument(Box::new(unread)))).unwrap();
+        let cx = crate::testutil::cx(&d, &s, &p);
+        let at = |x: f64| PointerEvent::new(PointerKind::Down, x, 120.0);
+        assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(320.0))), "#00ff00", "the preview's left pixel");
+        assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(360.0))), "#ffff00", "the preview's right pixel");
+
+        let blob = d.images.get_mut(&unread_key).unwrap();
+        blob.mime = "application/pdf".into();
+        blob.bytes = Arc::new(b"invalid PDF bytes".to_vec());
+        assert!(!blob.is_proxy());
+        let cx = crate::testutil::cx(&d, &s, &p);
+        assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(320.0))), "#00ff00", "the saved preview of an unreadable file");
+
+        placed::set_loader(|pd, bytes| {
+            if pd.key != "eyedropper-unread-page" || bytes != b"eyedropper-loadable-page" {
+                return None;
+            }
+            let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let art = Node::path(NodeId(1), rectangle(frame), Appearance::basic(Paint::solid(Color::rgb8(255, 0, 255)), Paint::None, 0.0));
+            Some((Document::new(frame.width(), frame.height()), art, frame))
+        });
+        d.images.get_mut(&unread_key).unwrap().bytes = Arc::new(b"eyedropper-loadable-page".to_vec());
+        let cx = crate::testutil::cx(&d, &s, &p);
+        let NodeKind::PlacedDocument(unread) = &d.node(second).unwrap().kind else { panic!("the second page is a placed document") };
+        assert!(placed::read_cached(unread).is_none());
+        let tool = EyedropperTool { brush_key_color: true, ..Default::default() };
+        assert_eq!(tool.hover_object(&cx, Point::new(320.0, 120.0), shift).map(|h| h.id), Some(second));
+        assert!(placed::read_cached(unread).is_none());
+        assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(320.0))), "#ff00ff");
+        assert!(placed::read_cached(unread).is_some());
     }
 
     /// #2276: a CMYK image gives its ink amounts as they are, not the RGB its decoder shows.
@@ -1652,7 +1872,16 @@ mod tests {
             // objects it may visit against the limit first, except the first one in the document,
             // which a click makes anyway.
             VISITED.with(|v| v.set(0));
-            let mut s = Sampler { doc: &d, opts, raster_sample: cx.raster_sample, symbol_nodes, work: MAX_WORK, exhausted: false, patterns: 0 };
+            let mut s = Sampler {
+                doc: &d,
+                placed: &placed::read_cached,
+                opts,
+                raster_sample: cx.raster_sample,
+                symbol_nodes,
+                work: MAX_WORK,
+                exhausted: false,
+                patterns: 0,
+            };
             let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
             let c = color_under(&mut s, &d, &mut levels, at, opts);
             assert!(c.is_none() || s.exhausted, "{at:?}");
@@ -1693,7 +1922,16 @@ mod tests {
         let cx = cx(&d, &sel, &p);
         let opts = sample_options(&cx);
         let symbol_nodes = d.symbols.iter().map(|s| s.art.count()).sum();
-        let mut s = Sampler { doc: &d, opts, raster_sample: cx.raster_sample, symbol_nodes, work: MAX_WORK, exhausted: false, patterns: 0 };
+        let mut s = Sampler {
+            doc: &d,
+            placed: &placed::read_cached,
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes,
+            work: MAX_WORK,
+            exhausted: false,
+            patterns: 0,
+        };
         let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
         color_under(&mut s, &d, &mut levels, Point::new(150.5, 150.5), opts);
         // The symbols' objects count for each of at least a hundred tiles, not once for the pattern.
@@ -1828,6 +2066,7 @@ mod tests {
                             for p in points {
                                 let mut s = Sampler {
                                     doc: &d,
+                                    placed: &placed::read_cached,
                                     opts: sample_options(&cx),
                                     raster_sample: 1,
                                     symbol_nodes: 0,
@@ -1985,7 +2224,16 @@ mod tests {
         let (sel, p) = (Selection::default(), paint());
         let cx = cx(&d, &sel, &p);
         let opts = sample_options(&cx);
-        let mut s = Sampler { doc: &d, opts, raster_sample: cx.raster_sample, symbol_nodes: 0, work: 1_000, exhausted: false, patterns: 0 };
+        let mut s = Sampler {
+            doc: &d,
+            placed: &placed::read_cached,
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes: 0,
+            work: 1_000,
+            exhausted: false,
+            patterns: 0,
+        };
         let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
         assert_eq!(color_under(&mut s, &d, &mut levels, Point::new(150.0, 150.0), opts).map(|(c, _)| c.to_hex()), None);
         assert!(s.exhausted);
@@ -2297,11 +2545,29 @@ mod tests {
         let at = Point::new(360.0, 310.0);
         let evaluated = || EXPANSIONS.with(std::cell::Cell::get);
         let before = evaluated();
-        let mut s = Sampler { doc: &d, opts, raster_sample: cx.raster_sample, symbol_nodes: 0, work: 900, exhausted: false, patterns: 0 };
+        let mut s = Sampler {
+            doc: &d,
+            placed: &placed::read_cached,
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes: 0,
+            work: 900,
+            exhausted: false,
+            patterns: 0,
+        };
         assert_eq!(color_under(&mut s, &d, &mut levels, at, opts).map(|(c, _)| c.to_hex()), None);
         assert!(s.exhausted, "less work left than the blend's 1,000 steps");
         assert_eq!(evaluated(), before, "the blend is not evaluated");
-        let mut s = Sampler { doc: &d, opts, raster_sample: cx.raster_sample, symbol_nodes: 0, work: MAX_WORK, exhausted: false, patterns: 0 };
+        let mut s = Sampler {
+            doc: &d,
+            placed: &placed::read_cached,
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes: 0,
+            work: MAX_WORK,
+            exhausted: false,
+            patterns: 0,
+        };
         assert!(color_under(&mut s, &d, &mut levels, at, opts).is_some(), "a step is drawn at the point");
         assert!(evaluated() > before, "with enough work the blend is evaluated");
     }
@@ -2336,11 +2602,29 @@ mod tests {
         let at = Point::new(310.0, 305.0);
         let evaluated = || EXPANSIONS.with(std::cell::Cell::get);
         let before = evaluated();
-        let mut s = Sampler { doc: &d, opts, raster_sample: cx.raster_sample, symbol_nodes: 0, work: 1_000, exhausted: false, patterns: 0 };
+        let mut s = Sampler {
+            doc: &d,
+            placed: &placed::read_cached,
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes: 0,
+            work: 1_000,
+            exhausted: false,
+            patterns: 0,
+        };
         assert_eq!(color_under(&mut s, &d, &mut levels, at, opts).map(|(c, _)| c.to_hex()), None);
         assert!(s.exhausted, "less work left than the steps the outer blend makes");
         assert_eq!(evaluated(), before, "the outer blend is not evaluated");
-        let mut s = Sampler { doc: &d, opts, raster_sample: cx.raster_sample, symbol_nodes: 0, work: MAX_WORK, exhausted: false, patterns: 0 };
+        let mut s = Sampler {
+            doc: &d,
+            placed: &placed::read_cached,
+            opts,
+            raster_sample: cx.raster_sample,
+            symbol_nodes: 0,
+            work: MAX_WORK,
+            exhausted: false,
+            patterns: 0,
+        };
         assert!(color_under(&mut s, &d, &mut levels, at, opts).is_some(), "a key is drawn at the point");
         assert!(evaluated() > before, "with enough work the outer blend is evaluated");
     }

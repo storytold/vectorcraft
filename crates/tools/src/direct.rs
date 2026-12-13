@@ -2449,7 +2449,22 @@ impl DirectSelectionTool {
         let segments = crossed
             .iter()
             .map(|(id, segs)| Action::Exec("select.segments".into(), json!({"id": id.0, "segments": anchors_json(segs), "mode": mode})));
-        let mut out: Vec<Action> = std::iter::once(art).chain(join).chain(segments).chain(crate::rulerguide::marquee_select(cx, r, false)).collect();
+        let guides = crate::rulerguide::marquee_select(cx, r, false);
+        // Direct Selection: a marquee that reaches only linked PDF pages, which it selects whole,
+        // says why it picks no anchor points.
+        let only_pages = !self.group
+            && !sel.is_empty()
+            && sel.iter().all(|(id, v)| v.is_empty() && crate::xform::is_linked_page(cx, *id))
+            && joined.is_empty()
+            && crossed.is_empty()
+            && meshed.is_empty()
+            && framed.is_empty()
+            && spined.is_none()
+            && guides.is_none();
+        let mut out: Vec<Action> = std::iter::once(art).chain(join).chain(segments).chain(guides).collect();
+        if only_pages {
+            out.push(Action::Status(crate::xform::LINKED_PAGE.into()));
+        }
         if !self.frame.is_empty() {
             out.push(Action::Notify(FRAME_PICKED.into()));
         }
