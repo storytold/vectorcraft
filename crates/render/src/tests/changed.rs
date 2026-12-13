@@ -146,6 +146,51 @@ fn moving_an_object_changes_where_it_was_and_is() {
 }
 
 #[test]
+fn hiding_a_pathfinder_effect_changes_where_its_result_covered_the_art_a_clip_hides() {
+    // A group whose Add effect unites a clip group: the clipping path covers x 10 to 40 and the art
+    // it clips x 10 to 100. Add takes every member, the hidden art included, so its result covers
+    // x 10 to 100; without it only the clipped art shows.
+    let mut old = Document::new(110.0, 80.0);
+    let l = old.layers[0].id;
+    let mut clip = Node::path(old.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 70.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let art = rect(&mut old, Rect::new(10.0, 10.0, 100.0, 70.0), Color::rgb(0.0, 0.6, 0.0));
+    let clipped = Node::new(old.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+    let mut united = Node::group(old.alloc_id(), vec![Arc::new(clipped)]);
+    united.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    let id = old.insert(Some(l), 0, united).unwrap();
+    let mut new = old.clone();
+    new.node_mut(id).unwrap().appearance.effects[0].visible = false;
+    let a = area(redraw(&old, &new));
+    assert!(a.x1 >= 100.0, "where the result covered the hidden art: {a:?}");
+}
+
+#[test]
+fn shortening_the_art_a_clip_hides_redraws_the_whole_pathfinder_result() {
+    // Add takes the art the clip hides, so shortening it changes the result past the clip.
+    let mut old = Document::new(110.0, 80.0);
+    let l = old.layers[0].id;
+    let mut clip = Node::path(old.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 70.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let art = rect(&mut old, Rect::new(10.0, 10.0, 100.0, 70.0), Color::rgb(0.0, 0.6, 0.0));
+    let member = art.id;
+    let clipped = Node::new(old.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+    let mut united = Node::group(old.alloc_id(), vec![Arc::new(clipped)]);
+    united.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true });
+    old.insert(Some(l), 0, united).unwrap();
+    let mut new = old.clone();
+    if let NodeKind::Path { path, .. } = &mut new.node_mut(member).unwrap().kind {
+        *path = shapes::rectangle(Rect::new(10.0, 10.0, 70.0, 70.0));
+    }
+    let a = area(redraw(&old, &new));
+    assert!(a.x1 >= 100.0, "where the result covered the hidden art: {a:?}");
+}
+
+#[test]
 fn recolouring_a_member_of_a_translucent_group_changes_only_the_member() {
     let (old, [_, member, ..]) = document();
     let mut new = old.clone();
