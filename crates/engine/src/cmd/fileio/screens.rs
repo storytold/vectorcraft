@@ -1740,6 +1740,34 @@ mod tests {
     use super::super::access::naming_in_message;
     use super::{Output, ScreenSize, safe_file_name};
 
+    #[test]
+    fn the_filename_pattern_uses_the_hosts_clock_for_export_and_preview() {
+        use std::sync::Arc;
+
+        use serde_json::json;
+        use vectorcraft_doc::metadata::{civil, output_time_with_clock};
+
+        let time = 1_023_235_200;
+        let store = Arc::new(crate::cmd::recovery::MemoryStore::without_locks());
+        store.set_now(time);
+        let mut s = crate::Session::new();
+        s.recovery.set_store(store);
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("shape.rectangle", &json!({"x":10,"y":10,"width":20,"height":30})).unwrap();
+
+        let [year, month, day, ..] = civil(output_time_with_clock(|| Some(time)).unwrap());
+        let expected = format!("Proof-{year:04}{month:02}{day:02}.svg");
+        let mut params = json!({"name":"Proof-<date>","formats":[{"format":"svg"}]});
+        assert_eq!(super::first_file(&s, &params).unwrap(), expected, "the example uses the host clock");
+        let files = s.execute("document.exportForScreens", &params).unwrap();
+        let files = files["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["name"], expected, "the exported file uses the same date");
+
+        params["date"] = json!("2010-02-03");
+        assert_eq!(super::first_file(&s, &params).unwrap(), "Proof-20100203.svg", "an explicit date takes precedence");
+    }
+
     /// A hidden export folder is named by its name where a message is about it, and a root that
     /// starts with the same text, or a longer path, stays whole.
     #[test]
