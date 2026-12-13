@@ -173,9 +173,8 @@ Automation accepts `components`, `baseAnchors`, and `markAnchors` in
 up to 4,096 bytes. Each component recipe can use up to eight parts and
 eight levels of nesting. Kerning suggestions use the composed outlines
 when the sample contains a composed character. When the font positions marks,
-suggestions skip mapped nonspacing marks that are not bases. When a manual
-kerning pair applies to a mark in the sample, suggestions skip that gap. Manual kerning pairs
-can use glyphs without mark attachments.
+suggestions skip mapped nonspacing marks that are not bases. Manual
+kerning pairs require glyphs outside that mark class.
 SVG and UFOZ can export the combined outlines
 when the font uses no mark positioning.
 

@@ -230,14 +230,14 @@ fn add_positioning(
     };
     use write_fonts::types::GlyphId16;
     let mut pairs = BTreeMap::new();
+    let positions_marks = anchors.positions_marks();
     let invalid = "Enter pairs as AV -60, To -30 using mapped characters.";
     for (a, b, value) in parse_pairs(input)? {
-        if anchors.attaches(a) || anchors.attaches(b) {
+        if positions_marks && (anchors.is_mark(a) || anchors.is_mark(b)) {
             return Err("Use spacing glyphs in kerning pairs when mark positioning is enabled.".into());
         }
         let key = (*ids.get(&a).ok_or(invalid)?, *ids.get(&b).ok_or(invalid)?);
-        let includes_mark = anchors.positions_marks() && (anchors.is_mark(a) || anchors.is_mark(b));
-        if pairs.insert(key, (value, includes_mark)).is_some() {
+        if pairs.insert(key, value).is_some() {
             return Err(invalid.into());
         }
     }
@@ -248,26 +248,20 @@ fn add_positioning(
         let power = n.ilog2() as u16;
         let range = 6 << power;
         let mut words = vec![0, 1, 0, 14 + 6 * n, 1, n, range, power, 6 * n - range];
-        let mut ordinary = BTreeMap::<GlyphId16, Vec<PairValueRecord>>::new();
-        let mut with_marks = BTreeMap::<GlyphId16, Vec<PairValueRecord>>::new();
-        for ((a, b), (v, includes_mark)) in pairs {
+        let mut sets = BTreeMap::<GlyphId16, Vec<PairValueRecord>>::new();
+        for ((a, b), v) in pairs {
             words.extend([a, b, v as u16]);
-            let sets = if includes_mark { &mut with_marks } else { &mut ordinary };
             sets.entry(GlyphId16::new(a)).or_default().push(PairValueRecord::new(
                 GlyphId16::new(b),
                 ValueRecord::default().with_x_advance(v),
                 ValueRecord::default(),
             ));
         }
-        let flags = if anchors.positions_marks() { LookupFlag::IGNORE_MARKS } else { LookupFlag::empty() };
-        for (sets, flags) in [(ordinary, flags), (with_marks, LookupFlag::empty())] {
-            if !sets.is_empty() {
-                let coverage = sets.keys().copied().collect();
-                let pos = PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect());
-                lookups.push(PositionLookup::Pair(Lookup::new(flags, vec![pos.into()])));
-            }
-        }
-        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, (0..lookups.len() as u16).collect())));
+        let flags = if positions_marks { LookupFlag::IGNORE_MARKS } else { LookupFlag::empty() };
+        let coverage = sets.keys().copied().collect();
+        let pos = PairPosFormat1::new(coverage, sets.into_values().map(PairSet::new).collect());
+        lookups.push(PositionLookup::Pair(Lookup::new(flags, vec![pos.into()])));
+        features.push(FeatureRecord::new(Tag::new(b"kern"), Feature::new(None, vec![0])));
         font.add_raw(Tag::new(b"kern"), words.into_iter().flat_map(u16::to_be_bytes).collect::<Vec<_>>());
     }
     if let Some((lookup, classes)) = anchors.positioning(ids) {

@@ -275,22 +275,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         features.apply_spacing(&mut letters, &sample).map_err(|e| bad(cmd, e))?;
         let anchors = &letters.plan.anchors;
         let spacing_sample: String = if anchors.positions_marks() {
-            let manual_pairs: std::collections::BTreeSet<_> =
-                crate::font_design::parse_pairs(pairs).map_err(|error| bad(cmd, error))?.into_iter().map(|(left, right, _)| (left, right)).collect();
-            let mut text = String::new();
-            let mut chars = sample.chars().peekable();
-            let mut previous = None;
-            while let Some(ch) = chars.next() {
-                if !letters.contains_key(&ch) || !anchors.is_mark(ch) {
-                    text.push(ch);
-                } else if previous.is_some_and(|left| manual_pairs.contains(&(left, ch)))
-                    || chars.peek().is_some_and(|&right| manual_pairs.contains(&(ch, right)))
-                {
-                    text.push('\n');
-                }
-                previous = Some(ch);
-            }
-            text
+            sample.chars().filter(|&ch| !letters.contains_key(&ch) || !anchors.is_mark(ch)).collect()
         } else {
             sample.clone()
         };
@@ -524,8 +509,8 @@ mod tests {
         let result = session.execute(
             "document.suggestKerning",
             &json!({"sample": "A\u{300}V", "pairs": "A\u{300} -20", "features": {"baseAnchors": "A=top:200:700", "markAnchors": "\u{301}=top:0:0"}}),
-        )?;
-        assert_eq!(result["pairs"], "A\u{300} -20");
+        );
+        assert!(result.is_err());
         Ok(())
     }
 
