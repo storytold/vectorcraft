@@ -3,6 +3,7 @@ use super::{
     doc_sane, objects_in_range,
 };
 use crate::doc_state::{kept_from, objects_only};
+use vectorcraft_doc::NodeId;
 
 #[cfg(test)]
 thread_local! {
@@ -26,10 +27,29 @@ impl Session {
     /// Run `f` on a mutable copy of the active document. Outside an interaction this records one
     /// undo step labelled `label`; inside one it just mutates (the interaction commits later).
     pub fn edit<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
-        self.revealing(|s| s.edit_unwatched(label, f))
+        self.revealing(|s| s.edit_unwatched(label, true, &[], f))
     }
 
-    fn edit_unwatched<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
+    /// [`Session::edit`], with Global Edit passing the change on from the selection `f` leaves only,
+    /// not from objects `f` took out of it, and with the objects `check_ids` checked for in-range
+    /// geometry after the edit whether or not they stay selected. The undo step keeps the selection
+    /// from before the edit.
+    pub(crate) fn edit_with_trimmed_selection<T>(
+        &mut self,
+        label: &str,
+        check_ids: &[NodeId],
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<T> {
+        self.revealing(|s| s.edit_unwatched(label, false, check_ids, f))
+    }
+
+    fn edit_unwatched<T>(
+        &mut self,
+        label: &str,
+        propagate_from_before: bool,
+        check_ids: &[NodeId],
+        f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+    ) -> Result<T> {
         if self.script_running() {
             return Err(EngineError::Busy);
         }
@@ -55,7 +75,8 @@ impl Session {
         let result = match f(doc, &mut st.selection).and_then(|v| {
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
-                spread = cmd::globaledit::propagate(&before, doc, ge, [&before_sel.objects, &st.selection.objects]);
+                let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
+                spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects]);
             }
             // Pixel-aligned objects the edit changed go back on the pixel grid.
             cmd::refresh_pixel_aligned(&before, doc);
@@ -138,7 +159,7 @@ impl Session {
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.
                         Err(EngineError::Other(TOO_DEEP.into()))
-                    } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread) {
+                    } else if doc_sane(&st.doc, &st.selection) && objects_in_range(&st.doc, &spread) && objects_in_range(&st.doc, check_ids) {
                         Ok(v)
                     } else {
                         Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()))
@@ -711,7 +732,9 @@ impl Session {
         if st.interaction.is_some() {
             return Ok(());
         }
+        static NEXT_INTERACTION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         st.interaction = Some(Interaction {
+            id: NEXT_INTERACTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             label: label.to_string(),
             effect: None,
             doc: st.doc.clone(),
