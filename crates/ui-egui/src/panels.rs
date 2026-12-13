@@ -1187,6 +1187,9 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
         // A click that asks for the panel this chip's open popover already shows closes it (#11338); a click asking
         // for another panel, or on the other chip, switches to that one.
         let wanted = PaintPopover { chip, view };
+        if app.ui.paint_popover.is_none_or(|p| p.chip != chip) {
+            app.ui.paint_popover_size = (app.ui.color_popup, HeldSize::default());
+        }
         if app.ui.paint_popover == Some(wanted) {
             app.ui.paint_popover = None;
         } else {
@@ -1242,13 +1245,83 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
         open.view = v;
     }
     Divider::horizontal().show(ui);
-    match view {
+    // The views keep the largest size they have taken while the popover is open. Hide Options and Show Recent
+    // Colors let the mixer's height follow its content again.
+    let (sized_for, mut size) = app.ui.paint_popover_size;
+    let popup_view = app.ui.color_popup;
+    if mixer && sized_for != popup_view {
+        size.restart_height();
+    }
+    if !mixer {
+        size.keep_height();
+    }
+    held_size(ui, &mut size, |ui| match view {
         ChipView::Mixer => {
             Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| color::show_popup(app, ui));
         }
         ChipView::Gradient => gradient::show(app, ui),
         ChipView::Swatches => swatches::popover(app, ui),
+    });
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        app.ui.paint_popover_size = (if mixer { popup_view } else { sized_for }, size);
     }
+}
+
+/// The largest size a popover body has taken, with an option to let its height settle again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct HeldSize {
+    size: egui::Vec2,
+    settling: bool,
+}
+
+impl HeldSize {
+    /// Starts with a measured minimum size.
+    pub(crate) fn with_minimum(size: egui::Vec2) -> Self {
+        Self { size, settling: false }
+    }
+
+    /// Stops following a folding Color view when a different view is shown.
+    pub(crate) fn keep_height(&mut self) {
+        self.settling = false;
+    }
+
+    /// Follows the body's height until two runs agree, then keeps the largest height again.
+    pub(crate) fn restart_height(&mut self) {
+        self.size.y = 0.0;
+        self.settling = true;
+    }
+}
+
+/// Runs `body` at least as large as the largest size it has taken before (`held`), then grows `held` to the size it
+/// takes now. A popover body whose content changes with a view, a mode or a search keeps its size this way, so the
+/// popover's edges and the controls after the body stay where they are.
+pub(crate) fn held_size<R>(ui: &mut Ui, held: &mut HeldSize, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let least = egui::vec2(held.size.x, if held.settling { 0.0 } else { held.size.y });
+    // Only the real run's own content counts: a measuring run is offered room the body does not keep.
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let (out, took) = ui
+        .scope(|ui| {
+            let out = body(ui);
+            let took = ui.min_rect().size();
+            // The held size is allocated from the body's top corner, so the layout around counts the room the body does
+            // not take now, with no gap added after the body's last item.
+            if least.x > took.x || least.y > took.y {
+                ui.allocate_rect(egui::Rect::from_min_size(ui.min_rect().min, least.max(took)), egui::Sense::hover());
+            }
+            (out, took)
+        })
+        .inner;
+    if real {
+        held.size.x = held.size.x.max(took.x);
+        if held.settling {
+            // An animated change (options folding away) takes a few runs; the size is held once two runs agree.
+            held.settling = (took.y - held.size.y).abs() >= 0.5;
+            held.size.y = took.y;
+        } else {
+            held.size.y = held.size.y.max(took.y);
+        }
+    }
+    out
 }
 
 /// Where a live control's gesture stands this pass.
