@@ -2692,6 +2692,32 @@ fn new_type_is_composed_with_line_end_half_width_punctuation() {
     assert!(serde_json::to_value(&old).unwrap().get("mojikumi").is_none());
 }
 
+#[test]
+fn mojikumi_roman_spacing_is_paragraph_scoped_and_saved() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let id = s.execute("text.create", &json!({"x": 10, "y": 50, "text": "雅A楽\n雅B楽"})).unwrap()["id"].as_u64().unwrap();
+    let spacings = |doc: &vectorcraft_doc::Document| match &doc.node(NodeId(id)).unwrap().kind {
+        NodeKind::Text(t) => [t.para_at(0).mojikumi_roman_spacing(), t.para_at("雅A楽\n".len()).mojikumi_roman_spacing()],
+        _ => panic!("text"),
+    };
+    assert_eq!(spacings(&s.doc().unwrap().doc), [(250, 250); 2]);
+    s.execute("text.setFormat", &json!({"id": id, "start": 0, "end": 3, "mojikumiBeforeRoman": 0, "mojikumiAfterRoman": 75.5})).unwrap();
+    let edited = [(0, 755), (250, 250)];
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+    assert!(s.execute("text.setFormat", &json!({"id": id, "mojikumiBeforeRoman": 10, "mojikumiAfterRoman": 101})).is_err());
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+    let error = s.execute("text.setFormat", &json!({"id": id, "mojikumiBeforeRoman": 10, "mojikumiAfterRoman": null})).unwrap_err();
+    assert!(error.to_string().contains("mojikumiAfterRoman"), "{error}");
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+    let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    assert_eq!(spacings(&vectorcraft_format::load(&saved).unwrap()), edited);
+    s.execute("text.setFormat", &json!({"id": id, "start": 0, "end": 3, "mojikumiBeforeRoman": "preset"})).unwrap();
+    assert_eq!(spacings(&s.doc().unwrap().doc), [(250, 755), (250, 250)]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(spacings(&s.doc().unwrap().doc), edited);
+}
+
 /// `text.setFormat {mojikumi}` takes each predefined Mojikumi set as one undo step, refuses any
 /// other value without changing the type, and each set survives a native save and reopen and a
 /// paragraph style that captures it.

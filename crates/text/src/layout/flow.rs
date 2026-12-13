@@ -294,7 +294,8 @@ fn prepare_paragraph<'a, 'text>(
     }
     // Japanese composition (the paragraph's Mojikumi set): every punctuation mark set half width,
     // or consecutive punctuation sharing one half-em space…
-    let rules = MojikumiRules::of(para.mojikumi);
+    let (before_roman, after_roman) = para.mojikumi_roman_spacing();
+    let rules = MojikumiRules { wakan: before_roman != 0 || after_roman != 0, ..MojikumiRules::of(para.mojikumi) };
     let mut compressed = if rules.half {
         halve_punctuation(&mut sg)
     } else if rules.share {
@@ -302,8 +303,8 @@ fn prepare_paragraph<'a, 'text>(
     } else {
         vec![]
     };
-    // …and a quarter em between Japanese and Latin text.
-    let mut wakan = if rules.wakan { space_japanese_and_latin(&mut sg) } else { vec![] };
+    // The preset can also add space between Japanese and Latin text, with independent overrides on each side.
+    let mut wakan = if rules.wakan { space_japanese_and_latin(&mut sg, before_roman, after_roman) } else { vec![] };
     // Justification…: the glyphs at Desired word and letter spacing and glyph scaling, and how
     // far a justified line may move each one from it (Dynamic Text's Block on area type sets the
     // Desired word spacing to its word gap).
@@ -748,7 +749,7 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &ParagraphData
         trimmed -= 1;
     }
     let hyphen = (position.hyph && position.end > index).then(|| hyphen_glyph(&sg[position.end - 1]));
-    let rules = MojikumiRules::of(para.mojikumi).at_line_end(paragraph.rtl);
+    let rules = MojikumiRules { wakan: !paragraph.wakan.is_empty(), ..MojikumiRules::of(para.mojikumi) }.at_line_end(paragraph.rtl);
     let end_trim = trimmed
         .checked_sub(1)
         .filter(|&k| k >= index && rules.trims_line_end())

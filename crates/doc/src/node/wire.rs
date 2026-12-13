@@ -496,6 +496,7 @@ impl From<NodeWire> for Node {
             _ => None,
         };
         let extras = NodeExtras {
+            mesh_ink_sources: None,
             mask: w.mask,
             trace: w.trace,
             wrap: w.wrap,
