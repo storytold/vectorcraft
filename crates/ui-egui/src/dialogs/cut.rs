@@ -29,7 +29,8 @@
 //!
 //! Read Panel Settings and Write Panel Settings are buttons only too, like Send: only the person at
 //! the keyboard reads or writes a cutter's panel, in the background, and never while a job is being
-//! sent. The panel settings are not remembered.
+//! sent. The panel settings are not remembered. Changing the machine or connection clears them
+//! and cancels any pending panel request.
 
 use std::sync::{Arc, Weak, mpsc};
 
@@ -335,6 +336,8 @@ pub(crate) struct Open {
     sending: Option<Sending>,
     /// The panel request that runs, if one does.
     panel: Option<PanelJob>,
+    /// Machine and connection fields last checked for stale panel values.
+    panel_target: [Option<FieldValue>; 7],
 }
 
 /// What a panel request that ended well brought back.
@@ -728,6 +731,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     // frame still loads that machine's settings.
     let machine = catalog.machine(&fields).map(|m| m.id.clone());
     let tools = tools_of(&fields);
+    let panel_target = panel_target(&fields);
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let rows_catalog = Arc::clone(&catalog);
     let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
@@ -741,7 +745,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     if open_held(app, dialog, move |app, result: &ParamResult| confirm(app, &ok_catalog, &result.fields)).is_none() {
         return Err("no window".into());
     }
-    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, sending: None, panel: None });
+    app.cut_dialog = Some(Open { catalog, shown: None, transcript: None, machine, tools, sending: None, panel: None, panel_target });
     Ok(Value::Null)
 }
 
@@ -1063,6 +1067,7 @@ fn start_panel(app: &mut VectorcraftApp, action: &'static str) -> Result<(), Str
     use vectorcraft_cut::gcc::Series;
     use vectorcraft_cut::panel;
 
+    sync_panel_target(app);
     let catalog = app.cut_dialog.as_ref().map(|o| Arc::clone(&o.catalog)).ok_or("Cut is not open")?;
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err(PANEL_WHILE_SENDING.into());
@@ -1130,6 +1135,7 @@ fn panel_pressed(app: &mut VectorcraftApp, action: &'static str) {
 /// Shows how the running panel request ended, once it has: after a read, the rows take the
 /// settings the cutter reported.
 fn show_panel(app: &mut VectorcraftApp) {
+    sync_panel_target(app);
     let Some(job) = app.cut_dialog.as_mut().and_then(|o| o.panel.as_mut()) else { return };
     let result = match job.done.try_recv() {
         Ok(result) => result,
@@ -1247,17 +1253,37 @@ fn synced(app: &mut VectorcraftApp, fields: DialogFields) -> (DialogFields, bool
     (out, chosen)
 }
 
-/// Loads the tool settings of a machine chosen in `fields` since the last call into the open dialog
-/// ([`synced`]) → the dialog's fields after that.
+/// Loads tool settings for a newly chosen machine and clears panel state for a changed target.
+/// Returns the dialog's updated fields.
 fn sync_machine(app: &mut VectorcraftApp, fields: DialogFields) -> DialogFields {
-    match synced(app, fields) {
-        (fields, true) => fields_of(app).unwrap_or(fields),
-        (fields, false) => fields,
+    let (fields, _) = synced(app, fields);
+    sync_panel_target(app);
+    fields_of(app).unwrap_or(fields)
+}
+
+/// Raw target fields, so an incomplete or invalid connection also invalidates panel state.
+fn panel_target(fields: &DialogFields) -> [Option<FieldValue>; 7] {
+    ["machine", "connection", "usbDevice", "serialPort", "baud", "address", "devicePath"].map(|key| fields.get(key).cloned())
+}
+
+/// Clears settings and results from the previous target before another action can use them.
+fn sync_panel_target(app: &mut VectorcraftApp) {
+    let Some(fields) = fields_of(app) else { return };
+    let target = panel_target(&fields);
+    let Some(open) = app.cut_dialog.as_mut() else { return };
+    if open.panel_target == target {
+        return;
+    }
+    open.panel_target = target;
+    // Dropping the request cancels it and prevents a late reply after switching back.
+    open.panel = None;
+    for key in PANEL_KEYS.into_iter().chain([PANEL]) {
+        set_field(app, key, None);
     }
 }
 
-/// Before each `ui.dialog.set`: loads the tool settings of a machine that earlier requests chose, so the fields the
-/// next request names are judged against that request alone.
+/// Before each `ui.dialog.set`: synchronizes machine settings and panel state from earlier requests,
+/// so the fields the next request names are judged against that request alone.
 pub(crate) fn sync(app: &mut VectorcraftApp) {
     if app.cut_dialog.is_some()
         && let Some(fields) = fields_of(app)

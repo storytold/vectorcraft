@@ -24,6 +24,8 @@ struct Mock {
     stale: Option<&'static [u8]>,
     files: bool,
     reads: usize,
+    fail_close: bool,
+    cancel_on_discard: Option<std::sync::Arc<Control>>,
     /// Cancels this control after the first read.
     cancel_after_read: Option<std::sync::Arc<Control>>,
 }
@@ -62,6 +64,9 @@ impl Port for &mut Mock {
         Ok(n)
     }
     fn discard_input(&mut self) -> io::Result<()> {
+        if let Some(control) = &self.cancel_on_discard {
+            control.cancel();
+        }
         self.stale = None;
         self.events.push(Event::Discarded);
         Ok(())
@@ -72,7 +77,7 @@ impl Port for &mut Mock {
     fn pause(&mut self) {}
     fn close(&mut self) -> io::Result<()> {
         self.events.push(Event::Closed);
-        Ok(())
+        if self.fail_close { Err(io::Error::other("close failed")) } else { Ok(()) }
     }
 }
 
@@ -195,4 +200,35 @@ fn writing_sends_the_panel_command_and_refuses_settings_before_opening() {
         assert!(matches!(result, Err(PanelError::Invalid(_))), "{result:?}");
         assert!(!opened);
     }
+}
+
+#[test]
+fn cancellation_during_open_closes_without_writing() {
+    let settings = PanelSettings { force_g: Some(100), ..PanelSettings::default() };
+    for fail_close in [false, true] {
+        let control = Control::default();
+        let mut mock = Mock { fail_close, ..Mock::default() };
+        let result = write(
+            || {
+                control.cancel();
+                Ok(&mut mock)
+            },
+            Series::JaguarV,
+            &settings,
+            &control,
+        );
+        assert!(matches!(result, Err(PanelError::Canceled)), "{result:?}");
+        assert_eq!(mock.events, [Event::Closed]);
+    }
+    let mut mock = Mock { fail_close: true, ..Mock::default() };
+    assert!(matches!(write(|| Ok(&mut mock), Series::JaguarV, &settings, &Control::default()), Err(PanelError::Close(_))));
+    assert!(!mock.wrote().is_empty(), "an active request still writes");
+}
+
+#[test]
+fn cancellation_during_discard_closes_without_querying() {
+    let control = std::sync::Arc::new(Control::default());
+    let mut mock = Mock { cancel_on_discard: Some(control.clone()), ..Mock::default() };
+    assert!(matches!(read(|| Ok(&mut mock), &control), Err(PanelError::Canceled)));
+    assert_eq!(mock.events, [Event::Discarded, Event::Closed]);
 }

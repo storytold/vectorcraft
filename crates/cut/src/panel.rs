@@ -56,8 +56,9 @@ fn named(query: Query) -> &'static str {
 }
 
 /// Opens a port with `open`, asks the cutter for its model name, its panel settings and the loaded
-/// media's size, and closes the port. A model name or media size whose reply cannot be read is
-/// left out and listed in [`Report::unread`]; panel settings that cannot be read are an error.
+/// media's size, and closes the port. A model name or media size whose reply cannot be parsed is
+/// left out and listed in [`Report::unread`]; a missing reply, a connection error or panel settings
+/// that cannot be parsed are an error.
 pub fn read<P: Port>(open: impl FnOnce() -> io::Result<P>, control: &Control) -> Result<Report, PanelError> {
     if control.canceled() {
         return Err(PanelError::Canceled);
@@ -91,7 +92,7 @@ pub fn write<P: Port>(open: impl FnOnce() -> io::Result<P>, series: Series, sett
         return Err(PanelError::Canceled);
     }
     let mut port = open().map_err(PanelError::Open)?;
-    let written = port.write_all(&bytes).map_err(PanelError::Write);
+    let written = if control.canceled() { Err(PanelError::Canceled) } else { port.write_all(&bytes).map_err(PanelError::Write) };
     let closed = port.close();
     written?;
     closed.map_err(PanelError::Close)
@@ -104,6 +105,9 @@ fn ask<P: Port>(port: &mut P, query: Query, control: &Control) -> Result<Vec<u8>
     }
     // Bytes that are not a reply to this query.
     port.discard_input().map_err(PanelError::Read)?;
+    if control.canceled() {
+        return Err(PanelError::Canceled);
+    }
     port.write_all(query.bytes()).map_err(PanelError::Write)?;
     let mut reply = vec![0u8; gcc::MAX_REPLY_LEN];
     let mut len = 0;

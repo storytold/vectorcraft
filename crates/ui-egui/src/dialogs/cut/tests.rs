@@ -1265,3 +1265,74 @@ fn send_waits_while_the_panel_is_being_read() {
     assert_eq!(state["ok"], false, "{state}");
     assert_eq!(state["message"], "the cutter did not answer the model name query");
 }
+
+/// Supplies a completed read without a physical connection.
+fn completed_panel_read(app: &mut VectorcraftApp) {
+    let f = fields(app);
+    let target = (f.text("machine").unwrap().to_string(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &f).unwrap());
+    let (send, done) = mpsc::channel();
+    let conditions = vectorcraft_cut::gcc::parse_conditions(b"1,30,120,500,3,1,0,0\r\n").unwrap();
+    send.send(Ok(PanelDone::Read(vectorcraft_cut::panel::Report { conditions, model: None, media: None, unread: vec![] }))).unwrap();
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_READ, target, control: Arc::default(), done, thread: None });
+    show_panel(app);
+    assert_eq!(fields(app).number("panelForce"), Some(120.0));
+}
+
+#[test]
+fn changing_the_panel_target_clears_completed_values_before_write() {
+    for (key, value) in [
+        ("machine", json!("gcc-rx-ii-61")),
+        ("machine", json!("generic-hpgl")),
+        ("address", json!("127.0.0.1:4321")),
+        ("address", json!("")),
+        ("connection", json!("serial")),
+        ("serialPort", json!("/dev/other")),
+        ("baud", json!(19200)),
+        ("usbDevice", json!("other")),
+        ("devicePath", json!("other.plt")),
+    ] {
+        let mut app = opened();
+        set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+        set(&mut app, "connection", json!("network"));
+        set(&mut app, "address", json!("127.0.0.1:1234"));
+        completed_panel_read(&mut app);
+        // Unrelated edits and another frame preserve values for the same target.
+        set(&mut app, "copies", json!(2));
+        assert_eq!(fields(&app).number("panelForce"), Some(120.0));
+        if matches!(key, "serialPort" | "baud" | "usbDevice" | "devicePath") {
+            // Seed inactive connection fields directly; their rows reject input while hidden.
+            let value = match value.as_str() {
+                Some(text) => FieldValue::Text(text.to_string()),
+                None => FieldValue::Number(value.as_f64().unwrap()),
+            };
+            set_field(&app, key, Some(value));
+        } else {
+            put(&mut app, key, value);
+        }
+        // A button action may arrive before the next frame.
+        assert!(start_panel(&mut app, PANEL_WRITE).is_err(), "{key}: stale settings must not start a write");
+        for panel_key in PANEL_KEYS {
+            assert!(fields(&app).get(panel_key).is_none(), "{key}: {panel_key}");
+        }
+        assert!(fields(&app).get(PANEL).is_none(), "{key}: old result");
+    }
+}
+
+#[test]
+fn changing_the_panel_target_cancels_pending_replies_even_when_changed_back() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let target = ("gcc-jaguar-v-61".into(), connection(&app.cut_dialog.as_ref().unwrap().catalog, &fields(&app)).unwrap());
+    let (send, done) = mpsc::channel();
+    let control = Arc::new(vectorcraft_cut::send::Control::default());
+    app.cut_dialog.as_mut().unwrap().panel = Some(PanelJob { action: PANEL_READ, target, control: control.clone(), done, thread: None });
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_READ}))));
+    set(&mut app, "address", json!(""));
+    assert!(control.canceled());
+    assert!(send.send(Err("old request failed".into())).is_err(), "old reply receiver was dropped");
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    assert!(fields(&app).get(PANEL).is_none());
+    assert!(fields(&app).number("panelForce").is_none());
+}
