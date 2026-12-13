@@ -443,7 +443,12 @@ fn read(st: &mut State, limits: Limits) {
 
 /// Read the folders with `read_file` giving the profile a file holds. With `open_listed`, every file is
 /// reparsed even when its metadata is unchanged, including files previously found invalid.
-fn read_using(st: &mut State, limits: Limits, open_listed: bool, read_file: impl Fn(&Path, u64, u64) -> Result<Option<(Installed, bool)>, String>) {
+fn read_using(
+    st: &mut State,
+    limits: Limits,
+    open_listed: bool,
+    read_file: impl Fn(&Path, u64, Option<SystemTime>, &FileIdentity, u64) -> Result<Option<(Installed, bool)>, String>,
+) {
     let mut warnings = Vec::new();
     let mut entries = DirectoryBudget {
         remaining: limits.entries,
@@ -511,7 +516,7 @@ fn read_using(st: &mut State, limits: Limits, open_listed: bool, read_file: impl
             }
             _ => {
                 st.parsed += 1;
-                match read_file(&path, len, limits.bytes) {
+                match read_file(&path, len, modified, &identity, limits.bytes) {
                     Ok(profile) => Seen { identity, len, modified, profile },
                     // Another path can still reach this file, now or on the next scan.
                     Err(e) => {
@@ -730,7 +735,7 @@ fn walk(
                 visit((path, m.len(), m.modified().ok(), identity), warnings)?;
             }
             Ok(_) => {}
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) if err.kind() == ErrorKind::NotFound && !ft.is_symlink() => {}
             Err(err) => warnings.push(ScanWarning::Io(format!("{}: {err}", path.display()))),
         }
     }
@@ -751,25 +756,48 @@ fn open_profile_file(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// The file's bytes, when it holds at most `max`.
 fn read_bytes(path: &Path, max: u64) -> Result<Vec<u8>, CmsError> {
+    open_profile_file(path).and_then(|file| read_profile_bytes(&file, max)).map_err(|e| CmsError::Io(format!("{}: {e}", path.display())))
+}
+
+fn read_profile_bytes(file: &std::fs::File, max: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open_profile_file(path).and_then(|f| f.take(max + 1).read_to_end(&mut bytes)).map_err(|e| CmsError::Io(format!("{}: {e}", path.display())))?;
+    file.take(max + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max {
-        return Err(CmsError::Io(format!("{}: larger than {} MB", path.display(), max >> 20)));
+        return Err(std::io::Error::new(ErrorKind::InvalidData, format!("larger than {} MB", max >> 20)));
     }
     Ok(bytes)
 }
 
 /// The profile the file at `path` (`len` bytes) holds, when it is one that is listed: `Ok(None)` when
 /// it holds none, an error when the file can't be read.
-fn read_one(path: &Path, len: u64, max: u64) -> Result<Option<(Installed, bool)>, String> {
+fn read_one(path: &Path, len: u64, modified: Option<SystemTime>, identity: &FileIdentity, max: u64) -> Result<Option<(Installed, bool)>, String> {
     if len > max {
         return Ok(None);
     }
-    let bytes = match read_bytes(path, max) {
-        Ok(bytes) => bytes,
-        Err(CmsError::Io(e)) => return Err(e),
-        Err(e) => return Err(e.to_string()),
-    };
+    let file = open_profile_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let metadata = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    let matches_metadata = |metadata: &std::fs::Metadata| metadata.len() == len && metadata.modified().ok() == modified;
+    let changed = || format!("{}: the file changed during the profile scan", path.display());
+    if !matches_metadata(&metadata) {
+        return Err(changed());
+    }
+    if identity.reusable() {
+        #[cfg(windows)]
+        let actual = {
+            let info = winapi_util::file::information(winapi_util::HandleRef::from_file(&file)).map_err(|e| format!("{}: {e}", path.display()))?;
+            FileIdentity::Windows { volume: info.volume_serial_number(), index: info.file_index(), created: info.creation_time() }
+        };
+        #[cfg(not(windows))]
+        let actual = file_identity(path, &metadata);
+        if actual != *identity {
+            return Err(changed());
+        }
+    }
+    let bytes = read_profile_bytes(&file, max).map_err(|e| format!("{}: {e}", path.display()))?;
+    let metadata = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?;
+    if !matches_metadata(&metadata) {
+        return Err(changed());
+    }
     Ok(parse_file(path, &bytes, true).map(|(entry, profile)| (entry, profile.described())))
 }
 
@@ -1330,7 +1358,9 @@ mod tests {
         let mut st = State { folders: vec![f.dir.clone()], ..State::default() };
         let fail = std::cell::Cell::new(true);
         let denied = format!("{}: denied", path.display());
-        let reader = |p: &Path, len: u64, max: u64| if fail.get() && p == path.as_path() { Err(denied.clone()) } else { read_one(p, len, max) };
+        let reader = |p: &Path, len, modified, identity: &FileIdentity, max| {
+            if fail.get() && p == path.as_path() { Err(denied.clone()) } else { read_one(p, len, modified, identity, max) }
+        };
         read_using(&mut st, LIMITS, false, reader);
         assert!(st.listed.is_empty());
         assert_eq!(warning_messages(&st.warnings), [format!("Could not read an installed color profile or folder ({denied})")]);
@@ -2266,8 +2296,9 @@ mod tests {
         let later = f.dir.join("z-file");
         std::fs::write(&later, []).unwrap();
         let mut st = State { folders: vec![root, later], ..State::default() };
-        let reader =
-            |path: &Path, _, _| Ok(Some((Installed { name: "Within Entry Budget".into(), kind: ProfileKind::Rgb, path: path.into() }, true)));
+        let reader = |path: &Path, _, _, _: &FileIdentity, _| {
+            Ok(Some((Installed { name: "Within Entry Budget".into(), kind: ProfileKind::Rgb, path: path.into() }, true)))
+        };
 
         read_using(&mut st, Limits { entries: 3, ..LIMITS }, false, reader);
         assert_eq!(names(&st.listed), [("Within Entry Budget", ProfileKind::Rgb)]);
@@ -2287,7 +2318,7 @@ mod tests {
             std::fs::write(&first, []).unwrap();
             std::fs::hard_link(&first, &alias).unwrap();
             let mut st = State { folders: vec![f.dir.clone(), f.dir.clone()], ..State::default() };
-            let reader = |path: &Path, _, _| {
+            let reader = |path: &Path, _, _, _: &FileIdentity, _| {
                 if path == first {
                     if first_disappears {
                         std::fs::remove_file(&first).unwrap();
@@ -2355,6 +2386,41 @@ mod tests {
         st.seen.clear();
         read(&mut st, LIMITS);
         assert!(st.listed.iter().any(|p| p.name == "Other RGB"), "a dangling alias cannot hide a later profile");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn replaced_icc_file_during_a_scan_is_not_cached_under_its_old_identity() {
+        let f = Folders::new("replace-during-scan");
+        let path = f.dir.join("a.icc");
+        let replaced = f.dir.join("previous");
+        std::fs::write(&path, described(cms::DISPLAY_P3, "First Scan Target")).unwrap();
+        let mut st = State { folders: vec![f.dir.clone()], ..State::default() };
+        let reader = |file: &Path, len, modified: Option<SystemTime>, identity: &FileIdentity, max| {
+            std::fs::rename(file, &replaced).unwrap();
+            std::fs::write(file, described(cms::DISPLAY_P3, "Other Scan Target")).unwrap();
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(modified.unwrap()).unwrap();
+            let profile = read_one(file, len, modified, identity, max);
+            std::fs::remove_file(file).unwrap();
+            std::fs::rename(&replaced, file).unwrap();
+            profile
+        };
+        read_using(&mut st, LIMITS, false, reader);
+        assert!(st.listed.is_empty());
+        assert!(!st.seen.contains_key(&path));
+        read(&mut st, LIMITS);
+        assert_eq!(names(&st.listed), [("First Scan Target", ProfileKind::Rgb)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_icc_symlink_reports_its_path() {
+        let f = Folders::new("dangling-profile");
+        let dangling = f.dir.join("press.icc");
+        std::os::unix::fs::symlink(f.dir.join("missing.icc"), &dangling).unwrap();
+        let mut st = State { folders: vec![f.dir.clone(), f.dir.join("missing")], ..State::default() };
+        read(&mut st, LIMITS);
+        assert!(matches!(&st.warnings[..], [ScanWarning::Io(message)] if message.starts_with(dangling.to_str().unwrap())));
     }
 
     #[cfg(any(unix, windows))]
