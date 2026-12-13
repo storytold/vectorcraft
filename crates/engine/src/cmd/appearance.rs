@@ -600,7 +600,8 @@ pub(crate) fn appearance_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> 
 /// The objects [`appearance_targets`] starts from: `ids`/`id`, else the [`subject_roots`].
 fn appearance_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     if p.get("ids").is_none() && p.get("id").is_none() {
-        appearance_owners(s, &subject_roots(s)?)
+        let roots = subject_roots(s)?;
+        if targets_contents(p)? { Ok(roots) } else { appearance_owners(s, &roots) }
     } else {
         let d = &s.doc()?.doc;
         Ok(outermost(d, targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some()).collect()))

@@ -289,7 +289,7 @@ fn set_active(app: &mut VectorcraftApp, sel: Sel) {
     if app.session.appearance_item() != sel.item() {
         app.run("appearance.setActiveItem", json!({ "index": sel.item() })).ok();
     }
-    app.ui.appearance_panel.owner = app.session.first_appearance_subject().map(|node| node.id);
+    app.ui.appearance_panel.owner = first_subject(app).map(|node| node.id);
 }
 
 /// Select a row; its fill/stroke becomes the active item that paint and effect edits target.

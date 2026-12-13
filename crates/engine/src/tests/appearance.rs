@@ -37,6 +37,22 @@ fn fill_paint(n: &Node, i: usize) -> &Paint {
     &n.appearance.fill_at(Some(i)).unwrap_or_else(|| panic!("item {i} is not a fill")).paint
 }
 
+/// A Contents edit reaches a selected group's leaves even when a compound owns its visible appearance.
+#[test]
+fn compound_appearance_keeps_a_selected_groups_contents_edit_scoped() {
+    let mut s = session();
+    let (a, b, other) = (rect(&mut s, 10.0), rect(&mut s, 30.0), rect(&mut s, 55.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [group.0, other.0]}));
+    let owner = NodeId(run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [group.0]}));
+    let row_counts = |s: &Session| [a, b, other, owner].map(|id| node(s, id).appearance.items.len());
+    let before = row_counts(&s);
+    run(&mut s, "appearance.addFill", json!({"target": "contents"}));
+    assert_eq!(row_counts(&s), [before[0] + 1, before[1] + 1, before[2], before[3]]);
+}
+
 #[test]
 fn stroke_set_with_item_changes_only_that_stroke() {
     let mut s = session();
