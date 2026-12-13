@@ -1,7 +1,7 @@
 //! Panel bodies: what the dock area ([`crate::panel_docking`]) draws inside a docked, floating or
 //! flyout panel.
 
-use craft::ui::contract::{MemoKey, MemoProps, MemoView, Props as _, Scroll, ShowContainer as _};
+use craft::ui::contract::{Lazy, MemoKey, MemoProps, MemoView, Props as _, Scroll, ShowContainer as _};
 use craft::ui::layout_components::Stack;
 use egui::Ui;
 
@@ -150,16 +150,28 @@ fn icon_panel_body(p: &mut BodyProps<'_>, ui: &mut Ui) {
 }
 
 /// Shows panel `id`'s `body`: in a `MemoView` keyed on [`BodyInputs`] for a panel in [`MEMOIZED`] or
-/// [`DRAG_MEMOIZED`], directly for any other. What the body picks it carries out on the app in the run that picks it: a
-/// view runs in every pass the pointer or the focus engages it.
+/// [`DRAG_MEMOIZED`], without recording for moving Properties geometry, and directly for other panels. The body
+/// applies its picks in the pass it receives them, and a memoized view runs in every pass the pointer or the focus engages it.
 fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyProps<'_>, &mut Ui)) {
     let listed = MEMOIZED.contains(&id) || DRAG_MEMOIZED.contains(&id);
     #[cfg(test)]
     let memoized = listed && !tests::shown_directly();
     #[cfg(not(test))]
     let memoized = listed;
-    let inputs = memoized.then(|| BodyInputs::of(app, ui.ctx(), id));
+    // A moving Properties panel must draw live geometry. Avoid recording a body it cannot replay in this pass.
+    // Once the geometry stops, its changed generation keys the next recorded body.
+    let properties_moving = memoized
+        && id == "properties"
+        && app.session.interaction_joined_by_tool()
+        && !app.session.tool_waiting()
+        && GestureGeometry::generation(app, ui.ctx()).1;
+    let inputs = (memoized && !properties_moving).then(|| BodyInputs::of(app, ui.ctx(), id));
     let mut props = BodyProps { app, id, inputs };
+    if properties_moving {
+        // Properties owns its scroll view. Use the MemoView's child scope to preserve field IDs and scroll state.
+        let _ = Lazy::new(("panel-body", id), 0.0).show(ui, |ui| body(&mut props, ui));
+        return;
+    }
     if !memoized {
         body(&mut props, ui);
         return;
@@ -1062,6 +1074,15 @@ mod tests {
         assert_eq!(LIVE_PROPERTIES_CAPTURES.with(Cell::get), captures, "live Properties geometry never enters the outer memo view");
         runs_in(&mut panel, 1);
         assert_eq!(runs_in(&mut panel, 5), 0, "stationary drag frames replay the Properties body");
+
+        let button = "Flip Along Horizontal Axis";
+        panel.focus(button);
+        assert!(panel.focused(button), "the button takes keyboard focus while the drag rests");
+        pointer(&mut panel, PointerKind::Drag, 140.0, 165.0);
+        panel.frame();
+        assert!(panel.focused(button), "the moving Properties body keeps its keyboard focus");
+        panel.frame();
+        assert!(panel.focused(button), "the same button keeps focus once the drag rests again");
     }
 
     /// The number a field's value text starts with, before its unit: 42.5 for "42.5 pt".
