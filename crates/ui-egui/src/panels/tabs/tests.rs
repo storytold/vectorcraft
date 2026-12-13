@@ -1171,7 +1171,7 @@ fn check_left_indent_drag(at_frame_end: bool) {
     };
 
     let before = lefts(&app);
-    let ruler = ruler_id(edited_paragraph(&app, &current_para(&app).unwrap().0));
+    let ruler = ruler_id(&app, edited_paragraph(&app, &current_para(&app).unwrap().0));
     let mut panel = crate::tests::panel_harness::Panel::new(app, show);
     let per_point = (panel.rect("Tabs").width() - 8.0) / 200.0;
     let from = panel.rect_role("Left Indent", Role::SLIDER).center();
@@ -1202,6 +1202,68 @@ fn check_left_indent_drag(at_frame_end: bool) {
     assert_eq!(undo_steps(&app), undo + 1);
 }
 
+/// A stop dragged onto another stop merges with it on release in one undo step. The next drag
+/// moves the remaining stop and records its own undo step.
+#[test]
+fn a_stop_drag_released_on_another_stop_applies_the_merge_once() {
+    use craft::ui::contract::Role;
+    let (mut app, _) = decimal_stops_app(1, &[0.0, 80.0]);
+    app.run("text.setFormat", json!({"leftIndent": 40})).unwrap();
+    let undo = undo_steps(&app);
+    let ruler = ruler_id(&app, edited_paragraph(&app, &current_para(&app).unwrap().0));
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    let width = panel.rect("Tabs").width();
+    panel.drag_hold_role("Decimal Tab at 80.0 pt", Role::SLIDER, egui::vec2(-width / 3.0, 0.0));
+    let held = TextRuler::dragging(panel.ctx(), ruler).unwrap();
+    assert_eq!(held.item, RulerItem::Stop(0), "the grabbed stop takes the first stop's index");
+    assert_eq!(stop_positions(&panel.app()), vec![0.0, 80.0]);
+    assert_eq!(undo_steps(&panel.app()), undo);
+
+    panel.release();
+    panel.frame();
+    assert_eq!(stop_positions(&panel.app()), vec![0.0]);
+    assert_eq!(undo_steps(&panel.app()), undo + 1);
+
+    panel.drag_hold_role("Decimal Tab at 0.0 pt", Role::SLIDER, egui::vec2(width / 3.0, 0.0));
+    assert!(panel.app().ui.tabs_panel.drag.is_some());
+    assert_eq!(stop_positions(&panel.app()), vec![0.0]);
+    assert_eq!(undo_steps(&panel.app()), undo + 1);
+    panel.release();
+    assert!(matches!(stop_positions(&panel.app()).as_slice(), [position] if *position > 0.0));
+    assert_eq!(undo_steps(&panel.app()), undo + 2);
+}
+
+/// Linking another frame to the selected frame during a stop drag discards the drag on release.
+#[test]
+fn a_stop_drag_released_after_linking_a_frame_sets_no_text() {
+    use craft::ui::contract::Role;
+    let (app, ids) = decimal_stops_app(2, &[40.0]);
+    let [a, b] = [ids[0], ids[1]];
+    let (node, para, _) = current_para(&app).unwrap();
+    let edited = edited_paragraph(&app, &node);
+    let values = ruler_values(&para, &para.tabs);
+    let ruler = ruler_id(&app, edited);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.drag_hold_role("Decimal Tab at 40.0 pt", Role::SLIDER, egui::vec2(40.0, 0.0));
+    assert!(TextRuler::dragging(panel.ctx(), ruler).unwrap().position > 40.0);
+
+    let (before, undo) = {
+        let mut app = panel.app();
+        let linked = app.run("text.thread.setNeighbor", json!({"id": a, "side": "next", "neighbor": b})).unwrap();
+        assert_eq!(linked["changed"], json!(true));
+        let (node, para, _) = current_para(&app).unwrap();
+        assert_eq!(edited_paragraph(&app, &node), edited);
+        assert_eq!(ruler_values(&para, &para.tabs), values);
+        ([stops_of(&app, a), stops_of(&app, b)], undo_steps(&app))
+    };
+    panel.frame();
+    panel.release();
+
+    let app = panel.app();
+    assert_eq!([stops_of(&app, a), stops_of(&app, b)], before);
+    assert_eq!(undo_steps(&app), undo);
+}
+
 /// A ruler drag that is released after the selection moved to another text whose ruler shows the
 /// same values sets neither text, also when the selection moved back before the release.
 #[test]
@@ -1209,7 +1271,7 @@ fn a_ruler_drag_released_after_the_selection_moves_sets_no_text() {
     use craft::ui::contract::Role;
     for back in [false, true] {
         let (app, ids) = decimal_stops_app(2, &[40.0]);
-        let old = ruler_id(edited_paragraph(&app, &current_para(&app).unwrap().0));
+        let old = ruler_id(&app, edited_paragraph(&app, &current_para(&app).unwrap().0));
         let mut panel = crate::tests::panel_harness::Panel::new(app, show);
         panel.drag_hold_role("Left Indent", Role::SLIDER, egui::vec2(40.0, 0.0));
         assert!(TextRuler::dragging(panel.ctx(), old).is_some());
@@ -1217,7 +1279,7 @@ fn a_ruler_drag_released_after_the_selection_moves_sets_no_text() {
         panel.frame();
         let current = {
             let app = panel.app();
-            ruler_id(edited_paragraph(&app, &current_para(&app).unwrap().0))
+            ruler_id(&app, edited_paragraph(&app, &current_para(&app).unwrap().0))
         };
         assert!(TextRuler::dragging(panel.ctx(), current).is_none());
         if back {

@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use craft::behavior::EditEvent;
+use craft::behavior::{EditEvent, PointerButton};
 use craft::keymap::CommandRef;
 use craft::text::ui::DocUnit;
 use craft::text::ui::ruler::{RulerItem, RulerValues, TabAlign as RulerAlign, TabLeader, TabStop as RulerStop, TextRuler};
@@ -88,15 +88,37 @@ pub(crate) struct TabsPanel {
     above: Option<(u64, NodeId)>,
     /// The ruler drag that is running.
     drag: Option<RulerDragStart>,
+    /// Selects a fresh ruler id when the old ruler may still hold a gesture.
+    restart_ruler: bool,
 }
 
 /// Where a ruler drag began: the paragraph the panel showed ([`edited_paragraph`]), the ruler's
-/// values then, and whether the drag moves all stops together.
+/// values then, the command targets, and whether the drag moves all stops together.
 #[derive(Clone, Debug)]
 struct RulerDragStart {
     target: egui::IdSalt,
     values: RulerValues,
+    indents: Vec<(u64, usize)>,
+    stops: StopTargets,
     move_all: bool,
+    /// The latest value the ruler proposes during the drag.
+    proposed: Option<RulerValues>,
+}
+
+/// The frames or the Type tool range that a stop edit reaches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StopTargets {
+    Frames(Vec<NodeId>),
+    Range(NodeId, usize, usize),
+}
+
+/// What a stop edit reaches now: the Type tool's frame and range, the story after Select All, or
+/// the selected stories with the Selection tool ([`apply`]).
+fn stop_targets(app: &VectorcraftApp) -> StopTargets {
+    match super::character::text_editing(app) {
+        Some((id, start, end)) => super::character::text_story(app).map_or(StopTargets::Range(id, start, end), StopTargets::Frames),
+        None => StopTargets::Frames(super::character::selected_stories(app)),
+    }
 }
 
 impl TabsPanel {
@@ -374,9 +396,11 @@ fn edited_paragraph(app: &VectorcraftApp, n: &Node) -> egui::IdSalt {
 }
 
 /// The ruler's id for the paragraph `edited` ([`edited_paragraph`]): another paragraph gets another
-/// ruler, so a drag on the one before ends.
-fn ruler_id(edited: egui::IdSalt) -> egui::Id {
-    egui::Id::unique(RULER_ID).with_salt(edited)
+/// ruler, so a drag on the one before ends. The panel also changes the id when it abandons
+/// a gesture that may still be running in the ruler.
+fn ruler_id(app: &VectorcraftApp, edited: egui::IdSalt) -> egui::Id {
+    let id = egui::Id::unique(RULER_ID).with_salt(edited);
+    if app.ui.tabs_panel.restart_ruler { id.with("restart") } else { id }
 }
 
 /// [`above_text`], then note the active document and text `n`. A floating panel is
@@ -555,7 +579,7 @@ pub(crate) fn stop_guide(app: &mut VectorcraftApp, ui: &mut Ui, _space: &CanvasS
         return;
     }
     let Some((node, _, _)) = current_para(app) else { return };
-    let id = ruler_id(edited_paragraph(app, &node));
+    let id = ruler_id(app, edited_paragraph(app, &node));
     let Some(drag) = TextRuler::dragging(ui.ctx(), id).filter(|d| matches!(d.item, RulerItem::Stop(_))) else { return };
     let Some(revision) = app.session.active().map(|doc| (doc.uid, doc.revision)) else { return };
     let NodeKind::Text(t) = &node.kind else { return };
@@ -772,8 +796,9 @@ pub(crate) fn set_position(app: &mut VectorcraftApp, node: &Node, para: &ParaSty
     }
 }
 
-/// The Tabs panel. It reads no frame input itself: every edit comes from a component's events, and
-/// a component reports only its own pass's input, so a second pass in a frame applies nothing again.
+/// The Tabs panel. Every edit's value comes from a component's events, and a component reports
+/// only its own pass's input, so a second pass in a frame applies nothing again.
+/// The panel also reads the pointer release when a ruler drag is pending.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((node, para, span)) = current_para(app) else {
         app.ui.tabs_panel.drag = None;
@@ -860,12 +885,23 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 
     let values = ruler_values(&para, &para.tabs);
+    let indent_keys = || targets.iter().map(|p| (p.id, p.start));
+    if let Some(drag) = &app.ui.tabs_panel.drag
+        && (drag.target != edited || drag.values != values || indent_keys().ne(drag.indents.iter().copied()) || drag.stops != stop_targets(app))
+    {
+        let restart = drag.target == edited;
+        let panel = &mut app.ui.tabs_panel;
+        if restart {
+            panel.restart_ruler = !panel.restart_ruler;
+        }
+        panel.drag = None;
+    }
     let w = ui.available_width().max(120.0);
     let scale = ruler_scale(app, &node, span, w);
     // Points are pixels in a document: 72 pixels to the inch.
     let unit = DocUnit::new(unit_kind(app.session.general_unit()), 72.0);
     let mut ruler = TextRuler::new(tl!("Tabs"), Bind::given(values.clone()), span as f32)
-        .id(ruler_id(edited))
+        .id(ruler_id(app, edited))
         .unit(unit)
         .scale(scale as f32)
         .tooltip(tl!("Click to add a tab stop, drag to move it, drag it off the ruler to delete it"));
@@ -876,14 +912,24 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // A drag runs nothing while it moves: the guide through the text shows where a stop goes. Its
     // released values are applied once, to the text as it was when the drag began, and only while
     // the panel still shows that paragraph with those values. A key's value is applied at once.
-    if app.ui.tabs_panel.drag.as_ref().is_some_and(|drag| drag.target != edited || drag.values != values) {
-        app.ui.tabs_panel.drag = None;
-    }
+    // The indent and stop commands must also still reach the same targets.
     for event in out.edit.events.iter() {
         match event {
             EditEvent::Begin { .. } => {
                 let move_all = craft::ui::runtime::pointer::mods(ui.ctx()).cmd;
-                app.ui.tabs_panel.drag = Some(RulerDragStart { target: edited, values: values.clone(), move_all });
+                app.ui.tabs_panel.drag = Some(RulerDragStart {
+                    target: edited,
+                    values: values.clone(),
+                    indents: indent_keys().collect(),
+                    stops: stop_targets(app),
+                    move_all,
+                    proposed: None,
+                });
+            }
+            EditEvent::Update { value, .. } => {
+                if let Some(drag) = &mut app.ui.tabs_panel.drag {
+                    drag.proposed = Some(value.clone());
+                }
             }
             EditEvent::Commit { after, .. } => {
                 if let Some(drag) = app.ui.tabs_panel.drag.take() {
@@ -893,6 +939,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             EditEvent::Cancel { .. } => app.ui.tabs_panel.drag = None,
             EditEvent::Set { after, .. } => apply_ruler_edit(app, &node, &para, span, &values, after, false),
             _ => {}
+        }
+    }
+    // A merge can remove the grabbed stop's part before it sees the release.
+    if app.ui.tabs_panel.drag.is_some()
+        && craft::ui::runtime::pointer::press_state(ui.ctx()).release == Some(PointerButton::Primary)
+        && !out.edit.events.iter().any(|event| matches!(event, EditEvent::Commit { .. } | EditEvent::Cancel { .. }))
+        && let Some(drag) = app.ui.tabs_panel.drag.take()
+    {
+        app.ui.tabs_panel.restart_ruler = !app.ui.tabs_panel.restart_ruler;
+        ui.ctx().request_repaint();
+        if let Some(after) = drag.proposed {
+            apply_ruler_edit(app, &node, &para, span, &values, &after, drag.move_all);
         }
     }
     match out.picked {
