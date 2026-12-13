@@ -40,6 +40,8 @@ pub const MAGENTA: [u8; 3] = [0xff, 0x3d, 0xfc];
 pub(crate) struct RotationEdges {
     original: Vec<(Point, Point)>,
     targets: Targets,
+    /// Both snapshots predate the gesture, so toggling Alt never captures moving copies.
+    copy_targets: Targets,
 }
 
 impl RotationEdges {
@@ -50,13 +52,13 @@ impl RotationEdges {
         let &[id] = cx.selection.objects.as_slice() else { return None };
         let path = cx.doc.node(id)?.path_data()?;
         // A bounding box is not an artwork edge. Use actual straight segments and limit
-        // the number tested per drag, even for dense imported paths.
+        // the number of straight edges tested per drag, even for dense imported paths.
         let original: Vec<_> = path
             .subpaths
             .iter()
             .flat_map(|subpath| (0..subpath.segment_count()).map(move |index| (subpath, index)))
-            .take(64)
             .filter(|(subpath, index)| subpath.segment_is_line(*index))
+            .take(64)
             .map(|(subpath, index)| {
                 let segment = subpath.segment(index);
                 (segment.p0, segment.p3)
@@ -65,13 +67,14 @@ impl RotationEdges {
         if original.is_empty() {
             return None;
         }
-        Some(Self { original, targets: Targets::for_angle_guides(cx, &[id]) })
+        Some(Self { original, targets: Targets::for_angle_guides(cx, &[id]), copy_targets: Targets::for_angle_guides(cx, &[]) })
     }
 
-    pub(crate) fn overlays(&self, cx: &ToolContext, transform: Affine) -> Option<[Overlay; 2]> {
+    pub(crate) fn overlays(&self, cx: &ToolContext, transform: Affine, copy: bool) -> Option<[Overlay; 2]> {
+        let targets = if copy { &self.copy_targets } else { &self.targets };
         self.original
             .iter()
-            .filter_map(|&(a, b)| self.targets.parallel_edge(cx, transform * a, transform * b))
+            .filter_map(|&(a, b)| targets.parallel_edge(cx, transform * a, transform * b))
             .min_by(|(a, _), (b, _)| a.total_cmp(b))
             .map(|(_, lines)| lines)
     }

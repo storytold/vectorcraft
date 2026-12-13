@@ -1274,3 +1274,119 @@ fn snap_to_point_without_smart_guides_shows_no_guides() {
     assert_eq!(snap.hover(&cx(&d, &s, &p), at, &[], None), Point::new(200.0, 200.0));
     assert_eq!(labels(snap.guides()), ["anchor"]);
 }
+
+fn angle_guide_path(doc: &mut Document, path: &BezPath, guide: bool) -> NodeId {
+    let id = doc.alloc_id();
+    let mut node = Node::path(id, craft_geom::PathData::from_bezpath(path), vectorcraft_doc::Appearance::default_art());
+    if let NodeKind::Path { guide: flag, .. } = &mut node.kind {
+        *flag = guide;
+    }
+    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+    id
+}
+
+#[test]
+fn angle_guides_include_the_stationary_original_only_while_copying() {
+    let (mut doc, _) = doc_with_rect();
+    let mut path = BezPath::new();
+    path.move_to((200.0, 200.0));
+    path.line_to((280.0, 280.0));
+    path.line_to((360.0, 200.0));
+    let id = angle_guide_path(&mut doc, &path, false);
+    let mut selection = Selection::default();
+    selection.objects.push(id);
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let edges = RotationEdges::begin(&context).unwrap();
+    let turn = Affine::rotate_about(std::f64::consts::FRAC_PI_2, Point::new(280.0, 240.0));
+    assert!(edges.overlays(&context, turn, false).is_none());
+    assert!(edges.overlays(&context, turn, true).is_some());
+    assert!(edges.overlays(&context, turn, false).is_none(), "releasing Alt excludes the original again");
+    let disabled = ToolContext { alignment_guides: false, ..context };
+    assert!(edges.overlays(&disabled, turn, true).is_none());
+    assert!(RotationEdges::begin(&disabled).is_none());
+}
+
+#[test]
+fn angle_guides_find_straight_segments_after_curves() {
+    let (mut doc, _) = doc_with_rect();
+    let mut path = BezPath::new();
+    path.move_to((200.0, 200.0));
+    for i in 0..64 {
+        let x = 200.0 + i as f64;
+        path.curve_to((x, 190.0), (x, 210.0), (x + 1.0, 200.0));
+    }
+    let id = angle_guide_path(&mut doc, &path, false);
+    let mut selection = Selection::default();
+    selection.objects.push(id);
+    let paint = paint();
+    assert!(RotationEdges::begin(&cx(&doc, &selection, &paint)).is_none(), "curves alone have no straight edges");
+    path.line_to((344.0, 240.0));
+    let node = doc.node_mut(id).unwrap();
+    if let NodeKind::Path { path: data, .. } = &mut node.kind {
+        *data = craft_geom::PathData::from_bezpath(&path);
+    }
+    let context = cx(&doc, &selection, &paint);
+    let edges = RotationEdges::begin(&context).unwrap();
+    assert!(edges.overlays(&context, Affine::IDENTITY, true).is_some());
+    assert!(edges.overlays(&context, Affine::IDENTITY, false).is_none());
+}
+
+#[test]
+fn angle_guides_hide_guide_paths_without_hiding_artwork() {
+    let (mut doc, _) = doc_with_rect();
+    let mut path = BezPath::new();
+    path.move_to((100.0, 100.0));
+    path.line_to((180.0, 140.0));
+    angle_guide_path(&mut doc, &path, true);
+    let selection = Selection::default();
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let targets = Targets::for_drawing(&doc, &[], None, None).styled(&context);
+    let (a, b) = (Point::new(200.0, 200.0), Point::new(280.0, 240.0));
+    assert!(targets.parallel_edge(&context, a, b).is_some());
+    let hidden = ToolContext { guides: false, ..context };
+    assert!(targets.parallel_edge(&hidden, a, b).is_none(), "a cached visible guide must disappear when hidden");
+    assert!(targets.parallel_edge(&context, a, b).is_some());
+    angle_guide_path(&mut doc, &path, false);
+    let hidden = ToolContext { guides: false, ..cx(&doc, &selection, &paint) };
+    for targets in [Targets::for_drawing(&doc, &[], None, None), Targets::for_angle_guides(&hidden, &[])] {
+        assert!(targets.parallel_edge(&hidden, a, b).is_some(), "ordinary artwork still matches");
+    }
+}
+
+#[test]
+fn angle_guides_choose_visible_edges_and_keep_crossing_edges() {
+    let (mut doc, _) = doc_with_rect();
+    let mut path = BezPath::new();
+    path.move_to((-20.0, 200.0));
+    path.line_to((-10.0, 205.0));
+    path.line_to((100.0, 100.0));
+    path.line_to((200.0, 150.0));
+    angle_guide_path(&mut doc, &path, false);
+    let selection = Selection::default();
+    let paint = paint();
+    let context = ToolContext {
+        screen: Some(ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (500.0, 500.0) }),
+        ..cx(&doc, &selection, &paint)
+    };
+    let targets = Targets::for_angle_guides(&context, &[]);
+    let (_, lines) = targets.parallel_edge(&context, Point::new(10.0, 210.0), Point::new(30.0, 220.0)).unwrap();
+    assert!(matches!(lines[1], Overlay::Line { a, b, .. } if a == Point::new(100.0, 100.0) && b == Point::new(200.0, 150.0)));
+    let rect = Rect::new(0.0, 0.0, 500.0, 500.0);
+    assert!(targets::line_visible(Line::new((-10.0, 100.0), (510.0, 360.0)), rect));
+    assert!(targets::line_visible(Line::new((0.0, -10.0), (0.0, 510.0)), rect));
+    assert!(!targets::line_visible(Line::new((-100.0, 90.0), (90.0, -100.0)), rect), "overlapping bounds need not mean an intersecting edge");
+    assert!(!targets::line_visible(Line::new((-10.0, 100.0), (-10.0, 200.0)), rect));
+    let moved_view = ToolContext { screen: context.screen.map(|screen| ScreenFrame { origin: Point::new(600.0, 600.0), ..screen }), ..context };
+    assert!(targets.parallel_edge(&moved_view, Point::new(10.0, 210.0), Point::new(30.0, 220.0)).is_none());
+    let screen = context.screen;
+    let mut crossing = BezPath::new();
+    crossing.move_to((-10.0, 95.0));
+    crossing.line_to((510.0, 355.0));
+    angle_guide_path(&mut doc, &crossing, false);
+    let context = ToolContext { screen, ..cx(&doc, &selection, &paint) };
+    let targets = Targets::for_angle_guides(&context, &[]);
+    let (_, lines) = targets.parallel_edge(&context, Point::new(230.0, 215.0), Point::new(270.0, 235.0)).unwrap();
+    assert!(matches!(lines[1], Overlay::Line { a, b, .. } if a == Point::new(-10.0, 95.0) && b == Point::new(510.0, 355.0)));
+}

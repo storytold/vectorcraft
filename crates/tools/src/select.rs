@@ -1526,7 +1526,7 @@ impl Tool for SelectionTool {
                 let (a, deg) = rotate_for_drag(center, start, p, m.shift);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", -deg)));
                 self.guides.clear();
-                let edges = self.rotation_edges.as_ref().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a));
+                let edges = self.rotation_edges.as_ref().filter(|_| !ev.backquote).and_then(|edges| edges.overlays(cx, a, m.alt));
                 self.guides.extend(edges.into_iter().flatten());
                 // Alt rotates a copy, which follows Draw Behind as an Alt-drag move's copy does.
                 let mut params = json!({ "matrix": matrix_json(a), "copy": m.alt });
