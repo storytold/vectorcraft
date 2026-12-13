@@ -432,7 +432,16 @@ pub(crate) fn fit_font_style(st: &mut CharStyle) {
 /// missing-font reporting.
 pub(crate) fn set_command_font(st: &mut CharStyle, family: Option<&str>, style: Option<&str>) {
     if let Some(family) = family {
-        (st.font_family, st.font_style) = vectorcraft_text::FontDb::global().canonical(family, style.unwrap_or(&st.font_style));
+        let db = vectorcraft_text::FontDb::global();
+        (st.font_family, st.font_style) = db.canonical(family, style.unwrap_or(&st.font_style));
+        // An own-family match can retain the caller's case. Use the catalog spelling without
+        // changing the chosen style or looking up a substitute face.
+        if st.font_family == family
+            && db.composite_font(family).is_none()
+            && let Some(name) = db.family_list().iter().find(|name| name.eq_ignore_ascii_case(family))
+        {
+            st.font_family.clone_from(name);
+        }
         if style.is_none() {
             fit_font_style(st);
         }

@@ -2455,6 +2455,7 @@ fn type_in_the_copy_its_pdf_part_sets_comes_back_in_it_from_a_save() {
 fn text_commands_store_canonical_font_names_for_ai_editing_data() {
     const FAMILY: &str = "Commandaliastest Sans";
     const ALIAS: &str = "Commandaliastest-Sans";
+    const LOWERCASE: &str = "commandaliastest sans";
     const W3: &str = "CommandAliasProbe-W3";
     const W6: &str = "CommandAliasProbe-W6";
     const UNKNOWN: &str = "Unknown Command Font 11953";
@@ -2474,23 +2475,23 @@ fn text_commands_store_canonical_font_names_for_ai_editing_data() {
         let NodeKind::Text(text) = &node.kind else { panic!("expected text") };
         text.runs.iter().map(|r| (r.style.font_family.clone(), r.style.font_style.clone())).collect::<Vec<_>>()
     };
-    for (font, family, style) in [(ALIAS, FAMILY, "W6"), (W3, FAMILY, "W3"), (UNKNOWN, UNKNOWN, "W6")] {
+    for (font, family, style) in [(ALIAS, FAMILY, "W6"), (LOWERCASE, FAMILY, "W6"), (W3, FAMILY, "W3"), (UNKNOWN, UNKNOWN, "W6")] {
         let mut session = opened();
         session.prefs.missing_glyph_protection = false;
         let expected = (family.to_string(), style.to_string());
-        let point = session.execute("text.create", &json!({"text": "AB", "font": font, "style": "W6"})).unwrap();
-        assert_eq!(fonts(&session, &point["id"]), [expected.clone()], "text.create: {font}");
+        let point = session.execute("text.create", &json!({"x": 30, "y": 40, "text": "AB", "font": font, "style": "W6"})).unwrap();
+        assert_eq!(fonts(&session, &point["id"]).as_slice(), std::slice::from_ref(&expected), "text.create: {font}");
 
         let path = session.execute("shape.rectangle", &json!({"x": 20, "y": 50, "width": 110, "height": 60})).unwrap();
         let area =
             session.execute("text.createInPath", &json!({"path": path["id"], "mode": "area", "text": "Box", "font": font, "style": "W6"})).unwrap();
-        assert_eq!(fonts(&session, &area["id"]), [expected.clone()], "text.createInPath: {font}");
+        assert_eq!(fonts(&session, &area["id"]).as_slice(), std::slice::from_ref(&expected), "text.createInPath: {font}");
 
-        let whole = session.execute("text.create", &json!({"text": "AB"})).unwrap();
+        let whole = session.execute("text.create", &json!({"x": 30, "y": 40, "text": "AB"})).unwrap();
         session.execute("text.setStyle", &json!({"ids": [whole["id"]], "font": font, "style": "W6"})).unwrap();
-        assert_eq!(fonts(&session, &whole["id"]), [expected.clone()], "text.setStyle: {font}");
+        assert_eq!(fonts(&session, &whole["id"]).as_slice(), std::slice::from_ref(&expected), "text.setStyle: {font}");
 
-        let range = session.execute("text.create", &json!({"text": "AB"})).unwrap();
+        let range = session.execute("text.create", &json!({"x": 30, "y": 40, "text": "AB"})).unwrap();
         let original = fonts(&session, &range["id"]).pop().unwrap();
         session.execute("text.setRangeStyle", &json!({"id": range["id"], "start": 0, "end": 1, "font": font, "style": "W6"})).unwrap();
         assert_eq!(fonts(&session, &range["id"]), [expected, original], "only the requested range changes: {font}");
@@ -2503,12 +2504,15 @@ fn text_commands_store_canonical_font_names_for_ai_editing_data() {
     };
     let canonical = editing_data(FAMILY);
     let alias = editing_data(ALIAS);
+    let lowercase = editing_data(LOWERCASE);
     let face = editing_data(W6);
-    for output in [&canonical, &alias, &face] {
+    for output in [&canonical, &alias, &lowercase, &face] {
         let program = String::from_utf8_lossy(&output.program);
         assert!(program.contains(&format!("{W6}) /2 1")), "expected a PostScript font record: {program}");
         assert!(!output.warnings.iter().any(|w| w.starts_with("attributes of type other than its font")), "{:?}", output.warnings);
     }
+    assert!(!String::from_utf8_lossy(&lowercase.program).contains(&format!("{LOWERCASE}-W6")));
     assert_eq!(alias.warnings, canonical.warnings);
+    assert_eq!(lowercase.warnings, canonical.warnings);
     assert_eq!(face.warnings, canonical.warnings);
 }
