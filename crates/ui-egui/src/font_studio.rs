@@ -203,7 +203,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 if (401..900).contains(weight) {
                     let mut rules = s.features.intermediate_masters.get(weight).cloned().unwrap_or_default();
                     let label = ui.label(tr("Intermediate master rules at this weight (A=B)"));
-                    if ui.text_edit_singleline(&mut rules).labelled_by(label.id).changed() {
+                    let editor = ui.push_id((s.uid, *weight), |ui| ui.text_edit_singleline(&mut rules).labelled_by(label.id));
+                    if editor.inner.changed() {
                         if rules.trim().is_empty() {
                             s.features.intermediate_masters.remove(weight);
                         } else {
@@ -243,7 +244,11 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             if s.features.width_axis {
                 changed |= ui.add(egui::Slider::new(&mut s.features.preview_width, 75..=100).text(tr("Preview width (%)"))).changed();
             }
-            changed |= ui.checkbox(&mut s.features.slant_axis, tr("Slant axis")).changed();
+            let upright = matches!(s.features.style, Style::Regular | Style::Bold);
+            changed |= ui.add_enabled(upright || s.features.slant_axis, egui::Checkbox::new(&mut s.features.slant_axis, tr("Slant axis"))).changed();
+            if !upright {
+                ui.label(tr("The slant axis requires upright base outlines."));
+            }
             if s.features.slant_axis {
                 changed |= ui.add(egui::Slider::new(&mut s.features.preview_slant, -12..=0).text(tr("Preview slant (degrees)"))).changed();
             }

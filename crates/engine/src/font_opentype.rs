@@ -533,7 +533,8 @@ pub(crate) fn add_tables(font: &mut FontBuilder<'_>, name: &mut Name, letters: &
                     let weights: Vec<_> = std::iter::once(400).chain(middle.keys().copied()).chain([900]).collect();
                     let normalized = |weight: u16| f32::from(weight - 400) / 500.;
                     for ((range, (&weight, &master)), outline) in weights.windows(3).zip(middle.iter()).zip(compiled.iter().skip(1)) {
-                        let (start, peak, end) = (normalized(range[0]), normalized(weight), normalized(range[2]));
+                        let (start, end) = (normalized(range[0]), normalized(range[2]));
+                        let peak = F2Dot14::from_f32(normalized(weight)).to_fixed().to_f32();
                         let middle_delta = weight_deltas(&regular, outline, advance, letters[&master].1)?;
                         let mut correction = Vec::with_capacity(delta.len());
                         for (heavy, middle) in delta.iter().zip(middle_delta) {
