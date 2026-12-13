@@ -3404,3 +3404,39 @@ fn expanding_keeps_hidden_paint_on_an_ordinary_path() {
         }
     }
 }
+
+#[test]
+fn expanding_applies_object_transparency_once_to_the_whole_replacement() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::{Knockout, OpacityMask};
+    let d = Document::new(100.0, 100.0);
+    for hidden in [false, true] {
+        for transparent in [false, true] {
+            let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0);
+            ap.fill_mut().unwrap().visible = !hidden;
+            ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), ap);
+            if transparent {
+                n.opacity = 0.5;
+                n.blend = BlendMode::Multiply;
+                n.isolate = true;
+                n.knockout = Knockout::On;
+                n.knockout_shape = true;
+                let mask = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 10.0)), Appearance::default_art());
+                n.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            }
+            let mut g = expand(&d, &n).unwrap();
+            assert_eq!((g.opacity, g.blend, g.isolate, g.knockout, g.knockout_shape), (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape));
+            assert_eq!(g.extras().mask, n.extras().mask);
+            let base = Arc::make_mut(&mut g.children_mut().unwrap()[0]);
+            assert_eq!(base.appearance.fill().unwrap().visible, !hidden);
+            assert!(base.has_default_transparency(), "the editable base must not composite object transparency twice");
+            base.appearance.fill_mut().unwrap().visible = true;
+            assert_eq!(base.opacity * n.opacity, n.opacity, "showing a retained fill preserves its effective object opacity");
+            let mut missing = n.clone();
+            missing.appearance.stroke_mut().unwrap().brush = Some("Missing".into());
+            assert!(expand(&d, &missing).is_none(), "an unresolved brush does not create a replacement");
+            assert_eq!(n.appearance.fill().unwrap().visible, !hidden, "expansion leaves the source intact");
+        }
+    }
+}

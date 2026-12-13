@@ -1460,6 +1460,13 @@ pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item 
     });
     if has_paint {
         base.id = NodeId(0);
+        // Object transparency composites the whole replacement, including paint shown later.
+        base.opacity = 1.0;
+        base.blend = vectorcraft_color::BlendMode::Normal;
+        base.isolate = false;
+        base.knockout = Default::default();
+        base.knockout_shape = false;
+        base.extras_mut().mask = None;
         children.push(Arc::new(base));
     }
     children.extend(pieces.into_iter().map(Arc::new));
@@ -1467,6 +1474,10 @@ pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item 
     g.visible = n.visible;
     g.opacity = n.opacity;
     g.blend = n.blend;
+    g.isolate = n.isolate;
+    g.knockout = n.knockout;
+    g.knockout_shape = n.knockout_shape;
+    g.extras_mut().mask = n.extras().mask.clone();
     g.name = n.name.clone();
     Some(g)
 }

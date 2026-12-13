@@ -5,3 +5,5 @@ Expansion refuses missing brush names before editing, keeps hidden objects hidde
 Expanded stroke layers isolate their pieces from the backdrop, matching live stroke blending. Remove, Expand, Brush Options and Options of Selected Object use the visible, unlocked objects selected by layer targeting. Evidence: `tests::expanding_composites_each_stroke_row_once_and_keeps_piece_transparency`, `panels::brushes::tests::brush_actions_follow_targeted_layers_selected_objects` and `dialogs::brush_options::tests::object_options_follow_targeted_layers_selected_objects`.
 
 Expansion keeps hidden fills and plain strokes editable without counting them in paint order. Replies from `object.expandBrush` name the replacement groups. Evidence: `tests::compoundpaint::expanding_keeps_hidden_paint_editable_without_changing_paint_order` and `tests::expanding_keeps_hidden_paint_on_an_ordinary_path`.
+
+Expansion applies object opacity, blending, isolation, knockout, and the opacity mask once to the replacement group. Showing a retained hidden fill keeps its original object opacity. Evidence: `tests::expanding_applies_object_transparency_once_to_the_whole_replacement`.
