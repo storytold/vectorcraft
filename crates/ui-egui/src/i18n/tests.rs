@@ -7,6 +7,42 @@ fn lang(code: &str) -> Lang {
     Lang::from_code(code).unwrap_or_else(|| panic!("{code} registered"))
 }
 
+#[test]
+fn counted_import_warnings_translate_the_forms_the_importers_report() {
+    let cases = [
+        (b"IN;SP1;PD1016,0;PU;ZZ;".as_slice(), "1 instruction", "1 instruction", "ignorée"),
+        (b"IN;SP1;PD1016,0;PU;ZZ;QQ;".as_slice(), "2 instructions", "2 instructions", "ignorées"),
+    ];
+    for (bytes, english_count, french_count, french_verb) in cases {
+        let result = vectorcraft_cad::hpgl::import(bytes).expect("valid HP-GL plot");
+        let warning = result.warnings.iter().find(|w| w.starts_with(english_count)).expect("import warning");
+        let shown = message(lang("fr"), warning);
+        assert!(shown.starts_with(french_count) && shown.ends_with(french_verb), "{shown}");
+    }
+    for (warning, expected) in [
+        ("1 record of kinds VectorCraft doesn't read was skipped", "se omitió 1 registro"),
+        ("2 records of kinds VectorCraft doesn't read were skipped", "se omitieron 2 registros"),
+    ] {
+        let shown = message(lang("es"), warning);
+        assert!(shown.starts_with(expected), "{shown}");
+    }
+}
+
+#[test]
+fn the_cmyk_warning_translates_converted_and_kept_image_counts() {
+    let warning = concat!(
+        "this CMYK document has 2 RGB colours and 1 RGB image: they are converted to CMYK through the colour settings, ",
+        "so dark ones can come out as rich blacks on several plates; paint them with CMYK colours ",
+        "(Edit › Edit Colors › Convert to CMYK) for pure black ink; and 3 RGB images that are written in RGB, ",
+        "not CMYK: to write them in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, ",
+        "or the PDF/X-1a:2001 preset"
+    );
+    let shown = message(lang("fr"), warning);
+    assert!(shown.starts_with("ce document CMJN contient 2 couleurs RVB et 1 image RVB :"), "{shown}");
+    assert!(shown.contains("il contient aussi 3 images RVB enregistrées en RVB"), "{shown}");
+    assert!(shown.ends_with("ou le paramètre prédéfini PDF/X-1a:2001"), "{shown}");
+}
+
 /// The languages that are not English, the source language, and have complete catalogs.
 fn translated() -> Vec<Lang> {
     Lang::all().filter(|l| l.complete_menus()).collect()
