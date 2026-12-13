@@ -16509,7 +16509,8 @@ from the documented Illustrator Add, Delete and Change actions.
 `text.spelling.importDictionary {path? | data? | dataBase64?, preview?}` takes exactly
 one source. Each nonblank line must contain one valid custom word. A leading UTF-8
 BOM and CRLF line endings are accepted; words are normalized and deduplicated.
-An invalid line rejects the whole import. `preview: true` returns `{words}` without
+An invalid line rejects the whole import, and the error gives that line's number
+in the text, counting blank lines. `preview: true` returns `{words}` without
 changing the dictionary; otherwise the command merges and saves once and returns
 `{words, added}`. Input is limited to 1,000,000 bytes and 10,000 nonblank lines.
 

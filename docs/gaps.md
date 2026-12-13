@@ -731,10 +731,13 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   existing view commands, checkmarks and localized labels; top-level View toggles and shortcuts remain.
   Headless menu tests cover the hierarchy, clicks and painted checkmarks. Public reference:
   [snapping and alignment](https://www.adobe.com/learn/illustrator/web/snapping-for-perfect-alignment).
-- **Missing:** the rest of the snapping enhancements (29.8.1): forced snapping to the grid, showing guides while
-  snapping, and limiting snapping to the active artboard or to isolated objects; floating-panel parity is unverified (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
+- **Implemented:** Snap to Grid shows dotted alignment marks during supported move, resize, and drawing gestures
+  when Smart Guides › Alignment Guides is on. The canvas announces changes to the snapped axes. Force Snap to Grid
+  chooses between the nearest gridline and gridlines within two screen pixels.
+- **Missing:** limiting snapping to the active artboard or to isolated objects. Floating-panel parity is unverified
+  (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
   Tangent and Snap to Perpendicular are done. Not yet checked: snapping to the endpoints, midpoints and centers of
-  rotated objects, and the reworked Snap to Grid and Snap to Pixel feedback. Artboard colors in exports and print are done (#4991). Also missing:
+  rotated objects and the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991). Also missing:
   managing artboards from the canvas other than locking and unlocking them from the Artboard tool's right-click
   menu (30.0). The Blend panel's easing (30.7) is partial, see above. The Dimension tool (28.x)
   is done ([dimensions.md](dimensions.md)).
