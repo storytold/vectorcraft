@@ -320,10 +320,16 @@ pub(super) fn build_from(
     build_weighing(structure, data, visible, page, outlined, trust, unit, &mut None, &mut ReadText::default())
 }
 
-/// Compare the page sizes in points, including the scale when both dimensions are proportional.
-fn page_size_mismatch(rect: Rect, page_rect: Rect) -> String {
+/// Report page sizes in points and their ratio when both dimensions are proportional.
+/// `points_per_unit` converts the coordinates used for comparison back to points.
+fn page_size_mismatch(rect: Rect, page_rect: Rect, points_per_unit: f64) -> String {
     let n = |v: f64| Unit::Points.number(v);
-    let (w, h, pw, ph) = (n(rect.width()), n(rect.height()), n(page_rect.width()), n(page_rect.height()));
+    let (w, h, pw, ph) = (
+        n(rect.width() * points_per_unit),
+        n(rect.height() * points_per_unit),
+        n(page_rect.width() * points_per_unit),
+        n(page_rect.height() * points_per_unit),
+    );
     let k = page_rect.width() / rect.width();
     let factor = n(k.max(1.0 / k));
     if k.is_finite() && k > 0.0 && (rect.height() * k - page_rect.height()).abs() <= 0.5 && factor != "1" {
@@ -427,7 +433,7 @@ pub(super) fn build_weighing(
         }
         rect = compared_page_rect(&doc, visible, rect, page_rect, trust.then_some(page), unit, &mut warnings);
         if !fits(&rect) {
-            return Err(page_size_mismatch(rect, page_rect));
+            return Err(page_size_mismatch(rect, page_rect, scaled.unwrap_or(1.0)));
         }
         // The page's area in the layers' document, and the page's type moved there.
         let shift = Affine::translate(Vec2::new(rect.x0 - page_rect.x0, rect.y0 - page_rect.y0));

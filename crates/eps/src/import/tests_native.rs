@@ -2982,6 +2982,53 @@ fn editing_data_for_the_page_at_another_scale_names_the_scale() {
     assert!(w.iter().any(|w| w.contains("for a 2000 × 2000 pt page, not the file's 2000.8 × 2000.8 pt page)")), "{w:?}");
 }
 
+/// Page-size warnings use points even when comparison uses user-space or declared canvas units.
+#[test]
+fn scaled_page_size_mismatches_report_points_without_scaling_the_ratio() {
+    for (unit, canvas) in [(10.0_f64, 1.0), (1.0, 10.0), (1.0, 1.0)] {
+        for (width, height, suffix) in [(50.0, 50.0, "at 2:1"), (50.0, 40.0, "")] {
+            let art = native_large_canvas(100.0, canvas, &layer("Art", true, &square(10, 10)))
+                .replace("BoundingBox: 0 0 100 100", &format!("BoundingBox: 0 0 {width} {height}"));
+            let scale = unit.max(canvas);
+            let page = Document::new(width * scale, height * scale);
+            let expected = page.clone();
+            let (doc, notes, read) = crate::layered_ai_from(
+                crate::AiLayers::decode(&private(&art)).with_pdf_crop_box(),
+                page,
+                vec![],
+                false,
+                true,
+                unit,
+                Default::default(),
+            );
+            assert!(!read, "{notes:?}");
+            assert_eq!(doc.artboards, expected.artboards);
+            assert_eq!(doc.layers, expected.layers);
+            let dimensions = format!(
+                "for a {} × {} pt page, {}the file's {} × {} pt page",
+                100.0 * scale,
+                100.0 * scale,
+                if suffix.is_empty() { "not " } else { "" },
+                width * scale,
+                height * scale,
+            );
+            assert!(notes.iter().any(|n| n.contains(&dimensions) && n.contains(suffix)), "{notes:?}");
+        }
+        // A matching scaled page still accepts its editable layers.
+        let art = native_large_canvas(100.0, canvas, &layer("Art", true, &square(10, 10)));
+        let (_, notes, read) = crate::layered_ai_from(
+            crate::AiLayers::decode(&private(&art)).with_pdf_crop_box(),
+            Document::new(100.0 * unit.max(canvas), 100.0 * unit.max(canvas)),
+            vec![],
+            false,
+            true,
+            unit,
+            Default::default(),
+        );
+        assert!(read, "{notes:?}");
+    }
+}
+
 /// Editing data that can't be decompressed leaves the `.ai` as its PDF part, after its notes, with a
 /// note saying why its layers weren't read, which counts as a loss.
 #[test]
@@ -7021,8 +7068,7 @@ fn an_envelope_of_type_waits_on_the_page_of_layers_that_would_open_alone() {
 }
 
 /// Editing data with standalone layers that wait on the page for an envelope of type.
-fn standalone_envelope_file() -> Option<Vec<u8>> {
-    let family = installed_family()?;
+fn standalone_envelope_file(family: &str) -> Vec<u8> {
     let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
     while ascii85(doc.as_bytes()).len() % 60 == 1 {
@@ -7030,14 +7076,15 @@ fn standalone_envelope_file() -> Option<Vec<u8>> {
     }
     let (drawn, _) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
     let art = format!("u\n{}U\n{}", text_object(1), type_envelope(&arc_keys(0.3), &drawn));
-    Some(private(&native_with_text(&layer("Art", true, &art), &doc)))
+    private(&native_with_text(&layer("Art", true, &art), &doc))
 }
 
 /// Selecting the PDF frame discards the saved standalone route, while the default can still
 /// recover its editing layers when the page differs.
 #[test]
 fn an_explicit_crop_box_checks_layers_that_would_open_alone() {
-    let Some(file) = standalone_envelope_file() else { return };
+    let Some(family) = installed_family() else { return };
+    let file = standalone_envelope_file(&family);
     let names = crate::NameEncoding::default();
     let open = |page, crop| {
         let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
@@ -7071,7 +7118,8 @@ fn an_explicit_crop_box_checks_layers_that_would_open_alone() {
 /// that route available, as it does for the default page frame.
 #[test]
 fn a_bounding_source_checks_layers_that_would_open_alone() {
-    let Some(file) = standalone_envelope_file() else { return };
+    let Some(family) = installed_family() else { return };
+    let file = standalone_envelope_file(&family);
     let names = crate::NameEncoding::default();
     let open = |page, source| {
         let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
