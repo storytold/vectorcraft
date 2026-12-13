@@ -223,33 +223,6 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     let fixed = [all[0] - m[0], all[1] - m[1], all[2] - m[2], all[3] - m[3]];
     let rp = craft_geom::reference_point(v, refi);
     let (w, h) = size.map_or_else(|| wanted_size(p, v), |[w, h]| (w, h));
-    // The geometric scale that gives the visual size: margins grow by the strokes' scale `f`. It is
-    // exact for proportional scales of one path; [`Spans::refit`] checks it, and solves for the
-    // scales where it misses.
-    let strokes = bool_or(p, "strokes", s.prefs.scale_strokes);
-    let ratio = |size: f64, geo: f64, margin: f64| if geo > 1e-9 { (size - margin) / geo } else { 1.0 };
-    let f = |sx: f64, sy: f64| if strokes { (sx * sy).abs().sqrt() } else { 1.0 };
-    // The strokes' scale `f0`: the size left after the margins in symbols' art, which stay, over
-    // `vs`, whose margins scale.
-    let (lx, ly) = (ratio(w - fixed[0] - fixed[2], vs.width(), 0.0), ratio(h - fixed[1] - fixed[3], vs.height(), 0.0));
-    let f0 = f(if g.width() > 1e-9 { lx } else { 1.0 }, if g.height() > 1e-9 { ly } else { 1.0 });
-    // When a size of 0 or more is smaller than the margins and some of them stay, the geometry
-    // gets no width or height: the visual box is then as small as it can be. The margins in
-    // symbols' art stay, and so does every margin when strokes do not scale.
-    let fit = |size: f64, geo: f64, scaling: f64, kept: f64| {
-        let s = ratio(size, geo, scaling * f0 + kept);
-        let stays = if strokes { kept } else { scaling + kept };
-        if s < 0.0 && size >= 0.0 && stays > 0.0 { 0.0 } else { s }
-    };
-    let sx = fit(w, g.width(), m[0] + m[2], fixed[0] + fixed[2]);
-    let sy = fit(h, g.height(), m[1] + m[3], fixed[1] + fixed[3]);
-    let scale = about(rp, Affine::scale_non_uniform(sx, sy));
-    // Move the new visual box's reference point to x, y (default: where it was): the geometric
-    // box's reference point moves with the art, the margin from it to `vs`'s by `f`, and the
-    // margin from that one to the visual box's stays.
-    let gp = craft_geom::reference_point(g, refi);
-    let sp = craft_geom::reference_point(vs, refi);
-    let new_rp = scale * gp + (sp - gp) * f(sx, sy) + (rp - sp);
     // x, y place the reference point on the page.
     let at = frame.to_doc() * rp;
     // When every value given is the current one, the transform is the identity. Computing it can
@@ -259,25 +232,9 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         return Ok(Bounds::Objects(ids, Affine::IDENTITY));
     }
     let to = frame.to_local(Point::new(f64_or(p, "x", at.x), f64_or(p, "y", at.y)));
-    // The scales and the point above can miss the size or the reference point when the margins of
-    // the objects differ, the members of groups and the objects in symbols' art included, and with
-    // strokes that scale, when the sizes are out of proportion. The objects are then measured one
-    // by one ([`Spans::measure`]), and the scales solved for. Objects with geometry effects,
-    // objects with a stroke that stops at the corners of a segment at a slant (butt caps, bevel and
-    // miter joins), whose margins change with the segment's direction, and type measured by its
-    // glyphs, are measured as drawn after each scale tried instead ([`refit_drawn`]).
     let to_local = frame.to_doc().inverse();
-    let drawn = || {
-        by_glyphs
-            || ids
-                .iter()
-                .filter_map(|id| d.node(*id))
-                .any(|n| effects::preview::draws_geometry(&symbols, n) || n.has_slanted_stroke_corners(&symbols, to_local))
-    };
-    // Without Use Preview Bounds the box has no margins (`v`, `vs` and `g` are one box, glyph ink
-    // included), so the scales above are exact and nothing is refitted.
     let options = scaling_options(s, p);
-    // The box of the objects as drawn after a scale by `sx` and `sy` about the reference point.
+    // Measure the transformed objects with the same bounds settings as the original selection.
     let measure = |sx: f64, sy: f64| {
         let xf = frame.conjugate(about(rp, Affine::scale_non_uniform(sx, sy)));
         let sc = if Scaling::factor(xf).is_some() { options } else { Scaling::default() };
@@ -287,32 +244,25 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
             craft_geom::union_opt(acc, effects::preview::bounds_in_with(&symbols, &n, to_local, how))
         })
     };
-    let solved = if !(s.prefs.use_preview_bounds && w >= 0.0 && h >= 0.0) {
-        None
-    } else if transforms_objects(p) && !bool_or(p, "typeAreas", false) && drawn() {
-        // The scales above keep the effects' reach as a margin that stays, and give 0 for a size
-        // smaller than that reach. Strokes and effects that scale shrink the reach with the art, so
-        // the search then starts from the size wanted over the size as drawn.
-        let seed = |s: f64, size: f64, now: f64| if s <= 0.0 && size > 0.0 && now > 1e-9 { size / now } else { s };
-        refit_drawn(measure, refi, [w, h], (seed(sx, w, v.width()), seed(sy, h, v.height())), [g.width() > 1e-9, g.height() > 1e-9], None)
-    } else {
-        Spans::measure(d, &ids, &frame, strokes).refit(rp, refi, [w, h], (sx, sy, new_rp))
-    };
-    let (sx, sy, new_rp) = solved.unwrap_or((sx, sy, new_rp));
-    // In proportion along the page's axes, art turned by an angle that is not a multiple of 90° keeps its shape: one
-    // scale gives the side given (the width when both are) its size, and the other side follows. With Use Preview
-    // Bounds that scale is solved for against the objects as drawn, whose margins (strokes, effects) can scale with
-    // them; without it the box has no margins and the ratio is exact.
-    let (sx, sy, new_rp) = match page.then(|| uniform_page_scale(p, d, &ids, geometric)).flatten() {
-        Some(by_width) if bool_or(p, "proportional", false) && g.width() > 1e-9 && g.height() > 1e-9 => {
+    let uniform =
+        if page && bool_or(p, "proportional", false) && g.width() > 1e-9 && g.height() > 1e-9 { uniform_page_scale(p, d, &ids) } else { None };
+    let gp = craft_geom::reference_point(g, refi);
+    let sp = craft_geom::reference_point(vs, refi);
+    let strokes = options.strokes;
+    let f = |sx: f64, sy: f64| if strokes { (sx * sy).abs().sqrt() } else { 1.0 };
+    // One scale gives rotated art the requested page dimension (width when both sides are supplied).
+    // Preview margins can change after scaling, and rebuilt arcs with fixed radii can change even
+    // the geometric page bounds, so refit both cases against the transformed art.
+    let (sx, sy, new_rp) = match uniform {
+        Some(by_width) => {
             let k = if by_width {
                 fit_uniform(w, g.width(), m[0] + m[2], fixed[0] + fixed[2], strokes)
             } else {
                 fit_uniform(h, g.height(), m[1] + m[3], fixed[1] + fixed[3], strokes)
             };
             let closed = (k, k, about(rp, Affine::scale(k)) * gp + (sp - gp) * f(k, k) + (rp - sp));
-            // As above, a negative size is not refitted: the closed form turns the art over.
-            if s.prefs.use_preview_bounds && k >= 0.0 && transforms_objects(p) && !bool_or(p, "typeAreas", false) {
+            // Keep the signed scale for a negative size so the art turns over.
+            if (s.prefs.use_preview_bounds || options.keep_corners) && k >= 0.0 && transforms_objects(p) && !bool_or(p, "typeAreas", false) {
                 let side = |b: Rect| if by_width { b.width() } else { b.height() };
                 refit_uniform(|k| measure(k, k).map(side), if by_width { w } else { h }, k)
                     .and_then(|k| measure(k, k).map(|b| (k, k, craft_geom::reference_point(b, refi))))
@@ -321,7 +271,52 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
                 closed
             }
         }
-        _ => (sx, sy, new_rp),
+        None => {
+            // The geometric scale that gives the visual size: margins grow by the strokes' scale `f`. It is
+            // exact for proportional scales of one path; [`Spans::refit`] checks it, and solves for the
+            // scales where it misses.
+            let ratio = |size: f64, geo: f64, margin: f64| if geo > 1e-9 { (size - margin) / geo } else { 1.0 };
+            // The strokes' scale `f0`: the size left after the margins in symbols' art, which stay, over
+            // `vs`, whose margins scale.
+            let (lx, ly) = (ratio(w - fixed[0] - fixed[2], vs.width(), 0.0), ratio(h - fixed[1] - fixed[3], vs.height(), 0.0));
+            let f0 = f(if g.width() > 1e-9 { lx } else { 1.0 }, if g.height() > 1e-9 { ly } else { 1.0 });
+            // When a size of 0 or more is smaller than the margins and some of them stay, the geometry
+            // gets no width or height: the visual box is then as small as it can be. The margins in
+            // symbols' art stay, and so does every margin when strokes do not scale.
+            let fit = |size: f64, geo: f64, scaling: f64, kept: f64| {
+                let s = ratio(size, geo, scaling * f0 + kept);
+                let stays = if strokes { kept } else { scaling + kept };
+                if s < 0.0 && size >= 0.0 && stays > 0.0 { 0.0 } else { s }
+            };
+            let sx = fit(w, g.width(), m[0] + m[2], fixed[0] + fixed[2]);
+            let sy = fit(h, g.height(), m[1] + m[3], fixed[1] + fixed[3]);
+            let scale = about(rp, Affine::scale_non_uniform(sx, sy));
+            // Move the new visual box's reference point to x, y (default: where it was): the geometric
+            // box's reference point moves with the art, the margin from it to `vs`'s by `f`, and the
+            // margin from that one to the visual box's stays.
+            let new_rp = scale * gp + (sp - gp) * f(sx, sy) + (rp - sp);
+            let closed = (sx, sy, new_rp);
+            // Different margins can require a fit per object. When effects, glyphs or slanted
+            // stroke corners change the geometry or margins, measure the art after each scale.
+            let drawn = || {
+                by_glyphs
+                    || ids
+                        .iter()
+                        .filter_map(|id| d.node(*id))
+                        .any(|n| effects::preview::draws_geometry(&symbols, n) || n.has_slanted_stroke_corners(&symbols, to_local))
+            };
+            if !(s.prefs.use_preview_bounds && w >= 0.0 && h >= 0.0) {
+                closed
+            } else if transforms_objects(p) && !bool_or(p, "typeAreas", false) && drawn() {
+                // The initial scales can collapse art with effects whose reach actually scales.
+                // Start from the ratio to the size as drawn when that happens.
+                let seed = |s: f64, size: f64, now: f64| if s <= 0.0 && size > 0.0 && now > 1e-9 { size / now } else { s };
+                refit_drawn(measure, refi, [w, h], (seed(sx, w, v.width()), seed(sy, h, v.height())), [g.width() > 1e-9, g.height() > 1e-9], None)
+                    .unwrap_or(closed)
+            } else {
+                Spans::measure(d, &ids, &frame, strokes).refit(rp, refi, [w, h], closed).unwrap_or(closed)
+            }
+        }
     };
     // A scale below `least` of art with a width (height) keeps `least`, and the reference point
     // moves with the scales as above.
@@ -455,12 +450,13 @@ fn basis_box(d: &Document, ids: &[NodeId], how: effects::preview::Measure, page:
 /// For `basis` "page": `Some(true)` when one scale sizes objects `ids` by the width `p` gives, `Some(false)` when by
 /// its height, because their bounding box stands at an angle that is not a multiple of 90°, which a scale out of
 /// proportion along the page's axes would slant; `None` when their box is square to the page or no side is given.
-fn uniform_page_scale(p: &Value, d: &Document, ids: &[NodeId], how: effects::preview::Measure) -> Option<bool> {
-    let angle = effects::preview::oriented_bounds_with(d, ids, how)?.angle.rem_euclid(90.0);
-    if angle.min(90.0 - angle) <= 1e-6 {
+fn uniform_page_scale(p: &Value, d: &Document, ids: &[NodeId]) -> Option<bool> {
+    let by_width = given(p, "width");
+    if !by_width && !given(p, "height") {
         return None;
     }
-    if given(p, "width") { Some(true) } else { given(p, "height").then_some(false) }
+    let angle = d.bbox_angle(ids).rem_euclid(90.0);
+    if angle.min(90.0 - angle) <= 1e-6 { None } else { Some(by_width) }
 }
 
 /// The one scale that gives a side whose geometry is `geo` long the visual length `size`: `scaling` is the side's

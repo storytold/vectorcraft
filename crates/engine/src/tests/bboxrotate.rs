@@ -4,7 +4,7 @@
 
 use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, OrientedBox};
+use vectorcraft_doc::{LiveCorners, Node, OrientedBox};
 use vectorcraft_tools::bbox::Handle;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
@@ -509,6 +509,31 @@ fn the_page_basis_in_proportion_fits_art_drawn_with_an_effect_that_scales() {
     assert!(near(c.height(), b.height() * 2.0) && near(c.width(), b.width() * 2.0), "{b:?} to {c:?}");
     assert!(near(c.x0, b.x0) && near(c.y0, b.y0), "the top-left corner stays, {b:?} to {c:?}");
     assert!(near(angle(&s, a), 45.0), "the box turned to {}", angle(&s, a));
+}
+
+/// Without Use Preview Bounds, a turned rectangle whose live corners keep their radius still takes the size asked for
+/// in proportion: the corners' arcs, which do not scale, reach the box square to the page.
+#[test]
+fn the_page_basis_in_proportion_fits_live_corners_that_keep_their_radius() {
+    let mut s = session();
+    let a = id_of(&s.execute("shape.rectangle", &json!({"x": 150, "y": 175, "width": 100, "height": 50, "radius": 20})).unwrap());
+    sel(&mut s, &[a]);
+    s.execute("object.rotate", &json!({"angle": 45, "absolute": true})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    let b = page_bounds(&s);
+    let radius = |s: &Session| LiveCorners::of(s.doc().unwrap().doc.node(a).unwrap()).unwrap().drawn_radius(0);
+    let before = radius(&s);
+    assert!(before > 0.0);
+    for (key, target) in [("width", b.width() * 2.0), ("height", b.height() * 2.0)] {
+        s.execute("object.setBounds", &json!({key: target, "reference": 0, "proportional": true, "corners": false, "basis": "page"})).unwrap();
+        let c = page_bounds(&s);
+        let actual = if key == "width" { c.width() } else { c.height() };
+        assert!(near(actual, target), "{key}: {b:?} to {c:?}, expected {target}");
+        assert!(near(c.x0, b.x0) && near(c.y0, b.y0), "the top-left corner stays, {b:?} to {c:?}");
+        assert!(near(radius(&s), before), "the radius changed from {before} to {}", radius(&s));
+        assert!(near(angle(&s, a), 45.0), "the box turned to {}", angle(&s, a));
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
 }
 
 /// `origin` keeps a page point in place while the selection is sized, in place of the reference point; it is an
