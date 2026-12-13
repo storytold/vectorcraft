@@ -7,9 +7,9 @@ use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, Entry, Politeness, Show as _};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
-use vectorcraft_engine::font_export::{
-    Features, KEY, Letters, MAX_KERNING_PAIRS, collect_spaced, export, glyph_artboards, glyph_coverage, kerning_pairs,
-};
+#[cfg(test)]
+use vectorcraft_engine::font_export::Letters;
+use vectorcraft_engine::font_export::{Features, KEY, MAX_KERNING_PAIRS, collect_spaced, export, glyph_artboards, glyph_coverage, kerning_pairs};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -499,6 +499,73 @@ fn kerning_ui(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::Doc
     changed
 }
 
+fn glyph_artboard_room(doc: &vectorcraft_doc::Document, width: f64, height: f64) -> Option<craft_geom::Rect> {
+    use craft_geom::Rect;
+    use vectorcraft_doc::{ARTBOARD_GAP, ArtboardSide, MAX_COORD};
+
+    let fits = |rect: Rect| {
+        [rect.x0, rect.y0, rect.x1, rect.y1].into_iter().all(|edge| edge.abs() <= MAX_COORD)
+            && doc.artboards.iter().all(|board| board.rect.intersect(rect).area() <= 0.)
+    };
+    let beside = doc.artboards.iter().find_map(|board| {
+        let r = board.rect;
+        ArtboardSide::ALL.into_iter().find_map(|side| {
+            let (x, y) = match side {
+                ArtboardSide::Bottom => (r.x0, r.y1 + ARTBOARD_GAP),
+                ArtboardSide::Left => (r.x0 - width - ARTBOARD_GAP, r.y0),
+                ArtboardSide::Top => (r.x0, r.y0 - height - ARTBOARD_GAP),
+                ArtboardSide::Right => (r.x1 + ARTBOARD_GAP, r.y0),
+            };
+            let rect = Rect::new(x, y, x + width, y + height);
+            fits(rect).then_some(rect)
+        })
+    });
+    if beside.is_some() {
+        return beside;
+    }
+
+    // A fitting rectangle can slide right to the canvas edge or the left edge of a board.
+    // At each such x, find the first vertical gap between the horizontally overlapping boards.
+    let right = MAX_COORD - width;
+    let mut boards: Vec<_> = doc.artboards.iter().map(|board| board.rect).collect();
+    boards.sort_unstable_by(|a, b| a.y0.total_cmp(&b.y0));
+    let edges = std::iter::once(right).chain(boards.iter().map(|board| board.x0 - width));
+    for x in edges.filter(|x| (-MAX_COORD..=right).contains(x)) {
+        let mut y = -MAX_COORD;
+        for board in boards.iter().filter(|board| x < board.x1 && board.x0 < x + width) {
+            if y + height <= board.y0 {
+                break;
+            }
+            y = y.max(board.y1);
+        }
+        let rect = Rect::new(x, y, x + width, y + height);
+        if fits(rect) {
+            return Some(rect);
+        }
+    }
+    None
+}
+
+fn glyph_artboard_parameters(doc: &vectorcraft_doc::Document, ch: char) -> Result<serde_json::Value, String> {
+    use vectorcraft_doc::{ARTBOARD_GAP, MAX_COORD};
+
+    let name = format!("U+{:04X}", u32::from(ch));
+    let Some(right) = doc.artboards.iter().map(|board| board.rect.x1).reduce(f64::max) else {
+        return Ok(serde_json::json!({"name": name}));
+    };
+    let index = glyph_artboards(doc, "").ok().and_then(|mapped| mapped.first().map(|&(_, index)| index)).unwrap_or(0);
+    let bounds = doc.artboards[index].rect;
+    let (width, height) = (bounds.width(), bounds.height());
+    let x = right + ARTBOARD_GAP;
+    let (x, y) = if x + width <= MAX_COORD {
+        (x, bounds.y0)
+    } else {
+        let room = glyph_artboard_room(doc, width, height).ok_or("No room on the canvas for this glyph artboard.")?;
+        (room.x0, room.y0)
+    };
+    Ok(serde_json::json!({"name": name, "x": x, "y": y, "width": width, "height": height}))
+}
+
 pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
     if !app.ui.font_drafts.is_empty() {
         app.ui.font_drafts.retain(|uid, _| app.session.documents().iter().any(|doc| doc.uid == *uid));
@@ -669,47 +736,13 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         s.error.clear();
     }
     if let Some(ch) = add {
-        let name = format!("U+{:04X}", u32::from(ch));
-        let right = app.session.active().and_then(|state| state.doc.artboards.iter().map(|board| board.rect.x1).reduce(f64::max));
-        let mut params = serde_json::json!({"name": name});
-        if let Some(right) = right {
-            params["x"] = (right + 20.).into();
-        }
-        if let Some(state) = app.session.active()
-            && !state.doc.artboards.is_empty()
-        {
-            let index = glyph_artboards(&state.doc, "").ok().and_then(|mapped| mapped.first().map(|&(_, index)| index)).unwrap_or(0);
-            let bounds = state.doc.artboards[index].rect;
-            params["width"] = bounds.width().into();
-            params["height"] = bounds.height().into();
-            params["y"] = bounds.y0.into();
-            if right.is_some_and(|x| x + 20. + bounds.width() > vectorcraft_doc::MAX_COORD) {
-                use vectorcraft_doc::{ARTBOARD_GAP, ArtboardSide, MAX_COORD};
-                let (width, height) = (bounds.width(), bounds.height());
-                let fits = |rect: craft_geom::Rect| {
-                    [rect.x0, rect.y0, rect.x1, rect.y1].into_iter().all(|edge| edge.abs() <= MAX_COORD)
-                        && state.doc.artboards.iter().all(|board| board.rect.intersect(rect).area() <= 0.)
-                };
-                let room = state.doc.artboards.iter().find_map(|board| {
-                    let r = board.rect;
-                    ArtboardSide::ALL.into_iter().find_map(|side| {
-                        let (x, y) = match side {
-                            ArtboardSide::Bottom => (r.x0, r.y1 + ARTBOARD_GAP),
-                            ArtboardSide::Left => (r.x0 - width - ARTBOARD_GAP, r.y0),
-                            ArtboardSide::Top => (r.x0, r.y0 - height - ARTBOARD_GAP),
-                            ArtboardSide::Right => (r.x1 + ARTBOARD_GAP, r.y0),
-                        };
-                        let rect = craft_geom::Rect::new(x, y, x + width, y + height);
-                        fits(rect).then_some(rect)
-                    })
-                });
-                if let Some(rect) = room {
-                    params["x"] = rect.x0.into();
-                    params["y"] = rect.y0.into();
-                }
-            }
-        }
-        match app.run("artboard.new", params) {
+        let created = app
+            .session
+            .active()
+            .ok_or_else(|| "Open a document first.".to_owned())
+            .and_then(|state| glyph_artboard_parameters(&state.doc, ch))
+            .and_then(|params| app.run("artboard.new", params));
+        match created {
             Ok(value) => {
                 jump = value["index"].as_u64().and_then(|i| usize::try_from(i).ok());
             }
@@ -744,6 +777,33 @@ mod tests {
     use craft_geom::{Rect, Shape, shapes};
     use vectorcraft_doc::{Appearance, Document, Node};
     use vectorcraft_engine::font_export::collect;
+
+    #[test]
+    fn glyph_artboard_uses_a_gap_narrower_than_regular_spacing() {
+        use vectorcraft_doc::{Artboard, MAX_COORD};
+
+        let mut doc = Document::new(275., 275.);
+        let template = doc.artboards[0].clone();
+        let edges = [
+            Rect::new(-MAX_COORD, -MAX_COORD, -144., -144.),
+            Rect::new(144., -MAX_COORD, MAX_COORD, -144.),
+            Rect::new(-MAX_COORD, 144., -144., MAX_COORD),
+            Rect::new(144., 144., MAX_COORD, MAX_COORD),
+            Rect::new(-MAX_COORD, -MAX_COORD, -MAX_COORD + 275., -MAX_COORD + 275.),
+        ];
+        doc.artboards = edges.into_iter().enumerate().map(|(index, rect)| Artboard { id: index as u32 + 1, rect, ..template.clone() }).collect();
+        let placed = glyph_artboard_room(&doc, 275., 275.).expect("the 288 point strip fits this glyph artboard");
+        assert_eq!((placed.width(), placed.height()), (275., 275.));
+        assert!([placed.x0, placed.y0, placed.x1, placed.y1].into_iter().all(|edge| edge.abs() <= MAX_COORD));
+        assert!(doc.artboards.iter().all(|board| board.rect.intersect(placed).area() <= 0.));
+        assert_eq!(glyph_artboard_room(&doc, 300., 300.), None);
+        doc.artboards[4].name = "A".into();
+        let expected = serde_json::json!({"name": "U+0042", "x": placed.x0, "y": placed.y0, "width": 275., "height": 275.});
+        assert_eq!(glyph_artboard_parameters(&doc, 'B').unwrap(), expected);
+        doc.artboards[4].rect = Rect::new(-MAX_COORD, -MAX_COORD, -MAX_COORD + 300., -MAX_COORD + 300.);
+        assert_eq!(glyph_artboard_parameters(&doc, 'B').unwrap_err(), "No room on the canvas for this glyph artboard.");
+    }
+
     #[test]
     fn settings_survive_native_save_and_skip_unchanged_edits() -> Result<(), String> {
         let older: Studio = serde_json::from_value(serde_json::json!({"family":"Proof"})).map_err(|e| e.to_string())?;
