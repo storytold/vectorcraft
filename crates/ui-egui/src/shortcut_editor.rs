@@ -580,6 +580,7 @@ const GROUPS: &[(&str, &str)] = &[
     ("ui.spotColors", "Window › Swatches"),
     ("ui.symbolOptions", "Window › Symbols"),
     ("ui.tateChuYokoSettings", "Window › Character"),
+    ("ui.transform.", "Window › Transform"),
     ("ui.warichuSettings", "Window › Character"),
 ];
 
@@ -3118,6 +3119,14 @@ mod tests {
         assert!(!listed(&Overrides::default(), &entry) && listed(&saved, &entry));
         assert!(needs_a_value("document.setUnits"));
         assert!(crate::palette::items().iter().all(|(_, id)| id != "document.setUnits"));
+    }
+
+    #[test]
+    fn percentage_scaling_is_listed_under_the_transform_panel() {
+        let scale = entry(crate::panels::transform::SCALE_PERCENTAGE).expect("percentage scaling has a shortcut entry");
+        assert_eq!(scale.group, "Window › Transform");
+        assert!(listed(&Overrides::default(), &scale));
+        assert_ne!(scale.group, entry("object.scale").unwrap().group, "panel scaling keeps its own reference point");
     }
 
     /// A command no menu holds is grouped under the menu path of the item of the menu bar that runs

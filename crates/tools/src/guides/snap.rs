@@ -169,7 +169,7 @@ impl PointSnap {
     /// window as targets ([`Targets::for_drawing`]), live text as Snap to Glyph asks.
     pub fn drawn(cx: &ToolContext) -> Self {
         let glyphs = (cx.snap_to_glyph && cx.smart_guides && cx.alignment_guides).then_some(cx.glyph_snap);
-        Self::new(cx, || Targets::for_drawing(cx.doc, &[], visible(cx), glyphs))
+        Self::new(cx, || Targets::for_drawing_in_view(cx.doc, &[], visible(cx), glyphs, cx.hit_options()))
     }
 
     /// Where `p` goes, and the guides showing why.
@@ -185,7 +185,7 @@ impl PointSnap {
             return (keep(Point::new(p.x.round(), p.y.round())), vec![]);
         }
         if cx.snap_to_grid {
-            return (keep(craft_geom::snap::snap_point_to_grid(p, cx.grid_step())), vec![]);
+            return (keep(cx.snap_grid_point(p)), vec![]);
         }
         match &self.targets {
             Some((t, tol)) => t.snap_from(p, from, cx.tol(*tol)),
@@ -195,8 +195,8 @@ impl PointSnap {
 
     /// Snap a bounding-box resize ([`Targets::snap_scale`]) as [`Self::snap`] snaps a point. With
     /// Snap to Pixel on for scaling, the corner or side the handle moves lines up with whole
-    /// pixels, and with Snap to Grid on it lines up with the nearest gridline, however far that
-    /// is; neither shows guides. Otherwise the handle snaps to the targets [`Self::scaling`]
+    /// pixels, and with Snap to Grid on it lines up with a gridline within the grid tolerance.
+    /// Neither shows guides. Otherwise the handle snaps to the targets [`Self::scaling`]
     /// gathered. With Smart Guides and Use Preview Bounds on, the edges of the selection's
     /// geometric bounds line up with the targets, which are the other art's geometric bounds, while
     /// the handle stays on the visual box (#6436). The margins between the two boxes keep their
@@ -219,9 +219,8 @@ impl PointSnap {
         };
         if let Some(step) = step {
             let moved = Handle::ALL.map(|h| bx.to_doc() * (a * h.pos(bx.rect)));
-            // Every point the handle moves is within half a step of a gridline, so a tolerance of
-            // one step always finds one.
-            return (Targets::grid_lines(moved, step).snap_scale(bx, handle, a, proportional, from_center, step).0, vec![]);
+            let tolerance = if cx.snaps_to_pixel(PixelOp::Scaling) { step } else { cx.grid_tolerance() };
+            return (Targets::grid_lines(moved, step).snap_scale(bx, handle, a, proportional, from_center, tolerance).0, vec![]);
         }
         // The geometric box lines up when it turns with the box the handle drags.
         let edges = self.edges.filter(|g| (g.angle - bx.angle).abs() <= 1e-9).map(|g| (g.rect, !cx.scale_strokes));
@@ -368,7 +367,8 @@ struct SnapKey {
     revision: (u64, u64),
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
-    view: [bool; 7],
+    isolation: Option<NodeId>,
+    view: [bool; 9],
     /// The Snap to Glyph options while it gives guides.
     snap_to_glyph: Option<GlyphSnap>,
     style: GuideStyle,
@@ -381,14 +381,17 @@ impl SnapKey {
             revision: cx.revision,
             exclude: exclude.to_vec(),
             screen: cx.screen,
+            isolation: cx.isolation,
             view: [
                 cx.smart_guides,
                 cx.snap_to_point,
                 cx.snaps_to_pixel(PixelOp::Drawing),
                 cx.snap_to_grid,
+                cx.snap_to_grid && cx.force_snap_to_grid,
                 cx.guides,
                 cx.snap_tangent,
                 cx.snap_perpendicular,
+                cx.outline,
             ],
             snap_to_glyph: (cx.snap_to_glyph && cx.smart_guides && cx.alignment_guides).then_some(cx.glyph_snap),
             style: GuideStyle::of(cx),
@@ -405,7 +408,8 @@ impl SnapKey {
 pub(crate) struct SnapSettings {
     screen: Option<ScreenFrame>,
     zoom: f64,
-    view: [bool; 7],
+    isolation: Option<NodeId>,
+    view: [bool; 9],
     snap_to_glyph: Option<GlyphSnap>,
     alignment_lines: bool,
     tolerances: [f64; 2],
@@ -414,8 +418,8 @@ pub(crate) struct SnapSettings {
 
 impl SnapSettings {
     pub(crate) fn of(cx: &ToolContext) -> Self {
-        let SnapKey { screen, view, snap_to_glyph, style, tolerances, .. } = SnapKey::of(cx, &[]);
-        Self { screen, zoom: cx.zoom, view, snap_to_glyph, alignment_lines: style.lines, tolerances, angles: cx.construction_angles }
+        let SnapKey { screen, isolation, view, snap_to_glyph, style, tolerances, .. } = SnapKey::of(cx, &[]);
+        Self { screen, zoom: cx.zoom, isolation, view, snap_to_glyph, alignment_lines: style.lines, tolerances, angles: cx.construction_angles }
     }
 }
 
@@ -467,7 +471,7 @@ impl DrawSnap {
     /// Snap the point pressed at `p` onto the art's anchors and paths alone, within the Smart
     /// Guides snapping tolerance (the Knife's straight cut). The targets serve this press only.
     pub fn press_on_paths(&mut self, cx: &ToolContext, p: Point) -> Point {
-        let targets = Targets::for_drawing(cx.doc, &[], visible(cx), None).styled(cx).anchors_and_paths();
+        let targets = Targets::for_drawing_in_view(cx.doc, &[], visible(cx), None, cx.hit_options()).styled(cx).anchors_and_paths();
         self.targets = Some((None, PointSnap { targets: Some((targets, cx.snapping_tolerance)), op: PixelOp::Drawing, edges: None }));
         self.snap(cx, p, None)
     }
@@ -546,6 +550,12 @@ impl DrawSnap {
         &self.guides
     }
 
+    /// Matching artwork edges from the targets the last drawing pass already gathered.
+    pub(crate) fn parallel_edge(&self, cx: &ToolContext, a: Point, b: Point) -> Option<[Overlay; 2]> {
+        let (_, PointSnap { targets: Some((targets, _)), .. }) = self.targets.as_ref()? else { return None };
+        targets.parallel_edge(cx, a, b).map(|(_, lines)| lines)
+    }
+
     /// Hide the guides (the gesture ended).
     pub fn clear(&mut self) {
         self.guides.clear();
@@ -572,7 +582,7 @@ impl DrawSnap {
     }
 
     fn gather(&mut self, cx: &ToolContext, key: SnapKey) {
-        let snap = PointSnap::new(cx, || Targets::for_drawing(cx.doc, &key.exclude, visible(cx), key.snap_to_glyph));
+        let snap = PointSnap::new(cx, || Targets::for_drawing_in_view(cx.doc, &key.exclude, visible(cx), key.snap_to_glyph, cx.hit_options()));
         self.targets = Some((Some(key), snap));
     }
 

@@ -807,7 +807,7 @@ impl Gradient {
             [c, m, y, k, o]
         };
         if !self.method.is_classic() {
-            return Some(Ramp { stops: self.ink_mixes()?.into_iter().map(|(t, i, w, o)| (t, entry(i, w, o))).collect() });
+            return Some(Ramp::from_stops(self.ink_mixes()?.into_iter().map(|(t, i, w, o)| (t, entry(i, w, o))).collect()));
         }
         let mut stops = Vec::with_capacity(inks.len());
         for (i, s) in self.stops.iter().enumerate() {
@@ -818,7 +818,7 @@ impl Gradient {
                 stops.push((s.offset + (n.offset - s.offset) * s.midpoint, entry(i, 0.5, (s.opacity + n.opacity) / 2.0)));
             }
         }
-        Some(Ramp { stops })
+        Some(Ramp::from_stops(stops))
     }
     /// The same ramp the other way round: the stops in reverse order at mirrored offsets, each
     /// segment's midpoint mirrored with it, and a hue method turned the other way (red to blue
@@ -1526,6 +1526,9 @@ impl GradientPaint {
 /// vector gradients mix them). `N` counts the channels, with opacity last.
 pub struct Ramp<const N: usize = 4> {
     stops: Vec<(f32, [f32; N])>,
+    // Record-high span ends, with their original stop indices. Binary search preserves the
+    // first matching window even for unsorted offsets; NaN never ends a matching window.
+    ends: Vec<(f32, usize)>,
 }
 
 impl Ramp {
@@ -1537,11 +1540,21 @@ impl Ramp {
                 (t, [r, gr, b, o])
             })
             .collect();
-        Self { stops }
+        Self::from_stops(stops)
     }
 }
 
 impl<const N: usize> Ramp<N> {
+    fn from_stops(stops: Vec<(f32, [f32; N])>) -> Self {
+        let mut ends: Vec<(f32, usize)> = vec![];
+        for (i, (t, _)) in stops.iter().enumerate().skip(1) {
+            if !t.is_nan() && ends.last().is_none_or(|(last, _)| t > last) {
+                ends.push((*t, i));
+            }
+        }
+        Self { stops, ends }
+    }
+
     /// Unpremultiplied colour and opacity at `t`, padded past the ends (transparent black
     /// without stops).
     pub fn at(&self, t: f32) -> [f32; N] {
@@ -1550,12 +1563,15 @@ impl<const N: usize> Ramp<N> {
         if t.partial_cmp(&t0) != Some(std::cmp::Ordering::Greater) {
             return first;
         }
-        for w in self.stops.windows(2) {
-            let ((a, ca), (b, cb)) = (w[0], w[1]);
-            if t <= b {
-                let u = if b > a { (t - a) / (b - a) } else { 1.0 };
-                return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
-            }
+        let span = self.ends.partition_point(|(end, _)| {
+            #[cfg(test)]
+            RAMP_COMPARISONS.with(|n| n.set(n.get() + 1));
+            *end < t
+        });
+        if let Some(&(_, i)) = self.ends.get(span) {
+            let ((a, ca), (b, cb)) = (self.stops[i - 1], self.stops[i]);
+            let u = if b > a { (t - a) / (b - a) } else { 1.0 };
+            return std::array::from_fn(|k| ca[k] + (cb[k] - ca[k]) * u);
         }
         self.stops.last().map_or([0.0; N], |s| s.1)
     }
@@ -1580,6 +1596,11 @@ fn mix32(mut v: u32) -> u32 {
 pub fn dither_noise(x: u32, y: u32, channel: u32) -> f32 {
     let h = mix32(x ^ mix32(y ^ mix32(channel ^ DITHER_SEED)));
     ((h & 0xffff) as f32 + (h >> 16) as f32) / 65535.0 - 1.0
+}
+
+#[cfg(test)]
+thread_local! {
+    static RAMP_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

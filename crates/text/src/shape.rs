@@ -58,6 +58,8 @@ pub(crate) struct SGlyph {
     /// Outline scale (font units -> points).
     pub sx: f64,
     pub sy: f64,
+    /// Em used for character spacing, unscaled in vertical type.
+    pub spacing_em: f64,
     /// Baseline shift in points (positive = up).
     pub bshift: f64,
     /// Character rotation in degrees (counter-clockwise).
@@ -1487,6 +1489,7 @@ fn inline_glyph(
         // character of its run's size, whatever its scale (see `layout::glyph_em`).
         sx: if km.is_finite() { km * vs } else { 0.0 },
         sy: if km.is_finite() { km * vs } else { 0.0 },
+        spacing_em,
         bshift: if st.baseline_shift.is_finite() { st.baseline_shift } else { 0.0 },
         rotation: 0.0,
         ascent: ascent.max(mid + h * 0.5),
@@ -2013,6 +2016,7 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
             tsume: 0.0,
             sx: k * hs,
             sy: k * vs,
+            spacing_em,
             bshift: gst.baseline_shift + pos_shift,
             rotation: gst.rotation,
             ascent,

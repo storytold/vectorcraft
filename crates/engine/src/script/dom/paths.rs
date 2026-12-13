@@ -377,29 +377,13 @@ pub(super) fn flush(h: &super::Host) -> std::result::Result<(), HostError> {
         subs.iter().map(|sp| json!({"anchors": sp.anchors.iter().map(anchor_json).collect::<Vec<_>>(), "closed": sp.closed})).collect();
     super::atomically(h, |h| {
         // The anchors and segments the new points no longer have leave the selection before the
-        // points are written. The undo step of the edit keeps the selection from before that, so
-        // undoing it selects them again.
+        // points are written, as `path.setAnchors` takes them out when the journal plays again, so
+        // the command leaves the selection as it is here. The undo step of the edit keeps the
+        // selection from before that, so undoing it selects them again.
         let mut kept = None;
         if let Some(st) = h.session.borrow_mut().document_mut(item.doc.uid) {
             kept = Some(st.selection.clone());
-            let selection = &mut st.selection;
-            if let Some(anchors) = selection.anchors.get_mut(&item.id) {
-                anchors.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.anchors.len()));
-            }
-            if let Some(segments) = selection.segments.get_mut(&item.id) {
-                segments.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.segment_count()));
-                if segments.is_empty() {
-                    selection.segments.remove(&item.id);
-                }
-            }
-            if selection.key_anchor.is_some_and(|(id, (s, i))| id == item.id && !subs.get(s).is_some_and(|sp| i < sp.anchors.len())) {
-                selection.key_anchor = None;
-            }
-            if (selection.contains(item.id) || selection.anchors.contains_key(&item.id) || selection.segments.contains_key(&item.id))
-                && (selection.anchors.get(&item.id).is_some_and(|a| a.is_empty()) || subs.iter().all(|sp| sp.anchors.is_empty()))
-            {
-                selection.remove(item.id);
-            }
+            crate::cmd::forget_lost_points(&mut st.selection, item.id, &subs);
             if kept.as_ref().is_some_and(|before| *before == st.selection) {
                 kept = None;
             }
@@ -784,6 +768,8 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
                 }
             }
         }
+        // The document's type is set in its own composite fonts, also when it is not in front.
+        let _lent = (!in_mask.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
         let mut geometry = std::collections::HashSet::new();
         let mut masks = Vec::new();
         for n in nodes.into_iter().rev() {

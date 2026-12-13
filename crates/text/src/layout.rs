@@ -421,7 +421,8 @@ impl Ctx<'_> {
         let pen = left + para.first_line_indent + marker.iter().map(|g| g.adv).sum::<f64>();
         let to_indent = left - pen;
         let stop_before_indent = para.tabs.iter().any(|t| t.position > pen + EPS && t.position < left - EPS);
-        tab.adv = if to_indent > EPS && !stop_before_indent { to_indent } else { tab_advance(&para.tabs, 0.0, pen, sg.iter()).0 };
+        tab.adv =
+            if to_indent > EPS && !stop_before_indent { to_indent } else { tab_advance(&para.tabs, para.tab_interval(), 0.0, pen, sg.iter()).0 };
         if para.list.is_some_and(|l| l.align == ListAlign::Right) {
             marker.insert(0, tab);
         } else {
@@ -806,6 +807,7 @@ mod emit_kashida_mark_last {
             tsume: 0.0,
             sx: face.upem.recip() * 48.0,
             sy: face.upem.recip() * 48.0,
+            spacing_em: 48.0,
             bshift: 0.0,
             rotation: 0.0,
             ascent: 40.0,
@@ -874,6 +876,7 @@ mod emit_kashida_mark_last {
             tsume: 0.0,
             sx: face.upem.recip() * 48.0,
             sy: face.upem.recip() * 48.0,
+            spacing_em: 48.0,
             bshift: 0.0,
             rotation: 0.0,
             ascent: 40.0,

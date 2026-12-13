@@ -642,7 +642,7 @@ pub(crate) fn freehand_brushed(s: &mut Session, p: &Value, brush_name: Option<&s
         // Paintbrush send it, by their Close Paths When Ends Are Within and Alt at the release.
         // Left out, an extending stroke that ends within four Fidelities of the path's other end
         // closes it: at least 6 pt and at most 400 pt, whatever the Fidelity it is fitted at.
-        let close_tol = (tol * 4.0).clamp(6.0, 400.0);
+        let close_tol = vectorcraft_tools::draw2::closing_reach(tol);
         let near_first = pts.last().is_some_and(|p| p.distance(first) <= close_tol);
         let wants_close = if p.get("closed").is_some_and(|v| !v.is_null()) { closed } else { near_first };
         let closing = connect.is_none() && sp.anchors.len() >= 2 && wants_close;
@@ -978,7 +978,7 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
         let from = if only_selection { &st.selection } else { &all };
         // A fitted stroke can curve outside the points' bounds, so the area also takes in the shape.
         let area = region.control_bounds().map_or_else(|| poly_bounds(&pts, reach), |b| b.union(poly_bounds(&pts, reach)));
-        for id in target_paths(&st.doc, from, area) {
+        for id in target_paths(st, from, area) {
             let Some(n) = st.doc.node(id) else { continue };
             if !blob_match(n, &paint) {
                 continue;

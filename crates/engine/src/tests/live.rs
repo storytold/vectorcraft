@@ -1164,6 +1164,107 @@ fn a_mesh_tool_click_keeps_a_stars_points() {
     }
 }
 
+/// Create Gradient Mesh leaves a compound path of several paths, and a path of several subpaths,
+/// as it is (a mesh has one outline and no holes), lists it in `skipped` and gives the reasons in
+/// `warning` when other objects convert, and fails with no undo step when nothing else does; a compound path of one path
+/// still converts.
+#[test]
+fn create_gradient_mesh_refuses_a_compound_path_of_several_subpaths() {
+    let mut s = session();
+    let (outer, inner) = (rect(&mut s, 0.0, 0.0, 100.0, 100.0), rect(&mut s, 25.0, 25.0, 50.0, 50.0));
+    sel(&mut s, &[outer, inner]);
+    let ring = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let two = id_of(&s.execute("path.create", &json!({"d": "M200 0L300 0L300 100L200 100ZM400 0L500 0L500 100L400 100Z"})).unwrap());
+    for id in [ring, two] {
+        sel(&mut s, &[id]);
+        let before = s.doc().unwrap().doc.clone();
+        let undos = undo_len(&s);
+        let e = s.execute("object.mesh.create", &json!({"rows": 2, "cols": 2})).unwrap_err().to_string();
+        assert!(e.contains("can't become a gradient mesh: release it first"), "{e}");
+        assert!(s.execute("object.mesh.create", &json!({"at": [50, 10]})).is_err());
+        assert_eq!(*s.doc().unwrap().doc, *before);
+        assert_eq!(undo_len(&s), undos);
+    }
+    let plain = rect(&mut s, 0.0, 200.0, 100.0, 100.0);
+    let one = rect(&mut s, 200.0, 200.0, 100.0, 100.0);
+    let one = one_member_compound(&mut s, one);
+    sel(&mut s, &[ring, plain, one, two]);
+    let r = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    let mut ids: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|k| k.as_u64().unwrap()).collect();
+    ids.sort();
+    let mut want = [plain.0, one.0];
+    want.sort();
+    assert_eq!(ids, want);
+    let skipped: std::collections::BTreeMap<u64, String> =
+        r["skipped"].as_array().unwrap().iter().map(|k| (k["id"].as_u64().unwrap(), k["reason"].as_str().unwrap().to_string())).collect();
+    assert_eq!(skipped.len(), 2);
+    assert!(skipped[&ring.0].contains("a compound path can't become a gradient mesh"), "{skipped:?}");
+    assert!(skipped[&two.0].contains("a path of several subpaths can't become a gradient mesh"), "{skipped:?}");
+    let warning = r["warning"].as_str().unwrap_or_default();
+    assert_eq!(warning, format!("{}; {}", skipped[&ring.0], skipped[&two.0]), "{r}");
+    assert!(matches!(node(&s, ring).kind, NodeKind::Compound { .. }));
+    assert!(matches!(node(&s, two).kind, NodeKind::Path { .. }));
+    assert!(matches!(node(&s, one).kind, NodeKind::Mesh(_)));
+    // Two compound paths skipped for the same reason give that reason once.
+    let (outer, inner) = (rect(&mut s, 0.0, 400.0, 100.0, 100.0), rect(&mut s, 25.0, 425.0, 50.0, 50.0));
+    sel(&mut s, &[outer, inner]);
+    let ring2 = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let plain2 = rect(&mut s, 200.0, 400.0, 100.0, 100.0);
+    sel(&mut s, &[ring, ring2, plain2]);
+    let r = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    assert_eq!(r["skipped"].as_array().map(Vec::len), Some(2), "{r}");
+    assert_eq!(r["warning"].as_str(), Some(skipped[&ring.0].as_str()), "{r}");
+}
+
+/// Create Gradient Mesh and a Mesh tool click refuse a second outline when a round or projecting
+/// stroke cap draws a dot at a closed one-anchor subpath. An inside-aligned dot outside the fill
+/// area, an undrawn one-anchor subpath, and an empty subpath allow conversion.
+#[test]
+fn create_gradient_mesh_keeps_a_path_with_a_stroked_dot() {
+    use vectorcraft_doc::{LineCap, StrokeAlign};
+
+    for (closed, cap, align, x, draws_dot) in [
+        (true, LineCap::Round, StrokeAlign::Center, 140.0, true),
+        (true, LineCap::Square, StrokeAlign::Center, 140.0, true),
+        (true, LineCap::Butt, StrokeAlign::Center, 140.0, false),
+        (false, LineCap::Round, StrokeAlign::Center, 140.0, false),
+        (true, LineCap::Round, StrokeAlign::Outside, 140.0, true),
+        (true, LineCap::Round, StrokeAlign::Inside, 140.0, false),
+        (true, LineCap::Round, StrokeAlign::Inside, 40.0, true),
+    ] {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+        s.edit("Add subpaths", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.cap = cap;
+            stroke.align = align;
+            stroke.width = 4.0;
+            let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
+            path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(x, 40.0)], closed));
+            path.subpaths.push(craft_geom::SubPath::new(Vec::new(), true));
+            Ok(())
+        })
+        .unwrap();
+        sel(&mut s, &[id]);
+        if draws_dot {
+            let before = s.doc().unwrap().doc.clone();
+            let undos = undo_len(&s);
+            for params in [json!({"rows": 1, "cols": 1}), json!({"at": [50, 50]})] {
+                let err = s.execute("object.mesh.create", &params).unwrap_err().to_string();
+                assert!(err.contains("a path of several subpaths can't become a gradient mesh"), "{err}");
+                assert_eq!(*s.doc().unwrap().doc, *before);
+                assert_eq!(undo_len(&s), undos);
+            }
+        } else {
+            let r = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+            assert_eq!(r["ids"], json!([id.0]));
+            assert!(matches!(node(&s, id).kind, NodeKind::Mesh(_)));
+        }
+    }
+}
+
 /// A mesh point's `color` with an alpha part (`#rrggbbaa` or `#rgba`) is refused and changes
 /// nothing, also when `opacity` is given and when Add Mesh Line takes it; `#rrggbb` still sets it.
 #[test]
@@ -1797,4 +1898,156 @@ fn cmyk_mesh_point_colour_keeps_k() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(fills.iter().all(|f| f.len() == 4 && f[0] < 1.5 / 255.0), "no cyan from a CMY black: {fills:?}");
     assert!(fills.iter().any(|f| f[3] > 0.8), "the black corner prints on K: {fills:?}");
+}
+
+/// A CMYK document with spot swatch `Gold` and a 1 × 1 mesh made from a 37% tint of it.
+fn gold_mesh() -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 226.77, "height": 170.08, "colorMode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Gold", "color": {"c": 0, "m": 20, "y": 80, "k": 10}, "spot": true})).unwrap();
+    let a = rect(&mut s, 28.35, 28.35, 170.08, 113.39);
+    s.execute("paint.setStroke", &json!({"ids": [a.0], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": "Gold", "tint": 37})).unwrap();
+    s.execute("object.mesh.create", &json!({"ids": [a.0], "rows": 1, "cols": 1})).unwrap();
+    (s, a)
+}
+
+/// The spot swatch `gold_mesh`'s mesh keeps, from its first point.
+fn mesh_link(s: &Session, a: NodeId) -> (Color, Option<String>, f32) {
+    let q = mesh_of(s, a).points[0].clone();
+    (q.color, q.swatch, q.tint)
+}
+
+/// Whether `document.exportPdf` writes a `Gold` plate (with no warnings).
+fn pdf_has_gold(s: &mut Session) -> bool {
+    let v = s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap();
+    assert_eq!(v["warnings"], json!([]));
+    let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    text.contains("/Separation/Gold") || text.contains("/Separation /Gold")
+}
+
+/// A mesh made from a tint of a spot swatch stays linked to it: an edit of the swatch recolors
+/// the points at their tint, and the PDF writes them on the swatch's own plate.
+#[test]
+fn a_mesh_of_a_spot_tint_follows_its_swatch_and_prints_on_its_plate() {
+    let (mut s, a) = gold_mesh();
+    let base = s.doc().unwrap().doc.global_color("Gold").unwrap();
+    assert_eq!(mesh_link(&s, a), (base.tinted(0.37), Some("Gold".into()), 0.37));
+    assert!(pdf_has_gold(&mut s));
+    let (inks, _) = pdf_fill_colours(&mut s);
+    let Color::Cmyk { m, y, k, .. } = base.tinted(0.37) else { panic!("{base:?}") };
+    assert!(inks.iter().any(|f| f.len() == 4 && (f[1] - m).abs() < 0.01 && (f[2] - y).abs() < 0.01 && (f[3] - k).abs() < 0.01), "{inks:?}");
+
+    let r = s.execute("swatch.edit", &json!({"name": "Gold", "color": {"c": 90, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(r["relinked"], 4, "each of the mesh's points");
+    let base = s.doc().unwrap().doc.global_color("Gold").unwrap();
+    assert_eq!(mesh_link(&s, a), (base.tinted(0.37), Some("Gold".into()), 0.37));
+    assert!(pdf_has_gold(&mut s));
+
+    // See-through points, and Expand, are written as flat pieces on the same plate.
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "opacity": 0.5})).unwrap();
+    assert_eq!(mesh_link(&s, a).1.as_deref(), Some("Gold"), "an opacity leaves the color");
+    assert!(pdf_has_gold(&mut s));
+    sel(&mut s, &[a]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    assert!(pdf_has_gold(&mut s));
+}
+
+/// The colors a spot mesh's separations read carry the swatch link, a deleted swatch unlinks
+/// them, and a pasted mesh brings its swatch along.
+#[test]
+fn a_spot_meshs_link_reaches_separations_paste_and_delete_swatch() {
+    let (mut s, a) = gold_mesh();
+    let mut links = vec![];
+    let mut n = node(&s, a);
+    vectorcraft_doc::inks::map_node_colors(&mut n, &mut |c, link| {
+        links.push(link.map(|(name, tint)| (name.to_string(), tint)));
+        *c
+    });
+    assert!(links.len() >= 4 && links.iter().all(|l| *l == Some(("Gold".into(), 0.37))), "{links:?}");
+
+    sel(&mut s, &[a]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.swatch("Gold").is_some_and(|w| w.spot), "the swatch came along");
+    let pasted = s.doc().unwrap().selection.objects[0];
+    assert_eq!(mesh_link(&s, pasted).1.as_deref(), Some("Gold"));
+
+    let before = mesh_link(&s, pasted).0;
+    s.execute("swatch.delete", &json!({"names": ["Gold"]})).unwrap();
+    assert_eq!(mesh_link(&s, pasted), (before, None, 1.0));
+}
+
+/// Mesh points take a swatch's link from `paint.setFill` and from the `swatch` of
+/// `object.mesh.setPointColor` and `object.mesh.addLine`; a plain color drops it.
+#[test]
+fn mesh_points_take_and_drop_swatch_links() {
+    let (mut s, a) = gold_mesh();
+    let links = |s: &Session| mesh_of(s, a).points.iter().map(|q| q.swatch.clone().map(|n| (n, q.tint))).collect::<Vec<_>>();
+    let gold = |t: f32| Some(("Gold".to_string(), t));
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(links(&s), [None, gold(0.37), gold(0.37), gold(0.37)]);
+    // A spot ink next to a process ink: both go in one DeviceN space.
+    let v = s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap();
+    assert_eq!(v["warnings"], json!([]));
+    let text = String::from_utf8_lossy(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()).into_owned();
+    assert!(text.contains("/DeviceN [/Cyan /Gold]") || text.contains("/DeviceN[/Cyan/Gold]"), "no DeviceN space of Cyan and Gold");
+
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "swatch": "Gold", "tint": 80})).unwrap();
+    assert_eq!(links(&s), [gold(0.8), gold(0.37), gold(0.37), gold(0.37)]);
+    for bad in [json!({"tint": 80}), json!({"swatch": "None such"}), json!({"swatch": 3}), json!({"swatch": "Gold", "tint": "80"})] {
+        let mut p = json!({"id": a.0, "index": 0});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(s.execute("object.mesh.setPointColor", &p).is_err(), "{bad}");
+    }
+    let r = s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 100, "y": 80, "swatch": "Gold", "tint": 10})).unwrap();
+    let i = r["index"].as_u64().unwrap() as usize;
+    assert_eq!(links(&s)[i], gold(0.1));
+    assert!(links(&s).iter().all(Option::is_some), "the new lines' points keep the ink: {:?}", links(&s));
+
+    // The point picked with the Mesh tool.
+    sel(&mut s, &[a]);
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    let q = mesh_of(&s, a).points[0].p;
+    for kind in [vectorcraft_tools::PointerKind::Down, vectorcraft_tools::PointerKind::Up] {
+        s.pointer(&vectorcraft_tools::PointerEvent::new(kind, q.x, q.y), v).unwrap();
+    }
+    s.execute("paint.setFill", &json!({"swatch": "Gold", "tint": 60})).unwrap();
+    assert_eq!(links(&s)[0], gold(0.6));
+    assert_eq!(s.proxy_paints().0, s.active().unwrap().doc.tint_paint("Gold", 0.6).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#123456", "keepModel": true})).unwrap();
+    assert_eq!(s.proxy_paints().0, Paint::solid(Color::from_hex("#123456").unwrap()));
+}
+
+/// A null swatch fails before either coloring a point or adding lines; saved steps keep omission semantics.
+#[test]
+fn mesh_swatch_params_reject_null_before_editing() {
+    for (command, fields) in [("object.mesh.setPointColor", json!({"index": 0})), ("object.mesh.addLine", json!({"x": 100, "y": 80}))] {
+        let (mut s, id) = gold_mesh();
+        let mut params = fields;
+        params["id"] = json!(id.0);
+        params["color"] = json!("#123456");
+        params["keepModel"] = json!(true);
+        let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        for value in [Value::Null, json!(3), json!(true)] {
+            params["swatch"] = value;
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains("`swatch`"), "{command}: {error}");
+            assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before, "{command} {params}");
+        }
+        params.as_object_mut().unwrap().remove("swatch");
+        s.execute(command, &params).unwrap();
+        assert_ne!(s.doc().unwrap().doc, before.0, "omitting the swatch allows the color edit");
+        params["swatch"] = Value::Null;
+        params["color"] = json!("#abcdef");
+        s.replay(command, &params).unwrap();
+        assert!(mesh_of(&s, id).points.iter().any(|p| p.swatch.is_none() && p.color.to_hex() == "#abcdef"));
+        params["swatch"] = json!("Gold");
+        params["tint"] = json!(80);
+        s.execute(command, &params).unwrap();
+        assert!(mesh_of(&s, id).points.iter().any(|p| p.swatch.as_deref() == Some("Gold") && (p.tint - 0.8).abs() < 1e-6));
+    }
 }

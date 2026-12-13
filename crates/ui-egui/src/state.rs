@@ -603,6 +603,10 @@ pub struct UiState {
     /// Type › Find Font…'s last Find In choice (`find_font::FIND_IN`), kept while the app runs.
     #[serde(skip)]
     pub find_font_in: String,
+    #[serde(skip)]
+    pub(crate) font_studio: Option<crate::font_studio::Studio>,
+    #[serde(skip)]
+    pub(crate) font_drafts: std::collections::BTreeMap<u64, crate::font_studio::Studio>,
     /// Ellipse Properties' Constrain Pie Angle link (Transform and Properties panels): a Pie Start
     /// or End Angle typed while it is on keeps each selected ellipse's pie span. Kept while the app
     /// runs; off at every launch.
@@ -973,6 +977,11 @@ pub struct UiState {
     /// ([`crate::panels::color::deserialize_panel_state`]).
     #[serde(default, deserialize_with = "crate::panels::color::deserialize_panel_state")]
     pub color_panel: craft::color_ui::ui::ColorPanelState,
+    /// Hide Options and Show Recent Colors of the Color panel in pop-ups: the Fill and Stroke chips' Color Mixer and
+    /// the gradient stop's, which has no Recent Colors row (`ui.colorPanel {popup: true}`). A missing or unreadable value shows both
+    /// ([`crate::panels::color::deserialize_popup_view`]).
+    #[serde(default, deserialize_with = "crate::panels::color::deserialize_popup_view")]
+    pub color_popup: crate::panels::color::PopupView,
     /// The Color Wheel panel's session state. Not saved.
     #[serde(skip)]
     pub color_wheel_panel: crate::panels::color_wheel::WheelUi,
@@ -1559,6 +1568,8 @@ impl Default for UiState {
             library_search: String::new(),
             color_settings_scroll: false,
             find_font_in: String::new(),
+            font_studio: None,
+            font_drafts: Default::default(),
             constrain_pie_angle: false,
             learn: Default::default(),
             discover: Default::default(),
@@ -1660,6 +1671,7 @@ impl Default for UiState {
             align_to: Default::default(),
             align_spacing: 0.0,
             color_panel: Default::default(),
+            color_popup: Default::default(),
             color_wheel_panel: Default::default(),
             color_themes_panel: Default::default(),
             color_guide_panel: Default::default(),
