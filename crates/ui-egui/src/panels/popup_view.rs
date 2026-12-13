@@ -49,10 +49,17 @@ fn exchange(ui: &mut UiState) {
 
 /// Runs `work` with the pop-ups' settings in place of the panels'.
 pub(crate) fn with<R>(app: &mut VectorcraftApp, work: impl FnOnce(&mut VectorcraftApp) -> R) -> R {
+    struct RestorePanelView<'a>(&'a mut VectorcraftApp);
+
+    impl Drop for RestorePanelView<'_> {
+        fn drop(&mut self) {
+            exchange(&mut self.0.ui);
+        }
+    }
+
     exchange(&mut app.ui);
-    let out = work(app);
-    exchange(&mut app.ui);
-    out
+    let scope = RestorePanelView(app);
+    work(&mut *scope.0)
 }
 
 /// Draws the panel `body` in a pop-up.

@@ -55,6 +55,25 @@ fn open_popup_menu(bar: &mut Panel, bar_menu: Rect) {
     bar.click_role_nth("Panel menu", Role::BUTTON, index);
 }
 
+#[test]
+fn a_panic_in_a_popup_restores_the_docked_panels_options() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    let mut app = app_with_rect();
+    app.ui.character_hide_options = true;
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        popup_view::with(&mut app, |app| {
+            assert!(!app.ui.character_hide_options, "the popup starts with its own options");
+            app.ui.paragraph_hide_options = true;
+            panic!("the popup body did not finish");
+        });
+    }));
+    assert!(panic.is_err());
+    assert!(app.ui.character_hide_options, "the docked panel keeps its options");
+    assert!(!app.ui.paragraph_hide_options, "the popup does not change the docked panel's options");
+    popup_view::with(&mut app, |app| assert!(app.ui.paragraph_hide_options, "the popup keeps its last options"));
+}
+
 /// Hide Options in a panel's menu leaves the options of that panel's Control bar pop-up, which has no Show Options,
 /// in place, and hides them in the panel.
 #[test]
