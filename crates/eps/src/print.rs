@@ -55,6 +55,65 @@ pub struct PrintJob {
     pub flatness: Option<f64>,
     /// How the type is written: as outlines, or shown through fonts.
     pub fonts: PrintFonts,
+    /// How image data is sent.
+    pub data: DataFormat,
+}
+
+/// How a PostScript file carries its image data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DataFormat {
+    /// ASCII85 text: every byte of the file is 7-bit text.
+    #[default]
+    Ascii,
+    /// The image bytes in counted `%%BeginData` blocks. Reused Level 2 images stay in ASCII85 arrays.
+    Binary,
+}
+
+/// What reads an image's data in ASCII ([`DataFormat::Ascii`]): the scene writes each image as
+/// this procedure, then the data and its `~>` end.
+const ASCII_SOURCE: &str = "{ /VCsrc currentfile /ASCII85Decode filter def\n";
+/// The end of that procedure, right before the data.
+const SOURCE_END: &str = "VCsrc flushfile } exec\n";
+
+/// `program` with the ASCII85 data of each image the scene wrote as raw bytes
+/// ([`DataFormat::Binary`]), and whether any was.
+fn to_binary(program: &str) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(program.len());
+    let mut rest = program;
+    let mut any = false;
+    while let Some(at) = rest.find(ASCII_SOURCE) {
+        // The procedure starts a line (strings escape line ends, so no type can hold it).
+        let starts_line = at == 0 || rest.as_bytes().get(at - 1) == Some(&b'\n');
+        let tail = &rest[at + ASCII_SOURCE.len()..];
+        let converted = tail.find(SOURCE_END).filter(|_| starts_line).and_then(|end| {
+            let header = &tail[..end];
+            let data_at = end + SOURCE_END.len();
+            let close = tail.get(data_at..)?.find("~>")?;
+            let bytes = ps::ascii85_decode(tail.get(data_at..data_at + close + 2)?)?;
+            // The line end the ASCII85 writer puts after `~>`.
+            let after = data_at + close + 2;
+            let after = after + usize::from(tail.as_bytes().get(after) == Some(&b'\n'));
+            // `count string /SubFileDecode`, as Level 2 takes it: the next `count` bytes.
+            let mut block = format!("{{ /VCsrc currentfile {} () /SubFileDecode filter def\n", bytes.len()).into_bytes();
+            block.extend_from_slice(header.as_bytes());
+            block.extend_from_slice(SOURCE_END.as_bytes());
+            block.extend_from_slice(&bytes);
+            Some((block, after))
+        });
+        let Some((block, after)) = converted else {
+            out.extend_from_slice(&rest.as_bytes()[..at + ASCII_SOURCE.len()]);
+            rest = tail;
+            continue;
+        };
+        out.extend_from_slice(&rest.as_bytes()[..at]);
+        out.extend_from_slice(format!("%%BeginData: {} Binary Bytes\n", block.len()).as_bytes());
+        out.extend_from_slice(&block);
+        out.extend_from_slice(b"\n%%EndData\n");
+        rest = &tail[after..];
+        any = true;
+    }
+    out.extend_from_slice(rest.as_bytes());
+    (out, any)
 }
 
 /// Every number of `a` finite?
@@ -164,6 +223,7 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
     let mut drawn = Vec::with_capacity(pages.len());
     let mut custom: Vec<(String, [f32; 4])> = vec![];
     let mut warnings: Vec<String> = vec![];
+    let mut has_image_arrays = false;
     let fonts = (job.fonts != PrintFonts::Outlines).then(|| RefCell::new(FontJob::new(job.fonts)));
     let mut used = UsedGlyphs::new();
     // Only the sheets `order` prints are drawn: the fonts, warnings and colors of the others stay
@@ -184,6 +244,7 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
             used.entry(face).or_default().extend(gids);
         }
         for page in found {
+            has_image_arrays |= page.has_image_arrays;
             for c in page.custom {
                 if !custom.iter().any(|(n, _)| *n == c.0) {
                     custom.push(c);
@@ -213,11 +274,28 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
         }
         setting_notes.append(&mut f.notes);
     }
+    if job.data == DataFormat::Binary && has_image_arrays {
+        setting_notes.push("Binary output sends Level 2 images placed more than once as ASCII85 text".into());
+    }
+    let mut binary = false;
+    let drawn: Vec<Vec<u8>> = drawn
+        .into_iter()
+        .map(|s| match job.data {
+            DataFormat::Ascii => s.into_bytes(),
+            DataFormat::Binary => {
+                let (bytes, any) = to_binary(&s);
+                binary |= any;
+                bytes
+            }
+        })
+        .collect();
     let (w, h) = pages.iter().fold((0.0f64, 0.0f64), |(w, h), p| (w.max(p.size.0), h.max(p.size.1)));
-    let size: usize = order.iter().filter_map(|i| drawn.get(*i)).map(String::len).sum();
-    let mut s = String::with_capacity(size + setup.len() + 4096);
+    let mut s = String::with_capacity(setup.len() + 4096);
     s.push_str("%!PS-Adobe-3.0\n"); // brand-ok: the DSC version line every conforming file starts with
     comments(&mut s, &job.title, job.created, job.level, &custom);
+    if binary {
+        s = s.replacen("%%DocumentData: Clean7Bit\n", "%%DocumentData: Binary\n", 1);
+    }
     // The printer's fonts the job needs, or the fonts it sends.
     let key = if job.fonts == PrintFonts::Resident { "%%DocumentNeededResources: " } else { "%%DocumentSuppliedResources: " };
     for (i, name) in resources.iter().enumerate() {
@@ -230,13 +308,16 @@ pub fn print(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<Eps
     s.push_str("%%EndProlog\n%%BeginSetup\n");
     s.push_str(&setup);
     s.push_str("%%EndSetup\n");
+    let size: usize = order.iter().filter_map(|i| drawn.get(*i)).map(Vec::len).sum();
+    let mut out = Vec::with_capacity(size + s.len() + 64 * order.len());
+    out.extend_from_slice(s.as_bytes());
     for (n, i) in order.iter().enumerate() {
         let page = drawn.get(*i).ok_or("a page out of range")?;
-        let _ = writeln!(s, "%%Page: {0} {0}", n + 1);
-        s.push_str(page);
+        out.extend_from_slice(format!("%%Page: {0} {0}\n", n + 1).as_bytes());
+        out.extend_from_slice(page);
     }
-    s.push_str("%%Trailer\n%%EOF\n");
-    Ok(EpsOutput { bytes: s.into_bytes(), warnings, setting_notes })
+    out.extend_from_slice(b"%%Trailer\n%%EOF\n");
+    Ok(EpsOutput { bytes: out, warnings, setting_notes })
 }
 
 /// The glyphs `pages` showed through the job's fonts, together.

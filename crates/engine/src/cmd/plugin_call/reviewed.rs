@@ -481,6 +481,7 @@ pub(super) const ALLOWED: &[&str] = &[
     "path.curvatureEdit",
     "path.cutAtAnchors",
     "path.deleteAnchors",
+    "path.editSegment",
     "path.eraseRegion",
     "path.eraseSegments",
     "path.freehand",
