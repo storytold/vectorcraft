@@ -114,6 +114,61 @@ fn paintbrush_sends_pen_pressure() {
     assert_eq!(stroke("pencil", [0.25, 0.5, 1.0]), json!([[0.0, 0.0], [40.0, 0.0], [80.0, 0.0]]));
 }
 
+/// A pen that wobbles as it is lifted: the points its wobble leaves keep the pressure read at each,
+/// the stroke ends where the pen was lifted with the pressure there, and none turns back.
+#[test]
+fn a_settled_end_keeps_the_pen_pressure() {
+    let (d, _) = doc_with_rect();
+    let s = Selection::default();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = GestureTool::new("paintbrush");
+    let mut hand: Vec<(f64, f64, f32)> = (0..=20).map(|i| (300.0 + 4.0 * f64::from(i), 300.0, 0.5)).collect();
+    // Lifted: past the end and back, pressing less and less.
+    hand.extend([(383.0, 300.0, 0.4), (386.0, 300.0, 0.3), (383.0, 301.0, 0.2), (384.0, 300.0, 0.1)]);
+    for (i, &(x, y, pressure)) in hand.iter().enumerate() {
+        let kind = if i == 0 { PointerKind::Down } else { PointerKind::Drag };
+        t.pointer(&cx, &PointerEvent { pressure, ..PointerEvent::new(kind, x, y) });
+    }
+    let acts = t.pointer(&cx, &PointerEvent { pressure: 0.1, ..PointerEvent::new(PointerKind::Up, 384.0, 300.0) });
+    let Some(Action::Preview(_, v)) = acts.first() else { panic!("{acts:?}") };
+    let pts = v["points"].as_array().unwrap();
+    assert_eq!(pts.last(), Some(&json!([384.0, 300.0, 0.1])));
+    assert!(pts.windows(2).all(|w| w[0][0].as_f64() < w[1][0].as_f64()), "{v}");
+    for q in pts {
+        let (x, pressure) = (q[0].as_f64().unwrap(), q[2].as_f64().unwrap());
+        assert!(hand.iter().any(|h| (h.0 - x).abs() < 1e-6 && (f64::from(h.2) - pressure).abs() < 1e-3), "{q}");
+    }
+}
+
+/// A stroke that continues a selected path starts at the path's end, and a wobble after the press
+/// beside that end leaves no point that turns back before it.
+#[test]
+fn a_continued_stroke_leaves_the_end_the_way_it_goes() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let id = d.alloc_id();
+    let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+        craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+        craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+    ]));
+    d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = GestureTool::new("pencil");
+    let mut hand = vec![(403.0, 300.0), (405.0, 300.0), (402.0, 300.0)];
+    hand.extend((1..=10).map(|i| (404.0 + 4.0 * f64::from(i), 300.0)));
+    let acts = drag(&mut t, &cx, &hand, Mods::default());
+    let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+    assert_eq!(v["extend"]["id"], id.0);
+    let pts = v["points"].as_array().unwrap();
+    assert_eq!(pts[0], json!([400.0, 300.0]));
+    assert!(pts.len() > 8, "the stroke past the wobble stays: {v}");
+    assert!(pts.windows(2).all(|w| w[0][0].as_f64() < w[1][0].as_f64()), "{v}");
+}
+
 /// #764: the Paintbrush sends each point's pen tilt and barrel rotation where the pen reads
 /// them, `null` for what a point lacks; the Pencil sends plain points.
 #[test]
@@ -924,6 +979,16 @@ fn pencil_previews_a_redraw_as_the_stroke_drawn_and_redraws_at_the_release() {
         assert_eq!(v["points"][0], json!([350.0, 300.0]), "joined to the path where it starts: {v}");
         assert_eq!(v["points"][1], json!([350.0, 304.0]), "{v}");
     }
+    // A press beside the path and a wobble there: the preview leaves the path the way the stroke goes.
+    let mut t = GestureTool::new("pencil");
+    let mut hand = vec![(350.0, 302.0), (348.0, 302.0), (349.0, 301.0)];
+    hand.extend((1..=10).map(|i| (350.0, 301.0 + 4.0 * f64::from(i))));
+    let acts = drag(&mut t, &cx, &hand, Mods::default());
+    let Some([Action::Preview(_, v)]) = acts.iter().rev().nth(1).map(Vec::as_slice) else { panic!("{acts:?}") };
+    let pts = v["points"].as_array().unwrap();
+    assert_eq!(pts[0], json!([350.0, 300.0]), "{v}");
+    assert!(pts.len() > 8, "the stroke past the wobble stays: {v}");
+    assert!(pts.iter().all(|q| q[0] == 350.0) && pts.windows(2).all(|w| w[0][1].as_f64() < w[1][1].as_f64()), "{v}");
     assert!(matches!(release.as_slice(), [Action::Preview(_, v), Action::Commit] if v["redraw"]["id"] == id.0 && v["fill"] == true), "{release:?}");
     // A switch of tool mid-stroke keeps the redraw too.
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 350.0, 304.0));
@@ -2185,6 +2250,38 @@ fn pencil_connects_a_stroke_from_one_selected_path_to_an_end_of_another() {
     assert!(last("paintbrush", &both).get("connect").is_none(), "the Paintbrush");
     let v = last("pencil", &one);
     assert!(v.get("extend").is_some() && v.get("connect").is_none(), "{v}");
+}
+
+/// A stroke that continues a path and wobbles where it connects to another path, or closes the path
+/// on its other end, ends on that end and leaves no point past it that would turn back.
+#[test]
+fn a_wobble_where_a_continued_stroke_connects_or_closes_does_not_turn_it() {
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let mut add = |pts: &[(f64, f64)]| {
+        let id = d.alloc_id();
+        let anchors = pts.iter().map(|&(x, y)| craft_geom::Anchor::corner(Point::new(x, y))).collect::<Vec<_>>();
+        let path = craft_geom::PathData::single(craft_geom::SubPath::new(anchors, false));
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        id
+    };
+    let (a, b) = (add(&[(300.0, 300.0), (400.0, 300.0)]), add(&[(500.0, 300.0), (600.0, 400.0)]));
+    let open = add(&[(500.0, 300.0), (450.0, 100.0), (400.0, 300.0)]);
+    let p = paint();
+    let mut hand: Vec<(f64, f64)> = (0..=24).map(|i| (400.0 + 4.0 * f64::from(i), 300.0)).collect();
+    hand.extend([(499.0, 300.0), (502.0, 300.0), (498.0, 300.0), (503.0, 300.0)]);
+    for (selected, key) in [(vec![a, b], "connect"), (vec![open], "closed")] {
+        let mut s = Selection::default();
+        s.set(selected);
+        let mut t = GestureTool::new("pencil");
+        let acts = drag(&mut t, &cx(&d, &s, &p), &hand, Mods::default());
+        let Some(Action::Preview(_, v)) = acts.last().and_then(|a| a.first()) else { panic!("{acts:?}") };
+        assert!(v[key].is_object() || v[key] == true, "{key}: {v}");
+        let pts = v["points"].as_array().unwrap();
+        assert_eq!(pts.last(), Some(&json!([500.0, 300.0])), "{key}");
+        assert!(pts.len() > 20, "the stroke before the wobble stays: {v}");
+        assert!(pts.windows(2).all(|w| w[0][0].as_f64() < w[1][0].as_f64()), "{key}: {v}");
+    }
 }
 
 /// Close paths when ends are within 0 turns closing off: a stroke that ends exactly where it

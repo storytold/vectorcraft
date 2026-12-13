@@ -975,6 +975,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} → {current, units: the current workspace's units {stroke?, type?}, workspaces: every name, custom: the saved workspaces' records with their names}",
     ),
+    ("window.workspace.import", "Import Workspace…", "", "{path?} adds a saved workspace, keeping the current layout"),
+    ("window.workspace.export", "Export Workspace…", "", "{name, path?} writes a saved workspace file"),
     (
         "window.newWindow",
         "New Window",
@@ -1024,6 +1026,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} make the open document before the current one in tab order the current one, as a click on its tab does (before the first document it goes to the last, and from the Home screen to the last); each view window.newWindow opened is a step of its own; returns {index}, with `view` for a document with more than one view",
     ),
     ("tool.select", "Select Tool", "", "{tool: id} (see tools) → {tool}; a tool that cannot be chosen returns the error"),
+    (
+        "ui.transform.scalePercentage",
+        "Scale by Percentage…",
+        "",
+        "{} open the Scale dialog from the Transform panel using its current reference point → {dialog: object.scale}. Enter percentages; turn off Uniform to scale width and height separately. Requires a selection",
+    ),
     (
         "tool.selectLastSelection",
         "Select Last Selection Tool",

@@ -1012,3 +1012,53 @@ fn a_color_drag_keeps_recoloring_the_stop_a_preview_shows() {
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(crate::panels::current_paints(&app).0, before);
 }
+
+/// A slider drag in the Color panel while a dialog previews takes the preview's interaction over: the drag's step is
+/// named Color in Undo, commands from outside run inside the drag, and the dialog previews again after the drag,
+/// with Cancel keeping the drag's color.
+#[test]
+fn a_color_drag_over_a_dialog_preview_records_its_own_step() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for marked in [false, true] {
+        let mut app = app();
+        app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+        app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+        app.run("ui.colorPanel", json!({"mode": "rgb", "rgbPercent": false})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut preview = crate::dialogs::preview::LivePreview::default();
+        let moved = json!({"dx": 10, "dy": 0});
+        assert!(matches!(preview.run(&mut app, true, "Move", "object.move", &moved), Some(Ok(_))), "marked: {marked}");
+        if marked {
+            preview.keep_outside_edits(&mut app);
+        }
+
+        let mut panel = Panel::new(app, show);
+        panel.drag_hold_role("Red", Role::SLIDER, egui::vec2(-60.0, 0.0));
+        {
+            let app = panel.app();
+            let it = app.session.active().unwrap().interaction.as_ref().expect("the drag is in progress");
+            assert_eq!(it.label, "Color", "marked: {marked}");
+            assert!(!it.dialog, "commands from outside run inside the drag, marked: {marked}");
+        }
+        preview.clone().cancel(&mut panel.app());
+        assert!(panel.app().session.in_interaction(), "the dialog's Cancel leaves the drag running, marked: {marked}");
+        panel.release();
+        let dragged = paints_hex(&panel.app()).0;
+        assert_ne!(dragged, "#336699", "marked: {marked}");
+        {
+            let app = panel.app();
+            let history = &app.session.active().unwrap().history;
+            assert_eq!(history.undo.len(), undo + 1, "marked: {marked}");
+            assert_eq!(history.undo.last().unwrap().label, "Color", "marked: {marked}");
+        }
+
+        let mut app = panel.app();
+        assert!(matches!(preview.run(&mut app, true, "Move", "object.move", &moved), Some(Ok(_))), "the dialog previews again, marked: {marked}");
+        preview.cancel(&mut app);
+        assert!(!app.session.in_interaction(), "marked: {marked}");
+        assert_eq!(paints_hex(&app).0, dragged, "Cancel keeps the drag's color, marked: {marked}");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "marked: {marked}");
+    }
+}

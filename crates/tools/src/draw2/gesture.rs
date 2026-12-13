@@ -3,7 +3,8 @@
 //!
 //! Pencil and Paintbrush preview the fitted path live (`path.freehand` re-applied on the snapshot)
 //! and commit on release; with Live curve fitting off, the Pencil's preview joins the stroke's
-//! points with straight segments and the release fits them; Alt on release (or ending near the start) closes the path, and starting
+//! points with straight segments and the release fits them; an end of the stroke that wobbles is
+//! drawn as one short straight stretch (`settle_ends`), so the wobble does not turn it; Alt on release (or ending near the start) closes the path, and starting
 //! near an end of a selected open path continues it. Shift held at the press draws a straight
 //! Pencil line at 45° steps from the Constrain Angle instead, and Alt held at the press (with Alt
 //! key toggles to Smooth Tool off) draws a straight line at any angle. The Pencil ignores Smart
@@ -32,6 +33,7 @@
 
 mod area;
 mod line;
+mod settle;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -48,6 +50,7 @@ use crate::guides::DrawSnap;
 use crate::{Action, Cursor, Mods, Overlay, PenPose, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 use area::{AreaKey, AreaPreview};
 use line::LinePreview;
+use settle::{Settle, settle_ends};
 
 /// How far from its drag the Smooth tool smooths, in screen pixels. Alt smoothing with the
 /// Pencil, Paintbrush or Blob Brush uses the same radius.
@@ -140,6 +143,8 @@ pub struct GestureTool {
     extend: Option<(NodeId, bool)>,
     /// The other end of the path `extend` continues: a release near it closes the path.
     close_to: Option<Point>,
+    /// The end of the path `extend` continues from, where the continued stroke starts.
+    extend_from: Option<Point>,
     /// A Pencil stroke continuing a selected open path: the other paths selected at the press,
     /// whose open ends it connects to.
     connect_to: Vec<NodeId>,
@@ -899,6 +904,7 @@ impl GestureTool {
             connects: false,
             extend: None,
             close_to: None,
+            extend_from: None,
             connect_to: vec![],
             redraw: None,
             fidelity,
@@ -1433,6 +1439,32 @@ impl GestureTool {
     /// pressed fully all along), else `[x, y, pressure]` when a pen pressed less than fully
     /// anywhere (a mouse always presses fully), else `[x, y]`.
     fn stroke_json(&self) -> Value {
+        self.samples_json(&self.points.iter().copied().enumerate().collect::<Vec<_>>())
+    }
+
+    /// The Pencil's or the Paintbrush's points as [`Self::stroke_json`] writes them, both ends
+    /// settled ([`settle_ends`]) so that a wobble there leaves no tiny segment pointing somewhere
+    /// else. The stroke starts at `joined` before its first point, when given, and at the end of
+    /// the path it continues in place of its first point. It ends at `onto` in place of its last
+    /// point, when given: where `path.freehand` ends a stroke that connects to a path or closes the
+    /// one it continues.
+    fn settled_json(&self, cx: &ToolContext, joined: Option<Point>, onto: Option<Point>) -> Value {
+        let mut pts: Vec<Point> = joined.into_iter().chain(self.points.iter().copied()).collect();
+        if let (Some(end), Some(first)) = (self.extend_from, pts.first_mut()) {
+            *first = end;
+        }
+        if let (Some(onto), [_, .., last]) = (onto, pts.as_mut_slice()) {
+            *last = onto;
+        }
+        // The point it is joined at has the pen's reading of the press.
+        let before = usize::from(joined.is_some());
+        let settled = settle_ends(&pts, Settle::new(self.fidelity, cx.tol(1.0)));
+        self.samples_json(&settled.into_iter().map(|(i, p)| (i.saturating_sub(before), p)).collect::<Vec<_>>())
+    }
+
+    /// `samples`, each the index of a stroke sample and where it goes, in the form
+    /// [`Self::stroke_json`] describes.
+    fn samples_json(&self, samples: &[(usize, Point)]) -> Value {
         let n = self.points.len();
         let pressed = self.pressures.len() == n && self.pressures.iter().any(|p| *p < 1.0);
         let poses = || self.poses.iter().flatten();
@@ -1440,10 +1472,10 @@ impl GestureTool {
         let posed = wheeled || (self.poses.len() == n && poses().any(|q| q.tilt.is_some() || q.rotation.is_some()));
         let round = |v: f32, k: f64| (f64::from(v) * k).round() / k;
         if posed {
-            let points = self.points.iter().zip(&self.pressures).zip(&self.poses).map(|((p, f), q)| {
-                let q = q.unwrap_or_default();
+            let points = samples.iter().map(|&(i, p)| {
+                let q = self.poses.get(i).copied().flatten().unwrap_or_default();
                 let (tilt, rotation) = (q.tilt.map(|t| t.map(|v| round(v, 100.0))), q.rotation.map(|r| round(r, 100.0)));
-                let pressure = pressed.then(|| round(*f, 1000.0));
+                let pressure = self.pressures.get(i).filter(|_| pressed).map(|f| round(*f, 1000.0));
                 if wheeled {
                     json!([p.x, p.y, pressure, tilt.map(|t| t[0]), tilt.map(|t| t[1]), rotation, q.wheel.map(|w| round(w, 1000.0))])
                 } else {
@@ -1452,9 +1484,10 @@ impl GestureTool {
             });
             Value::Array(points.collect())
         } else if pressed {
-            Value::Array(self.points.iter().zip(&self.pressures).map(|(p, f)| json!([p.x, p.y, round(*f, 1000.0)])).collect())
+            let pressure = |i: usize| self.pressures.get(i).map_or(1.0, |f| round(*f, 1000.0));
+            Value::Array(samples.iter().map(|&(i, p)| json!([p.x, p.y, pressure(i)])).collect())
         } else {
-            points_json(&self.points)
+            Value::Array(samples.iter().map(|(_, p)| json!([p.x, p.y])).collect())
         }
     }
 
@@ -1486,9 +1519,11 @@ impl GestureTool {
         a.map(|a| a.p)
     }
 
-    /// Continues the path at the open end `find_extend` found, if any, noting its other end.
+    /// Continues the path at the open end `find_extend` found, if any, noting that end and the
+    /// path's other end.
     fn set_extend(&mut self, cx: &ToolContext, found: Option<(NodeId, bool, Point)>) {
         self.extend = found.map(|(id, at_start, _)| (id, at_start));
+        self.extend_from = found.map(|(_, _, end)| end);
         self.close_to = found.and_then(|(id, at_start, _)| Self::other_end(cx, id, at_start));
     }
 
@@ -1564,11 +1599,19 @@ impl GestureTool {
         self.draws_path() && !self.smoothing && self.redraw.is_none() && self.ends_near_start(cx, end) && self.connects_at(cx, end).is_none()
     }
 
-    /// Parameters of `path.freehand` for the current stroke, fitted at Fidelity on screen. Only the
+    /// Parameters of `path.freehand` for the current stroke, its ends settled
+    /// ([`Self::settled_json`]) and fitted at Fidelity on screen. Only the
     /// Pencil and the Paintbrush (`draws_path`) send it; the Blob Brush's Fidelity stays in points.
     pub fn freehand_params(&self, cx: &ToolContext, closed: bool) -> Value {
+        let fidelity = fit_tolerance(cx, self.fidelity);
+        let other_end = self.close_to.filter(|to| closed && self.points.last().is_some_and(|p| p.distance(*to) <= super::closing_reach(fidelity)));
+        self.params_of(cx, closed, self.settled_json(cx, None, other_end))
+    }
+
+    /// [`Self::freehand_params`] with `points` as the stroke's points.
+    fn params_of(&self, cx: &ToolContext, closed: bool, points: Value) -> Value {
         let mut v = json!({
-            "points": self.stroke_json(),
+            "points": points,
             "fidelity": fit_tolerance(cx, self.fidelity),
             "closed": closed,
             "style": if self.id == "paintbrush" { "brush" } else { "pencil" },
@@ -1589,18 +1632,15 @@ impl GestureTool {
     /// selection as they are: where the stroke ends is only known at the release, which redraws
     /// the path (`finish`).
     fn drawing_params(&self, cx: &ToolContext) -> Value {
-        let mut v = self.freehand_params(cx, false);
-        let Some((id, _)) = self.redraw else { return v };
+        let Some((id, _)) = self.redraw else { return self.freehand_params(cx, false) };
+        let on = self.points.first().and_then(|&p| cx.doc.node(id)?.path_data()?.nearest(p)).map(|n| n.3);
+        let mut v = self.params_of(cx, false, self.settled_json(cx, on, None));
         if let Some(o) = v.as_object_mut() {
             o.remove("redraw");
         }
         v["fill"] = json!(false);
         v["keepSelected"] = json!(false);
         v["preview"] = json!(true);
-        let on = self.points.first().and_then(|&p| cx.doc.node(id)?.path_data()?.nearest(p)).map(|n| n.3);
-        if let (Some(on), Some(pts)) = (on, v["points"].as_array_mut()) {
-            pts.insert(0, json!([on.x, on.y]));
-        }
         v
     }
 
@@ -1709,10 +1749,13 @@ impl GestureTool {
                 // A Pencil stroke that continues a selected path and ends on an open end of another
                 // path selected at the press connects the two, and doesn't close.
                 let connect = pts.last().and_then(|&end| self.connects_at(cx, end));
-                let mut params = self.freehand_params(cx, closed && connect.is_none());
-                if let Some((other, at_start, _)) = connect {
+                let params = if let Some((other, at_start, onto)) = connect {
+                    let mut params = self.params_of(cx, false, self.settled_json(cx, None, Some(onto)));
                     params["connect"] = json!({"id": other.0, "end": if at_start { "start" } else { "end" }});
-                }
+                    params
+                } else {
+                    self.freehand_params(cx, closed)
+                };
                 vec![Action::Preview("path.freehand".into(), params), Action::Commit]
             }
             "blobBrush" => vec![Action::Exec(
@@ -1918,6 +1961,7 @@ impl Tool for GestureTool {
                 self.clear();
                 self.extend = None;
                 self.close_to = None;
+                self.extend_from = None;
                 self.connect_to.clear();
                 self.redraw = None;
                 if self.id == "paintbrush" {
