@@ -829,6 +829,17 @@ fn refresh(app: &VectorcraftApp, ctx: &egui::Context, id: DialogId, target: &Tar
     });
 }
 
+/// A lost identity event makes a remembered swatch pick unverifiable.
+pub(crate) fn forget_swatch_pick(app: &VectorcraftApp) {
+    if let Some(dialogs) = app.dialogs() {
+        dialogs.with(|host| {
+            if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(dialog_id(KIND)) {
+                popover.picked_swatch = None;
+            }
+        });
+    }
+}
+
 /// After the swatch `from` of the document `uid` was renamed `to`, the open popover's remembered pick takes the new name
 /// when it is that swatch, picked for the selected stop or point.
 pub(crate) fn follow_swatch_rename(app: &VectorcraftApp, uid: u64, from: &str, to: &str) {
@@ -873,9 +884,7 @@ pub(crate) fn open_at(app: &mut VectorcraftApp, index: usize, anchor: Anchor) {
 /// Once per frame: applies what the user did in the popover and its confirmed answer, closes it when its stop or
 /// point goes away, and pushes the target's values for the next frame. One line of `dialogs::host::pump`.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
-    for (uid, from, to) in app.session.take_swatch_renames() {
-        follow_swatch_rename(app, uid, &from, &to);
-    }
+    super::color_picker::follow_swatch_renames(app);
     let Some(dialogs) = app.dialogs() else { return };
     let id = dialog_id(KIND);
     match dialogs.with(|host| host.take_by_id::<GradientStopPopover>(id)) {
