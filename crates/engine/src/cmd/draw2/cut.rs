@@ -331,23 +331,44 @@ pub(super) fn split(s: &mut Session, p: &Value) -> Result<Value> {
 /// Width of the slit the knife leaves between pieces.
 const KNIFE_GAP: f64 = 0.05;
 
+fn cut_fidelity(p: &Value, command: &str) -> Result<Option<f64>> {
+    p.get("fidelity")
+        .filter(|v| !v.is_null())
+        .map(|_| ranged(p, "fidelity", MIN_FIT_TOLERANCE, (MIN_FIT_TOLERANCE, MAX_FIT_TOLERANCE), command))
+        .transpose()
+}
+
 pub(super) fn knife(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.knife";
+    let fidelity = cut_fidelity(p, C)?;
     let pts = points_param(p, "points", C)?;
     if pts.len() < 2 {
         return Err(bad(C, "need at least two points"));
     }
     let st = s.doc()?;
-    let strip = po::outline_stroke(&PathData::single(SubPath::polyline(&pts, false)), KNIFE_GAP, Cap::Butt, Join::Round, 4.0);
+    let outline = |spine: &PathData| po::outline_stroke(spine, KNIFE_GAP, Cap::Butt, Join::Round, 4.0);
+    let sampled = outline(&PathData::single(SubPath::polyline(&pts, false)));
+    let fitted = fidelity
+        .and_then(|tol| fit_cut_spine(&pts, tol))
+        .map(|spine| outline(&spine))
+        .filter(|strip| strip.subpaths.len() == sampled.subpaths.len() && strip.anchor_count() < sampled.anchor_count());
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
     for (id, pd, rule) in fill_targets(st, poly_bounds(&pts, 1.0), false)? {
         if !pd.is_closed() {
             continue;
         }
-        let strip = scoped_cutter(&st.doc, id, &strip);
-        let pieces = components(&po::boolean(&pd, rule, &strip, FillRule::NonZero, BoolOp::Difference));
-        if pieces.len() >= 2 {
-            plan.push((id, pieces));
+        let pieces = |strip: &PathData| {
+            let strip = scoped_cutter(&st.doc, id, strip);
+            components(&po::boolean(&pd, rule, &strip, FillRule::NonZero, BoolOp::Difference))
+        };
+        let original = pieces(&sampled);
+        if original.len() >= 2 {
+            let fitted = fitted.as_ref().map(pieces).filter(|cut| {
+                cut.len() == original.len()
+                    && cut.iter().zip(&original).all(|(a, b)| a.subpaths.len() == b.subpaths.len())
+                    && cut.iter().map(PathData::anchor_count).sum::<usize>() < original.iter().map(PathData::anchor_count).sum::<usize>()
+            });
+            plan.push((id, fitted.unwrap_or(original)));
         }
     }
     apply_plan(s, "Knife", plan)
@@ -355,11 +376,7 @@ pub(super) fn knife(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.eraseRegion";
-    let fidelity = p
-        .get("fidelity")
-        .filter(|v| !v.is_null())
-        .map(|_| ranged(p, "fidelity", MIN_FIT_TOLERANCE, (MIN_FIT_TOLERANCE, MAX_FIT_TOLERANCE), C))
-        .transpose()?;
+    let fidelity = cut_fidelity(p, C)?;
     if let Some(rect) = p.get("rect").filter(|v| !v.is_null()) {
         if p.get("points").is_some_and(|v| !v.is_null()) {
             return Err(bad(C, "give `points` or `rect`, not both"));
@@ -409,7 +426,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|_| vary.iter().all(|(mode, variation)| *mode == Variation::Fixed || *variation == 0.0))
         // A drag fitted much farther off than a narrow tip is wide would erase beside the drag.
         .map(|tol| tol.min(short / 4.0))
-        .and_then(|tol| fit_eraser_spine(&pts, tol).map(|spine| (spine, tol)))
+        .and_then(|tol| fit_cut_spine(&pts, tol).map(|spine| (spine, tol)))
         .and_then(|(spine, tol)| {
             let mut cutter = po::outline_stroke(&spine.transformed(squash), size, Cap::Round, Join::Round, 4.0).transformed(stretch);
             // A tight turn can leave a pinhole in the outline; the tip passed over it, so it is erased too.
@@ -441,13 +458,13 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     apply_plan(s, "Eraser", plan)
 }
 
-/// The smooth path an Eraser drag through `pts` follows, at most 1.5 times `fidelity` pt from it. Half of `fidelity`
+/// The smooth path a cutting tool follows through its drag samples, at most 1.5 times `fidelity` pt from them. Half of `fidelity`
 /// goes to [`steadied`] and half to the fit. Where a curve through the points bows out farther between two of them (a
 /// quick drag around a bend), the path is fitted to the straight steps instead. Returns None when that path leaves
 /// the drag too or exhausts its point budget, or the drag has under 3 samples or over [`MAX_ERASER_FIT_SAMPLES`].
 /// The budget is 65,536 points checked along each smooth path tried, with each point compared with the drag's steps,
 /// up to 1,023 steps. The straight-step fit gets a fresh budget.
-fn fit_eraser_spine(pts: &[Point], fidelity: f64) -> Option<PathData> {
+fn fit_cut_spine(pts: &[Point], fidelity: f64) -> Option<PathData> {
     if !(3..=MAX_ERASER_FIT_SAMPLES).contains(&pts.len()) {
         return None;
     }

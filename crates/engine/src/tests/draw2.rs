@@ -1830,6 +1830,41 @@ fn knife_cuts_rect_into_two_pieces() {
     assert_eq!(paths(&s).len(), 1);
 }
 
+#[test]
+fn freehand_knife_uses_fewer_anchors_without_changing_the_split() {
+    let mut s = session();
+    let shape = rect(&mut s, 120.0, 80.0, 230.0, 240.0);
+    let original = path(&s, shape);
+    let points: Vec<_> = (0..=160)
+        .map(|i| {
+            let t = f64::from(i) / 160.0;
+            [80.0 + 330.0 * t, 200.0 + 20.0 * (t * std::f64::consts::TAU).sin()]
+        })
+        .collect();
+    let count = |s: &Session| paths(s).iter().map(|(_, path)| path.anchor_count()).sum::<usize>();
+    let full_area = |s: &Session| paths(s).iter().map(|(_, path)| area(path)).sum::<f64>();
+    s.execute("path.knife", &json!({"points": points})).unwrap();
+    assert_eq!(paths(&s).len(), 2);
+    let sampled_anchors = count(&s);
+    let sampled_area = full_area(&s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, shape), original);
+
+    let undo = s.doc().unwrap().history.undo.len();
+    s.execute("path.knife", &json!({"points": points, "fidelity": 1.0})).unwrap();
+    let cut = paths(&s);
+    assert_eq!(cut.len(), 2);
+    assert!(cut.iter().all(|(_, path)| path.is_closed() && path.subpaths.len() == 1));
+    let fitted_anchors = count(&s);
+    assert!(fitted_anchors * 2 < sampled_anchors, "the fitted cut has {fitted_anchors} anchors versus {sampled_anchors} sampled anchors");
+    assert!((full_area(&s) - sampled_area).abs() < 5.0);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, shape), original);
+    assert!(s.execute("path.knife", &json!({"points": points, "fidelity": "unknown"})).is_err());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
 /// An Alt-drag with the Knife cuts along the straight line from the press point to the release,
 /// wherever the drag went between, and Shift+Alt along the nearest 45° step, in one undo step.
 #[test]
