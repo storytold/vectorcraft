@@ -4516,3 +4516,32 @@ fn a_linked_document_color_in_a_joined_location_preview_selects_the_recolored_st
     assert_eq!(stops[2].tint, tint, "the moved stop keeps the swatch tint");
     assert_eq!(app.session.selected_stop(), Some(2), "the recolored stop is selected");
 }
+
+/// Failed recolors settle rollback, and recoloring a neighbor never adopts the moved stop's record.
+#[test]
+fn a_joined_location_recolor_preserves_tracking_only_for_its_target() {
+    for outcome in ["open", "commit", "failure", "refused", "neighbor"] {
+        let (mut app, _) = released_into_a_joined_preview();
+        let index = if outcome == "neighbor" { 1 } else { 2 };
+        let result = crate::panels::color::recolor_stop(&mut app, index, |app| {
+            if outcome == "refused" {
+                return Err("refused".into());
+            }
+            if outcome == "failure" {
+                return super::super::try_live_run(app, "Color", "paint.editGradient", json!({"angle": "invalid"}), Live::Released);
+            }
+            let mut stops = fill(app).gradient.stops;
+            stops[index].set_color(Color::from_hex("#ff0000").unwrap(), None);
+            try_set_stops(app, &stops, true, if outcome == "open" { Live::Dragging } else { Live::Released })
+        });
+        assert_eq!(result.is_err(), matches!(outcome, "failure" | "refused"));
+        if matches!(outcome, "open" | "refused") {
+            assert!(app.session.in_interaction());
+            assert_eq!(app.session.shown_stop(), Some(2), "the open recolor keeps the moved marker");
+            assert!(location_scrub_moves(&app, 2), "later updates still find the recolored stop");
+        } else {
+            assert!(!app.session.in_interaction());
+            assert_eq!(app.session.selected_stop(), Some(if outcome == "failure" { 1 } else { 2 }), "{outcome}: settlement follows the correct stop");
+        }
+    }
+}
