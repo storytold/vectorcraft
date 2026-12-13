@@ -509,7 +509,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     match marks {
         None => check_media(&bounds_mm, &limits)?,
         Some(marks) => {
-            // The toolpaths are measured from the first mark: on the page they lie that far on.
+            // The toolpaths are measured from the marks' origin: on the page they lie that far on.
             let (ox, oy) = marks.origin_mm();
             let on_page = [x0 + ox, y0 + oy, x1 + ox, y1 + oy];
             let inside = marks.inside();
@@ -772,9 +772,9 @@ fn check_mark_region(m: &Marks, media_width_mm: Option<f64>, media_length_mm: Op
 /// DMPL job use. Each coordinate is multiplied by the units to the millimeter and rounded, as the
 /// writers do. GP-GL and the Silhouette dialect add the job's origin offsets to every point first,
 /// as craft-plotter writes them; HP-GL and DMPL measure from the bottom edge instead. CAMM-GL III
-/// compares the cut's rounded height with the media's top edge, both measured up from the cut's
-/// bottom and rounded as [`camm_gl3`] rounds them, and with the media's length. A print-and-cut plan's
-/// coordinates are rounded from the first mark, then placed on the page.
+/// without marks compares the cut's rounded height with the media's top edge, both measured up from
+/// the cut's bottom and rounded as [`camm_gl3`] rounds them, and with the media's length. A print-and-cut plan's
+/// coordinates are rounded from the marks' origin, then placed on the page.
 fn check_rounded(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
     let q = |mm: f64| (mm * per_mm).round() / per_mm;
@@ -794,7 +794,7 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
             None => (y0, y1),
         },
         Language::Camm(_) if plan.marks.is_some() => (-q(-y0), -q(-y1)),
-        // CAMM-GL III always measures up from the cut's own bottom edge: the top fits when its
+        // Unmarked CAMM-GL III measures up from the cut's own bottom edge: the top fits when its
         // rounded height is no more than the media's top edge rounded the same way, and the rounded
         // height is checked against the media's length too.
         Language::Camm(_) => (q(y1) - q(y1 - y0), y1.max(q(y1 - y0))),
@@ -833,9 +833,9 @@ fn hpgl(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
 
 /// The plan's toolpaths as CAMM-GL III for a Roland GX cutter: `IN;` and `PA;`, then `PUx,y;` to
 /// each path's start and `PDx,y;` to each further point, then `PU;` and `!PG;`, each command on
-/// its own CR LF line, 40 units to the millimeter. A program for the GX-300 to GX-640 starts with
-/// 64 semicolons. `x` is measured from the media's left edge and `y` up from the lowest point the
-/// cut reaches, so the cut starts at the origin set on the machine. No speed, force or blade offset
+/// its own CR LF line, 40 units to the millimeter. Without marks, a program for the GX-300 to
+/// GX-640 starts with 64 semicolons. `x` is then measured from the media's left edge and `y` up from
+/// the lowest point the cut reaches, so the cut starts at the origin set on the machine. No speed, force or blade offset
 /// is written: they are set on the machine's panel.
 ///
 /// With the Roland circles ([`MarkSystem::RolandThree`] or [`MarkSystem::RolandFour`]) the program
