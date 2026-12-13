@@ -12897,7 +12897,9 @@ every group as it is. The groups and their contents are VectorCraft's own.
 `window.taskBar.actions {action, visible?}` (desktop app) turns one of the Contextual Task Bar's actions or chips on
 (`visible: true`), off (`false`) or toggles it (omitted or null), and returns `{action, visible}`. The actions are `imageTrace`,
 `cropImage`, `removeBackground`, `conceptToVector` (Concept to Vector), `embed` and `editOriginal` (Embed and Edit
-Original, for one linked image or placed document; an image placed from a DCS file has no Embed), `removeAnchorPoints`,
+Original, for one linked image or placed document; an image placed from a DCS file has no Embed), `relink` (Relink…,
+which opens `ui.relinkDialog` for one image, linked or embedded, or one placed document, where a file can be picked; not in the web build),
+`removeAnchorPoints`,
 `join` (Connect and Join), `cutPath`, `convertToCorner`,
 `convertToSmooth`, `group`, `makeClippingMask`, `unite`, `expand`, `editClippingPath`, `releaseClippingMask`,
 `ungroup`, `isolate`, `editPath`, `releaseCompoundPath`, `createOutlines`, `convertToPointType`, `convertToAreaType`,
