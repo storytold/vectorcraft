@@ -10198,16 +10198,17 @@ The command refuses another mode, and a variation below 0 or past its range, and
 the Eraser's tip outline at the pointer takes the angle, roundness and size the pen gives while it erases, and the
 outline of the area a drag covers takes, at each step, the tip the pen's readings give halfway along it. A Random
 value shows as the value itself there, since the release draws it.
-`fidelity` (points, 0.000015625 to about 3195) cuts along a smooth path that follows the points to within about that
-distance, at most a quarter of the tip's short axis, so the cut has few anchors. It applies to a drag of 3 to 1,024
-points with a fixed tip, and only where the smooth cut leaves less than half the anchors in the swept area. The smooth
-swept area must have as many separate outlines (its edge and its holes) as the swept area of the points, and the smooth
-path must be checked to lie along the drag. An outline no larger than the square of the fidelity in effect, such as a
-pinhole at a tight turn, does not count, and the smooth cut erases it with the rest. The check budget is 65,536 per
-smooth path tried, with a fresh budget for the straight-step fit if the curved fit fails. A path that needs more
-checks is rejected. Artwork thinner than the fidelity next to the cut's edge can come out differently. Otherwise, or
-left out, the cut runs along the points as given. The Eraser requests one screen pixel as its fit tolerance. These
-are VectorCraft's own rules. `fidelity` with `rect` is an error unless it is null.
+`fidelity` (points, 0.000015625 to about 3195) cuts along a smooth path so the cut has few anchors. The fit tolerance
+is capped at a quarter of the tip's short axis. It applies to a drag of 3 to 1,024 points with a fixed tip, and only
+where the smooth cut leaves less than half the anchors in the swept area. A mode other than fixed counts as fixed
+when its variation is 0. The smooth swept area must have as many separate outlines (its edge and its holes) as the
+swept area of the points, and the smooth path is checked to lie within 1.5 times that tolerance of the drag. An outline
+no larger than the square of the fidelity in effect, such as a pinhole at a tight turn, does not count, and the smooth
+cut erases it with the rest. The check budget is 65,536 per smooth path tried, with a fresh budget for the
+straight-step fit if the curved fit fails. A path that needs more checks is rejected. Artwork thinner than the
+fidelity next to the cut's edge can come out differently. Otherwise, or left out, the cut runs along the points as
+given. The Eraser requests one screen pixel as its fit tolerance. These are VectorCraft's own rules. `fidelity` with
+`rect` is an error unless it is null.
 `tool.setOption {tool: "eraser"}` takes the same tip keys except `fidelity`, with `sizeVariation` from 0 to 1000.
 
 `path.blob` (the Blob Brush) takes `sizeMode` with `sizeVariation` (points, 0 to 1000), as the Size menu of Blob Brush

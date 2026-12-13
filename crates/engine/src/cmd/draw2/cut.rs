@@ -429,7 +429,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
             // The fitted cutter is taken when it has fewer anchors and as many outlines larger than a pinhole, including
             // holes, as the sampled one.
             let sampled_outlines = sampled_region.subpaths.iter().filter(|sp| larger(sp)).count();
-            Some(cutter).filter(|c| c.subpaths.len() == sampled_outlines && c.anchor_count() < sampled_region.anchor_count() / 2)
+            Some(cutter).filter(|c| c.subpaths.len() == sampled_outlines && 2 * c.anchor_count() < sampled_region.anchor_count())
         });
     // A fitted path can curve outside its samples' bounds.
     if let Some(bounds) = fitted.as_ref().and_then(PathData::control_bounds) {

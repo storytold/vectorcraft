@@ -190,7 +190,7 @@ fn a_band_keeps_its_mesh_until_it_or_the_view_changes() {
 }
 
 /// A band is round at its ends and corners, as the cut is: it reaches half its width past each of them and nowhere
-/// farther, on a right-angled corner, where the drag turns back, and around a drag that never left its press.
+/// farther, on a right-angled corner, where the drag turns back, and where the drag repeats its last point.
 #[test]
 fn a_band_is_round_at_its_ends_and_corners() {
     let key = lines_key();
