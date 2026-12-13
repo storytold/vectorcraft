@@ -413,6 +413,12 @@ fn align_anchors(s: &mut Session, p: &Value, ids: &[NodeId], m: Measure, (h, v):
     }
     s.edit("Align", |d, _| {
         for (id, refs) in &targets {
+            let unchanged = d.node(*id).and_then(|n| n.path_data()).is_some_and(|path| {
+                refs.iter().all(|&(si, ai)| path.subpaths.get(si).and_then(|sp| sp.anchors.get(ai)).is_none_or(|a| target(a.p) == a.p))
+            });
+            if unchanged {
+                continue;
+            }
             let path = crate::cmd::path::path_mut(d, *id)?;
             for &(si, ai) in refs {
                 if let Some(a) = path.anchor_mut(si, ai) {
@@ -575,13 +581,21 @@ fn distribute_anchors(s: &mut Session, label: &str, horiz: bool, gap: Option<f64
             starts
         }
     };
-    let moves: Vec<(NodeId, usize, usize, f64)> =
-        items.iter().zip(starts).filter_map(|(q, to)| q.anchor.map(|(id, (si, ai))| (id, si, ai, to - q.at))).collect();
+    // Excluding the fixed point also avoids a small delta from subtracting and adding its rank offset.
+    let moves: Vec<(NodeId, usize, usize, f64)> = items
+        .iter()
+        .zip(starts)
+        .filter(|(q, _)| q.anchor != fixed)
+        .filter_map(|(q, to)| q.anchor.map(|(id, (si, ai))| (id, si, ai, to - q.at)))
+        .collect();
     if moves.iter().all(|m| m.3.abs() <= 1e-9) {
         return ok();
     }
     s.edit(label, |d, _| {
         for &(id, si, ai, delta) in &moves {
+            if delta == 0.0 {
+                continue;
+            }
             if let Some(a) = crate::cmd::path::path_mut(d, id)?.anchor_mut(si, ai) {
                 a.translate(if horiz { Vec2::new(delta, 0.0) } else { Vec2::new(0.0, delta) });
             }

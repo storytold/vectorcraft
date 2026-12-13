@@ -336,11 +336,11 @@ fn erase(s: &mut Session, p: &Value) -> Result<Value> {
             .enumerate()
             .map(|(si, sp)| {
                 let marked: Vec<bool> = sp.anchors.iter().map(|a| !pts.is_empty() && under_brush(&pts, a.p)).collect();
-                let (out, origin) = match marked.contains(&true) {
-                    false => (sp.clone(), (0..sp.anchors.len()).collect()),
-                    true if plain => delete_marked(sp, &marked),
-                    true => po::keep_shape::simplify_anchors_keep_shape_with_origin(sp, tol, &marked),
-                };
+                if !marked.contains(&true) {
+                    return sp.clone();
+                }
+                let (out, origin) =
+                    if plain { delete_marked(sp, &marked) } else { po::keep_shape::simplify_anchors_keep_shape_with_origin(sp, tol, &marked) };
                 if let Some((sub, ai)) = key
                     && sub == si
                 {

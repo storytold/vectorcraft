@@ -513,8 +513,12 @@ fn keyed(s: &mut Session, d: &str, anchors: serde_json::Value, key: [usize; 2]) 
 
 /// Where the key anchor is, to the nearest point; `None` without one.
 fn key_at(s: &Session) -> Option<(f64, f64)> {
+    exact_key_at(s).map(|(x, y)| (x.round(), y.round()))
+}
+
+fn exact_key_at(s: &Session) -> Option<(f64, f64)> {
     let st = s.doc().unwrap();
-    st.selection.key_anchor_point(&st.doc).map(|p| (p.x.round(), p.y.round()))
+    st.selection.key_anchor_point(&st.doc).map(|p| (p.x, p.y))
 }
 
 /// An open path of 11 anchors from (0, 0) to (100, 0), 10 pt apart.
@@ -1407,7 +1411,7 @@ fn resizing_a_rounded_slice_moves_the_key_with_its_corner_when_the_cut_leaves_th
     assert_eq!(pts(&s, id).len(), before);
     // The end of the corner's arc goes from (250, 110) to (300, 110), one place further along.
     assert_eq!(key_anchor(&s), Some((id, (0, 3))));
-    let (x, y) = key_at(&s).unwrap();
+    let (x, y) = exact_key_at(&s).unwrap();
     assert!((x - 300.0).hypot(y - 110.0) < 1e-3, "{x}, {y}");
 }
 
@@ -1583,10 +1587,10 @@ fn changing_a_sliced_ellipses_end_angle_keeps_the_start_cut_key() {
     let id = NodeId(r["id"].as_u64().unwrap());
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
     s.execute("select.key", &json!({"id": id.0, "anchor": [0, 1]})).unwrap();
-    let at = key_at(&s);
+    let at = exact_key_at(&s);
     s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceEnd": 230})).unwrap();
     assert_eq!(key_anchor(&s), Some((id, (0, 1))));
-    let ((x, y), (now_x, now_y)) = (at.unwrap(), key_at(&s).unwrap());
+    let ((x, y), (now_x, now_y)) = (at.unwrap(), exact_key_at(&s).unwrap());
     assert!((now_x - x).hypot(now_y - y) < 1e-3);
 }
 
@@ -1603,12 +1607,12 @@ fn changing_a_sliced_ellipses_start_angle_moves_the_end_cut_key_to_the_new_last_
     let before = pts(&s, id).len();
     s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, before - 1]], "mode": "set"})).unwrap();
     s.execute("select.key", &json!({"id": id.0, "anchor": [0, before - 1]})).unwrap();
-    let at = key_at(&s);
+    let at = exact_key_at(&s);
     s.execute("addon.pathtools.shape.set", &json!({"id": id.0, "sliceStart": 130})).unwrap();
     let after = pts(&s, id).len();
     assert_ne!(after, before);
     assert_eq!(key_anchor(&s), Some((id, (0, after - 1))));
-    let ((x, y), (now_x, now_y)) = (at.unwrap(), key_at(&s).unwrap());
+    let ((x, y), (now_x, now_y)) = (at.unwrap(), exact_key_at(&s).unwrap());
     assert!((now_x - x).hypot(now_y - y) < 1e-3);
 }
 

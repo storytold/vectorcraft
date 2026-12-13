@@ -575,8 +575,9 @@ fn corner_recuts_expand_independent_anchors_alongside_selected_segments() {
                 assert!(independent.len() > 1, "the selected corner was cut");
                 let mut expected = independent.clone();
                 let segments = st.selection.segments.get(&id).cloned().unwrap_or_default();
-                assert_eq!(segments.len(), 1, "{command}, corner {corner}");
-                for (si, k) in segments {
+                let expected_segment = segment + usize::from(corner > 0 && corner <= segment) + usize::from(cut_segment_start && segment > 0);
+                assert_eq!(segments, [(0, expected_segment)].into(), "{command}, corner {corner}");
+                for (si, k) in [(0, expected_segment)] {
                     let n = node.path_data().unwrap().subpaths[si].anchors.len();
                     expected.extend([(si, k), (si, (k + 1) % n)]);
                 }
@@ -946,4 +947,145 @@ fn distribution_without_spacing_rejects_a_key_relative_span_outside_the_canvas()
         assert_eq!(s.active().unwrap().revision, revision);
         assert_eq!(s.journal, journal);
     }
+}
+
+#[test]
+fn randomized_polygon_edits_compare_corner_sources_before_retaining_selection() {
+    for star in [false, true] {
+        for randomized in [0.9372107057024852, 0.7328382653884729] {
+            for segments in [false, true] {
+                let (mut s, _, _) = session();
+                let id = NodeId(s.execute("shape.polygon", &json!({"cx": 0, "cy": 0, "radius": 60, "sides": 6})).unwrap()["id"].as_u64().unwrap());
+                s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 10})).unwrap();
+                s.execute(
+                    "addon.shapes.configure",
+                    &json!({"ids": [id.0], "isStar": star, "rounded": if star { 1 } else { 0 }, "randomized": 0.9372107057024852}),
+                )
+                .unwrap();
+                if segments {
+                    s.execute("select.segments", &json!({"id": id.0, "segments": [[0, 0]], "mode": "set"})).unwrap();
+                } else {
+                    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 4]], "mode": "set"})).unwrap();
+                    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 4]})).unwrap();
+                }
+                let before = s.active().unwrap().selection.clone();
+                let outline = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().clone();
+                assert!(s.execute("addon.shapes.configure", &json!({"ids": [id.0], "randomized": 11})).is_err());
+                assert_eq!(s.active().unwrap().selection, before);
+                assert_eq!(s.active().unwrap().doc.node(id).unwrap().path_data(), Some(&outline));
+                s.execute("addon.shapes.configure", &json!({"ids": [id.0], "randomized": randomized})).unwrap();
+                if randomized == 0.9372107057024852 || star {
+                    assert_eq!(s.active().unwrap().selection, before);
+                } else {
+                    assert_eq!(s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().anchor_count(), outline.anchor_count());
+                    assert_eq!(s.active().unwrap().selection.key_anchor, None);
+                    assert!(!s.active().unwrap().selection.anchors.contains_key(&id));
+                    assert!(!s.active().unwrap().selection.segments.contains_key(&id));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn removing_a_neighbor_clears_a_rounded_key_only_when_its_drawn_end_disappears() {
+    for d in ["M0 0 L100 0 L100 80", "M0 0 L100 0 L100 80 L200 80"] {
+        for end in [1, 2] {
+            let (mut s, _, _) = session();
+            let id = NodeId(s.execute("path.create", &json!({"d": d})).unwrap()["id"].as_u64().unwrap());
+            s.execute("object.setLiveShape", &json!({"id": id.0, "radius": 10, "corners": [1]})).unwrap();
+            s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, end]], "mode": "set"})).unwrap();
+            s.execute("select.key", &json!({"id": id.0, "anchor": [0, end]})).unwrap();
+            let selection = s.active().unwrap().selection.clone();
+            let at = selection.key_anchor_point(&s.active().unwrap().doc);
+            assert!(s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": "bad"})).is_err());
+            assert_eq!(s.active().unwrap().selection, selection);
+            s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": 0})).unwrap();
+            assert_eq!(s.active().unwrap().selection.key_anchor, None, "a rounded corner became an endpoint");
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("path.removeAnchor", &json!({"id": id.0, "anchor": if d.ends_with("200 80") { 4 } else { 2 }})).unwrap();
+            if d.ends_with("200 80") {
+                assert_eq!(s.active().unwrap().selection.key_anchor, selection.key_anchor, "both rounded ends survive");
+                let st = s.active().unwrap();
+                assert_eq!(st.selection.key_anchor_point(&st.doc), at);
+            }
+        }
+    }
+}
+
+#[test]
+fn distribution_preserves_live_shapes_for_stationary_anchors() {
+    for command in ["object.distribute", "object.distributeSpacing"] {
+        for spacing in [None, Some(20)] {
+            for key_moves in [false, true] {
+                let (mut s, _, _) = session();
+                let id = NodeId(s.execute("shape.rectangle", &json!({"x": 0.1, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+                let other = NodeId(s.execute("path.create", &json!({"d": "M0 0 L40 0"})).unwrap()["id"].as_u64().unwrap());
+                s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+                s.execute("select.anchors", &json!({"id": other.0, "anchors": [[0, 0], [0, 1]], "mode": "add"})).unwrap();
+                s.execute("select.key", &json!({"id": if key_moves { other.0 } else { id.0 }, "anchor": [0, 0]})).unwrap();
+                let before = s.active().unwrap().selection.clone();
+                let mut p = json!({"to": "key"});
+                if command == "object.distribute" {
+                    p["horizontal"] = json!("center");
+                }
+                if let Some(gap) = spacing {
+                    p["spacing"] = json!(gap);
+                }
+                let mut invalid = p.clone();
+                invalid["spacing"] = json!("bad");
+                assert!(s.execute(command, &invalid).is_err());
+                assert_eq!(s.active().unwrap().selection, before);
+                assert!(s.active().unwrap().doc.node(id).unwrap().live_shape().is_some());
+                s.execute(command, &p).unwrap();
+                assert_eq!(s.active().unwrap().doc.node(id).unwrap().live_shape().is_some(), !key_moves);
+                assert_eq!(
+                    s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors[0].p.x,
+                    if key_moves { 20.0 } else { 0.1 }
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn alignment_preserves_a_live_shape_when_its_selected_anchor_is_stationary() {
+    for target in ["key", "selection"] {
+        let (mut s, _, _) = session();
+        let id = NodeId(s.execute("shape.rectangle", &json!({"x": 10, "y": 0, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap());
+        let other = NodeId(s.execute("path.create", &json!({"d": "M0 0 L40 0"})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+        s.execute("select.anchors", &json!({"id": other.0, "anchors": [[0, 0], [0, 1]], "mode": "add"})).unwrap();
+        s.execute("select.key", &json!({"id": id.0, "anchor": [0, 0]})).unwrap();
+        let selection = s.active().unwrap().selection.clone();
+        assert!(s.execute("object.align", &json!({"to": target, "horizontal": "invalid"})).is_err());
+        assert_eq!(s.active().unwrap().selection, selection);
+        assert!(s.active().unwrap().doc.node(id).unwrap().live_shape().is_some());
+        s.execute("object.align", &json!({"to": target, "horizontal": "center", "bounds": "geometric"})).unwrap();
+        assert_eq!(s.active().unwrap().doc.node(id).unwrap().live_shape().is_some(), target == "key");
+        let points: Vec<_> = s.active().unwrap().doc.node(other).unwrap().path_data().unwrap().anchors().map(|(_, _, a)| a.p.x).collect();
+        assert_eq!(points, if target == "key" { vec![10.0, 10.0] } else { vec![20.0, 20.0] });
+    }
+}
+
+#[test]
+fn wrapped_fractional_pie_angles_clear_selection_if_the_piece_count_changes() {
+    let (mut s, _, _) = session();
+    let id = NodeId(
+        s.execute(
+            "addon.shapes.ellipse",
+            &json!({"x": 0, "y": 0, "width": 100, "height": 60, "startAngle": 0.2, "endAngle": 180.2, "arcMode": "pie"}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 2]], "mode": "set"})).unwrap();
+    s.execute("select.key", &json!({"id": id.0, "anchor": [0, 2]})).unwrap();
+    let count = s.active().unwrap().doc.node(id).unwrap().path_data().unwrap().anchor_count();
+    s.execute("object.setLiveShape", &json!({"id": id.0, "pieStart": 360.2, "pieEnd": 540.2})).unwrap();
+    let st = s.active().unwrap();
+    assert!(st.doc.node(id).unwrap().path_data().unwrap().anchor_count() > count);
+    assert_eq!(st.selection.key_anchor, None);
+    assert!(!st.selection.anchors.contains_key(&id));
 }

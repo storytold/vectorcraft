@@ -323,7 +323,7 @@ fn after_removal(counts: &[usize], removed: &[(usize, usize)], (si, ai): (usize,
 }
 
 /// The anchors as drawn that follow the removed ones, and where the key anchor is afterwards
-/// (`None` when its corner went).
+/// (`None` when its corner or its drawn-anchor layout disappeared).
 type AfterRemoval = (BTreeSet<(usize, usize)>, Option<(usize, usize)>);
 
 /// Remove `anchors` (ascending, no repeats) of path `id` when it has cut Live Corners, keeping
@@ -364,11 +364,21 @@ fn remove_live_corner_anchors(
         Some(lc) => {
             let key = key.zip(outline_key).and_then(|(r, (si, ai))| {
                 let k = lc.base.subpaths.get(..si)?.iter().map(|sp| sp.anchors.len()).sum::<usize>() + ai;
-                crate::cmd::object::same_corner_anchor(&before, r, lc.sources(), k)
+                let source = *before.get(r.0)?.get(r.1)?;
+                let was = before.iter().flatten().filter(|&&v| v == source).count();
+                let now = lc.sources().iter().flatten().filter(|&&v| v == k).count();
+                // Removal must not transfer a vanished cut end to a replacement endpoint.
+                (was == now).then(|| crate::cmd::object::same_corner_anchor(&before, r, lc.sources(), k)).flatten()
             });
             (lc.drawn_anchors(&next), key)
         }
-        None => (next, outline_key),
+        None => {
+            let key = key.zip(outline_key).and_then(|(r, to)| {
+                let source = *before.get(r.0)?.get(r.1)?;
+                (before.iter().flatten().filter(|&&v| v == source).count() == 1).then_some(to)
+            });
+            (next, key)
+        }
     })
 }
 

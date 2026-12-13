@@ -416,7 +416,7 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether an edit changes the anchor layout. Equal outlines keep it. Otherwise, only stored
 /// shapes whose current anchors match the stored outline in order, within a size-relative 1e-6,
 /// and with matching new anchor counts keep it: rectangles with the same drawn corner cuts and
-/// effective arc cut; polygons with the same side count, star status, corner-cut mode and effective arc cut;
+/// effective arc cut; polygons with the same side count, star status, corner-cut mode, source-corner layout and effective arc cut;
 /// ellipses with the same mode and effective pie angles (dormant on whole ellipses);
 /// spirals with the same turns and direction.
 fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bool {
@@ -474,6 +474,7 @@ fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bo
             // Configured rounding suppresses stored Live Corner cuts, even when an arc leaves
             // the same number of anchors. Compare that mode before trusting the old indices.
             (sides, spoke_ratio.is_some(), rounded.abs() < 1e-9) == (sides2, spoke_ratio2.is_some(), rounded2.abs() < 1e-9)
+                && polygon_corner_sources(old) == polygon_corner_sources(new)
                 && same_cut(pie, arc_mode, pie2, arc_mode2)
         }
         (CustomShape::Spiral { turns, clockwise, .. }, CustomShape::Spiral { turns: turns2, clockwise: clockwise2, .. }) => {
@@ -482,6 +483,20 @@ fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bo
         _ => false,
     };
     !same || counts(old_path) != counts(&new_path)
+}
+
+/// Source corners of the configured polygon before its outline is sliced. Rebuild the raw
+/// outline with the same rounding, randomization and transform used by `CustomShape::to_path`.
+fn polygon_corner_sources(shape: &CustomShape) -> Vec<Vec<usize>> {
+    let mut raw = shape.clone();
+    let CustomShape::Polygon { radii, pie, arc_mode, .. } = &mut raw else { return vec![] };
+    radii.clear();
+    *pie = (0.0, 360.0);
+    *arc_mode = shapes::EllipseMode::Whole;
+    let outline = raw.to_path();
+    let CustomShape::Polygon { radii, kinds, radii_relative, rounded, .. } = shape else { return vec![] };
+    let resolved = if rounded.abs() < 1e-9 { vectorcraft_doc::corners::resolve_stored_radii(&outline, radii, *radii_relative) } else { vec![] };
+    craft_geom::corners::cut_corners(&outline, &resolved, kinds).1
 }
 
 /// Error unless every bounded value `p` gives is in its range, before any shape changes.
