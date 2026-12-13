@@ -5,7 +5,7 @@
 //! with [`distribute`].
 
 use vectorcraft_doc::text::ListCounts;
-use vectorcraft_doc::{CharStyle, ParaStyle, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{CharStyle, ParaStyle, RubySpan, TextKind, TextObject, TextRun, TypeFragment};
 
 use crate::edit::{floor_char, normalize, runs_len};
 use crate::{FontDb, layout};
@@ -15,6 +15,22 @@ pub fn story(frames: &[&TextObject]) -> Vec<TextRun> {
     let mut runs: Vec<TextRun> = frames.iter().flat_map(|f| f.runs.iter().cloned()).collect();
     normalize(&mut runs);
     runs
+}
+
+/// Every frame's ruby in story byte coordinates.
+pub fn story_ruby(frames: &[&TextObject]) -> Vec<RubySpan> {
+    let mut offset = 0;
+    let mut ruby = Vec::new();
+    for frame in frames {
+        let len = runs_len(&frame.runs);
+        ruby.extend(frame.ruby.iter().filter(|r| r.start < r.end && r.end <= len).map(|r| RubySpan {
+            start: r.start + offset,
+            end: r.end + offset,
+            ..r.clone()
+        }));
+        offset += len;
+    }
+    ruby
 }
 
 /// The story's paragraph styles, one per story paragraph. A frame whose slice ends inside a
@@ -66,6 +82,13 @@ fn slice_paras(paras: &[ParaStyle], first: usize, runs: &[TextRun]) -> Vec<ParaS
     let n = 1 + runs.iter().map(|r| r.text.bytes().filter(|&b| b == b'\n').count()).sum::<usize>();
     let fallback = paras.last().cloned().unwrap_or_default();
     (first..first + n).map(|i| paras.get(i).cloned().unwrap_or_else(|| fallback.clone())).collect()
+}
+
+/// The byte boundary after the text this frame renders, including a following area-type
+/// break space or paragraph break. Unlike redistribution, this does not move a ruby base
+/// across the boundary: characters already rendered must not be recovered as overflow.
+pub fn shown_bytes(db: &FontDb, frame: &TextObject) -> usize {
+    fit(db, frame).0
 }
 
 /// How many bytes of `probe`'s runs fit in it (whole lines; a following break space or paragraph
@@ -337,13 +360,15 @@ fn rtl_end(runs: &[TextRun]) -> usize {
     end
 }
 
-/// A frame's share of a story: its runs, its paragraphs' styles (one per paragraph) and the
+/// A frame's share of a story: its runs, ruby, paragraphs' styles (one per paragraph) and the
 /// numbered list paragraphs counted before its first one, at level 1 and at the levels past it
 /// ([`TextObject::list_count`], [`TextObject::list_level_counts`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Slice {
     pub runs: Vec<TextRun>,
     pub paras: Vec<ParaStyle>,
+    /// Ruby rebased to this frame's text.
+    pub ruby: Vec<RubySpan>,
     pub list_count: u32,
     pub list_level_counts: Vec<u32>,
     /// The first paragraph continues from the frame before
@@ -428,9 +453,43 @@ pub fn distribute_continuing_levels(
     runs: &[TextRun],
     paras: &[ParaStyle],
     continued: bool,
+    counts: ListCounts,
+) -> Vec<Slice> {
+    distribute_ruby(db, frames, runs, paras, &[], continued, counts)
+}
+
+/// Distribute copied story text with its annotations. Ruby base characters stay together when
+/// they would otherwise straddle a frame boundary; the last frame keeps any overflow.
+pub fn distribute_fragment(db: &FontDb, frames: &[&TextObject], fragment: &TypeFragment, continued: bool, counts: ListCounts) -> Vec<Slice> {
+    distribute_ruby(db, frames, &fragment.runs, &fragment.paras, &fragment.ruby, continued, counts)
+}
+
+fn ruby_slice(ruby: &[RubySpan], start: usize, end: usize) -> Vec<RubySpan> {
+    ruby.iter()
+        .filter(|r| start <= r.start && r.start < r.end && r.end <= end)
+        .map(|r| RubySpan { start: r.start - start, end: r.end - start, ..r.clone() })
+        .collect()
+}
+
+fn distribute_ruby(
+    db: &FontDb,
+    frames: &[&TextObject],
+    runs: &[TextRun],
+    paras: &[ParaStyle],
+    ruby: &[RubySpan],
+    continued: bool,
     mut counts: ListCounts,
 ) -> Vec<Slice> {
     let story_len = runs_len(runs);
+    // A split must be a character boundary, including when a fragment bypasses story_ruby.
+    // Discard malformed annotations before either layout or redistribution reads them.
+    let ruby = if ruby.is_empty() {
+        Vec::new()
+    } else {
+        let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+        ruby.iter().filter(|r| r.start < r.end && text.is_char_boundary(r.start) && text.is_char_boundary(r.end)).cloned().collect()
+    };
+    let ruby = ruby.as_slice();
     let mut story_rest = Rest { runs, run: 0, skip: 0, raw: true, len: story_len };
     // Where the story's right-to-left text ends ([`rtl_end`]), read once, for type on a path.
     let story_rtl_end = std::cell::OnceCell::new();
@@ -453,6 +512,7 @@ pub fn distribute_continuing_levels(
         let len = rest.len;
         let own = [f.para.clone()];
         let (paras, first_para) = if paras.is_empty() { (&own[..], 0) } else { (paras, first_para) };
+        let offset = story_len - len;
         let n = if i + 1 == frames.len() {
             len
         } else {
@@ -463,6 +523,7 @@ pub fn distribute_continuing_levels(
             let probe = |runs: Vec<TextRun>| {
                 let mut probe = copy_to_measure(&base);
                 let styles = slice_paras(paras, first_para, &runs);
+                probe.ruby = ruby_slice(ruby, offset, offset + runs_len(&runs));
                 probe.runs = runs;
                 probe.set_paragraph_styles(styles);
                 probe.set_list_counts(counts);
@@ -476,6 +537,16 @@ pub fn distribute_continuing_levels(
                     && *story_rtl_end.get_or_init(|| rtl_end(runs)) <= story_len.saturating_sub(len));
             fit_rest(db, probe, f, rest, want, no_rtl)
         };
+        // Do not orphan the part of a reading whose base would move into the next frame.
+        let mut n = n;
+        while let Some(before) =
+            ruby.iter().filter(|r| r.start < offset + n && offset + n < r.end && r.end <= story_len).map(|r| r.start.saturating_sub(offset)).min()
+        {
+            if before >= n {
+                break;
+            }
+            n = before;
+        }
         want = n.saturating_mul(2).max(MIN_MEASURE);
         let mut head = rest.slice(0, n);
         if head.is_empty() {
@@ -494,7 +565,14 @@ pub fn distribute_continuing_levels(
         let starts_continued = continues;
         continues = continues_after(head.iter().rev().find_map(|r| r.text.bytes().last()), continues);
         let (list_count, list_level_counts) = counts.parts();
-        out.push(Slice { runs: head, paras: head_paras, list_count, list_level_counts, continues: starts_continued });
+        out.push(Slice {
+            ruby: ruby_slice(ruby, offset, offset + n),
+            runs: head,
+            paras: head_paras,
+            list_count,
+            list_level_counts,
+            continues: starts_continued,
+        });
         counts = next_counts;
     }
     out
