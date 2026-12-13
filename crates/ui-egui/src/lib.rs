@@ -112,7 +112,7 @@ mod testing;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -305,6 +305,8 @@ pub struct VectorcraftApp {
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
     /// The preview a panel field's gesture in progress opened.
     pub(crate) open_preview: Option<edits::OpenPreview>,
+    /// The gestures whose previews another edit commits, ignored until they end or are removed.
+    pub(crate) settled_previews: HashSet<GestureId>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
     /// The open dialogs of the Effect menu.

@@ -280,6 +280,7 @@ impl VectorcraftApp {
             document_setup_source: None,
             edit_scopes: Default::default(),
             open_preview: None,
+            settled_previews: Default::default(),
             command_dialog: Default::default(),
             effect_dialogs: Default::default(),
             three_d_dialog: None,

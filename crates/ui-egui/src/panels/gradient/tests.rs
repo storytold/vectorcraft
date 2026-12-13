@@ -1085,6 +1085,64 @@ fn a_removed_location_gesture_commits_the_preview_it_opened() {
     assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the removed preview keeps the moved stop, selected");
 }
 
+/// A Word Gap step settles a typed Location as its own step and keeps its moved stop selected. Enter or Escape in
+/// Location keeps both steps, and a Location committed without another field's step moves its stop normally.
+#[test]
+fn stepping_word_gap_keeps_a_location_being_typed() {
+    use craft::ui::contract::Role;
+
+    use crate::tests::panel_harness::Panel;
+
+    for (step, end) in [(true, Key::Enter), (false, Key::Enter), (true, Key::Escape)] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+        let id = app.run("text.create", json!({"x": 10, "y": 10, "text": "Panel\ntext", "area": {"width": 100, "height": 120}})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.run("type.dynamicText", json!({"ids": [id], "on": true, "lineGap": 2})).unwrap();
+        app.run("paint.setFill", json!({"gradient": {"stops": four_stops()}})).unwrap();
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        let base = app.session.active().unwrap().history.undo.len();
+        let mut panel = Panel::new(app, |app, ui| {
+            show(app, ui);
+            crate::panels::properties::type_sections(app, ui);
+        });
+        panel.click_role("Location", Role::SPIN_BUTTON);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("80");
+        assert!(panel.app().session.in_interaction());
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), base);
+        if step {
+            panel.click_part("Word Gap", craft::ui::text::NumberField::STEP_UP, Modifiers::NONE);
+            assert!(!panel.app().session.in_interaction());
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), base + 2);
+        }
+        let word_gap = {
+            let app = panel.app();
+            let vectorcraft_doc::NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+                panic!("the area text frame remains");
+            };
+            text.area.block_gaps().0
+        };
+        if step {
+            assert!(word_gap > 100.0, "Word Gap steps up");
+        } else {
+            assert_eq!(word_gap, 100.0);
+        }
+        panel.key(end, Modifiers::NONE);
+        let app = panel.app();
+        let expected = vec![(0.0, "#ffffff".to_owned()), (60.0, "#404040".to_owned()), (80.0, "#808080".to_owned()), (100.0, "#000000".to_owned())];
+        assert_eq!(stops_and_selection(&app), (expected, Some(2)), "the moved stop stays selected");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), base + if step { 2 } else { 1 });
+        let vectorcraft_doc::NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+            panic!("the area text frame remains");
+        };
+        assert_eq!(text.area.block_gaps().0, word_gap, "ending Location keeps the Word Gap value");
+        assert!(!app.session.in_interaction());
+        assert!(app.settled_previews.is_empty());
+    }
+}
+
 /// A Location scrub that begins inside another edit's preview and loses its stop before its first write leaves that
 /// preview open on its Commit.
 #[test]
