@@ -677,12 +677,8 @@ impl DocState {
             return (false, false);
         }
         // Looking the first object up builds the id cache when there is none.
-        let first = self
-            .selection
-            .subjects()
-            .first()
-            .and_then(|id| self.doc.node(*id))
-            .map(|node| super::appearance::selected_appearance_owner(self, node));
+        let first =
+            self.selection.subjects().first().and_then(|id| self.doc.node(*id)).map(|node| super::appearance::selected_appearance_owner(self, node));
         let (mut selected, mut fills, mut strokes) = (vec![], vec![], vec![]);
         // The faces and edges of the selected Live Paint groups (or of those inside selected groups): selected as well,
         // they count with their group's.

@@ -264,8 +264,7 @@ impl Session {
         let changed = self.active().is_some_and(|st| {
             !std::sync::Arc::ptr_eq(baseline, &st.doc)
                 && self.first_appearance_subject().is_some_and(|after| {
-                    ids.contains(&after.id)
-                        && baseline.node_uncached(after.id).is_some_and(|before| before.appearance != after.appearance)
+                    ids.contains(&after.id) && baseline.node_uncached(after.id).is_some_and(|before| before.appearance != after.appearance)
                 })
         });
         // A wholly unchanged command still performs its existing panel-only reset.
