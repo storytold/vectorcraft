@@ -15,6 +15,7 @@ mod beyond_canvas;
 mod blend_render_consistency;
 mod clear_commands;
 mod cmd_drag_snapping;
+mod color_contrast;
 mod compound_attributes;
 mod copy_direct_selection;
 mod delete_path_pieces;
