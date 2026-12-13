@@ -188,6 +188,23 @@ fn enter_during_a_press_on_the_first_point_draws_nothing() {
     assert!(t.busy() && t.value_box_open());
 }
 
+/// A drag released back on the first point restores both the preview and the point Enter uses.
+#[test]
+fn enter_after_a_drag_back_to_the_first_point_draws_nothing() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let mut t = CircleTool::default();
+    let first = (300.0, 300.0);
+    assert!(click(&mut t, &cx, first).is_empty());
+    assert!(t.pointer(&cx, &ev(PointerKind::Down, first, Mods::default())).is_empty());
+    assert!(t.pointer(&cx, &ev(PointerKind::Drag, (380.0, 360.0), Mods::default())).is_empty());
+    assert!(preview(&t.overlays(&cx)).is_some());
+    assert!(t.pointer(&cx, &ev(PointerKind::Up, first, Mods::default())).is_empty());
+    assert!(preview(&t.overlays(&cx)).is_none());
+    assert!(keys(&mut t, &cx, &["Enter"]).is_empty());
+}
+
 /// Escape empties the box and the circle follows the pointer again; the next Escape drops the first point. During a
 /// press one Escape drops both, and the release after it draws nothing.
 #[test]
@@ -380,6 +397,39 @@ fn round_sizes_steps_the_diameter_except_at_a_snapped_point() {
         let (from, on) = ends(&keys(&mut t, &cx, &["Enter"]));
         let diameter = from.distance(on) * if centered { 2.0 } else { 1.0 };
         assert!((diameter - Unit::Millimeters.snap_to_ruler_tick(diameter, 1.0)).abs() < 1e-9, "{diameter}");
+    }
+}
+
+/// Round Sizes rounds outside the grid's reach and keeps a point on a gridline, even on just one axis.
+#[test]
+fn round_sizes_rounds_only_when_the_grid_does_not_catch_the_point() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { unit: Unit::Millimeters, snap_to_grid: true, force_snap_to_grid: false, ..cx(&d, &s, &p) };
+    let first = Point::new(300.0, 300.0);
+    for (pointer, snapped) in [
+        (Point::new(391.0, 377.0), None),
+        (Point::new(400.0, 377.0), Some(Point::new(400.0, 377.0))),
+        (Point::new(401.0, 377.0), Some(Point::new(400.0, 377.0))),
+    ] {
+        let mut t = CircleTool::default();
+        t.set_option("roundSizes", &json!(true));
+        click(&mut t, &cx, (first.x, first.y));
+        step(&mut t, &cx, (pointer.x, pointer.y));
+        let points = t.points();
+        assert_eq!(points.len(), 2);
+        if let Some(snapped) = snapped {
+            let distance = first.distance(snapped);
+            assert!((distance - cx.unit.snap_to_ruler_tick(distance, cx.zoom)).abs() > 1e-6);
+            assert_eq!(points[1], snapped);
+        } else {
+            let distance = first.distance(points[1]);
+            assert!((distance - cx.unit.snap_to_ruler_tick(distance, cx.zoom)).abs() < 1e-9);
+            assert!(!close(points[1], pointer));
+            assert!((points[1] - first).cross(pointer - first).abs() < 1e-6);
+        }
+        assert_eq!(ends(&keys(&mut t, &cx, &["Enter"])), (first, points[1]));
     }
 }
 

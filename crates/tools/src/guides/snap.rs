@@ -545,8 +545,14 @@ impl DrawSnap {
     /// pixels and the grid. Shift's angle constraint alone does not count as a target.
     pub(crate) fn lands_on_snap_target(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> bool {
         let Some((_, snap)) = &self.targets else { return false };
-        if cx.snaps_to_pixel(snap.op) || cx.snap_to_grid {
+        if cx.snaps_to_pixel(snap.op) {
             return true;
+        }
+        // The grid snaps instead of the targets, and only where it caught a coordinate: a point out of its reach
+        // stays where it is.
+        if cx.snap_to_grid {
+            let (q, step) = (cx.snap_grid_point(p), cx.grid_step());
+            return q.x == craft_geom::snap::snap_to_grid(p.x, step, 0.0) || q.y == craft_geom::snap::snap_to_grid(p.y, step, 0.0);
         }
         snap.targets.as_ref().is_some_and(|(t, tol)| t.snap_hit(p, from, cx.tol(*tol)).2)
     }
