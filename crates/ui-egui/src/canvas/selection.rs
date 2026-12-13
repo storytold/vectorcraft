@@ -1097,7 +1097,7 @@ fn handle_end_fill(style: HandleStyle) -> MarkFill {
 
 /// The egui shapes `BezierOverlay` paints for `set` under `BezierTool::Anchors`, in its order, except that the handle
 /// ends are sized with the anchors ([`handle_end_side`]) and Solid and Large ends are filled with the path's color
-/// ([`handle_end_fill`]): every outline, the selected segment, then of the anchors and handles near `rect` and the
+/// ([`handle_end_fill`]): visible outlines, the selected segment, then of the anchors and handles near `rect` and the
 /// handles of the other paths' selected anchors that reach near `rect`: every handle's line, then every handle's end,
 /// then every anchor. Each anchor and handle end paints over a ring in the halo color just outside its edge, and its
 /// fill and edge are one shape under `joins`.
@@ -1107,6 +1107,8 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     let path_color = |path: &EditPath| path.color.map(Color32::from);
     let [anchor_side, handle_side] = mark_sides(options, look);
     let circles = set.shown == AnchorsShown::Curvature;
+    // SelectionOutline normally paints the paths separately. The marks pass still paints a selected segment.
+    let draw_outlines = !options.thickness.is_some_and(|thickness| thickness <= 0.0);
     let line = |out: &mut Vec<Shape>, points: Vec<egui::Pos2>, closed: bool, segment: bool, color: Option<Color32>| {
         let named = if segment { look.thick } else { look.medium };
         let ink = color.unwrap_or(look.line);
@@ -1124,9 +1126,11 @@ fn mark_shapes(out: &mut Vec<Shape>, set: &MarkSet<'_>, view: &CanvasView, rect:
     };
     for path in set.paths {
         let color = path.color.map(Color32::from).or(option_color);
-        for sub in &path.subpaths {
-            for (points, closed) in path_runs(view, &sub.bez_path()) {
-                line(out, points, closed, false, color);
+        if draw_outlines {
+            for sub in &path.subpaths {
+                for (points, closed) in path_runs(view, &sub.bez_path()) {
+                    line(out, points, closed, false, color);
+                }
             }
         }
         if set.segment_mark == SegmentMark::Line
