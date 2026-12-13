@@ -400,7 +400,7 @@ pub(super) fn has_fill(n: &Node) -> bool {
     n.appearance.items.iter().any(|item| item.is_fill() && item.visible() && !item.paint().is_none())
 }
 
-/// A visible painted stroke keeps open paths on the existing outline-erasure route.
+/// Whether a node has a visible painted stroke with positive width.
 pub(super) fn has_painted_stroke(n: &Node) -> bool {
     n.appearance.items.iter().any(
         |item| matches!(item, vectorcraft_doc::AppearanceItem::Stroke(stroke) if stroke.visible && !stroke.paint.is_none() && stroke.width > 0.0),

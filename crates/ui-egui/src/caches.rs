@@ -202,6 +202,8 @@ pub struct CanvasCache {
     /// A press on the canvas committed a panel field's running preview before the tool took the press, as the field's
     /// commit came first in production: the field's own commit later in the pass has nothing left to run.
     pub committed_preview: bool,
+    /// What the Contour bar's Distance edit in progress began with; `None` outside one.
+    pub(crate) contour_edit: Option<canvas::contour_bar::DistanceEdit>,
     /// Window › Arrange › Tile: the renders the panes of the other documents draw.
     pub panes: canvas::Panes,
     /// Window › Arrange › Float in Window: what the floating document windows keep between frames.

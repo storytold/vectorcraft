@@ -116,6 +116,8 @@ impl Scratch {
     /// `n` as plain filled shapes: type outlined, symbol instances and placed documents replaced by
     /// their art, live objects evaluated and strokes outlined (brush strokes as their art), each keeping the
     /// object's transparency. Decorated placements stay whole during planning.
+    /// A path or compound clipping path stays intact: outlining its
+    /// strokes would change the clip region and lose which paint belongs inside or outside it.
     pub(super) fn plain(&mut self, n: &Node) -> Node {
         if !n.visible || self.depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
             return n.clone();
@@ -185,6 +187,9 @@ impl Scratch {
             && let Some(ch) = m.children_mut()
         {
             for (i, c) in ch.iter_mut().enumerate() {
+                if clips && i == 0 && matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+                    continue;
+                }
                 self.preserve_strokes = preserve_strokes || (clips && i == 0);
                 *c = Arc::new(self.plain(c));
             }
