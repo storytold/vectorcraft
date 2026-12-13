@@ -29,7 +29,8 @@ pub(crate) fn contours(f: &[f32], w: usize, h: usize) -> Vec<Vec<Point>> {
         return Vec::new();
     }
     let squares = (0..h - 1).flat_map(|y| (0..w - 1).map(move |x| (x, y)));
-    link(w, squares, |x, y| f.get(y * w + x).copied().unwrap_or(-1.0))
+    let v = |x: usize, y: usize| f.get(y * w + x).copied().unwrap_or(-1.0);
+    link(w, squares, v, |x, y| (v(x, y) + v(x + 1, y) + v(x + 1, y + 1) + v(x, y + 1)) * 0.25 > 0.0)
         .into_iter()
         .map(|edges| edges.into_iter().map(|e| edge_point(f, w, e)).collect())
         .collect()
@@ -37,8 +38,14 @@ pub(crate) fn contours(f: &[f32], w: usize, h: usize) -> Vec<Vec<Point>> {
 
 /// The closed loops of edges ([`edge_point`]'s ids, on a grid `w` samples wide) around the region
 /// where `v(x, y) > 0`, followed through `squares` (each by its top left sample). A loop that
-/// leaves `squares` is left out.
-pub(crate) fn link(w: usize, squares: impl Iterator<Item = (usize, usize)>, v: impl Fn(usize, usize) -> f32) -> Vec<Vec<usize>> {
+/// leaves `squares` is left out. In a square whose two positive corners face each other,
+/// `centre(x, y)` tells whether its middle is in the region, which joins them.
+pub(crate) fn link(
+    w: usize,
+    squares: impl Iterator<Item = (usize, usize)>,
+    v: impl Fn(usize, usize) -> f32,
+    centre: impl Fn(usize, usize) -> bool,
+) -> Vec<Vec<usize>> {
     // Each edge of an outline with the one after it.
     let mut steps: Vec<(usize, usize)> = Vec::new();
     for (x, y) in squares {
@@ -49,14 +56,13 @@ pub(crate) fn link(w: usize, squares: impl Iterator<Item = (usize, usize)>, v: i
         }
         let c = y * w + x;
         let (t, r, b, l) = (c * 2, (c + 1) * 2 + 1, (c + w) * 2, c * 2 + 1);
-        let centre = (tl + tr + br + bl) * 0.25 > 0.0;
         let segs: &[(usize, usize)] = match case {
             1 => &[(l, t)],
             2 => &[(t, r)],
             3 => &[(l, r)],
             4 => &[(r, b)],
             5 => {
-                if centre {
+                if centre(x, y) {
                     &[(r, t), (l, b)]
                 } else {
                     &[(l, t), (r, b)]
@@ -67,7 +73,7 @@ pub(crate) fn link(w: usize, squares: impl Iterator<Item = (usize, usize)>, v: i
             8 => &[(b, l)],
             9 => &[(b, t)],
             10 => {
-                if centre {
+                if centre(x, y) {
                     &[(t, l), (b, r)]
                 } else {
                     &[(t, r), (b, l)]

@@ -75,7 +75,12 @@ impl<'a> Level<'a> {
             // (The cut is read only where it can matter.)
             cut.filter(|_| f > 0.0).map_or(f, |cut| f.min(cut(x, y)))
         };
-        let loops = loop_edges(self.w, squares, value);
+        // The middle of a square is in the region when the field and the cut both are, each the
+        // mean of its corners: a cut positive all over leaves the field's own decision.
+        let mean = |v: &dyn Fn(usize, usize) -> f64, x: usize, y: usize| (v(x, y) + v(x + 1, y) + v(x + 1, y + 1) + v(x, y + 1)) / 4.0;
+        let centre =
+            |x: usize, y: usize| mean(&|x, y| self.at(x, y), x, y) > 0.0 && cut.is_none_or(|cut| mean(&|x, y| f64::from(cut(x, y)), x, y) > 0.0);
+        let loops = loop_edges(self.w, squares, value, centre);
         let fit = |edges: &Vec<usize>| self.outline(edges, cut, tol);
         // (A few outlines are not worth starting threads for.)
         let fitted = if loops.len() < 64 { loops.iter().map(fit).collect() } else { parallel_map(&loops, fit) };
@@ -228,7 +233,9 @@ impl<'a> Level<'a> {
     /// Where the field and `cut` are both zero, near `a` (on one) and `b` (on the other).
     fn corner(&self, a: Point, b: Point, cut: Cut) -> Point {
         let middle = a.midpoint(b);
-        let (x, y) = (middle.x.max(0.0).floor() as usize, middle.y.max(0.0).floor() as usize);
+        // The square holding the middle; on the grid's last row or column, the square before it.
+        let square = |v: f64, n: usize| (v.max(0.0).floor() as usize).min(n.saturating_sub(2));
+        let (x, y) = (square(middle.x, self.w), square(middle.y, self.h));
         let c = |dx: usize, dy: usize| f64::from(cut(x + dx, y + dy));
         let corners = [c(0, 0), c(1, 0), c(0, 1), c(1, 1)];
         // The cut is straight: one plane through its samples.
@@ -386,6 +393,35 @@ mod tests {
         fit_run(&p, &[across, across, across, down], 0.12, &mut path);
         let b = path.control_box();
         assert!(b.x0 >= -0.5 && b.y0 >= -0.5 && b.x1 <= 1.5 && b.y1 <= 1.5, "{path:?}");
+    }
+
+    /// Two samples that touch at a corner are one region, and a cut positive all over keeps them
+    /// one.
+    #[test]
+    fn a_cut_positive_all_over_keeps_a_joined_saddle() {
+        let mut f = vec![-1.0f32; 16];
+        (f[5], f[10]) = (2.0, 2.0);
+        let level = Level::new(&f, 4, 4).unwrap();
+        assert_eq!(level.outlines(0.1).len(), 1);
+        let squares: Vec<(usize, usize)> = (0..9).map(|i| (i % 3, i / 3)).collect();
+        assert_eq!(level.outlines_cut(&squares, &|_, _| 0.25, 0.1).len(), 1);
+    }
+
+    /// A corner of the region on the grid's last column reads the cut inside the grid.
+    #[test]
+    fn a_corner_on_the_last_column_reads_the_cut_inside_the_grid() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let f = [-1.0f32, -1.0, -1.0, -1.0, 1.0, 0.0, -1.0, 1.0, 1.0, -1.0, -1.0, -1.0];
+        let (x_most, y_most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let cut = |x: usize, y: usize| {
+            x_most.fetch_max(x, Ordering::Relaxed);
+            y_most.fetch_max(y, Ordering::Relaxed);
+            2.0 - x as f32
+        };
+        let squares: Vec<(usize, usize)> = (0..6).map(|i| (i % 2, i / 2)).collect();
+        let out = Level::new(&f, 3, 4).unwrap().outlines_cut(&squares, &cut, 0.1);
+        assert!(!out.is_empty());
+        assert!(x_most.into_inner() < 3 && y_most.into_inner() < 4);
     }
 
     #[test]
