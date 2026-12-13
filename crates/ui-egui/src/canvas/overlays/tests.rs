@@ -396,3 +396,51 @@ fn cached_grid_marks_follow_the_current_preference_before_paint_and_announcement
     }
     assert!(visible_grid_marks(&[], false).is_empty());
 }
+
+#[test]
+fn grid_snap_guides_cover_whole_pixels_at_fractional_canvas_offsets() {
+    use craft::i18n::Direction;
+    use craft::theme::{Contrast, Mode};
+    use craft::ui::style::Ink;
+    use craft::ui::testing::Frames;
+    use craft::ui::testing::style::{paint_frame, tokens};
+
+    let (view, tokens, style) = (view(), tokens(Mode::Light, Contrast::Standard), marks_style());
+    let color = [255, 0, 255];
+    let ink = Color32::from_rgb(color[0], color[1], color[2]);
+    for scale in [1.0, 1.25, 2.0] {
+        let mut frames = Frames::new();
+        frames.pixels_per_point(scale);
+        for phase in [0.15, 0.45, 0.65] {
+            let x = 80.0 + phase / f64::from(scale);
+            let y = 100.0 + phase / f64::from(scale);
+            for (vertical, a, b) in [(true, Point::new(x, y - 32.0), Point::new(x, y + 32.0)), (false, Point::new(x - 32.0, y), Point::new(x + 32.0, y))] {
+                let mut width = 0.0;
+                let mut gap = 0.0;
+                let (shapes, _) = paint_frame(&mut frames, &tokens, Direction::Ltr, Ink::OnPanel, |draw| {
+                    width = (draw.width(StrokeWidth::Thin) * scale).round().max(1.0);
+                    gap = (draw.dashes().gap * scale).round().max(1.0);
+                    paint(draw, &view, &[Overlay::GridSnapGuide { a, b, color }], &PathOptionsSettings::default(), &style);
+                });
+                let dots: Vec<_> = shapes
+                    .iter()
+                    .filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(mesh) } else { None })
+                    .flat_map(|mesh| mesh.vertices.chunks_exact(4))
+                    .filter(|vertices| vertices.iter().all(|vertex| vertex.color == ink))
+                    .map(|vertices| ScreenRect::from_points(&vertices.iter().map(|vertex| vertex.pos * scale).collect::<Vec<_>>()))
+                    .collect();
+                assert!(dots.len() > 1, "the guide has opaque dots at {scale} pixels per point, phase {phase}, vertical: {vertical}");
+                for dot in &dots {
+                    for edge in [dot.left(), dot.right(), dot.top(), dot.bottom()] {
+                        assert!((edge - edge.round()).abs() < 0.001, "dot edge lies on a physical pixel: {edge}");
+                    }
+                    assert!((dot.width() - width).abs() < 0.001 && (dot.height() - width).abs() < 0.001, "the dot uses the thin stroke width");
+                }
+                for pair in dots.windows(2) {
+                    let spacing = if vertical { pair[1].top() - pair[0].bottom() } else { pair[1].left() - pair[0].right() };
+                    assert!((spacing - gap).abs() < 0.001, "the dots keep the theme's gap");
+                }
+            }
+        }
+    }
+}
