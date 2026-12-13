@@ -22,7 +22,7 @@
 //! scaling its type: the text reflows at its size.
 //! Marquee Selection defaults to touched objects, with fully enclosed and screen drag-direction
 //! alternatives. E reverses the rule for the current drag. The overlay reports the effective rule.
-//! Escape during a drag (a move or an Alt-drag copy, a scale, a rotation, a marquee, a widget or
+//! Escape during a drag (a move or an Alt-drag copy, a scale, a rotation, a shear, a marquee, a widget or
 //! bracket drag) cancels it: the art returns to its state at the press.
 //! Selected area type and type on a path show an in port and an out port. A click on the out port
 //! loads the pointer with the text ([`Cursor::LoadedText`]): the next click threads it into the
@@ -224,9 +224,10 @@ pub struct SelectionTool {
     moved: Option<Vec2>,
     /// Held state used for the most recent bounding-box preview.
     last_backquote: bool,
-    /// Alt state used for the most recent bounding-box rotation preview (a copy when down).
+    /// Whether Alt was held for the most recent rotation or shear preview.
     last_box_alt: bool,
-    /// Pointer position used for the most recent bounding-box preview.
+    /// Pointer position used for the most recent bounding-box preview. For shear, this stays
+    /// `None` until the pointer has moved away from the press, so stationary drags remain clicks.
     last_box_pos: Option<Point>,
     /// The move snapped to a point or a guide at its last step: the arrow turns hollow.
     snapped: bool,
@@ -1420,7 +1421,7 @@ impl Tool for SelectionTool {
     }
 
     /// A press takes the selection's widgets, a ruler guide, a selected object's centre point or
-    /// the art; the drags then move, scale, rotate, marquee or drag what it took.
+    /// the art; the drags then move, scale, rotate, shear, marquee or drag what it took.
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         self.cmd.note(ev);
         self.note_loaded_at_press(ev.kind);
@@ -1440,10 +1441,7 @@ impl Tool for SelectionTool {
         }
         let p = ev.pos;
         let m = ev.mods;
-        // A press near a centre or an anchor grabs the object by it.
         self.hover = None;
-        let (grabbed, by_anchor) = Self::grabbed_at(cx, ev);
-        let grab = grabbed.unwrap_or(p);
         if matches!(ev.kind, PointerKind::Move) && matches!(self.state, State::Idle) {
             self.hover = Self::hover_point(cx, p);
         }
@@ -1461,64 +1459,7 @@ impl Tool for SelectionTool {
                 if let Some(out) = self.press_shear_edge(cx, ev) {
                     return out;
                 }
-                // 2b. A selected object's centre point (Attributes › Show Center), drawn while it
-                // is selected: a drag from it moves the selection, also where no art is painted
-                // (an unfilled shape), which a press there would otherwise take for a marquee. A
-                // click there is a click on that object: it makes it the key object of several,
-                // and a Shift-click takes it out of the selection on release.
-                if !m.cmd
-                    && let Some((id, center)) = hit_center(cx, p, cx.point_tol())
-                {
-                    let several = cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty();
-                    let (deselect, key) = if m.shift { (Some(id), None) } else { (None, (several && !m.alt).then_some(id)) };
-                    self.state = State::Moving { start: p, press: p, hold: center, grip: Grip::Point, began: false, deselect, key, exclude: None };
-                    return vec![];
-                }
-                // 3. Objects: once armed, Cmd/Ctrl-click selects the one under the selected one
-                // (cycling).
-                if m.cmd
-                    && cx.select_behind
-                    && cx.behind_armed
-                    && let Some(behind) = object_behind(cx, p)
-                {
-                    self.state =
-                        State::Moving { start: p, press: p, hold: p, grip: Grip::Point, began: false, deselect: None, key: None, exclude: None };
-                    self.pressed_behind = Some((p, None));
-                    return vec![Action::Exec("select.set".into(), json!({ "ids": [behind.0] }))];
-                }
-                let (hit, scope) = match selected_source_hit(cx, p) {
-                    Some((h, sources)) => (Some(h), Some(sources)),
-                    None => (hit_test(cx.doc, p, cx.selection_hit_options()), cx.isolation),
-                };
-                match hit {
-                    Some(h) => {
-                        let top = h.top_object(scope);
-                        let mut out = vec![];
-                        let (mut deselect, mut key, mut exclude) = (None, None, None);
-                        if m.shift {
-                            (deselect, exclude) = shift_press(cx, &h, top, &mut out);
-                        } else if let Some(picked) = selected_under(cx, &h, top) {
-                            if (cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty()) && !m.cmd && !m.alt {
-                                key = Some(picked);
-                            }
-                        } else {
-                            out.push(Action::Exec("select.set".into(), json!({ "ids": [top.0] })));
-                        }
-                        // Grabbed by no anchor or centre, a press on a path's stroke or beside its
-                        // edge holds the path there, and that point of it snaps (#3701). Like a
-                        // grabbed anchor, that point also lands on the other art's paths (#8568).
-                        let (hold, grip) = match grabbed {
-                            Some(_) => (grab, if by_anchor { Grip::Anchor } else { Grip::Point }),
-                            None => held_on_path(cx, &h, p).map_or((p, Grip::Point), |q| (q, Grip::Edge)),
-                        };
-                        self.state = State::Moving { start: grab, press: p, hold, grip, began: false, deselect, key, exclude };
-                        out
-                    }
-                    None => {
-                        self.press_nothing(cx, p, grab, by_anchor, m);
-                        vec![]
-                    }
-                }
+                self.press_art(cx, ev)
             }
             (PointerKind::Drag, State::Moving { start, press, hold, grip, began, exclude, .. }) => {
                 self.drag_moving(cx, p, m, ev.backquote, (start, press, hold, grip, began), exclude)
@@ -1576,8 +1517,11 @@ impl Tool for SelectionTool {
             (PointerKind::Drag, State::Shearing { handle, bx, start }) => {
                 self.last_backquote = ev.backquote;
                 self.last_box_alt = m.alt;
-                self.last_box_pos = Some(p);
                 let delta = bx.to_local(p) - start;
+                // A frontend can send a stationary final drag even for a click.
+                if self.last_box_pos.is_some() || delta != Vec2::ZERO {
+                    self.last_box_pos = Some(p);
+                }
                 let a = shear_for_side(bx.rect, handle, delta, m.alt);
                 self.measure = cx.transform_tools_guides.then(|| (p, format!("{:.1}°", shear_angle(handle, a))));
                 let mut params = json!({"matrix": matrix_json(bx.conjugate(a)), "copy": false});
@@ -1845,6 +1789,71 @@ impl Tool for SelectionTool {
 }
 
 impl SelectionTool {
+    /// The ordinary artwork press, also used when an edge press ends as a click.
+    fn press_art(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        let p = ev.pos;
+        let m = ev.mods;
+        let (grabbed, by_anchor) = Self::grabbed_at(cx, ev);
+        let grab = grabbed.unwrap_or(p);
+        // 2b. A selected object's centre point (Attributes › Show Center), drawn while it
+        // is selected: a drag from it moves the selection, also where no art is painted
+        // (an unfilled shape), which a press there would otherwise take for a marquee. A
+        // click there is a click on that object: it makes it the key object of several,
+        // and a Shift-click takes it out of the selection on release.
+        if !m.cmd
+            && let Some((id, center)) = hit_center(cx, p, cx.point_tol())
+        {
+            let several = cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty();
+            let (deselect, key) = if m.shift { (Some(id), None) } else { (None, (several && !m.alt).then_some(id)) };
+            self.state = State::Moving { start: p, press: p, hold: center, grip: Grip::Point, began: false, deselect, key, exclude: None };
+            return vec![];
+        }
+        // 3. Objects: once armed, Cmd/Ctrl-click selects the one under the selected one
+        // (cycling).
+        if m.cmd
+            && cx.select_behind
+            && cx.behind_armed
+            && let Some(behind) = object_behind(cx, p)
+        {
+            self.state = State::Moving { start: p, press: p, hold: p, grip: Grip::Point, began: false, deselect: None, key: None, exclude: None };
+            self.pressed_behind = Some((p, None));
+            return vec![Action::Exec("select.set".into(), json!({ "ids": [behind.0] }))];
+        }
+        let (hit, scope) = match selected_source_hit(cx, p) {
+            Some((h, sources)) => (Some(h), Some(sources)),
+            None => (hit_test(cx.doc, p, cx.selection_hit_options()), cx.isolation),
+        };
+        match hit {
+            Some(h) => {
+                let top = h.top_object(scope);
+                let mut out = vec![];
+                let (mut deselect, mut key, mut exclude) = (None, None, None);
+                if m.shift {
+                    (deselect, exclude) = shift_press(cx, &h, top, &mut out);
+                } else if let Some(picked) = selected_under(cx, &h, top) {
+                    if (cx.selection.objects.len() > 1 || !cx.selection.guides.is_empty()) && !m.cmd && !m.alt {
+                        key = Some(picked);
+                    }
+                } else {
+                    out.push(Action::Exec("select.set".into(), json!({ "ids": [top.0] })));
+                }
+                // Grabbed by no anchor or centre, a press on a path's stroke or beside its
+                // edge holds the path there, and that point of it snaps (#3701). Like a
+                // grabbed anchor, that point also lands on the other art's paths (#8568).
+                let (hold, grip) = match grabbed {
+                    Some(_) => (grab, if by_anchor { Grip::Anchor } else { Grip::Point }),
+                    None => held_on_path(cx, &h, p).map_or((p, Grip::Point), |q| (q, Grip::Edge)),
+                };
+                self.state = State::Moving { start: grab, press: p, hold, grip, began: false, deselect, key, exclude };
+                out
+            }
+            None => {
+                self.press_nothing(cx, p, grab, by_anchor, m);
+                vec![]
+            }
+        }
+    }
+
     fn press_shear_edge(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Option<Vec<Action>> {
         let bx = shown_box(cx)?;
         let handle = shear_edge(cx, &bx, ev.pos, ev.mods)?;
@@ -1856,14 +1865,28 @@ impl SelectionTool {
     }
 
     fn finish_box_transform(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
-        // Replay the last drag if Backtick or Alt changes at release. Alt copies during rotation
-        // and changes the pivot during shear.
+        // A stationary edge press is an ordinary click, using the selection tolerance and
+        // path-only preference. Cancel the empty transform before applying its selection actions.
+        if let State::Shearing { bx, start, .. } = self.state
+            && self.last_box_pos.is_none()
+            && bx.to_local(ev.pos) == start
+        {
+            let mut out = self.key(cx, ToolKey::Escape, ev.mods);
+            out.extend(self.press_art(cx, &PointerEvent { kind: PointerKind::Down, ..*ev }));
+            out.extend(self.pointer(cx, ev));
+            return out;
+        }
+        // Direct callers can release without a final drag. Shear uses the release position
+        // and modifiers; the other box transforms retain their existing modifier replay.
         let alt_changed = matches!(self.state, State::Rotating { .. } | State::Shearing { .. }) && ev.mods.alt != self.last_box_alt;
-        let mut out = if ev.backquote || self.last_backquote || alt_changed {
-            self.last_box_pos.map_or_else(Vec::new, |pos| self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, pos, ..*ev }))
+        let replay_pos = if matches!(self.state, State::Shearing { .. }) && self.last_box_pos != Some(ev.pos) {
+            Some(ev.pos)
+        } else if ev.backquote || self.last_backquote || alt_changed {
+            self.last_box_pos
         } else {
-            vec![]
+            None
         };
+        let mut out = replay_pos.map_or_else(Vec::new, |pos| self.pointer(cx, &PointerEvent { kind: PointerKind::Drag, pos, ..*ev }));
         self.last_backquote = false;
         self.last_box_alt = false;
         self.last_box_pos = None;

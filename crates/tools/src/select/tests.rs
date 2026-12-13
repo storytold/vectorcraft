@@ -3628,3 +3628,23 @@ fn a_press_near_an_anchor_of_a_selected_group_member_grabs_it_by_that_anchor() {
         assert!((moved.0 - 200.0).abs() < 1e-9 && moved.1.abs() < 1e-9, "smart guides {smart_guides}, snap to point {snap_to_point}: {moved:?}");
     }
 }
+
+#[test]
+fn a_stationary_shear_click_clears_its_measurement() {
+    let (d, id) = doc_with_rect();
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let c = ToolContext { transform_tools_guides: true, ..cx(&d, &s, &p) };
+    for cancel in [false, true] {
+        let mut t = SelectionTool::default();
+        t.pointer(&c, &ev(PointerKind::Down, 160.0, 92.0));
+        t.pointer(&c, &ev(PointerKind::Drag, 160.0, 92.0));
+        assert!(t.overlays(&c).iter().any(|o| matches!(o, Overlay::Measure { .. })));
+        if cancel {
+            t.key(&c, ToolKey::Escape, Mods::default());
+        } else {
+            t.pointer(&c, &ev(PointerKind::Up, 160.0, 92.0));
+        }
+        assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Measure { .. })), "cancel: {cancel}");
+    }
+}
