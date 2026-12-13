@@ -264,11 +264,8 @@ mod tests {
         let binding = Binding { object: NodeId(instance), port: Port::Right };
         let id = session.execute("connector.create", &json!({"start": [100, 210], "end": binding})).unwrap()["id"].clone();
         let query = json!({"id": id});
-        let dimension = session
-            .execute("dimension.create", &json!({"source": {"kind": "extent", "node": id}, "options": {"units": "pt"}}))
-            .unwrap()["id"]
-            .as_u64()
-            .unwrap();
+        let source = json!({"source": {"kind": "extent", "node": id}, "options": {"units": "pt"}});
+        let dimension = session.execute("dimension.create", &source).unwrap()["id"].as_u64().unwrap();
         let measure = |session: &Session| {
             let doc = &session.doc().unwrap().doc;
             doc.node(NodeId(dimension)).unwrap().extras().dimension.as_deref().unwrap().b
