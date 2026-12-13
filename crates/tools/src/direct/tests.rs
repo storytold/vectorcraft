@@ -1693,6 +1693,18 @@ fn alt_drags_and_alt_shift_clicks_on_a_path_in_a_group_add_no_group() {
         assert_eq!(a, vec![Action::Exec("select.toggle".into(), json!({"id": inside.0}))], "({x}, {y})");
         assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, x, y).with_mods(alt_shift)).is_empty(), "({x}, {y})");
     }
+    // Deletion still targets a straight segment without selecting its group.
+    let cmd_alt = Mods { alt: true, cmd: true, ..Default::default() };
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 100.0).with_mods(cmd_alt)).is_empty());
+    let actions = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 150.0, 100.0).with_mods(cmd_alt));
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::Exec(cmd, args)] if cmd == "path.editSegment" && args["id"] == inside.0 && args["operation"] == "delete"
+        ),
+        "{actions:?}"
+    );
 }
 
 /// #927: a marquee across type selects the type object whole, beside the anchors it holds.

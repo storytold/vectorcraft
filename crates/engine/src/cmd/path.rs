@@ -2275,7 +2275,6 @@ fn delete_path_parts(s: &mut Session, p: &Value, keep_joined: bool, target: Opti
                             let cuts = subpath_refs(refs, si).collect();
                             without_segments(sp, &cuts)
                         })
-                        .filter(|s| s.anchors.len() >= 2)
                         .collect()
                 } else {
                     // Remove every selected anchor against the original indexes, keeping surviving
@@ -2287,7 +2286,6 @@ fn delete_path_parts(s: &mut Session, p: &Value, keep_joined: bool, target: Opti
                             let gone = subpath_refs(set, si).collect();
                             without_anchors(sp, &gone)
                         })
-                        .filter(|s| s.anchors.len() >= 2)
                         .collect()
                 }
             };

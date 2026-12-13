@@ -35,7 +35,7 @@
 //! A Cmd/Ctrl+Shift double-click with either one releases the ruler guide or guide path under the
 //! pointer ([`release_guide_at`]).
 //! Direct Selection also deletes a segment with Cmd/Ctrl+Alt-click and straightens it with
-//! Shift+Alt-click.
+//! Shift+Alt-click on a curve. Straight edges keep their Shift+Alt selection gesture.
 //! Direct Selection also edits a blend's spine: drag its points (Shift-click and, on a selected
 //! blend, the marquee pick several, which drag together; a key object on a point moves with it)
 //! and, once a point is clicked, its
@@ -1021,6 +1021,11 @@ impl SegmentEdit {
             return None;
         }
         let (_, subpath, segment, _) = crate::draw2::segment_in(cx, [id], p, tol)?;
+        // Straight edges keep the existing Shift+Alt selection gesture.
+        let sp = cx.doc.node(id)?.path_data()?.subpaths.get(subpath)?;
+        if operation == SegmentOperation::Straighten && sp.segment_is_line(segment) {
+            return None;
+        }
         Some(Self { id, subpath, segment, operation })
     }
 
@@ -1790,9 +1795,7 @@ impl DirectSelectionTool {
 mod tests;
 
 impl DirectSelectionTool {
-    /// A press where a clipping mask hides the art of a selected object (picked in the Layers
-    /// panel, say) grabs the selection by it, as a press on its visible part does; `None`
-    /// elsewhere, and with Shift (a marquee then adds to the selection).
+    /// Delay a modified segment click until release; other presses select normally.
     fn press_segment_or_object(&mut self, cx: &ToolContext, ev: &PointerEvent, tol: f64, hit: Hit) -> Vec<Action> {
         if !self.cmd.lent
             && let Some(target) = SegmentEdit::at(cx, &hit, ev.pos, ev.mods)
@@ -1848,6 +1851,9 @@ impl DirectSelectionTool {
         out
     }
 
+    /// A press where a clipping mask hides the art of a selected object (picked in the Layers
+    /// panel, say) grabs the selection by it, as a press on its visible part does; `None`
+    /// elsewhere, and with Shift (a marquee then adds to the selection).
     fn press_hidden(&mut self, cx: &ToolContext, ev: &PointerEvent, p: Point) -> Option<Vec<Action>> {
         if ev.mods.shift {
             return None;
