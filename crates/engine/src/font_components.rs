@@ -56,6 +56,34 @@ impl Anchors {
         is_nonspacing_mark(ch) && !self.bases.contains_key(&ch)
     }
 
+    pub(crate) fn check_weight_anchors(&self, base: char, master: char, check_horizontal: bool) -> Result<(), String> {
+        let active = self.active_classes();
+        let moves = |regular: &Coordinate, heavy: &Coordinate| regular[1] != heavy[1] || check_horizontal && regular[0] != heavy[0];
+        let role = |ch| {
+            let base = self.bases.get(&ch).is_some_and(|anchors| anchors.keys().any(|class| active.contains(class)));
+            let mark = is_nonspacing_mark(ch) && self.marks.get(&ch).is_some_and(|(class, _)| active.contains(class));
+            (base, mark)
+        };
+        let (regular_role, heavy_role) = (role(base), role(master));
+        let different_roles = regular_role != (false, false) && heavy_role != (false, false) && regular_role != heavy_role;
+        let moving_base = self.bases.get(&base).zip(self.bases.get(&master)).is_some_and(|(regular, heavy)| {
+            let regular = regular.iter().filter(|(class, _)| active.contains(class)).collect::<Vec<_>>();
+            let heavy = heavy.iter().filter(|(class, _)| active.contains(class)).collect::<Vec<_>>();
+            !regular.is_empty()
+                && !heavy.is_empty()
+                && (regular.len() != heavy.len()
+                    || regular.into_iter().zip(heavy).any(|((class, point), (other_class, other))| class != other_class || moves(point, other)))
+        });
+        let moving_mark = is_nonspacing_mark(base)
+            && self.marks.get(&base).zip(self.marks.get(&master)).is_some_and(|((class, regular), (heavy_class, heavy))| {
+                active.contains(class) && active.contains(heavy_class) && (class != heavy_class || moves(regular, heavy))
+            });
+        if different_roles || moving_base || moving_mark {
+            return Err(format!("Use matching anchors on the glyph and its weight master.\n{base}={master}"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_export(&self) -> Result<(), String> {
         for &ch in self.marks.keys() {
             if is_nonspacing_mark(ch) && !self.attaches(ch) {
@@ -206,6 +234,15 @@ fn resolve(
     Ok(())
 }
 
+fn glyph_character(text: &str) -> Option<char> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("\\u{").and_then(|text| text.strip_suffix('}')) {
+        return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+    }
+    let mut characters = text.chars();
+    characters.next().filter(|_| characters.next().is_none())
+}
+
 pub(crate) fn apply(
     letters: &mut Letters,
     components: &str,
@@ -214,13 +251,8 @@ pub(crate) fn apply(
     sample: Option<&str>,
     build_outlines: bool,
 ) -> Result<Anchors, String> {
-    let glyph = |text: &str| {
-        let mut characters = text.trim().chars();
-        characters
-            .next()
-            .filter(|ch| characters.next().is_none() && letters.contains_key(ch))
-            .ok_or_else(|| format!("Use one mapped glyph character.\n{text}"))
-    };
+    let glyph =
+        |text: &str| glyph_character(text).filter(|ch| letters.contains_key(ch)).ok_or_else(|| format!("Use one mapped glyph character.\n{text}"));
     let recipes = rules(components)?;
     let mut origins = BTreeMap::new();
     for &(target, recipe) in &recipes {
@@ -303,10 +335,10 @@ pub(crate) fn include_sources(used: &mut std::collections::BTreeSet<char>, compo
     let rules = rules(components)?;
     let mut pending: Vec<_> = used.iter().copied().collect();
     while let Some(ch) = pending.pop() {
-        for (_, recipe) in rules.iter().filter(|(target, _)| target.trim().starts_with(ch) && target.trim().chars().count() == 1) {
+        for (_, recipe) in rules.iter().filter(|(target, _)| glyph_character(target) == Some(ch)) {
             for part in recipe.split('+') {
                 let source = part.split_once('@').map_or(part, |(source, _)| source);
-                if let Some(ch) = source.trim().chars().next()
+                if let Some(ch) = glyph_character(source)
                     && used.insert(ch)
                 {
                     pending.push(ch);
@@ -322,6 +354,36 @@ mod tests {
     use super::*;
     use crate::font_export::{Features, export};
     use craft_geom::{Rect, Shape};
+
+    #[test]
+    fn component_sources_accept_unicode_escapes() -> Result<(), String> {
+        let plus = Rect::new(20., 50., 200., 300.).to_path(0.1);
+        let mut letters = Letters::from([('+', (plus, 300)), ('A', (BezPath::new(), 500))]);
+        let components = r"A=\u{002B}";
+        let mut sources = ['A'].into_iter().collect();
+        include_sources(&mut sources, components)?;
+        assert!(sources.contains(&'+'));
+        Features { components: components.into(), ..Default::default() }.apply(&mut letters)?;
+        assert_eq!(letters[&'A'].1, 300);
+        Ok(())
+    }
+
+    #[test]
+    fn matching_weight_anchors_remain_fixed() {
+        let mut anchors = Anchors::default();
+        anchors.bases.insert('A', [(AnchorClass::Top, [150, 700])].into());
+        anchors.bases.insert('B', [(AnchorClass::Top, [150, 710])].into());
+        assert!(anchors.check_weight_anchors('A', 'B', true).is_ok());
+        anchors.marks.insert('\u{300}', (AnchorClass::Top, [20, 20]));
+        assert!(anchors.check_weight_anchors('A', 'B', false).is_err());
+        assert!(anchors.check_weight_anchors('A', 'A', true).is_ok());
+        anchors.bases.insert('B', [(AnchorClass::Top, [160, 700])].into());
+        assert!(anchors.check_weight_anchors('A', 'B', false).is_ok());
+        assert!(anchors.check_weight_anchors('A', 'B', true).is_err());
+        anchors.bases.insert('C', [(AnchorClass::Bottom, [150, 0])].into());
+        anchors.marks.insert('\u{301}', (AnchorClass::Bottom, [20, 20]));
+        assert!(anchors.check_weight_anchors('\u{300}', '\u{301}', false).is_err());
+    }
 
     #[test]
     fn weight_master_with_a_composed_mark_requires_an_advance() {

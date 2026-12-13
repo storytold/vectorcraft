@@ -170,13 +170,17 @@ Automatic margins move anchors horizontally with their source outlines.
 An anchor on a composed glyph follows the first component's margin shift.
 A spacing glyph must start with a component with an advance.
 If you assign a weight master to a spacing glyph, the master must have a nonzero advance.
+Mark-positioning anchors stay fixed as weight changes. When both a glyph
+and its weight master supply active positioning anchors, their roles,
+classes, and coordinates must match after margins have been fitted.
 **Save Settings** stores recipes before the artwork is finished. Preview
 and export require empty target artboards and drawn component sources.
 
 Automation accepts `components`, `baseAnchors`, and `markAnchors` in
 `features`. Separate recipes or anchors with commas. Each field accepts
 up to 4,096 bytes. Each component recipe can use up to eight parts and
-eight levels of nesting. Kerning suggestions use the composed outlines
+eight levels of nesting. Use a Unicode escape such as `\u{002B}` for a
+plus glyph. Kerning suggestions use the composed outlines
 when the sample contains a composed character. When the font positions marks,
 suggestions skip mapped nonspacing marks that are not bases. Manual
 kerning pairs require glyphs outside that mark class.

@@ -169,7 +169,7 @@ pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::R
     let st = session.doc()?;
     let (mut letters, _) =
         map_artboards(&st.doc.without_edit_modes(), &settings.sequence, settings.baseline, settings.auto_space, None).map_err(|e| bad(CMD, e))?;
-    settings.features.validate_draft(&mut letters).map_err(|e| bad(CMD, e))?;
+    settings.features.validate_draft(&mut letters, settings.auto_space).map_err(|e| bad(CMD, e))?;
     crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
     if st.doc.unknown.get(KEY).and_then(|saved| serde_json::from_value::<Settings>(saved.clone()).ok()).as_ref() == Some(&settings) {
         return Ok(json!({"changed":false}));

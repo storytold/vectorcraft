@@ -133,11 +133,11 @@ impl Features {
     }
 
     pub fn apply(&self, letters: &mut Letters) -> Result<(), String> {
-        self.apply_features(letters, true)
+        self.apply_features(letters, true, true)
     }
 
-    pub(crate) fn validate_draft(&self, letters: &mut Letters) -> Result<(), String> {
-        self.apply_features(letters, false)
+    pub(crate) fn validate_draft(&self, letters: &mut Letters, auto_space: bool) -> Result<(), String> {
+        self.apply_features(letters, false, !auto_space)
     }
 
     pub(crate) fn apply_spacing(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
@@ -151,7 +151,7 @@ impl Features {
         Ok(anchors)
     }
 
-    fn apply_features(&self, letters: &mut Letters, build: bool) -> Result<(), String> {
+    fn apply_features(&self, letters: &mut Letters, build: bool, check_horizontal: bool) -> Result<(), String> {
         if !(400..=900).contains(&self.preview_weight) || self.preview_alternate > 32 {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
         }
@@ -277,6 +277,7 @@ impl Features {
             if build && letters[&base].1 > 0 && letters[&master].1 == 0 {
                 return Err(format!("Use a weight master with an advance for a spacing glyph.\n{base}={master}"));
             }
+            plan.anchors.check_weight_anchors(base, master, check_horizontal)?;
         }
         letters.plan = plan;
         Ok(())
