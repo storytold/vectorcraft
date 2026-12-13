@@ -1693,6 +1693,18 @@ fn alt_drags_and_alt_shift_clicks_on_a_path_in_a_group_add_no_group() {
         assert_eq!(a, vec![Action::Exec("select.toggle".into(), json!({"id": inside.0}))], "({x}, {y})");
         assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, x, y).with_mods(alt_shift)).is_empty(), "({x}, {y})");
     }
+    // Deletion still targets a straight segment without selecting its group.
+    let cmd_alt = Mods { alt: true, cmd: true, ..Default::default() };
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 100.0).with_mods(cmd_alt)).is_empty());
+    let actions = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 150.0, 100.0).with_mods(cmd_alt));
+    assert!(
+        matches!(
+            actions.as_slice(),
+            [Action::Exec(cmd, args)] if cmd == "path.editSegment" && args["id"] == inside.0 && args["operation"] == "delete"
+        ),
+        "{actions:?}"
+    );
 }
 
 /// #927: a marquee across type selects the type object whole, beside the anchors it holds.
@@ -1915,6 +1927,172 @@ fn arch_doc() -> (vectorcraft_doc::Document, NodeId) {
     sp.anchors[1].h_in = Point::new(200.0, 250.0);
     d.insert(Some(l), 1, vectorcraft_doc::Node::path(id, PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
     (d, id)
+}
+
+/// A preview must offer the same target that takes the press, including overlapping controls.
+#[test]
+fn segment_preview_yields_to_corner_widgets_and_ruler_guides() {
+    let (mut d, rect) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let curve = d.alloc_id();
+    let mut sp = craft_geom::SubPath::polyline(&[Point::new(60.0, 110.0), Point::new(160.0, 110.0)], false);
+    sp.anchors[0].h_out = Point::new(80.0, 90.0);
+    sp.anchors[1].h_in = Point::new(140.0, 130.0);
+    d.insert(Some(layer), 1, Node::path(curve, PathData::single(sp), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut selection = Selection::default();
+    selection.set([rect]);
+    let paint = paint();
+    let c = cx(&d, &selection, &paint);
+    let at = Point::new(110.0, 110.0);
+    for mods in [Mods { shift: true, alt: true, ..Mods::default() }, Mods { cmd: true, alt: true, ..Mods::default() }] {
+        let mut t = DirectSelectionTool::new(false);
+        let no_widgets = ToolContext { corner_widgets: false, ..c };
+        assert!(t.segment_edit_at(&no_widgets, at, mods).is_some(), "the curve is editable without the widget");
+        assert!(t.segment_edit_at(&c, at, mods).is_none(), "the widget takes priority over the curve");
+        assert!(!t.keeps_cmd_press(&c, at, mods), "the segment must not retain the command press");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y).with_mods(mods));
+        assert!(t.segment_hover.is_none());
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods));
+        assert!(matches!(t.state, State::Corner(_)));
+        let actions = t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y).with_mods(mods));
+        assert!(matches!(actions.as_slice(), [Action::Exec(cmd, _)] if cmd == "object.setLiveShape"), "{actions:?}");
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods));
+        t.key(&c, ToolKey::Escape, mods);
+        assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y).with_mods(mods)).is_empty());
+    }
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, at.x));
+    let c = ToolContext { corner_widgets: false, ..cx(&d, &selection, &paint) };
+    let mods = Mods { alt: true, cmd: true, ..Mods::default() };
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.segment_edit_at(&ToolContext { guides: false, ..c }, at, mods).is_some());
+    assert!(t.segment_edit_at(&c, at, mods).is_none(), "the ruler guide takes priority too");
+    let actions = t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods));
+    assert!(matches!(actions.as_slice(), [Action::Exec(cmd, _)] if cmd == "guide.select"), "{actions:?}");
+    assert!(
+        !t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y).with_mods(mods))
+            .iter()
+            .any(|a| matches!(a, Action::Exec(cmd, _) if cmd == "path.editSegment"))
+    );
+}
+
+#[test]
+fn segment_preview_yields_to_text_mesh_and_blend_controls() {
+    let (brackets, text) = doc_with_path_type();
+    let (frame, area) = doc_with_area_type();
+    let (mut mesh, mesh_id) = doc_with_rect();
+    let grid = vectorcraft_doc::live::GradientMesh::from_surface(2, 2, &|u, v| Point::new(300.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| {
+        vectorcraft_color::Color::WHITE
+    });
+    mesh.node_mut(mesh_id).unwrap().kind = NodeKind::Mesh(grid);
+    let (mut blend, blend_id, _) = blend_doc();
+    let mut spine = craft_geom::SubPath::polyline(&[Point::new(110.0, 310.0), Point::new(210.0, 310.0)], false);
+    spine.bend_segment(0, 0.5, Vec2::new(0.0, 20.0));
+    let handle = spine.anchors[0].h_out;
+    let NodeKind::Blend { spec, .. } = &mut blend.node_mut(blend_id).unwrap().kind else { panic!("blend") };
+    (spec.spine, spec.key_anchors) = (Some(PathData::single(spine)), vec![0, 1]);
+    for (name, mut d, owner, at, picked_spine) in [
+        ("bracket", brackets, text, Point::new(400.0, 290.0), None),
+        ("frame", frame, area, Point::new(360.0, 300.0), None),
+        ("mesh", mesh, mesh_id, Point::new(350.0, 150.0), None),
+        ("spine point", blend.clone(), blend_id, Point::new(110.0, 310.0), None),
+        ("spine handle", blend.clone(), blend_id, handle, Some((blend_id, 0))),
+        ("spine segment", blend, blend_id, Point::new(160.0, 330.0), None),
+    ] {
+        let curve = d.alloc_id();
+        let mut sp = craft_geom::SubPath::polyline(&[at + Vec2::new(-50.0, 0.0), at + Vec2::new(50.0, 0.0)], false);
+        sp.anchors[0].h_out = at + Vec2::new(-30.0, -20.0);
+        sp.anchors[1].h_in = at + Vec2::new(30.0, 20.0);
+        let layer = d.layers[0].id;
+        d.insert(
+            Some(layer),
+            d.layers[0].children().map_or(0, |children| children.len()),
+            Node::path(curve, PathData::single(sp), vectorcraft_doc::Appearance::default_art()),
+        )
+        .unwrap();
+        let mut selection = Selection::default();
+        selection.set([owner]);
+        let paint = paint();
+        for mods in [Mods { shift: true, alt: true, ..Mods::default() }, Mods { cmd: true, alt: true, ..Mods::default() }] {
+            let c = cx(&d, &selection, &paint);
+            let mut t = DirectSelectionTool::new(false);
+            t.spine = picked_spine;
+            assert!(t.segment_edit_at(&c, at, mods).is_none(), "{name}");
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods));
+            assert!(!matches!(t.state, State::SegmentEdit { .. }), "{name}");
+            t.key(&c, ToolKey::Escape, mods);
+            let actions = t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y).with_mods(mods));
+            assert!(!actions.iter().any(|a| matches!(a, Action::Exec(cmd, _) if cmd == "path.editSegment")), "{name}: {actions:?}");
+        }
+        d.remove(owner).unwrap();
+        let c = cx(&d, &selection, &paint);
+        let mods = Mods { shift: true, alt: true, ..Mods::default() };
+        assert!(DirectSelectionTool::new(false).segment_edit_at(&c, at, mods).is_some(), "without {name}, the curve is editable");
+    }
+}
+
+#[test]
+fn segment_preview_rejects_stale_indices_and_missing_geometry() {
+    let (mut d, id) = arch_doc();
+    let selection = Selection::default();
+    let paint = paint();
+    let mods = Mods { shift: true, alt: true, ..Mods::default() };
+    let c = cx(&d, &selection, &paint);
+    let target = DirectSelectionTool::new(false).segment_edit_at(&c, Point::new(150.0, 262.5), mods).unwrap();
+    assert!(target.overlay(&c).is_some());
+    for revision in [(0, 1), (1, 0)] {
+        assert!(target.overlay(&ToolContext { revision, ..c }).is_none());
+    }
+    let mut invalid = target;
+    invalid.segment = 99;
+    assert!(invalid.overlay(&c).is_none());
+    invalid = target;
+    invalid.subpath = 99;
+    assert!(invalid.overlay(&c).is_none());
+    d.remove(id).unwrap();
+    assert!(target.overlay(&cx(&d, &selection, &paint)).is_none());
+}
+
+#[test]
+fn pending_segment_edit_rejects_changed_document_identity_or_revision() {
+    let (d, _) = arch_doc();
+    let selection = Selection::default();
+    let paint = paint();
+    let c = cx(&d, &selection, &paint);
+    for revision in [(0, 1), (1, 0)] {
+        for kind in [PointerKind::Up, PointerKind::Drag] {
+            for mods in [Mods { shift: true, alt: true, ..Mods::default() }, Mods { cmd: true, alt: true, ..Mods::default() }] {
+                let mut t = DirectSelectionTool::new(false);
+                let event = |kind, x| PointerEvent::new(kind, x, 262.5).with_mods(mods);
+                assert!(t.pointer(&c, &event(PointerKind::Down, 150.0)).is_empty());
+                assert!(matches!(t.state, State::SegmentEdit { .. }));
+                let changed = ToolContext { revision, ..c };
+                let x = if kind == PointerKind::Drag { 182.0 } else { 150.0 };
+                assert!(t.pointer(&changed, &event(kind, x)).is_empty(), "stale {kind:?} at {revision:?}");
+                assert!(matches!(t.state, State::Idle));
+                assert!(t.pointer(&changed, &event(PointerKind::Up, x)).is_empty());
+                t.pointer(&changed, &event(PointerKind::Down, 150.0));
+                let actions = t.pointer(&changed, &event(PointerKind::Up, 150.0));
+                assert!(matches!(actions.as_slice(), [Action::Exec(cmd, _)] if cmd == "path.editSegment"));
+            }
+        }
+    }
+}
+
+#[test]
+fn group_selection_modified_segment_clicks_keep_the_group_gesture() {
+    let (d, _) = arch_doc();
+    let selection = Selection::default();
+    let paint = paint();
+    let c = cx(&d, &selection, &paint);
+    for mods in [Mods { shift: true, alt: true, ..Mods::default() }, Mods { cmd: true, alt: true, ..Mods::default() }] {
+        let mut t = DirectSelectionTool::new(true);
+        let at = Point::new(150.0, 262.5);
+        assert!(t.segment_edit_at(&c, at, mods).is_none());
+        let actions = t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y).with_mods(mods));
+        assert!(matches!(t.state, State::MoveObject { .. }), "{actions:?}");
+        let release = t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y).with_mods(mods));
+        assert!(!actions.iter().chain(&release).any(|a| matches!(a, Action::Exec(cmd, _) if cmd == "path.editSegment")));
+    }
 }
 
 /// #1743: Escape mid-drag cancels it; the release after it does nothing more.
