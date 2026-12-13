@@ -13,7 +13,9 @@ use vectorcraft_doc::Document;
 use vectorcraft_eps::{EpsOptions, Level, Overprint, Preview, Raster};
 use vectorcraft_render::Rendered;
 
-use super::super::flatten::{FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting_in, placed_art_shows_transparency};
+use super::super::flatten::{
+    FlattenOptions, GRADIENTS_RASTERIZED, expand_transparent_tile_images, flatten_expanded_noting_in, placed_art_shows_transparency,
+};
 use super::super::{CommandSpec, EngineError, Result, Session, bad, bool_or, cmd, has_doc, str_param, switch_or};
 use super::{ArtboardPick, Encoded, FormatOption};
 

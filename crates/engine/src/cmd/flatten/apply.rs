@@ -107,7 +107,7 @@ struct Raster {
 }
 
 /// The flattening of `roots` with `o`; `render` renders the images (the preview only needs where
-/// they go). Fails only when an image can't be encoded.
+/// they go). Fails on cancellation or when an image can't be encoded.
 pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool) -> Result<Plan> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
@@ -894,7 +894,7 @@ fn split(
 /// again, or over nothing with Preserve Alpha. The image and
 /// its `clip` reach a pixel further. An opaque image in a CMYK document holds the art's ink
 /// amounts (a CMYK TIFF), so its CMYK colours keep their numbers (#2160); other images are PNGs.
-/// Fails when the image can't be encoded.
+/// Fails on cancellation or when the image can't be encoded.
 fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
     let scale = raster_scale(rect, ppi);
     let px = 1.0 / scale;

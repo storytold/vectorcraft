@@ -1914,7 +1914,8 @@ fn flattening_rasterizes_only_the_complex_part_of_a_placed_documents_art() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Folder::new("placed-flatten-gradient");
     let src = dir.file("strips.vectorcraft");
-    let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+    let gradient =
+        vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient { kind: vectorcraft_color::GradientKind::Diamond, ..Default::default() });
     strips_source(&src, &[], &[Paint::solid(Color::rgb8(255, 0, 0)), Paint::Gradient(Box::new(gradient))], 1.0);
     let mut s = session();
     let id = place(&mut s, &src);
@@ -2008,7 +2009,10 @@ fn a_faint_gradient_inside_a_placed_document_stays_in_its_image() {
     let dir = Folder::new("placed-flatten-faint");
     for stops in [false, true] {
         let src = dir.file(&format!("faint-{stops}.vectorcraft"));
-        let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient {
+            kind: vectorcraft_color::GradientKind::Diamond,
+            ..Default::default()
+        });
         if stops {
             for stop in &mut gradient.gradient.stops {
                 stop.opacity = 0.25;
@@ -2312,7 +2316,10 @@ fn flattening_regression_coverage_leaves_hidden_resource_art_hidden() {
         d.symbols.push(vectorcraft_doc::Symbol { name: "Coverage".into(), art: Arc::new(art), dynamic: false });
         let mut symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Coverage".into(), xf: Default::default() });
         symbol.visible = shown;
-        let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default())));
+        let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient {
+            kind: vectorcraft_color::GradientKind::Diamond,
+            ..Default::default()
+        })));
         let sides: Vec<_> = [150.0, 220.0]
             .into_iter()
             .map(|x| {
@@ -3291,10 +3298,14 @@ fn flattening_regression_cyclic_symbols_do_not_recurse_during_placed_detection()
     for raster in [false, true] {
         let mut file = d.clone();
         if raster {
+            let paint = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient {
+                kind: vectorcraft_color::GradientKind::Diamond,
+                ..Default::default()
+            });
             let mut gradient = Node::path(
                 file.alloc_id(),
                 shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)),
-                Appearance::basic(Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(Default::default()))), Paint::None, 0.0),
+                Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0),
             );
             gradient.opacity = 0.25;
             file.insert(Some(file.layers[0].id), 0, gradient).unwrap();
@@ -4109,5 +4120,31 @@ fn flattening_regression_retained_swatches_include_source_dependencies() {
         let mut retained = false;
         d.walk(|n| retained |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Solid { swatch: Some(name), .. } if name == "Tint")));
         assert!(retained, "the tint remains usable by retained vector art: {mode}");
+    }
+}
+
+#[test]
+fn flattening_regression_eligible_placed_gradients_stay_vector() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-placed-vector-gradient");
+    for opacity in [0.25, 1.0] {
+        let src = dir.file(&format!("linear-{opacity}.vectorcraft"));
+        let gradient = vectorcraft_color::GradientPaint::new(Default::default());
+        strips_source(&src, &[], &[Paint::Gradient(Box::new(gradient))], opacity);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let before = picture(&s);
+        let result = s.execute("object.flattenTransparency", &json!({"ids": [id.0], "preset": "high"})).unwrap();
+        assert_eq!(result["rasterized"], 0, "{result}");
+        assert_eq!(result["vector"].as_u64().unwrap() > 0, opacity < 1.0, "{result}");
+        let d = &s.doc().unwrap().doc;
+        if opacity < 1.0 {
+            let mut retained = false;
+            d.walk(|n| retained |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_))));
+            assert!(retained, "eligible gradient remains editable");
+        } else {
+            assert!(matches!(d.node(id).unwrap().kind, NodeKind::PlacedDocument(_)));
+        }
+        assert!(changed(&before, &picture(&s)) < 0.005);
     }
 }
