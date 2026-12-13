@@ -16,7 +16,7 @@ the document icon.
 
 Build an ad-hoc-signed bundle with `cargo xtask bundle`. To test alongside an existing
 installation, copy the bundle to a fresh folder in `/Applications` and register its extensions.
-Build the test probe and point the regression script at the CLI in the registered bundle:
+Build the test probe and pass the registered app bundle to the regression script:
 
 ```sh
 test_dir="$(mktemp -d "/Applications/VectorCraft Finder Check.XXXXXX")"
@@ -26,8 +26,13 @@ lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchSe
 "$lsregister" -f "$app"
 pluginkit -a "$app/Contents/PlugIns/VectorCraftThumbnail.appex" "$app/Contents/PlugIns/VectorCraftPreview.appex"
 cargo build -p vectorcraft-ql --example ql_probe
-bash packaging/macos/quicklook/check-finder.sh "$app/Contents/MacOS/vectorcraft-cli" target/debug/examples/ql_probe
+bash packaging/macos/quicklook/check-finder.sh "$app" target/debug/examples/ql_probe
 ```
+
+The script checks PlugInKit before probing. Each extension identifier must have one enabled
+registration, and its path must be inside `$app`. If the check reports an additional copy,
+temporarily unregister that path with `pluginkit -r`, rerun the check, and restore the
+registration afterward with `pluginkit -a`.
 
 The probe expects artwork for valid native and legacy files and for a file with a large
 unrelated tail. It asks for the system's best available representation for a gzip file over

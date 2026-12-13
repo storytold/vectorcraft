@@ -1,9 +1,25 @@
 #!/usr/bin/env bash
-# Usage: bash check-finder.sh VECTORCRAFT_CLI QL_PROBE
+# Usage: bash check-finder.sh VECTORCRAFT_APP QL_PROBE
 # Run against a registered app bundle with both extensions signed.
 set -euo pipefail
-cli="$1"
+app="$(cd "$1" && pwd -P)"
+cli="$app/Contents/MacOS/vectorcraft-cli"
 probe="$2"
+
+require_provider() {
+  local id="$1" name="$2" listing paths expected
+  expected="$app/Contents/PlugIns/$name.appex"
+  listing="$(pluginkit -m -v -A -D -i "$id")"
+  paths="$(printf '%s\n' "$listing" | awk -F '\t' 'NF >= 4 { print $NF }')"
+  if [[ "$paths" != "$expected" || "$listing" =~ ^[[:space:]]*- ]]; then
+    printf 'Expected exactly one enabled registration for %s, at %s\n%s\n' "$id" "$expected" "$listing" >&2
+    return 1
+  fi
+}
+
+require_provider ai.storyteller.vectorcraft.thumbnail VectorCraftThumbnail
+require_provider ai.storyteller.vectorcraft.preview VectorCraftPreview
+
 fixtures="$(mktemp -d "${TMPDIR:-/tmp}/vc-finder-fixtures.XXXXXX")"
 trap 'rm -rf "$fixtures"' EXIT
 params="$(python3 - "$fixtures/normal.vectorcraft" <<'PY'
