@@ -6535,13 +6535,16 @@ desktop app starts. Changing the preference, with `prefs.set` or `prefs.reset`, 
 `view.guides.lock` changes the lock for the session and does not change the preference. A headless session starts
 with guides unlocked, as the preference is off until `prefs.set` turns it on.
 
-`view.guides.release {index?, ids?}` (View › Guides › Release Guides) turns guides into paths → `{count}`. With
+`view.guides.release {index?, ids?}` (View › Guides › Release Guides) turns guides into paths → `{count, skipped}`. With
 `index` it releases that ruler guide, and with `ids` it releases those guide paths (and the guide paths inside them).
 Otherwise it releases the selected guide paths and ruler guides, and with no guide selected it releases every guide
 path. A released ruler guide becomes a straight path with no fill or stroke, at the top of the art of the guide's
 layer. An artboard guide becomes a line across its artboard, and a canvas guide
-becomes a line across the bounds of all the artboards. `index` and `ids` are refused while guides are locked. The
-release is one undo step, and the released paths are selected. With the Selection, Direct Selection or Group
+becomes a line across the bounds of all the artboards. An angled artboard guide that misses its artboard or touches only
+one of its corners has no line to release and stays a ruler guide. `count` is the number of guides released. `skipped`
+counts selected or indexed ruler guides without a line to release. If the command skips guides and releases none, it
+returns an error that the selected guides have no line on their artboards to release. `index` and `ids` are refused while
+guides are locked. The release is one undo step, and the released paths are selected. With the Selection, Direct Selection or Group
 Selection tool, a double-click with Cmd/Ctrl and Shift held releases the ruler guide or guide path under the pointer
 (`pointer_gesture` with a `doubleclick` event and `mods: {cmd: true, shift: true}`), unless guides are hidden or
 locked.
@@ -6550,7 +6553,8 @@ Selected ruler guides rotate with the Rotate tool, `object.rotate` (Object › T
 Copy) and `object.transformAgain`, also when no object is selected, in one undo step. `object.transform`,
 `object.scale`, `object.reflect` and `object.shear` transform them too when objects are selected with them. Each
 guide transforms as the line `view.guides.release` makes of it, and the default origin is the center of the selected
-objects' box and those lines together. A guide that ends up vertical or horizontal stays a ruler guide at its new
+objects' box and those lines together. An angled artboard guide that touches only one corner of its artboard adds that
+corner, though `view.guides.release` leaves it a ruler guide. A guide that ends up vertical or horizontal stays a ruler guide at its new
 place: a turn of 180° keeps it, and a turn of 90° makes a horizontal guide vertical. A guide at any other angle
 stays a ruler guide at that angle (`angle` in `guide.list`) and still runs edge to edge: a canvas guide across the
 whole canvas, an artboard guide across its artboard. An angled guide is drawn, picked, dragged (square to its line),
@@ -6565,8 +6569,8 @@ transform, nor do guides when `ids` is given or `objects` is false. `object.rota
 guides selected is an error, as guides have no bounding box angle.
 
 `guideLines: false` on the transform makes a guide turned to any other angle a guide path along its line instead,
-on the guide's layer, selected as one (an angled artboard guide off its artboard, which has no line to make a path
-of, stays a ruler guide); the reply's `ids` list it after the transformed objects. Such a guide path
+on the guide's layer, selected as one (an angled artboard guide off its artboard or touching only one of its corners,
+which has no line to make a path of, stays a ruler guide); the reply's `ids` list it after the transformed objects. Such a guide path
 gets its bounding box turned by the transform as any object's box is, starting from 0° for the guide as it stood.
 After a rotation the box lies along the line at the angle turned, so the Rotate field shows that angle and
 `object.rotate` with `absolute` sets it; a horizontal shear leaves the page's x axis, and so the box angle,
