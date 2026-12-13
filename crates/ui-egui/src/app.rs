@@ -74,6 +74,7 @@ impl VectorcraftApp {
     /// and the like). It registers the app's icon sets, starts cataloguing the installed fonts at
     /// once, gives Data Recovery the host's store and makes a view for each open document.
     pub fn new(mut session: Session, mut services: Services) -> Self {
+        session.subscribe_swatch_changes();
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::icons::register();
         craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
@@ -145,6 +146,8 @@ impl VectorcraftApp {
                 worker_started: false,
                 slices: None,
                 print_tiling: None,
+                print_tiling_failed: None,
+                print_ppd_watch: Default::default(),
                 live_paint_gaps: None,
                 find_font: None,
                 missing_fonts: vec![],
@@ -183,6 +186,7 @@ impl VectorcraftApp {
                 host_caps_lock: None,
                 theme_handle_side: None,
                 committed_preview: false,
+                contour_edit: None,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,
@@ -278,6 +282,8 @@ impl VectorcraftApp {
             held: Default::default(),
             document_setup_source: None,
             edit_scopes: Default::default(),
+            open_preview: None,
+            settled_previews: Default::default(),
             command_dialog: Default::default(),
             effect_dialogs: Default::default(),
             three_d_dialog: None,
@@ -906,10 +912,13 @@ impl VectorcraftApp {
         // storytold/craft-libs#4891 and #5291 (`dialogs::shell_words`).
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
+        crate::font_studio::show(self, &ctx);
         chrome::set_control_bar_place(&mut self.ui, control_bar_place);
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
         }
+        // The shell's current visibility is available only after its pass, including Tab hiding.
+        panels::properties::cancel_hidden_focus(self);
         panels::learn::locate::tidy(self, &ctx);
         crate::doc_windows::show(self, ui);
         export_progress::show(self, ui);

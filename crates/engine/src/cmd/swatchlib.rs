@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use vectorcraft_color::libraries::{BuiltinLibrary, GRADIENT_LIBRARIES, SWATCH_LIBRARIES, builtin_library};
 use vectorcraft_color::palette_io::{self, PaletteFormat};
 use vectorcraft_color::recolor::Palette;
@@ -160,18 +161,20 @@ pub struct Libraries<L = SwatchLibrary> {
     pattern_docs: HashMap<String, Arc<vectorcraft_doc::Document>>,
 }
 
-/// A User Defined file this session wrote: the library's name, and [`vectorcraft_doc::links::hash_bytes`]
+/// A User Defined file this session wrote: the library's name, and the SHA-256
 /// of what was written, so a file replaced since then is no longer that library's.
 #[derive(Clone, Debug)]
 struct SavedAs {
     name: String,
-    hash: String,
+    hash: [u8; 32],
 }
 
 #[derive(Clone, Debug)]
 struct Extra<L> {
     info: LibraryInfo,
     path: Option<String>,
+    /// The hash of the bytes parsed from a User Defined file.
+    file_hash: Option<[u8; 32]>,
     lib: Arc<L>,
 }
 
@@ -253,10 +256,12 @@ impl<L: LibraryFile> Libraries<L> {
     /// Re-read the library files of the user library folder (unreadable ones are skipped). The
     /// folder is the app's own: automation roots don't apply to it ([`crate::file_access`]). Each
     /// file is read inside [`crate::guard::catch_panic`], and a file whose reading panics is
-    /// skipped too. A file this session saved, whose bytes are no longer the ones written, is
-    /// forgotten ([`Libraries::write`]); a missing file is left remembered until it is back.
+    /// skipped too. A file with the same bytes keeps its parsed library. A file this session saved,
+    /// whose bytes are no longer the ones written, is forgotten ([`Libraries::write`]); a missing
+    /// file is left remembered until it is back.
     pub fn rescan(&mut self) {
-        self.extra.retain(|e| e.info.category != "user");
+        let user_files = self.extra.extract_if(.., |entry| entry.info.category == "user");
+        let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib)))).collect();
         let Some(dir) = self.user_dir.clone() else { return };
         for path in library_files(&dir, L::EXTS) {
             let file = file_name(&path);
@@ -264,14 +269,20 @@ impl<L: LibraryFile> Libraries<L> {
             let Some(bytes) = crate::guard::catch_panic(read).ok().flatten() else { continue };
             let id = format!("user/{file}").to_lowercase();
             // Compared before parsing, so a file that no longer reads as a library is forgotten too.
-            let hash = vectorcraft_doc::links::hash_bytes(&bytes);
+            let hash: [u8; 32] = Sha256::digest(&bytes).into();
             if self.saved_as.get(&id).is_some_and(|saved| saved.hash != hash) {
                 self.saved_as.remove(&id);
             }
-            let parsed = || L::read(&bytes, stem(&file)).ok();
-            let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else { continue };
+            let lib = match previous.remove(&path) {
+                Some((old_hash, lib)) if old_hash == hash => lib,
+                _ => {
+                    let parsed = || L::read(&bytes, stem(&file)).ok();
+                    let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else { continue };
+                    Arc::new(lib)
+                }
+            };
             let info = LibraryInfo { id: format!("user/{file}"), name: library_tab_name(&file, lib.name()), category: "user" };
-            self.extra.push(Extra { info, path: Some(path), lib: Arc::new(lib) });
+            self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib });
         }
     }
 
@@ -375,8 +386,7 @@ impl<L: LibraryFile> Libraries<L> {
             let path = std::path::Path::new(&dir).join(&file).to_string_lossy().to_string();
             // The app's own folder, under a name made safe: no root applies.
             crate::file_access::unconfined(|| create_dir(&dir).and_then(|()| write_file(&path, bytes)))?;
-            self.saved_as
-                .insert(format!("user/{file}").to_lowercase(), SavedAs { name: name.to_string(), hash: vectorcraft_doc::links::hash_bytes(bytes) });
+            self.saved_as.insert(format!("user/{file}").to_lowercase(), SavedAs { name: name.to_string(), hash: Sha256::digest(bytes).into() });
             self.rescan();
             // The folder is the app's own: a confined request sees the file only inside its read roots.
             if readable(&path) {
@@ -441,7 +451,7 @@ impl<L: LibraryFile> Libraries<L> {
         let info = LibraryInfo { id: format!("loaded/{}", path.unwrap_or(&file)), name: library_tab_name(&file, lib.name()), category: "loaded" };
         let lib = Arc::new(lib);
         self.extra.retain(|x| x.info.id != info.id);
-        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), lib: lib.clone() });
+        self.extra.push(Extra { info: info.clone(), path: path.map(str::to_string), file_hash: None, lib: lib.clone() });
         Ok((info, lib))
     }
 

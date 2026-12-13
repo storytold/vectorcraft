@@ -2,7 +2,7 @@ use super::super::brush;
 use super::art::{element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::ops::appearance_from_art_style;
-use super::types::{FLIP, Kind, MAX_DEPTH};
+use super::types::{FLIP, Kind, MAX_DEPTH, STYLES_UNREAD};
 use super::{
     Affine, Arc, Artboard, CANVAS_CENTRE, ColorMode, Document, Global, HashMap, Node, NodeId, NodeKind, Obj, OpacityMask, Paint, Point, Reader, Rect,
     Structure, Swatch, Unit, V, obj,
@@ -461,10 +461,12 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
 /// style library has none), as [`read`] makes them, with ids from 1, and the data's declared large
 /// canvas scale (1 when it declares none). `large_canvas`: as [`read`] takes it. The styles are
 /// those the list names before reading stops, and none when the data has no style list or lists no
-/// style this reads. `names` reads their names and keeps the notes on them.
-pub fn graphic_styles(data: &[u8], large_canvas: bool, names: &mut obj::Names) -> (Vec<GraphicStyle>, f64) {
+/// style this reads. The flag is `true` when a style list contains something other than white space
+/// and yields no style ([`STYLES_UNREAD`]). If reading stops before the list, the reader checks the
+/// section in the raw data. `names` reads the style names and keeps the notes on them.
+pub fn graphic_styles(data: &[u8], large_canvas: bool, names: &mut obj::Names) -> (Vec<GraphicStyle>, f64, bool) {
     if crate::import::ai::find(data, b"BeginArtStyleList").is_none() {
-        return (vec![], 1.0);
+        return (vec![], 1.0, false);
     }
     let mut r = Reader::with_names(data, names.encoding);
     r.defs_only = true;
@@ -474,9 +476,37 @@ pub fn graphic_styles(data: &[u8], large_canvas: bool, names: &mut obj::Names) -
     // No layer checks the symbols here: the heads of those defined after the styles.
     r.read_arrowheads();
     let styles = r.graphic_styles().0;
+    let unread = styles.is_empty() && r.style_list_filled.unwrap_or_else(|| style_list_has_content(data));
     let used: Vec<&str> = styles.iter().map(|s| s.name.as_str()).collect();
     names.absorb_among(std::mem::take(&mut r.names), &used);
-    (styles, r.canvas_scale)
+    (styles, r.canvas_scale, unread)
+}
+
+/// Does the style-list section contain something other than white space?
+fn style_list_has_content(data: &[u8]) -> bool {
+    let is_marker = |line: &[u8], expected: &str| {
+        let mut depth = 0_usize;
+        let mut bytes = line.iter().copied().enumerate();
+        while let Some((i, byte)) = bytes.next() {
+            match byte {
+                b'\\' => {
+                    bytes.next();
+                }
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b'%' if depth == 0 => {
+                    return line.get(i + 1..).is_some_and(|comment| super::marker(&String::from_utf8_lossy(comment)) == expected);
+                }
+                _ => {}
+            }
+        }
+        false
+    };
+    data.split(|b| matches!(b, b'\n' | b'\r'))
+        .skip_while(|line| !is_marker(line, "BeginArtStyleList"))
+        .skip(1)
+        .take_while(|line| !is_marker(line, "EndArtStyleList"))
+        .any(|line| !line.trim_ascii().is_empty())
 }
 
 /// The symbols of a `.ai` file's editing data, as [`symbols`] reads them.
@@ -1399,6 +1429,8 @@ impl<'a> Reader<'a> {
                 }
             }
             doc.graphic_styles = styles.into();
+        } else if self.style_list_filled == Some(true) && !self.warnings.iter().any(|w| w == STYLES_UNREAD) {
+            self.warnings.push(STYLES_UNREAD.to_string());
         }
         // The colors linked to a color that took a free name follow it.
         if !renamed.is_empty() {
@@ -1582,7 +1614,7 @@ fn take_ruler_guides(nodes: &mut [Arc<Node>], pick: &dyn Fn(NodeId) -> Option<Gu
         let mut guides = vec![];
         kids.retain(|k| match pick(k.id) {
             Some(g) => {
-                let mut n = Node::new(k.id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, artboard: g.artboard });
+                let mut n = Node::new(k.id, NodeKind::RulerGuide { vertical: g.vertical, pos: g.pos, angle: g.angle, artboard: g.artboard });
                 n.name = k.name.clone();
                 n.locked = k.locked;
                 n.visible = k.visible;

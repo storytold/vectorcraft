@@ -179,10 +179,14 @@ fn a_graphtec_gpgl_job_sends_its_tool_condition_and_acceleration() {
     let dry = app.run("ui.cutDryRun", json!({})).unwrap();
     assert_eq!(dry["transcript"].as_array().unwrap()[..3], [json!("J4"), json!("!125,4"), json!("*2,15,4")], "{dry}");
     assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolCondition"], 4);
-    // HP-GL sets none of them: they are left out of its job.
+    // HP-GL leaves the GP-GL condition and acceleration out of its job.
     set(&mut app, "language", json!("hpgl"));
     let dry = app.run("ui.cutDryRun", json!({})).unwrap();
     assert_eq!(dry["transcript"][0], "IN;", "{dry}");
+    for command in ["VS25;", "FS15;"] {
+        assert!(dry["transcript"].as_array().unwrap().contains(&json!(command)), "{dry}");
+    }
+    assert!(!dry["transcript"].as_array().unwrap().iter().any(|line| line.as_str().is_some_and(|line| line.starts_with("AS"))), "{dry}");
 }
 
 #[test]
@@ -660,6 +664,29 @@ fn the_replace_question_checks_the_document_the_program_was_made_from() {
     assert_eq!(crate::tests_picks::replace_asked(&app).as_deref(), Some("source.plt"));
     // Another document, read without losses, is active when that question is answered.
     app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    crate::tests_picks::answer_replace(&mut app, true);
+    frame(&mut app);
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    let asked = question(&app);
+    crate::tests_picks::answer_dialog(&mut app, asked, &[], true);
+    assert_eq!(std::fs::read(&file).unwrap(), expected);
+}
+
+#[test]
+fn the_replace_question_still_asks_after_the_document_the_program_was_made_from_closes() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-closed-document");
+    let (file, expected) = lossy_source(&mut app, &dir);
+    let picked = dir.join("source").to_string_lossy().to_string();
+    let there = file.to_string_lossy().to_string();
+    app.services.exists = Some(Arc::new(move |p: &str| p == there));
+    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    assert_eq!(crate::tests_picks::replace_asked(&app).as_deref(), Some("source.plt"));
+    // The document the program was made from closes while that question is open.
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
     crate::tests_picks::answer_replace(&mut app, true);
     frame(&mut app);
     assert_eq!(std::fs::read(&file).unwrap(), b"original");

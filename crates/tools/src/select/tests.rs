@@ -1724,22 +1724,71 @@ fn a_move_keeps_an_object_on_the_grid_when_its_center_is_off_it() {
     s.add(id);
     let p = paint();
     let cx = ToolContext { snap_to_grid: true, ..cx(&d, &s, &p) };
-    let moved = |to: (f64, f64)| {
+    let moved = |cx: &ToolContext<'_>, to: (f64, f64)| {
         let mut t = SelectionTool::default();
-        t.pointer(&cx, &ev(PointerKind::Down, 150.0, 150.0));
-        let a = t.pointer(&cx, &ev(PointerKind::Drag, to.0, to.1));
+        t.pointer(cx, &ev(PointerKind::Down, 150.0, 150.0));
+        let a = t.pointer(cx, &ev(PointerKind::Drag, to.0, to.1));
         let Some(Action::Preview(_, v)) = a.get(1) else { panic!("{a:?}") };
         Vec2::new(v["matrix"][4].as_f64().unwrap(), v["matrix"][5].as_f64().unwrap())
     };
-    let m = moved((158.0, 158.0));
+    let m = moved(&cx, (158.0, 158.0));
     assert!(moved_by(m, (0.0, 0.0)), "{m:?}");
-    let m = moved((181.0, 179.0));
+    let m = moved(&cx, (181.0, 179.0));
     assert!(moved_by(m, (40.0, 20.0)), "{m:?}");
+    let mut tool = SelectionTool::default();
+    tool.pointer(&cx, &ev(PointerKind::Down, 150.0, 150.0));
+    tool.pointer(&cx, &ev(PointerKind::Drag, 181.0, 179.0));
+    let marks = tool.overlays(&cx);
+    assert!(marks.iter().any(|o| matches!(o, Overlay::GridSnapGuide { a, b, .. } if a.x == 140.0 && b.x == 140.0)));
+    assert!(marks.iter().any(|o| matches!(o, Overlay::GridSnapGuide { a, b, .. } if a.y == 120.0 && b.y == 120.0)));
+    tool.pointer(&cx, &ev(PointerKind::Up, 181.0, 179.0));
+    assert!(!tool.overlays(&cx).iter().any(|o| matches!(o, Overlay::GridSnapGuide { .. })));
     // With Shift, level and diagonal moves by 8 come back to where they started too.
     let (m, _) = shift_moved(&cx, (158.0, 150.0));
     assert!(moved_by(m, (0.0, 0.0)), "{m:?}");
     let (m, _) = shift_moved(&cx, (158.0, 158.0));
     assert!(moved_by(m, (0.0, 0.0)), "{m:?}");
+
+    let near = ToolContext { force_snap_to_grid: false, ..cx };
+    let m = moved(&near, (158.0, 158.0));
+    assert!(moved_by(m, (8.0, 8.0)), "a move away from grid lines is free: {m:?}");
+    let m = moved(&near, (171.0, 158.0));
+    assert!(moved_by(m, (20.0, 8.0)), "only the edge near the grid line snaps: {m:?}");
+    let (m, _) = shift_moved(&near, (171.0, 150.0));
+    assert!(moved_by(m, (20.0, 0.0)), "the pull from a nearby grid line stays on the constrained axis: {m:?}");
+}
+
+/// Grid reach is measured perpendicular to the gridline, before traveling along Shift's line.
+#[test]
+fn a_proximity_grid_shift_move_uses_axis_distance() {
+    let (mut d, id) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let c = ToolContext { snap_to_grid: true, force_snap_to_grid: false, ..cx(&d, &s, &p) };
+    for (to, want) in [
+        ((168.5, 168.5), (20.0, 20.0)),
+        ((131.5, 168.5), (-20.0, 20.0)),
+        ((168.0, 168.0), (20.0, 20.0)),
+        ((167.9, 167.9), (17.9, 17.9)),
+        ((158.0, 158.0), (8.0, 8.0)),
+        ((150.0, 168.5), (0.0, 20.0)),
+    ] {
+        let (m, _) = shift_moved(&c, to);
+        assert!(moved_by(m, want), "{to:?}: {m:?}, expected {want:?}");
+    }
+    let delta = Vec2::new(197.9, 18.5);
+    let rotated = ToolContext { constrain_angle: -delta.y.atan2(delta.x).to_degrees(), ..c };
+    let (m, _) = shift_moved(&rotated, (150.0 + delta.x, 150.0 + delta.y));
+    assert!((m.y - 20.0).abs() < 1e-9, "the eligible y gridline wins: {m:?}");
+    assert!((m.x * delta.y - m.y * delta.x).abs() < 1e-9, "the move stays on its line: {m:?}");
+    let zoomed = ToolContext { zoom: 2.0, ..c };
+    let (m, _) = shift_moved(&zoomed, (168.5, 168.5));
+    assert!(moved_by(m, (18.5, 18.5)), "outside the zoomed reach: {m:?}");
+    let forced = ToolContext { force_snap_to_grid: true, ..zoomed };
+    let (m, _) = shift_moved(&forced, (158.0, 158.0));
+    assert!(moved_by(m, (0.0, 0.0)), "forced mode keeps reaching across the cell: {m:?}");
 }
 
 /// A Shift-constrained move with Snap to Pixel on puts the top-left on a whole pixel on the

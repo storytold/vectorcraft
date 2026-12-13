@@ -621,8 +621,8 @@ fn selected_guides_show_their_position() {
 }
 
 /// With only ruler guides selected, the Transform panel and the Properties panel show a Rotate field at 0°. A typed
-/// 30 turns the guide in one undo step into a selected guide path, whose Rotate field then shows 30°; a typed 0 there
-/// turns it back upright.
+/// 30 turns the guide in one undo step to a ruler guide at 30°, still selected and running edge to edge, and the field
+/// shows 0° again; a typed -30 turns it back level.
 #[test]
 fn a_selected_guide_turns_to_a_typed_angle() {
     for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
@@ -639,22 +639,21 @@ fn a_selected_guide_turns_to_a_typed_angle() {
         assert_eq!(undo_depth(&p.app()), depth, "{name}: a whole turn adds no undo step");
         p.type_into("Rotate", "30");
         assert_eq!(undo_depth(&p.app()), depth + 1, "{name}: one undo step");
-        let path = {
+        {
             let app = p.app();
             let st = app.session.active().unwrap();
-            assert!(st.doc.ruler_guides().is_empty() && st.selection.guides.is_empty(), "{name}: the guide is a path now");
-            let [path] = st.selection.objects[..] else { panic!("{name}: the guide path is selected") };
-            assert!(matches!(st.doc.node(path).unwrap().kind, NodeKind::Path { guide: true, .. }), "{name}: a guide path");
-            path
-        };
+            let [g] = &st.doc.ruler_guides()[..] else { panic!("{name}: the guide stays one ruler guide") };
+            assert!(g.slant().is_some_and(|a| (a - 30.0).abs() < 1e-6), "{name}: the guide runs at 30°: {g:?}");
+            assert!(st.selection.objects.is_empty() && st.selection.guides.len() == 1, "{name}: the guide stays selected");
+            assert_eq!(st.doc.guide_span(g), None, "{name}: a canvas guide still runs edge to edge");
+        }
         p.frame();
-        let shown = degrees(&p, "Rotate").unwrap();
-        assert!((shown - 30.0).abs() < 0.01, "{name}: the guide path's Rotate field shows the turn: {shown}");
-        p.type_into("Rotate", "0");
+        assert_eq!(degrees(&p, "Rotate"), Some(0.0), "{name}: the field turns the guides by what is typed");
+        assert_eq!(selected_guides(&p.app()), Some((None, None)), "{name}: an angled guide has no X or Y");
+        p.type_into("Rotate", "-30");
         let app = p.app();
-        let st = app.session.active().unwrap();
-        let b = st.doc.node(path).unwrap().geometric_bounds().unwrap();
-        assert!(b.height().abs() < 1e-6 && b.width() > 0.0, "{name}: typing 0 turns the guide upright again: {b:?}");
+        let [g] = &app.session.active().unwrap().doc.ruler_guides()[..] else { panic!("{name}: one ruler guide") };
+        assert!(!g.vertical && g.slant().is_none(), "{name}: typing -30 turns the guide level again: {g:?}");
     }
     // Transform Pattern Only leaves guides as they are, so the field is off; Transform Both turns them again.
     let mut app = new_app();
@@ -687,11 +686,8 @@ fn a_selected_guide_uses_the_final_angle_in_one_frame() {
     );
     let app = p.app();
     let st = app.session.active().unwrap();
-    assert!(st.doc.ruler_guides().is_empty() && st.selection.guides.is_empty(), "the guide is a path now");
-    let [path] = st.selection.objects[..] else { panic!("the guide path is selected") };
-    assert!(matches!(st.doc.node(path).unwrap().kind, NodeKind::Path { guide: true, .. }), "a guide path");
-    let angle = st.doc.node(path).unwrap().bbox_angle;
-    assert!((angle - 2.0).abs() < 0.01, "the guide path's box angle is 2°: {angle}");
+    let [g] = &st.doc.ruler_guides()[..] else { panic!("the guide stays one ruler guide") };
+    assert!(g.slant().is_some_and(|a| (a - 2.0).abs() < 0.01), "the guide runs at 2°: {g:?}");
     assert_eq!(undo_depth(&app), depth + 1, "one undo step for both increments");
 }
 
@@ -834,6 +830,82 @@ fn menu_flips_keep_the_reference_point() {
     assert_eq!(app.selection_box().unwrap().rect, Rect::new(120.0, 30.0, 220.0, 80.0));
     app.run("ui.transform.flipVertical", json!({})).unwrap();
     assert_eq!(app.selection_box().unwrap().rect, Rect::new(120.0, -20.0, 220.0, 30.0));
+}
+
+#[test]
+fn panel_percentage_scaling_uses_the_panel_reference_and_one_undo_step() {
+    let mut app = new_app();
+    app.adopt_context(&crate::testing::ui_context());
+    assert!(!enabled(&app, SCALE_PERCENTAGE));
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 100, "height": 50})).unwrap();
+    app.ui.transform_panel.reference_point = 2;
+    assert!(enabled(&app, SCALE_PERCENTAGE));
+    assert!(menu_rows(&app).iter().any(|row| matches!(row, PanelRow::Command(c) if *c == CommandRef::new(SCALE_PERCENTAGE))));
+    let before = app.selection_box().unwrap().rect;
+    app.run(SCALE_PERCENTAGE, json!({})).unwrap();
+    set_dialog_field(&mut app, "sx", json!(150));
+    confirm_dialog(&mut app);
+    assert_eq!(app.selection_box().unwrap().rect, Rect::new(-30.0, 30.0, 120.0, 105.0));
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(app.selection_box().unwrap().rect, before);
+}
+
+#[test]
+fn percentage_scaling_requires_a_window_and_selection() {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 100, "height": 50})).unwrap();
+    let before = app.selection_box().unwrap().rect;
+    assert!(app.run(SCALE_PERCENTAGE, json!({})).is_err());
+    assert!(app.object_dialogs.transform.is_none());
+    assert_eq!(app.selection_box().unwrap().rect, before);
+
+    app.adopt_context(&crate::testing::ui_context());
+    app.run("select.none", json!({})).unwrap();
+    assert!(app.run(SCALE_PERCENTAGE, json!({})).is_err());
+    assert!(app.object_dialogs.transform.is_none());
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(app.run(SCALE_PERCENTAGE, json!({})).unwrap(), json!({"dialog": "object.scale"}));
+    cancel_dialog(&mut app);
+    assert_eq!(app.selection_box().unwrap().rect, before);
+}
+
+#[test]
+fn percentage_scaling_cancel_restores_the_preview() {
+    let mut app = new_app();
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 100, "height": 50})).unwrap();
+    let before = app.selection_box().unwrap().rect;
+    app.run(SCALE_PERCENTAGE, json!({})).unwrap();
+    set_dialog_field(&mut app, "sx", json!(150));
+    crate::dialogs::transform::pump(&mut app, &ctx);
+    assert!(app.selection_box().unwrap().rect.width() > before.width());
+    cancel_dialog(&mut app);
+    assert_eq!(app.selection_box().unwrap().rect, before);
+    assert!(app.object_dialogs.transform.is_none());
+}
+
+#[test]
+fn percentage_scaling_uses_the_reference_point_before_the_replaced_preview() {
+    let mut app = new_app();
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 100, "height": 50})).unwrap();
+    app.ui.transform_panel.reference_point = 2;
+    let original = app.selection_box().unwrap().rect;
+
+    crate::dialogs::transform::open(&mut app, crate::dialogs::transform::Kind::Move, &Value::Null);
+    set_dialog_field(&mut app, "dx", json!(40));
+    crate::dialogs::transform::pump(&mut app, &ctx);
+    assert_eq!(app.selection_box().unwrap().rect.x0, original.x0 + 40.0);
+
+    app.run(SCALE_PERCENTAGE, json!({})).unwrap();
+    assert_eq!(app.selection_box().unwrap().rect, original);
+    set_dialog_field(&mut app, "sx", json!(150));
+    confirm_dialog(&mut app);
+    let scaled = app.selection_box().unwrap().rect;
+    assert_eq!(scaled.x1, original.x1, "the original top-right reference stays fixed");
+    assert_eq!(scaled.width(), 1.5 * original.width());
 }
 
 /// The icon that draws the mirror line flip command `cmd` used on the page for the selected path:
@@ -1702,11 +1774,19 @@ fn angle_of(app: &mut VectorcraftApp, id: u64) -> f64 {
     app.selection_box().unwrap().angle
 }
 
-/// Types `parts[0]` into field `field` of a [`turned_square_and_guide`] panel, draws two frames and checks that the
-/// preview turned the guide into a path while the gesture runs with no undo step, then types `parts[1]` and presses
-/// Enter, and checks that the gesture ended in one undo step. With `key_guide`, makes the guide the key object before
-/// opening the panel. Returns the panel and the square's id.
-fn finish_after_guide_turns(name: &str, draw: fn(&mut VectorcraftApp, &mut Ui), field: &str, parts: [&str; 2], key_guide: bool) -> (Panel, u64) {
+/// Checks that `count` ruler guides are selected in `app`'s document, each at `expected` degrees.
+fn assert_selected_guide_slants(app: &VectorcraftApp, count: usize, expected: f64, case: &str) {
+    let st = app.session.active().unwrap();
+    assert_eq!(st.selection.guides.len(), count, "{case}: the ruler guides stay selected");
+    for id in &st.selection.guides {
+        let slant = st.doc.ruler_guide(*id).and_then(|guide| guide.slant());
+        assert!(slant.is_some_and(|angle| (angle - expected).abs() < 1e-9), "{case}: expected a guide slant of {expected}°, got {slant:?}");
+    }
+}
+
+/// Types a Rotate value in two parts and checks the guide's angle during the preview and after Enter.
+/// Undo restores the vertical guide and the square's original angle.
+fn finish_rotate_preview_with_ruler_guide(name: &str, draw: fn(&mut VectorcraftApp, &mut Ui), key_guide: bool) {
     use craft::ui::contract::Role;
     use egui::{Key, Modifiers};
     let (mut app, a) = turned_square_and_guide();
@@ -1715,61 +1795,61 @@ fn finish_after_guide_turns(name: &str, draw: fn(&mut VectorcraftApp, &mut Ui), 
     }
     let mut p = Panel::new(app, draw);
     let depth = undo_depth(&p.app());
-    p.click_role(field, Role::SPIN_BUTTON);
+    let original_guides = p.app().session.active().unwrap().doc.ruler_guides();
+    p.click_role("Rotate", Role::SPIN_BUTTON);
     p.key(Key::A, Modifiers::COMMAND);
-    p.type_text(parts[0]);
+    p.type_text("30");
     p.frame();
     p.frame();
     {
         let app = p.app();
-        let st = app.session.active().unwrap();
-        assert!(st.selection.guides.is_empty() && st.doc.ruler_guides().is_empty(), "{name} {field}: the preview turns the guide into a path");
-        assert!(app.session.in_interaction(), "{name} {field}: the preview keeps the gesture running");
-        assert_eq!(undo_depth(&app), depth, "{name} {field}: the preview records no undo step");
+        assert_selected_guide_slants(&app, 1, -80.0, name);
+        let selection = &app.session.active().unwrap().selection;
+        assert_eq!(selection.objects, [vectorcraft_doc::NodeId(a)]);
+        assert_eq!(selection.key_guide, if key_guide { original_guides[0].id } else { None });
+        assert!(app.session.in_interaction(), "{name}: the preview keeps the gesture running");
+        assert_eq!(undo_depth(&app), depth, "{name}: the preview records no undo step");
     }
-    p.type_text(parts[1]);
+    p.type_text(".5");
     p.key(Key::Enter, Modifiers::NONE);
-    assert!(!p.app().session.in_interaction(), "{name} {field}: Enter ends the gesture");
-    assert_eq!(undo_depth(&p.app()), depth + 1, "{name} {field}: the whole edit records one undo step");
-    (p, a)
+    assert!(!p.app().session.in_interaction(), "{name}: Enter ends the gesture");
+    assert_eq!(undo_depth(&p.app()), depth + 1, "{name}: the whole edit records one undo step");
+    assert_selected_guide_slants(&p.app(), 1, -79.5, name);
+    let angle = p.app().session.transform_box(&[vectorcraft_doc::NodeId(a)]).unwrap().angle;
+    assert!((angle - 30.5).abs() < 1e-9, "{name}: the square turns to 30.5°, the finished value: {angle}");
+    p.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(p.app().session.active().unwrap().doc.ruler_guides(), original_guides, "{name}: Undo restores the vertical ruler guide");
+    let angle = angle_of(&mut p.app(), a);
+    assert!((angle - 20.0).abs() < 1e-9, "{name}: Undo puts the square back at 20°: {angle}");
 }
 
-/// A typed Rotate value previews on a turned square and a selected ruler guide. The oblique preview turns the guide
-/// into a path, and the selection's box then measures 0°: the value typed so far stays one gesture, and Enter turns
-/// both to the finished value in one undo step.
+/// A typed Rotate value previews on a turned square and a selected vertical ruler guide without recording an undo step.
+/// The guide stays selected at its previewed angle. Enter applies the finished value in one undo step, and Undo
+/// restores the vertical guide.
 #[test]
-fn a_rotate_preview_that_turns_a_guide_into_a_path_keeps_its_gesture_from_a_turned_square() {
+fn a_rotate_preview_on_a_turned_square_and_ruler_guide_keeps_its_gesture() {
     for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
-        let (p, a) = finish_after_guide_turns(name, draw, "Rotate", ["30", ".5"], false);
-        let angle = angle_of(&mut p.app(), a);
-        assert!((angle - 30.5).abs() < 1e-9, "{name}: the square turns to 30.5°, the finished value: {angle}");
-        p.app().run("edit.undo", json!({})).unwrap();
-        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides().len(), 1, "{name}: Undo restores the ruler guide");
-        let angle = angle_of(&mut p.app(), a);
-        assert!((angle - 20.0).abs() < 1e-9, "{name}: Undo puts the square back at 20°: {angle}");
+        finish_rotate_preview_with_ruler_guide(name, draw, false);
     }
 }
 
-/// When the selected ruler guide is the key object for Align, the preview that turns it into a path also clears the key:
-/// the typed Rotate value still stays one gesture and one undo step.
+/// The Rotate preview keeps the angled ruler guide selected as the key object for Align and records no undo step.
+/// Enter applies the finished value in one undo step, and Undo restores the vertical guide.
 #[test]
-fn a_rotate_preview_that_turns_the_key_guide_into_a_path_keeps_its_gesture() {
+fn a_rotate_preview_on_a_key_ruler_guide_keeps_its_gesture() {
     for (name, draw) in [("Transform", show as fn(&mut VectorcraftApp, &mut Ui)), ("Properties", crate::panels::properties::show)] {
-        let (p, a) = finish_after_guide_turns(name, draw, "Rotate", ["30", ".5"], true);
-        let angle = angle_of(&mut p.app(), a);
-        assert!((angle - 30.5).abs() < 1e-9, "{name}: the square turns to 30.5°, the finished value: {angle}");
+        finish_rotate_preview_with_ruler_guide(name, draw, true);
     }
 }
 
-/// Another selection made while a Rotate value previews on a square and a ruler guide (here by automation) ends the
-/// field's gesture: the rest of the value typed does not turn the square the preview began with.
+/// Changing the selection during a Rotate preview keeps the previewed rotation as one undo step and ends the gesture.
+/// Typing the rest of the value leaves the rotation unchanged, and Undo restores the vertical ruler guides.
 #[test]
 fn a_selection_change_during_a_rotate_preview_ends_its_gesture() {
     use craft::automation::{ControlRequest, Reply};
     use craft::ui::contract::Role;
     use egui::{Key, Modifiers};
-    for case in ["b", "a and b", "b and the guide's path", "a and an existing guide path", "a and one of two new guide paths", "another ruler guide"]
-    {
+    for case in ["b", "a and b", "b and the previewed guide", "a and an existing guide path", "a and one of two guides", "another ruler guide"] {
         let (mut app, a) = turned_square_and_guide();
         let b = app.run("shape.rectangle", json!({"x": 100, "y": 0, "width": 30, "height": 30})).unwrap()["id"].as_u64().unwrap();
         let existing_path = if case == "a and an existing guide path" {
@@ -1777,48 +1857,48 @@ fn a_selection_change_during_a_rotate_preview_ends_its_gesture() {
             app.run("guide.select", json!({"indexes": [1]})).unwrap();
             // At another angle than the 30° typed below: the guide path's box turns with it, and a selection whose box
             // measured the typed angle would show no change.
-            app.run("object.rotate", json!({"angle": 45})).unwrap();
+            app.run("object.rotate", json!({"angle": 45, "guideLines": false})).unwrap();
             Some(app.session.active().unwrap().selection.objects[0].0)
         } else {
             None
         };
-        if matches!(case, "a and one of two new guide paths" | "another ruler guide") {
+        if matches!(case, "a and one of two guides" | "another ruler guide") {
             app.run("guide.add", json!({"vertical": true, "pos": 120})).unwrap();
         }
         app.run("select.set", json!({"ids": [a]})).unwrap();
-        app.run("guide.select", json!({"indexes": [0], "toggle": true})).unwrap();
-        if case == "a and one of two new guide paths" {
-            app.run("guide.select", json!({"indexes": [1], "toggle": true})).unwrap();
-        }
+        let indexes = if case == "a and one of two guides" { vec![0, 1] } else { vec![0] };
+        app.run("guide.select", json!({"indexes": indexes, "toggle": true})).unwrap();
         let mut p = panel(app);
+        let depth = undo_depth(&p.app());
+        let original_guides = p.app().session.active().unwrap().doc.ruler_guides();
         p.click_role("Rotate", Role::SPIN_BUTTON);
         p.key(Key::A, Modifiers::COMMAND);
         p.type_text("30");
         p.frame();
         assert!(p.app().session.in_interaction(), "{case}: the typed value previews");
-        if case == "a and one of two new guide paths" {
+        assert_selected_guide_slants(&p.app(), indexes.len(), -80.0, case);
+        assert_eq!(undo_depth(&p.app()), depth, "{case}: the preview records no undo step");
+        let (command, params, objects, guides) = match case {
+            "b" => ("select.set", json!({"ids": [b]}), vec![b], vec![]),
+            "a and b" => ("select.set", json!({"ids": [a, b]}), vec![a, b], vec![]),
+            "b and the previewed guide" => ("select.toggle", json!({"ids": [a, b]}), vec![b], vec![0]),
+            "a and an existing guide path" => {
+                let path = existing_path.unwrap();
+                ("select.set", json!({"ids": [a, path]}), vec![a, path], vec![])
+            }
+            "a and one of two guides" => ("guide.select", json!({"indexes": [1], "toggle": true}), vec![a], vec![0]),
+            "another ruler guide" => ("guide.select", json!({"indexes": [1], "toggle": true}), vec![a], vec![0, 1]),
+            _ => panic!("unexpected selection case: {case}"),
+        };
+        let (req, _) = ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+        let Reply::Done(reply) = crate::control::handle(&mut p.app(), p.ctx(), &req) else { panic!("expected an immediate reply") };
+        assert_eq!(reply["ok"], true, "{reply}");
+        {
             let app = p.app();
-            let st = app.session.active().unwrap();
-            assert!(st.selection.guides.is_empty() && st.doc.ruler_guides().is_empty(), "{case}: both ruler guides become paths");
-            assert_eq!(st.selection.objects.len(), 3, "{case}: both new paths are selected with the square");
-        }
-        let path = p.app().session.active().unwrap().selection.objects.iter().find(|id| id.0 != a).map(|id| id.0);
-        let path = path.unwrap_or_else(|| panic!("{case}: the preview turns the guide into a path"));
-        if case == "another ruler guide" {
-            assert!(p.app().session.active().unwrap().selection.guides.is_empty(), "{case}: the remaining ruler guide is not selected");
-            let (req, _) = ControlRequest::new("engine.execute", json!({"command": "guide.select", "params": {"indexes": [0], "toggle": true}}));
-            let Reply::Done(reply) = crate::control::handle(&mut p.app(), p.ctx(), &req) else { panic!("expected an immediate reply") };
-            assert_eq!(reply["ok"], true, "{reply}");
-            assert_eq!(p.app().session.active().unwrap().selection.guides.len(), 1, "{case}: automation adds the remaining ruler guide");
-        } else {
-            let ids = match case {
-                "b" => vec![b],
-                "a and b" => vec![a, b],
-                "a and an existing guide path" => vec![a, existing_path.unwrap()],
-                "a and one of two new guide paths" => vec![a, path],
-                _ => vec![b, path],
-            };
-            p.app().run("select.set", json!({"ids": ids})).unwrap();
+            let selection = &app.session.active().unwrap().selection;
+            assert_eq!(selection.objects.iter().map(|id| id.0).collect::<Vec<_>>(), objects, "{case}: automation selects the objects");
+            let expected: Vec<_> = guides.into_iter().map(|index: usize| original_guides[index].id.unwrap()).collect();
+            assert_eq!(selection.guides, expected, "{case}: automation selects the ruler guides");
         }
         p.frame();
         assert!(!p.app().session.in_interaction(), "{case}: selecting {case} ends the preview's gesture");
@@ -1826,8 +1906,11 @@ fn a_selection_change_during_a_rotate_preview_ends_its_gesture() {
         assert!((at_a - 30.0).abs() < 1e-6, "{case}: a keeps the 30° its preview gave after {case} was selected: {at_a}");
         p.type_text(".5");
         p.key(Key::Enter, Modifiers::NONE);
-        let at_a = angle_of(&mut p.app(), a);
-        assert!((at_a - 30.0).abs() < 1e-6, "{case}: a keeps the 30° its preview gave, not 30.5 finished after {case} was selected: {at_a}");
+        let at_a = p.app().session.transform_box(&[vectorcraft_doc::NodeId(a)]).unwrap().angle;
+        assert!((at_a - 30.0).abs() < 1e-6, "{case}: further typing keeps a at the previewed 30°: {at_a}");
+        assert_eq!(undo_depth(&p.app()), depth + 1, "{case}: only the preview records an undo step");
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides(), original_guides, "{case}: Undo restores the vertical ruler guides");
     }
 }
 
@@ -2017,5 +2100,78 @@ fn a_typed_fraction_of_a_pixel_sizes_a_rectangle_with_snap_to_pixel_off_or_on() 
             assert!((size.width - 0.5).abs() < 1e-9 && (size.height - 0.6).abs() < 1e-9, "{at}: {size:?}");
             assert_eq!((p.value("Width"), p.value("Height")), (Some("0.5 px".to_owned()), Some("0.6 px".to_owned())), "{at}");
         }
+    }
+}
+
+#[test]
+fn rotate_preview_cleanup_survives_rebasing_and_preserves_replacements() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for replace in [false, true] {
+        let (app, _) = turned_square_and_guide();
+        let mut p = panel(app);
+        p.click_role("Rotate", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("30");
+        p.frame();
+        assert!(p.app().session.in_interaction());
+        p.frame();
+        assert!(p.app().session.in_interaction(), "an uninterrupted preview stays open");
+        p.app().run("perspective.grid.show", json!({})).unwrap();
+        if replace {
+            p.app().session.commit_interaction().unwrap();
+            p.app().session.begin_interaction("Replacement").unwrap();
+        }
+        p.frame();
+        assert_eq!(p.app().session.in_interaction(), replace, "only the owned interaction ends");
+        p.type_text(".5");
+        p.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(p.app().session.in_interaction(), replace, "stale field cleanup preserves a replacement");
+    }
+}
+
+#[test]
+fn guide_position_fields_move_only_their_axis_aligned_targets() {
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), crate::panels::properties::show] {
+        let mut app = new_app();
+        for (vertical, pos) in [(true, 100), (true, 130), (false, 80), (false, 60)] {
+            app.run("guide.add", json!({"vertical": vertical, "pos": pos})).unwrap();
+        }
+        app.run("guide.select", json!({"indexes": [3]})).unwrap();
+        app.run("object.rotate", json!({"angle": 30})).unwrap();
+        app.run("guide.select", json!({"indexes": [0, 1, 2, 3]})).unwrap();
+        let angled = app.session.active().unwrap().doc.ruler_guides()[3].clone();
+        let mut p = Panel::new(app, draw);
+        let depth = undo_depth(&p.app());
+        p.type_into("X", "120");
+        p.type_into("Y", "90");
+        let guides = p.app().session.active().unwrap().doc.ruler_guides();
+        assert_eq!(guides[3], angled, "the angled guide stays in place");
+        assert_eq!((guides[0].pos, guides[1].pos, guides[2].pos), (120.0, 150.0, 90.0));
+        assert_eq!(undo_depth(&p.app()), depth + 2, "one undo step per field");
+        p.type_into("X", "invalid");
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides(), guides, "invalid input moves no guide");
+        p.key(egui::Key::Escape, egui::Modifiers::NONE);
+        p.app().run("edit.undo", json!({})).unwrap();
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides()[0].pos, 100.0);
+        p.app().run("guide.select", json!({"indexes": [3]})).unwrap();
+        p.frame();
+        assert!(!p.enabled("X") && !p.enabled("Y"), "an angled guide alone has no position field");
+        p.app().run("guide.move", json!({"dx": 10})).unwrap();
+        let moved = p.app().session.active().unwrap().doc.ruler_guides()[3].clone();
+        assert!((moved.pos - angled.pos - angled.normal().x * 10.0).abs() < 1e-8, "general movement still moves angled guides");
+        // A move refused for the second target also restores the first target.
+        let mut app = new_app();
+        for pos in [vectorcraft_doc::MAX_COORD - 100.0, vectorcraft_doc::MAX_COORD - 10.0] {
+            app.run("guide.add", json!({"vertical": true, "pos": pos})).unwrap();
+        }
+        app.run("guide.select", json!({"indexes": [0, 1]})).unwrap();
+        let before = app.session.active().unwrap().doc.ruler_guides();
+        let mut p = Panel::new(app, draw);
+        let depth = undo_depth(&p.app());
+        p.type_into("X", &(vectorcraft_doc::MAX_COORD - 80.0).to_string());
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides(), before, "a refused move changes no target");
+        assert_eq!(undo_depth(&p.app()), depth, "a refused move adds no undo step");
     }
 }

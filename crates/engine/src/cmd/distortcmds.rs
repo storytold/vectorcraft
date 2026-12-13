@@ -6,10 +6,10 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Homography, PathData, Point, Rect};
+use craft_geom::{Affine, Homography, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, PuppetPin, WidthProfile};
-use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Sample, reach_bounds};
+use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Reshaped, Sample, reach_bounds};
 use vectorcraft_tools::distort::perspective::{self as persp, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{PinSet, arap, collect_points, mesh_for, project_node, stroke_owner, warp_from_rest, warp_node_with};
 
@@ -73,7 +73,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Liquify",
             [],
             None,
-            "{tool: warp|twirl|pucker|bloat|scallop|crystallize|wrinkle, points: [[x,y,pressure?]…] (the brush stroke; pen pressure 0..1, default 1), diameter?|width?, height? (pt, default 100), angle? (deg clockwise: the brush's width axis from level), intensity? (0..1 or %), usePressure?: bool (each point's pressure is the intensity there), detail? (1..10), simplify?: 0..100, simplifyOn?: bool (default true; both for warp, twirl, pucker, bloat), rate? (twirl °, positive turns clockwise), complexity? (0..15), horizontal?, vertical? (wrinkle, 0..1 or %), affectAnchors?, affectIn?, affectOut?: bool (scallop, crystallize, wrinkle; default true), ids?|id? (default: selection, else every path the brush touches)}",
+            "{tool: warp|twirl|pucker|bloat|scallop|crystallize|wrinkle, points: [[x,y,pressure?]…] (the brush stroke; pen pressure 0..1, default 1), diameter?|width?, height? (pt, default 100), angle? (deg clockwise: the brush's width axis from level), intensity? (0..1 or %), usePressure?: bool (each point's pressure is the intensity there), detail? (1..10), simplify?: 0..100, simplifyOn?: bool (default true; both for warp, twirl, pucker, bloat), rate? (twirl °, positive turns clockwise), complexity? (0..15), horizontal?, vertical? (wrinkle, 0..1 or %), affectAnchors?, affectIn?, affectOut?: bool (scallop, crystallize, wrinkle; default true), ids?|id? (default: selection, else every path the brush touches, in isolation mode every one in the isolated object)}",
             has_doc,
             liquify
         ),
@@ -688,13 +688,13 @@ impl LiquifyStroke {
         }
     }
 
-    /// The paths the stroke changed (in document order) and their new geometry.
-    fn results(&self) -> Vec<(NodeId, PathData)> {
+    /// The paths the stroke changed (in document order) and what it made of them.
+    fn results(&self) -> Vec<(NodeId, Reshaped)> {
         let tail = self.dabs.tail();
-        let mut out: Vec<(usize, NodeId, PathData)> =
+        let mut out: Vec<(usize, NodeId, Reshaped)> =
             self.paths.iter().filter_map(|(i, ps)| Some((*i, self.targets.paths.get(*i)?.0, ps.finish(&self.dabs.dabs, tail, &self.prm)?))).collect();
         out.sort_by_key(|(i, ..)| *i);
-        out.into_iter().map(|(_, id, p)| (id, p)).collect()
+        out.into_iter().map(|(_, id, r)| (id, r)).collect()
     }
 
     /// The objects under the brush left as they are, and the status message about them.
@@ -737,7 +737,13 @@ fn liquify(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let roots = match named_ids(p)? {
         Some(v) => v,
-        None => s.doc()?.selection.objects.clone(),
+        None => {
+            let st = s.doc()?;
+            let selected: Vec<NodeId> =
+                st.selection.objects.iter().copied().filter(|id| vectorcraft_tools::in_isolation(&st.doc, st.isolation, *id)).collect();
+            // With nothing selected in isolation mode, every path in the isolated object.
+            if selected.is_empty() { st.isolation.into_iter().collect() } else { selected }
+        }
     };
     let base = s.doc()?.doc.clone();
     let mut key = p.clone();
@@ -758,12 +764,13 @@ fn liquify(s: &mut Session, p: &Value) -> Result<Value> {
     let changed = if results.is_empty() {
         vec![]
     } else {
-        s.edit(&format!("{} Tool", prm.kind.label()), |d, _| {
+        s.edit(&format!("{} Tool", prm.kind.label()), |d, sel| {
             let mut changed = vec![];
             for (id, new) in results {
                 let Some(n) = d.node_mut(id) else { continue };
                 if let NodeKind::Path { path, live, .. } = &mut n.kind {
-                    *path = new;
+                    sel.renumber_anchors(id, &new.to, &new.path);
+                    *path = new.path;
                     *live = None;
                     changed.push(id.0);
                 }

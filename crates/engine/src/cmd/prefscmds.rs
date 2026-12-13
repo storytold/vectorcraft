@@ -287,6 +287,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
+    p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
     p!("snapTangent", "Smart Guides", "Geometric Guides", "Snap to Tangent", bool),
     p!("snapPerpendicular", "Smart Guides", "Geometric Guides", "Snap to Perpendicular", bool),
@@ -463,6 +464,16 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("overrideCharColor", "Type", "Graphic Styles", "Override Character Color", bool),
     // Object → Pattern → Tile Edge Color
     p!("patternTileEdgeColor", "Guides & Grid", "Pattern Editing", "Tile Edge Color", color),
+    p!("transparencyGridOverride", "Guides & Grid", "Transparency Grid", "Override Per-Document Transparency Grid Settings", bool),
+    p!(
+        "transparencyGridSize",
+        "Guides & Grid",
+        "Transparency Grid",
+        "Grid Size",
+        choice(&[("small", "Small"), ("medium", "Medium"), ("large", "Large")])
+    ),
+    p!("transparencyGridColor1", "Guides & Grid", "Transparency Grid", "Grid Color 1", color),
+    p!("transparencyGridColor2", "Guides & Grid", "Transparency Grid", "Grid Color 2", color),
     // Object → Create Trim Marks, Effect → Crop Marks
     p!("japaneseCropMarks", "General", "Options", "Use Japanese Crop Marks", bool),
     // Appearance panel menu

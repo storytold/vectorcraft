@@ -1,5 +1,7 @@
 //! File (document-level) and Edit commands, plus document queries.
 
+use crate::swatch_state::Delivery;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -837,6 +839,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     let marks = if let Some((_, after)) = &e.color_mode_paints { marks.matching_defaults(&paint, after) } else { marks };
     let label = e.label.clone();
     let costs = e.costs();
+    let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
@@ -845,6 +848,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.redo.last());
     let mut turned = crate::HistoryEntry::turned(e.label, doc, selection, &st.doc, costs);
+    turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
@@ -880,6 +884,7 @@ fn undo(s: &mut Session, _: &Value) -> Result<Value> {
         let after = s.paint.clone();
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
+    s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Undo);
     Ok(json!({ "undone": label }))
 }
 
@@ -897,6 +902,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     let marks = if let Some((before, _)) = &e.color_mode_paints { marks.matching_defaults(&paint, before) } else { marks };
     let label = e.label.clone();
     let costs = e.costs();
+    let swatch_edits = e.swatch_edits.clone();
     let editing = st.doc.mask_edit.map(|m| m.layer);
     let editing_symbol = st.doc.symbol_edit.clone();
     let doc = std::mem::replace(&mut st.doc, e.doc);
@@ -905,6 +911,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
     st.selections = st.selections.wrapping_add(1);
     let selection = shared_selection(selection, st.history.undo.last());
     let mut turned = crate::HistoryEntry::turned(e.label, doc, selection, &st.doc, costs);
+    turned.swatch_edits = e.swatch_edits;
     turned.named = e.named;
     turned.effect = e.effect;
     let restored_item = if e.appearance_item_changed { e.appearance_item } else { None };
@@ -939,6 +946,7 @@ fn redo(s: &mut Session, _: &Value) -> Result<Value> {
         let after = s.paint.clone();
         s.restore_gradient_marks(uid, marks, paint_restored.then_some((&paint, &after)), restore_gradient_row);
     }
+    s.deliver_swatch_changes(uid, &swatch_edits, Delivery::Redo);
     Ok(json!({ "redone": label }))
 }
 
@@ -1248,12 +1256,13 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     if clip.nodes.is_empty()
         && let Some(g) = st.selection.guides.first().and_then(|i| st.doc.ruler_guide(*i))
     {
-        let board = g.artboard.and_then(|id| st.doc.artboards.iter().find(|a| a.id == id)).or_else(|| {
-            st.doc
-                .artboards
-                .iter()
-                .find(|a| if g.vertical { (a.rect.x0..=a.rect.x1).contains(&g.pos) } else { (a.rect.y0..=a.rect.y1).contains(&g.pos) })
-        });
+        // A guide crosses an artboard when the artboard's corners are not all on one side of it.
+        let crosses = |r: craft_geom::Rect| {
+            let offsets = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)].map(|(x, y)| g.offset(Point::new(x, y)));
+            offsets.iter().any(|o| *o <= 0.0) && offsets.iter().any(|o| *o >= 0.0)
+        };
+        let board =
+            g.artboard.and_then(|id| st.doc.artboards.iter().find(|a| a.id == id)).or_else(|| st.doc.artboards.iter().find(|a| crosses(a.rect)));
         clip.source_artboard = board.map(|a| a.rect);
     }
     if let Some(value) = p.get("artboard") {
@@ -1887,7 +1896,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         for xf in &guide_placements {
             let dv = xf.translation();
             for g in &clip.guides {
-                let pos = g.pos + if g.vertical { dv.x } else { dv.y };
+                let pos = g.moved(dv).pos;
                 if pos.is_finite() {
                     sel.guides.push(d.add_ruler_guide(&vectorcraft_doc::Guide { pos, layer: guide_layer, ..g.clone() }));
                 }

@@ -9,7 +9,7 @@ use craft::ui::patterns::panels::Inspector;
 use craft::ui::runtime::commands::CommandRef;
 use craft::ui::sections::{HeaderStrength, Panel};
 use egui::Ui;
-use serde_json::json;
+use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind};
 
 use super::{first_selected, section};
@@ -33,6 +33,77 @@ pub struct PropertiesUi {
     revision: Option<(u64, u64)>,
     /// An edit made during a drag whose sections are not measured yet.
     measure_pending: bool,
+    /// The selection whose Transform field should take the focus when the panel shows it.
+    focus_selection: Option<SelectionFocus>,
+}
+
+#[derive(Clone, Debug)]
+struct SelectionFocus {
+    content: u64,
+    selection: vectorcraft_doc::Selection,
+    flyout_frame: Option<u64>,
+}
+
+impl SelectionFocus {
+    fn ready(&mut self, ui: &Ui, in_flyout: bool) -> bool {
+        if ui.is_sizing_pass() || craft::ui::runtime::measure::active(ui.ctx()) {
+            return false;
+        }
+        // A newly opened flyout gives one of its group controls focus after drawing the panel.
+        // Move focus to Rotate on the next frame, after that request has been handled.
+        let frame = ui.ctx().cumulative_frame_nr();
+        if in_flyout && *self.flyout_frame.get_or_insert(frame) == frame {
+            ui.ctx().request_repaint();
+            return false;
+        }
+        true
+    }
+}
+
+/// Reveal Properties and focus the Rotate field of the selected artwork once it is drawn.
+pub(crate) fn focus_selection(app: &mut VectorcraftApp) -> Result<Value, String> {
+    // A rejected command must not leave an earlier focus request waiting for the panel.
+    app.ui.properties_panel.focus_selection = None;
+    if app.ui.screen_mode >= 3 {
+        return Err("panels can't be shown in Presentation Mode".into());
+    }
+    if app.session.tool_id() == "artboard" || first_selected(app).is_none() || app.selection_box().is_none() {
+        return Err("select artwork with editable transform properties first".into());
+    }
+    if !crate::panel_docking::visible(app, "properties") {
+        crate::panel_docking::reveal_panel(app, "properties")?;
+    }
+    // Activate the requested tab even when another icon opened its group.
+    app.run("window.panel.activate", json!({"panel": "properties"}))?;
+    app.ui.properties_panel.focus_selection = Some(SelectionFocus {
+        content: content_key(app),
+        selection: app.session.active().map(|st| st.selection.clone()).unwrap_or_default(),
+        flyout_frame: None,
+    });
+    Ok(json!({"field": "rotate"}))
+}
+
+/// Discard a request after the shell has applied this pass's panel visibility.
+pub(crate) fn cancel_hidden_focus(app: &mut VectorcraftApp) {
+    cancel_inactive_focus(app);
+    if !crate::panel_docking::panels_shown(app) {
+        app.ui.properties_panel.focus_selection = None;
+    }
+}
+
+/// Discard a request when Properties closes, minimizes or loses its active tab. Shell visibility
+/// is checked after its pass so a queued reveal can finish before a hidden panel is rejected.
+pub(crate) fn cancel_inactive_focus(app: &mut VectorcraftApp) {
+    use crate::panel_docking::{flyout_tab, group_minimized, layout_of, showing};
+    let layout = layout_of(&app.ui);
+    if app.ui.properties_panel.focus_selection.is_some()
+        && (app.ui.screen_mode >= 3
+            || !showing(&app.ui, "properties")
+            || group_minimized(layout, "properties")
+            || flyout_tab(layout, "properties").is_some_and(|front| front != "properties"))
+    {
+        app.ui.properties_panel.focus_selection = None;
+    }
 }
 
 /// The key of [`PropertiesUi::edited_profiled`]: (document uid, revision, active Appearance row).
@@ -53,6 +124,7 @@ pub(crate) struct QuickAction {
 /// The panel for what is selected: the selection's kind as its heading, then its sections (Edit
 /// Artboards' with the Artboard tool, the document's with nothing selected).
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    super::transform::end_interrupted_rotate_preview(app, ui);
     let inspector = Inspector::new(tl!("Properties")).title_strength(HeaderStrength::Quiet);
     let Some(key) = target_key(app) else {
         // The panel's own empty state, inside the roomy pad: the inspector's notice has no pad of its own.
@@ -70,6 +142,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let guides = super::transform::selected_guides(app);
     let header = heading(first.as_deref(), n_sel, editing_artboards, guides.is_some());
     let content = content_key(app);
+    if app
+        .ui
+        .properties_panel
+        .focus_selection
+        .as_ref()
+        .is_some_and(|target| target.content != content || app.session.active().is_none_or(|st| st.selection != target.selection))
+    {
+        app.ui.properties_panel.focus_selection = None;
+    }
     let revision = app.session.active().map(|st| (st.uid, st.revision));
     let content_changed = app.ui.properties_panel.content.replace(content) != Some(content);
     let edited = std::mem::replace(&mut app.ui.properties_panel.revision, revision) != revision;
@@ -182,13 +263,14 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
     if n_sel > 1 {
         section(tl!("Pathfinder")).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
-                for (icon, tip, op) in [
-                    ("squares-unite", tl!("Unite"), "unite"),
-                    ("squares-subtract", tl!("Minus Front"), "minusFront"),
-                    ("squares-intersect", tl!("Intersect"), "intersect"),
-                    ("squares-exclude", tl!("Exclude"), "exclude"),
+                for (icon, op) in [
+                    ("squares-unite", "unite"),
+                    ("squares-subtract", "minusFront"),
+                    ("squares-intersect", "intersect"),
+                    ("squares-exclude", "exclude"),
                 ] {
-                    IconButton::command(IconId::new(icon), CommandRef::new(format!("object.pathfinder.{op}"))).label(tip).show(ui);
+                    let name = super::pathfinder::operation_name(op).unwrap_or(op);
+                    IconButton::command(IconId::new(icon), CommandRef::new(format!("object.pathfinder.{op}"))).label(name).show(ui);
                 }
                 more_options(ui, "pathfinder", tl!("More Pathfinder options"));
             });

@@ -101,7 +101,17 @@ impl eframe::App for App {
         if self.metal_layers {
             super::mac_color_space::tag(ui);
         }
-        file_access::unconfined(|| self.app.ui(ui));
+        file_access::unconfined(|| {
+            self.app.ui(ui);
+            if let Some((dir, previous)) = &self.pending_crash_notice {
+                let notice = vectorcraft_ui_egui::troubleshooting::earlier_session_error_drawn();
+                let drawn = ui.ctx().data_mut(|data| data.remove_temp::<bool>(notice)).unwrap_or(false);
+                if drawn && !ui.ctx().will_discard() {
+                    super::crash_notice::mark_reported(dir, previous);
+                    self.pending_crash_notice = None;
+                }
+            }
+        });
         // Preferences are written when confirmed, not only at exit: a session ended any other way
         // (the system shutting down, the process ended or crashing) used to lose them (#1747).
         let now = std::time::Instant::now();

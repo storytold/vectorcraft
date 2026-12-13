@@ -1040,10 +1040,11 @@ impl Node {
     }
 
     /// Call `f` on the position (along the axis it crosses) of each ruler guide of this layer and
-    /// of its sublayers, with whether the guide is vertical. Only layers that hold one are copied.
+    /// of its sublayers, with whether the guide is vertical (an angled guide's position is its
+    /// distance from the origin, [`crate::Guide::angle`]). Only layers that hold one are copied.
     pub fn map_ruler_guide_positions(&mut self, f: &mut impl FnMut(bool, &mut f64)) {
         if let Some(held) = held_guides(self, &Self::is_ruler_guide) {
-            map_held(self, held, f);
+            map_held(self, held, &mut |vertical, pos, _| f(*vertical, pos));
         }
     }
 
@@ -1137,17 +1138,17 @@ pub(crate) fn strip_held(layer: &mut Node, held: HeldGuides) {
     });
 }
 
-/// Call `f` (whether it is vertical, its position) on each ruler guide of `layer` and of its
-/// sublayers that [`held_guides`] found (`held`), in the order they lie in. Only the sublayers
-/// holding one, and the guides, are copied, and only those sublayers are visited.
-pub(crate) fn map_held(layer: &mut Node, held: HeldGuides, f: &mut impl FnMut(bool, &mut f64)) {
+/// Call `f` (whether it is vertical, its position, its angle) on each ruler guide of `layer` and
+/// of its sublayers that [`held_guides`] found (`held`), in the order they lie in. Only the
+/// sublayers holding one, and the guides, are copied, and only those sublayers are visited.
+pub(crate) fn map_held(layer: &mut Node, held: HeldGuides, f: &mut impl FnMut(&mut bool, &mut f64, &mut f64)) {
     let Some(ch) = layer.children_mut() else { return };
     for (i, inner) in held.0 {
         let Some(c) = ch.get_mut(i) else { continue };
         if !inner.0.is_empty() {
             map_held(Arc::make_mut(c), inner, f);
-        } else if let NodeKind::RulerGuide { vertical, pos, .. } = &mut Arc::make_mut(c).kind {
-            f(*vertical, pos);
+        } else if let NodeKind::RulerGuide { vertical, pos, angle, .. } = &mut Arc::make_mut(c).kind {
+            f(vertical, pos, angle);
         }
     }
 }
@@ -1193,13 +1194,19 @@ impl Node {
         self.opacity < 1.0
             || self.blend != BlendMode::Normal
             || self.extras().mask.as_ref().is_some_and(|m| !m.disabled)
+            || matches!(&self.kind, NodeKind::Mesh(m) if m.points.iter().any(|p| p.opacity < 1.0))
             || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && !self.colorize_opaque() && colorize(self))
             || effects(&self.appearance.effects)
             || self
                 .appearance
                 .items
                 .iter()
-                .any(|i| i.visible() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint()) || effects(i.effects())))
+                .any(|i| {
+                    i.visible()
+                        && ((!i.paint().is_none() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint())))
+                            // Symbol instances pass row effects to their art even without a row paint.
+                            || ((!i.paint().is_none() || matches!(self.kind, NodeKind::SymbolInstance { .. })) && effects(i.effects())))
+                })
             // Characters' own fills and strokes, which draw with the object.
             || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
     }

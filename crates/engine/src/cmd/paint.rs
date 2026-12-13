@@ -205,11 +205,11 @@ impl Session {
     /// edge's stroke, or the next selected object's when it has no face or edge; type: its first
     /// run's), else the defaults for new art. When the object whose fill the proxy shows is a
     /// gradient mesh with points picked ([`Session::fill_mesh_points`]), the fill is its first
-    /// picked point's color, which a solid fill color changes.
+    /// picked point's paint, including its swatch link and tint.
     pub fn proxy_paints(&self) -> (Paint, Paint) {
         let points = self.fill_mesh_points();
         let show = |stroke: bool| match self.proxy_source(stroke) {
-            Some((n, None)) if !stroke && let Some(c) = picked_colors(&n, &points).first() => Paint::solid(*c),
+            Some((n, None)) if !stroke && let Some(p) = picked_paints(&n, &points).first() => p.clone(),
             Some((n, item)) => proxy_paint(&n, stroke, item),
             None if stroke => self.paint.stroke.clone(),
             None => self.paint.fill.clone(),
@@ -704,9 +704,9 @@ impl DocState {
             } else {
                 &fills
             };
-            let mut paints = set.iter().flat_map(|n| match picked_colors(n, if stroke || item.is_some() { &[] } else { points }) {
+            let mut paints = set.iter().flat_map(|n| match picked_paints(n, if stroke || item.is_some() { &[] } else { points }) {
                 c if c.is_empty() => vec![proxy_paint(n, stroke, item)],
-                c => c.into_iter().map(Paint::solid).collect(),
+                c => c,
             });
             let Some(p0) = paints.next() else { return false };
             paints.any(|p| !same_in_proxy(&p0, &p))
@@ -779,6 +779,54 @@ impl Session {
         }
         let (fill, stroke) = self.active().map_or((false, false), |st| st.proxy_mixed_with(self.appearance_item(), &self.fill_mesh_points()));
         (fill && !self.tool_paints(false), stroke && !self.tool_paints(true))
+    }
+
+    /// Whether the fill proxy (the stroke proxy, with `stroke`) shows the paint of everything that a
+    /// fill (stroke) command naming no objects would paint, swatch link and tint included. No
+    /// characters may be selected with the Type tool. When an edit targets characters rather than
+    /// an Appearance row, every run must match, since the proxy shows only the first run's paint.
+    pub fn proxy_shows_all(&self, stroke: bool) -> bool {
+        if self.tool_paints(stroke) {
+            return true;
+        }
+        if super::textedit::selected_range(self).is_some_and(|(_, a, b)| a != b) {
+            return false;
+        }
+        let Some(st) = self.active() else { return true };
+        if st.selection.symbol_part.is_some() {
+            return st.selected_symbol_part().is_some_and(|n| runs_share_paint(&n, stroke));
+        }
+        let cmd = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        let params = json!({});
+        let Ok(item) = item_target(self, &params, cmd) else { return false };
+        let item = item.of_kind(self, !stroke);
+        let Ok(selected) = item.targets_for(self, &params, !stroke) else { return false };
+        let ids = super::graph::paint_targets(&st.doc, &selected);
+        let (fill, line) = self.proxy_paints();
+        let shown = if stroke { line } else { fill };
+        let points = self.fill_mesh_points();
+        // Resolve aligned rows just as the paint command does. A text target without the row
+        // takes the paint on every character, even when the first selected object has that row.
+        ids.iter().zip(item.each_target(self, &ids)).all(|(id, target)| {
+            let (Some(n), Some(target)) = (st.doc.node(*id), target) else { return false };
+            let Ok(index) = target.resolve(&n.appearance, !stroke, cmd) else { return false };
+            if index.is_none() && !runs_share_paint(n, stroke) {
+                return false;
+            }
+            let paints = if !stroke && index.is_none() { picked_paints(n, &points) } else { vec![] };
+            if paints.is_empty() { proxy_paint(n, stroke, index) == shown } else { paints.into_iter().all(|p| p == shown) }
+        })
+    }
+}
+
+/// Whether every character takes the complete paint shown by the first run's proxy.
+fn runs_share_paint(n: &Node, stroke: bool) -> bool {
+    match &n.kind {
+        NodeKind::Text(t) => {
+            let mut paints = t.runs.iter().map(|r| if stroke { &r.style.stroke } else { &r.style.fill });
+            paints.next().is_none_or(|first| paints.all(|p| p == first))
+        }
+        _ => true,
     }
 }
 
@@ -1164,13 +1212,13 @@ fn apply_paint_opacity(s: &mut Session, p: &Value, paint: Option<Paint>, opacity
             return Ok(());
         }
         if index.is_none()
-            && let Paint::Solid { color, .. } = paint
+            && matches!(paint, Paint::Solid { .. })
             && let Some((_, points)) = mesh_points.iter().find(|(id, _)| *id == n.id)
             && let NodeKind::Mesh(m) = &mut n.kind
         {
             for i in points {
                 if let Some(q) = m.points.get_mut(*i) {
-                    q.color = *color;
+                    q.set_paint(paint);
                 }
             }
             return Ok(());
@@ -1758,11 +1806,11 @@ pub(crate) fn picked_mesh_points_of(s: &Session, ids: &[NodeId]) -> Option<Vec<(
     (!ids.is_empty() && ids.iter().all(|id| v.iter().any(|(m, _)| m == id))).then_some(v)
 }
 
-/// The colors of the picked points of `n` (see [`picked_mesh_points`]) when it is a gradient mesh
+/// The paints of the picked points of `n` (see [`picked_mesh_points`]) when it is a gradient mesh
 /// among `points`, in the order they were picked; empty otherwise.
-fn picked_colors(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<Color> {
+fn picked_paints(n: &Node, points: &[(NodeId, Vec<usize>)]) -> Vec<Paint> {
     match (&n.kind, points.iter().find(|(id, _)| *id == n.id)) {
-        (NodeKind::Mesh(m), Some((_, v))) => v.iter().filter_map(|i| m.points.get(*i)).map(|q| q.color).collect(),
+        (NodeKind::Mesh(m), Some((_, v))) => v.iter().filter_map(|i| m.points.get(*i)).map(|q| q.paint()).collect(),
         _ => vec![],
     }
 }

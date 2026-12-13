@@ -346,7 +346,8 @@ impl Session {
             }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
-        if journaled && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
+        let unchanged_settings = id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false);
+        if journaled && !unchanged_settings && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
             let p = self.noted(params);
             self.note_shape_drawn(id, &p);
             self.journal.push((id.to_string(), p));
@@ -547,9 +548,11 @@ impl Session {
             .map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), (!in_run).then(|| d.history.clone())))
             .collect();
         let active = self.active().map(|d| d.uid);
+        let swatch_renames = self.swatch_renames.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
+                self.swatch_renames = swatch_renames;
                 self.depth = 0;
                 self.journal_note.clear();
                 for (uid, doc, selection, interaction, history) in snapshot {

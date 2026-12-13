@@ -226,6 +226,112 @@ fn pencil_fits_freehand_stroke_as_one_undo_step() {
     assert!(!n.appearance.stroke_paint().is_none());
 }
 
+/// The directions the only path's curve leaves its first anchor and arrives at its last along, in
+/// degrees, and its number of anchors.
+fn end_directions(s: &Session) -> (f64, f64, usize) {
+    let p = &paths(s)[0].1;
+    let sp = &p.subpaths[0];
+    let angle = |from: Point, to: Point| (to - from).atan2().to_degrees();
+    let (a, b) = (sp.segment(0), sp.segment(sp.segment_count() - 1));
+    let start = angle(a.p0, if a.p1 == a.p0 { a.p3 } else { a.p1 });
+    let end = angle(if b.p2 == b.p3 { b.p0 } else { b.p2 }, b.p3);
+    (start, end, p.anchor_count())
+}
+
+/// A pointer that stops and wobbles 2 px round the stop, at the end of a stroke or right after the
+/// press, leaves the line pointing the way it was drawn: on every frame, fitted or not, with the
+/// Pencil and the Paintbrush. The line ends at the pointer and takes no anchor for the wobble.
+#[test]
+fn a_wobble_at_either_end_of_a_freehand_stroke_does_not_turn_it() {
+    let line: Vec<(f64, f64)> = (0..=30).map(|i| (100.0 + 3.0 * f64::from(i), 200.0)).collect();
+    let wobble = [(192.0, 200.0), (190.0, 202.0), (188.0, 200.0), (190.0, 198.0), (191.0, 201.0), (189.0, 199.0), (190.0, 202.0)];
+    let v = view();
+    for (tool, live_fit) in [("pencil", true), ("pencil", false), ("paintbrush", true)] {
+        let mut s = session();
+        if !live_fit {
+            s.set_tool_option_cmd(&json!({"tool": tool, "values": {"liveFit": false}})).unwrap();
+        }
+        s.select_tool(tool, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, line[0].0, line[0].1), v).unwrap();
+        for &(x, y) in line[1..].iter().chain(&wobble) {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, y), v).unwrap();
+            let (start, end, _) = end_directions(&s);
+            assert!(start.abs() < 1e-6 && end.abs() < 8.0, "{tool} at ({x}, {y}): the line ends along {end}°");
+            let sp = paths(&s)[0].1.subpaths[0].clone();
+            assert!(sp.anchors.last().unwrap().p.distance(Point::new(x, y)) < 1e-6, "{tool}: it ends at the pointer");
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 190.0, 202.0), v).unwrap();
+        let (_, end, anchors) = end_directions(&s);
+        assert!(end.abs() < 8.0 && anchors == 2, "{tool} kept: {end}°, {anchors} anchors");
+
+        // The same stroke drawn from its wobbling end, once the pointer has left the wobble.
+        let mut s = session();
+        if !live_fit {
+            s.set_tool_option_cmd(&json!({"tool": tool, "values": {"liveFit": false}})).unwrap();
+        }
+        s.select_tool(tool, v).unwrap();
+        let back: Vec<(f64, f64)> = line.iter().chain(&wobble).rev().copied().collect();
+        s.pointer(&PointerEvent::new(PointerKind::Down, back[0].0, back[0].1), v).unwrap();
+        for &(x, y) in &back[1..] {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, y), v).unwrap();
+            let (start, ..) = end_directions(&s);
+            assert!(x > 155.0 || 180.0 - start.abs() < 8.0, "{tool} at ({x}, {y}): the line starts along {start}°");
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 100.0, 200.0), v).unwrap();
+        let (start, _, anchors) = end_directions(&s);
+        assert!(180.0 - start.abs() < 8.0 && anchors == 2, "{tool} from the wobble: {start}°, {anchors} anchors");
+    }
+}
+
+/// A sharp turn drawn on purpose, 120° here, keeps its corner where it was drawn, and a wobble at the
+/// end of the line after it neither rounds nor moves it.
+#[test]
+fn a_wobble_after_a_sharp_turn_keeps_the_corner() {
+    let (sin, cos) = 120f64.to_radians().sin_cos();
+    let mut pts: Vec<(f64, f64)> = (0..=20).map(|i| (100.0 + 5.0 * f64::from(i), 100.0)).collect();
+    pts.extend((1..=15).map(|i| 2.0 * f64::from(i)).map(|d| (200.0 + d * cos, 100.0 + d * sin)));
+    let end = pts[pts.len() - 1];
+    pts.extend([(end.0 + 2.0, end.1 - 1.0), (end.0 - 1.0, end.1 - 2.0), (end.0, end.1)]);
+    let mut s = session();
+    drag(&mut s, "pencil", &pts, Mods::default());
+    let sp = paths(&s)[0].1.subpaths[0].clone();
+    assert_eq!(sp.anchors.len(), 3, "{sp:?}");
+    let corner = sp.anchors[1];
+    assert!(corner.p.distance(Point::new(200.0, 100.0)) < 1e-6, "{corner:?}");
+    let (_, last, _) = end_directions(&s);
+    assert!((last - 120.0).abs() < 8.0, "the line after the corner ends along {last}°");
+}
+
+/// A pointer that overshoots a corner by 5 px, comes back to it and goes on up leaves no spike at
+/// the corner: not while it waits there, and not once it has moved on past the end's stretch, with
+/// the Pencil fitted live or not and the Paintbrush. The kept line turns within a pixel of the corner.
+#[test]
+fn a_wobble_at_a_pause_leaves_no_spike_once_the_pointer_moves_on() {
+    let mut pts: Vec<(f64, f64)> = (0..=30).map(|i| (100.0 + 3.0 * f64::from(i), 200.0)).collect();
+    pts.extend([(192.0, 200.0), (194.0, 200.5), (191.0, 200.0), (189.0, 200.0)]);
+    let corner = pts.len() - 1;
+    pts.extend((1..=10).map(|i| (189.0, 200.0 - 3.0 * f64::from(i))));
+    let v = view();
+    for (tool, live_fit) in [("pencil", true), ("pencil", false), ("paintbrush", true)] {
+        let mut s = session();
+        if !live_fit {
+            s.set_tool_option_cmd(&json!({"tool": tool, "values": {"liveFit": false}})).unwrap();
+        }
+        s.select_tool(tool, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, pts[0].0, pts[0].1), v).unwrap();
+        for (i, &(x, y)) in pts.iter().enumerate().skip(1) {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, x, y), v).unwrap();
+            let right = paths(&s)[0].1.bounds().unwrap().x1;
+            assert!(i < corner || right < 190.5, "{tool} at ({x}, {y}): the line reaches {right}");
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 189.0, 170.0), v).unwrap();
+        let p = &paths(&s)[0].1;
+        let right = p.bounds().unwrap().x1;
+        let turn = p.nearest(Point::new(189.0, 200.0)).is_some_and(|n| n.3.distance(Point::new(189.0, 200.0)) < 1.0);
+        assert!(right < 190.5 && turn, "{tool} kept: reaches {right}, {p:?}");
+    }
+}
+
 #[test]
 fn pencil_alt_closes_path() {
     let mut s = session();
@@ -1444,11 +1550,13 @@ fn curvature_edits_any_selected_path() {
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.select_tool("curvature", v).unwrap();
     let before = path(&s, id).subpaths[0].clone();
-    // Drag a point: only its two segments change.
+    // Drag a point: the nearby non-smooth anchors keep their outer handles.
     assert_eq!(gesture(&mut s, &[(350.0, 280.0), (360.0, 320.0), (370.0, 340.0)], Mods::default()), 1);
     let sp = path(&s, id).subpaths[0].clone();
     assert_eq!(sp.anchors[2].p, Point::new(370.0, 340.0));
-    assert_eq!((sp.segment(0), sp.segment(3)), (before.segment(0), before.segment(3)));
+    for (neighbor, segment) in [(1, 0), (3, 3)] {
+        assert_eq!(sp.segment(segment) == before.segment(segment), before.anchors[neighbor].kind != craft_geom::AnchorKind::Smooth);
+    }
     assert_eq!(s.doc().unwrap().selection.anchors.get(&id).map(|a| a.len()), Some(1), "the point is current");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, id).subpaths[0], before);
@@ -1487,6 +1595,29 @@ fn curvature_edits_any_selected_path() {
     s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
     gesture(&mut s, &[(700.0, 550.0)], Mods::default());
     assert_eq!(paths(&s).len(), 2);
+}
+
+#[test]
+fn dragging_an_existing_curvature_point_reflows_the_bend_in_one_undo_step() {
+    let mut s = session();
+    let points = [(100, 240), (190, 170), (280, 250), (390, 170), (480, 240)];
+    let points: Vec<_> = points.iter().map(|&(x, y)| json!({"x": x, "y": y})).collect();
+    let id = NodeId(s.execute("path.curvature", &json!({"points": points})).unwrap()["id"].as_u64().unwrap());
+    let before = path(&s, id).subpaths[0].clone();
+    s.select_tool("curvature", view()).unwrap();
+    assert_eq!(gesture(&mut s, &[(280.0, 250.0), (295.0, 325.0), (302.0, 360.0)], Mods::default()), 1);
+    let after = path(&s, id).subpaths[0].clone();
+    assert_eq!(after.anchors[2].p, Point::new(302.0, 360.0));
+    for i in [0, 1, 3, 4] {
+        assert_eq!(after.anchors[i].p, before.anchors[i].p);
+    }
+    for segment in [0, 3] {
+        assert_ne!(after.segment(segment), before.segment(segment));
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, id).subpaths[0], before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(path(&s, id).subpaths[0], after);
 }
 
 #[test]
@@ -5181,6 +5312,252 @@ fn cut_at_anchors_paths_have_their_strokes_centered() {
 }
 
 #[test]
+fn modified_segment_clicks_edit_only_the_target_and_undo_once() {
+    let mut s = session();
+    let v = view();
+    let other = rect(&mut s, 420.0, 210.0, 50.0, 60.0);
+    let id = NodeId(
+        s.execute(
+            "path.create",
+            &json!({"anchors": [
+                {"x": 60, "y": 100, "out": [95, 80]},
+                {"x": 180, "y": 100, "in": [145, 50], "out": [215, 150], "smooth": true},
+                {"x": 300, "y": 100, "in": [265, 150], "out": [335, 50], "smooth": true},
+                {"x": 420, "y": 100, "in": [385, 80]}
+            ]}),
+        )
+        .unwrap()["id"]
+            .as_u64()
+            .unwrap(),
+    );
+    s.execute("paint.setStroke", &json!({"color": "#143f7d"})).unwrap();
+    s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    s.select_tool("directSelection", v).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let geometry = path(&s, id).subpaths[0].clone();
+    let undo = undo_steps(&s);
+    let pos = (240.0, 137.5);
+    let event = |kind, mods| PointerEvent::new(kind, pos.0, pos.1).with_mods(mods);
+    let straighten = Mods { alt: true, shift: true, ..Mods::default() };
+    let delete = Mods { alt: true, cmd: true, ..Mods::default() };
+
+    s.pointer(&event(PointerKind::Move, straighten), v).unwrap();
+    assert!(s.overlays(v).iter().any(|overlay| match overlay {
+        vectorcraft_tools::Overlay::Path { path, .. } => path.segments().eq([craft_geom::PathSeg::Cubic(geometry.segment(1))]),
+        _ => false,
+    }));
+    s.pointer(&event(PointerKind::Down, straighten), v).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.pointer(&PointerEvent::new(PointerKind::Drag, pos.0 + 1.0, pos.1).with_mods(straighten), v).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before, "movement below the drag threshold still waits for release");
+    s.pointer(&event(PointerKind::Up, straighten), v).unwrap();
+    let straightened = &path(&s, id).subpaths[0];
+    assert!(straightened.segment_is_line(1));
+    for neighbor in [0, 2] {
+        assert_eq!(straightened.segment(neighbor), geometry.segment(neighbor));
+    }
+    assert_eq!(straightened.anchors[1].kind, geometry.anchors[1].kind);
+    assert_eq!(straightened.anchors[2].kind, geometry.anchors[2].kind);
+    assert_eq!(s.doc().unwrap().selection.objects, [other]);
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    s.pointer(&event(PointerKind::Down, delete), v).unwrap();
+    s.pointer(&event(PointerKind::Up, delete), v).unwrap();
+    let st = s.doc().unwrap();
+    assert!(st.doc.node(other).is_some());
+    assert_eq!(st.selection.objects.len(), 2);
+    let surviving: Vec<_> = st.selection.objects.iter().map(|id| path(&s, *id).subpaths[0].segment(0)).collect();
+    assert_eq!(surviving, [geometry.segment(0), geometry.segment(2)]);
+    assert_eq!(undo_steps(&s), undo + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection.objects, [other]);
+
+    for (mods, copy_count) in [(delete, 1), (straighten, 2)] {
+        let drag = |kind| PointerEvent::new(kind, pos.0 + 32.0, pos.1).with_mods(mods);
+        s.pointer(&event(PointerKind::Down, mods), v).unwrap();
+        s.pointer(&drag(PointerKind::Drag), v).unwrap();
+        let copies: Vec<_> = paths(&s).into_iter().filter(|(id, _)| before.node(*id).is_none()).collect();
+        assert_eq!(copies.len(), copy_count, "the normal selection gesture determines which objects are copied");
+        let (copy, copied_path) = copies.iter().find(|(_, path)| path.subpaths[0].anchors.iter().any(|a| a.has_in() || a.has_out())).unwrap();
+        let mut expected = PathData::single(geometry.clone());
+        for anchor in &mut expected.subpaths[0].anchors {
+            *anchor = anchor.transform(craft_geom::Affine::translate((32.0, 0.0)));
+        }
+        assert_eq!(*copied_path, expected, "the first drag must apply the full requested displacement");
+        assert_eq!(path(&s, id).subpaths[0], geometry, "the original stays intact during the drag");
+        s.pointer(&drag(PointerKind::Up), v).unwrap();
+        assert_eq!(path(&s, *copy), expected, "release must keep the copy at the requested displacement");
+        assert_eq!(path(&s, id).subpaths[0], geometry, "a drag must not edit the pressed segment");
+        assert_eq!(undo_steps(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+        s.execute("select.set", &json!({"ids": [other.0]})).unwrap();
+    }
+}
+
+#[test]
+fn segment_edits_reject_ineligible_targets_without_history() {
+    let mut s = session();
+    let data = "M60 100 C90 20 150 20 180 100 L300 100 C300 200 60 200 60 100 Z";
+    let id = NodeId(s.execute("path.create", &json!({"d": data})).unwrap()["id"].as_u64().unwrap());
+    let original = path(&s, id);
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let undo = undo_steps(&s);
+    for params in [
+        json!({"id": id.0, "segment": 0, "operation": "unknown"}),
+        json!({"id": id.0, "segment": -1, "operation": "delete"}),
+        json!({"id": id.0, "operation": "delete"}),
+        json!({"id": id.0, "subpath": 99, "segment": 0, "operation": "straighten"}),
+    ] {
+        assert!(s.execute("path.editSegment", &params).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(undo_steps(&s), undo);
+    }
+    s.execute("path.editSegment", &json!({"id": id.0, "segment": 1, "operation": "straighten"})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before, "straightening a line leaves the whole document intact");
+    assert_eq!(undo_steps(&s), undo, "straightening a line records no edit");
+    for segment in [0, 2] {
+        s.execute("path.editSegment", &json!({"id": id.0, "segment": segment, "operation": "straighten"})).unwrap();
+        let result = path(&s, id);
+        assert!(result.subpaths[0].segment_is_line(segment));
+        let neighbor = 2 - segment;
+        assert_eq!(result.subpaths[0].segment(neighbor), original.subpaths[0].segment(neighbor), "the neighboring curve survives");
+        assert_eq!(undo_steps(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+    for command in ["object.lock", "object.hide"] {
+        s.execute(command, &json!({"ids": [id.0]})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let selection = s.doc().unwrap().selection.clone();
+        let undo = undo_steps(&s);
+        for operation in ["delete", "straighten"] {
+            assert!(s.execute("path.editSegment", &json!({"id": id.0, "segment": 0, "operation": operation})).is_err());
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(s.doc().unwrap().selection, selection);
+            assert_eq!(undo_steps(&s), undo);
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
+/// A command between press and release must not retarget a stored segment index.
+#[test]
+fn modified_segment_press_cancels_after_external_anchor_insertion() {
+    for mods in [Mods { alt: true, cmd: true, ..Mods::default() }, Mods { alt: true, shift: true, ..Mods::default() }] {
+        let mut s = session();
+        let id = NodeId(
+            s.execute("path.create", &json!({"d": "M60 100 C90 20 150 20 180 100 C210 180 270 180 300 100"})).unwrap()["id"].as_u64().unwrap(),
+        );
+        s.execute("paint.setStroke", &json!({"color": "#143f7d"})).unwrap();
+        let v = view();
+        s.select_tool("directSelection", v).unwrap();
+        let event = |kind| PointerEvent::new(kind, 240.0, 160.0).with_mods(mods);
+        s.pointer(&event(PointerKind::Down), v).unwrap();
+        s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0})).unwrap();
+        let before = s.doc().unwrap().doc.clone();
+        let selection = s.doc().unwrap().selection.clone();
+        let undo = undo_steps(&s);
+        s.pointer(&event(PointerKind::Up), v).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before, "release must not edit a renumbered segment");
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(undo_steps(&s), undo);
+        // A fresh press resolves segment 2 from the current geometry.
+        s.pointer(&event(PointerKind::Down), v).unwrap();
+        s.pointer(&event(PointerKind::Up), v).unwrap();
+        assert_ne!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(&s), undo + 1);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+    }
+}
+
+#[test]
+fn modified_segment_press_cancellation_never_edits_geometry() {
+    let mut s = session();
+    let id = NodeId(s.execute("path.create", &json!({"d": "M60 100 C90 20 150 20 180 100"})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setStroke", &json!({"color": "#143f7d"})).unwrap();
+    let v = view();
+    s.select_tool("directSelection", v).unwrap();
+    for mods in [Mods { alt: true, cmd: true, ..Mods::default() }, Mods { alt: true, shift: true, ..Mods::default() }] {
+        let before = s.doc().unwrap().doc.clone();
+        let undo = undo_steps(&s);
+        let down = PointerEvent::new(PointerKind::Down, 120.0, 40.0).with_mods(mods);
+        // Letting go of a modifier before release cancels the edit.
+        s.pointer(&down, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 120.0, 40.0), v).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+        // A distant release without a Drag event must not cut the pressed segment.
+        s.pointer(&down, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 152.0, 40.0).with_mods(mods), v).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+        s.pointer(&down, v).unwrap();
+        s.tool_key(ToolKey::Escape, mods, v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Up, 120.0, 40.0).with_mods(mods), v).unwrap();
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_steps(&s), undo);
+        assert!(s.doc().unwrap().doc.node(id).is_some());
+    }
+}
+
+/// Cutting a contour must discard only the short fragments that the cut creates.
+#[test]
+fn path_deletion_preserves_untouched_lone_anchor_subpaths() {
+    for mode in ["target", "segments", "anchors"] {
+        for contour in ["M60 100 L180 100 L300 100", "M60 100 L180 100"] {
+            let mut s = session();
+            let data = format!("M20 40 {contour} M500 100");
+            let id = NodeId(s.execute("path.create", &json!({"d": data})).unwrap()["id"].as_u64().unwrap());
+            if mode != "target" {
+                let command = if mode == "segments" { "select.segments" } else { "select.anchors" };
+                let params = if mode == "segments" { json!({"id": id.0, "segments": [[1, 0]]}) } else { json!({"id": id.0, "anchors": [[1, 0]]}) };
+                s.execute(command, &params).unwrap();
+            }
+            let before = s.doc().unwrap().doc.clone();
+            let original = path(&s, id);
+            let undo = undo_steps(&s);
+            if mode == "target" {
+                let selection = s.doc().unwrap().selection.clone();
+                for params in [
+                    json!({"id": id.0, "subpath": 0, "segment": 0, "operation": "delete"}),
+                    json!({"id": id.0, "subpath": 1, "segment": 99, "operation": "delete"}),
+                ] {
+                    assert!(s.execute("path.editSegment", &params).is_err());
+                    assert_eq!(s.doc().unwrap().doc, before, "a refused cut changes no geometry");
+                    assert_eq!(s.doc().unwrap().selection, selection);
+                    assert_eq!(undo_steps(&s), undo);
+                }
+                s.execute("path.editSegment", &json!({"id": id.0, "subpath": 1, "segment": 0, "operation": "delete"})).unwrap();
+            } else {
+                s.execute("edit.clear", &json!({})).unwrap();
+            }
+            let result = path(&s, id);
+            assert_eq!(result.subpaths.first(), original.subpaths.first(), "the preceding lone anchor survives: {mode}");
+            assert_eq!(result.subpaths.last(), original.subpaths.last(), "the following lone anchor survives: {mode}");
+            let surviving_segments: Vec<_> = result.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i))).collect();
+            let expected: Vec<_> = (1..original.subpaths[1].segment_count()).map(|i| original.subpaths[1].segment(i)).collect();
+            assert_eq!(
+                result.subpaths.len(),
+                original.subpaths.len() - 1 + usize::from(!expected.is_empty()),
+                "cut-created lone anchors are discarded"
+            );
+            assert_eq!(surviving_segments, expected, "only the requested segment and cut-created lone anchors disappear");
+            assert_eq!(undo_steps(&s), undo + 1);
+            let after = s.doc().unwrap().doc.clone();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, before);
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(s.doc().unwrap().doc, after);
+        }
+    }
+}
+
+#[test]
 fn direct_segment_delete_keeps_the_other_rectangle_edges_and_one_undo() {
     for initially_selected in [false, true] {
         let mut s = session();
@@ -5596,6 +5973,31 @@ fn cmd_lends_the_selection_tool_direct_selection_or_group_selection_chosen_last(
     assert_eq!(s.lent_tool_id(&cmd), Some("groupSelection"));
     s.select_tool("directSelection", v).unwrap();
     s.select_tool("selection", v).unwrap();
+    assert_eq!(s.lent_tool_id(&cmd), Some("directSelection"));
+}
+
+#[test]
+fn cmd_alt_borrows_group_selection_from_the_selection_tool() {
+    let mut s = session();
+    let v = view();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
+    let b = rect(&mut s, 300.0, 100.0, 100.0, 100.0);
+    let group = NodeId(s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("select.none", &json!({})).unwrap();
+    s.select_tool("selection", v).unwrap();
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let group_keys = Mods { alt: true, ..cmd };
+
+    assert_eq!(s.lent_tool_id(&cmd), Some("directSelection"));
+    assert_eq!(s.shown_tool_id(&group_keys), "groupSelection");
+    for expected in [a, group] {
+        s.pointer(&PointerEvent::new(PointerKind::Down, 150.0, 150.0).with_mods(group_keys), v).unwrap();
+        assert_eq!(s.tool_id(), "groupSelection");
+        s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 150.0).with_mods(group_keys), v).unwrap();
+        assert_eq!(s.tool_id(), "selection");
+        assert!(s.active().unwrap().selection.contains(expected));
+        assert!(!s.behind_armed());
+    }
     assert_eq!(s.lent_tool_id(&cmd), Some("directSelection"));
 }
 
