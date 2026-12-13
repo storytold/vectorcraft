@@ -302,7 +302,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let mut name = Name::new(names.into_iter().enumerate().map(|(i, s)| NameRecord::new(3, 1, 0x409, NameId::new(i as u16 + 1), s.into())).collect());
     let mut ids = BTreeMap::from([(' ', 1u16)]);
     let mut builder = GlyfLocaBuilder::new();
-    let mut metrics = vec![LongMetric::new(600, 50), LongMetric::new(300, 0)];
+    let authored = letters.plan.font_metrics;
+    let (ascent, descent) = authored.vertical(letters.baseline);
+    let mut metrics = vec![LongMetric::new(600, 50), LongMetric::new(authored.space_advance, 0)];
     let mut missing = Rect::new(50., 0., 550., 700.).to_path(0.1);
     missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
     let fallback = outline(&missing)?;
@@ -364,8 +366,9 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         ..Default::default()
     };
     let hhea = Hhea {
-        ascender: letters.baseline.into(),
-        descender: (letters.baseline - 1000).into(),
+        ascender: ascent.into(),
+        descender: descent.into(),
+        line_gap: authored.line_gap.into(),
         caret_slope_rise: 1,
         number_of_h_metrics: count,
         advance_width_max: metrics.iter().map(|m| m.advance).max().unwrap_or(600).into(),
@@ -376,18 +379,33 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     };
     let avg = metrics.iter().map(|m| u32::from(m.advance)).sum::<u32>() / u32::from(count);
     let ranges = unicode_ranges(ids.keys().copied());
+    let kern_context = if pairs.trim().is_empty() { 1 } else { 2 };
+    let typographic = authored.ascent.is_some() || authored.descent.is_some() || authored.line_gap != 0;
+    let extended = typographic || authored.cap_height.is_some() || authored.x_height.is_some();
+    let mut selection = SelectionFlags::REGULAR;
+    if typographic {
+        selection.insert(SelectionFlags::USE_TYPO_METRICS);
+    }
     let os = Os2 {
         x_avg_char_width: avg as i16,
         us_weight_class: 400,
         us_width_class: 5,
         ach_vend_id: Tag::new(b"NONE"),
-        fs_selection: SelectionFlags::REGULAR,
+        fs_selection: selection,
         us_first_char_index: 32,
         us_last_char_index: ids.keys().next_back().map_or(32, |&c| (c as u32).min(65535) as u16),
-        s_typo_ascender: letters.baseline,
-        s_typo_descender: letters.baseline - 1000,
-        us_win_ascent: bounds.y_max.max(letters.baseline) as u16,
-        us_win_descent: bounds.y_min.min(letters.baseline - 1000).unsigned_abs(),
+        s_typo_ascender: ascent,
+        s_typo_descender: descent,
+        s_typo_line_gap: authored.line_gap,
+        us_win_ascent: bounds.y_max.max(ascent) as u16,
+        us_win_descent: bounds.y_min.min(descent).unsigned_abs(),
+        ul_code_page_range_1: extended.then_some(0),
+        ul_code_page_range_2: extended.then_some(0),
+        sx_height: extended.then_some(authored.x_height.unwrap_or(0)),
+        s_cap_height: extended.then_some(authored.cap_height.unwrap_or(0)),
+        us_default_char: extended.then_some(0),
+        us_break_char: extended.then_some(32),
+        us_max_context: extended.then_some(letters.plan.ligatures.keys().map(Vec::len).max().unwrap_or(1).max(kern_context) as u16),
         ul_unicode_range_1: ranges[0],
         ul_unicode_range_2: ranges[1],
         ul_unicode_range_3: ranges[2],

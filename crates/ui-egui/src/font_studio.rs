@@ -164,6 +164,42 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
             });
         }
         changed |= ui.add(egui::Slider::new(s.baseline.get_or_insert(800), 0..=1000).text(tr("Baseline from top (1,000 units)"))).changed();
+        ui.collapsing(tr("Font metrics"), |ui| {
+            let baseline = s.baseline.unwrap_or(800) as i16;
+            let metrics = &mut s.features.font_metrics;
+            for (caption, field, initial, range) in [
+                ("Ascender", &mut metrics.ascent, baseline, 0..=16000),
+                ("Descender", &mut metrics.descent, baseline - 1000, -16000..=0),
+                ("Cap height", &mut metrics.cap_height, 700, 1..=16000),
+                ("X-height", &mut metrics.x_height, 500, 1..=16000),
+            ] {
+                ui.horizontal(|ui| {
+                    let mut enabled = field.is_some();
+                    let toggle = ui.checkbox(&mut enabled, tr(caption));
+                    if toggle.changed() {
+                        *field = enabled.then_some(initial.clamp(*range.start(), *range.end()));
+                        changed = true;
+                    }
+                    if let Some(value) = field {
+                        changed |= ui.add(egui::DragValue::new(value).range(range)).labelled_by(toggle.id).changed();
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                let label = ui.label(tr("Line gap"));
+                changed |= ui.add(egui::DragValue::new(&mut metrics.line_gap).range(0..=16000)).labelled_by(label.id).changed();
+            });
+            ui.horizontal(|ui| {
+                let label = ui.label(tr("Space advance"));
+                changed |= ui.add(egui::DragValue::new(&mut metrics.space_advance).range(0..=16000)).labelled_by(label.id).changed();
+            });
+            let line_height =
+                i32::from(metrics.ascent.unwrap_or(baseline)) - i32::from(metrics.descent.unwrap_or(baseline - 1000)) + i32::from(metrics.line_gap);
+            Notice::new(Tone::Neutral, format!("{} {line_height}", tr("Line height in font units")))
+                .layout(NoticeLayout::Inline)
+                .announce(Politeness::Polite)
+                .show(ui);
+        });
         changed |= ui.checkbox(&mut s.auto_space, tr("Fit margins to visible outlines")).changed();
         if s.auto_space {
             changed |= ui.add(egui::Slider::new(&mut s.margin, 0..=500).text(tr("Margin on each side"))).changed();

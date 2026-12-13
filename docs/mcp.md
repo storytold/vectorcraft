@@ -144,7 +144,24 @@ filled area after rounding to font units.
    with the artwork. Under **Export**, choose **TTF** for TrueType outlines,
    **OTF** for cubic CFF outlines, **WOFF** or **WOFF2** for web fonts,
    **SVG** for a legacy SVG font or **UFOZ** for an editable UFO 3 archive.
-   The editor adds a space with a 300-unit advance.
+   The editor adds a space with a 300-unit advance by default.
+
+### Font metrics
+
+Open **Font metrics** to set the ascender, descender, line gap, cap height,
+x-height, and space advance. Ascender and descender start at the artboard
+baseline and the remaining artboard height. These settings change the font
+metrics while the baseline places the outlines. The line height equals the
+ascender minus the descender plus the line gap.
+
+Automation accepts `features.fontMetrics` in `document.setFontSettings`
+and `document.exportFont`. The object accepts `ascent` from 0 to 16,000,
+`descent` from -16,000 to 0, `lineGap` and `spaceAdvance` from 0 to 16,000,
+and optional `capHeight` and `xHeight` from 1 to 16,000. Set `ascent`,
+`descent`, `capHeight`, or `xHeight` to null to clear the override.
+Line gap defaults to zero. TTF, OTF, WOFF, WOFF2, and UFOZ store line gap.
+SVG stores ascender, descender, cap height, x-height, and space advance.
+Set line gap to zero before exporting SVG.
 
 ### OpenType features
 

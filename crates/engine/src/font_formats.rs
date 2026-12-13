@@ -8,6 +8,7 @@ impl Letters {
     pub fn check_format(&self, format: &str) -> Result<(), String> {
         match format {
             "otf" if !self.plan.masters.is_empty() => Err("Choose TTF, WOFF or WOFF2 for variable weights.".into()),
+            "svg" if self.plan.font_metrics.line_gap != 0 => Err("Set line gap to zero or choose a font format that stores line gap.".into()),
             "svg" | "ufoz" if !self.plan.is_empty() => Err("Use a binary font format to preserve OpenType features.".into()),
             _ => Ok(()),
         }
@@ -171,7 +172,7 @@ pub(crate) fn cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
 pub(crate) fn cff_data(letters: &Letters, family: &str, bbox: [i16; 4]) -> Result<Vec<u8>, String> {
     let mut missing = Rect::new(50., 0., 550., 700.).to_path(0.1);
     missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
-    let mut programs = vec![charstring(&missing, 600)?, charstring(&BezPath::new(), 300)?];
+    let mut programs = vec![charstring(&missing, 600)?, charstring(&BezPath::new(), letters.plan.font_metrics.space_advance)?];
     let mut names = Vec::new();
     let mut charset = vec![0, 0, 1];
     for (&ch, (p, w)) in letters.iter() {
@@ -237,17 +238,24 @@ fn glif(path: &BezPath) -> String {
 }
 
 fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
-    let ascent = letters.baseline;
-    let descent = ascent - 1000;
+    let metrics = letters.plan.font_metrics;
+    let (ascent, descent) = metrics.vertical(letters.baseline);
+    let space = metrics.space_advance;
     let mut kern = std::collections::BTreeMap::<char, Vec<(char, i16)>>::new();
     for (a, b, n) in crate::font_design::parse_pairs(pairs)? {
         kern.entry(a).or_default().push((b, n));
     }
     let slug = family.replace(' ', "");
     if format == "svg" {
-        let descent = 1000 - ascent;
+        let descent = -descent;
+        let mut heights = String::new();
+        for (name, height) in [("cap-height", metrics.cap_height), ("x-height", metrics.x_height)] {
+            if let Some(height) = height {
+                let _ = write!(heights, r#" {name}="{height}""#);
+            }
+        }
         let mut svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><font id="font-{slug}-Regular" horiz-adv-x="600"><font-face font-family="{family}" units-per-em="1000" ascent="{ascent}" descent="{descent}"/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="300"/>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><defs><font id="font-{slug}-Regular" horiz-adv-x="600"><font-face font-family="{family}" units-per-em="1000" ascent="{ascent}" descent="{descent}"{heights}/><missing-glyph/><glyph unicode=" " glyph-name="space" horiz-adv-x="{space}"/>"#
         );
         for (&ch, (path, width)) in letters.iter() {
             let _ =
@@ -266,13 +274,28 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     let plist = |body: &str| format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">{body}</plist>"#);
     put("metainfo.plist", plist("<dict><key>formatVersion</key><integer>3</integer></dict>"));
     put("layercontents.plist", plist("<array><array><string>public.default</string><string>glyphs</string></array></array>"));
+    let mut vertical_info = String::new();
+    for (key, value) in [
+        ("capHeight", metrics.cap_height),
+        ("xHeight", metrics.x_height),
+        ("openTypeHheaAscender", Some(ascent)),
+        ("openTypeHheaDescender", Some(descent)),
+        ("openTypeHheaLineGap", Some(metrics.line_gap)),
+        ("openTypeOS2TypoAscender", Some(ascent)),
+        ("openTypeOS2TypoDescender", Some(descent)),
+        ("openTypeOS2TypoLineGap", Some(metrics.line_gap)),
+    ] {
+        if let Some(value) = value {
+            let _ = write!(vertical_info, "<key>{key}</key><integer>{value}</integer>");
+        }
+    }
     put(
         "fontinfo.plist",
         plist(&format!(
-            "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>Regular</string><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer></dict>"
+            "<dict><key>familyName</key><string>{family}</string><key>styleName</key><string>Regular</string><key>unitsPerEm</key><integer>1000</integer><key>ascender</key><integer>{ascent}</integer><key>descender</key><integer>{descent}</integer>{vertical_info}</dict>"
         )),
     );
-    put("glyphs/space.glif", r#"<glyph name="space" format="2"><advance width="300"/><unicode hex="0020"/></glyph>"#.into());
+    put("glyphs/space.glif", format!(r#"<glyph name="space" format="2"><advance width="{space}"/><unicode hex="0020"/></glyph>"#));
     let mut contents = String::from("<dict><key>space</key><string>space.glif</string>");
     for (&ch, (path, width)) in letters.iter() {
         let name = glyph_name(ch);
@@ -374,6 +397,39 @@ mod tests {
             assert!(export(&letters, "Proof", "", format).is_err(), "{format}");
         }
     }
+    #[test]
+    fn font_metrics_export_with_authored_space_and_height() -> Result<(), String> {
+        use crate::font_opentype::{Features, FontMetrics};
+        let mut letters = sample();
+        assert!(serde_json::from_value::<Features>(serde_json::json!({"fontMetrics": [950, -250, 90, 720, 490, 420]})).is_err());
+        let font_metrics =
+            FontMetrics { ascent: Some(950), descent: Some(-250), line_gap: 90, cap_height: Some(720), x_height: Some(490), space_advance: 420 };
+        Features { font_metrics, ..Default::default() }.apply(&mut letters)?;
+        for format in ["ttf", "otf"] {
+            let bytes = export(&letters, "Metrics", "", format)?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+            assert_eq!((face.ascender(), face.descender(), face.line_gap()), (950, -250, 90));
+            assert_eq!(face.capital_height(), Some(720));
+            assert_eq!(face.x_height(), Some(490));
+            assert_eq!(face.glyph_index(' ').and_then(|id| face.glyph_hor_advance(id)), Some(420));
+        }
+        assert!(export(&letters, "Metrics", "", "svg").is_err());
+        let ufo = export(&letters, "Metrics", "", "ufoz")?;
+        let files = crate::cmd::fileio::zip::Archive::open(&ufo, 20).map_err(|error| format!("{error:?}"))?;
+        let info = files.read("Metrics.ufo/fontinfo.plist", 8192).map_err(|error| format!("{error:?}"))?.ok_or("Missing font information.")?;
+        assert!(String::from_utf8_lossy(&info).contains("<key>openTypeHheaLineGap</key><integer>90</integer>"));
+        let zero_ascent = FontMetrics { ascent: Some(0), line_gap: 0, ..font_metrics };
+        Features { font_metrics: zero_ascent, ..Default::default() }.apply(&mut letters)?;
+        let bytes = export(&letters, "Metrics", "", "ttf")?;
+        let face = ttf_parser::Face::parse(&bytes, 0).map_err(|error| error.to_string())?;
+        assert_eq!((face.ascender(), face.descender()), (0, -250));
+        let svg = String::from_utf8(export(&letters, "Metrics", "", "svg")?).map_err(|error| error.to_string())?;
+        assert!(svg.contains(r#"ascent="0" descent="250" cap-height="720" x-height="490""#));
+        assert!(svg.contains(r#"glyph-name="space" horiz-adv-x="420""#));
+        assert!(Features { font_metrics: FontMetrics { ascent: Some(-1), ..font_metrics }, ..Default::default() }.apply(&mut letters).is_err());
+        Ok(())
+    }
+
     #[test]
     fn opentype_uses_cubic_charstrings() -> Result<(), String> {
         let bytes = export(&sample(), "Proof", "AA -20", "otf")?;
