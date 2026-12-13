@@ -23,6 +23,9 @@ fn yes() -> bool {
 /// Most copies one Repeater draws. The cells past it, in paint order, are left out.
 pub const MAX_REPEATER_CELLS: usize = 100_000;
 
+/// The largest shift in either direction, in percent of the step.
+pub const MAX_REPEATER_SHIFT: f64 = 1000.0;
+
 /// Most cells the layout looks at before it stops: cells outside the boundary are looked at and
 /// left out, so a turned grid looks at more cells than it keeps.
 const MAX_REPEATER_CANDIDATES: u64 = 4 * MAX_REPEATER_CELLS as u64;
@@ -124,8 +127,8 @@ impl RepeaterGrid {
             && self.extent_h + self.space_y > 0.0
             && self.step().x.is_finite()
             && self.step().y.is_finite()
-            && (-1000.0..=1000.0).contains(&self.shift_x)
-            && (-1000.0..=1000.0).contains(&self.shift_y)
+            && (-MAX_REPEATER_SHIFT..=MAX_REPEATER_SHIFT).contains(&self.shift_x)
+            && (-MAX_REPEATER_SHIFT..=MAX_REPEATER_SHIFT).contains(&self.shift_y)
             && (0.0..=1000.0).contains(&self.content)
     }
 

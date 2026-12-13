@@ -12,7 +12,7 @@
 //! shown with Fixed Tile Count on, where the steps follow the boundary's size.
 use craft_geom::{BezPath, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::repeater::RepeaterGrid;
+use vectorcraft_doc::repeater::{MAX_REPEATER_SHIFT, RepeaterGrid};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, Selection};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -106,12 +106,21 @@ impl RepeaterHandles {
         match part {
             // The handle sits halfway across the gap: the spacing that keeps it under the pointer.
             RepeaterPart::Spacing => {
-                let x = (self.grid.space_x + 2.0 * g.x).max(MIN_STEP - self.grid.extent_w);
-                let y = (self.grid.space_y + 2.0 * g.y).max(MIN_STEP - self.grid.extent_h);
-                json!({ "ids": id, "spaceX": round(x), "spaceY": round(y) })
+                let spacing = |space: f64, extent: f64, delta: f64| {
+                    let value = round((space + 2.0 * delta).max(MIN_STEP - extent));
+                    let step = extent + value;
+                    if value.is_finite() && step.is_finite() && step > 0.0 { value } else { space }
+                };
+                let x = spacing(self.grid.space_x, self.grid.extent_w, g.x);
+                let y = spacing(self.grid.space_y, self.grid.extent_h, g.y);
+                json!({ "ids": id, "spaceX": x, "spaceY": y })
             }
-            RepeaterPart::ShiftX => json!({ "ids": id, "shiftX": round(self.grid.shift_x + g.x / step.x * 100.0) }),
-            RepeaterPart::ShiftY => json!({ "ids": id, "shiftY": round(self.grid.shift_y + g.y / step.y * 100.0) }),
+            RepeaterPart::ShiftX => {
+                json!({ "ids": id, "shiftX": round((self.grid.shift_x + g.x / step.x * 100.0).clamp(-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT)) })
+            }
+            RepeaterPart::ShiftY => {
+                json!({ "ids": id, "shiftY": round((self.grid.shift_y + g.y / step.y * 100.0).clamp(-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT)) })
+            }
         }
     }
 }
@@ -368,6 +377,39 @@ mod tests {
         // Half a step across is a 50% shift.
         assert_eq!(h.options(RepeaterPart::ShiftX, Vec2::new(10.0, 3.0)), json!({ "ids": [id.0], "shiftX": 50.0 }));
         assert_eq!(h.options(RepeaterPart::ShiftY, Vec2::new(0.0, -20.0)), json!({ "ids": [id.0], "shiftY": -100.0 }));
+    }
+
+    #[test]
+    fn shift_drags_stop_at_both_limits_with_valid_options() {
+        let (d, s, _) = with_repeater();
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        for limit in [-MAX_REPEATER_SHIFT, MAX_REPEATER_SHIFT] {
+            for (part, key) in [(RepeaterPart::ShiftX, "shiftX"), (RepeaterPart::ShiftY, "shiftY")] {
+                let options = h.options(part, Vec2::new(limit * 100.0, limit * 100.0));
+                let value = options[key].as_f64().unwrap();
+                assert_eq!(value, limit, "{part:?} stops at the shift limit");
+                let mut grid = h.grid.clone();
+                match part {
+                    RepeaterPart::ShiftX => grid.shift_x = value,
+                    RepeaterPart::ShiftY => grid.shift_y = value,
+                    RepeaterPart::Spacing => panic!("only shift handles are dragged here"),
+                }
+                assert!(grid.valid(), "{part:?} leaves valid options");
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_spacing_drags_leave_finite_positive_steps() {
+        let (d, s, _) = with_repeater();
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        for delta in [-f64::MAX, f64::MAX / 4.0, f64::MAX] {
+            let options = h.options(RepeaterPart::Spacing, Vec2::new(delta, delta));
+            let mut grid = h.grid.clone();
+            grid.space_x = options["spaceX"].as_f64().unwrap();
+            grid.space_y = options["spaceY"].as_f64().unwrap();
+            assert!(grid.valid(), "a spacing drag by {delta} leaves valid options");
+        }
     }
 
     #[test]
