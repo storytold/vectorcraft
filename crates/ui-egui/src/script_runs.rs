@@ -91,6 +91,7 @@ pub fn poll(app: &mut VectorcraftApp) {
                 {
                     app.status(limit);
                     app.ui.status_notes = None;
+                    app.ui.status_startup_note_text.clear();
                 }
             }
             // The jobs it prepared for a printer wait for the person's answer.
@@ -434,6 +435,7 @@ pub(crate) fn stopped_between_runs(app: &mut VectorcraftApp) {
     if notes.len() == 1 {
         // Notes an earlier round left for the same message are not this round's.
         app.ui.status_notes = None;
+        app.ui.status_startup_note_text.clear();
         app.status(message);
     } else {
         show_notes(app, notes, text);

@@ -3121,6 +3121,9 @@ fn swedish_file_progress_and_errors_keep_user_names() {
         assert_ne!(translated, reason);
         assert_eq!(message(language, &format!("{reason}: {specifier}")), format!("{translated}: {specifier}"));
     }
+    let text_template = "Script file access denied: {_1} isn't valid text";
+    let expected = i18n().get(swedish, "@msg", text_template).expect("the invalid text diagnostic is translated");
+    assert_eq!(message(swedish, &fmt(text_template, &[("_1", specifier)])), fmt(expected, &[("_1", specifier)]));
 
     let plugin = "Open a document before drawing a graph";
     let status = format!("Installed plug-in {plugin}");

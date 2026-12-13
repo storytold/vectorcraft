@@ -577,6 +577,12 @@ fn script_file_message(lang: Lang, text: &str) -> Option<String> {
     if !["Script file ", "Script folder ", "Script document "].iter().any(|prefix| reason.starts_with(prefix)) {
         return None;
     }
+    if reason == "Script file access denied"
+        && let Some(file) = path.strip_suffix(" isn't valid text")
+        && let Some(template) = i18n().get(lang, "@msg", "Script file access denied: {_1} isn't valid text")
+    {
+        return Some(fmt_plain(template, &[("_1", file)]));
+    }
     i18n().message_exact(lang, reason).map(|shown| format!("{shown}: {path}"))
 }
 
