@@ -106,16 +106,20 @@
 //! * `stamp-race`: in test code, a function that assigns `held_from_thread` a right-hand side
 //!   other than the literal `false` (the next save compares its file on a thread), or a function
 //!   of the file it calls, that writes, renames, copies or creates a file in a statement of its
-//!   own and sets no file time (`set_modified`, `set_times`) on that file or on the file a rename
-//!   puts it in place of. It compares path arguments without a leading `&` and without trailing
+//!   own and sets no file time (`set_modified`, `set_times`) on that file. It follows ordered
+//!   renames, excluding setters on the old destination and handles opened on that old file.
+//!   Empty `FileTimes` values and setters on builders do not count. It compares path arguments
+//!   without a leading `&` and without trailing
 //!   calls to `as_path`, `as_ref`, `to_path_buf`, `clone` or `to_owned`. It resolves simple
-//!   local path aliases using the bindings in scope at each use. The save starts the
+//!   local path aliases using the bindings in scope at each use. Reassigned paths have unknown
+//!   identities at each use rather than retaining their initializers. The save starts the
 //!   comparison only when the file's stamp changed, and Windows can give a file rewritten soon
 //!   after a save the same times and length.
 //!   The rule counts writes, time setters and helper calls in closures the function calls itself
 //!   or passes to `thread::scope`, `spawn`, `for_each`, `try_for_each` or `unwrap_or_else`.
 //!   An immediate or bound async closure call counts when its future is awaited directly or
-//!   passed directly to `block_on`. Changed-lines mode checks every line of the assignment
+//!   passed directly to `block_on`. Synchronous callback runners do not poll async closures.
+//!   Changed-lines mode checks every line of the assignment
 //!   through its terminating `;` and the calls that lead to the rewrite.
 //!   It also checks closure execution sites, including async polling sites and the closures
 //!   around them. It checks every line of the function that rewrites the file.
@@ -7969,8 +7973,9 @@ struct Imports {
 /// (it assigns `held_from_thread` a right-hand side other than the literal `false`), or a function
 /// of the file it calls, that writes, renames, copies or creates a file in a statement of its
 /// own (`std::fs::write(…)`, `let f = File::create(…)`) and sets no file time (`set_modified`,
-/// `set_times`) on that file. A rename's source and destination both count as that file, and so does
-/// the destination a written file is renamed to. The rule compares arguments as [`resolved_path`].
+/// `set_times`) on that file. A rename follows the source file to its destination. A setter on
+/// the old destination does not cover the replacement, including through a handle opened before
+/// the rename. The rule compares arguments as [`resolved_path`].
 /// A time setter whose file the rule cannot name covers every rewrite in its function.
 /// The comparison requires a changed stamp. On Windows a file rewritten shortly after it was
 /// saved can keep the same times and length, which prevents the comparison from starting.
@@ -7983,19 +7988,19 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
     // The source with comments blanked and literals kept, to compare the paths that calls name.
     let text = std::str::from_utf8(file.src).map_or_else(|_| m.clone(), |src| mask_parts(src, true, false));
-    let fns: Vec<(&[u8], usize, usize)> = words(m, b"fn", 0, m.len())
+    let fns: Vec<(&[u8], usize, usize, usize)> = words(m, b"fn", 0, m.len())
         .into_iter()
         .filter(|&at| in_regions(&file.regions, at))
-        .filter_map(|at| item_at(m, at).filter(|&(_, is_macro, ..)| !is_macro).map(|(name, _, open, close)| (name, open, close)))
+        .filter_map(|at| item_at(m, at).filter(|&(_, is_macro, ..)| !is_macro).map(|(name, _, open, close)| (name, open, close, at)))
         .collect();
     let mut gates: Vec<BTreeSet<usize>> = fns
         .iter()
-        .map(|&(_, open, close)| compare_thread_claims(m, open, close).flat_map(|(at, end)| file.lines.of(at)..=file.lines.of(end)).collect())
+        .map(|&(_, open, close, _)| compare_thread_claims(m, open, close).flat_map(|(at, end)| file.lines.of(at)..=file.lines.of(end)).collect())
         .collect();
     let mut pending: BTreeSet<usize> = (0..fns.len()).filter(|&i| !gates[i].is_empty()).collect();
     let mut calls = vec![None; fns.len()];
     while let Some(i) = pending.pop_first() {
-        let (_, open, close) = fns[i];
+        let (_, open, close, _) = fns[i];
         let called = calls[i].get_or_insert_with(|| {
             // A call from a callback runs when the code under test calls the callback. A call from a
             // closure the function runs also counts the places that run the closure.
@@ -8023,25 +8028,18 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
         }
     }
     let mut rewrites = BTreeMap::<usize, BTreeSet<usize>>::new();
-    for ((_, open, close), gates) in fns.into_iter().zip(gates) {
+    for ((_, open, close, signature), gates) in fns.into_iter().zip(gates) {
         if gates.is_empty() {
             continue;
         }
         let setters = time_setters(m, &text, open, close);
-        if setters.contains(&None) {
+        if setters.iter().any(|s| s.path.is_none()) {
             continue;
         }
         let found = file_rewrites(m, &text, open, close);
-        let body = file.lines.of(open)..=file.lines.of(close);
+        let body = file.lines.of(signature)..=file.lines.of(close);
         for rewrite in &found {
-            let mut files = rewrite.paths.clone();
-            if !rewrite.rename {
-                // A written file renamed over another one: a time set on the destination covers it.
-                let destinations: Vec<String> =
-                    found.iter().filter(|r| r.rename && r.paths.len() == 2 && files.contains(&r.paths[0])).map(|r| r.paths[1].clone()).collect();
-                files.extend(destinations);
-            }
-            let timed = if files.is_empty() { !setters.is_empty() } else { setters.iter().flatten().any(|s| files.contains(s)) };
+            let timed = rewrite_is_timed(rewrite, &found, &setters);
             if !timed {
                 rewrites.entry(rewrite.at).or_default().extend(gates.iter().copied().chain(body.clone()));
             }
@@ -8056,6 +8054,60 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
             hit
         })
         .collect()
+}
+
+/// Match the replacement file through ordered renames. A handle keeps naming the file it
+/// opened, even after a rename replaces that path with a different file.
+fn rewrite_is_timed(rewrite: &Rewrite, found: &[Rewrite], setters: &[TimeSetter]) -> bool {
+    let Some(first) = rewrite.paths.first() else { return !setters.is_empty() };
+    let (mut path, mut after) = (first.as_str(), rewrite.order.clone());
+    if rewrite.rename {
+        // Walk replacement destinations backward to find the write that created this file.
+        // This also preserves a source setter through a chain of renames.
+        loop {
+            let previous = found
+                .iter()
+                .filter(|r| {
+                    r.order < after
+                        && if r.rename { r.paths.get(1).map(String::as_str) == Some(path) } else { r.paths.first().map(String::as_str) == Some(path) }
+                })
+                .max_by(|a, b| a.order.cmp(&b.order));
+            match previous {
+                Some(r) if r.rename => {
+                    path = &r.paths[0];
+                    after = r.order.clone();
+                }
+                Some(r) => {
+                    after = r.order.clone();
+                    break;
+                }
+                None => {
+                    after = vec![0];
+                    break;
+                }
+            }
+        }
+    }
+    let mut since = vec![0];
+    let mut renames: Vec<_> = found.iter().filter(|r| r.rename && r.paths.len() == 2 && r.order > after).collect();
+    renames.sort_by(|a, b| a.order.cmp(&b.order));
+    for rename in renames {
+        if rename.paths[0] == path {
+            if setters.iter().any(|s| s.path.as_deref() == Some(path) && s.order > after && s.opened_order >= since && s.opened_order < rename.order)
+            {
+                return true;
+            }
+            path = &rename.paths[1];
+            since = rename.order.clone();
+        } else if rename.paths[1] == path {
+            // Another file replaced this one. Only a handle opened before that replacement
+            // can still set the original file's time.
+            return setters
+                .iter()
+                .any(|s| s.path.as_deref() == Some(path) && s.order > after && s.opened_order >= since && s.opened_order < rename.order);
+        }
+    }
+    setters.iter().any(|s| s.path.as_deref() == Some(path) && s.order > after && s.opened_order >= since)
 }
 
 /// The inclusive spans of assignments to `held_from_thread` whose right-hand side is not exactly `false`.
@@ -8092,6 +8144,7 @@ fn local_fn_calls<'a>(m: &'a [u8], name: &[u8], open: usize, close: usize) -> im
 /// of a rename. `paths` is empty when the call's arguments cannot be read.
 struct Rewrite {
     at: usize,
+    order: Vec<usize>,
     rename: bool,
     paths: Vec<String>,
 }
@@ -8102,7 +8155,7 @@ struct Rewrite {
 /// ([`closure_bodies`]); in a closure the function runs, a call at the start of the closure's body
 /// counts. [`call_paths`] resolves the paths from `text`, which keeps literals.
 fn file_rewrites(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<Rewrite> {
-    let closures = closure_bodies(m, open, close);
+    let closures = reachable_closures(m, open, close, true);
     let calls: [(&[u8], &str); 4] = [(b"write", "fs::"), (b"rename", "fs::"), (b"copy", "fs::"), (b"create", "File::")];
     calls
         .into_iter()
@@ -8122,14 +8175,14 @@ fn file_rewrites(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<Rewrit
             let lead = lead.strip_prefix("std::").unwrap_or(lead);
             lead == path || (path == "File::" && lead == "fs::File::")
         })
-        .map(|(at, word, _)| {
+        .flat_map(|(at, word, _)| {
             let args = call_paths(m, text, open, at + word.len());
-            let paths = match word {
+            let paths: Vec<String> = match word {
                 b"copy" => args.into_iter().skip(1).take(1).collect(),
                 b"rename" => args.into_iter().take(2).collect(),
                 _ => args.into_iter().take(1).collect(),
             };
-            Rewrite { at, rename: word == b"rename", paths }
+            operation_orders(&closures, at).into_iter().map(move |order| Rewrite { at, order, rename: word == b"rename", paths: paths.clone() })
         })
         .collect()
 }
@@ -8151,15 +8204,25 @@ fn call_paths(m: &[u8], text: &[u8], open: usize, end: usize) -> Vec<String> {
 }
 
 /// The [`path_text`] of an argument after following plain local `let` bindings in scope.
-/// Each initializer resolves names at its own binding.
+/// Each initializer resolves names at its own binding. A reassigned binding gets an opaque
+/// identity for this use, so its stale initializer cannot establish timestamp coverage.
 fn resolved_path(m: &[u8], text: &[u8], open: usize, from: usize, to: usize) -> String {
+    let (path, unchanged) = resolved_path_state(m, text, open, from, to);
+    if unchanged { path } else { format!("@{from}") }
+}
+
+/// Resolve the initializer and whether assignments before the use may have replaced its value.
+fn resolved_path_state(m: &[u8], text: &[u8], open: usize, from: usize, to: usize) -> (String, bool) {
     let body = &m[open..];
     let mut at = from - open;
     let mut path = path_text(&text[from..to]);
+    let mut unchanged = true;
     while !path.is_empty() && path.bytes().all(is_ident) {
         let Some(binding) = shadow_binding(body, &path, at).filter(|&b| body[b..].starts_with(b"let")) else { break };
         let name = skip_ws(body, binding + 3);
-        let eq = skip_ws(body, name + path.len());
+        let name = if body[name..].starts_with(b"mut ") { skip_ws(body, name + 3) } else { name };
+        let end = statement_end(body, name);
+        let Some(eq) = (name + path.len()..end).find(|&i| is_assignment(body, i)) else { break };
         if body.get(name..name + path.len()) != Some(path.as_bytes()) || !is_assignment(body, eq) {
             break;
         }
@@ -8167,27 +8230,23 @@ fn resolved_path(m: &[u8], text: &[u8], open: usize, from: usize, to: usize) -> 
         if end >= at {
             break;
         }
+        unchanged &= !words(body, path.as_bytes(), end + 1, at).into_iter().any(|write| {
+            is_assignment(body, skip_ws(body, write + path.len()))
+                && !matches!(norm_words(&body[statement_start(body, 0, write)..write]).as_str(), "let" | "let mut")
+                && !body[..write].trim_ascii_end().ends_with(b".")
+                && !body[..write].trim_ascii_end().ends_with(b"::")
+                && shadow_binding(body, &path, write) == Some(binding)
+        });
         path = path_text(&text[open + eq + 1..open + end]);
         at = binding;
     }
-    path
+    (path, unchanged)
 }
 
 /// The text of a path argument without leading `&`, whitespace outside string literals, or
 /// trailing calls to `as_path`, `as_ref`, `to_path_buf`, `clone` or `to_owned`.
 fn path_text(arg: &[u8]) -> String {
-    let mut out = Vec::with_capacity(arg.len());
-    let (mut quoted, mut escaped) = (false, false);
-    for &c in arg {
-        if quoted || !c.is_ascii_whitespace() {
-            out.push(c);
-        }
-        if c == b'"' && !escaped {
-            quoted = !quoted;
-        }
-        escaped = quoted && !escaped && c == b'\\';
-    }
-    let text = String::from_utf8_lossy(&out);
+    let text = norm_outside_literals(arg);
     let mut path = text.trim_start_matches('&');
     let conversions = [".as_path()", ".as_ref()", ".to_path_buf()", ".clone()", ".to_owned()"];
     while let Some(base) = conversions.into_iter().find_map(|suffix| path.strip_suffix(suffix)) {
@@ -8219,11 +8278,40 @@ fn run_sites(closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)],
     Some(sites.into_iter().collect())
 }
 
+/// Instantiate an operation at every reachable invocation chain, from the outermost call.
+/// Each nested call keeps its position within its caller, regardless of declaration order.
+fn operation_orders(closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)], at: usize) -> Vec<Vec<usize>> {
+    fn visit(closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)], at: usize, active: &mut Vec<usize>) -> Vec<Vec<usize>> {
+        let enclosing =
+            closures.iter().enumerate().filter(|(_, (body, _))| body.contains(&at)).min_by_key(|(_, (body, _))| body.end() - body.start());
+        let Some((index, (_, Some(sites)))) = enclosing else { return vec![vec![at]] };
+        // Recursive closure calls have no finite invocation chain.
+        if active.contains(&index) {
+            return vec![vec![at]];
+        }
+        active.push(index);
+        let mut orders: Vec<_> = sites.iter().flat_map(|&site| visit(closures, site, active)).collect();
+        active.pop();
+        for order in &mut orders {
+            order.push(at);
+        }
+        orders.sort();
+        orders.dedup();
+        orders
+    }
+    visit(closures, at, &mut Vec::new())
+}
+
 /// The bodies of the closures in `m[open..close]`, each with its reachable execution sites from
 /// [`runs_closure`]. The function repeatedly removes sites inside closures with no remaining
 /// execution sites. A closure with no remaining sites has `None`.
 fn closure_bodies(m: &[u8], open: usize, close: usize) -> Vec<(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)> {
-    let mut closures = written_closures(m, open, close);
+    reachable_closures(m, open, close, false)
+}
+
+/// Execution ordering uses one offset per invocation; change gates retain every call and poll marker.
+fn reachable_closures(m: &[u8], open: usize, close: usize, execution: bool) -> Vec<(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)> {
+    let mut closures = written_closures(m, open, close, execution);
     loop {
         let next: Vec<_> = closures
             .iter()
@@ -8242,7 +8330,7 @@ fn closure_bodies(m: &[u8], open: usize, close: usize) -> Vec<(std::ops::RangeIn
 }
 
 /// The bodies of written closures and the candidate execution sites from [`runs_closure`].
-fn written_closures(m: &[u8], open: usize, close: usize) -> Vec<(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)> {
+fn written_closures(m: &[u8], open: usize, close: usize, execution: bool) -> Vec<(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)> {
     (open..close)
         .filter(|&pipe| m[pipe] == b'|')
         .filter_map(|pipe| {
@@ -8258,7 +8346,7 @@ fn written_closures(m: &[u8], open: usize, close: usize) -> Vec<(std::ops::Range
             let params = closure_params_end(m, pipe, close)?;
             let body = closure_body_start(m, params, close);
             let end = if m.get(body) == Some(&b'{') { matching(m, body)? } else { closure_body_end(m, pipe, close)? };
-            Some((body..=end, runs_closure(m, open, close, open + head.len(), end, asynchronous)))
+            Some((body..=end, runs_closure(m, open, close, open + head.len(), end, asynchronous, execution)))
         })
         .collect()
 }
@@ -8267,7 +8355,7 @@ fn written_closures(m: &[u8], open: usize, close: usize) -> Vec<(std::ops::Range
 /// parameters, without `move` or `async`) ends at `head_end` and whose body ends at `end`: the
 /// immediate call, the callee in [`RUNS_CLOSURE`] it is passed to or the calls of the `let`
 /// binding that names it. Async calls also include the direct polling site.
-fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize, asynchronous: bool) -> Option<Vec<usize>> {
+fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize, asynchronous: bool, execution: bool) -> Option<Vec<usize>> {
     let head = m[open..head_end].trim_ascii_end();
     if head.ends_with(b"(") {
         let paren = open + head.len() - 1;
@@ -8279,12 +8367,12 @@ fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize
             let group_end = matching(m, paren).filter(|&c| c == skip_ws(m, end + 1))?;
             let call = skip_ws(m, group_end + 1);
             if m.get(call) != Some(&b'(') {
-                return None;
+                return runs_closure(m, open, close, paren, group_end, asynchronous, execution);
             }
             let call_end = matching(m, call)? + 1;
-            return closure_invocation_sites(m, open, call, paren, call_end, asynchronous);
+            return closure_invocation_sites(m, open, call, paren, call_end, asynchronous, execution);
         }
-        return RUNS_CLOSURE.contains(&callee).then(|| vec![open + before.len() - callee_len]);
+        return (!asynchronous && RUNS_CLOSURE.contains(&callee)).then(|| vec![open + before.len() - callee_len]);
     }
     if head.ends_with(b"=") && is_assignment(m, open + head.len() - 1) {
         let at = open + head.len() - 1;
@@ -8302,8 +8390,12 @@ fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize
             .iter()
             .copied()
             .filter_map(|at| {
-                let (start, _, end) = callback_call(m, at, name)?;
-                closure_invocation_sites(m, bound, at, start, end, asynchronous)
+                let (start, paren, end) = callback_call(m, at, name)?;
+                let mut sites = closure_invocation_sites(m, bound, at, start, end, asynchronous, execution)?;
+                if !execution {
+                    sites.push(paren);
+                }
+                Some(sites)
             })
             .flatten()
             .collect();
@@ -8313,7 +8405,7 @@ fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize
             let before = m[..paren].trim_ascii_end();
             let callee_len = before.iter().rev().take_while(|&&c| is_ident(c)).count();
             let alone = matching(m, paren) == Some(skip_ws(m, at + name.len()));
-            (alone && RUNS_CLOSURE.contains(&&before[before.len() - callee_len..])).then_some(before.len() - callee_len)
+            (!asynchronous && alone && RUNS_CLOSURE.contains(&&before[before.len() - callee_len..])).then_some(before.len() - callee_len)
         }));
         return (!calls.is_empty()).then_some(calls);
     }
@@ -8322,20 +8414,33 @@ fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize
 
 /// The call site and, for an async call, its direct polling site. An unpolled async call has no
 /// execution sites.
-fn closure_invocation_sites(m: &[u8], from: usize, at: usize, start: usize, end: usize, asynchronous: bool) -> Option<Vec<usize>> {
+fn closure_invocation_sites(m: &[u8], from: usize, at: usize, start: usize, end: usize, asynchronous: bool, execution: bool) -> Option<Vec<usize>> {
     if asynchronous {
         let poll = polled_expression(m, from, start, end).first()?.at;
-        Some(vec![at, poll])
+        Some(if execution { vec![poll] } else { vec![at, poll] })
     } else {
         Some(vec![at])
     }
 }
 
-/// The files reached by `set_modified` and `set_times` calls in `m[open..close]` that can run.
-/// [`resolved_path`] uses the receiver's opening call or the first argument of a bare setter.
-/// `None` represents a setter whose file the rule cannot name. The scan skips `FileTimes` builders.
-fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<Option<String>> {
-    let closures = closure_bodies(m, open, close);
+/// A setter and the opening site of its handle, or the setter site for a path call.
+struct TimeSetter {
+    path: Option<String>,
+    order: Vec<usize>,
+    opened_order: Vec<usize>,
+}
+
+/// The member of a FileTimes expression, including grouped and absolute builder receivers.
+fn file_times_member(value: &str) -> Option<&str> {
+    let value = ungroup(value).trim_start_matches('(');
+    let value = value.strip_prefix("::").unwrap_or(value);
+    ["FileTimes::", "fs::FileTimes::", "std::fs::FileTimes::"].into_iter().find_map(|prefix| value.strip_prefix(prefix))
+}
+
+/// File setters that can run, excluding FileTimes builders and provably empty arguments.
+/// An unknown file path retains the function-wide fallback.
+fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<TimeSetter> {
+    let closures = reachable_closures(m, open, close, true);
     [b"set_modified".as_slice(), b"set_times".as_slice()]
         .into_iter()
         .flat_map(|w| words(m, w, open, close).into_iter().map(move |at| (at, w.len())))
@@ -8343,31 +8448,49 @@ fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<Option<
         .filter_map(|(at, len)| {
             let start = statement_start(m, open, at);
             let lead = norm(&m[start..at]).replace('?', "");
-            let Some(receiver_end) = lead.len().checked_sub(1).filter(|&dot| lead.as_bytes()[dot] == b'.') else {
-                // A bare call names its file first; a path call (`filetime::set_file_times`) is unknown.
-                return Some(if lead.ends_with("::") { None } else { call_paths(m, text, open, at + len).into_iter().next() });
-            };
-            let receiver = &lead[receiver_start(lead.as_bytes(), receiver_end)..receiver_end];
-            if receiver.contains("FileTimes") {
+            let args = call_paths(m, text, open, at + len);
+            let method = lead.ends_with('.');
+            let prefix = lead.rsplit('=').next().unwrap_or(&lead);
+            let qualified = matches!(prefix, "fs::" | "std::fs::" | "::std::fs::");
+            // Only an unchanged empty initializer proves that no timestamps are applied.
+            if len == "set_times".len()
+                && args.get(usize::from(!method)).is_some_and(|arg| file_times_member(arg) == Some("new()"))
+                && matching(m, skip_ws(m, at + len))
+                    .and_then(|close| split_args(m, skip_ws(m, at + len) + 1, close).get(usize::from(!method)).copied())
+                    .is_some_and(|(from, to)| resolved_path_state(m, text, open, from, to).1)
+            {
                 return None;
             }
-            // The receiver ends at the `.` before the setter.
+            let Some(receiver_end) = lead.len().checked_sub(1).filter(|&dot| lead.as_bytes()[dot] == b'.') else {
+                let path = if qualified || !lead.ends_with("::") { args.into_iter().next() } else { None };
+                return Some((path, at, at));
+            };
+            let receiver = &lead[receiver_start(lead.as_bytes(), receiver_end)..receiver_end];
             let dot = m[..at].trim_ascii_end().len() - 1;
+            let receiver_from = dot.saturating_sub(m[..dot].iter().rev().take_while(|&&c| is_ident(c) || c.is_ascii_whitespace()).count());
+            // Reassignment changes path identity, but not the receiver's FileTimes type.
+            let resolved = resolved_path_state(m, text, open, receiver_from, dot).0;
+            if [receiver, resolved.as_str()].into_iter().any(|value| file_times_member(value).is_some()) {
+                return None;
+            }
             if let Some(path) = opened_path(m, text, open, start, dot) {
-                return Some(Some(path));
+                return Some((Some(path), at, at));
             }
             if receiver.is_empty() || !receiver.bytes().all(is_ident) {
-                return Some(None);
+                return Some((None, at, at));
             }
-            // `let f = File::options().write(true).open(&p)?;` … `f.set_modified(t)?`
-            // The binding in scope at the setter: one whose block has ended no longer names the file.
-            let bound = words(m, receiver.as_bytes(), open, start).into_iter().rev().find(|&b| {
-                let binding = norm_words(&m[statement_start(m, open, b)..b]);
-                matches!(binding.as_str(), "let" | "let mut")
-                    && matches!(m.get(skip_ws(m, b + receiver.len())), Some(b'=' | b':'))
-                    && block_close(m, b) > at
-            });
-            Some(bound.and_then(|b| opened_path(m, text, open, b, statement_end(m, b))))
+            let bound = shadow_binding(&m[open..], receiver, at - open).map(|b| b + open);
+            let (path, opened_at) = bound.map_or((None, at), |b| (opened_path(m, text, open, b, statement_end(m, b)), b));
+            Some((path, at, opened_at))
+        })
+        .flat_map(|(path, at, opened_at)| {
+            let openings = operation_orders(&closures, opened_at);
+            operation_orders(&closures, at).into_iter().filter_map(move |order| {
+                // A captured handle belongs to the latest opening of this binding before
+                // this invocation, including when the enclosing closure runs repeatedly.
+                let opened_order = openings.iter().filter(|opening| **opening <= order).max()?.clone();
+                Some(TimeSetter { path: path.clone(), order, opened_order })
+            })
         })
         .collect()
 }
@@ -18653,6 +18776,306 @@ mod tests {
     /// The save tests' `put_back` before it set a time, and a test that waits for the comparison
     /// thread its rewrite should start.
     const PUT_BACK_UNSET: &str = "fn put_back(path: &str, bytes: &[u8]) {\n    let next = format!(\"{path}.sync\");\n    std::fs::write(&next, bytes).unwrap();\n    std::fs::rename(&next, path).unwrap();\n}\n#[test]\nfn t() {\n    put_back(\"a\", b\"x\");\n    app.saves.held_from_thread = on_thread;\n    assert!(save(&mut app));\n}\n";
+
+    fn stamp_review(body: &str) -> Vec<(usize, &'static str)> {
+        only("stamp-race", &format!("#[test]\nfn t() {{\n{body}\napp.saves.held_from_thread = true;\nassert!(save(&mut app));\n}}\n"))
+    }
+
+    #[test]
+    fn stamp_race_review_signature_gate() {
+        let source = PUT_BACK_UNSET.replace("fn put_back(path: &str, bytes: &[u8]) {", "fn put_back(\npath: &str,\nbytes: &[u8],\n) {");
+        let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &source, &ctx()).into_iter().filter(|h| h.rule == Rule::StampRace).collect();
+        assert_eq!(hits.len(), 2);
+        for hit in hits {
+            assert!(touches(&hit, Some(&[2].into_iter().collect())));
+            assert!(!touches(&hit, Some(&[10].into_iter().collect())));
+        }
+    }
+
+    #[test]
+    fn stamp_race_review_rename_order() {
+        let write = "fs::write(next, b).unwrap();";
+        let rename = "fs::rename(next, dest).unwrap();";
+        let setter = "File::options().write(true).open(dest).unwrap().set_modified(later).unwrap();";
+        assert_eq!(stamp_review(&format!("{write}\n{setter}\n{rename}")), [(3, "stamp-race"), (5, "stamp-race")]);
+        assert_eq!(stamp_review(&format!("{write}\n{rename}\n{setter}")), []);
+        assert_eq!(stamp_review(&format!("{write}\n{}\n{rename}", setter.replace("open(dest)", "open(next)"))), []);
+        let stale = format!("{write}\nlet f = File::options().write(true).open(dest).unwrap();\n{rename}\nf.set_modified(later).unwrap();");
+        assert_eq!(stamp_review(&stale), [(3, "stamp-race"), (5, "stamp-race")]);
+        assert_eq!(stamp_review(&stale.replace("open(dest)", "open(next)")), []);
+        let called_setter = format!("let stamp = || {{ {setter} }};\n{write}\n{rename}\nstamp();");
+        assert_eq!(stamp_review(&called_setter), [], "the setter runs after the rename despite being declared first");
+        let together = format!("let put = || {{ {write} {} {rename} }};\nput();", setter.replace("open(dest)", "open(next)"));
+        assert_eq!(stamp_review(&together), [], "operations in one invocation retain their order");
+        let called_write = format!("let put = || {{ {write} }};\n{}\nput();\n{rename}", setter.replace("open(dest)", "open(next)"));
+        assert_eq!(
+            stamp_review(&called_write),
+            [(3, "stamp-race"), (6, "stamp-race")],
+            "the setter runs before the write despite being declared later"
+        );
+
+        assert_eq!(stamp_review(&format!("{setter}\n{write}\n{rename}")), [(4, "stamp-race"), (5, "stamp-race")]);
+        let chain =
+            "fs::write(next, b).unwrap();\nset_modified(next, later);\nfs::rename(next, middle).unwrap();\nfs::rename(middle, dest).unwrap();";
+        assert_eq!(stamp_review(chain), []);
+        assert_eq!(stamp_review(&chain.replace("set_modified(next", "set_modified(dest")), [(3, "stamp-race"), (5, "stamp-race"), (6, "stamp-race")]);
+    }
+
+    #[test]
+    fn stamp_race_review_nested_invocation_order() {
+        for setter in ["set_modified(p, later);", "File::options().write(true).open(p).unwrap().set_modified(later).unwrap();"] {
+            let write = "fs::write(p, b).unwrap();";
+            let nested = format!("let stamp = || {{ {setter} }};\nlet put = || {{ {write} stamp(); }};\nput();");
+            assert_eq!(stamp_review(&nested), [], "the nested setter follows the write");
+            assert_eq!(stamp_review(&nested.replace(&format!("{write} stamp();"), &format!("stamp(); {write}"))), [(4, "stamp-race")]);
+            let reversed = format!("let put = || {{ {write} }};\nlet stamp = || {{ put(); {setter} }};\nstamp();");
+            assert_eq!(stamp_review(&reversed), [], "the nested write precedes the setter");
+            assert_eq!(stamp_review(&reversed.replace(&format!("put(); {setter}"), &format!("{setter} put();"))), [(3, "stamp-race")]);
+            let deeper = nested.replace("put();", "let run = || { put(); };\nrun();");
+            assert_eq!(stamp_review(&deeper), [], "each invocation level retains its sequence");
+            assert_eq!(stamp_review(&nested.replace("stamp();", "")), [(4, "stamp-race")], "an unused setter provides no coverage");
+        }
+        assert_eq!(
+            stamp_review("let put = || { put(); fs::write(p, b).unwrap(); };\nput();"),
+            [(3, "stamp-race")],
+            "a malformed recursive binding terminates without inventing a setter"
+        );
+    }
+
+    #[test]
+    fn stamp_race_review_repeated_invocations() {
+        for setter in [
+            "set_modified(p, later);",
+            "File::options().write(true).open(p).unwrap().set_modified(later).unwrap();",
+            "let f = File::options().write(true).open(p).unwrap(); f.set_modified(later).unwrap();",
+        ] {
+            let body = format!(
+                "let stamp = || {{ {setter} }};\nfs::write(p, b).unwrap();\nstamp();\nfs::rename(p, a).unwrap();\nfs::write(p, b).unwrap();\nstamp();\nfs::rename(p, b).unwrap();"
+            );
+            assert_eq!(stamp_review(&body), [], "both replacements are timestamped: {setter}");
+            assert_eq!(
+                stamp_review(&body.replacen("stamp();", "", 1)),
+                [(4, "stamp-race"), (6, "stamp-race")],
+                "the first replacement needs its own setter"
+            );
+            let nested = format!(
+                "let put = || {{ fs::write(p, b).unwrap(); let stamp = || {{ {setter} }}; stamp(); fs::rename(p, a).unwrap(); }};\nput();\nput();"
+            );
+            assert_eq!(stamp_review(&nested), [], "nested instances retain their invocation context");
+        }
+        let write = "let put = || { fs::write(p, b).unwrap(); };\nput();\nfs::rename(p, a).unwrap();\nput();\nset_modified(p, later);\nfs::rename(p, b).unwrap();";
+        assert_eq!(stamp_review(write), [(3, "stamp-race"), (5, "stamp-race")], "an earlier invocation of a write remains uncovered");
+        assert_eq!(
+            stamp_review(&write.replace("put();\nfs::rename(p, a)", "put();\nset_modified(p, later);\nfs::rename(p, a)")),
+            [],
+            "each write can be covered separately"
+        );
+        let rename = "let replace = || { fs::rename(p, a).unwrap(); };\nfs::write(p, b).unwrap();\nreplace();\nfs::write(p, b).unwrap();\nset_modified(p, later);\nreplace();";
+        assert_eq!(stamp_review(rename), [(3, "stamp-race"), (4, "stamp-race")], "an earlier rename invocation remains uncovered");
+        assert_eq!(
+            stamp_review(&rename.replace("replace();\nfs::write", "replace();\nset_modified(a, later);\nfs::write")),
+            [],
+            "each renamed file can be timestamped"
+        );
+    }
+
+    #[test]
+    fn stamp_race_review_reassigned_paths() {
+        let write = "let mut p = \"a\";\np = \"b\";\nfs::write(p, bytes);\nset_modified(\"a\", later);";
+        assert_eq!(stamp_review(write), [(5, "stamp-race")], "a reassigned path cannot keep its initializer's identity");
+        for change in ["if enabled { p = \"b\"; }", "{ p = \"b\"; }", "p = other;"] {
+            assert_eq!(
+                stamp_review(&write.replace("p = \"b\";", change)),
+                [(5, "stamp-race")],
+                "uncertain assignments invalidate the path: {change}"
+            );
+        }
+        assert_eq!(
+            stamp_review(&write.replace("set_modified(\"a\", later);", "p = \"a\";\nset_modified(p, later);")),
+            [(5, "stamp-race")],
+            "separate uses of a changed binding cannot prove the same file"
+        );
+        let alias = write.replace("fs::write(p,", "let target = p;\nfs::write(target,");
+        assert_eq!(stamp_review(&alias), [(6, "stamp-race")], "an alias cannot recover the stale initializer");
+        let setter = "let mut p = \"a\";\np = \"b\";\nfs::write(\"a\", bytes);\nset_modified(p, later);";
+        assert_eq!(stamp_review(setter), [(5, "stamp-race")], "a reassigned setter target cannot timestamp the old path");
+        assert_eq!(
+            stamp_review(&setter.replace("set_modified(p, later)", "File::options().open(p).unwrap().set_modified(later)")),
+            [(5, "stamp-race")],
+            "handle openings use the same path uncertainty"
+        );
+        assert_eq!(stamp_review(&write.replace("fs::write(p, bytes)", "fs::copy(source, p)")), [(5, "stamp-race")]);
+        let rename = write.replace("fs::write(p, bytes)", "fs::rename(source, p)");
+        assert_eq!(stamp_review(&rename), [(5, "stamp-race")], "rename destinations cannot match stale setters");
+        assert_eq!(stamp_review(&write.replace("p = \"b\";\n", "")), [], "an unchanged mutable binding still resolves");
+        assert_eq!(
+            stamp_review(&write.replace("p = \"b\";", "{ let mut p = \"x\"; p = \"b\"; }")),
+            [],
+            "assignments to shadows leave the outer path intact"
+        );
+        let later = "let mut p = \"a\";\nfs::write(p, bytes);\nset_modified(\"a\", later);\np = \"b\";";
+        assert_eq!(stamp_review(later), [], "assignments after the use leave its identity intact");
+        let captured = "let mut p = \"a\";\nlet target = p;\np = \"b\";\nfs::write(target, bytes);\nset_modified(\"a\", later);";
+        assert_eq!(stamp_review(captured), [], "an earlier alias retains its captured path");
+    }
+
+    #[test]
+    fn stamp_race_review_reassigned_times() {
+        let body = "let mut times = FileTimes::new();\ntimes = times.set_modified(later);\nfs::write(p, b).unwrap();\nFile::options().write(true).open(p).unwrap().set_times(times).unwrap();";
+        assert_eq!(stamp_review(body), [], "a reassigned builder may contain a timestamp");
+        let qualified = body.replace("File::options().write(true).open(p).unwrap().set_times(times)", "fs::set_times(p, times)");
+        assert_eq!(stamp_review(&qualified), [], "qualified setters use their timestamp argument");
+        assert_eq!(
+            stamp_review(&qualified.replace("set_times(p,", "set_times(other,")),
+            [(5, "stamp-race")],
+            "the setter must still name the rewritten file"
+        );
+        assert_eq!(
+            stamp_review(&body.replace("set_times(times)", "set_times(alias)").replace("fs::write", "let alias = times;\nfs::write")),
+            [],
+            "aliases preserve reassignment uncertainty"
+        );
+        assert_eq!(
+            stamp_review(&body.replace("times = times.set_modified(later);", "if changed { times = times.set_modified(later); }")),
+            [],
+            "conditional writes also invalidate the empty initializer"
+        );
+        let empty = body.replace("times = times.set_modified(later);\n", "");
+        assert_eq!(stamp_review(&empty), [(4, "stamp-race")], "an unchanged builder is empty");
+        assert_eq!(
+            stamp_review(&format!("{empty}\ntimes = times.set_modified(later);")),
+            [(4, "stamp-race")],
+            "later assignments do not alter the argument"
+        );
+        let captured_empty = empty.replace("fs::write", "let alias = times;\nfs::write").replace("set_times(times)", "set_times(alias)");
+        assert_eq!(
+            stamp_review(&format!("{captured_empty}\ntimes = times.set_modified(later);")),
+            [(5, "stamp-race")],
+            "later changes leave an earlier alias empty"
+        );
+        let shadow = body.replace("times = times.set_modified(later);", "{ let times = unknown; times = updated; }");
+        assert_eq!(stamp_review(&shadow), [(5, "stamp-race")], "assigning a shadow does not change the outer builder");
+    }
+
+    #[test]
+    fn stamp_race_review_typed_alias() {
+        let body = "let p: &str = \"drawing.vc\";\nlet target: &str = p;\nlet p = \"backup.vc\";\nfs::write(target, b).unwrap();\nset_modified(\"drawing.vc\", later);";
+        assert_eq!(stamp_review(body), []);
+        assert_eq!(stamp_review(&body.replace("set_modified(\"drawing.vc\"", "set_modified(\"backup.vc\"")), [(6, "stamp-race")]);
+        assert_eq!(stamp_review("let target: &str;\nfs::write(target, b).unwrap();\nset_modified(\"drawing.vc\", later);"), [(4, "stamp-race")]);
+    }
+
+    #[test]
+    fn stamp_race_review_raw_path() {
+        let body = r##"fs::write(r#"a" b"#, b).unwrap();
+set_modified(r#"a"b"#, later);"##;
+        assert_eq!(stamp_review(body), [(3, "stamp-race")]);
+        assert_eq!(stamp_review(&body.replace("a\"b", "a\" b")), []);
+    }
+
+    #[test]
+    fn stamp_race_review_grouped_closure() {
+        for init in ["(|| { fs::write(p, b).unwrap(); })", "((|| { fs::write(p, b).unwrap(); }))"] {
+            assert_eq!(stamp_review(&format!("let put = {init};\nput();")), [(3, "stamp-race")]);
+            assert_eq!(stamp_review(&format!("let put = {init};")), []);
+            assert_eq!(stamp_review(&format!("let put = {init};\nlet put = || ();\nput();")), []);
+        }
+    }
+
+    #[test]
+    fn stamp_race_review_async_spawn() {
+        for body in [
+            "thread::scope(|s| { s.spawn(async || { fs::write(p, b).unwrap(); }); });",
+            "let put = async || { fs::write(p, b).unwrap(); };\nthread::scope(|s| { s.spawn(put); });",
+        ] {
+            assert_eq!(stamp_review(body), []);
+            assert_eq!(stamp_review(&body.replace("async ", "")), [(3, "stamp-race")]);
+        }
+        let body = "fs::write(p, b).unwrap();\nthread::scope(|s| { s.spawn(async || { set_modified(p, later); }); });";
+        assert_eq!(stamp_review(body), [(3, "stamp-race")]);
+        assert_eq!(stamp_review(&body.replace("async ", "")), []);
+    }
+
+    #[test]
+    fn stamp_race_review_bound_call_gate() {
+        for call in ["put\n();", "put\n()\n.await;", "block_on(put\n());"] {
+            let asynchronous = if call.contains("await") || call.contains("block_on") { "async " } else { "" };
+            let source = format!(
+                "fn helper() {{\nfs::write(p, b).unwrap();\n}}\n#[test]\nasync fn t() {{\nlet put = {asynchronous}|| helper();\n{call}\napp.saves.held_from_thread = true;\nassert!(save(&mut app));\n}}\n"
+            );
+            let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &source, &ctx()).into_iter().filter(|h| h.rule == Rule::StampRace).collect();
+            assert_eq!(hits.len(), 1);
+            assert!(touches(&hits[0], Some(&[8].into_iter().collect())), "{call}");
+            assert!(!touches(&hits[0], Some(&[4].into_iter().collect())));
+        }
+    }
+
+    #[test]
+    fn stamp_race_review_empty_times() {
+        for times in ["FileTimes::new()", "times"] {
+            let body = format!(
+                "let times = FileTimes::new();\nfs::write(p, b).unwrap();\nFile::options().write(true).open(p).unwrap().set_times({times}).unwrap();"
+            );
+            assert_eq!(stamp_review(&body), [(4, "stamp-race")]);
+            assert_eq!(stamp_review(&body.replace("FileTimes::new()", "FileTimes::new().set_modified(later)")), []);
+        }
+        assert_eq!(stamp_review("fs::write(p, b).unwrap();\nf.set_times(unknown).unwrap();"), []);
+    }
+
+    #[test]
+    fn stamp_race_review_qualified_times() {
+        for name in ["set_times", "fs::set_times", "std::fs::set_times"] {
+            let body = format!("fs::write(\"drawing.vc\", b).unwrap();\n{name}(\"backup.vc\", times).unwrap();");
+            assert_eq!(stamp_review(&body), [(3, "stamp-race")]);
+            assert_eq!(stamp_review(&body.replace("backup.vc", "drawing.vc")), []);
+        }
+        assert_eq!(stamp_review("fs::write(p, b).unwrap();\ncustom::set_times(times).unwrap();"), []);
+    }
+
+    #[test]
+    fn stamp_race_review_grouped_absolute_builders() {
+        for builder in [
+            "(FileTimes::new())",
+            "((fs::FileTimes::new()))",
+            "::std::fs::FileTimes::new()",
+            "((::std::fs::FileTimes::new()))",
+            "(FileTimes::new()).set_accessed(earlier)",
+        ] {
+            let body = format!("fs::write(p, b).unwrap();\nlet _updated = {builder}.set_modified(later);");
+            assert_eq!(stamp_review(&body), [(3, "stamp-race")], "{builder}");
+            let bound = format!("fs::write(p, b).unwrap();\nlet times = {builder};\nlet alias = times;\nlet _updated = alias.set_modified(later);");
+            assert_eq!(stamp_review(&bound), [(3, "stamp-race")], "bound {builder}");
+            let applied =
+                format!("fs::write(p, b).unwrap();\nFile::options().write(true).open(p).unwrap().set_times({builder}.set_modified(later)).unwrap();");
+            assert_eq!(stamp_review(&applied), [], "applied {builder}");
+        }
+        assert_eq!(stamp_review("fs::write(p, b).unwrap();\n(unknown_handle()).set_modified(later).unwrap();"), []);
+    }
+
+    #[test]
+    fn stamp_race_review_grouped_absolute_empty_times() {
+        for builder in ["(FileTimes::new())", "((fs::FileTimes::new()))", "::std::fs::FileTimes::new()", "((::std::fs::FileTimes::new()))"] {
+            for setter in ["f.set_times({times})", "::std::fs::set_times(p, {times})"] {
+                for times in [builder, "times"] {
+                    let call = setter.replace("{times}", times);
+                    let body = format!("let times = {builder};\nfs::write(p, b).unwrap();\n{call}.unwrap();");
+                    assert_eq!(stamp_review(&body), [(4, "stamp-race")], "{body}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_race_review_bound_builder() {
+        let body =
+            "fs::write(p, b).unwrap();\nlet times: FileTimes = FileTimes::new();\nlet alias = times;\nlet _updated = alias.set_modified(later);";
+        assert_eq!(stamp_review(body), [(3, "stamp-race")]);
+        let file = "fs::write(p, b).unwrap();\nlet f = File::options().write(true).open(p).unwrap();\nf.set_modified(later).unwrap();";
+        assert_eq!(stamp_review(file), []);
+        assert_eq!(stamp_review(&file.replace("write(p, b)", "write(\"FileTimes::notes\", b)").replace("open(p)", "open(\"FileTimes::notes\")")), []);
+        assert_eq!(stamp_review(&file.replace("open(p)", "open(other)")), [(3, "stamp-race")]);
+        assert_eq!(stamp_review(&file.replace("let f = File::options().write(true).open(p).unwrap();", "let f = unknown_handle();")), []);
+    }
 
     #[test]
     fn stamp_race_reports_a_rewrite_a_compare_thread_must_see_without_a_time() {
