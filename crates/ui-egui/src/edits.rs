@@ -445,8 +445,10 @@ pub(crate) fn removed_preview_may_commit(app: &VectorcraftApp, id: GestureId) ->
 /// The Gradient ramp then clears its tracking and settles selection if its preview committed.
 /// A preview another edit runs or queues afterward stays open for that edit. An interaction a tool
 /// drag begins or joins stays open for that drag. A joining gesture records nothing.
+/// The Tabs ruler discards its unapplied drag.
 pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
     crate::panels::layers::end_removed_sweep(app, removed);
+    crate::panels::tabs::end_removed_ruler_drag(app, removed);
     for id in removed {
         app.settled_previews.remove(id);
         if let Some(open) = app.edit_scopes.remove(id) {
