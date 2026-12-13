@@ -27,14 +27,18 @@ fn control_bar(app: VectorcraftApp) -> Panel {
 /// Whether `control` shows in the pop-up that a click on `opener` opens.
 fn pop_up_shows(app: VectorcraftApp, opener: &str, control: &str) -> bool {
     let mut bar = control_bar(app);
-    assert!(!bar.shows(control), "{opener} {control}: shows before the pop-up opens");
+    assert!(!shows_option(&bar, control), "{opener} {control}: shows before the pop-up opens");
     if bar.shows_role(opener, Role::LINK) {
         bar.click_role(opener, Role::LINK);
     } else {
         bar.click(opener);
     }
     bar.frame();
-    bar.shows(control)
+    shows_option(&bar, control)
+}
+
+fn shows_option(panel: &Panel, option: &str) -> bool {
+    if option == "Presets:" { panel.count_named(option) > 0 } else { panel.shows(option) }
 }
 
 fn click_popup_menu_item(bar: &mut Panel, name: &str) {
@@ -74,13 +78,13 @@ fn hide_options_of_a_panel_leaves_its_pop_up_whole() {
         (&type_app, "ui.character.show", json!({"option": "options"}), "Character:", "Baseline shift", panels::character::show),
         (&type_app, "ui.paragraph.show", Value::Null, "Paragraph:", "Hyphenate", panels::paragraph::show),
         (&gradient_app, "ui.gradient.toggleOptions", Value::Null, "Fill", "Edit Gradient", panels::gradient::show),
-        (&gradient_app, "ui.gradient.togglePresets", Value::Null, "Fill", "Presets", panels::gradient::show),
+        (&gradient_app, "ui.gradient.togglePresets", Value::Null, "Fill", "Presets:", panels::gradient::show),
     ];
     for (app, hide, params, opener, option, draw) in cases {
-        assert!(Panel::new(app(), draw).shows(option), "{hide}: the panel shows {option} to start with");
+        assert!(shows_option(&Panel::new(app(), draw), option), "{hide}: the panel shows {option} to start with");
         let mut hidden = app();
         hidden.run(hide, params.clone()).unwrap();
-        assert!(!Panel::new(hidden, draw).shows(option), "{hide}: the panel hides {option}");
+        assert!(!shows_option(&Panel::new(hidden, draw), option), "{hide}: the panel hides {option}");
         let mut hidden = app();
         hidden.run(hide, params).unwrap();
         assert!(pop_up_shows(hidden, opener, option), "{hide}: the {opener} pop-up keeps {option}");
