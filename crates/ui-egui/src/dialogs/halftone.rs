@@ -1,15 +1,18 @@
 //! Object → Vector Halftone: the dot shape, the screen frequency and angle, mono (in one colour)
 //! or CMYK screens, Invert, Clip to Art and Keep Original, previewed live on the canvas; OK keeps
-//! the preview as one undo step (`object.vectorHalftone`).
+//! the preview as one undo step (`object.vectorHalftone`). The dialog opens with the values of the
+//! last OK that applied, Keep Original and the values of hidden rows included, until the app
+//! quits; Cancel keeps nothing.
 //!
 //! Fields: `style`, `shape`, `frequency`, `angle`, `mode`, `color`, `invert`, `clip`, `screening`, `minDot`, `keepOriginal` (the
-//! command's parameters). The live effect's dialog shows the same rows but Keep Original
-//! ([`screen_params`]).
+//! command's parameters). The live effect's dialog shows the same rows but Keep Original, and adds
+//! Dot Color from Art ([`screen_params`]).
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::{Label, UnitKind};
+use craft::ui::runtime::memory::{Lifetime, SaveKey};
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Value, json};
 use vectorcraft_effects::addons::halftone::{MIN_DOT_DEFAULT, MIN_DOT_RANGE};
@@ -22,6 +25,9 @@ use crate::VectorcraftApp;
 /// The command Vector Halftone runs, and the key of its dialog.
 pub(crate) const CMD: &str = "object.vectorHalftone";
 
+/// Where the dialog keeps the values its last applied OK confirmed, until the app quits.
+const REMEMBER: SaveKey = SaveKey::new("object.vectorHalftone");
+
 /// The open Object › Vector Halftone dialog and its live preview.
 pub(crate) struct Open {
     /// The dialog's id on the host.
@@ -32,7 +38,19 @@ pub(crate) struct Open {
     pub preview: LivePreview,
 }
 
-/// The dialog's fields as it opens: the command's defaults.
+/// Keeps `fields`, the values a Vector Halftone dialog (`live`: the live effect's) applied, for
+/// its next open under `key` until the app quits. Every row's value is kept, those of rows the
+/// choices hid included (Shape and Angle under a named style, Color under CMYK or Dot Color from
+/// Art), so going back to Custom or Mono shows them again.
+pub(crate) fn remember(ctx: &egui::Context, key: &SaveKey, live: bool, fields: &DialogFields) {
+    // With no stored values every row shows.
+    let every = screen_params(live, &DialogFields::new());
+    let kept = ParamDialog::remembered(&every, fields);
+    craft::ui::runtime::memory::set_run_value::<Option<DialogFields>>(ctx, key, Some(kept));
+}
+
+/// The command's defaults: the dialog's fields the first time it opens. After an OK that applied,
+/// it opens with that OK's values until the app quits.
 pub fn fields() -> Value {
     json!({"style": "custom", "shape": "circle", "frequency": 20, "angle": 45, "mode": "mono", "color": "#000000", "invert": false, "clip": true, "screening": "am", "minDot": MIN_DOT_DEFAULT, "keepOriginal": false})
 }
@@ -126,13 +144,18 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
     let dialog = HostedParamDialog::command(&ctx, CMD, initial, move |fields| {
         let rows = screen_params(false, fields);
-        let dialog = ParamDialog::command(CMD, tl!("Vector Halftone"), rows).previews(true).values(Bind::bound(fields));
+        let dialog = ParamDialog::command(CMD, tl!("Vector Halftone"), rows)
+            .previews(true)
+            .values(Bind::bound(fields))
+            .remember(REMEMBER)
+            .remember_for(Lifetime::Run);
         match canvas {
             Some(canvas) => dialog.canvas(canvas),
             None => dialog,
         }
     });
-    let ok = |app: &mut VectorcraftApp, result: &ParamResult| {
+    let opening = ctx.clone();
+    let ok = move |app: &mut VectorcraftApp, result: &ParamResult| {
         let open = app.effect_dialogs.halftone.as_ref().ok_or("the dialog is closed")?;
         if !open.in_source(app) {
             let why = if open.reverted(app) {
@@ -145,10 +168,17 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         let params = Value::Object(command_params(&result.fields));
         let mut open = app.effect_dialogs.halftone.take().ok_or("the dialog is closed")?;
         let done = std::mem::take(&mut open.preview).commit(app, CMD, params);
-        if done.is_err() {
-            app.effect_dialogs.halftone = Some(open);
+        match done {
+            Ok(_) => {
+                // The next open starts from these values; a failed OK leaves the earlier ones.
+                remember(&opening, &REMEMBER, false, &result.fields);
+                Ok(())
+            }
+            Err(e) => {
+                app.effect_dialogs.halftone = Some(open);
+                Err(e)
+            }
         }
-        done.map(|_| ())
     };
     // A failed preview leaves no previewed command on the interaction, but the interaction is still
     // the dialog's: `LivePreview::cancel` ends it, unless another edit previews in it now.
@@ -502,6 +532,96 @@ mod tests {
         let f = fields_of(&screen_params(true, &DialogFields::new()), &values);
         assert_eq!(f.text("screening"), Some("hybrid"));
         assert!(screen_params(true, &f).iter().any(|p| p.key == "minDot" && p.visible(&f)));
+    }
+
+    /// The open dialog's values.
+    fn shown(panel: &Panel) -> DialogFields {
+        let id = id(panel);
+        panel.app().dialogs().unwrap().with(|h| h.get_by_id::<HostedParamDialog>(id).map(|d| d.fields().clone())).expect("Vector Halftone is open")
+    }
+
+    /// Reopened, the dialog shows the values of its last OK that applied, Keep Original and the
+    /// rows a named style and CMYK hid (Shape, Angle, Color) included (#11930).
+    #[test]
+    fn vector_halftone_opens_with_the_last_applied_values() {
+        let (mut panel, _dir) = open_on_a_saved_drawing("halftone-remember");
+        assert_eq!(shown(&panel).number("frequency"), Some(20.0), "the first dialog opens at the default");
+        for (field, value) in [
+            ("frequency", json!(33)),
+            ("shape", json!("diamond")),
+            ("angle", json!(30)),
+            ("color", json!([1.0, 0.0, 0.0])),
+            ("keepOriginal", json!(true)),
+            ("mode", json!("cmyk")),
+            ("style", json!("gridDots")),
+        ] {
+            set(&mut panel, field, value);
+        }
+        let rows = screen_params(false, &shown(&panel));
+        assert!(!rows.iter().any(|p| ["shape", "angle", "color"].contains(&p.key.as_str())), "the style and CMYK hide the rows");
+        let undo = undo_steps(&panel);
+        panel.click("OK");
+        panel.frame();
+        assert!(panel.app().effect_dialogs.halftone.is_none(), "OK applied");
+        assert_eq!(undo_steps(&panel), undo + 1);
+
+        open_dialog(&mut panel);
+        let f = shown(&panel);
+        assert_eq!(
+            (f.number("frequency"), f.bool("keepOriginal"), f.text("mode"), f.text("style")),
+            (Some(33.0), Some(true), Some("cmyk"), Some("gridDots"))
+        );
+        set(&mut panel, "mode", json!("mono"));
+        set(&mut panel, "style", json!("custom"));
+        let sent = command_params(&shown(&panel));
+        assert_eq!(
+            (sent.get("color"), sent.get("shape"), sent.get("angle").and_then(Value::as_f64)),
+            (Some(&json!("#ff0000")), Some(&json!("diamond")), Some(30.0)),
+            "back in Custom and Mono, the hidden rows show their values: {sent:?}"
+        );
+    }
+
+    /// Cancel, an OK the revert refused and an OK whose command failed keep the values of the last
+    /// OK that applied.
+    #[test]
+    fn vector_halftone_keeps_nothing_from_cancel_or_a_failed_ok() {
+        let (mut panel, _dir) = open_on_a_saved_drawing("halftone-remember-cancel");
+        set(&mut panel, "frequency", json!(40));
+        panel.click("Cancel");
+        panel.frame();
+        open_dialog(&mut panel);
+        assert_eq!(shown(&panel).number("frequency"), Some(20.0), "Cancel keeps nothing");
+
+        set(&mut panel, "frequency", json!(25));
+        panel.click("OK");
+        panel.frame();
+        assert!(panel.app().effect_dialogs.halftone.is_none(), "OK applied");
+        panel.app().run("file.save", json!({})).unwrap();
+
+        open_dialog(&mut panel);
+        set(&mut panel, "frequency", json!(50));
+        revert_and_reselect(&mut panel);
+        panel.frame();
+        panel.click("OK");
+        panel.frame();
+        assert_refused_for_the_revert(&panel);
+        panel.click("Cancel");
+        panel.frame();
+        open_dialog(&mut panel);
+        assert_eq!(shown(&panel).number("frequency"), Some(25.0), "a refused OK keeps the last applied values");
+
+        // With Preview off and nothing selected, the command itself fails at OK.
+        set(&mut panel, "preview", json!(false));
+        set(&mut panel, "frequency", json!(60));
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.click("OK");
+        panel.frame();
+        assert!(panel.app().effect_dialogs.halftone.is_some(), "the failed OK leaves the dialog open");
+        panel.click("Cancel");
+        panel.frame();
+        panel.app().run("select.all", json!({})).unwrap();
+        open_dialog(&mut panel);
+        assert_eq!(shown(&panel).number("frequency"), Some(25.0), "a failed OK keeps the last applied values");
     }
 
     /// With Preview off, OK after File > Revert is refused and leaves the restored drawing as it is.

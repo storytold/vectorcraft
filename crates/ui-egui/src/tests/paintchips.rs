@@ -231,6 +231,68 @@ fn the_color_mixer_keeps_its_width_when_its_options_hide() {
     assert!((panel.rect("Panel menu").min - menu.min).length() < 0.5, "the menu button did not move");
 }
 
+/// Hide Options changed while the Swatches view is open leaves the popover's edges alone; the Color Mixer takes the
+/// new height when it is shown next.
+#[test]
+fn mixer_options_do_not_resize_the_open_swatches_view() {
+    let mut panel = mixer_beside_the_color_panel();
+    {
+        let mut app = panel.app();
+        app.ui.swatches_panel.show_find = true;
+        app.ui.swatches_panel.state.browser.filter = "No matching swatch".into();
+    }
+    panel.click("Swatches");
+    panel.frame();
+    assert_eq!(options_and_recents(&panel).0, 1, "only the docked Color panel shows its options");
+    let before = panel.rect_role("Fill", Role::DIALOG);
+
+    panel.app().ui.color_popup.hide_options = true;
+    for _ in 0..2 {
+        panel.frame();
+        let after = panel.rect_role("Fill", Role::DIALOG);
+        assert!(
+            (before.min - after.min).length() < 0.5 && (before.max - after.max).length() < 0.5,
+            "hiding mixer options moves the Swatches popover's edges: {before:?} -> {after:?}"
+        );
+    }
+
+    panel.click("Color Mixer (Shift-click the chip)");
+    panel.frame();
+    assert!(panel.rect_role("Fill", Role::DIALOG).height() < before.height(), "the mixer applies the pending height change");
+}
+
+/// A Fill chip popover keeps its size when it changes between Swatches, Color Mixer and Gradient, and when a search
+/// narrows the swatches, so its edges do not move under the pointer.
+#[test]
+fn the_chip_popover_keeps_its_size_across_views_and_searches() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+    app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+    let mut panel = Panel::new(app, panels::properties::show);
+    panel.click("Fill");
+    assert!(panel.shows(RED), "the Swatches view is open");
+    let frame = |panel: &Panel| panel.rect_role("Fill", Role::DIALOG);
+    let views = ["Color Mixer (Shift-click the chip)", "Gradient", "Swatches"];
+    for view in views {
+        panel.click(view);
+    }
+    let first = frame(&panel);
+    let same = |a: egui::Rect, b: egui::Rect| (a.min - b.min).length() < 0.5 && (a.max - b.max).length() < 0.5;
+    for view in views {
+        panel.click(view);
+        panel.frame();
+        assert!(same(first, frame(&panel)), "{view} moves the popover's edges: {first:?} -> {:?}", frame(&panel));
+    }
+    panel.app().ui.swatches_panel.show_find = true;
+    panel.frame();
+    panel.frame();
+    let found = frame(&panel);
+    panel.app().ui.swatches_panel.state.browser.filter = "No matching swatch".into();
+    panel.frame();
+    panel.frame();
+    assert!(same(found, frame(&panel)), "a search moves the popover's edges: {found:?} -> {:?}", frame(&panel));
+}
+
 #[test]
 fn the_transform_link_opens_the_transform_panel() {
     let mut app = app();
