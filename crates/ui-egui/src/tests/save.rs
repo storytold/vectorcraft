@@ -595,11 +595,18 @@ fn acknowledging_import_loss_does_not_overwrite_the_source_with_another_drawing(
 }
 
 /// Puts `bytes` at `path` as a new file, as a cloud-sync folder puts a file back after uploading
-/// it: the file gets a new inode and new change and modification times.
+/// it: the file gets a new inode and new change and modification times. Windows stamps files from a
+/// clock that steps about every 15.6 ms by default, so a file created and written within one step
+/// of the save that wrote the file it replaces gets the same creation and last-write times. The new
+/// file is given a modification time one second after the old one's, so its stamp always differs.
 fn put_back(path: &str, bytes: &[u8]) {
+    let before = craft::platform::watch::FileStamp::at(std::path::Path::new(path));
+    let later = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
     let next = format!("{path}.sync");
     std::fs::write(&next, bytes).unwrap();
+    std::fs::File::options().write(true).open(&next).unwrap().set_modified(later).unwrap();
     std::fs::rename(&next, path).unwrap();
+    assert_ne!(craft::platform::watch::FileStamp::at(std::path::Path::new(path)), before, "the file put back has another stamp");
 }
 
 /// Once its baseline digest is recorded, Save writes without asking while the file holds the
