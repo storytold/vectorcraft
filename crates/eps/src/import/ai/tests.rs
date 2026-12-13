@@ -1420,6 +1420,7 @@ fn recovered_pattern_review_keeps_style_only_ink_definitions() {
         assert_eq!(swatch.paint, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
         assert!(matches!(style.appearance.stroke_paint(), Paint::Solid { swatch: Some(name), tint, .. } if name == ink && tint < 1.0));
     }
+    assert_eq!(result.swatches.len(), 2, "the two styles contribute exactly one spot ink each");
     assert!(result.swatches.iter().all(|s| s.name == "Only Stroke" || s.name == "Only Simple"));
 }
 
