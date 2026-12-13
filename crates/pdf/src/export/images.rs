@@ -214,8 +214,9 @@ impl Exporter<'_> {
     /// written in its own ([`crate::images::Recoded::unconverted`]). An image of more pixels than
     /// are written ([`crate::images::MAX_EMBED_PIXELS`]) is written scaled down, with
     /// [`scaled_down`] among the warnings, and is `None`, with [`too_large`], when it can't be. An
-    /// image the memory budget refuses is `None`, with [`over_budget`]; neither is written as it
-    /// is instead ([`embed`]).
+    /// image the memory budget refuses is `None`, with [`over_budget`], whether it was being
+    /// recoded or decoded to be written as it is ([`embed_or_refusal`]); neither a too large nor a
+    /// refused image is written as it is instead.
     fn load_image(&mut self, im: &vectorcraft_doc::ImageObject, size: (f64, f64), interpolate: bool) -> Option<Image> {
         let key = im.key.as_str();
         let c = self.compression;
@@ -259,16 +260,26 @@ impl Exporter<'_> {
             budget_refused = r.budget_refused;
             oversize = r.oversize;
             let keep_original = budget_refused.is_none() && oversize.is_none();
-            if r.unconverted && budget_refused.is_none() {
+            let left_unconverted = r.unconverted && budget_refused.is_none();
+            // The image as it is, when the budget allows the decoding that takes; a refusal is
+            // reported as one, like the recoder's.
+            let mut original = || match embed_or_refusal(blob, interpolate, self.sixteen_bit, profiles) {
+                Ok(img) => Some(img),
+                Err(refused) => {
+                    budget_refused = refused;
+                    None
+                }
+            };
+            if left_unconverted {
                 // The source image would be written in its own colors: it is left out, with a
                 // warning that names the conversion when it could have been written.
-                unconverted = keep_original && embed(blob, interpolate, self.sixteen_bit, profiles).is_some();
+                unconverted = keep_original && original().is_some();
                 return None;
             }
             // An RGB image of a CMYK document is counted once it is written: converted when the
             // recoded image goes to CMYK, kept when it is written in RGB, as it is or recoded.
             let converted = to_cmyk && r.image.is_some();
-            let img = r.image.or_else(|| keep_original.then(|| embed(blob, interpolate, self.sixteen_bit, profiles)).flatten());
+            let img = r.image.or_else(|| keep_original.then(original).flatten());
             if rgb_in_cmyk && img.is_some() {
                 let set = if converted { &mut self.rgb_in_cmyk.converted } else { &mut self.rgb_in_cmyk.kept };
                 set.insert(key.to_string());
@@ -472,42 +483,52 @@ fn placed_size(im: &vectorcraft_doc::ImageObject) -> (f64, f64) {
 
 /// Does PNG `bytes` have 16 bits a sample: the bit depth of its IHDR chunk, which follows the
 /// signature?
+#[cfg(test)]
 pub(super) fn png_16_bit(bytes: &[u8]) -> bool {
     bytes.get(12..16) == Some(b"IHDR".as_slice()) && bytes.get(24) == Some(&16)
 }
 
-/// Image `blob` as it is: PNG, JPEG, GIF and WebP through the PDF writer (JPEG data unchanged),
-/// other formats (a TIFF) decoded with their 16-bit samples and, when `profiles` keeps it (not in
-/// PDF/X-1a), the ICC profile they carry ([`crate::images::decoded_image`]). When `profiles`
-/// doesn't keep it, an image that carries a gray or RGB profile is written without it, and so is
-/// one whose gray or RGB profile is malformed ([`crate::images::valid_icc`]): a JPEG with its data
-/// unchanged, an image of another format decoded. With [`SourceProfiles::Remove`], an image that
+/// [`embed_or_refusal`] without the reason it gives no image.
+pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixteen_bit: bool, profiles: SourceProfiles) -> Option<Image> {
+    embed_or_refusal(blob, interpolate, sixteen_bit, profiles).ok()
+}
+
+/// Image `blob` as it is: a JPEG through the PDF writer with its data unchanged; PNG, GIF, WebP and
+/// other formats (a TIFF) decoded and packed within the shared image budget, with their 16-bit
+/// samples when `sixteen_bit` allows them (PDF 1.5 and later, else at 8 bits) and, when `profiles`
+/// keeps it (not in PDF/X-1a), the ICC profile they carry
+/// ([`crate::images::decoded_image_or_refusal`]). When `profiles` doesn't keep it, an image that
+/// carries a gray or RGB profile is written without it, and so is one whose gray or RGB profile is
+/// malformed ([`crate::images::valid_icc`]). With [`SourceProfiles::Remove`], an image that
 /// carries any profile is written without it, a JPEG without its `ICC_PROFILE` segments (decoded
-/// when those can't be taken out). Without `sixteen_bit` (a file before PDF 1.5), a PNG or another
-/// image of 16 bits a sample is written at 8 bits through the budgeted decoder.
+/// when those can't be taken out). `Err` with the size its header declares when the budget refuses
+/// the decoding, and `Err` with `None` when the image can't be written.
 /// Retained DeviceGray and DeviceRGB JPEGs use this profile policy with or without an opacity mask;
 /// import preserves their embedded profiles so export can honor Keep, Remove, and Untag alike.
-pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixteen_bit: bool, profiles: SourceProfiles) -> Option<Image> {
+pub(super) fn embed_or_refusal(
+    blob: &vectorcraft_doc::ImageBlob,
+    interpolate: bool,
+    sixteen_bit: bool,
+    profiles: SourceProfiles,
+) -> Result<Image, Option<(u32, u32)>> {
     // The header's size first: the writer's decoders allocate what it declares, and the encoded
     // bytes of an image that is far larger than any the app reads may be a few kilobytes.
-    let size = image::ImageReader::new(std::io::Cursor::new(blob.bytes.as_slice())).with_guessed_format().ok()?.into_dimensions();
+    let size = image::ImageReader::new(std::io::Cursor::new(blob.bytes.as_slice())).with_guessed_format().map_err(|_| None)?.into_dimensions();
     if size.is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > crate::images::max_embed_pixels()) {
-        return None;
+        return Err(None);
     }
-    // Routes that must decode use the shared budget before probing or copying a profile.
-    if !matches!(blob.mime.as_str(), "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp")
-        || (blob.mime == "image/png" && !sixteen_bit && png_16_bit(&blob.bytes))
-    {
-        return crate::images::decoded_image(&blob.bytes, interpolate, sixteen_bit, profiles);
+    // Only a JPEG's data is written without decoding it. The PDF writer decodes the pixels of the
+    // other formats, so they are decoded within the budget instead, before a profile is read.
+    if !matches!(blob.mime.as_str(), "image/jpeg" | "image/jpg") {
+        return crate::images::decoded_image_or_refusal(&blob.bytes, interpolate, sixteen_bit, profiles);
     }
     let bytes = blob.bytes.as_ref().clone();
     // The PDF writer keeps a gray or RGB image's ICC profile: unless `profiles` keeps it, or when
-    // the profile is malformed, such a JPEG is written without its profile, and an image of another
-    // format is decoded and written without it. The color space is read from the header's bytes
-    // 16..20 even in a profile cut short, as the PDF writer reads it. With `Remove`, a JPEG's
-    // `ICC_PROFILE` segments are taken out also when they don't make up a profile the decoder reads.
+    // the profile is malformed, such a JPEG is written without its profile. The color space is read
+    // from the header's bytes 16..20 even in a profile cut short, as the PDF writer reads it. With
+    // `Remove`, a JPEG's `ICC_PROFILE` segments are taken out also when they don't make up a
+    // profile the decoder reads.
     let remove = profiles == SourceProfiles::Remove;
-    let jpeg = matches!(blob.mime.as_str(), "image/jpeg" | "image/jpg");
     let unkept = crate::images::source_icc(&bytes).is_some_and(|icc| match icc.get(16..20) {
         _ if remove => true,
         Some(space @ (b"GRAY" | b"RGB ")) => {
@@ -515,19 +536,12 @@ pub(super) fn embed(blob: &vectorcraft_doc::ImageBlob, interpolate: bool, sixtee
         }
         _ => false,
     });
-    let strip = (remove && jpeg) || unkept;
-    let direct = match blob.mime.as_str() {
-        "image/jpeg" | "image/jpg" if strip => {
-            crate::images::jpeg_data(&bytes, remove).and_then(|data| Image::from_jpeg_with_icc(data.into(), None, interpolate).ok())
-        }
-        _ if strip => None,
-        "image/png" => Image::from_png(bytes.clone().into(), interpolate).ok(),
-        "image/jpeg" | "image/jpg" => Image::from_jpeg(bytes.clone().into(), interpolate).ok(),
-        "image/gif" => Image::from_gif(bytes.clone().into(), interpolate).ok(),
-        "image/webp" => Image::from_webp(bytes.clone().into(), interpolate).ok(),
-        _ => None,
+    let direct = if remove || unkept {
+        crate::images::jpeg_data(&bytes, remove).and_then(|data| Image::from_jpeg_with_icc(data.into(), None, interpolate).ok())
+    } else {
+        Image::from_jpeg(bytes.clone().into(), interpolate).ok()
     };
-    direct.or_else(|| crate::images::decoded_image(&bytes, interpolate, sixteen_bit, profiles))
+    direct.map_or_else(|| crate::images::decoded_image_or_refusal(&bytes, interpolate, sixteen_bit, profiles), Ok)
 }
 
 #[cfg(test)]

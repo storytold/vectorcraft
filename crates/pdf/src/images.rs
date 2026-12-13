@@ -176,16 +176,29 @@ pub(crate) fn from_decoded(img: DynamicImage, icc: Option<Vec<u8>>, interpolate:
     Image::from_custom(raw, interpolate).ok()
 }
 
-/// Image `bytes` decoded and packed within the shared image budget, with its ICC profile when
-/// `profiles` keeps it ([`SourceProfiles::Keep`]), as [`from_decoded`] writes it. `None` when it
-/// can't be decoded.
+/// [`decoded_image_or_refusal`] without the reason it gives no image.
+#[cfg(test)]
 pub(crate) fn decoded_image(bytes: &[u8], interpolate: bool, sixteen_bit: bool, profiles: SourceProfiles) -> Option<Image> {
-    let header = recode_header(bytes)?;
+    decoded_image_or_refusal(bytes, interpolate, sixteen_bit, profiles).ok()
+}
+
+/// Image `bytes` decoded and packed within the shared image budget, with its ICC profile when
+/// `profiles` keeps it ([`SourceProfiles::Keep`]), as [`from_decoded`] writes it. `Err` with the
+/// size its header declares when the budget refuses it ([`Recoded::budget_refused`]), and `Err`
+/// with `None` when it can't be decoded.
+pub(crate) fn decoded_image_or_refusal(
+    bytes: &[u8],
+    interpolate: bool,
+    sixteen_bit: bool,
+    profiles: SourceProfiles,
+) -> Result<Image, Option<(u32, u32)>> {
+    let header = recode_header(bytes).ok_or(None)?;
+    let refused = Some(header.dims);
     let budget = ImageBudget::new();
-    let decoded_bytes = raster_bytes(header.dims, u64::from(header.color.bytes_per_pixel()))?;
-    let codec_bytes = header.codec_bytes(bytes)?;
-    let _raster = budget.reserve(decoded_bytes)?;
-    let _codec = budget.reserve(codec_bytes)?;
+    let decoded_bytes = raster_bytes(header.dims, u64::from(header.color.bytes_per_pixel())).ok_or(refused)?;
+    let codec_bytes = header.codec_bytes(bytes).ok_or(refused)?;
+    let _raster = budget.reserve(decoded_bytes).ok_or(refused)?;
+    let _codec = budget.reserve(codec_bytes).ok_or(refused)?;
     let input = Raster {
         dims: header.dims,
         bpp: u64::from(header.color.bytes_per_pixel()),
@@ -195,11 +208,22 @@ pub(crate) fn decoded_image(bytes: &[u8], interpolate: bool, sixteen_bit: bool, 
     };
     let deep = sixteen_bit && header.color.bits_per_pixel() > 8 * u16::from(header.color.channel_count());
     // The profile is read before the pixels are packed, so the two scratch peaks never coexist.
-    let icc = if profiles == SourceProfiles::Keep && header.profile { recode_icc(bytes, codec_bytes, &budget).ok()? } else { None };
-    let _profile = budget.reserve(icc.as_ref().map_or(0, |p| p.capacity() as u64 + p.len() as u64 * 2))?;
-    let _output = budget.reserve(native_peak(input, deep)?.saturating_sub(decoded_bytes + codec_bytes))?;
+    let icc = if profiles == SourceProfiles::Keep && header.profile {
+        match recode_icc(bytes, codec_bytes, &budget) {
+            Ok(icc) => icc,
+            Err(image::ImageError::Limits(_)) => return Err(refused),
+            Err(_) => return Err(None),
+        }
+    } else {
+        None
+    };
+    let _profile = budget.reserve(icc.as_ref().map_or(0, |p| p.capacity() as u64 + p.len() as u64 * 2)).ok_or(refused)?;
+    let output = native_peak(input, deep).ok_or(refused)?.saturating_sub(decoded_bytes + codec_bytes);
+    let _output = budget.reserve(output).ok_or(refused)?;
     let codec_alloc = budget.remaining.get() + _output.bytes + _codec.bytes;
-    from_decoded(reread_recode(bytes, decoded_bytes, codec_bytes, codec_alloc).ok()?, icc, interpolate, sixteen_bit)
+    let img = reread_recode(bytes, decoded_bytes, codec_bytes, codec_alloc)
+        .map_err(|e| matches!(e, image::ImageError::Limits(_)).then_some(header.dims))?;
+    from_decoded(img, icc, interpolate, sixteen_bit).ok_or(None)
 }
 
 /// Are all of the RGBA pixels `rgba` grey?
@@ -847,14 +871,18 @@ fn fit_peak(input: Raster, dims: (u32, u32), gray: bool) -> Option<(u64, Raster)
 }
 
 /// The peak while `input` is converted from its ICC profile, and the converted sample layout.
-/// `deep` keeps more than 8 bits a sample. Only originally monochrome levels (`mono`) need a
-/// second classification copy to decide whether the converted levels are gray.
+/// `deep` keeps more than 8 bits a sample. [`into_srgb`] converts gray-alpha and RGBA pixels of
+/// the output's depth in their own buffer; other layouts are copied into a new one first. Only
+/// originally monochrome levels (`mono`) need a second classification copy to decide whether the
+/// converted levels are gray.
 fn profile_peak(input: Raster, mono: bool, deep: bool) -> Option<(u64, Raster)> {
     let channels = if input.gray { 2 } else { 4 };
-    let output = Raster { bpp: input.bpp.max(channels * if deep { 2 } else { 1 }), alpha: true, ..input };
+    let packed = channels * if deep { 2 } else { 1 };
+    let output = Raster { bpp: input.bpp.max(packed), alpha: true, ..input };
     let samples = output.bytes()?;
     let floats = (ICC_RUN * 6 * size_of::<f32>()) as u64;
-    let converting = input.bytes()?.checked_add(samples)?.checked_add(floats)?;
+    let copied = if input.alpha && input.bpp == packed { 0 } else { input.bytes()? };
+    let converting = copied.checked_add(samples)?.checked_add(floats)?;
     let classified = samples.checked_add(if mono { raster_bytes(input.dims, 2)? } else { 0 })?;
     Some((converting.max(classified), output))
 }
@@ -1001,16 +1029,21 @@ fn is_gif(bytes: &[u8]) -> bool {
 /// The longest application extension named `name` before the first image of GIF `bytes`, counted
 /// in data bytes plus one for each block's length. The decoder drops the previous vector before each replacement.
 fn gif_extension_bytes(bytes: &[u8], name: &[u8]) -> u64 {
+    gif_extension_sizes(bytes, name).0
+}
+
+/// [`gif_extension_bytes`] and the data bytes alone of that extension.
+fn gif_extension_sizes(bytes: &[u8], name: &[u8]) -> (u64, u64) {
     let palette = match bytes.get(10) {
         Some(flags) if flags & 0x80 != 0 => 3 << ((flags & 7) + 1),
         _ => 0,
     };
     let mut rest = bytes.get(13 + palette..).unwrap_or_default();
-    let mut longest = 0;
+    let mut longest = (0, 0);
     while let [0x21, label, blocks @ ..] = rest {
         rest = blocks;
         let mut named = None;
-        let mut total = 0;
+        let (mut total, mut data_bytes) = (0, 0);
         while let Some((&len, data)) = rest.split_first() {
             let Some((block, after)) = data.split_at_checked(usize::from(len)) else { return longest };
             rest = after;
@@ -1019,7 +1052,10 @@ fn gif_extension_bytes(bytes: &[u8], name: &[u8]) -> u64 {
                 None => named = Some(*label == 0xff && block == name),
                 Some(true) => {
                     total += u64::from(len) + 1;
-                    longest = longest.max(total);
+                    data_bytes += u64::from(len);
+                    if total > longest.0 {
+                        longest = (total, data_bytes);
+                    }
                 }
                 Some(false) => {}
             }
@@ -1111,7 +1147,9 @@ fn recode_icc(bytes: &[u8], codec_bytes: u64, budget: &ImageBudget) -> image::Im
 
 /// The most bytes [`source_icc`] holds while it reads the profile of image `bytes`, from the length
 /// the file declares. What a JPEG or GIF decoder itself holds is counted by
-/// [`RecodeHeader::codec_bytes`] instead. `None` without a profile that lies within the file.
+/// [`RecodeHeader::codec_bytes`] instead. `None` without a profile that lies within the file, and
+/// for a WebP or GIF profile longer than [`MAX_ICC`], which [`valid_icc`] refuses (a TIFF's is
+/// at most [`MAX_ICC`] bytes, and a JPEG's segments can't hold more).
 fn profile_extraction_bytes(bytes: &[u8]) -> Option<u64> {
     match image::guess_format(bytes).ok()? {
         // The assembled profile starts at 1000 bytes and doubles, with the old allocation live.
@@ -1120,13 +1158,16 @@ fn profile_extraction_bytes(bytes: &[u8]) -> Option<u64> {
             (len > 0).then(|| (len * 3).max(1000))
         }
         // The tag's value buffer and its copy.
-        ImageFormat::Tiff => vectorcraft_doc::cmyk::tiff_icc_profile_len(bytes).filter(|&len| len <= bytes.len() as u64)?.checked_mul(2),
+        ImageFormat::Tiff => vectorcraft_doc::cmyk::tiff_icc_profile_stored_len(bytes)?.checked_mul(2),
         ImageFormat::WebP => {
             let (_, len, data) = webp_chunks(bytes).find(|(kind, ..)| *kind == b"ICCP")?;
-            (data.len() as u64 == len).then_some(len)
+            (data.len() as u64 == len && len <= MAX_ICC as u64).then_some(len)
         }
         // The copy of the profile the decoder holds.
-        ImageFormat::Gif => Some(gif_extension_bytes(bytes, GIF_ICC)).filter(|&len| len > 0),
+        ImageFormat::Gif => {
+            let (held, profile) = gif_extension_sizes(bytes, GIF_ICC);
+            (held > 0 && profile <= MAX_ICC as u64).then_some(held)
+        }
         _ => None,
     }
 }
@@ -1218,7 +1259,8 @@ pub(crate) fn recode(
     let convert = convert.filter(|_| !grey);
     let color_rule = rule(c, if grey { Kind::Gray } else { Kind::Color });
     let mono_rule = grey.then(|| rule(c, Kind::Mono));
-    // True pass-through needs neither a decoder nor a raster reservation.
+    // An image kept as it is needs neither a decoder nor a raster reservation here: the exporter
+    // writes a JPEG's data unchanged and decodes the other formats within their own budget.
     if !compatibility
         && !oversize
         && convert.is_none()
@@ -2078,6 +2120,64 @@ mod tests {
         assert_eq!(profile_extraction_bytes(&tagged), Some(5));
         tagged.truncate(tagged.len() - 3);
         assert_eq!(profile_extraction_bytes(&tagged), None);
+        // A profile longer than any that can be written is not read, and nothing is reserved for it.
+        let longest = vec![7; MAX_ICC];
+        assert_eq!(profile_extraction_bytes(&webp(&[(b"VP8X", &[0; 10]), (b"ICCP", &longest)])), Some(MAX_ICC as u64));
+        let longer = vec![7; MAX_ICC + 1];
+        assert_eq!(profile_extraction_bytes(&webp(&[(b"VP8X", &[0; 10]), (b"ICCP", &longer)])), None);
+    }
+
+    #[test]
+    fn gif_profiles_longer_than_can_be_written_are_not_read() {
+        // An 8 × 8 GIF without a palette, then an ICC application extension of `blocks` of `len` bytes.
+        let gif = |len: u8, blocks: usize| {
+            let mut out = b"GIF89a\x08\0\x08\0\0\0\0".to_vec();
+            out.extend([0x21, 0xff, 11]);
+            out.extend_from_slice(GIF_ICC);
+            for _ in 0..blocks {
+                out.push(len);
+                out.extend(std::iter::repeat_n(7, usize::from(len)));
+            }
+            out.push(0);
+            out
+        };
+        assert_eq!(profile_extraction_bytes(&gif(200, 2)), Some(402));
+        assert_eq!(gif_extension_sizes(&gif(200, 2), GIF_ICC), (402, 400));
+        // One-byte blocks count twice the profile's length, and the profile itself is what is limited.
+        let short_blocks = MAX_ICC / 2 + 1;
+        assert_eq!(profile_extraction_bytes(&gif(1, short_blocks)), Some(2 * short_blocks as u64));
+        let over = MAX_ICC / 255 + 1;
+        assert!(over * 255 > MAX_ICC);
+        assert_eq!(profile_extraction_bytes(&gif(255, over)), None);
+        assert_eq!(profile_extraction_bytes(&gif(255, over - 1)), Some(256 * (over as u64 - 1)));
+    }
+
+    #[test]
+    fn profile_conversion_copies_only_pixels_whose_layout_changes() {
+        let floats = (ICC_RUN * 6 * size_of::<f32>()) as u64;
+        let raster = |bpp: u64, alpha: bool, gray: bool| Raster { dims: (1000, 100), bpp, alpha, gray, opaque: !alpha };
+        // RGBA and gray-alpha pixels at the output's depth are converted in their own buffer.
+        for (input, deep) in
+            [(raster(8, true, false), true), (raster(4, true, false), false), (raster(4, true, true), true), (raster(2, true, true), false)]
+        {
+            let (peak, output) = profile_peak(input, false, deep).unwrap();
+            assert_eq!((peak, output.bpp), (input.bytes().unwrap() + floats, input.bpp));
+        }
+        // Pixels without alpha, and deeper ones, are copied into the converted layout first.
+        for (input, deep, bpp) in [
+            (raster(6, false, false), true, 8),
+            (raster(3, false, false), false, 4),
+            (raster(1, false, true), false, 2),
+            (raster(16, true, false), true, 16),
+        ] {
+            let (peak, output) = profile_peak(input, false, deep).unwrap();
+            assert_eq!(output.bpp, bpp);
+            assert_eq!(peak, input.bytes().unwrap() + output.bytes().unwrap() + floats);
+        }
+        // Monochrome levels still keep a classification copy beside the converted pixels.
+        let input = raster(2, true, true);
+        assert!(raster_bytes(input.dims, 2).unwrap() > floats);
+        assert_eq!(profile_peak(input, true, false).unwrap().0, input.bytes().unwrap() + raster_bytes(input.dims, 2).unwrap());
     }
 
     #[test]

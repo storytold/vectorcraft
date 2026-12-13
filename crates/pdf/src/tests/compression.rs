@@ -473,9 +473,20 @@ fn a_fitted_image_survives_a_profile_transform_failure() {
 fn oversize_png_and_jpeg_are_fitted_and_images_at_the_limit_are_kept() {
     for (format, mime, filter) in [(ImageFormat::Png, "image/png", "FlateDecode"), (ImageFormat::Jpeg, "image/jpeg", "DCTDecode")] {
         let d = image_doc(rgb_image(12, format), mime, (12, 12));
+        // A JPEG at the limit is written with its data unchanged, without a decoder or a budget.
+        // The writer decodes a PNG's pixels, so a PNG kept as it is is decoded within the budget.
         let at_limit = export_with_image_limits(&d, json!({}), 144, 1);
-        assert_eq!(image_sizes(&at_limit.bytes), [(12, 12)], "{mime}");
-        assert!(at_limit.warnings.is_empty(), "{mime}: {:?}", at_limit.warnings);
+        if format == ImageFormat::Png {
+            assert!(image_sizes(&at_limit.bytes).is_empty(), "{mime}");
+            assert!(has_budget_warning(&at_limit, "12 × 12"), "{mime}: {:?}", at_limit.warnings);
+            assert!(at_limit.warnings.iter().all(|w| !w.contains("couldn't be decoded")), "{mime}: {:?}", at_limit.warnings);
+            let at_limit = export_with_image_limits(&d, json!({}), 144, 1 << 20);
+            assert_eq!(image_sizes(&at_limit.bytes), [(12, 12)], "{mime}");
+            assert!(at_limit.warnings.is_empty(), "{mime}: {:?}", at_limit.warnings);
+        } else {
+            assert_eq!(image_sizes(&at_limit.bytes), [(12, 12)], "{mime}");
+            assert!(at_limit.warnings.is_empty(), "{mime}: {:?}", at_limit.warnings);
+        }
 
         let fitted = export_with_image_limits(&d, json!({}), 64, 1 << 20);
         assert_eq!(image_sizes(&fitted.bytes), [(8, 8)], "{mime}");
@@ -487,6 +498,24 @@ fn oversize_png_and_jpeg_are_fitted_and_images_at_the_limit_are_kept() {
             fitted.warnings
         );
     }
+}
+
+#[test]
+fn a_sixteen_bit_png_kept_as_it_is_is_decoded_within_the_budget() {
+    let pixels = image::ImageBuffer::from_fn(8, 8, |x, y| image::Rgba([x as u16 * 8000, y as u16 * 8000, 30_000, if x == 0 { 0 } else { 65_535 }]));
+    let d = image_doc(encoded(DynamicImage::ImageRgba16(pixels), ImageFormat::Png), "image/png", (8, 8));
+    let settings = json!({"compatibility": "1.7"});
+    // The decoded raster alone is 512 bytes, so this budget refuses it before the writer decodes it.
+    let refused = export_with_image_limits(&d, settings.clone(), 1 << 20, 256);
+    assert!(image_sizes(&refused.bytes).is_empty());
+    assert!(has_budget_warning(&refused, "8 × 8"), "{:?}", refused.warnings);
+    assert!(refused.warnings.iter().all(|w| !w.contains("couldn't be decoded")), "{:?}", refused.warnings);
+    let written = export_with_image_limits(&d, settings, 1 << 20, 1 << 20);
+    // The color samples and their soft mask.
+    assert_eq!(image_sizes(&written.bytes), [(8, 8), (8, 8)], "{:?}", written.warnings);
+    assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+    let spaces = image_spaces(&written.bytes);
+    assert!(spaces.iter().any(|s| s.bits == 16 && s.smask), "{spaces:?}");
 }
 
 #[test]
@@ -565,7 +594,11 @@ fn compatibility_decodes_share_the_budget_and_keep_depth_and_alpha() {
         let spaces = image_spaces(&written.bytes);
         assert!(spaces.len() == 1 && spaces[0].bits == bits && spaces[0].smask && spaces[0].icc.is_none(), "{spaces:?}");
         assert!(written.warnings.is_empty(), "{:?}", written.warnings);
+        // Kept as it is at 16 bits, the PNG is still decoded for the writer within the budget.
         let retained = export_with_image_limits(&d, json!({"compatibility": "1.5"}), 512 * 512, 1);
+        assert!(has_budget_warning(&retained, "512 × 512"), "{:?}", retained.warnings);
+        assert!(image_sizes(&retained.bytes).is_empty());
+        let retained = export_with_image_limits(&d, json!({"compatibility": "1.5"}), 512 * 512, 6 << 20);
         let spaces = image_spaces(&retained.bytes);
         assert!(spaces.len() == 1 && spaces[0].bits == 16 && spaces[0].smask, "{spaces:?}");
         let mut cut = png;
@@ -636,6 +669,26 @@ fn tiff_jpeg_strip_storage_shares_the_budget_while_fitting() {
     let raster = 256 * 256 * 3;
     assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&bytes), Some((raster, jpeg.len() as u64)));
     assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&rgb_image(256, ImageFormat::Tiff)), Some((0, 0)));
+    // A progressive strip, and one whose first scan carries fewer components than its frame, also
+    // hold two bytes a coefficient for each of the three components of the whole strip.
+    let segment = |marker: u8| {
+        let mut at = 2;
+        while jpeg[at + 1] != marker {
+            at += 2 + usize::from(u16::from_be_bytes([jpeg[at + 2], jpeg[at + 3]]));
+        }
+        at
+    };
+    let coefficients = 256 * 256 * 2 * 3;
+    let mut progressive = jpeg.clone();
+    progressive[segment(0xc0) + 1] = 0xc2;
+    let chunks = vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&rgb_tiff_strip(Some(7), &progressive));
+    assert_eq!(chunks, Some((raster + coefficients, jpeg.len() as u64)));
+    let mut separate = jpeg.clone();
+    let scan = segment(0xda);
+    assert_eq!(separate[scan + 4], 3);
+    separate[scan + 4] = 1;
+    let chunks = vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&rgb_tiff_strip(Some(7), &separate));
+    assert_eq!(chunks, Some((raster + coefficients, jpeg.len() as u64)));
     let d = image_doc(bytes.clone(), "image/tiff", (256, 256));
     // image 0.25.10 reserves a private raster before giving tiff 0.11.3 the intermediate limit.
     // The plain TIFF needs two rasters and its fitted output; JPEG adds decoded and compressed chunks.
@@ -693,16 +746,18 @@ fn gray_pass_through_applies_the_destination_policy_before_probing_profiles() {
     let bytes = tagged(&pixels, &gray_profile(&[0x01CD]), ImageFormat::Png);
     let d = image_doc(bytes, "image/png", (64, 64));
     let settings = json!({"output": {"conversion": "preserveNumbers", "destination": WIDE_GAMUT_RGB}});
+    // Kept as it is, the PNG is decoded once, for the writer, within a budget that holds its
+    // decoder's inflate scratch; the profile is read from its chunk without a decoder.
     let before = crate::images::TEST_RECODE_CONSTRUCTS.get();
-    let written = export_with_image_limits(&d, settings.clone(), 4096, 100_000);
+    let written = export_with_image_limits(&d, settings.clone(), 4096, 1 << 20);
     assert_eq!(image_sizes(&written.bytes), [(64, 64), (64, 64)]);
     assert!(written.warnings.is_empty(), "{:?}", written.warnings);
-    assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before);
+    assert_eq!(crate::images::TEST_RECODE_CONSTRUCTS.get(), before + 1);
     let spaces = image_spaces(&written.bytes);
     assert!(spaces.iter().any(|s| s.bits == 16 && s.smask && s.icc.is_some()), "{spaces:?}");
     let mut cmyk = settings.clone();
     cmyk["output"]["destination"] = json!(GENERIC_CMYK);
-    let written = export_with_image_limits(&d, cmyk, 4096, 100_000);
+    let written = export_with_image_limits(&d, cmyk, 4096, 1 << 20);
     assert_eq!(image_sizes(&written.bytes), [(64, 64), (64, 64)]);
     assert!(written.warnings.is_empty(), "{:?}", written.warnings);
     for change in ["conversion", "compression", "compatibility"] {
