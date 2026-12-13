@@ -1096,14 +1096,20 @@ fn discarded_profiles_are_not_extracted_unless_conversion_needs_them() {
             assert!(image_spaces(&report.bytes)[0].icc.is_none());
         }
         let fits = export_with_image_limits(&d, settings, 64, 16 << 20);
-        assert_eq!(image_sizes(&fits.bytes), [(8, 8)]);
+        if converts {
+            assert!(image_sizes(&fits.bytes).is_empty());
+            assert!(fits.warnings.iter().any(|w| w.contains("missing from the picture")));
+            assert!(!has_budget_warning(&fits, "16 × 16"));
+        } else {
+            assert_eq!(image_sizes(&fits.bytes), [(8, 8)], "{:?}", fits.warnings);
+        }
     }
 }
 
 #[test]
 fn destination_conversion_does_not_reserve_native_packing() {
     let pixels = DynamicImage::ImageRgb16(image::ImageBuffer::from_pixel(512, 512, image::Rgb([16000, 32000, 50000])));
-    let d = image_doc(tagged(&pixels, &icc_profile(b"GRAY", 600), ImageFormat::Png), "image/png", (512, 512));
+    let d = image_doc(encoded(pixels, ImageFormat::Png), "image/png", (512, 512));
     let settings = |conversion: bool| json!({"compatibility": "1.7", "output": {"profiles": "none", "conversion": if conversion { "destination" } else { "none" }, "destination": vectorcraft_color::cms::WIDE_GAMUT_RGB}, "compression": {"color": {"compression": "zip", "downsample": "none"}}});
     let converted = export_with_image_limits(&d, settings(true), 512 * 512, 3_000_000);
     assert_eq!(image_sizes(&converted.bytes), [(512, 512)], "{:?}", converted.warnings);
@@ -1538,12 +1544,13 @@ fn a_fitted_unreadable_profile_does_not_claim_to_be_retained() {
     for profiles in ["none", "all"] {
         let settings = json!({"output": {"conversion": "destination", "destination": vectorcraft_color::cms::SRGB, "profiles": profiles}});
         let written = export_with_image_limits(&d, settings, 16, 1 << 20);
-        assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
-        assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
-        assert!(written.warnings.iter().all(|w| !w.contains("keeps it")));
         if profiles == "none" {
-            let spaces = image_spaces(&written.bytes);
-            assert!(spaces.len() == 1 && spaces[0].icc.is_none(), "{spaces:?}");
+            assert!(image_sizes(&written.bytes).is_empty());
+            assert!(written.warnings.iter().any(|w| w.contains("missing from the picture")));
+        } else {
+            assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
+            assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+            assert!(written.warnings.iter().all(|w| !w.contains("keeps it")));
         }
     }
     // Profile storage shares the allowance, rather than imposing a fixed metadata cap.
@@ -1560,7 +1567,13 @@ fn a_fitted_unreadable_profile_does_not_claim_to_be_retained() {
         let packed_profile = export_with_image_limits(&d, settings.clone(), 16, 7 << 19);
         assert!(has_budget_warning(&packed_profile, "8 × 8"));
         assert_eq!(crate::images::TEST_RECODE_DECODES.get(), decodes);
-        let written = export_with_image_limits(&d, settings.clone(), 16, 8 << 20);
+        let omitted = export_with_image_limits(&d, settings.clone(), 16, 8 << 20);
+        assert!(image_sizes(&omitted.bytes).is_empty());
+        assert!(omitted.warnings.iter().any(|w| w.contains("missing from the picture")));
+        assert!(!has_budget_warning(&omitted, "8 × 8"));
+        let mut allow_fallback = settings.clone();
+        allow_fallback["output"]["profiles"] = json!("all");
+        let written = export_with_image_limits(&d, allow_fallback, 16, 8 << 20);
         assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
         assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
     }
