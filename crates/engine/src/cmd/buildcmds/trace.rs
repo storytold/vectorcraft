@@ -124,7 +124,8 @@ impl TracePresetChanges {
 
 impl Session {
     /// Samples Ignore Color in the source image's pixel space, using the same colors Image Trace
-    /// traces: display sRGB through the chosen CMYK profile for readable CMYK inks, decoded RGB
+    /// traces: display sRGB through the chosen CMYK profile for readable CMYK inks within the
+    /// canvas dimension limit, decoded RGB
     /// otherwise. A trace group samples its source image. Transparent pixels and coordinates that
     /// are not finite have no sample.
     pub fn trace_ignore_sample(&self, id: NodeId, pixel: Point) -> Option<[u8; 3]> {
@@ -141,7 +142,9 @@ impl Session {
         if a == 0 {
             return None;
         }
-        if let Some(inks) = blob.sample_straight_cmyk_object(pixel.x, pixel.y, object, 1) {
+        if cmyk_canvas_size(blob)
+            && let Some(inks) = blob.sample_straight_cmyk_object(pixel.x, pixel.y, object, 1)
+        {
             let source = CmykSource::new(d, node, blob, false);
             return Some(source.sample_shown(inks));
         }
@@ -860,7 +863,8 @@ struct TraceInputs {
 
 /// A CMYK image traced as it shows: its inks through the CMYK profile the canvas draws them
 /// through ([`CmykSource::shown_cms`], [`shown_raster`]), not the RGB its file decodes to without
-/// a profile. The worker converts library colors with the same display table as the pixels.
+/// a profile, within the canvas dimension limit. The worker converts library colors with the
+/// same display table as the pixels.
 #[derive(Clone)]
 struct CmykSource {
     blob: ImageBlob,
@@ -875,6 +879,11 @@ struct CmykSource {
     /// document's CMYK profile, each traced color can keep the image's own closest shown inks
     /// ([`nearest_inks`]).
     keep_inks: bool,
+}
+
+/// The canvas display pixmap stores each dimension in 16 bits (`render::ink::inks_pixmap`).
+fn cmyk_canvas_size(blob: &ImageBlob) -> bool {
+    blob.header_size().is_some_and(|(w, h)| u16::try_from(w).is_ok() && u16::try_from(h).is_ok())
 }
 
 impl CmykSource {
@@ -1366,10 +1375,14 @@ fn trace_with_limits(
         }
         #[cfg(test)]
         CMYK_DECODES.with(|n| n.set(n.get() + 1));
-        let decoded = vectorcraft_doc::cmyk::extra_samples_tiff_inks(&c.blob.bytes)
-            .map_err(|e| EngineError::Other(e.into()))?
-            .map(|(inks, alpha)| (inks, Some(alpha)))
-            .or_else(|| c.blob.cmyk().map(|inks| (inks, None)));
+        let decoded = if cmyk_canvas_size(&c.blob) {
+            vectorcraft_doc::cmyk::extra_samples_tiff_inks(&c.blob.bytes)
+                .map_err(|e| EngineError::Other(e.into()))?
+                .map(|(inks, alpha)| (inks, Some(alpha)))
+                .or_else(|| c.blob.cmyk().map(|inks| (inks, None)))
+        } else {
+            None
+        };
         if let Some((inks, alpha)) = decoded {
             let pixels = u64::from(inks.width) * u64::from(inks.height);
             if pixels > max_source {
@@ -1404,7 +1417,14 @@ fn trace_with_limits(
     };
     let mut warnings = Vec::new();
     if inputs.cmyk.is_some() && shown.is_none() {
-        warnings.push("The CMYK image's inks could not be read; Image Trace used decoded RGB instead, so colors may differ from the canvas.".into());
+        warnings.push(
+            if inputs.cmyk.as_ref().is_some_and(|c| !cmyk_canvas_size(&c.blob)) {
+                "The CMYK image exceeds the canvas profile display dimension limit; Image Trace used decoded RGB to match the canvas."
+            } else {
+                "The CMYK image's inks could not be read; Image Trace used decoded RGB instead, so colors may differ from the canvas."
+            }
+            .into(),
+        );
     }
     let exceeded_ink_cap = shown.as_ref().is_some_and(|(raster, _)| raster.exceeded);
     let (raster, counts, shown) = match shown {
@@ -2696,6 +2716,42 @@ mod cmyk_tests {
         let missing = u32::try_from(bytes.len()).unwrap() + 1024;
         bytes[table + 4..table + 8].copy_from_slice(&missing.to_le_bytes());
         ImageBlob::new("image/tiff", bytes)
+    }
+
+    #[test]
+    fn oversized_cmyk_dimensions_use_canvas_rgb_for_tracing_and_sampling() {
+        for (w, h, profile_shown) in [(u16::MAX as u32, 1, true), (65536, 1, false), (1, 65536, false)] {
+            let mut s = session(true);
+            let inks = Inks::new(w, h, [255, 0, 0, 0].repeat((w * h) as usize)).unwrap();
+            let blob = ImageBlob::cmyk_tiff(&inks).unwrap();
+            let decoded = tr::Raster::decode_to_fit(&blob.bytes).unwrap();
+            let id = place(&mut s, blob, w, h);
+            let prepared = prepare(&s, "imageTrace.make", &json!({"params": {"mode": "color", "palette": "limited", "colors": 2}})).unwrap();
+            assert!(matches!(trace_now(&prepared.inputs, &prepared.trace, &|_, _| false), Err(EngineError::Cancelled)));
+            let traced = trace_now(&prepared.inputs, &prepared.trace, &|_, _| true).unwrap();
+            assert_eq!(traced.display, profile_shown);
+            assert!(!traced.res.paths.is_empty());
+            let sampled = s.trace_ignore_sample(id, Point::new(0.0, 0.0)).unwrap();
+            assert!(traced.res.paths.iter().all(|p| p.color == sampled));
+            if profile_shown {
+                assert_ne!(sampled, decoded.rgba[..3]);
+                assert!(traced.warnings.is_empty());
+            } else {
+                assert_eq!(sampled, decoded.rgba[..3]);
+                assert!(traced.inks.is_empty());
+                assert_eq!(traced.warnings.len(), 1);
+                assert!(traced.warnings[0].contains("dimension limit"));
+                assert!(!traced.warnings[0].contains("could not be read"));
+            }
+        }
+        let mut s = session(true);
+        let blob = ImageBlob::cmyk_tiff(&Inks::new(65536, 1, [255, 0, 0, 0].repeat(65536)).unwrap()).unwrap();
+        place(&mut s, blob, 65536, 1);
+        let prepared = prepare(&s, "imageTrace.make", &json!({})).unwrap();
+        assert!(
+            trace_with_limits(&prepared.inputs, &prepared.trace, MAX_MATCH_INKS, 65535, 1024, &|_, _| true).is_err(),
+            "source limit still applies before fallback"
+        );
     }
 
     /// Unreadable inks fall back to RGB and retain the warning when a trace is handed in or remade.

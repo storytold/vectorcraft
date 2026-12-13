@@ -7491,20 +7491,25 @@ already walks Image Trace. Short agent entry points:
   In a CMYK document the traced fills and gradient stops are CMYK, separated from the traced display colors through the
   document's CMYK profile, unless the palette's swatch library supplies the color. A CMYK image is traced as its inks
   show on the canvas (through the document's CMYK profile, or through the image's embedded profile when shown with it),
-  not as the RGB its file decodes to, and in an RGB document its traced colors are converted into the document's
+  except when either source dimension exceeds 65,535 pixels: those images use decoded RGB for both the canvas and
+  tracing, with a warning. In an RGB document, traced colors shown through a profile are converted into the document's
   RGB profile. In Color mode in a CMYK document, an image shown through the document's CMYK profile has each traced
   color filled with the image's own ink amounts that show closest to it, unless its nontransparent pixels have more than
   65,536 distinct ink amounts; then colors needing source inks are separated through the document's CMYK profile and a warning is
   returned only if an output paint needs that separation. A library palette whose output paints all come from swatches
   does not return this ink-count warning, even with gradients on when no gradients are found.
-  Unreadable CMYK alpha samples stop the trace. If other CMYK inks cannot be read, the trace uses the decoded RGB
-  and returns a warning that its colors may differ from the canvas; a library palette then matches the swatches' RGB. Otherwise, for a CMYK image, a library palette
-  matches each swatch by the color it shows as through the profile the image is shown with. The paths keep the
+  Within the canvas profile display dimension limit, unreadable CMYK alpha samples stop the trace.
+  If other CMYK inks cannot be read, the trace uses the decoded RGB
+  and returns a warning that its colors may differ from the canvas. A library palette matches the swatches' RGB
+  whenever tracing uses decoded RGB. When tracing through a profile, it matches each swatch by the color it shows
+  as through the profile the image is shown with. The paths keep the
   swatch's own paint. Ignore Color samples the same colors the CMYK trace uses and rejects fully transparent pixels.
   CMYK raster conversion preserves source alpha through fitting and excludes fully transparent pixels from source-ink
   matching. The canvas preserves the same alpha in display colors and ink planes, including reduced images.
   The Eyedropper continues to sample stored ink amounts; Image Trace samples straight inks when alpha is associated.
-  Fitting a CMYK image to the tracing pixel limit uses at most 24 KiB of column sums, regardless of image width.
+  The samplers share the cached ink buffer for opaque images.
+  Fitting CMYK inks shown through a profile to the tracing pixel limit uses at most 24 KiB of column sums,
+  regardless of image width.
   `imageTrace.setView {view: "split", split?}` is VectorCraft's own view: the window shows the source image on the part of
   the image left of a divider across it and the tracing result everywhere else. `split` (0 to 1, default 0.5) is the fraction of the source
   image's width, measured from its left edge in its own pixels, that shows the image, so the divider turns with the

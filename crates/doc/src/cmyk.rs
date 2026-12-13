@@ -1093,40 +1093,48 @@ impl ImageBlob {
     }
 
     /// Like [`Self::sample_cmyk_object`], with associated alpha divided out for Image Trace.
-    /// This cache is separate from the stored-ink cache used by the Eyedropper.
+    /// Opaque images share their cached inks with the Eyedropper; alpha-bearing images keep separate buffers.
     pub fn sample_straight_cmyk_object(&self, x: f64, y: f64, object: (u32, u32), size: u32) -> Option<[u8; 4]> {
         self.sample_cmyk_with_alpha(x, y, object, size, true)
     }
 
     fn sample_cmyk_with_alpha(&self, x: f64, y: f64, object: (u32, u32), size: u32, straight: bool) -> Option<[u8; 4]> {
-        type CachedInks = Option<(String, Arc<Inks>)>;
         thread_local! {
-            static LAST: std::cell::RefCell<[CachedInks; 2]> = const { std::cell::RefCell::new([None, None]) };
+            static LAST: std::cell::RefCell<InkSampleCache> = const { std::cell::RefCell::new(InkSampleCache([None, None])) };
         }
         if !x.is_finite() || !y.is_finite() || !self.is_cmyk() {
             return None;
         }
-        let key = self.content_key();
-        let inks = LAST.with_borrow_mut(|cache| {
-            let last = &mut cache[usize::from(straight)];
-            match last {
-                Some((k, inks)) if *k == key => Some(inks.clone()),
-                _ => {
-                    let inks = Arc::new(if straight {
-                        match extra_samples_tiff_inks(&self.bytes).ok()? {
-                            Some((inks, _)) => inks,
-                            None => self.cmyk()?,
-                        }
-                    } else {
-                        self.cmyk()?
-                    });
-                    *last = Some((key, inks.clone()));
-                    Some(inks)
-                }
-            }
-        })?;
+        let inks = LAST.with_borrow_mut(|cache| cache.get(self, straight))?;
         let k = |n: u32, of: u32| n as f64 / of.max(1) as f64;
         sample_inks(&inks, x * k(inks.width, object.0), y * k(inks.height, object.1), size)
+    }
+}
+
+/// The latest stored and straight samples. Only an opaque decode can populate both slots.
+struct InkSampleCache([Option<(String, Arc<Inks>)>; 2]);
+
+impl InkSampleCache {
+    fn get(&mut self, blob: &ImageBlob, straight: bool) -> Option<Arc<Inks>> {
+        let key = blob.content_key();
+        let slot = usize::from(straight);
+        if let Some((_, inks)) = self.0[slot].as_ref().filter(|(k, _)| *k == key) {
+            return Some(Arc::clone(inks));
+        }
+        let inks = if straight {
+            match extra_samples_tiff_inks(&blob.bytes).ok()? {
+                Some((inks, _)) => Arc::new(inks),
+                None => {
+                    let stored = self.get(blob, false)?;
+                    self.0[1] = Some((key, Arc::clone(&stored)));
+                    return Some(stored);
+                }
+            }
+        } else {
+            Arc::new(blob.cmyk()?)
+        };
+        self.0[slot] = Some((key, Arc::clone(&inks)));
+        Some(inks)
     }
 }
 
@@ -2532,6 +2540,29 @@ mod tests {
         let mut png = Vec::new();
         image::RgbaImage::new(2, 2).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         assert_eq!(ImageBlob::png(png).header_size(), None, "not a JPEG or TIFF");
+    }
+
+    #[test]
+    fn opaque_samplers_share_inks_without_reusing_other_images_or_failed_decodes() {
+        let opaque = ImageBlob::cmyk_tiff(&inks()).unwrap();
+        for straight_first in [false, true] {
+            let mut cache = InkSampleCache([None, None]);
+            let first = cache.get(&opaque, straight_first).unwrap();
+            let second = cache.get(&opaque, !straight_first).unwrap();
+            assert!(Arc::ptr_eq(&first, &second), "opaque samplers retain one allocation in either order");
+            let alpha = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[0, 1], &[0, 0, 0, 128, 9, 128]));
+            let stored = cache.get(&alpha, false).unwrap();
+            let straight = cache.get(&alpha, true).unwrap();
+            assert!(!Arc::ptr_eq(&stored, &straight));
+            assert_eq!(stored.data, [0, 0, 0, 128]);
+            assert_eq!(straight.data, [0, 0, 0, 255]);
+            let broken = ImageBlob::new("image/tiff", extras_tiff::<Cmyk6x8>(&[0, 0, 2], &[0, 0, 0, 128, 9, 128]));
+            assert!(cache.get(&broken, true).is_none(), "failed alpha cannot reuse another image's inks");
+            assert!(Arc::ptr_eq(&straight, &cache.get(&alpha, true).unwrap()), "failure preserves the valid cache");
+            let replaced = cache.get(&opaque, true).unwrap();
+            assert_eq!(replaced.data, first.data);
+            assert!(Arc::ptr_eq(&replaced, &cache.get(&opaque, false).unwrap()));
+        }
     }
 
     #[test]

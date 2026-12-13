@@ -782,7 +782,7 @@ fn half_alpha_inks(inks: &Inks, alpha: &[u8]) -> Option<(Inks, Vec<u8>)> {
             let weight: u32 = indices.iter().map(|&i| u32::from(alpha[i])).sum();
             for c in 0..4 {
                 let sum: u32 = indices.iter().map(|&i| u32::from(inks.data[4 * i + c]) * u32::from(alpha[i])).sum();
-                data.push(if weight == 0 { 0 } else { ((sum + weight / 2) / weight) as u8 });
+                data.push((sum + weight / 2).checked_div(weight).unwrap_or(0) as u8);
             }
             opacity.push(((weight + 2) / 4) as u8);
         }
