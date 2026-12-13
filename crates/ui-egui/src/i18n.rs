@@ -556,6 +556,11 @@ pub fn message(lang: Lang, s: &str) -> String {
         "new" if m.english == "{what} named {new} already exists" => Some(value.to_string()),
         "paths" if m.english == "{e} (these files stay written: {paths})" => Some(value.to_string()),
         "value" if m.english == "script file is not UTF-8 text: {value}" => Some(value.to_string()),
+        "to" if value != "the default printer"
+            && matches!(m.english, "Sent “{title}” to {to}" | "Sent “{title}” to {to}. The spooler replied: {note}") =>
+        {
+            Some(value.to_string())
+        }
         "to" => Some(i18n().message_exact(lang, value).unwrap_or_else(|| value.to_string())),
         _ => None,
     })

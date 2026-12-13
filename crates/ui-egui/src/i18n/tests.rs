@@ -3140,3 +3140,22 @@ fn swedish_shape_errors_keep_the_schema_and_translate_the_reason() {
         assert!(shown.contains(schema) && shown.contains("false"), "{shown}");
     }
 }
+
+#[test]
+fn swedish_print_messages_keep_the_queue_name_and_translate_the_default() {
+    let swedish = lang("sv");
+    let printer = "Open a document before drawing a graph";
+    assert_ne!(message(swedish, printer), printer);
+    for note in ["", ". The spooler replied: job 12"] {
+        let status = format!("Sent “Proof” to {printer}{note}");
+        let shown = message(swedish, &status);
+        assert_ne!(shown, status);
+        assert!(shown.contains(printer), "{shown}");
+    }
+
+    let default = "the default printer";
+    let translated = message(swedish, default);
+    assert_ne!(translated, default);
+    let shown = message(swedish, &format!("Sent “Proof” to {default}"));
+    assert!(shown.contains(&translated), "{shown}");
+}
