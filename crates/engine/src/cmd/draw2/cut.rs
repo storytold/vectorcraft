@@ -16,7 +16,8 @@ use vectorcraft_tools::draw2::{MAX_FIT_TOLERANCE, MIN_BRUSH_SIZE, MIN_FIT_TOLERA
 /// Longer sweeps keep the sampled cutter and avoid doing an additional whole-gesture fit.
 const MAX_ERASER_FIT_SAMPLES: usize = 1024;
 
-/// The maximum number of distance checks per smooth path tried before rejecting that path.
+/// The budget is 65,536 points checked along each smooth path tried before rejecting that path. Each point is
+/// compared with the drag's steps, up to 1,023 steps.
 const MAX_ERASER_SPINE_CHECKS: u32 = 65_536;
 
 /// Split a filled path into connected pieces (each outer contour with its holes).
@@ -461,8 +462,9 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
 /// The smooth path an Eraser drag through `pts` follows, at most 1.5 times `fidelity` pt from it. Half of `fidelity`
 /// goes to [`steadied`] and half to the fit. Where a curve through the points bows out farther between two of them (a
 /// quick drag around a bend), the path is fitted to the straight steps instead. Returns None when that path leaves
-/// the drag too or exhausts its check budget, or the drag has under 3 samples or over [`MAX_ERASER_FIT_SAMPLES`].
-/// The check budget applies per smooth path tried, with a fresh budget for the straight-step fit.
+/// the drag too or exhausts its point budget, or the drag has under 3 samples or over [`MAX_ERASER_FIT_SAMPLES`].
+/// The budget is 65,536 points checked along each smooth path tried, with each point compared with the drag's steps,
+/// up to 1,023 steps. The straight-step fit gets a fresh budget.
 fn fit_eraser_spine(pts: &[Point], fidelity: f64) -> Option<PathData> {
     if !(3..=MAX_ERASER_FIT_SAMPLES).contains(&pts.len()) {
         return None;
@@ -477,9 +479,10 @@ fn fit_eraser_spine(pts: &[Point], fidelity: f64) -> Option<PathData> {
     Some(po::simplify(&PathData::single(SubPath::polyline(&steady, false)), half)).filter(follows)
 }
 
-/// Whether no point of the spine is farther than 1.5 times `fidelity` from the drag. Points between checks are within
-/// half a fidelity of a checked point that is within reach. Returns false if the check count is not finite or the
-/// shared budget runs out. Search from two steps before the last match and wrap once through every step before
+/// Whether no point of the spine is farther than 1.5 times `fidelity` from the drag. Points between checked points are
+/// within half a fidelity of a checked point that is within reach. Returns false if the point count is not finite or
+/// the budget of 65,536 points checked along each smooth path tried runs out. Each point is compared with the drag's
+/// steps, up to 1,023 steps. Search from two steps before the last match and wrap once through every step before
 /// refusing a point, keeping the full distance check's result even where the drag doubles back. Two-point slices
 /// keep zero-length steps as points, as in [`dist_to_polyline`].
 fn eraser_spine_follows_drag(pts: &[Point], spine: &PathData, fidelity: f64) -> bool {
