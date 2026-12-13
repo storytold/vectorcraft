@@ -668,6 +668,29 @@ fn the_replace_question_checks_the_document_the_program_was_made_from() {
     assert_eq!(std::fs::read(&file).unwrap(), expected);
 }
 
+#[test]
+fn the_replace_question_still_asks_after_the_document_the_program_was_made_from_closes() {
+    let mut app = opened();
+    let dir = vectorcraft_testkit::TempDir::new("cut-dialog-lossy-closed-document");
+    let (file, expected) = lossy_source(&mut app, &dir);
+    let picked = dir.join("source").to_string_lossy().to_string();
+    let there = file.to_string_lossy().to_string();
+    app.services.exists = Some(Arc::new(move |p: &str| p == there));
+    super::super::tests_export::save_panel(&mut app, move |_| Some(picked.clone()));
+    confirm(&mut app);
+    super::super::tests_export::answer_saves(&mut app);
+    assert_eq!(crate::tests_picks::replace_asked(&app).as_deref(), Some("source.plt"));
+    // The document the program was made from closes while that question is open.
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    crate::tests_picks::answer_replace(&mut app, true);
+    frame(&mut app);
+    assert_eq!(std::fs::read(&file).unwrap(), b"original");
+    let asked = question(&app);
+    crate::tests_picks::answer_dialog(&mut app, asked, &[], true);
+    assert_eq!(std::fs::read(&file).unwrap(), expected);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_file_or_device_name_is_sent_to_as_typed() {

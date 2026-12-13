@@ -368,6 +368,20 @@ impl ArtboardTool {
     fn edge_button_at(&self, cx: &ToolContext, p: Point) -> Option<ArtboardSide> {
         self.edge_buttons(cx).into_iter().find(|(_, at)| at.distance(p) <= cx.tol(EDGE_BUTTON_RADIUS)).map(|(side, _)| side)
     }
+
+    /// Retain grid feedback only for edges that remain snapped after applying the artboard's minimum size.
+    fn keep_proportional_minimum(&mut self, cx: &ToolContext, rect: Rect, origin: Point) -> Rect {
+        let minimum = keep_min_side(rect, origin);
+        if minimum != rect {
+            let tolerance = cx.grid_step() * 1e-8;
+            self.guides.retain(|guide| {
+                let Overlay::GridSnapGuide { a, b, .. } = guide else { return true };
+                let (at, edges) = if a.x == b.x { (a.x, [minimum.x0, minimum.x1]) } else { (a.y, [minimum.y0, minimum.y1]) };
+                edges.into_iter().any(|edge| (at - edge).abs() <= tolerance)
+            });
+        }
+        minimum
+    }
 }
 
 /// The grid's snapping step (gridline spacing over subdivisions), as `guides::snap_draw` uses.
@@ -516,7 +530,8 @@ impl Tool for ArtboardTool {
                 };
                 let mut nr = scale.transform_rect_bbox(rect);
                 if proportional {
-                    nr = keep_min_side(nr, if m.alt { rect.center() } else { handle.opposite().pos(rect) });
+                    let origin = if m.alt { rect.center() } else { handle.opposite().pos(rect) };
+                    nr = self.keep_proportional_minimum(cx, nr, origin);
                 }
                 self.preview = Some(nr);
                 let mut v = rect_json(index, nr);
