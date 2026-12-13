@@ -5,7 +5,7 @@
 #   $DIST/vectorcraft-cli-<version>-macos-<arch>.zip      the headless CLI
 #
 # Usage: packaging/macos/package.sh [--arch universal|aarch64|x86_64] [--skip-build]
-# --skip-build uses prebuilt app and CLI binaries and builds missing Finder extensions.
+# --skip-build uses prebuilt app and CLI binaries and builds the Finder extensions from this checkout.
 #
 # Signing (env):
 #   MACOS_SIGN_IDENTITY   codesign identity (name or SHA-1). Default "-" = ad-hoc (local testing;
@@ -56,23 +56,20 @@ fi
 echo "==> VectorCraft $VERSION for macOS ($ARCH), identity: $IDENTITY, notarize: $NOTARIZE"
 
 # ---- build -------------------------------------------------------------------------------------
+args=(-p vectorcraft-ql)
 if [[ "$SKIP_BUILD" = 0 ]]; then
-  args=()
-  for t in "${TARGETS[@]}"; do args+=(--target "$t"); done
-  (cd "$ROOT" && cargo build --release --locked -p vectorcraft -p vectorcraft-cli -p vectorcraft-ql "${args[@]}")
-else
-  # The shared split release workflow supplies the app and CLI for both architectures.
-  args=(-p vectorcraft-ql)
-  for t in "${TARGETS[@]}"; do
-    dir="$CARGO_TARGET_DIR/$t/release"
-    if [[ ! -f "$dir/vectorcraft-ql-thumbnail" || ! -f "$dir/vectorcraft-ql-preview" ]]; then
-      args+=(--target "$t")
-    fi
-  done
-  if [[ ${#args[@]} -gt 2 ]]; then
-    (cd "$ROOT" && cargo build --release --locked "${args[@]}")
-  fi
+  args+=(-p vectorcraft -p vectorcraft-cli)
 fi
+for t in "${TARGETS[@]}"; do
+  args+=(--target "$t")
+  # The split workflow supplies only the app and CLI. Require Cargo to materialize the
+  # extension executables for this checkout instead of accepting loose files by name.
+  if [[ "$SKIP_BUILD" = 1 ]]; then
+    dir="$CARGO_TARGET_DIR/$t/release"
+    rm -f "$dir/vectorcraft-ql-thumbnail" "$dir/vectorcraft-ql-preview"
+  fi
+done
+(cd "$ROOT" && cargo build --release --locked "${args[@]}")
 
 rm -rf "$WORK"
 mkdir -p "$WORK/bin"
