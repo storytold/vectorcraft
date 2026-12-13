@@ -105,6 +105,26 @@ fn a_ppd_page_size_is_the_paper_and_its_imageable_area_the_edges() {
 }
 
 #[test]
+fn label_paper_under_an_inch_previews_from_the_settings_and_from_a_ppd() {
+    let dir = vectorcraft_testkit::TempDir::new("printppd");
+    let mut s = session();
+    let size = |v: &Value| (v["sheets"][0]["width"].as_f64().unwrap(), v["sheets"][0]["height"].as_f64().unwrap());
+    // A custom paper of 70 × 50 pt.
+    let v = s.execute("print.preview", &json!({"settings": {"media": "custom", "width": 70, "height": 50, "autoRotate": false}})).unwrap();
+    assert_eq!(size(&v), (70.0, 50.0));
+    let e = s.execute("print.preview", &json!({"settings": {"media": "custom", "width": 2, "height": 50}})).unwrap_err().to_string();
+    assert!(e.contains("width"), "{e}");
+    // A PPD whose only size is 25 mm label stock: print.ppd lists it, and it becomes the paper.
+    let text = "*PPD-Adobe: \"4.3\"\n*NickName: \"Label Printer\"\n*DefaultPageSize: L25\n\
+         *PageSize L25/25 mm Label: \"<</PageSize[70.87 70.87]>>setpagedevice\"\n*PaperDimension L25/25 mm Label: \"70.87 70.87\"\n";
+    let path = temp_file(&dir, "label.ppd", text.as_bytes());
+    let listed = s.execute("print.ppd", &json!({"path": path})).unwrap();
+    assert_eq!(listed["pageSizes"][0]["name"], "L25", "{listed}");
+    let v = s.execute("print.preview", &json!({"settings": {"ppd": {"path": path}, "autoRotate": false}})).unwrap();
+    assert_eq!(size(&v), (70.87, 70.87));
+}
+
+#[test]
 fn the_tiling_pages_follow_the_ppd_edges() {
     let dir = vectorcraft_testkit::TempDir::new("printppd");
     let mut s = session();
