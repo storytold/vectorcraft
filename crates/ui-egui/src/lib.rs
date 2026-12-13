@@ -427,7 +427,8 @@ impl VectorcraftApp {
     /// recovery offer, a restored document's link questions, a script's dialogs, an action's stop message, a checked
     /// plug-in install and the linked-file checks behind Ask When Modified wait while it is true too. A package written
     /// in the background does not ask to show its folder while it is true, and a Type tool press on type set in fonts
-    /// that aren't available starts no edit.
+    /// that aren't available starts no edit. A save of another document whose file comparison has answered waits while
+    /// it is true.
     pub(crate) fn dialog_has_keys(&self) -> bool {
         self.dialog_open(OpenFilter::Modal, false)
     }

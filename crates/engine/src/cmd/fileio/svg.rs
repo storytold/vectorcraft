@@ -59,7 +59,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "units",
         ty: "string",
         default: "null",
-        description: "override the document unit for width and height: px (bare numbers, one per point) | pt | mm | cm | in; omit to follow the document unit (a document in points writes bare numbers unless it was opened from an SVG sized in pt; Preserve Editing also infers this from a pt root and retains it for responsive SVGs), not null (the viewBox stays in points; not with responsive)",
+        description: "override the document unit for width and height: document (follow the document unit; a document in points writes bare numbers unless it was opened from an SVG sized in pt; Preserve Editing also infers this from a pt root and retains it for responsive SVGs) | px (bare numbers, one per point) | pt | mm | cm | in; omit to follow the document on export or use the save default, not null (the viewBox stays in points; not with responsive)",
     },
     FormatOption {
         name: "preserveEditing",

@@ -148,8 +148,8 @@ pub(crate) fn preview_canvas(app: &VectorcraftApp) -> Option<egui::Id> {
 
 /// A parameter dialog's Preview box over a document canvas.
 pub(crate) trait PreviewsOn {
-    /// Shows the Preview box when `on`, and then registers `canvas` (from [`preview_canvas`]): the modal layer's
-    /// scrim leaves that canvas undimmed, so the preview shows its true colors, and the wheel still moves the view.
+    /// Shows the Preview box when `on`, and then registers `canvas` (from [`preview_canvas`]): the modal layer leaves
+    /// that canvas open to the wheel, which still moves the view.
     fn previews_on(self, on: bool, canvas: Option<egui::Id>) -> Self;
 }
 

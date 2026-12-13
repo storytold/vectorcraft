@@ -20,7 +20,7 @@ use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogButtonLook, QuietTitleRow};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::shell::{AppShell, CanvasPanel, Slot};
-use craft::ui::style::TrackFill;
+use craft::ui::style::{ModalBackdrop, TrackFill};
 use craft::ui::tabs::{DocumentTabLook, TabCloseLook};
 use craft::ui::text::{NumberLook, NumberPrecision};
 use vectorcraft_engine::cmd::clipboard::PASTE_ORDER;
@@ -158,6 +158,8 @@ impl VectorcraftApp {
                 rotate_view_tool: None,
                 selection_box: None,
                 selection_bounds: None,
+                selection_descriptions: Default::default(),
+                selection_document_uid: None,
                 selection_marks: None,
                 content_bounds: Vec::new(),
                 variable_rows: None,
@@ -170,6 +172,7 @@ impl VectorcraftApp {
                 view_moved: None,
                 hover_cursor: None,
                 hover_object: None,
+                hover_outline: Default::default(),
                 grab: None,
                 carry_target: None,
                 last_drag: None,
@@ -611,6 +614,7 @@ impl VectorcraftApp {
         let now = self.now();
         self.perf.fps = self.frame_rate.frame(now, self.perf.frame_ms / 1000.0);
         self.sync_views();
+        self.canvas.selection_descriptions.retain(|uid, _| self.view_uids.contains(uid));
         // With no document open too, so closing the last one stops the host reading the wheel. A
         // held press, whose previews change the document each frame, keeps what it was told.
         if self.canvas.grab.is_none() {
@@ -754,6 +758,8 @@ impl VectorcraftApp {
         // A `prefs.reset` run in this frame outside `Self::run` (a script's, say): the pass that follows draws the
         // reset rows.
         prefs_dialog::apply_prefs_resets(self);
+        // Interface state loaded or merged from another window this frame brings its workspace's units.
+        crate::workspaces::sync_units(self);
     }
 
     /// The canvas panel's body: the document tabs, then the canvas (a pane for each document while
@@ -820,6 +826,9 @@ impl VectorcraftApp {
         if let Err(msg) = file_access::confine(confined.as_ref(), || {
             vectorcraft_engine::guard::catch_panic(|| {
                 self.handle_input(&ctx);
+                if cfg!(target_arch = "wasm32") {
+                    crate::ui_fonts::retry_failed_languages(&ctx, i18n::served_faces());
+                }
                 self.ui_frame(ui);
                 self.window_keys(&ctx);
                 io::save::after_ui(self, &ctx);
@@ -901,6 +910,8 @@ impl VectorcraftApp {
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
         }
+        // The shell's current visibility is available only after its pass, including Tab hiding.
+        panels::properties::cancel_hidden_focus(self);
         panels::learn::locate::tidy(self, &ctx);
         crate::doc_windows::show(self, ui);
         export_progress::show(self, ui);
@@ -1019,6 +1030,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(FloatingGroupLook::Palette);
     root.values.set(TrackFill::Accent);
     root.values.set(DialogButtonLook::Filled);
+    // The window behind a dialog keeps its colors: the dialog stands on its border and shadow, and still takes every
+    // press and key.
+    root.values.set(ModalBackdrop::Clear);
     // Sections stand apart with production's room around their dividers.
     root.values.set(SectionRhythm::Spaced);
     // The Properties kind line ("Ellipse") heads the sections under it, so the first draws no divider above it, as

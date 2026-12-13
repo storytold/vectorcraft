@@ -271,6 +271,24 @@ fn home_quick_start_ends_with_more_settings_which_opens_new_document() {
     assert_eq!((doc.units, r.width(), r.height()), (vectorcraft_doc::Unit::Inches, 360.0, 504.0), "5 by 7 in");
 }
 
+/// More Settings shows an upright page like the Letter preset's, not a landscape box.
+#[test]
+fn home_more_settings_shows_an_upright_page() {
+    let mut home = home_screen(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+    let (shapes, _) = home.paint_at(1.0);
+    for name in ["Letter, 612 × 792 pt", MORE_SETTINGS] {
+        let card = home.rect(name);
+        // The page stands inside the card, so it is narrower than the card's own background.
+        let upright = shapes.iter().any(|shape| match shape {
+            egui::Shape::Rect(r) => {
+                card.contains_rect(r.rect) && r.rect.width() < 0.9 * card.width() && r.rect.width() > 20.0 && r.rect.height() > r.rect.width()
+            }
+            _ => false,
+        });
+        assert!(upright, "{name} shows an upright page in its card {card:?}");
+    }
+}
+
 /// More Settings is a card like the presets: focused and opened with Enter, it opens the New Document dialog.
 #[test]
 fn home_more_settings_opens_new_document_from_the_keyboard() {

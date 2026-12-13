@@ -26,8 +26,9 @@ impl eframe::App for App {
         });
         BEACON.enter(Stage::Idle);
     }
-    /// Restore the borderless caption, apply platform menu and pen input, and hand the frame to the
-    /// app's raw-input hook while the keyboard user is unconfined.
+    /// Add a native Wayland pen's moves and presses, restore the borderless caption, apply platform
+    /// menu and pen input, and hand the frame to the app's raw-input hook while the keyboard user is
+    /// unconfined.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         // Without vsync, a main-window frame starts no sooner than the minimum interval after the
         // last one. eframe runs this hook once per frame, shown or not, before egui reads the input.
@@ -41,6 +42,11 @@ impl eframe::App for App {
         }
         let _timed = BEACON.enter_timed(Stage::Input);
         self.frame_start = Some(std::time::Instant::now());
+        // On native Wayland the compositor moves no pointer for the pen: its moves and presses come
+        // from the tablet reader, each move's reading into the pen source before it.
+        if let Some(pen) = self.wayland_pen.as_mut() {
+            pen.raw_input_hook(ctx, raw);
+        }
         // Hidden windows run logic without a UI pass, so track caption focus on the input path too.
         super::window_frame::caption_layout_input(ctx, raw);
         // winit gives the window its caption back when it changes the window's flags (maximize,
@@ -95,10 +101,23 @@ impl eframe::App for App {
         if self.metal_layers {
             super::mac_color_space::tag(ui);
         }
-        file_access::unconfined(|| self.app.ui(ui));
+        file_access::unconfined(|| {
+            self.app.ui(ui);
+            if let Some((dir, previous)) = &self.pending_crash_notice {
+                let notice = vectorcraft_ui_egui::troubleshooting::earlier_session_error_drawn();
+                let drawn = ui.ctx().data_mut(|data| data.remove_temp::<bool>(notice)).unwrap_or(false);
+                if drawn && !ui.ctx().will_discard() {
+                    super::crash_notice::mark_reported(dir, previous);
+                    self.pending_crash_notice = None;
+                }
+            }
+        });
         // Preferences are written when confirmed, not only at exit: a session ended any other way
         // (the system shutting down, the process ended or crashing) used to lose them (#1747).
-        file_access::unconfined(|| save_tick(&mut self.app, &self.settings, std::time::Instant::now()));
+        let now = std::time::Instant::now();
+        if let Some(due) = file_access::unconfined(|| save_tick(&mut self.app, &self.settings, &mut self.unsaved, now)) {
+            ui.ctx().request_repaint_after(due.saturating_duration_since(now));
+        }
         // The native dialogs the app asked for in this frame show now, over the window, in the
         // interface language.
         let lang = vectorcraft_ui_egui::i18n::current();
@@ -134,7 +153,7 @@ impl App {
         // of a stall the interface came back from is removed.
         let log_dir = super::prefs::log_dir().filter(|_| super::prefs::prefs_enabled());
         super::hang_watch::closing(log_dir.as_deref(), &super::hang_watch::CLOSING, &BEACON);
-        file_access::unconfined(|| flush(&self.app, &self.settings));
+        file_access::unconfined(|| flush(&self.app, &self.settings, &mut self.unsaved));
         // A ready update installs once the process has exited. The macOS exit below skips
         // dropping the app, so the helper is started here.
         self.app.start_pending_update();

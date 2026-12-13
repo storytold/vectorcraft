@@ -38,6 +38,11 @@ pub const PASTE_KIND: &str = "profileMismatchPaste";
 /// The command a drag of artwork from another document runs, which asks as a paste does.
 pub const DROP: &str = "edit.dropSelection";
 
+pub(crate) enum OpenRead {
+    Immediate,
+    Background { hidden: bool },
+}
+
 /// A file read for File › Open that waits for the answer to its profile question.
 pub(crate) struct PendingOpen {
     file: ReadFile,
@@ -49,7 +54,7 @@ pub(crate) struct PendingOpen {
     /// It was read off the UI thread ([`crate::opening`]): the rest of its read is done there too
     /// once the question is answered. An open that answers at once (a path a caller asked for)
     /// finishes before the answer returns.
-    background: bool,
+    read: OpenRead,
     /// The question the dialog asked ([`question_key`]); `Null` before one was asked. An answer the
     /// file refuses while the question is unchanged is a failure, not a new question.
     asked: Value,
@@ -89,25 +94,21 @@ const PASTE_CHOICES: [(&str, &str); 2] = [("preserveNumbers", "Preserve the colo
 /// Settings asks about its profile ([`ReadFile::ask`]): then the dialog asks first, and the result
 /// is `{dialog}`. A file read while another one's question, or another dialog, is open waits for
 /// its own question until that one closes (`{dialog, queued: true}`). Opened, the views follow and the file
-/// goes on the recent files ([`crate::io::opened`]). `background`: the file was read off the UI
-/// thread, and the rest of its read after an answer is done there too.
-pub fn open_or_ask(app: &mut VectorcraftApp, file: ReadFile, path: Option<String>, background: bool) -> Result<Value, String> {
-    open_or_ask_then(app, file, path, background, None)
-}
-
-/// [`open_or_ask`] with a completion that follows the file through queued questions and remaining
-/// reads, running only after installation succeeds. Cancellation or failure drops the completion.
+/// goes on the recent files ([`crate::io::opened`]). [`OpenRead::Background`]: the file was read off
+/// the UI thread, and the rest of its read after an answer is done there with the same visibility.
+/// The completion follows the file through queued questions and remaining reads, running only
+/// after installation succeeds. Cancellation or failure drops it.
 pub(crate) fn open_or_ask_then(
     app: &mut VectorcraftApp,
     file: ReadFile,
     path: Option<String>,
-    background: bool,
+    read: OpenRead,
     then: Option<crate::opening::Then>,
 ) -> Result<Value, String> {
-    ask_or_open(app, PendingOpen { file, path, scope: ScopeHandle::capture(), background, asked: Value::Null, then })
+    ask_or_open(app, PendingOpen { file, path, scope: ScopeHandle::capture(), read, asked: Value::Null, then })
 }
 
-/// [`open_or_ask`] for a file that has its scope already. While another dialog is open (a paste
+/// [`open_or_ask_then`] for a file that has its scope already. While another dialog is open (a paste
 /// waiting for its Swatch Conflict answer, say), the question waits for it to close too. A panel in
 /// an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
 fn ask_or_open(app: &mut VectorcraftApp, mut pending: PendingOpen) -> Result<Value, String> {
@@ -117,7 +118,8 @@ fn ask_or_open(app: &mut VectorcraftApp, mut pending: PendingOpen) -> Result<Val
             return Ok(json!({ "dialog": EDITING_DATA_KIND, "queued": true }));
         }
         if let (Some(dialogs), Some(ctx)) = (app.dialogs(), app.ui_ctx.clone()) {
-            let dialog = HostedParamDialog::new(&ctx, EDITING_DATA_KIND, DialogFields::new(), |fields| {
+            let title = crate::i18n::fmt(tl!("Open AI File — {file}"), &[("file", &pending.file.name())]);
+            let dialog = HostedParamDialog::new(&ctx, EDITING_DATA_KIND, DialogFields::new(), move |fields| {
                 let options =
                     vec![("pdf".to_string(), Label::from(tl!("Use PDF artwork"))), ("editable".to_string(), Label::from(tl!("Use editable layers")))];
                 let params = vec![
@@ -128,7 +130,7 @@ fn ask_or_open(app: &mut VectorcraftApp, mut pending: PendingOpen) -> Result<Val
                     ),
                     Param::new("source", tl!("Open from").to_string(), ParamKind::radio(options, Some("pdf".to_string()))),
                 ];
-                ParamDialog::new(EDITING_DATA_KIND, tl!("Open AI File"), params).values(Bind::bound(fields))
+                ParamDialog::new(EDITING_DATA_KIND, title.clone(), params).values(Bind::bound(fields))
             });
             app.pending_profile_open = Some(pending);
             dialogs.with(|h| h.open(dialog));
@@ -299,9 +301,11 @@ fn open_pending(app: &mut VectorcraftApp, pending: PendingOpen, scope: ScopeHand
 /// of its read left ([`ReadFile::read_left`]) does that part on a job of its own
 /// ([`crate::opening::finish_answered`]) → `{background: true, status}`.
 fn open_now(app: &mut VectorcraftApp, pending: PendingOpen, scope: ScopeHandle) -> Result<Value, String> {
-    let PendingOpen { file, path, background, then, .. } = pending;
-    if let Some(p) = path.as_deref().filter(|_| background && file.read_left() && crate::opening::available()) {
-        return Ok(crate::opening::finish_answered(app, p, file, scope, then));
+    let PendingOpen { file, path, read, then, .. } = pending;
+    if let OpenRead::Background { hidden } = read
+        && let Some(p) = path.as_deref().filter(|_| file.read_left() && crate::opening::available())
+    {
+        return Ok(crate::opening::finish_answered(app, p, file, scope, hidden, then));
     }
     scope.run(|| {
         let r = fileio::open_read(&mut app.session, file).map_err(|e| e.to_string())?;

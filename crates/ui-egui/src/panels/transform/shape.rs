@@ -35,9 +35,9 @@ enum Quantity {
 /// The side counts Polygon Properties' Sides slider spans; the field beside it takes 3 to 1000.
 const SIDES_SLIDER: RangeInclusive<f64> = 3.0..=20.0;
 
-/// A live rectangle's, polygon's, ellipse's or line's properties (Transform and Properties panels, and for the
-/// first three the Contextual Task Bar). `headed` adds the Rectangle and Polygon Properties headings; an ellipse's
-/// and a line's heading always show. Returns false, drawing nothing, for other live shapes, and for a line unless
+/// A live rectangle's, polygon's, star's, ellipse's or line's properties (Transform and Properties panels, and for
+/// the first four the Contextual Task Bar). `headed` adds the Rectangle, Polygon and Star Properties headings; an
+/// ellipse's and a line's heading always show. Returns false, drawing nothing, for other live shapes, and for a line unless
 /// every selected object is one.
 pub(crate) fn live_shape_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, live: &LiveShape, headed: bool) -> bool {
     match live {

@@ -39,7 +39,11 @@ pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         groups.size = true;
         transform::object_fields(app, ui, groups);
         Row::new().show(ui, |ui, _| {
-            transform::rotate_field(app, ui, &[]);
+            let in_flyout = app.ui.open_panel.as_deref() == Some("properties");
+            let focus = app.ui.properties_panel.focus_selection.as_mut().is_some_and(|request| request.ready(ui, in_flyout));
+            if transform::rotate_field(app, ui, &[], focus) {
+                app.ui.properties_panel.focus_selection = None;
+            }
             // The left-right flip is the one the Properties panel calls Flip Along Horizontal Axis (#1910);
             // its icon follows the selection's turned box ([`transform::flip_icons`]).
             let [horizontal, vertical] = transform::flip_icons(app);
@@ -137,7 +141,8 @@ pub(super) fn corner_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Ruler guides selected on their own: a Transform section with the X of the vertical ones and
-/// the Y of the horizontal ones, which move them, as the Transform panel shows them (#1597).
+/// the Y of the horizontal ones, which move them, and a Rotate field, which turns them, as the
+/// Transform panel shows them (#1597).
 pub(super) fn guide_sections(app: &mut VectorcraftApp, ui: &mut Ui, guides: (Option<f64>, Option<f64>)) {
     super::section(tl!("Transform")).show(ui, |ui, _| transform::guide_fields(app, ui, guides));
 }

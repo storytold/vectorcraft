@@ -77,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach more than 4000000 points from the origin on either axis is an error; with Global Edit on, the change is passed on from what is still selected after that",
             has_doc,
             set_anchors
         ),
@@ -482,17 +482,36 @@ pub(crate) fn interpolates_handles(s: &mut Session, p: &Value, cmd: &str) -> Res
     Ok(on)
 }
 
+/// Keep Handle Angles: does a segment reshape keep its handles' directions (`keepAngles` param,
+/// else Selection & Anchor Display › Keep Handle Angles When Reshaping Segments)? Noted in the journal as
+/// [`interpolates_handles`] notes its param, and a saved step without it bends as it did before
+/// the preference existed.
+pub(crate) fn keeps_handle_angles(s: &mut Session, p: &Value, cmd: &str) -> Result<bool> {
+    let default = s.prefs.reshape_keeps_handle_angles && !s.replaying();
+    let on = switch_or(p, "keepAngles", default, cmd)?;
+    s.note_journal("keepAngles", json!(on));
+    Ok(on)
+}
+
 /// [`transform_selected`] on the active document's selection, as one undo step `label`. A
 /// transform other than a move also transforms the selected ruler guides
-/// ([`Document::transform_ruler_guides`]). Returns the ids of the guide paths that adds.
-pub(crate) fn transform_anchors(s: &mut Session, label: &str, xf: craft_geom::Affine, sc: Scaling, interpolate: bool) -> Result<Vec<NodeId>> {
+/// ([`Document::transform_ruler_guides`], with the guide paths' boxes turned when `turn_box`). Returns the ids of the
+/// guide paths that adds.
+pub(crate) fn transform_anchors(
+    s: &mut Session,
+    label: &str,
+    xf: craft_geom::Affine,
+    sc: Scaling,
+    interpolate: bool,
+    turn_box: bool,
+) -> Result<Vec<NodeId>> {
     let sel = s.doc()?.selection.clone();
     // As [`transform_selected`] tells a move apart, which moves the guides itself.
     let c = xf.as_coeffs();
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     s.edit(label, |doc, live| {
         transform_selected(doc, &sel, live, &BTreeSet::new(), xf, sc, interpolate)?;
-        Ok(if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf) })
+        Ok(if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, turn_box) })
     })
 }
 
@@ -1032,12 +1051,38 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect::<Result<Vec<_>>>()?,
     );
-    s.edit("Reshape", |d, _| {
+    s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
         *path_mut(d, id)? = data;
         super::object::resnap(d, id);
+        if let Some(path) = d.node(id).and_then(Node::path_data) {
+            forget_lost_points(sel, id, &path.subpaths);
+        }
         Ok(())
     })?;
     ok()
+}
+
+/// Takes the anchors, segments and key anchor of path `id` that its new subpaths `subs` no longer
+/// have out of the selection, and deselects the path when none of its selected anchors is left or
+/// it has no points.
+pub(crate) fn forget_lost_points(sel: &mut Selection, id: NodeId, subs: &[SubPath]) {
+    if let Some(anchors) = sel.anchors.get_mut(&id) {
+        anchors.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.anchors.len()));
+    }
+    if let Some(segments) = sel.segments.get_mut(&id) {
+        segments.retain(|&(s, i)| subs.get(s).is_some_and(|sp| i < sp.segment_count()));
+        if segments.is_empty() {
+            sel.segments.remove(&id);
+        }
+    }
+    if sel.key_anchor.is_some_and(|(key, (s, i))| key == id && !subs.get(s).is_some_and(|sp| i < sp.anchors.len())) {
+        sel.key_anchor = None;
+    }
+    if (sel.contains(id) || sel.anchors.contains_key(&id) || sel.segments.contains_key(&id))
+        && (sel.anchors.get(&id).is_some_and(BTreeSet::is_empty) || subs.iter().all(|sp| sp.anchors.is_empty()))
+    {
+        sel.remove(id);
+    }
 }
 
 /// The compound path enclosing `id`, or `id` itself if it is not inside a compound path.

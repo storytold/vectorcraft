@@ -56,7 +56,7 @@ pub(in super::super) fn layered(ps: &[u8], visible: Imported, trust: bool, illus
                 let have = v.document.patterns.len();
                 let own_palette = use_palette(data, &mut v.document, &mut read);
                 use_brushes(data, &mut v.document, have, &mut v.warnings, &mut read);
-                use_styles(data, &mut v.document, true, 1.0, None, &mut read);
+                use_styles(data, &mut v.document, true, 1.0, None, &mut v.warnings, &mut read);
                 use_symbols(data, &mut v.document, own_palette, None, &mut v.warnings, &mut read);
                 use_variables(data, &mut v.document, &mut v.warnings, &mut read);
                 add_notes(&mut v.warnings, read.notes());
@@ -163,7 +163,12 @@ pub fn layered_ai_with_mismatch(
         all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): they come from its PDF part"));
         all
     };
-    let AiLayers { data, structure, alone, mut text, page_widths, bounding_source } = layers;
+    let AiLayers { data, structure, alone, mut text, page_widths, page_frame } = layers;
+    let (page, bounding_source) = match page_frame {
+        AiPageFrame::Artboard => (Page::Artboard, None),
+        AiPageFrame::BoundingBox(source) => (Page::Artboard, Some(source)),
+        AiPageFrame::CropBox => (Page::CropBox, None),
+    };
     let data = match data {
         Ok(data) => data,
         Err(why) => return (visible, unread(warnings, &why), false, false),
@@ -178,7 +183,7 @@ pub fn layered_ai_with_mismatch(
         let have = visible.patterns.len();
         let own_palette = use_palette(&data, &mut visible, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
-        use_styles(&data, &mut visible, false, unit, Some(&boards), &mut read);
+        use_styles(&data, &mut visible, false, unit, Some(&boards), &mut warnings, &mut read);
         use_symbols(&data, &mut visible, own_palette, Some((unit, boards.as_slice())), &mut warnings, &mut read);
         use_variables(&data, &mut visible, &mut warnings, &mut read);
         add_notes(&mut warnings, read.notes());
@@ -202,7 +207,7 @@ pub fn layered_ai_with_mismatch(
         let have = visible.patterns.len();
         let own_palette = use_palette(&data, &mut visible, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
-        use_styles(&data, &mut visible, false, unit, Some(&boards), &mut read);
+        use_styles(&data, &mut visible, false, unit, Some(&boards), &mut warnings, &mut read);
         let mut all = unread(warnings, why);
         use_symbols(&data, &mut visible, own_palette, Some((unit, boards.as_slice())), &mut all, &mut read);
         use_variables(&data, &mut visible, &mut all, &mut read);
@@ -241,8 +246,8 @@ pub fn layered_ai_with_mismatch(
     let mut visual_mismatch = false;
     let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
-        let page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
-        build_weighing(*structure, &data, Some(page), Page::Artboard, outlined, trust, unit, &mut free, &mut text, &mut visual_mismatch)
+        let visible_page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
+        build_weighing(*structure, &data, Some(visible_page), page, outlined, trust, unit, &mut free, &mut text, &mut visual_mismatch)
     });
     // Layers that waited on the page only for their envelopes of type open alone, as they would
     // have without them, unless one opened live with the layers drawing as the page. Alone, each
@@ -396,10 +401,19 @@ pub fn ai_layers_alone_decoded(
 ) -> Result<(Document, Vec<String>), AiLayers> {
     let data = match decoded {
         Ok(data) => data,
-        Err(why) => return Err(AiLayers { data: Err(why), structure: None, alone: None, text: Box::default(), page_widths, bounding_source: None }),
+        Err(why) => {
+            return Err(AiLayers {
+                data: Err(why),
+                structure: None,
+                alone: None,
+                text: Box::default(),
+                page_widths,
+                page_frame: AiPageFrame::Artboard,
+            });
+        }
     };
     if !has_layers(&data) {
-        return Err(AiLayers { data: Ok(data), structure: None, alone: None, text: Box::default(), page_widths, bounding_source: None });
+        return Err(AiLayers { data: Ok(data), structure: None, alone: None, text: Box::default(), page_widths, page_frame: AiPageFrame::Artboard });
     }
     // An image past the hard limits is read as an unread box, which the PDF part's art replaces.
     let mut structure = match ai::read_over_page(&data, false, names) {
@@ -411,7 +425,7 @@ pub fn ai_layers_alone_decoded(
                 alone: None,
                 text: Box::default(),
                 page_widths,
-                bounding_source: None,
+                page_frame: AiPageFrame::Artboard,
             });
         }
     };
@@ -422,26 +436,41 @@ pub fn ai_layers_alone_decoded(
     // layers open alone as they would have, the envelopes keeping their drawn art ([`layered_ai_from`]).
     if structure.warped_type.has_envelopes() && alone_scale(&structure, &data, pages, unit, &mut text).is_some() {
         let alone = Some((pages.to_vec(), unit));
-        return Err(AiLayers { data: Ok(data), structure: Some(Ok(Box::new(structure))), alone, text, page_widths, bounding_source: None });
+        return Err(AiLayers {
+            data: Ok(data),
+            structure: Some(Ok(Box::new(structure))),
+            alone,
+            text,
+            page_widths,
+            page_frame: AiPageFrame::Artboard,
+        });
     }
     match build_without_page(structure, &data, pages, unit, &mut text) {
         Ok(Ok((doc, notes))) => Ok((doc, notes)),
-        Ok(_) => Err(AiLayers { data: Ok(data), structure: None, alone: None, text, page_widths, bounding_source: None }),
-        Err(structure) => Err(AiLayers { data: Ok(data), structure: Some(Ok(structure)), alone: None, text, page_widths, bounding_source: None }),
+        Ok(_) => Err(AiLayers { data: Ok(data), structure: None, alone: None, text, page_widths, page_frame: AiPageFrame::Artboard }),
+        Err(structure) => {
+            Err(AiLayers { data: Ok(data), structure: Some(Ok(structure)), alone: None, text, page_widths, page_frame: AiPageFrame::Artboard })
+        }
     }
+}
+
+enum AiPageFrame {
+    Artboard,
+    BoundingBox(Box<Rect>),
+    CropBox,
 }
 
 /// A `.ai`'s editing copy decoded, and its layers read when they were, for [`layered_ai_from`]:
 /// what [`ai_layers_alone`] read isn't decoded or read again.
 pub struct AiLayers {
-    bounding_source: Option<Box<Rect>>,
+    page_frame: AiPageFrame,
     /// The editing copy decoded, or why it can't be.
     data: Result<Vec<u8>, String>,
     /// Its layers read with [`ai::read`] as [`layered_ai`] reads them, or why they can't be; `None`
     /// when they are still to be read.
     structure: Option<Result<Box<ai::Structure>, String>>,
     /// The pages and their unit the layers open on without the PDF part, when they wait on it only
-    /// for their envelopes of type ([`ai_layers_alone`]).
+    /// for their envelopes of type ([`ai_layers_alone`]). Selecting a PDF frame clears this fallback.
     alone: Option<(Vec<(f64, f64)>, f64)>,
     /// The text objects' frames and the text document of the editing copy, as far as they were read.
     text: Box<ReadText>,
@@ -458,12 +487,22 @@ impl AiLayers {
     /// An editing copy already decoded (`decoded`, as [`decode_ai_private`] gives it, or why it
     /// can't be).
     pub fn decoded(decoded: Result<Vec<u8>, String>) -> Self {
-        Self { data: decoded, structure: None, alone: None, text: Box::default(), page_widths: Default::default(), bounding_source: None }
+        Self { data: decoded, structure: None, alone: None, text: Box::default(), page_widths: Default::default(), page_frame: AiPageFrame::Artboard }
     }
 
     /// Keep the original PDF frame available when the output is cropped to painted bounds.
     pub fn with_bounding_source(mut self, source: Option<Rect>) -> Self {
-        self.bounding_source = source.map(Box::new);
+        if source.is_some() {
+            self.alone = None;
+        }
+        self.page_frame = source.map_or(AiPageFrame::Artboard, |source| AiPageFrame::BoundingBox(Box::new(source)));
+        self
+    }
+
+    /// Honor the requested Crop Box when the PDF page differs from the editing data's artboard.
+    pub fn with_pdf_crop_box(mut self) -> Self {
+        self.page_frame = AiPageFrame::CropBox;
+        self.alone = None;
         self
     }
 
@@ -583,11 +622,22 @@ fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<
 /// the size of `doc`'s pages in units of `unit` points, else as many times as large as the data's
 /// declared large canvas scale when they are the pages' size at that scale ([`board_scale`]).
 /// `boards`: the editing data's artboards when they were already read. Left as it is when the
-/// editing data has no style this reads. `names` reads the styles' names and keeps the notes on
-/// them.
-fn use_styles(data: &[u8], doc: &mut Document, large_canvas: bool, unit: f64, boards: Option<&[(String, Rect)]>, names: &mut ai::Names) {
-    let (mut styles, canvas) = ai::graphic_styles(data, large_canvas, names);
+/// editing data has no style this reads, with [`ai::STYLES_UNREAD`] added to `warnings` when its
+/// style list isn't empty. `names` reads the styles' names and keeps the notes on them.
+fn use_styles(
+    data: &[u8],
+    doc: &mut Document,
+    large_canvas: bool,
+    unit: f64,
+    boards: Option<&[(String, Rect)]>,
+    warnings: &mut Vec<String>,
+    names: &mut ai::Names,
+) {
+    let (mut styles, canvas, unread) = ai::graphic_styles(data, large_canvas, names);
     if styles.is_empty() {
+        if unread && !warnings.iter().any(|w| w == ai::STYLES_UNREAD) {
+            warnings.push(ai::STYLES_UNREAD.to_string());
+        }
         return;
     }
     if !large_canvas && let Some(k) = data_scale(data, doc, unit, canvas, boards) {

@@ -39,7 +39,7 @@ enum CurvatureOp {
 }
 
 pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
-    use vectorcraft_tools::draw2::{EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move};
+    use vectorcraft_tools::draw2::{EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_move_reflow};
     const C: &str = "path.curvatureEdit";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
@@ -60,6 +60,7 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => EndCurve::parse(f).ok_or_else(|| bad(C, format!("unknown from {f:?}")))?,
     };
     let corner = switch_or(p, "corner", false, C)?;
+    let reflow = switch_or(p, "reflow", false, C)?;
     let op = match str_param(p, "op") {
         Some("move") => CurvatureOp::Move(usize_req(p, "anchor", C)?, to()?),
         Some("insert") => CurvatureOp::Insert(usize_req(p, "segment", C)?, f64_or(p, "t", 0.5), at),
@@ -69,12 +70,16 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
         None => return Err(bad(C, "missing op")),
     };
     let anchor = s.edit("Curvature", |d, sel| {
+        let live_shape = d.node(id).is_some_and(|node| matches!(&node.kind, NodeKind::Path { live: Some(_), .. }));
         let path = path_mut(d, id)?;
         let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
         if matches!(op, CurvatureOp::Extend(_) | CurvatureOp::Close) && sp.closed {
             return Err(EngineError::Other("path is already closed".into()));
         }
         let ai = match op {
+            CurvatureOp::Move(ai, q) if reflow && !live_shape => {
+                curvature_move_reflow(sp, ai, q).then_some(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?
+            }
             CurvatureOp::Move(ai, q) => curvature_move(sp, ai, q).then_some(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?,
             CurvatureOp::Insert(seg, t, q) => {
                 let ai = curvature_insert(sp, seg, t).ok_or_else(|| EngineError::Other("no such segment".into()))?;
@@ -365,10 +370,17 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "invalid delta"));
     }
     let perpendicular = switch_or(p, "perpendicular", false, C)?;
+    let keep_angles = crate::cmd::path::keeps_handle_angles(s, p, C)?;
     s.edit("Reshape", |d, _| {
         with_anchor_path(d, id, |path| {
             let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-            let bent = if perpendicular { sp.bend_segment_perpendicular(seg, t, dv) } else { sp.bend_segment(seg, t, dv) };
+            let bent = if perpendicular {
+                sp.bend_segment_perpendicular(seg, t, dv)
+            } else if keep_angles {
+                sp.bend_segment_keeping_angles(seg, t, dv)
+            } else {
+                sp.bend_segment(seg, t, dv)
+            };
             if !bent {
                 return Err(EngineError::Other("no such segment".into()));
             }
