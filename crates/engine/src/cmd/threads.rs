@@ -643,7 +643,12 @@ fn cut_to_shown(n: &mut Node, ids: &Ids) {
                 head.runs.push(vectorcraft_doc::TextRun::new("", t.first_style()));
             }
             t.runs = head.runs;
-            t.ruby = head.ruby;
+            // Shown art keeps readings over visible base glyphs, including a base that
+            // continues into overflow. Selection copies still require the whole base.
+            t.ruby.retain(|r| r.start < end && r.start < r.end);
+            for r in &mut t.ruby {
+                r.end = r.end.min(end);
+            }
             t.set_paragraph_styles(head.paras);
             refresh_bounds(t);
         }

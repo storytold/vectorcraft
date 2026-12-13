@@ -15707,7 +15707,8 @@ joins text of the paragraph it is pasted into: that paragraph's attributes then 
 when text stands before the caret, and to the last when text stands after it. A final pasted paragraph break leaves the
 following paragraph with the destination's attributes. Reflow of threaded text carries ruby with its base characters,
 keeping each base together across frame boundaries. Converting a frame recovers only text beyond its rendered boundary;
-ruby spanning that cut is omitted. On the canvas, Paste makes point type. Paste Without Formatting, and a
+ruby spanning that cut is omitted from recovered overflow. Extracted visible art keeps readings over its visible base
+characters. On the canvas, Paste makes point type. Paste Without Formatting, and a
 paste after something else was copied, take the surrounding text's formatting.
 
 `text.editRange` takes the same: `paras`, one saved paragraph style object for each paragraph the new text is in, and

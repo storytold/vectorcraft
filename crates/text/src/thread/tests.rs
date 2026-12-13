@@ -1139,7 +1139,9 @@ fn ruby_inside_multibyte_characters_flows_past_an_empty_frame() {
     let parts = distribute_fragment(db, &[&a, &b, &c], &fragment, false, ListCounts::default());
     assert_eq!(parts.iter().flat_map(|p| &p.runs).map(|r| r.text.as_str()).collect::<String>(), text);
     assert_eq!(runs_len(&parts[1].runs), 0);
-    for part in &parts {
+    assert_eq!(parts.len(), 3);
+    for (part, expected_ruby_count) in parts.iter().zip([0, 0, 1]) {
+        assert_eq!(part.ruby.len(), expected_ruby_count);
         let text: String = part.runs.iter().map(|r| r.text.as_str()).collect();
         assert!(part.ruby.iter().all(|r| text.is_char_boundary(r.start) && text.is_char_boundary(r.end)));
     }

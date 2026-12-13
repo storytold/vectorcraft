@@ -875,7 +875,13 @@ fn copied_last_frame_keeps_the_text_it_renders_across_a_ruby_base() {
     keep_shown_text(d, &mut art);
     let NodeKind::Text(t) = &art.kind else { panic!("not area type") };
     assert_eq!(t.plain_text(), plain[..cut], "copy includes every rendered base character");
-    assert_eq!(t.ruby, [from.ruby[0].clone()], "only wholly visible ruby stays in the copy");
+    assert_eq!(t.ruby, [from.ruby[0].clone(), vectorcraft_doc::RubySpan { end: cut, ..from.ruby[1].clone() }]);
+    assert_eq!(vectorcraft_text::edit::copy_range(from, 0, cut).ruby, [from.ruby[0].clone()], "selections still require the whole base");
+    let copied = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    assert_eq!(copied.ruby.len(), laid.ruby.len(), "shown readings survive extraction");
+    for (a, b) in copied.ruby.iter().zip(&laid.ruby) {
+        assert_eq!(a.outline, b.outline, "shown reading geometry stays intact");
+    }
     assert_eq!(text(&s, c), plain, "copy leaves the story intact");
 
     let (mut s, [_, _, c]) = three_frames(&TEXT.repeat(12), 1.0);

@@ -299,11 +299,12 @@ impl Pen<'_> {
 }
 
 /// Advance of a tab at pen position `x`: up to the next stop after it (explicit stops first, then
-/// every ½ inch), and the leader of that stop (default stops have none). Right, centre and decimal
+/// every `interval` points), and the leader of that stop (default stops have none). Right, centre and decimal
 /// stops align the text drawn after the tab (`rest`, in drawing order, up to the next tab) on the
 /// stop.
 pub(super) fn tab_advance<'t, 'g>(
     tabs: &'t [vectorcraft_doc::TabStop],
+    interval: f64,
     origin: f64,
     x: f64,
     rest: impl IntoIterator<Item = &'g SGlyph>,
@@ -337,7 +338,7 @@ pub(super) fn tab_advance<'t, 'g>(
     let (at, leader) = explicit.unwrap_or_else(|| {
         let last = tabs.iter().map(|t| t.position).fold(0.0, f64::max).max(0.0);
         let base = rel.max(last);
-        (((base / vectorcraft_doc::text::DEFAULT_TAB_INTERVAL).floor() + 1.0) * vectorcraft_doc::text::DEFAULT_TAB_INTERVAL, "")
+        (((base / interval).floor() + 1.0) * interval, "")
     });
     ((at - rel).max(0.0), leader)
 }
@@ -353,11 +354,18 @@ pub(super) fn drawn_after_tab<'g>(sg: &'g [SGlyph], drawn: &'g [usize], k: usize
 /// drawn after them, not the width of their glyph. The tab of a list marker (length 0) keeps its
 /// own width. With `end_trim` (a glyph index and an amount), that glyph is set that much narrower
 /// where it is drawn (a line's end trim), before the tabs drawn after it take their stops.
-pub(super) fn drawn_width(sg: &[SGlyph], drawn: &[usize], tabs: &[vectorcraft_doc::TabStop], x_start: f64, end_trim: Option<(usize, f64)>) -> f64 {
+pub(super) fn drawn_width(
+    sg: &[SGlyph],
+    drawn: &[usize],
+    tabs: &[vectorcraft_doc::TabStop],
+    interval: f64,
+    x_start: f64,
+    end_trim: Option<(usize, f64)>,
+) -> f64 {
     let mut x = x_start;
     for (k, j, g) in drawn.iter().enumerate().filter_map(|(k, &j)| sg.get(j).map(|g| (k, j, g))) {
         x += if g.ch == '\t' && g.len > 0 {
-            tab_advance(tabs, 0.0, x, drawn_after_tab(sg, drawn, k)).0
+            tab_advance(tabs, interval, 0.0, x, drawn_after_tab(sg, drawn, k)).0
         } else {
             g.adv - end_trim.filter(|&(at, _)| at == j).map_or(0.0, |(_, trim)| trim)
         };
@@ -525,6 +533,7 @@ pub(super) fn break_line<'k>(
     i: usize,
     width: f64,
     tabs: &[vectorcraft_doc::TabStop],
+    interval: f64,
     x_start: f64,
     hyphenate: Option<(&HyphenationOptions, f64)>,
     burasagari: Burasagari,
@@ -562,13 +571,9 @@ pub(super) fn break_line<'k>(
     explicit.dedup();
     let last_explicit = tabs.iter().map(|t| t.position).fold(0.0, f64::max).max(0.0);
     let nth_stop = |n: usize| -> f64 {
-        use vectorcraft_doc::text::DEFAULT_TAB_INTERVAL;
         match n.checked_sub(1) {
             None => 0.0,
-            Some(k) => explicit
-                .get(k)
-                .copied()
-                .unwrap_or_else(|| ((last_explicit / DEFAULT_TAB_INTERVAL).floor() + (n - explicit.len()) as f64) * DEFAULT_TAB_INTERVAL),
+            Some(k) => explicit.get(k).copied().unwrap_or_else(|| ((last_explicit / interval).floor() + (n - explicit.len()) as f64) * interval),
         }
     };
     let mut last_break: Option<(usize, bool)> = None;
@@ -608,7 +613,7 @@ pub(super) fn break_line<'k>(
         let cluster_width: f64 = if is_tab {
             tabbed = true;
             tabs_read += 1;
-            tab_advance(tabs, 0.0, x_start + x, g.get(cluster_end..).unwrap_or_default()).0
+            tab_advance(tabs, interval, 0.0, x_start + x, g.get(cluster_end..).unwrap_or_default()).0
         } else {
             g[j..cluster_end].iter().map(|glyph| glyph.adv).sum()
         };

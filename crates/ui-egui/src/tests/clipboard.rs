@@ -1071,3 +1071,45 @@ fn refused_typing_commit_does_not_copy_or_cut_stale_text() {
     assert_eq!(app.session.clipboard.text().as_deref(), Some("Pending"));
     assert_eq!(type_at(&app, source).plain_text(), "Pending");
 }
+
+/// A plain paste and an unrelated clipboard paste cannot reuse an injected tool fragment.
+#[test]
+fn type_paste_clears_unselected_tool_fragments() {
+    let _guard = TEST_CLIP_LOCK.lock().unwrap();
+    for plain in [false, true] {
+        let (mut app, _) = super::sysclip::app();
+        let into = new_type(&mut app, "x");
+        edit_type(&mut app, into, 1, 1);
+        let fragment = vectorcraft_doc::TypeFragment {
+            runs: vec![vectorcraft_doc::TextRun::new("A", vectorcraft_doc::CharStyle { size: 36.0, ..Default::default() })],
+            ..Default::default()
+        };
+        app.session.set_tool_option("copy", &json!(fragment));
+        crate::panels::character::text_paste(&mut app, Some("A".into()), plain);
+        let pasted = type_at(&app, into);
+        assert_eq!(pasted.plain_text(), "xA");
+        assert!(!pasted.runs.is_empty());
+        assert!(pasted.runs.iter().all(|r| r.style.size == 12.0));
+        // A later input with the same text also keeps the insertion style.
+        let view = app.view_info();
+        app.session.tool_text("A", view).unwrap();
+        let typed = type_at(&app, into);
+        assert!(!typed.runs.is_empty());
+        assert!(typed.runs.iter().all(|r| r.style.size == 12.0));
+        app.session.set_tool_option("copy", &json!(fragment));
+        crate::panels::character::text_paste(&mut app, Some(String::new()), plain);
+        app.session.tool_text("A", view).unwrap();
+        let typed = type_at(&app, into);
+        assert!(!typed.runs.is_empty());
+        assert!(typed.runs.iter().all(|r| r.style.size == 12.0));
+        // A rejected control character cannot leave a stale fragment for later input.
+        app.session.set_tool_option("copy", &json!(fragment));
+        let before = type_at(&app, into);
+        crate::panels::character::text_paste(&mut app, Some("\0".into()), plain);
+        assert_eq!(type_at(&app, into), before);
+        app.session.tool_text("A", view).unwrap();
+        let typed = type_at(&app, into);
+        assert!(!typed.runs.is_empty());
+        assert!(typed.runs.iter().all(|r| r.style.size == 12.0));
+    }
+}

@@ -2255,3 +2255,40 @@ fn copied_ruby_ignores_invalid_and_partial_base_ranges() {
     assert_eq!(fragment.ruby, [vectorcraft_doc::RubySpan { start: 0, end: 2, ..valid }]);
     assert!(crate::edit::copy_range(&t, 2, 2).ruby.is_empty());
 }
+
+/// Copying scales the implicit grid, including the stops beyond an explicit stop.
+#[test]
+fn fragment_scaling_keeps_default_tab_positions() {
+    for explicit in [false, true] {
+        let mut t = TextObject::point(Point::ZERO, "\tb\tc\td", style(12.0));
+        if explicit {
+            t.para.tabs.push(vectorcraft_doc::TabStop { position: 20.0, align: Default::default(), leader: String::new(), align_on: '.' });
+        }
+        t.xf = Affine::scale(2.0);
+        let f = edit::copy_range(&t, 0, usize::MAX);
+        let shown = t.fragment_to_document(f.clone());
+        let mut pasted = TextObject::point(Point::ZERO, "", style(12.0));
+        pasted.runs = shown.runs.clone();
+        pasted.set_paragraph_styles(shown.paras.clone());
+        let positions = |t: &TextObject| {
+            layout(db(), t).glyphs.iter().filter(|g| g.len > 0 && (g.byte == 1 || g.byte == 3 || g.byte == 5)).map(|g| g.origin.x).collect::<Vec<_>>()
+        };
+        let original = positions(&t);
+        let copied = positions(&pasted);
+        assert_eq!(original.len(), 3);
+        assert_eq!(copied.len(), original.len());
+        for (a, b) in original.iter().zip(&copied) {
+            assert!((a * 2.0 - b).abs() < 1e-6, "{original:?} -> {copied:?}");
+        }
+        // The implicit interval also controls wrapping, not only final tab placement.
+        pasted.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Rect::new(0.0, 0.0, 140.0, 300.0).to_path(0.1)) };
+        let scaled_lines = layout(db(), &pasted).lines.len();
+        pasted.para.default_tab_interval = None;
+        assert!(scaled_lines > layout(db(), &pasted).lines.len(), "the larger implicit grid wraps sooner");
+        assert_eq!(t.fragment_from_document(shown), f);
+        t.xf = Affine::IDENTITY;
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+        t.xf = Affine::scale(0.0);
+        assert_eq!(t.fragment_to_document(f.clone()), f);
+    }
+}

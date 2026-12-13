@@ -970,3 +970,45 @@ fn fragment_append_ignores_invalid_ruby_ranges() {
     assert_eq!(first.text(), "漢字");
     assert_eq!(first.ruby, [first_reading, RubySpan { start: "漢".len(), end: "漢字".len(), ..next_reading }]);
 }
+
+/// Nested lists scale their effective indent and keep identity and same-object conversions.
+#[test]
+fn fragment_scaling_keeps_nested_list_indent() {
+    for vertical in [false, true] {
+        for level in [1, 2, 4] {
+            let mut t = TextObject::point(Point::ZERO, "a", CharStyle::default());
+            t.vertical = vertical;
+            let mut list = ParaList::bulleted(Bullet::Dot);
+            list.level = level;
+            t.para.list = Some(list);
+            t.para.left_indent = 18.0;
+            let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ..Default::default() };
+            assert_eq!(t.fragment_to_document(f.clone()), f);
+            t.xf = Affine::scale(2.0);
+            let shown = t.fragment_to_document(f.clone());
+            assert_eq!(shown.paras[0].laid_out_left_indent(), t.para.laid_out_left_indent() * 2.0);
+            assert_eq!(t.fragment_from_document(shown), f);
+            t.xf = Affine::scale(0.0);
+            assert_eq!(t.fragment_to_document(f.clone()), f);
+            // A change only across lines keeps even a tiny along-line indent exactly.
+            t.xf = if vertical { Affine::scale_non_uniform(2.0, 1.0) } else { Affine::scale_non_uniform(1.0, 2.0) };
+            let mut tiny = f;
+            tiny.paras[0].left_indent = 1e-10;
+            assert_eq!(t.fragment_to_document(tiny.clone()).paras[0].left_indent, tiny.paras[0].left_indent);
+        }
+    }
+}
+
+/// Implicit grids survive serialization; invalid saved intervals use the standard grid.
+#[test]
+fn paragraph_tab_interval_validates_saved_values() {
+    for value in [None, Some(0.0), Some(-1.0), Some(f64::INFINITY), Some(f64::NAN)] {
+        let p = ParaStyle { default_tab_interval: value, ..Default::default() };
+        assert_eq!(p.tab_interval(), DEFAULT_TAB_INTERVAL);
+    }
+    let p = ParaStyle { default_tab_interval: Some(72.0), ..Default::default() };
+    let saved = serde_json::to_string(&p).unwrap();
+    assert_eq!(serde_json::from_str::<ParaStyle>(&saved).unwrap(), p);
+    let old: ParaStyle = serde_json::from_str("{}").unwrap();
+    assert_eq!(old.tab_interval(), DEFAULT_TAB_INTERVAL);
+}

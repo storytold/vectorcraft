@@ -70,7 +70,12 @@ impl TypeFragment {
         let across = scale.points * scale.horizontal;
         let (along, between) = if vertical { (scale.points, across) } else { (across, scale.points) };
         for para in &mut self.paras {
-            for v in [&mut para.left_indent, &mut para.right_indent, &mut para.first_line_indent, &mut para.hyphenation.zone] {
+            let level = para.list.map_or(0.0, |l| l.level_indent());
+            // Scale the effective indent without canceling small values when along is one.
+            para.left_indent = near(para.left_indent * along + level * (along - 1.0));
+            let interval = near(para.tab_interval() * along);
+            para.default_tab_interval = (interval != super::DEFAULT_TAB_INTERVAL).then_some(interval);
+            for v in [&mut para.right_indent, &mut para.first_line_indent, &mut para.hyphenation.zone] {
                 *v = near(*v * along);
             }
             for v in [&mut para.space_before, &mut para.space_after] {
@@ -86,7 +91,7 @@ impl TypeFragment {
 
 impl TextObject {
     /// `f`, copied from this object, at the size it has in the document: the object's scale is
-    /// taken into it. As stored when the object's transform is collapsed.
+    /// taken into its character dimensions, paragraph distances and inline offsets.
     pub fn fragment_to_document(&self, f: TypeFragment) -> TypeFragment {
         self.style_scale().and_then(|s| f.clone().scaled(s, self.vertical)).unwrap_or(f)
     }

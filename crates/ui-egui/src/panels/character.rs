@@ -938,6 +938,8 @@ pub(crate) fn text_paste(app: &mut VectorcraftApp, s: Option<String>, plain: boo
         // The native menu can't read the system clipboard.
         None => app.session.clipboard.text().unwrap_or_default(),
     };
+    // A paste owns the fragment for this input only, including an empty clipboard.
+    app.session.set_tool_option("copy", &json!([]));
     if !s.is_empty() {
         // What the Type tool copied last, while the clipboard still holds it.
         let copied = if !plain && app.type_paste_has_our_clipboard() { app.session.clipboard.type_range.clone() } else { None };
