@@ -55,6 +55,7 @@ impl<'a> Exporter<'a> {
             images: HashMap::new(),
             image_left_out: None,
             piece_image: None,
+            mask_alphas: HashMap::new(),
             warp_size: None,
             brushes: None,
             knockout: doc.page_knockout,
