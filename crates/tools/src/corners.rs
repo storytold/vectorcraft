@@ -6,7 +6,8 @@
 //! also shows the widgets of the corners it did not pick, drawn apart from the picked ones, so a
 //! click or Shift-click on any of them picks it (#1232); a plain click on a picked one keeps the
 //! picks, so a double-click opens Corners for all of them; dragging or Alt-clicking one that is
-//! not picked adds its corner to the edit. Alt-clicking a widget cycles their corner
+//! not picked edits its corner alone, and the picked corners keep their radii (with Shift, it
+//! adds its corner to the edit). Alt-clicking a widget cycles their corner
 //! kind (round, inverted round, chamfer), as the Up and Down arrows do while one is dragged
 //! (#2898); double-clicking one opens the Corners dialog with Direct Selection and shows the
 //! Transform panel with the Selection tool. The
@@ -353,7 +354,8 @@ pub struct CornerDrag {
     at: Point,
     /// Direct Selection: what a click (no drag) on the pressed widget selects.
     click: Option<CornerClick>,
-    /// The pressed widget's corner was not picked: the press adds it to the edit.
+    /// The pressed widget's corner was not picked: the press edits it alone, or with Shift adds it
+    /// to the edit.
     unpicked: bool,
     /// The corner kind the Up and Down arrows picked during the drag, which it sets with the
     /// radius (#2898); None: the corners keep theirs.
@@ -441,8 +443,14 @@ impl CornerDrag {
                 Some(CornerClick { id: path.id, anchors, mode })
             })
             .flatten();
-        // Pressing a widget whose corner is not picked adds that corner to what the press edits;
-        // the press does not pick it.
+        // Pressing a widget whose corner is not picked edits that corner alone, as a click on it
+        // picks it alone, so the picked corners keep their radii and kinds; with Shift the press
+        // adds it to the picked corners. The press does not pick it.
+        if unpicked && !ev.mods.shift {
+            for w in widgets.paths.iter_mut().flat_map(|path| path.widgets.iter_mut()) {
+                w.picked = false;
+            }
+        }
         if let Some(w) = widgets.paths.get_mut(widget.0).and_then(|path| path.widgets.get_mut(widget.1)) {
             w.picked = true;
         }

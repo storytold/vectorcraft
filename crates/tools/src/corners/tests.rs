@@ -1,6 +1,6 @@
 use super::*;
 use crate::testutil::*;
-use crate::{Mods, PointerKind};
+use crate::{Mods, PointerKind, ToolKey};
 use vectorcraft_doc::{Appearance, Node};
 
 /// A live 100 × 100 rectangle at (100, 100) with corner radius `r`.
@@ -343,51 +343,64 @@ fn two_rects() -> (Document, NodeId, NodeId) {
     (d, a, b)
 }
 
-/// #1232: with some corners picked, a press on a widget that is not picked adds its corner to what
-/// the press edits: a drag rounds it with the picked ones and an Alt-click cycles their kind, and
-/// the press picks nothing. A drag on a picked widget edits the picked corners alone. A plain
-/// click on a widget not picked picks its corner alone, and on a picked one keeps the picks, so a
-/// double-click on a picked widget opens Corners for every picked corner.
+/// #1232: with some corners picked, a press on a widget that is not picked edits its corner alone:
+/// a drag rounds it and an Alt-click cycles its kind, the picked corners are left as they are, and
+/// the press picks nothing. With Shift the press adds its corner to the picked ones. A drag on a
+/// picked widget edits the picked corners alone. A plain click on a widget not picked picks its
+/// corner alone, and on a picked one keeps the picks, so a double-click on a picked widget opens
+/// Corners for every picked corner.
 #[test]
-fn a_press_on_a_widget_not_picked_edits_it_with_the_picked_corners() {
+fn a_press_on_a_widget_not_picked_edits_its_corner_alone() {
     let (d, id) = live_rect(0.0, Affine::translate((100.0, 100.0)));
     // The top-left and bottom-right corners picked.
     let mut s = selected(id);
     s.anchors.insert(id, [(0, 0), (0, 2)].into());
     let p = paint();
     let cx = cx(&d, &s, &p);
-    let preview = |at: (f64, f64), to: (f64, f64)| {
+    let preview = |at: (f64, f64), to: (f64, f64), mods: Mods| {
         let mut t = crate::create("directSelection");
-        assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.0, at.1)).is_empty());
-        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, to.0, to.1));
+        assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, at.0, at.1).with_mods(mods)).is_empty());
+        let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, to.0, to.1).with_mods(mods));
         assert_eq!(a[0], Action::Begin("Corner Radius".into()));
-        assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, to.0, to.1)), vec![Action::Commit], "one undo step");
+        assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, to.0, to.1).with_mods(mods)), vec![Action::Commit], "one undo step");
         a[1].clone()
     };
-    // The top-right widget (not picked) dragged in: corners 0, 1 and 2 round.
+    let (plain, shift) = (Mods::default(), Mods { shift: true, ..Mods::default() });
+    // The top-right widget (not picked) dragged in: corner 1 alone rounds.
     assert_eq!(
-        preview((190.0, 110.0), (175.0, 125.0)),
+        preview((190.0, 110.0), (175.0, 125.0), plain),
+        Action::Preview("object.setLiveShape".into(), json!({"id": id.0, "radius": 15.0, "corners": [1]}))
+    );
+    // Shift-dragged in: corners 0, 1 and 2 round.
+    assert_eq!(
+        preview((190.0, 110.0), (175.0, 125.0), shift),
         Action::Preview("object.setLiveShape".into(), json!({"id": id.0, "radius": 15.0, "corners": [0, 1, 2]}))
     );
     // The top-left widget (picked) dragged in: corners 0 and 2 alone.
     assert_eq!(
-        preview((110.0, 110.0), (125.0, 125.0)),
+        preview((110.0, 110.0), (125.0, 125.0), plain),
         Action::Preview("object.setLiveShape".into(), json!({"id": id.0, "radius": 15.0, "corners": [0, 2]}))
     );
-    // With three picked, the fourth widget's drag edits every corner, named one by one: without
-    // `corners`, the command would edit the three the selection picks.
+    // With three picked, the fourth widget's Shift-drag edits every corner, named one by one:
+    // without `corners`, the command would edit the three the selection picks.
     let mut three = selected(id);
     three.anchors.insert(id, [(0, 0), (0, 1), (0, 2)].into());
     let cx3 = crate::testutil::cx(&d, &three, &p);
     let mut t = crate::create("directSelection");
-    t.pointer(&cx3, &PointerEvent::new(PointerKind::Down, 110.0, 190.0));
-    let a = t.pointer(&cx3, &PointerEvent::new(PointerKind::Drag, 125.0, 175.0));
+    t.pointer(&cx3, &PointerEvent::new(PointerKind::Down, 110.0, 190.0).with_mods(shift));
+    let a = t.pointer(&cx3, &PointerEvent::new(PointerKind::Drag, 125.0, 175.0).with_mods(shift));
     assert_eq!(a[1], Action::Preview("object.setLiveShape".into(), json!({"id": id.0, "radius": 15.0, "corners": [0, 1, 2, 3]})));
-    // An Alt-click on the bottom-left widget (not picked) cycles the kind of 0, 2 and 3.
+    // An Alt-click on the bottom-left widget (not picked) cycles the kind of 3 alone.
     let alt = Mods { alt: true, ..Mods::default() };
     let mut t = crate::create("directSelection");
     t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 110.0, 190.0).with_mods(alt));
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 110.0, 190.0).with_mods(alt));
+    assert_eq!(a, vec![Action::Exec("object.setLiveShape".into(), json!({"id": id.0, "kind": "invertedRound", "corners": [3]}))]);
+    // With Shift, the Alt-click cycles the kind of corners 0, 2 and 3.
+    let shift_alt = Mods { shift: true, ..alt };
+    let mut t = crate::create("directSelection");
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 110.0, 190.0).with_mods(shift_alt));
+    let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 110.0, 190.0).with_mods(shift_alt));
     assert_eq!(a, vec![Action::Exec("object.setLiveShape".into(), json!({"id": id.0, "kind": "invertedRound", "corners": [0, 2, 3]}))]);
     // A double-click on it opens Corners for its corner alone, which its first click picks.
     let a = crate::create("directSelection").pointer(&cx, &PointerEvent::new(PointerKind::DoubleClick, 110.0, 190.0));
@@ -405,6 +418,27 @@ fn a_press_on_a_widget_not_picked_edits_it_with_the_picked_corners() {
     assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 110.0, 110.0)).is_empty());
     let a = crate::create("directSelection").pointer(&cx, &PointerEvent::new(PointerKind::DoubleClick, 110.0, 110.0));
     assert_eq!(a, vec![Action::Dialog(DIALOG.into(), json!({"id": id.0, "corners": [0, 2]}))]);
+}
+
+/// #1232, #2898: Up while a widget not picked is pressed changes its corner's kind alone;
+/// with Shift held on the press, it includes the picked corners.
+#[test]
+fn an_arrow_while_a_widget_not_picked_is_pressed_edits_its_corner_alone() {
+    let (d, id) = live_rect(0.0, Affine::translate((100.0, 100.0)));
+    let mut s = selected(id);
+    s.anchors.insert(id, [(0, 0), (0, 2)].into());
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    for (mods, corners) in [(Mods::default(), json!([1])), (Mods { shift: true, ..Mods::default() }, json!([0, 1, 2]))] {
+        let mut t = crate::create("directSelection");
+        assert!(t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 190.0, 110.0).with_mods(mods)).is_empty());
+        let a = t.key(&cx, ToolKey::Up, Mods::default());
+        let Action::Preview(command, params) = &a[1] else { panic!("not a preview: {a:?}") };
+        assert_eq!(command, "object.setLiveShape");
+        assert_eq!(params["corners"], corners);
+        assert_eq!(params["kind"], "invertedRound");
+        assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 190.0, 110.0).with_mods(mods)), vec![Action::Commit]);
+    }
 }
 
 /// #1232: over a widget whose corner is not picked, the end of a selected anchor's direction
@@ -473,7 +507,8 @@ fn a_nearer_anchor_over_a_widget_not_picked_takes_the_press() {
 /// #1232: corners are picked across paths. With a corner of one rectangle picked and the other
 /// rectangle selected whole, a Shift-click on a widget of either toggles that corner and keeps the
 /// rest of the selection: on the whole rectangle it deselects the corner and leaves the other
-/// three selected. A drag on a widget not picked edits it with every picked corner of both.
+/// three selected. A Shift-drag on a widget not picked edits it with every picked corner of both,
+/// and a plain drag edits its corner alone.
 #[test]
 fn widgets_are_picked_across_paths() {
     let (d, a, b) = two_rects();
@@ -501,14 +536,19 @@ fn widgets_are_picked_across_paths() {
         click(Point::new(190.0, 110.0)),
         vec![Action::Exec("select.anchors".into(), json!({"id": a.0, "anchors": [[0, 1]], "mode": "toggle"}))]
     );
-    // Dragging the first rectangle's bottom-left widget (not picked).
+    // Shift-dragging the first rectangle's bottom-left widget (not picked) edits it with the picks.
     let mut t = crate::create("directSelection");
-    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 110.0, 190.0));
-    let out = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 125.0, 175.0));
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 110.0, 190.0).with_mods(shift));
+    let out = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 125.0, 175.0).with_mods(shift));
     assert_eq!(
         out[1],
         Action::Preview("object.setLiveShape".into(), json!({"items": [{"id": a.0, "corners": [0, 3]}, {"id": b.0}], "radius": 15.0}))
     );
+    // Dragged without Shift, it edits its corner alone and leaves the second rectangle as it is.
+    let mut t = crate::create("directSelection");
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 110.0, 190.0));
+    let out = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 125.0, 175.0));
+    assert_eq!(out[1], Action::Preview("object.setLiveShape".into(), json!({"id": a.0, "corners": [3], "radius": 15.0})));
     // Both selected whole: a Shift-click still picks that corner alone (#5188).
     let both = {
         let mut s = selected(a);
