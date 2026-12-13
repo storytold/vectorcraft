@@ -435,8 +435,9 @@ impl VectorcraftApp {
         }
         let first_reading = self.canvas.host_caps_lock.is_none();
         self.canvas.host_caps_lock = Some(on);
-        // A `view.capsLock` call that ran before the first reading stays in place; that reading is only the baseline.
-        if first_reading && self.session.caps_lock {
+        // A `view.capsLock` call that set the state before the first reading stays in place, whichever value it set;
+        // that reading is only the baseline.
+        if first_reading && self.session.caps_lock_set {
             return;
         }
         if self.session.caps_lock != on
