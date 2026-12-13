@@ -561,10 +561,10 @@ struct Measured {
     bounds: Option<Option<Rect>>,
     oriented: Option<Option<OrientedBox>>,
     by_object: HashMap<NodeId, Option<Option<Rect>>>,
-    /// Visual source bounds by node and optional appearance item, independent of Use Preview Bounds.
-    raster_sources: HashMap<(NodeId, Option<usize>), Option<Rect>>,
+    /// Visual source bounds by node address and optional appearance item, independent of Use Preview Bounds.
+    raster_sources: HashMap<(usize, Option<usize>), Option<Rect>>,
     /// Evaluated container art for raster margins, before measuring its potentially shared ids.
-    raster_art: HashMap<NodeId, Option<std::sync::Arc<Node>>>,
+    raster_art: HashMap<usize, Option<std::sync::Arc<Node>>>,
     /// [`painted_bounds`] in Preview and in Outline view.
     painted: [Option<Option<Rect>>; 2],
     /// [`selected_part_boxes`].
@@ -957,7 +957,7 @@ fn over_raster_margin_with_evaluator(
         cx,
         p,
         |n, item| {
-            *entry.raster_sources.entry((n.id, item)).or_insert_with(|| {
+            *entry.raster_sources.entry((n as *const Node as usize, item)).or_insert_with(|| {
                 measured += 1;
                 source(n, item)
             })
@@ -965,7 +965,7 @@ fn over_raster_margin_with_evaluator(
         |n| {
             entry
                 .raster_art
-                .entry(n.id)
+                .entry(n as *const Node as usize)
                 .or_insert_with(|| {
                     evaluated += 1;
                     evaluate(n).map(std::sync::Arc::new)
@@ -986,6 +986,107 @@ fn raster_source(n: &Node, item: Option<usize>, measure: &mut impl FnMut(&Node) 
     } else {
         measure(n)
     }
+}
+
+/// Qualify raster rectangles against painted path geometry. Hard shadows follow their offsets;
+/// soft effects, brushed strokes, 3D effects, unevaluated live art and intrinsic contents retain conservative support bounds.
+fn raster_coverage(
+    cx: &ToolContext,
+    n: &Node,
+    p: Point,
+    budget: &mut usize,
+    evaluate: &mut dyn FnMut(&Node) -> Option<std::sync::Arc<Node>>,
+) -> bool {
+    use craft_geom::Shape;
+    use vectorcraft_effects::RasterFx;
+    if *budget == 0 {
+        return true;
+    }
+    *budget -= 1;
+    if !n.visible || n.opacity <= 0.0 {
+        return false;
+    }
+    if let Some(mask) = n.extras().mask.as_deref().filter(|m| !m.disabled)
+        && crate::xform::eyedropper::sample_mask_value(cx, mask, p).is_some_and(|v| v <= 0.0)
+    {
+        return false;
+    }
+    // These children describe source art, not the distorted, interpolated or repeated result.
+    // Until that result is evaluated, its source silhouettes cannot establish a hole.
+    if matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::Blend { .. } | NodeKind::Repeat(_)) {
+        return true;
+    }
+    // Visual bounds project 3D faces, while geometry evaluation leaves 3D effects on the
+    // source art. Its unprojected path cannot establish a hole in the painted result.
+    let projects = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|e| e.visible && vectorcraft_effects::is_three_d(&e.id));
+    if projects(&n.appearance.effects) || n.appearance.items.iter().any(|i| projects(i.effects())) {
+        return true;
+    }
+    if vectorcraft_effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::has_geometry(i.effects())) {
+        return match evaluate(n) {
+            Some(art) => raster_coverage(cx, &art, p, budget, evaluate),
+            None => true,
+        };
+    }
+    fn stack(fx: &[RasterFx], p: Point, budget: &mut usize, source: &mut dyn FnMut(Point, &mut usize) -> bool) -> bool {
+        let Some((last, rest)) = fx.split_last() else {
+            return source(p, budget);
+        };
+        if *budget == 0 {
+            return true;
+        }
+        *budget -= 1;
+        match last {
+            RasterFx::DropShadow { dx, dy, blur, opacity, .. } if *blur == 0.0 => {
+                stack(rest, p, budget, source) || (*opacity > 0.0 && stack(rest, p - Vec2::new(*dx, *dy), budget, source))
+            }
+            // The broad phase has already restricted these effects to their support bounds.
+            _ => true,
+        }
+    }
+    let fx = vectorcraft_effects::raster_effects(&n.appearance.effects);
+    stack(&fx, p, budget, &mut |p, budget| {
+        if !matches!(n.kind, NodeKind::Compound { .. })
+            && let Some(children) = n.children()
+        {
+            let clipped = !n.clips()
+                || children.first().and_then(|c| vectorcraft_effects::clip_outline(c)).is_some_and(|(bp, rule)| {
+                    let w = bp.winding(p);
+                    match rule {
+                        craft_geom::FillRule::NonZero => w != 0,
+                        craft_geom::FillRule::EvenOdd => w % 2 != 0,
+                    }
+                });
+            if clipped && children.iter().any(|c| raster_coverage(cx, c, p, budget, evaluate)) {
+                return true;
+            }
+        }
+        let Some(bp) = n.stroke_path() else {
+            // Intrinsic content and container appearances need their existing conservative bounds.
+            return n.children().is_none() || n.appearance.items.iter().any(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none());
+        };
+        let rule = match &n.kind {
+            NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+            _ => craft_geom::FillRule::NonZero,
+        };
+        n.appearance.items.iter().any(|item| {
+            if !item.visible() || item.opacity() <= 0.0 || item.paint().is_none() {
+                return false;
+            }
+            stack(&vectorcraft_effects::raster_effects(item.effects()), p, budget, &mut |p, _| match item {
+                vectorcraft_doc::AppearanceItem::Fill(_) => {
+                    let w = bp.winding(p);
+                    match rule {
+                        craft_geom::FillRule::NonZero => w != 0,
+                        craft_geom::FillRule::EvenOdd => w % 2 != 0,
+                    }
+                }
+                // Brush pieces can paint beyond the ordinary stroke tested by hits(). The
+                // broad phase still limits their coverage to the source/effect bounds.
+                vectorcraft_doc::AppearanceItem::Stroke(stroke) => stroke.brush.is_some() || stroke.hits(&bp, rule, p, 0.0),
+            })
+        })
+    })
 }
 
 fn raster_margin_walk(
@@ -1066,21 +1167,13 @@ fn raster_margin_walk(
         if !need_source && !has_raster(n) {
             return (Vec::new(), false);
         }
-        // Cache evaluated art only for original nodes. Transformed copies can share ids but
-        // occupy different boxes, so their evaluation and source measurements stay local.
+        // Node addresses distinguish evaluated copies that share ids but occupy different boxes.
+        // The memo retains their root art and drops all measurements on a revision change.
         if (vectorcraft_effects::has_geometry(&n.appearance.effects)
             || n.appearance.items.iter().any(|i| vectorcraft_effects::has_geometry(i.effects())))
             && let Some(art) = evaluate(n)
         {
-            let symbols = cx.doc.symbol_boxes();
-            return walk(
-                cx,
-                &art,
-                p,
-                need_source,
-                &mut |n, item| raster_source(n, item, &mut |n| vectorcraft_effects::preview::visual_bounds(&symbols, n)),
-                &mut |n| vectorcraft_effects::evaluate_container(Some(cx.doc), n).map(std::sync::Arc::new),
-            );
+            return walk(cx, &art, p, need_source, measure, evaluate);
         }
         let effects = |e: &[vectorcraft_doc::Effect]| {
             vectorcraft_effects::raster_effects(e)
@@ -1096,7 +1189,7 @@ fn raster_margin_walk(
             .items
             .iter()
             .enumerate()
-            .filter(|(_, i)| i.visible() && !i.paint().is_none())
+            .filter(|(_, i)| i.visible() && i.opacity() > 0.0 && !i.paint().is_none())
             .map(|(index, i)| (index, effects(i.effects())))
             .collect();
         let has_fx = !own.is_empty() || items.iter().any(|(_, fx)| !fx.is_empty());
@@ -1164,7 +1257,10 @@ fn raster_margin_walk(
 
     cx.selection.objects.iter().any(|id| {
         !vectorcraft_doc::hit::object_outline(cx.doc, *id, cx.selection_hit_options())
-            && cx.doc.node(*id).is_some_and(|n| walk(cx, n, p, false, &mut measure, &mut evaluate).1)
+            && cx
+                .doc
+                .node(*id)
+                .is_some_and(|n| walk(cx, n, p, false, &mut measure, &mut evaluate).1 && raster_coverage(cx, n, p, &mut 4096, &mut evaluate))
     })
 }
 
@@ -1789,6 +1885,10 @@ impl Tool for SelectionTool {
                 }
                 let mut out = vec![];
                 if self.last_box_pos.is_none() {
+                    // A pending press owns no preview. Leave another interaction intact.
+                    if cx.interaction_doc.is_some() {
+                        return out;
+                    }
                     out.push(Action::Begin("Shear".into()));
                 }
                 self.last_backquote = ev.backquote;
@@ -2149,6 +2249,11 @@ impl SelectionTool {
             let mut out = self.press_art(cx, &press);
             out.extend(self.pointer(cx, ev));
             return out;
+        }
+        // A release-only drag also must leave another interaction's preview intact.
+        if matches!(self.state, State::Shearing { .. }) && self.last_box_pos.is_none() && cx.interaction_doc.is_some() {
+            self.state = State::Idle;
+            return vec![];
         }
         // Direct callers can release without a final drag. Shear uses the release position
         // and modifiers; the other box transforms retain their existing modifier replay.

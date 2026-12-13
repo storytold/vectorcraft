@@ -192,6 +192,92 @@ pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
     sample_at(cx, p).map(|(c, _)| c)
 }
 
+/// Opacity-mask luminance after compositing solid painted items and children. `None` means the
+/// bounded sampler could not establish coverage, so callers keep the conservative margin hit.
+pub(crate) fn sample_mask_value(cx: &ToolContext, mask: &vectorcraft_doc::OpacityMask, p: Point) -> Option<f32> {
+    fn composite(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, p: Point) -> Option<(f32, f32)> {
+        s.spend(1)?;
+        if !n.visible || n.opacity <= 0.0 {
+            return Some((0.0, 0.0));
+        }
+        if n.extras().mask.is_some() || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            return None;
+        }
+        // Knockout children erase earlier siblings before compositing. Source-over
+        // cannot establish their coverage, including inside nested mask containers.
+        if n.knocks_out(false) {
+            return None;
+        }
+        // Sampling effects, brush art or non-normal blends as plain paint could
+        // prove a false hole. Retain the broad-phase hit when their coverage is uncertain.
+        if !n.appearance.effects.is_empty() || n.blend != vectorcraft_color::BlendMode::Normal {
+            return None;
+        }
+        if n.children().is_some() && n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
+            return None;
+        }
+        let mut out = (0.0, 0.0);
+        let over = |out: &mut (f32, f32), (l, a): (f32, f32)| {
+            *out = (l + out.0 * (1.0 - a), a + out.1 * (1.0 - a));
+        };
+        let contents = n.appearance.contents_at();
+        for i in 0..=n.appearance.items.len() {
+            if i == contents
+                && let Some(children) = n.children()
+            {
+                if n.clips() {
+                    return None;
+                }
+                for child in children {
+                    over(&mut out, composite(s, levels, child, p)?);
+                }
+            }
+            let Some(item) = n.appearance.items.get(i) else {
+                continue;
+            };
+            if !item.visible() || item.opacity() <= 0.0 || item.paint().is_none() {
+                continue;
+            }
+            if !item.effects().is_empty() || item.blend() != vectorcraft_color::BlendMode::Normal || !matches!(item.paint(), Paint::Solid { .. }) {
+                return None;
+            }
+            if matches!(item, vectorcraft_doc::AppearanceItem::Stroke(stroke) if stroke.brush.is_some()) {
+                return None;
+            }
+            let mut part = n.clone();
+            part.appearance.items = vec![item.clone()];
+            if let Some(children) = part.children_mut() {
+                children.clear();
+            }
+            if let Some(c) = live_color_at(s, levels, &part, p) {
+                let l = c.to_rgb().into_iter().zip(vectorcraft_color::blend::MASK_LUM).map(|(c, w)| c * w).sum::<f32>();
+                let a = item.opacity();
+                over(&mut out, (l * a, a));
+            }
+            if s.exhausted {
+                return None;
+            }
+        }
+        Some((out.0 * n.opacity, out.1 * n.opacity))
+    }
+    let (doc, opts) = (cx.doc, HitOptions { tol: 0.0, ..sample_options(cx) });
+    vectorcraft_doc::depth::with_deep_stack(|| {
+        let mut s = Sampler {
+            doc,
+            opts,
+            raster_sample: 1,
+            symbol_nodes: doc.symbols.iter().map(|s| s.art.count()).sum(),
+            work: MAX_WORK,
+            exhausted: false,
+            patterns: 0,
+        };
+        let mut levels = (0..MAX_NESTING).map(|_| None).collect::<Vec<_>>();
+        let (l, a) = composite(&mut s, &mut levels, &mask.art, p)?;
+        let value = l + if mask.clip { 0.0 } else { 1.0 - a };
+        Some(if mask.invert { 1.0 - value } else { value })
+    })
+}
+
 /// [`sample_color_at`] with the object of the document that gives the color: the object hit, the
 /// blend or envelope whose art is sampled, or an object below them that was passed over to.
 fn sample_at(cx: &ToolContext, p: Point) -> Option<(Color, NodeId)> {
