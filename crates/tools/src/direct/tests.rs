@@ -3431,3 +3431,24 @@ fn the_highlighted_anchor_of_two_selected_groups_is_the_one_a_press_takes() {
         assert_eq!(hovered_anchor(&c, corner), Some((front_path, corner)), "the front anchor is highlighted (selected {order:?})");
     }
 }
+
+/// Retained spine picks do not hide a notice for this gesture's page-only hits.
+#[test]
+fn linked_page_notice_uses_current_spine_hits() {
+    let (mut d, blend) = blend_doc_with_three_spine_points();
+    add_linked_page(&mut d, Rect::new(300.0, 100.0, 400.0, 200.0), "/art/page.pdf");
+    let mut selection = Selection::default();
+    selection.set([blend]);
+    let paint = paint();
+    let cx = cx(&d, &selection, &paint);
+    let mut tool = DirectSelectionTool::new(false);
+    let shift = Mods { shift: true, ..Mods::default() };
+    tool.spine = Some((blend, 1));
+    let actions = spine_marquee(&mut tool, &cx, (280.0, 80.0), (350.0, 150.0), shift);
+    assert!(actions.contains(&Action::Status(crate::xform::LINKED_PAGE.into())));
+    assert_eq!(tool.spine, Some((blend, 1)));
+    let actions = spine_marquee(&mut tool, &cx, (280.0, 80.0), (150.0, 320.0), shift);
+    assert!(!actions.iter().any(|a| matches!(a, Action::Status(_))));
+    let actions = spine_marquee(&mut tool, &cx, (450.0, 80.0), (480.0, 150.0), shift);
+    assert!(!actions.iter().any(|a| matches!(a, Action::Status(_))));
+}

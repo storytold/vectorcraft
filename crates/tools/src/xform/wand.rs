@@ -8,7 +8,9 @@
 
 use std::collections::BTreeSet;
 
-use craft_geom::{Point, Rect};
+use craft_geom::Point;
+#[cfg(test)]
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
 use vectorcraft_doc::{AnchorRef, NodeId, NodeKind};
@@ -95,34 +97,15 @@ pub(crate) fn is_linked_page(cx: &ToolContext, id: NodeId) -> bool {
     cx.doc.node(id).is_some_and(|n| matches!(&n.kind, NodeKind::PlacedDocument(p) if p.link.page.is_some() && pdf(p))) && cx.doc.editable()(id)
 }
 
-/// Whether segments `a`–`b` and `c`–`d` cross or touch.
-fn segments_meet(a: Point, b: Point, c: Point, d: Point) -> bool {
-    let side = |p: Point, q: Point, r: Point| (q - p).cross(r - p);
-    let (d1, d2, d3, d4) = (side(c, d, a), side(c, d, b), side(a, b, c), side(a, b, d));
-    let within = |p: Point, q: Point, r: Point| r.x >= p.x.min(q.x) && r.x <= p.x.max(q.x) && r.y >= p.y.min(q.y) && r.y <= p.y.max(q.y);
-    (d1 * d2 < 0.0 && d3 * d4 < 0.0)
-        || (d1 == 0.0 && within(c, d, a))
-        || (d2 == 0.0 && within(c, d, b))
-        || (d3 == 0.0 && within(a, b, c))
-        || (d4 == 0.0 && within(a, b, d))
-}
-
-/// Whether the closed loop `poly` reaches an editable, visible linked page ([`is_linked_page`]):
-/// one of the page's corners is inside the loop, one of the loop's points is on the page, or an
-/// edge of the loop crosses an edge of the page.
+/// Whether the filled loop reaches an editable linked page within its visible clipping region.
 fn reaches_linked_page(cx: &ToolContext, poly: &[Point]) -> bool {
-    let Some(first) = poly.first() else { return false };
-    let r = poly.iter().fold(Rect::from_points(*first, *first), |r, p| r.union_pt(*p));
-    let edges = |pts: &[Point]| (0..pts.len()).map(|i| (pts[i], pts[(i + 1) % pts.len()])).collect::<Vec<_>>();
-    let loop_edges = edges(poly);
-    vectorcraft_doc::hit::marquee_in_view(cx.doc, r, cx.isolation, true, cx.outline, !cx.guides).into_iter().any(|id| {
-        let Some(NodeKind::PlacedDocument(p)) = cx.doc.node(id).map(|n| &n.kind) else { return false };
-        let corners = p.corners();
-        is_linked_page(cx, id)
-            && (corners.iter().any(|c| point_in_polygon(poly, *c))
-                || poly.iter().any(|q| point_in_polygon(&corners, *q))
-                || edges(&corners).iter().any(|(a, b)| loop_edges.iter().any(|(c, d)| segments_meet(*a, *b, *c, *d))))
-    })
+    vectorcraft_doc::hit::touched_by_loop(
+        cx.doc,
+        poly,
+        vectorcraft_doc::hit::PathTouchOptions { scope: cx.isolation, outline: cx.outline, skip_guides: !cx.guides, ..Default::default() },
+    )
+    .into_iter()
+    .any(|id| is_linked_page(cx, id))
 }
 
 /// The selection a closed loop `poly` (even-odd) makes, for the Lasso and the Polygonal Lasso:
@@ -168,7 +151,7 @@ pub(crate) fn lasso_select(cx: &ToolContext, mesh: &mut MeshEdit, poly: &[Point]
     } else {
         "set"
     };
-    let notice = (items.is_empty() && reaches_linked_page(cx, poly)).then(|| Action::Status(LINKED_PAGE.into()));
+    let notice = (items.is_empty() && inside.is_empty() && reaches_linked_page(cx, poly)).then(|| Action::Status(LINKED_PAGE.into()));
     std::iter::once(Action::Exec("select.anchorsMany".into(), json!({ "items": items, "mode": mode }))).chain(notice).collect()
 }
 
@@ -254,6 +237,72 @@ mod tests {
     use super::*;
     use crate::testutil::*;
     use vectorcraft_doc::Selection;
+
+    #[test]
+    fn linked_page_notice_skips_mesh_hits_that_change_no_selection() {
+        use vectorcraft_doc::{Document, Node};
+        let mut d = Document::new(200.0, 200.0);
+        add_linked_page(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), "/art/page.pdf");
+        let mesh = vectorcraft_doc::live::GradientMesh::from_surface(1, 1, &|u, v| Point::new(20.0 + u * 20.0, 20.0 + v * 20.0), &|_, _| {
+            vectorcraft_color::Color::WHITE
+        });
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::Mesh(mesh))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = cx(&d, &selection, &paint);
+        let poly = [Point::new(10.0, 10.0), Point::new(80.0, 10.0), Point::new(10.0, 80.0)];
+        for (add, sub) in [(false, true), (true, false), (false, false)] {
+            let actions = lasso_select(&cx, &mut MeshEdit::default(), &poly, add, sub);
+            assert!(!actions.iter().any(|a| matches!(a, Action::Status(_))), "{actions:?}");
+        }
+    }
+
+    #[test]
+    fn linked_page_loop_preserves_clipping() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Document, Node};
+        let mut d = Document::new(200.0, 200.0);
+        let page = add_linked_page(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), "/art/page.pdf");
+        let page = d.remove(page).unwrap();
+        let mask = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 100.0)), Appearance::default());
+        let group = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(group, NodeKind::Group { children: vec![Arc::new(mask), page], clip: true })).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = cx(&d, &selection, &paint);
+        let poly = |pts: [(f64, f64); 3]| pts.map(|(x, y)| Point::new(x, y));
+        assert!(!reaches_linked_page(&cx, &poly([(5.0, 110.0), (90.0, 90.0), (90.0, 110.0)])));
+        assert!(reaches_linked_page(&cx, &poly([(5.0, 110.0), (5.0, 90.0), (90.0, 110.0)])));
+        assert!(reaches_linked_page(&cx, &poly([(-20.0, -20.0), (200.0, -20.0), (-20.0, 200.0)])));
+        assert!(!reaches_linked_page(&cx, &[]));
+    }
+
+    #[test]
+    fn linked_page_loop_preserves_transformed_geometry() {
+        use craft_geom::Affine;
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Document, Node};
+        let poly = |pts: [(f64, f64); 3]| pts.map(|(x, y)| Point::new(x, y));
+        for xf in [Affine::new([1.0, 1.0, -1.0, 1.0, 100.0, 0.0]), Affine::new([1.0, 0.0, 1.0, 1.0, 0.0, 0.0])] {
+            let mut d = Document::new(300.0, 300.0);
+            let id = add_linked_page(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), "/art/page.pdf");
+            let NodeKind::PlacedDocument(page) = &mut d.node_mut(id).unwrap().kind else { panic!("the linked page is a placed document") };
+            page.xf = xf;
+            let (selection, paint) = (Selection::default(), paint());
+            let outside = poly([(5.0, 90.0), (9.0, 90.0), (5.0, 94.0)]);
+            let inside = poly([(95.0, 50.0), (105.0, 50.0), (100.0, 60.0)]);
+            let enclosing = poly([(-300.0, -300.0), (700.0, -300.0), (-300.0, 700.0)]);
+            assert!(!reaches_linked_page(&cx(&d, &selection, &paint), &outside), "outside the transformed page: {xf:?}");
+            assert!(reaches_linked_page(&cx(&d, &selection, &paint), &inside));
+            assert!(reaches_linked_page(&cx(&d, &selection, &paint), &enclosing));
+            // The loop and mask each meet the page, but their common area misses it.
+            let page = d.remove(id).unwrap();
+            let mask = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 200.0)), Appearance::default());
+            let group = d.alloc_id();
+            d.insert(Some(d.layers[0].id), 0, Node::new(group, NodeKind::Group { children: vec![Arc::new(mask), page], clip: true })).unwrap();
+            assert!(!reaches_linked_page(&cx(&d, &selection, &paint), &poly([(5.0, 50.0), (105.0, 50.0), (5.0, 60.0)])));
+            assert!(reaches_linked_page(&cx(&d, &selection, &paint), &enclosing));
+        }
+    }
 
     #[test]
     fn magic_wand_emits_the_engine_command() {

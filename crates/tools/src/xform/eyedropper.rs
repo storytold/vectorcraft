@@ -198,43 +198,58 @@ pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
 
 /// [`sample_color_at`] with the object of the document that gives the color: the object hit, the
 /// blend or envelope whose art is sampled, or an object below them that was passed over to.
-/// The first sample records the placed documents it reaches. If it reaches any, the caller checks
-/// access to their cached bytes and samples again, using cached art when `read_files` is false or
-/// loading art from those bytes when it is true.
+/// Each sample records newly reached placed documents. Resolve them and sample again within one
+/// shared work budget, using cached art on hover or loading art from cached bytes on a click.
+/// Failed lookups are retained so each key is attempted at most once.
 fn sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Option<(Color, NodeId)> {
+    sample_with_work(cx, p, read_files, MAX_WORK)
+}
+
+fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> Option<(Color, NodeId)> {
     let (doc, opts, raster_sample) = (cx.doc, sample_options(cx), cx.raster_sample);
-    let sample = |reads: &HashMap<&str, Option<Arc<placed::ReadDocument>>>| {
+    let sample = |reads: &HashMap<String, Option<Arc<placed::ReadDocument>>>, work| {
         vectorcraft_doc::depth::with_deep_stack(|| {
             let unread = std::cell::RefCell::new(HashSet::new());
             let placed = |pd: &PlacedDocument| {
                 let read = reads.get(pd.key.as_str()).cloned().flatten();
-                if read.is_none() {
+                if !reads.contains_key(pd.key.as_str()) {
                     unread.borrow_mut().insert(pd.key.clone());
                 }
                 read
             };
             let symbol_nodes = doc.symbols.iter().map(|s| s.art.count()).sum();
-            let mut s = Sampler { doc, placed: &placed, opts, raster_sample, symbol_nodes, work: MAX_WORK, exhausted: false, patterns: 0 };
+            let mut s = Sampler { doc, placed: &placed, opts, raster_sample, symbol_nodes, work, exhausted: false, patterns: 0 };
             let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
             let c = color_under(&mut s, doc, &mut levels, p, opts);
-            (c.filter(|_| !s.exhausted), unread.into_inner())
+            let left = s.work;
+            (c.filter(|_| !s.exhausted), unread.into_inner(), left)
         })
     };
     let mut reads = HashMap::new();
-    let (color, mut unread) = sample(&reads);
-    if unread.is_empty() {
-        return color;
-    }
-    doc.visit_placed(|_, pd| {
-        if unread.remove(&pd.key) {
-            let read = doc.images.get(&pd.key).and_then(|blob| {
-                let bytes = placed::full_bytes_cached(pd, blob)?;
-                if read_files { placed::read(pd, &bytes) } else { placed::read_cached(pd) }
-            });
-            reads.insert(pd.key.as_str(), read);
+    loop {
+        let (color, mut unread, left) = sample(&reads, work);
+        work = left;
+        if unread.is_empty() {
+            return color;
         }
-    });
-    sample(&reads).0
+        if work == 0 {
+            return None;
+        }
+        let before = reads.len();
+        doc.visit_placed(|_, pd| {
+            if work > 0 && unread.remove(&pd.key) {
+                work -= 1;
+                let read = doc.images.get(&pd.key).and_then(|blob| {
+                    let bytes = placed::full_bytes_cached(pd, blob)?;
+                    if read_files { placed::read(pd, &bytes) } else { placed::read_cached(pd) }
+                });
+                reads.insert(pd.key.clone(), read);
+            }
+        });
+        if reads.len() == before {
+            return color;
+        }
+    }
 }
 
 /// The color the front-most object of `doc` hit at `p` with `opts` shows there, and that object. Where a stroke
@@ -350,8 +365,8 @@ fn node_color_at(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_
 
 /// The color the art of placed document `pd` (a linked PDF page, a placed `.ai` or VectorCraft
 /// file) shows at `p`. The sampler uses the file's own coordinates, images, symbols and patterns.
-/// A nested placed document uses cached art only if its parent file holds its full bytes. When
-/// the sampler has only the saved preview, it samples that pixel. The art counts as work and is
+/// A nested placed document uses cached art only when its full bytes are accessible from storage
+/// or the permission-checked file cache. With only a saved preview, it samples that pixel. The art counts as work and is
 /// sampled one level deeper.
 fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &PlacedDocument, p: Point) -> Option<Color> {
     let Some(read) = (s.placed)(pd) else {
@@ -378,7 +393,8 @@ fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &Placed
     let symbol_nodes = file.symbols.iter().map(|x| x.art.count()).sum();
     let nested = |pd: &PlacedDocument| {
         let blob = file.images.get(&pd.key)?;
-        if blob.is_proxy() { None } else { placed::read_cached(pd) }
+        placed::full_bytes_cached(pd, blob)?;
+        placed::read_cached(pd)
     };
     let mut inner = Sampler {
         doc: file,
@@ -1450,14 +1466,7 @@ mod tests {
         let cx = crate::testutil::cx(&d, &s, &p);
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(320.0))), "#00ff00", "the saved preview of an unreadable file");
 
-        placed::set_loader(|pd, bytes| {
-            if pd.key != "eyedropper-unread-page" || bytes != b"eyedropper-loadable-page" {
-                return None;
-            }
-            let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
-            let art = Node::path(NodeId(1), rectangle(frame), Appearance::basic(Paint::solid(Color::rgb8(255, 0, 255)), Paint::None, 0.0));
-            Some((Document::new(frame.width(), frame.height()), art, frame))
-        });
+        linked_page_test_loader();
         d.images.get_mut(&unread_key).unwrap().bytes = Arc::new(b"eyedropper-loadable-page".to_vec());
         let cx = crate::testutil::cx(&d, &s, &p);
         let NodeKind::PlacedDocument(unread) = &d.node(second).unwrap().kind else { panic!("the second page is a placed document") };
@@ -1467,6 +1476,144 @@ mod tests {
         assert!(placed::read_cached(unread).is_none());
         assert_eq!(sampled_hex(&EyedropperTool::default().pointer(&cx, &at(320.0))), "#ff00ff");
         assert!(placed::read_cached(unread).is_some());
+    }
+
+    thread_local! {
+        static LINKED_PAGE_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn linked_page_test_loader() {
+        use craft_geom::shapes::rectangle;
+        use vectorcraft_doc::Appearance;
+        placed::set_loader(|pd, bytes| {
+            if matches!(pd.key.as_str(), "exposed-lower" | "eyedropper-loader-failure") {
+                LINKED_PAGE_FAILURES.with(|n| n.set(n.get() + 1));
+            }
+            if !matches!(pd.key.as_str(), "eyedropper-unread-page" | "eyedropper-loader-color") || bytes != b"eyedropper-loadable-page" {
+                return None;
+            }
+            let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let art = Node::path(NodeId(1), rectangle(frame), Appearance::basic(Paint::solid(Color::rgb8(255, 0, 255)), Paint::None, 0.0));
+            Some((Document::new(frame.width(), frame.height()), art, frame))
+        });
+    }
+
+    fn test_page(key: &str) -> PlacedDocument {
+        PlacedDocument {
+            key: key.into(),
+            link: vectorcraft_doc::LinkInfo::new(format!("/art/{key}.pdf")),
+            width: 20.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            bounding: false,
+            page_box: Default::default(),
+            placement: Default::default(),
+        }
+    }
+
+    fn test_preview() -> ImageBlob {
+        let image = craft_image_codecs::Image::from_raw(
+            1,
+            1,
+            craft_image_codecs::ChannelLayout::Rgba,
+            craft_image_codecs::SampleType::U8,
+            vec![255, 0, 0, 255],
+        )
+        .unwrap();
+        let bytes =
+            Arc::new(craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap());
+        ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() }
+    }
+
+    fn test_page_art(pd: &PlacedDocument, color: Option<Color>) -> ImageBlob {
+        let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let art = color.map_or_else(
+            || Node::group(NodeId(0), vec![]),
+            |c| Node::path(NodeId(1), craft_geom::shapes::rectangle(frame), vectorcraft_doc::Appearance::basic(Paint::solid(c), Paint::None, 0.0)),
+        );
+        let mut blob = test_preview();
+        blob.mime = "application/pdf".into();
+        blob.bytes = Arc::new(pd.key.as_bytes().to_vec());
+        placed::prime(pd, blob.bytes.clone(), (Document::new(20.0, 20.0), art, frame));
+        blob
+    }
+
+    #[test]
+    fn linked_page_sampling_resolves_newly_exposed_pages() {
+        linked_page_test_loader();
+        let failures_before = LINKED_PAGE_FAILURES.with(std::cell::Cell::get);
+        let mut d = Document::new(100.0, 100.0);
+        let lower = test_page("exposed-lower");
+        let upper = test_page("exposed-upper");
+        d.images.insert(lower.key.clone(), test_page_art(&lower, Some(Color::rgb8(0, 0, 255))));
+        d.images.insert(upper.key.clone(), test_page_art(&upper, None));
+        let layer = d.layers[0].id;
+        for pd in [lower.clone(), upper] {
+            let id = d.alloc_id();
+            d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(pd)))).unwrap();
+        }
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(10.0, 10.0);
+        assert_eq!(sample_color_at(&cx(&d, &selection, &paint), at), Some(Color::rgb8(0, 0, 255)));
+        for work in [0, 1, 4] {
+            assert!(sample_with_work(&cx(&d, &selection, &paint), at, true, work).is_none(), "exhausted work gives no sample");
+        }
+        d.images.get_mut(&lower.key).unwrap().bytes = Arc::new(b"invalid".to_vec());
+        assert_eq!(sample_color_at(&cx(&d, &selection, &paint), at), Some(Color::rgb8(255, 0, 0)));
+        assert_eq!(LINKED_PAGE_FAILURES.with(std::cell::Cell::get) - failures_before, 1, "a failed lookup is not retried");
+        assert!(sample_color_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0)).is_none());
+    }
+
+    #[test]
+    fn linked_page_loader_supports_both_fixtures() {
+        linked_page_test_loader();
+        let failures_before = LINKED_PAGE_FAILURES.with(std::cell::Cell::get);
+        let failed = test_page("eyedropper-loader-failure");
+        assert!(placed::read(&failed, &Arc::new(b"invalid".to_vec())).is_none());
+        assert_eq!(LINKED_PAGE_FAILURES.with(std::cell::Cell::get) - failures_before, 1);
+        let pd = test_page("eyedropper-loader-color");
+        let bytes = Arc::new(b"eyedropper-loadable-page".to_vec());
+        assert!(placed::read(&pd, &bytes).is_some(), "the same loader also reads the color fixture");
+    }
+
+    #[test]
+    fn linked_page_nested_proxy_uses_accessible_cached_art() {
+        placed::set_file_reader(|pd| Some(pd.key.as_bytes().to_vec()));
+        placed::set_read_check(|path| !path.contains("denied"));
+        let child = test_page("nested-cached-child");
+        let mut proxy = test_page_art(&child, Some(Color::rgb8(0, 0, 255)));
+        proxy.mime = "image/png".into();
+        proxy.bytes = proxy.proxy.clone().unwrap();
+        assert!(placed::full_bytes(&child, &proxy).is_some());
+        let mut file = Document::new(20.0, 20.0);
+        file.images.insert(child.key.clone(), proxy);
+        let nested = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child.clone())));
+        let parent = test_page("nested-cached-parent");
+        let mut d = Document::new(100.0, 100.0);
+        let bytes = Arc::new(parent.key.as_bytes().to_vec());
+        placed::prime(&parent, bytes.clone(), (file.clone(), nested.clone(), Rect::new(0.0, 0.0, 20.0, 20.0)));
+        d.images.insert(
+            parent.key.clone(),
+            ImageBlob { mime: "application/pdf".into(), bytes: bytes.clone(), proxy: None, file_font: Default::default() },
+        );
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(parent.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(10.0, 10.0);
+        assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::rgb8(0, 0, 255)));
+        let mut denied = child;
+        denied.link.path = "/art/denied.pdf".into();
+        // Cache the file under a denied path in a fresh key, then retain only its preview.
+        denied.key = "nested-denied-child".into();
+        let _ = test_page_art(&denied, Some(Color::rgb8(0, 0, 255)));
+        let proxy = test_preview();
+        assert!(placed::full_bytes(&denied, &proxy).is_some());
+        assert!(placed::full_bytes_cached(&denied, &proxy).is_none());
+        file.images.insert(denied.key.clone(), proxy);
+        let nested = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(denied)));
+        placed::prime(&parent, bytes, (file, nested, Rect::new(0.0, 0.0, 20.0, 20.0)));
+        assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::rgb8(255, 0, 0)));
+        assert!(sample_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0), false).is_none());
     }
 
     /// #2276: a CMYK image gives its ink amounts as they are, not the RGB its decoder shows.

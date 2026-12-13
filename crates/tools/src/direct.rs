@@ -2374,6 +2374,7 @@ impl DirectSelectionTool {
         // the topmost such blend; with Shift they are toggled. The blend stays selected. A plain
         // marquee that holds none of them drops the points picked before.
         let mut spined: Option<NodeId> = None;
+        let mut hit_spine = false;
         if !self.group {
             let found = selected_spines(cx).into_iter().find_map(|(id, path)| {
                 let inside: BTreeSet<usize> = path.anchors().filter(|(s, _, a)| *s == 0 && r.contains(a.p)).map(|(_, i, _)| i).collect();
@@ -2381,6 +2382,7 @@ impl DirectSelectionTool {
             });
             match found {
                 Some((id, inside)) => {
+                    hit_spine = true;
                     let held = self.spine.filter(|(h, _)| toggle && *h == id);
                     let before: BTreeSet<usize> = held.map(|(_, a)| self.spine_more.iter().copied().chain([a]).collect()).unwrap_or_default();
                     let picked: BTreeSet<usize> = if toggle { before.symmetric_difference(&inside).copied().collect() } else { inside };
@@ -2459,7 +2461,7 @@ impl DirectSelectionTool {
             && crossed.is_empty()
             && meshed.is_empty()
             && framed.is_empty()
-            && spined.is_none()
+            && !hit_spine
             && guides.is_none();
         let mut out: Vec<Action> = std::iter::once(art).chain(join).chain(segments).chain(guides).collect();
         if only_pages {
