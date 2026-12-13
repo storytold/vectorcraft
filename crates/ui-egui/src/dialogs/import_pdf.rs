@@ -843,7 +843,12 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
 /// The preview of the page and boxes `s` shows; `None` for a page that can't be read.
 fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: f32, s: &State) -> Option<Arc<egui::ColorImage>> {
     let opts = fileio::LoadOptions { crop: s.crop, password: s.password(), text_as: s.preview_text_as(), ..Default::default() };
-    let (doc, _) = fileio::page_document(&s.file.bytes, s.page().saturating_sub(1), &opts).ok()?;
+    let page = s.page().saturating_sub(1);
+    let doc = if s.place.is_some() {
+        vectorcraft_engine::cmd::place::pdf_preview_document(&s.name, &s.file.bytes, s.path.as_deref(), page, &opts)?
+    } else {
+        fileio::page_document(&s.file.bytes, page, &opts).ok()?.0
+    };
     render_page_preview(renderer, pixels_per_point, &doc)
 }
 
@@ -915,5 +920,62 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 dialog.set_preview(revision, image);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vectorcraft_engine::Session;
+
+    #[test]
+    fn place_previews_the_selected_editable_ai_artboard() {
+        let mut doc = vectorcraft_engine::doc::Document::new(100.0, 100.0);
+        doc.artboards.push(vectorcraft_engine::doc::Artboard {
+            id: 2,
+            name: "Second artboard".into(),
+            rect: craft_geom::Rect::new(150.0, 0.0, 250.0, 100.0),
+            ..doc.artboards[0].clone()
+        });
+        doc.artboards[0].color = Some(vectorcraft_color::Color::rgb8(25, 200, 75));
+        let mut session = Session::new();
+        session.add_document(doc, None);
+        for (x, width, color) in [(20, 60, "#e00000"), (170, 100, "#0000e0")] {
+            session.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": width, "height": 60})).unwrap();
+            session.execute("paint.setFill", &json!({"color": color})).unwrap();
+        }
+        let doc = &session.active().unwrap().doc;
+        let mut renderer = vectorcraft_render::Renderer::new();
+        for compatible in [false, true] {
+            let bytes = fileio::encode_all(doc, "ai", &json!({"pdfCompatible": compatible})).unwrap().files.remove(0).1;
+            let mut state = State {
+                place: Some(json!({"link": true})),
+                name: "drawing.ai".into(),
+                file: DialogFile::new(bytes),
+                page_count: 2,
+                crop: CropTo::Crop,
+                ..Default::default()
+            };
+            for page in [1, 2] {
+                state.page = page;
+                let preview = preview_image(&mut renderer, 1.0, &state).expect("the artboard has a preview");
+                let [width, height] = preview.size;
+                let color = preview.pixels[(height / 2) * width + width / 2];
+                let (major, minor) = if page == 1 { (color.r(), color.b()) } else { (color.b(), color.r()) };
+                assert!(major > 180 && minor < 50 && color.g() < 50, "page {page}, compatibility {compatible}: {color:?}");
+                let paper = preview.pixels[5 * width + 5];
+                if page == 1 {
+                    assert!(paper.r() < 80 && paper.g() > 160 && paper.b() < 90, "colored paper, compatibility {compatible}: {paper:?}");
+                } else {
+                    assert!(paper.r() > 230 && paper.g() > 230 && paper.b() > 230, "unfilled paper, compatibility {compatible}: {paper:?}");
+                }
+            }
+            if !compatible {
+                state.crop = CropTo::Bounding;
+                let preview = preview_image(&mut renderer, 1.0, &state).expect("the art bounds have a preview");
+                let [width, height] = preview.size;
+                assert!(width > height, "the preview uses the drawing's wide bounds, including its overhang: {width} by {height}");
+            }
+        }
     }
 }
