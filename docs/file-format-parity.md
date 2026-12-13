@@ -440,9 +440,9 @@ Stop opacity on translated artboards remains outside this regression coverage.
 ## PDF editable exports
 
 When the export includes every artboard in document order, Preserve Editing saves the
-VectorCraft document and an editing copy for compatible editors. The editing copy includes
-pasteboard artwork. The PDF pages retain the artboard crop, bleed and printer's marks chosen
-for the export. The copy uses the PDF editing
+VectorCraft document. If artwork extends outside the artboards, it also saves an editing copy
+for compatible editors that includes the pasteboard artwork. The PDF pages retain the artboard
+crop, bleed and printer's marks chosen for the export. The copy uses the PDF editing
 streams in the page-piece dictionary. [#3558](https://github.com/storytold/vectorcraft/issues/3558)
 · [ISO 32000-1 §14.5](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf#page=559)
 

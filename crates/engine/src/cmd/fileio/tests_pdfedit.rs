@@ -59,6 +59,9 @@ fn an_editable_pdf_keeps_pasteboard_art_outside_its_page() {
     s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
     s.execute("shape.rectangle", &json!({"x": 20, "y": 28, "width": 40, "height": 32})).unwrap();
     let inside = s.doc().unwrap().doc.art_bounds().unwrap();
+    let inside_pdf = b64(&s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap());
+    assert!(vectorcraft_pdf::editing(&inside_pdf).is_some());
+    assert!(!vectorcraft_pdf::has_illustrator_data(&inside_pdf, None));
     s.execute("shape.rectangle", &json!({"x": 220, "y": 28, "width": 25, "height": 32})).unwrap();
     let doc = &s.doc().unwrap().doc;
     let frame = doc.artboards[0].rect;
@@ -112,7 +115,9 @@ fn opening_a_preserve_editing_pdf_without_editing_data_imports_its_pages() {
 #[test]
 fn pages_changed_elsewhere_open_as_artwork_with_a_warning() {
     let mut s = rich();
+    s.execute("shape.rectangle", &json!({"x": 320, "y": 20, "width": 20, "height": 20})).unwrap();
     let pdf = b64(&s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap());
+    assert!(vectorcraft_pdf::has_illustrator_data(&pdf, None));
     // Another app changes the artboard's height (300 × 200 pt).
     let edited = patched(&pdf, b"/MediaBox[0 0 300 200]", b"/MediaBox[0 0 300 201]");
     let r = open(&mut s, "edited.pdf", &edited);
@@ -417,6 +422,8 @@ fn save_dialogs_offer_every_format_save_writes() {
 fn a_pdf_of_some_artboards_carries_no_editing_data() {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 80, "artboards": 3})).unwrap();
+    let x = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect.x1).fold(0.0, f64::max) + 20.0;
+    s.execute("shape.rectangle", &json!({"x": x, "y": 20, "width": 10, "height": 10})).unwrap();
     for (range, kept) in [("2", false), ("1,3", false), ("3,2,1", false), ("1-3", true), ("all", true)] {
         let v = s.execute("document.exportPdf", &json!({ "range": range })).unwrap();
         let pdf = b64(&v);
