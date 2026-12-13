@@ -835,13 +835,21 @@ fn kashida_row(app: &mut VectorcraftApp, ui: &mut Ui) {
 
 /// Japanese composition: how punctuation is spaced (JLREQ 3.1), with the East Asian options. Blank while the paragraphs' sets differ.
 fn mojikumi_row(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let sets = mojikumi_sets();
-    let entries: Vec<Entry<u32>> = sets.iter().enumerate().map(|(i, s)| Entry::new(i as u32, s.0)).collect();
-    let current = shared_para(app, |p| p.mojikumi).and_then(|m| sets.iter().position(|s| s.1 == m)).map(|i| i as u32);
-    if let Some(i) = pick_row(ui, tl!("Mojikumi Set"), "pa-mojikumi", &entries, current)
-        && let Some((_, _, key)) = sets.get(i as usize)
-    {
+    let builtin = mojikumi_sets();
+    let custom: Vec<String> = app.session.active().map(|st| st.doc.mojikumi_sets.iter().map(|set| set.name.clone()).collect()).unwrap_or_default();
+    let mut entries: Vec<Entry<u32>> = builtin.iter().enumerate().map(|(i, set)| Entry::new(i as u32, set.0)).collect();
+    entries.extend(custom.iter().enumerate().map(|(i, name)| Entry::new((builtin.len() + i) as u32, name.clone())));
+    let current = shared_para(app, |p| match &p.mojikumi_set {
+        Some(set) => custom.iter().position(|name| *name == set.name).map(|i| builtin.len() + i),
+        None => builtin.iter().position(|set| set.1 == p.mojikumi),
+    })
+    .flatten()
+    .map(|i| i as u32);
+    let Some(i) = pick_row(ui, tl!("Mojikumi Set"), "pa-mojikumi", &entries, current) else { return };
+    if let Some((_, _, key)) = builtin.get(i as usize) {
         format(app, json!({"mojikumi": key}));
+    } else if let Some(name) = (i as usize).checked_sub(builtin.len()).and_then(|i| custom.get(i)) {
+        format(app, json!({"mojikumi": name}));
     }
 }
 
