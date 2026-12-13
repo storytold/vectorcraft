@@ -483,7 +483,7 @@ fn previewed_angle(app: &VectorcraftApp) -> Option<f64> {
 
 /// Rotate: the bounding box's angle, and a new value turns the selection to it about the reference point
 /// (Alt+Enter turns a copy). While the field's preview runs it shows the previewed angle. With no `presets` the field
-/// is plain: no step arrows and no preset list.
+/// is plain: no step arrows and no preset list. Returns whether a focus request was accepted.
 pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64], focus: bool) -> bool {
     let bx = app.selection_box();
     let angle = previewed_angle(app).or(bx.as_ref().map(|b| b.angle)).unwrap_or(0.0);

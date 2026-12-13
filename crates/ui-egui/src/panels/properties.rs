@@ -40,6 +40,7 @@ pub struct PropertiesUi {
 #[derive(Clone, Debug)]
 struct SelectionFocus {
     content: u64,
+    selection: vectorcraft_doc::Selection,
     flyout_frame: Option<u64>,
 }
 
@@ -69,13 +70,40 @@ pub(crate) fn focus_selection(app: &mut VectorcraftApp) -> Result<Value, String>
     if app.session.tool_id() == "artboard" || first_selected(app).is_none() || app.selection_box().is_none() {
         return Err("select artwork with editable transform properties first".into());
     }
-    if crate::panel_docking::visible(app, "properties") {
-        app.run("window.panel.activate", json!({"panel": "properties"}))?;
-    } else {
+    if !crate::panel_docking::visible(app, "properties") {
         crate::panel_docking::reveal_panel(app, "properties")?;
     }
-    app.ui.properties_panel.focus_selection = Some(SelectionFocus { content: content_key(app), flyout_frame: None });
+    // Activate the requested tab even when another icon opened its group.
+    app.run("window.panel.activate", json!({"panel": "properties"}))?;
+    app.ui.properties_panel.focus_selection = Some(SelectionFocus {
+        content: content_key(app),
+        selection: app.session.active().map(|st| st.selection.clone()).unwrap_or_default(),
+        flyout_frame: None,
+    });
     Ok(json!({"field": "rotate"}))
+}
+
+/// Discard a request after the shell has applied this pass's panel visibility.
+pub(crate) fn cancel_hidden_focus(app: &mut VectorcraftApp) {
+    cancel_inactive_focus(app);
+    if !crate::panel_docking::panels_shown(app) {
+        app.ui.properties_panel.focus_selection = None;
+    }
+}
+
+/// Discard a request when Properties closes, minimizes or loses its active tab. Shell visibility
+/// is checked after its pass so a queued reveal can finish before a hidden panel is rejected.
+pub(crate) fn cancel_inactive_focus(app: &mut VectorcraftApp) {
+    use crate::panel_docking::{flyout_tab, group_minimized, layout_of, showing};
+    let layout = layout_of(&app.ui);
+    if app.ui.properties_panel.focus_selection.is_some()
+        && (app.ui.screen_mode >= 3
+            || !showing(&app.ui, "properties")
+            || group_minimized(layout, "properties")
+            || flyout_tab(layout, "properties").is_some_and(|front| front != "properties"))
+    {
+        app.ui.properties_panel.focus_selection = None;
+    }
 }
 
 /// The key of [`PropertiesUi::edited_profiled`]: (document uid, revision, active Appearance row).
@@ -113,7 +141,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let guides = super::transform::selected_guides(app);
     let header = heading(first.as_deref(), n_sel, editing_artboards, guides.is_some());
     let content = content_key(app);
-    if app.ui.properties_panel.focus_selection.as_ref().is_some_and(|target| target.content != content) {
+    if app
+        .ui
+        .properties_panel
+        .focus_selection
+        .as_ref()
+        .is_some_and(|target| target.content != content || app.session.active().is_none_or(|st| st.selection != target.selection))
+    {
         app.ui.properties_panel.focus_selection = None;
     }
     let revision = app.session.active().map(|st| (st.uid, st.revision));
