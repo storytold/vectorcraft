@@ -193,6 +193,12 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Click", true),
             (" for exact size", false),
         ],
+        vectorcraft_tools::connector::ID => &[
+            ("Drag", true),
+            (" between objects to snap the connector to their anchors  |  ", false),
+            ("Esc", true),
+            (" cancels", false),
+        ],
         "arc" => &[
             ("Drag", true),
             (" to draw  |  ", false),
