@@ -12,7 +12,7 @@
 //! shown with Fixed Tile Count on, where the steps follow the boundary's size.
 use craft_geom::{BezPath, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::repeater::{MAX_REPEATER_SHIFT, RepeaterGrid};
+use vectorcraft_doc::repeater::{MAX_REPEATER_SHIFT, RepeaterGeometry, RepeaterGrid};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, Selection};
 
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -60,7 +60,7 @@ impl RepeaterHandles {
         let n = doc.node(*id)?;
         let NodeKind::Repeat(spec) = &n.kind else { return None };
         let RepeatKind::Repeater(grid) = &spec.kind else { return None };
-        if !grid.valid() || grid.fixed_tile_count || !doc.is_editable(*id) {
+        if grid.geometry != RepeaterGeometry::Grid || !grid.valid() || grid.fixed_tile_count || !doc.is_editable(*id) {
             return None;
         }
         let frame = spec.repeater_frame()?;

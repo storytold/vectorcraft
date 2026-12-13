@@ -345,6 +345,57 @@ fn the_other_repeat_commands_leave_a_repeater_alone() {
 }
 
 #[test]
+fn path_geometries_place_distinct_copies_and_preserve_options_after_reopen() {
+    let mut s = session();
+    shapes(&mut s);
+    let r = id_of(&s.execute("object.repeater.make", &json!({"clipped": false})).unwrap());
+    let transforms = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &d.node(r).unwrap().kind else { panic!("a Repeat") };
+        spec.transforms(Some(d))
+    };
+    let grid = transforms(&s);
+    let before = undo_steps(&s);
+    let mut layouts = vec![];
+    for (geometry, count) in [("alongPath", 4), ("offsetPath", 12), ("zigZag", 12), ("waves", 12)] {
+        s.execute("object.repeater.options", &json!({
+            "geometry": geometry,
+            "pathOptions": {"fixedCount": 4, "fixedStripes": 3, "fixedSegments": 3, "amplitude": 5, "frequency": 2.5, "scaling": 60, "rotateByPath": true}
+        })).unwrap();
+        let copies = transforms(&s);
+        assert_eq!(copies.len(), count, "{geometry}");
+        assert_ne!(copies, grid, "{geometry} uses its path instead of the grid");
+        assert_ne!(layouts.last(), Some(&copies), "{geometry} uses a different guide");
+        assert!((copies[0].determinant() - 0.36).abs() < 1e-10, "{geometry} scales the copy");
+        layouts.push(copies);
+    }
+    assert_eq!(undo_steps(&s), before + 4);
+    let wave = transforms(&s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(info(&mut s)["geometry"], "zigZag");
+    assert_ne!(transforms(&s), wave);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(transforms(&s), wave);
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let mut opened = Session::new();
+    opened.execute("document.open", &json!({"name": "waves.vectorcraft", "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+    assert_eq!(transforms(&opened), wave);
+}
+
+#[test]
+fn invalid_path_options_leave_the_layout_and_history_unchanged() {
+    let mut s = session();
+    shapes(&mut s);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let before = undo_steps(&s);
+    for path_options in [json!({"fixedCount": -1}), json!({"spacing": 0.0}), json!({"unknown": true})] {
+        assert!(s.execute("object.repeater.options", &json!({"geometry": "alongPath", "pathOptions": path_options})).is_err());
+        assert_eq!(info(&mut s)["geometry"], "grid");
+    }
+    assert_eq!(undo_steps(&s), before);
+}
+
+#[test]
 fn release_gives_back_the_shapes_and_the_boundary() {
     let mut s = session();
     let (boundary, square) = shapes(&mut s);

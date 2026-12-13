@@ -1,0 +1,1 @@
+The Repeater's Geometry menu now offers Along Path, Offset Path, ZigZag, and Waves. Copies can use a fixed spacing, follow path nodes or segment centers, and turn to follow the guide. The panel keeps layout settings editable, and they survive saving and reopening the document.

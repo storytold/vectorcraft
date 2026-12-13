@@ -794,7 +794,7 @@ struct RepeatLayout {
     /// Placements before copy-cost limits; document-aware costs can allow more copies.
     placements: Vec<Affine>,
     bounds: Option<Rect>,
-    /// Bounds along this Repeat's grid axes, retained for an enclosing grid's frame.
+    /// Bounds in this Repeat's measurement frame, retained for an enclosing Repeater.
     frame_bounds: Option<Rect>,
     frame_to_doc: Affine,
 }
@@ -830,7 +830,7 @@ impl RepeatSpec {
         let (path, rule, _) = crate::blend::node_path(self.boundary()?)?;
         crate::repeater::grid_frame(grid, &path.to_bezpath(), rule).map(|(frame, _)| frame)
     }
-    /// Source geometry measured along the grid axes. Clipped nested Repeaters use their
+    /// Source geometry measured in the Repeater's source frame. Clipped nested Repeaters use their
     /// boundary geometry directly, avoiding a second bounding box around document bounds.
     fn repeater_source(&self, grid: &RepeaterGrid, bounds: Option<Rect>) -> Option<Rect> {
         self.source_in_frame(grid, bounds, &NestedCount::new(None))
@@ -852,7 +852,7 @@ impl RepeatSpec {
                     use craft_geom::kurbo::Shape;
                     Some((m * path).bounding_box())
                 }
-                // Reuse the grid-frame box instead of restarting layout on a transformed clone.
+                // Reuse the measured box instead of restarting layout on a transformed clone.
                 NodeKind::Repeat(r) => {
                     let layout = r.measured_layout(count);
                     layout.frame_bounds.map(|b| (m * layout.frame_to_doc).transform_rect_bbox(b))
@@ -914,7 +914,7 @@ impl RepeatSpec {
         crate::repeater::checked_repeater_transforms(grid, source, &path.to_bezpath(), rule).is_some()
     }
     /// The transforms the options make for a source measuring `bounds`, before the budget. A
-    /// Repeater measures its shapes in its grid's frame instead.
+    /// Repeater measures its shapes in its source frame instead.
     #[cfg(test)]
     fn laid_out(&self, bounds: Option<Rect>) -> Vec<Affine> {
         self.laid_out_in(bounds, &NestedCount::new(None))
@@ -1931,6 +1931,45 @@ mod tests {
         assert!((g.extent_w - 20.0).abs() < 1e-9 && (g.space_x - 5.0).abs() < 1e-9);
         assert!((g.angle - 30.0).abs() < 1e-9, "{}", g.angle);
         assert_eq!(r.boundary().and_then(|b| b.geometric_bounds()).map(|b| b.width() > 150.0), Some(true));
+    }
+
+    #[test]
+    fn automatic_guide_spacing_measures_tangent_artwork_thickness() {
+        use crate::repeater::RepeaterGeometry;
+
+        let source = Rect::new(7.0, 13.0, 107.0, 23.0);
+        let art = Arc::new(Node::path(NodeId(1), shapes::rectangle(source), Appearance::default()));
+        let mut r = RepeatSpec::repeater(vec![art], sq(0.0, 0.0, 190.0));
+        let geometries = [RepeaterGeometry::OffsetPath, RepeaterGeometry::Waves, RepeaterGeometry::ZigZag];
+        for (geometry, angle) in geometries.into_iter().flat_map(|geometry| [0.0, 90.0].map(|angle| (geometry, angle))) {
+            let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("a Repeater") };
+            grid.geometry = geometry;
+            grid.angle = angle;
+            grid.clipped = false;
+            grid.path_options.rotate_by_path = true;
+            grid.path_options.fixed_count = 1;
+            grid.path_options.amplitude = 0.0;
+            grid.path_options.fixed_segment_gap = false;
+            let gap = grid.path_options.gap;
+            let copies = r.transforms(None);
+            assert!(copies.len() > 2, "geometry={geometry:?}, angle={angle}");
+            for pair in copies.windows(2) {
+                let step = (pair[1] * source.center()).distance(pair[0] * source.center());
+                assert!((step - (source.height() + gap)).abs() < 1e-8, "geometry={geometry:?}, angle={angle}, step={step}");
+            }
+
+            for xf in [Affine::translate((30.0, 15.0)) * Affine::rotate(0.37), Affine::scale_non_uniform(-1.0, 1.0)] {
+                let mut moved = r.clone();
+                moved.transform(xf, false);
+                let moved_copies = moved.transforms(None);
+                assert_eq!(moved_copies.len(), copies.len());
+                for (before, after) in copies.iter().zip(moved_copies) {
+                    for p in [source.center(), source.origin()] {
+                        assert!((after * (xf * p)).distance(xf * (*before * p)) < 1e-8);
+                    }
+                }
+            }
+        }
     }
 
     /// Turning a whole Repeater turns each copy once: the copies are those of the Repeater before,
