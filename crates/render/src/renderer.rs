@@ -364,7 +364,9 @@ impl Renderer {
             return Rendered { width: w as u32, height: h as u32, pixels };
         }
         let initial_budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
-        let mut pixels = if matches!(output, FrameOutput::Inks) || Self::blends_in_cmyk(doc, opts) {
+        let mut pixels = if matches!(output, FrameOutput::BlackCoverage) && !ink::needs_black_coverage(opts) {
+            P::blank(usize::from(w) * usize::from(h))
+        } else if matches!(output, FrameOutput::Inks) || Self::blends_in_cmyk(doc, opts) {
             // Blending in CMYK: one frame per ink plane, then their inks shown on screen (through a
             // proof that preserves the numbers, when one is on: the planes hold the inks as they
             // are, images included).

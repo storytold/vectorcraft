@@ -194,6 +194,12 @@ fn cmyk_coverage_variation_only_rejects_visible_differences() {
         s.execute("transparency.set", &json!({"blend": "screen", "opacity": opacity})).unwrap();
         let err = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
         assert!(err.contains("not one color"), "visible pure-black differences at opacity={opacity}: {err}");
+        let backdrop = vectorcraft_engine::cmd::contrast_pick_backdrop(&s, &json!({})).unwrap();
+        let cms = vectorcraft_color::cms::active();
+        let black = vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        assert_eq!(backdrop.rated(backdrop.shown(&cms, &black)), 0.0, "invalid current paint stays excluded");
+        let cyan = vectorcraft_color::Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        assert!(backdrop.rated(backdrop.shown(&cms, &cyan)) > 0.0, "valid candidates retain their backdrop");
     }
     assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok());
     let invisible = s.execute("color.contrast", &json!({"opacity": 0})).unwrap();
@@ -277,6 +283,8 @@ fn pinned_contrast_preview_follows_document_ink_mode() {
 /// An offered correction must still be measurable when it reveals previously dormant coverage.
 #[test]
 fn cmyk_suggested_fixes_respect_black_coverage_uniformity() {
+    let mut corrected_cases = vec![];
+    let mut impossible_cases = 0;
     for k in (112u8..=168).step_by(4) {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
@@ -301,12 +309,16 @@ fn cmyk_suggested_fixes_respect_black_coverage_uniformity() {
         assert_eq!(answer["normalText"]["aa"], false, "the initial gray does not contrast: {answer}");
         let fix = answer["fix"]["aa"].clone();
         if fix.is_null() {
+            impossible_cases += 1;
             continue;
         }
+        corrected_cases.push(k);
         s.execute("paint.setFill", &json!({"color": fix})).unwrap();
         s.fill_active = true;
         let corrected = s.execute("color.contrast", &json!({}));
         assert!(corrected.is_ok(), "K={k}: offered {fix}, but applying it failed: {corrected:?}");
         assert_eq!(corrected.unwrap()["normalText"]["aa"], true, "K={k}: {fix}");
     }
+    assert!(corrected_cases.contains(&124), "the K=124 fixture must offer a correction: {corrected_cases:?}");
+    assert!(impossible_cases > 0, "retain fixtures with no possible correction: {corrected_cases:?}");
 }

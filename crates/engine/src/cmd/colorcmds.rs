@@ -1108,12 +1108,26 @@ pub struct Backdrop {
     check_black_coverage: bool,
 }
 
-/// One background cell and its levels. CMYK retains one cell per sampled pixel until display
-/// conversion; RGB uses one cell for its averaged background.
+/// One background cell and its levels. Identical CMYK pixels share a weighted cell; RGB uses
+/// one cell for its averaged background.
 #[derive(Clone, Debug, PartialEq)]
 struct ContrastCell {
+    count: usize,
     under: Planes,
     passes: Vec<Pass>,
+}
+
+/// Merge only identical replay inputs, retaining their contribution to the display average.
+fn coalesce_cells(cells: Vec<ContrastCell>) -> Vec<ContrastCell> {
+    let mut unique: Vec<ContrastCell> = Vec::with_capacity(cells.len());
+    for cell in cells {
+        if let Some(same) = unique.iter_mut().find(|same| same.under == cell.under && same.passes == cell.passes) {
+            same.count += cell.count;
+        } else {
+            unique.push(cell);
+        }
+    }
+    unique
 }
 
 /// A replay's display average and whether rich-black coverage makes it nonuniform.
@@ -1123,13 +1137,17 @@ struct ContrastReplay {
 }
 
 fn average_display(colors: impl Iterator<Item = [f32; 3]>) -> [f32; 3] {
+    weighted_display(colors.map(|color| (color, 1)))
+}
+
+fn weighted_display(colors: impl Iterator<Item = ([f32; 3], usize)>) -> [f32; 3] {
     let mut sum = [0.0f64; 3];
     let mut count = 0;
-    for color in colors {
+    for (color, weight) in colors {
         for (sum, value) in sum.iter_mut().zip(color) {
-            *sum += f64::from(value);
+            *sum += f64::from(value) * weight as f64;
         }
-        count += 1;
+        count += weight;
     }
     sum.map(|v| (v / count.max(1) as f64) as f32)
 }
@@ -1305,7 +1323,7 @@ impl Backdrop {
         let eight = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
         let mut first = None::<[f32; 3]>;
         let (mut pure_black, mut mixed) = (false, false);
-        let display = average_display(self.cells.iter().map(|cell| {
+        let display = weighted_display(self.cells.iter().map(|cell| {
             let planes = if rounded {
                 self.rounded_cell(shown, cell)
             } else {
@@ -1322,7 +1340,7 @@ impl Backdrop {
                     first = Some(display);
                 }
             }
-            if rounded { display.map(eight) } else { display }
+            (if rounded { display.map(eight) } else { display }, cell.count)
         }));
         ContrastReplay { display, mixed_black: pure_black && mixed }
     }
@@ -1559,7 +1577,7 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
     // applies to what it holds, and the art beside it in the level around it adds to the alpha once.
     // The alphas, the art below each level and `alone` do not depend on the color, so each level
     // is read once here and [`Backdrop::front`] draws any color through the levels.
-    let mut cells = backgrounds.iter().map(|(under, _)| ContrastCell { under: *under, passes: vec![] }).collect::<Vec<_>>();
+    let mut cells = backgrounds.iter().map(|(under, _)| ContrastCell { count: 1, under: *under, passes: vec![] }).collect::<Vec<_>>();
     let mut alphas = vec![(1.0f32, 1.0f32); cells.len()];
     // Whether a level so far read art that is not one color.
     let mut mixed = false;
@@ -1630,11 +1648,12 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
     };
     let check_black_coverage =
         inks && rich_black && !invisible && cells.len() > 1 && steps.iter().any(|s| s.blend != BlendMode::Normal && s.opacity > 0.0);
+    let cells = coalesce_cells(cells);
     let backdrop =
         Backdrop { against, rounded_against, cells, written, paper, stain, adjust, link, spots, rich_black, inks, invisible, check_black_coverage };
     // Use the candidate qualification here too: otherwise a suggested correction can be rejected
     // when it is applied. Both precision replays can reveal previously dormant black coverage.
-    if check_black_coverage && color.is_some_and(|c| backdrop.rated(backdrop.shown_measured(&cms, &c)) == 0.0) {
+    if need_color && check_black_coverage && color.is_some_and(|c| backdrop.rated(backdrop.shown_measured(&cms, &c)) == 0.0) {
         return Err(bad(C, "the art behind the selection is not one color where it is read, and the color blends with it: give `against`"));
     }
     Ok((color, backdrop))
@@ -2333,6 +2352,36 @@ fn own_symbol(doc: &mut Document, inst: NodeId) -> Option<usize> {
 #[cfg(test)]
 mod contrast_cache_tests {
     use super::*;
+
+    /// Coalescing preserves weights and keeps distinct coverage and pass inputs separate.
+    #[test]
+    fn cmyk_replay_coalesces_only_identical_inputs() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+        let (_, mut backdrop) = contrast_measure(&s, &json!({"color": "#ff00ff", "against": "#00ffff", "opacity": 50})).unwrap();
+        let cell = backdrop.cells[0].clone();
+        let mut coverage = cell.clone();
+        coverage.under[2][0] = 0.0;
+        let mut pass = cell.clone();
+        pass.passes[0].opacity = 0.25;
+        let mut under = cell.clone();
+        under.under[0][0] = 0.5;
+        backdrop.cells = vec![cell.clone(), cell.clone(), cell, coverage, pass, under];
+        let cms = vectorcraft_color::cms::active();
+        let shown = backdrop.shown(&cms, &Color::WHITE);
+        let expected = backdrop.front(shown);
+        backdrop.cells = coalesce_cells(backdrop.cells);
+        assert_eq!(backdrop.cells.len(), 4);
+        assert_eq!(backdrop.cells[0].count, 3);
+        assert_eq!(backdrop.cells.iter().map(|cell| cell.count).sum::<usize>(), 6);
+        let actual = backdrop.front(shown);
+        assert!(actual.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6));
+        assert!(coalesce_cells(vec![]).is_empty());
+        backdrop.cells = coalesce_cells(vec![backdrop.cells[0].clone(); 16]);
+        let before = DISPLAY_CONVERSIONS.get();
+        backdrop.rated(shown);
+        assert_eq!(DISPLAY_CONVERSIONS.get() - before, 2, "each precision converts one foreground");
+    }
 
     /// Rating different picks converts their foregrounds, without converting the backdrop again.
     #[test]

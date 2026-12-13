@@ -745,7 +745,11 @@ fn region_black_coverage_follows_the_screen_pass() {
     assert_eq!(coverage[10 * 40 + 10], 0, "native image inks have no vector eligibility");
     assert!(coverage[10 * 40 + 30] > 0, "vector black has coverage");
     for opts in [RenderOptions::default(), RenderOptions { mask_view: Some(id), ..on.clone() }] {
+        let before = crate::renderer::frame_draws();
         let skipped = r.render_region_black_coverage(&d, region, 1.0, &opts);
+        if !opts.rich_black {
+            assert_eq!(crate::renderer::frame_draws(), before, "disabled coverage needs no scene draws");
+        }
         assert!(!skipped.is_empty());
         assert_eq!(skipped.len(), coverage.len());
         assert!(skipped.iter().all(|v| *v == 0), "a skipped pass has no coverage");
