@@ -343,6 +343,13 @@ fn place_tile(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder, link:
     img
 }
 
+/// Gives `app` a file service that can ask for a file, as the desktop's does, and returns it.
+fn can_pick(app: &mut VectorcraftApp) -> std::sync::Arc<craft::host::ScriptedFiles> {
+    let files = std::sync::Arc::new(craft::host::ScriptedFiles::held());
+    crate::tests::picks::install_files(app, files.clone());
+    files
+}
+
 /// Saves a document holding a rectangle in `dir`, places it linked in the document that was active and
 /// returns the placed document's id.
 fn place_document(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder) -> u64 {
@@ -466,31 +473,52 @@ fn selection_kinds_offer_their_actions() {
         select(app, &[l]);
     };
     let files = std::rc::Rc::new(crate::tests_folder::Folder::new("ui-taskbar-links"));
-    let (linked, embedded, placed) = (files.clone(), files.clone(), files);
+    let (linked, embedded, placed, unpicked, web) = (files.clone(), files.clone(), files.clone(), files.clone(), files);
     check(vec![
         row(
             "a linked image",
             move |app| {
+                can_pick(app);
                 place_tile(app, &linked, true);
             },
-            &["Image Trace", "Embed", "Edit Original", "embed", "editOriginal", "Duplicate"],
+            &["Image Trace", "Embed", "Relink…", "Edit Original", "embed", "relink", "editOriginal", "Duplicate"],
             &[],
         ),
         row(
             "an embedded image",
             move |app| {
+                can_pick(app);
                 place_tile(app, &embedded, false);
             },
-            &["Image Trace"],
+            &["Image Trace", "Relink…", "relink"],
             &["Embed", "Edit Original"],
         ),
         row(
             "a placed document",
             move |app| {
+                can_pick(app);
                 place_document(app, &placed);
             },
-            &["Embed", "Edit Original", "embed", "editOriginal", "Duplicate"],
+            &["Embed", "Relink…", "Edit Original", "embed", "relink", "editOriginal", "Duplicate"],
             &["Edit Path", "Offset Path", "Simplify", "Image Trace"],
+        ),
+        row(
+            "an embedded image where no file can be picked",
+            move |app| {
+                place_tile(app, &unpicked, false);
+            },
+            &["Image Trace"],
+            &["Relink…", "relink"],
+        ),
+        row(
+            "a linked image in the web build",
+            move |app| {
+                can_pick(app);
+                app.services.download = Some(Box::new(|_, _| Ok(())));
+                place_tile(app, &web, true);
+            },
+            &["Embed", "Edit Original"],
+            &["Relink…", "relink"],
         ),
         row(
             "an open path",
@@ -1220,6 +1248,30 @@ fn the_link_actions_run_on_the_selected_file() {
     click(&mut app, "Embed");
     assert!(matches!(kind(&app, img), NodeKind::Image(im) if im.link.is_none()));
     assert_eq!(app.ui.status, "Embedded 1 image");
+}
+
+/// Relink… opens the Links panel's Relink dialog on the selected image, linked or embedded, or placed document.
+#[test]
+fn relink_opens_the_relink_dialog_on_the_selected_file() {
+    let dir = crate::tests_folder::Folder::new("ui-taskbar-relink");
+    let relink_ids = |app: &VectorcraftApp| {
+        crate::tests::picks::open_dialogs(app)
+            .into_iter()
+            .find(|d| d.key.as_deref() == Some("relink"))
+            .and_then(|d| d.fields)
+            .map(|f| f["ids"].clone())
+    };
+    for (case, linked) in [("a linked image", Some(true)), ("an embedded image", Some(false)), ("a placed document", None)] {
+        let mut app = app();
+        can_pick(&mut app);
+        let id = match linked {
+            Some(link) => place_tile(&mut app, &dir, link),
+            None => place_document(&mut app, &dir),
+        };
+        assert_eq!(relink_ids(&app), None, "{case}: no Relink dialog before the click");
+        click(&mut app, "Relink…");
+        assert_eq!(relink_ids(&app), Some(json!([id])), "{case}: Relink opens on the selected object");
+    }
 }
 
 /// The early-exit walk gives the count's answer for every selection: empty, one object, paths only,
