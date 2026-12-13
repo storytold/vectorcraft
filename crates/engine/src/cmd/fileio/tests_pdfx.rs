@@ -750,7 +750,9 @@ fn flattening_a_cropped_linear_gradient_for_pdfx_keeps_it_a_gradient() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     for mode in ["cmyk", "rgb"] {
         let (mut s, group) = cropped(mode, 400.0, Art::Gradient);
-        let art = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap()[1].id.0;
+        let group_children = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(group)).unwrap().children().unwrap();
+        let (_, mut clipped) = vectorcraft_doc::split_clipping_path(group_children).unwrap();
+        let art = clipped.next().unwrap().id.0;
         let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]);
         run(&mut s, "paint.setFill", json!({"ids": [art], "gradient": {"kind": "linear", "stops": stops}}));
         run(&mut s, "transparency.set", json!({"ids": [group], "opacity": 80}));

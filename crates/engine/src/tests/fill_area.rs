@@ -292,7 +292,7 @@ fn fill_area_finds_nothing_in_an_even_odd_mask_that_shows_nothing() {
     let mut s = session();
     let square = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
     let clip = clip_by_compound(&mut s, &[square], &[(0.0, 0.0, 100.0), (0.0, 0.0, 100.0)], false, "evenOdd");
-    let mask = node(&s, clip).children().unwrap()[0].id;
+    let mask = node(&s, clip).clipping_path().unwrap().id;
     s.edit("stroke the mask", |d, _| {
         d.node_mut(mask).unwrap().appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
         Ok(())
