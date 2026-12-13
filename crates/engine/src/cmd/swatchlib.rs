@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use vectorcraft_color::libraries::{BuiltinLibrary, GRADIENT_LIBRARIES, SWATCH_LIBRARIES, builtin_library};
 use vectorcraft_color::palette_io::{self, PaletteFormat};
 use vectorcraft_color::recolor::Palette;
@@ -160,12 +161,12 @@ pub struct Libraries<L = SwatchLibrary> {
     pattern_docs: HashMap<String, Arc<vectorcraft_doc::Document>>,
 }
 
-/// A User Defined file this session wrote: the library's name, and [`vectorcraft_doc::links::hash_bytes`]
+/// A User Defined file this session wrote: the library's name, and the SHA-256
 /// of what was written, so a file replaced since then is no longer that library's.
 #[derive(Clone, Debug)]
 struct SavedAs {
     name: String,
-    hash: String,
+    hash: [u8; 32],
 }
 
 #[derive(Clone, Debug)]
@@ -173,7 +174,7 @@ struct Extra<L> {
     info: LibraryInfo,
     path: Option<String>,
     /// The hash of the bytes parsed from a User Defined file.
-    file_hash: Option<String>,
+    file_hash: Option<[u8; 32]>,
     lib: Arc<L>,
 }
 
@@ -268,7 +269,7 @@ impl<L: LibraryFile> Libraries<L> {
             let Some(bytes) = crate::guard::catch_panic(read).ok().flatten() else { continue };
             let id = format!("user/{file}").to_lowercase();
             // Compared before parsing, so a file that no longer reads as a library is forgotten too.
-            let hash = vectorcraft_doc::links::hash_bytes(&bytes);
+            let hash: [u8; 32] = Sha256::digest(&bytes).into();
             if self.saved_as.get(&id).is_some_and(|saved| saved.hash != hash) {
                 self.saved_as.remove(&id);
             }
@@ -386,7 +387,7 @@ impl<L: LibraryFile> Libraries<L> {
             // The app's own folder, under a name made safe: no root applies.
             crate::file_access::unconfined(|| create_dir(&dir).and_then(|()| write_file(&path, bytes)))?;
             self.saved_as
-                .insert(format!("user/{file}").to_lowercase(), SavedAs { name: name.to_string(), hash: vectorcraft_doc::links::hash_bytes(bytes) });
+                .insert(format!("user/{file}").to_lowercase(), SavedAs { name: name.to_string(), hash: Sha256::digest(bytes).into() });
             self.rescan();
             // The folder is the app's own: a confined request sees the file only inside its read roots.
             if readable(&path) {
