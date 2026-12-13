@@ -73,7 +73,6 @@ fn classic_tool_icon(name: &str) -> Option<&'static str> {
         "tool-magic-wand" => "wand-sparkles",
         "tool-lasso" | "tool-lasso-enclosing" => "classic-lasso",
         "tool-curvature" => "classic-spline",
-        "tool-spiral" => "tornado",
         "tool-rect" => "classic-square",
         "tool-star" => "classic-star",
         "tool-blob-brush" => "classic-brush",
@@ -534,7 +533,6 @@ mod tests {
         assert_eq!(ToolIcons::of(&current), ToolIcons::Current);
         let icon = |set: ToolIcons, id: &str| set.tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
         let then = [
-            ("spiral", "tornado"),
             ("rectangle", "classic-square"),
             ("zoom", "zoom-in"),
             ("eyedropper", "pipette"),
@@ -549,7 +547,7 @@ mod tests {
             assert_eq!(icon(ToolIcons::Classic, id), icon_then, "{id}");
             assert_ne!(icon(ToolIcons::Current, id), icon_then, "{id}");
         }
-        for id in ["selection", "pen", "circle", "fillArea", "box3d"] {
+        for id in ["selection", "pen", "spiral", "circle", "fillArea", "box3d"] {
             assert_eq!(icon(ToolIcons::Classic, id), icon(ToolIcons::Current, id), "{id}");
         }
         // The Classic set's own icons are the app's drawings of the same name.
