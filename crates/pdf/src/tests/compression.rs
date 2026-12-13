@@ -420,7 +420,7 @@ fn a_grey_image_with_clear_pixels_scaled_down_to_fit_stays_grey() {
 }
 
 #[test]
-fn a_fitted_image_survives_a_profile_transform_failure() {
+fn images_follow_the_output_profile_policy_when_a_transform_fails() {
     use vectorcraft_color::cms::{DISPLAY_P3, IccProfile, Intent, SRGB, icc_bytes};
     let gray = DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([90])));
     let rgb = DynamicImage::ImageRgb8(image::RgbImage::from_pixel(8, 8, image::Rgb([60, 120, 200])));
@@ -431,25 +431,27 @@ fn a_fitted_image_survives_a_profile_transform_failure() {
         let source = if pixels.color().has_color() { vec![60.0 / 255.0, 120.0 / 255.0, 200.0 / 255.0] } else { vec![90.0 / 255.0] };
         assert!(parsed.to_srgb_pixels(&source, &mut [0.0; 3], Intent::RelativeColorimetric).is_none());
         let d = image_doc(tagged(&pixels, &profile, ImageFormat::Png), "image/png", (8, 8));
-        for profiles in ["none", "all"] {
-            let settings = json!({"output": {"conversion": "destination", "destination": SRGB, "profiles": profiles}});
-            let written = export_with_image_limits(&d, settings.clone(), 16, 1 << 20);
-            assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
-            let spaces = image_spaces(&written.bytes);
-            assert!(spaces.len() == 1 && spaces[0].icc.as_deref() != Some(profile.as_slice()), "{spaces:?}");
-            if profiles == "none" {
-                assert!(spaces[0].icc.is_none(), "{spaces:?}");
-            }
-            let expected: Vec<u8> = source.iter().map(|v| (v * 255.0).round() as u8).cycle().take(16 * source.len()).collect();
-            assert_eq!(image_samples(&written.bytes), [expected]);
-            assert!(written.warnings.iter().any(|w| w.contains("scaled down")));
-            assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
-            assert!(written.warnings.iter().all(|w| !w.contains("missing from the picture") && !w.contains("keeps it")));
-            // At the pixel limit the existing fallback keeps the original pixels and profile policy.
-            let kept = export_with_image_limits(&d, settings.clone(), 64, 1 << 20);
-            assert_eq!(image_sizes(&kept.bytes), [(8, 8)]);
-            assert!(kept.warnings.iter().any(|w| w.contains("not converted to sRGB")));
-            assert!(kept.warnings.iter().all(|w| !w.contains("scaled down")));
+        let keep_profiles = json!({"output": {"conversion": "destination", "destination": SRGB, "profiles": "all"}});
+        let remove_profiles = json!({"output": {"conversion": "destination", "destination": SRGB, "profiles": "none"}});
+        let written = export_with_image_limits(&d, keep_profiles.clone(), 16, 1 << 20);
+        assert_eq!(image_sizes(&written.bytes), [(4, 4)], "{:?}", written.warnings);
+        let spaces = image_spaces(&written.bytes);
+        assert!(spaces.len() == 1 && spaces[0].icc.as_deref() != Some(profile.as_slice()), "{spaces:?}");
+        let expected: Vec<u8> = source.iter().map(|v| (v * 255.0).round() as u8).cycle().take(16 * source.len()).collect();
+        assert_eq!(image_samples(&written.bytes), [expected]);
+        assert!(written.warnings.iter().any(|w| w.contains("scaled down")));
+        assert!(written.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+        assert!(written.warnings.iter().all(|w| !w.contains("missing from the picture") && !w.contains("keeps it")));
+        let kept = export_with_image_limits(&d, keep_profiles.clone(), 64, 1 << 20);
+        assert_eq!(image_sizes(&kept.bytes), [(8, 8)]);
+        assert!(kept.warnings.iter().any(|w| w.contains("not converted to sRGB")));
+        assert!(kept.warnings.iter().all(|w| !w.contains("scaled down")));
+        for pixel_limit in [16, 64] {
+            let omitted = export_with_image_limits(&d, remove_profiles.clone(), pixel_limit, 1 << 20);
+            assert!(image_sizes(&omitted.bytes).is_empty(), "{:?}", omitted.warnings);
+            assert!(omitted.warnings.iter().any(|w| w.contains("missing from the picture")), "{:?}", omitted.warnings);
+        }
+        for settings in [keep_profiles, remove_profiles] {
             let refused = export_with_image_limits(&d, settings, 16, 600);
             assert!(image_sizes(&refused.bytes).is_empty());
             assert!(has_budget_warning(&refused, "8 × 8"));
