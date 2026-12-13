@@ -3030,6 +3030,33 @@ fn selecting_a_neighbor_ends_the_location_gestures_own_preview_on_removal() {
     }
 }
 
+/// Selecting a neighbor during a Location scrub keeps that selection when another command commits the scrub's preview
+/// before the next panel pass, whether the pass, the gesture's removal or its last events settle it.
+#[test]
+fn selecting_a_neighbor_survives_a_commit_from_another_command() {
+    for settle in 0..3 {
+        let mut app = app(json!({"gradient": {"stops": four_stops()}}));
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        apply_location(&mut app, &location_gesture(40.0, &[80.0]), true);
+        let moved = fill(&app).gradient.stops;
+        app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+        app.run("edit.clearHistory", json!({})).unwrap();
+        assert!(!app.session.in_interaction(), "clearing history commits the Location preview");
+        match settle {
+            0 => assert!(!end_lost_location_scrub(&mut app), "the explicit selection is not a lost stop"),
+            1 => crate::edits::end_removed(&mut app, &[GestureId::default()]),
+            _ => {
+                let mut events = EditEvents::new();
+                events.push(EditEvent::update(GestureId::default(), Some(90.0)));
+                events.push(EditEvent::commit(GestureId::default(), Mixed::Same(Some(40.0)), Some(90.0)));
+                apply_location(&mut app, &events, true);
+            }
+        }
+        assert_eq!(app.session.selected_stop(), Some(1), "the explicit selection stays");
+        assert_eq!(fill(&app).gradient.stops, moved, "the committed stops stay");
+    }
+}
+
 /// Covers an earlier gesture's preview that shows the selected stop moved past its neighbor.
 #[test]
 fn a_location_set_during_a_preview_showing_a_moved_stop_moves_that_stop() {
