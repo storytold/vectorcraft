@@ -7,6 +7,35 @@ use vectorcraft_tools::{PointerEvent, PointerKind};
 use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, validate};
 use crate::*;
 
+#[test]
+fn transparency_grid_appearance_preserves_document_setup_and_export() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 64, "height": 64})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 24, "height": 24})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    let setup = s.execute("document.setup", &json!({"gridSize": "large", "gridColors": ["#123456", "#abcdef"]})).unwrap();
+    let export = json!({"format": "png", "scale": 1, "background": "transparent"});
+    let before = s.execute("document.export", &export).unwrap();
+    let pixels = before["dataBase64"].as_str().unwrap();
+    s.execute("view.transparencyGrid", &json!({"on": true})).unwrap();
+    let settings = json!({
+        "transparencyGridOverride": true, "transparencyGridSize": "small",
+        "transparencyGridColor1": "#1E1E1E", "transparencyGridColor2": "#1e1e1e"
+    });
+    s.execute("prefs.set", &json!({"values": settings})).unwrap();
+    assert_eq!(s.execute("document.setup", &json!({})).unwrap(), setup);
+    assert_eq!(s.execute("document.export", &export).unwrap()["dataBase64"], pixels);
+    let saved = s.prefs.to_json();
+    let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(read.to_json()["transparencyGridColor1"], json!("#1e1e1e"));
+    assert_eq!(read.to_json()["transparencyGridSize"], json!("small"));
+    assert!(s.execute("prefs.set", &json!({"values": {"transparencyGridOverride": false, "transparencyGridColor2": "#ffffffff"}})).is_err());
+    assert_eq!(s.prefs.to_json(), saved, "a bad color leaves the appearance and override together");
+    s.execute("prefs.reset", &json!({"category": "Guides & Grid"})).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "transparencyGridOverride"})).unwrap(), json!(false));
+    assert_eq!(s.execute("document.setup", &json!({})).unwrap(), setup);
+}
+
 /// The saved preference reaches the real tool; older preferences keep Touching and invalid
 /// values fail without changing the current setting.
 #[test]

@@ -49,7 +49,7 @@ mod tool_adapter;
 mod widgets;
 
 pub(crate) use accessibility::SelectionDescription;
-pub(crate) use artboards::shows_transparency_grid;
+pub(crate) use artboards::{shows_transparency_grid, transparency_grid_preview};
 pub use cursor::{HOVER_STILL_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
 use home::home;
