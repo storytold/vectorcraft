@@ -149,7 +149,7 @@ const MAX_WORK: usize = 1_000_000;
 /// One color sample: the document, the hit options, the raster sample size and the work left.
 struct Sampler<'a> {
     doc: &'a Document,
-    placed: &'a dyn Fn(&PlacedDocument) -> Option<Arc<placed::ReadDocument>>,
+    placed: &'a dyn Fn(&Document, &PlacedDocument) -> Option<Arc<placed::ReadDocument>>,
     opts: HitOptions,
     raster_sample: u32,
     /// The objects in the art of the document's symbols, which a hit test may measure.
@@ -199,21 +199,22 @@ pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
 /// [`sample_color_at`] with the object of the document that gives the color: the object hit, the
 /// blend or envelope whose art is sampled, or an object below them that was passed over to.
 /// Each sample records newly reached placed documents. Resolve them and sample again within one
-/// shared work budget, using cached art on hover or loading art from cached bytes on a click.
-/// Failed lookups are retained so each key is attempted at most once.
+/// shared work budget, using cached art on hover or reading linked files on a click.
+/// Failed lookups are retained so each key and source path is attempted at most once.
 fn sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Option<(Color, NodeId)> {
     sample_with_work(cx, p, read_files, MAX_WORK)
 }
 
 fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> Option<(Color, NodeId)> {
     let (doc, opts, raster_sample) = (cx.doc, sample_options(cx), cx.raster_sample);
-    let sample = |reads: &HashMap<String, Option<Arc<placed::ReadDocument>>>, work| {
+    let sample = |reads: &HashMap<(String, String), Option<Arc<placed::ReadDocument>>>, work| {
         vectorcraft_doc::depth::with_deep_stack(|| {
-            let unread = std::cell::RefCell::new(HashSet::new());
-            let placed = |pd: &PlacedDocument| {
-                let read = reads.get(pd.key.as_str()).cloned().flatten();
-                if !reads.contains_key(pd.key.as_str()) {
-                    unread.borrow_mut().insert(pd.key.clone());
+            let unread = std::cell::RefCell::new(HashMap::new());
+            let placed = |file: &Document, pd: &PlacedDocument| {
+                let key = (pd.key.clone(), pd.link.path.clone());
+                let read = reads.get(&key).cloned().flatten();
+                if !reads.contains_key(&key) {
+                    unread.borrow_mut().entry(key).or_insert_with(|| (pd.clone(), file.images.get(&pd.key).cloned(), std::ptr::eq(file, doc)));
                 }
                 read
             };
@@ -227,27 +228,20 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
     };
     let mut reads = HashMap::new();
     loop {
-        let (color, mut unread, left) = sample(&reads, work);
+        let (color, unread, left) = sample(&reads, work);
         work = left;
         if unread.is_empty() {
             return color;
         }
-        if work == 0 {
-            return None;
-        }
-        let before = reads.len();
-        doc.visit_placed(|_, pd| {
-            if work > 0 && unread.remove(&pd.key) {
-                work -= 1;
-                let read = doc.images.get(&pd.key).and_then(|blob| {
-                    let bytes = placed::full_bytes_cached(pd, blob)?;
-                    if read_files { placed::read(pd, &bytes) } else { placed::read_cached(pd) }
-                });
-                reads.insert(pd.key.clone(), read);
-            }
-        });
-        if reads.len() == before {
-            return color;
+        // Resolve every newly reached placement on the calling thread, where file permissions
+        // are in force. Nested placements retain cached-only sampling, including on a click.
+        for (key, (pd, blob, root)) in unread {
+            work = work.checked_sub(1)?;
+            let read = blob.and_then(|blob| {
+                let bytes = if read_files && root { placed::full_bytes(&pd, &blob)? } else { placed::full_bytes_cached(&pd, &blob)? };
+                if read_files && root { placed::read(&pd, &bytes) } else { placed::read_cached(&pd) }
+            });
+            reads.insert(key, read);
         }
     }
 }
@@ -369,7 +363,7 @@ fn node_color_at(s: &mut Sampler, levels: &mut [Option<Document>], n: &Node, on_
 /// or the permission-checked file cache. With only a saved preview, it samples that pixel. The art counts as work and is
 /// sampled one level deeper.
 fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &PlacedDocument, p: Point) -> Option<Color> {
-    let Some(read) = (s.placed)(pd) else {
+    let Some(read) = (s.placed)(s.doc, pd) else {
         let blob = s.doc.images.get(&pd.key)?;
         let bytes = if blob.is_proxy() { &blob.bytes } else { blob.proxy.as_ref()? };
         let preview = pd.preview_image(bytes)?;
@@ -391,14 +385,9 @@ fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &Placed
     s.spend(read.art.count())?;
     let file = &*read.doc;
     let symbol_nodes = file.symbols.iter().map(|x| x.art.count()).sum();
-    let nested = |pd: &PlacedDocument| {
-        let blob = file.images.get(&pd.key)?;
-        placed::full_bytes_cached(pd, blob)?;
-        placed::read_cached(pd)
-    };
     let mut inner = Sampler {
         doc: file,
-        placed: &nested,
+        placed: s.placed,
         opts: s.opts,
         raster_sample: s.raster_sample,
         symbol_nodes,
@@ -1480,6 +1469,19 @@ mod tests {
 
     thread_local! {
         static LINKED_PAGE_FAILURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static DENY_LINKED_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static LINKED_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn linked_page_test_reader() {
+        placed::set_file_reader(|pd| {
+            LINKED_FILE_READS.with(|n| n.set(n.get() + 1));
+            if pd.key == "eyedropper-reopened-page" {
+                return (!DENY_LINKED_READS.with(std::cell::Cell::get)).then(|| b"eyedropper-loadable-page".to_vec());
+            }
+            Some(pd.key.as_bytes().to_vec())
+        });
+        placed::set_read_check(|path| !path.contains("denied") && !DENY_LINKED_READS.with(std::cell::Cell::get));
     }
 
     fn linked_page_test_loader() {
@@ -1489,7 +1491,9 @@ mod tests {
             if matches!(pd.key.as_str(), "exposed-lower" | "eyedropper-loader-failure") {
                 LINKED_PAGE_FAILURES.with(|n| n.set(n.get() + 1));
             }
-            if !matches!(pd.key.as_str(), "eyedropper-unread-page" | "eyedropper-loader-color") || bytes != b"eyedropper-loadable-page" {
+            if !matches!(pd.key.as_str(), "eyedropper-unread-page" | "eyedropper-loader-color" | "eyedropper-reopened-page")
+                || bytes != b"eyedropper-loadable-page"
+            {
                 return None;
             }
             let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
@@ -1578,8 +1582,7 @@ mod tests {
 
     #[test]
     fn linked_page_nested_proxy_uses_accessible_cached_art() {
-        placed::set_file_reader(|pd| Some(pd.key.as_bytes().to_vec()));
-        placed::set_read_check(|path| !path.contains("denied"));
+        linked_page_test_reader();
         let child = test_page("nested-cached-child");
         let mut proxy = test_page_art(&child, Some(Color::rgb8(0, 0, 255)));
         proxy.mime = "image/png".into();
@@ -1614,6 +1617,66 @@ mod tests {
         placed::prime(&parent, bytes, (file, nested, Rect::new(0.0, 0.0, 20.0, 20.0)));
         assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::rgb8(255, 0, 0)));
         assert!(sample_at(&cx(&d, &selection, &paint), Point::new(80.0, 80.0), false).is_none());
+    }
+
+    #[test]
+    fn linked_page_click_loads_readable_proxy_on_the_caller() {
+        linked_page_test_reader();
+        linked_page_test_loader();
+        let pd = test_page("eyedropper-reopened-page");
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(pd.key.clone(), test_preview());
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(pd.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = cx(&d, &selection, &paint);
+        let at = Point::new(10.0, 10.0);
+        let before = LINKED_FILE_READS.with(std::cell::Cell::get);
+        assert_eq!(sample_at(&cx, at, false).map(|x| x.0), Some(Color::rgb8(255, 0, 0)));
+        assert_eq!(LINKED_FILE_READS.with(std::cell::Cell::get), before, "hover never reads a file");
+        DENY_LINKED_READS.with(|deny| deny.set(true));
+        let denied = sample_at(&cx, at, true);
+        DENY_LINKED_READS.with(|deny| deny.set(false));
+        assert_eq!(denied.map(|x| x.0), Some(Color::rgb8(255, 0, 0)), "failed reads retain the preview");
+        assert!(placed::read_cached(&pd).is_none());
+        assert_eq!(sample_at(&cx, at, true).map(|x| x.0), Some(Color::rgb8(255, 0, 255)));
+        assert!(LINKED_FILE_READS.with(std::cell::Cell::get) > before, "file reads run on the calling thread");
+    }
+
+    #[test]
+    fn linked_page_nested_cache_keeps_the_callers_read_scope() {
+        linked_page_test_reader();
+        let child = test_page("nested-scope-child");
+        let mut proxy = test_page_art(&child, Some(Color::rgb8(0, 0, 255)));
+        proxy.mime = "image/png".into();
+        proxy.bytes = proxy.proxy.clone().unwrap();
+        assert!(placed::full_bytes(&child, &proxy).is_some());
+        let mut file = Document::new(20.0, 20.0);
+        file.images.insert(child.key.clone(), proxy);
+        let nested = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child)));
+        let parent = test_page("nested-scope-parent");
+        let bytes = Arc::new(parent.key.as_bytes().to_vec());
+        placed::prime(&parent, bytes.clone(), (file, nested, Rect::new(0.0, 0.0, 20.0, 20.0)));
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(parent.key.clone(), ImageBlob { mime: "application/pdf".into(), bytes, proxy: None, file_font: Default::default() });
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(parent)))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let cx = cx(&d, &selection, &paint);
+        let at = Point::new(10.0, 10.0);
+        let reads_before = LINKED_FILE_READS.with(std::cell::Cell::get);
+        for read_files in [false, true] {
+            assert_eq!(sample_at(&cx, at, read_files).map(|x| x.0), Some(Color::rgb8(0, 0, 255)));
+            DENY_LINKED_READS.with(|deny| deny.set(true));
+            let denied = sample_at(&cx, at, read_files);
+            DENY_LINKED_READS.with(|deny| deny.set(false));
+            assert_eq!(denied.map(|x| x.0), Some(Color::rgb8(255, 0, 0)), "denied cached art uses its preview");
+        }
+        assert_eq!(LINKED_FILE_READS.with(std::cell::Cell::get), reads_before, "nested links never read files");
+        for work in [0, 1, 4] {
+            assert!(sample_with_work(&cx, at, true, work).is_none(), "nested resolution shares the work limit");
+        }
+        assert!(sample_at(&cx, Point::new(80.0, 80.0), true).is_none());
     }
 
     /// #2276: a CMYK image gives its ink amounts as they are, not the RGB its decoder shows.
@@ -2021,7 +2084,7 @@ mod tests {
             VISITED.with(|v| v.set(0));
             let mut s = Sampler {
                 doc: &d,
-                placed: &placed::read_cached,
+                placed: &|_, pd| placed::read_cached(pd),
                 opts,
                 raster_sample: cx.raster_sample,
                 symbol_nodes,
@@ -2071,7 +2134,7 @@ mod tests {
         let symbol_nodes = d.symbols.iter().map(|s| s.art.count()).sum();
         let mut s = Sampler {
             doc: &d,
-            placed: &placed::read_cached,
+            placed: &|_, pd| placed::read_cached(pd),
             opts,
             raster_sample: cx.raster_sample,
             symbol_nodes,
@@ -2213,7 +2276,7 @@ mod tests {
                             for p in points {
                                 let mut s = Sampler {
                                     doc: &d,
-                                    placed: &placed::read_cached,
+                                    placed: &|_, pd| placed::read_cached(pd),
                                     opts: sample_options(&cx),
                                     raster_sample: 1,
                                     symbol_nodes: 0,
@@ -2373,7 +2436,7 @@ mod tests {
         let opts = sample_options(&cx);
         let mut s = Sampler {
             doc: &d,
-            placed: &placed::read_cached,
+            placed: &|_, pd| placed::read_cached(pd),
             opts,
             raster_sample: cx.raster_sample,
             symbol_nodes: 0,
@@ -2694,7 +2757,7 @@ mod tests {
         let before = evaluated();
         let mut s = Sampler {
             doc: &d,
-            placed: &placed::read_cached,
+            placed: &|_, pd| placed::read_cached(pd),
             opts,
             raster_sample: cx.raster_sample,
             symbol_nodes: 0,
@@ -2707,7 +2770,7 @@ mod tests {
         assert_eq!(evaluated(), before, "the blend is not evaluated");
         let mut s = Sampler {
             doc: &d,
-            placed: &placed::read_cached,
+            placed: &|_, pd| placed::read_cached(pd),
             opts,
             raster_sample: cx.raster_sample,
             symbol_nodes: 0,
@@ -2751,7 +2814,7 @@ mod tests {
         let before = evaluated();
         let mut s = Sampler {
             doc: &d,
-            placed: &placed::read_cached,
+            placed: &|_, pd| placed::read_cached(pd),
             opts,
             raster_sample: cx.raster_sample,
             symbol_nodes: 0,
@@ -2764,7 +2827,7 @@ mod tests {
         assert_eq!(evaluated(), before, "the outer blend is not evaluated");
         let mut s = Sampler {
             doc: &d,
-            placed: &placed::read_cached,
+            placed: &|_, pd| placed::read_cached(pd),
             opts,
             raster_sample: cx.raster_sample,
             symbol_nodes: 0,
