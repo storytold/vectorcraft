@@ -599,8 +599,8 @@ fn dmpl_export_measures_y_up_from_the_bottom_edge_hpgl_uses() {
     // 25.4 mm right, then 25.4 mm down.
     let corner = poly(1, &[(0.0, 0.0), (72.0, 0.0), (72.0, 72.0)], false);
     let plan = plan(&[&corner], &Options::default()).unwrap();
-    // 0.001 in steps, y up from the cut's bottom edge, then back to the origin.
-    assert_eq!(encoded(&plan, Language::Dmpl).0, b";:\nEC1\nU0,1000\nD1000,1000,1000,0\nU0,0\n@\n".to_vec());
+    // Absolute coordinates in 0.001 in steps, y up from the cut's bottom edge.
+    assert_eq!(encoded(&plan, Language::Dmpl).0, b";:\nEC1\nA\nU0,1000\nD1000,1000,1000,0\nU0,0\n@\n".to_vec());
     // With the media's length, y is measured up from the media's bottom edge, as in HP-GL, so the
     // layout's distance from the top is kept: 100 - 10 = 90 mm and 100 - 35.4 = 64.6 mm.
     let placed = |y: f64| {
@@ -609,8 +609,8 @@ fn dmpl_export_measures_y_up_from_the_bottom_edge_hpgl_uses() {
         let options = Options { layout, limits, language: Language::Dmpl, ..Options::default() };
         String::from_utf8(encode(&super::plan(&[&corner], &options).unwrap()).unwrap().0).unwrap()
     };
-    assert_eq!(placed(10.0), ";:\nEC1\nU0,3543\nD1000,3543,1000,2543\nU0,0\n@\n");
-    assert_eq!(placed(20.0), ";:\nEC1\nU0,3150\nD1000,3150,1000,2150\nU0,0\n@\n");
+    assert_eq!(placed(10.0), ";:\nEC1\nA\nU0,3543\nD1000,3543,1000,2543\nU0,0\n@\n");
+    assert_eq!(placed(20.0), ";:\nEC1\nA\nU0,3150\nD1000,3150,1000,2150\nU0,0\n@\n");
 }
 
 #[test]
