@@ -27,6 +27,29 @@ pub(crate) const UNSORTED: &str =
 /// path that came first. Past the work limit the paths keep the order they came in, each still
 /// after the paths inside it when that was found.
 pub fn order(paths: Vec<Path>, start: (f64, f64)) -> (Vec<Path>, Option<&'static str>) {
+    order_directions(paths, start, &[])
+}
+
+/// As `order`, but keeps a fitting direction when only one direction of an open path fits.
+/// If neither fits, the final job validation still rejects the cut.
+pub(crate) fn order_fitting(paths: Vec<Path>, start: (f64, f64), fits: impl Fn(&Path) -> bool) -> (Vec<Path>, Option<&'static str>) {
+    // Evaluate geometry once per direction, rather than during every nearest-path comparison.
+    let direction: Vec<Option<bool>> = paths
+        .iter()
+        .map(|p| {
+            if p.first() == p.last() {
+                return None;
+            }
+            let forward = fits(p);
+            let reversed = p.iter().rev().copied().collect();
+            let backward = fits(&reversed);
+            if forward == backward { None } else { Some(backward) }
+        })
+        .collect();
+    order_directions(paths, start, &direction)
+}
+
+fn order_directions(paths: Vec<Path>, start: (f64, f64), direction: &[Option<bool>]) -> (Vec<Path>, Option<&'static str>) {
     let n = paths.len();
     let units: Vec<Vec<(i64, i64)>> = paths.iter().map(|p| p.iter().map(|&(x, y)| (unit(x), unit(y))).collect()).collect();
     let boxes: Vec<[i64; 4]> = units.iter().map(|p| nest::bounds(p)).collect();
@@ -52,7 +75,7 @@ pub fn order(paths: Vec<Path>, start: (f64, f64)) -> (Vec<Path>, Option<&'static
             if warning.is_none() {
                 warning = Some(UNSORTED);
             }
-            ready.first().map(|&i| (i, false))
+            ready.first().map(|&i| (i, direction.get(i).copied().flatten().unwrap_or(false)))
         } else {
             work -= ready.len() as u64;
             ready
@@ -60,7 +83,7 @@ pub fn order(paths: Vec<Path>, start: (f64, f64)) -> (Vec<Path>, Option<&'static
                 .filter_map(|&i| paths.get(i)?.as_ref().map(|p| (i, p)))
                 .filter_map(|(i, p)| {
                     let (first, last) = (*p.first()?, *p.last()?);
-                    let from_end = first != last && dist2(at, last) < dist2(at, first);
+                    let from_end = direction.get(i).copied().flatten().unwrap_or_else(|| first != last && dist2(at, last) < dist2(at, first));
                     Some((dist2(at, if from_end { last } else { first }), i, from_end))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))

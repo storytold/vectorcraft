@@ -364,6 +364,59 @@ fn an_open_path_is_cut_from_its_nearer_end() {
 }
 
 #[test]
+fn overcut_order_keeps_a_fitting_direction() {
+    let corner = poly(1, &[(0.0, 0.0), (pt(10.0), 0.0), (pt(10.0), pt(10.0))], false);
+    let options = Options { overcut_mm: 1.0, limits: Limits { media_length_mm: Some(100.0), ..Limits::default() }, ..Options::default() };
+    // The nearer lower endpoint would overcut above the top edge.
+    let fitted = plan(&[&corner], &options).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (0.0, 0.0)));
+    assert!(fitted.bounds_mm[1] >= 0.0);
+    // With room on every side, the nearer lower endpoint remains available.
+    let away = Options { layout: Layout { position_mm: (2.0, 2.0), ..Layout::default() }, ..options.clone() };
+    let fitted = plan(&[&corner], &away).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (12.0, 12.0)));
+    // Neither direction fits a sheet exactly as wide as the unextended path.
+    let tight = Options { limits: Limits { media_width_mm: Some(10.0), ..options.limits }, ..options };
+    assert!(matches!(plan(&[&corner], &tight), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn overcut_order_checks_mark_boundaries_in_page_coordinates() {
+    let options = Options { overcut_mm: 1.0, ..page_at(100.0, 200.0, MarkSystem::Silhouette) };
+    let marks = options.print_and_cut.unwrap().marks;
+    let top = marks.inside()[1] + 2.0;
+    let right = marks.inside()[2];
+    let corner_at = |right: f64| {
+        poly(
+            1,
+            &[(100.0 + pt(right - 10.0), 200.0 + pt(top)), (100.0 + pt(right), 200.0 + pt(top)), (100.0 + pt(right), 200.0 + pt(top + 10.0))],
+            false,
+        )
+    };
+    // Forward overcut crosses the right boundary; reverse overcut fits above the corner.
+    let fitted = plan(&[&corner_at(right)], &options).unwrap();
+    let (ox, oy) = marks.origin_mm();
+    assert!(near(fitted.toolpaths[0][0], (right - ox, top + 10.0 - oy)), "{:?}", fitted.toolpaths);
+    // Away from the boundary, the closer forward direction is available again.
+    let fitted = plan(&[&corner_at(right - 2.0)], &options).unwrap();
+    assert!(near(fitted.toolpaths[0][0], (right - 12.0 - ox, top - oy)));
+    assert!(matches!(plan(&[&corner_at(right + 1.0)], &options), Err(Error::PastLimits(_))));
+}
+
+#[test]
+fn overcut_order_keeps_fitting_directions_after_the_pick_limit() {
+    let path = vec![(10.0, 10.0), (10.0, 0.0), (0.0, 0.0)];
+    let fits = |p: &craft_plotter::Path| {
+        let cut = craft_plotter::overcut_path(p, 1.0);
+        craft_plotter::find_bbox(&[cut]).is_some_and(|(y0, x0, y1, x1)| check_media(&[x0, y0, x1, y1], &Limits::default()).is_ok())
+    };
+    let (paths, warning) = order::order_fitting(vec![path; 400], (0.0, 0.0), fits);
+    assert_eq!(warning, Some(order::UNSORTED));
+    assert_eq!(paths.len(), 400);
+    assert!(paths.iter().all(fits));
+}
+
+#[test]
 fn hpgl_cuts_the_path_nearest_its_opening_position_first() {
     let top = poly(1, &[(0.0, 0.0), (pt(10.0), 0.0)], false);
     let bottom = poly(2, &[(0.0, pt(90.0)), (pt(10.0), pt(90.0))], false);
