@@ -825,6 +825,15 @@ impl Session {
         }
         let cmd = if stroke { "paint.setStroke" } else { "paint.setFill" };
         let params = json!({});
+        let Ok(paths) = super::typepath::targets(self, &params) else { return false };
+        if !paths.is_empty() {
+            let Ok(item) = super::typepath::item(self, &params, &paths, !stroke, cmd) else { return false };
+            let (fill, line) = self.proxy_paints();
+            let shown = if stroke { line } else { fill };
+            return paths
+                .iter()
+                .all(|id| st.doc.node(*id).and_then(super::typepath::shape_of).is_some_and(|n| proxy_paint(&n, stroke, item) == shown));
+        }
         let Ok(item) = item_target(self, &params, cmd) else { return false };
         let item = item.of_kind(self, !stroke);
         let Ok(selected) = item.targets_for(self, &params, !stroke) else { return false };

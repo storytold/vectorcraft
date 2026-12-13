@@ -417,3 +417,67 @@ fn review11_clipping_text_keeps_url() {
     let svg = crate::export(&d, &crate::ExportOptions::default());
     assert!(svg.contains("xlink:href=\"https://example.com/frame\""), "{svg}");
 }
+
+/// A clipping text background carries identity only when characters carry none.
+#[test]
+fn review13_background_only_clip_identity() {
+    for (characters, effected) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = Document::new(200.0, 100.0);
+        let mut t = point("Hi");
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+        t.type_path_paint = Some(Box::new(Appearance::default_art()));
+        if !characters {
+            for r in &mut t.runs {
+                r.style.fill = Paint::None;
+            }
+        }
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.name = Some("clip-text".into());
+        n.edit_attrs(|a| {
+            a.url = "https://example.com/clip".into();
+            a.data.push(("role".into(), "clip".into()));
+        });
+        if effected {
+            n.appearance.effects.push(vectorcraft_doc::Effect {
+                id: "distort.transform".into(),
+                params: serde_json::json!({"moveH": 10}),
+                visible: true,
+            });
+        }
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        g.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, g).unwrap();
+        let svg = crate::export(&d, &crate::ExportOptions::default());
+        assert_eq!(svg.matches("id=\"clip-text\"").count(), 1, "characters={characters}, effected={effected}: {svg}");
+        assert!(svg.contains("xlink:href=\"https://example.com/clip\""), "{svg}");
+        assert!(svg.contains("data-role=\"clip\""), "{svg}");
+    }
+}
+
+/// Pattern definitions keep independent artwork attributes when first used by a frame.
+#[test]
+fn review13_frame_pattern_preserves_tile_attributes() {
+    for framed in [false, true] {
+        let mut d = Document::new(200.0, 100.0);
+        let mut tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        tile.edit_attrs(|a| {
+            a.classes.push("tile-art".into());
+            a.data.push(("source".into(), "tile".into()));
+        });
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let ap = Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY }, Paint::None, 0.0);
+        let mut n = if framed {
+            let mut t = point("Hi");
+            t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+            t.type_path_paint = Some(Box::new(ap));
+            Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
+        } else {
+            Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)), ap)
+        };
+        n.name = Some("pattern-owner".into());
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let svg = crate::export(&d, &crate::ExportOptions::default());
+        assert_eq!(svg.matches("id=\"pattern-owner\"").count(), 1, "resource export restores the caller's identity scope: {svg}");
+        assert!(svg.contains("tile-art") && svg.contains("data-source=\"tile\""), "{svg}");
+    }
+}

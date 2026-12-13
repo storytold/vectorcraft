@@ -1158,7 +1158,8 @@ weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, 
 click does. It requires a type path selection and no `ids` or `id`; an invalid or unselected id is refused.
 The Gradient tool's vector and freeform annotators read the selected type path's gradient. Freeform point and line
 edits also use that paint and refuse a type path without a freeform gradient, leaving the characters unchanged.
-Freeform edits and point selection accept `typePath: objectId` with an optional `item` to address the displayed
+Point selection with `index: null` clears the mark even after the frame paint ceases to be freeform; the named
+frame and row must still be valid. Freeform edits and point selection accept `typePath: objectId` with an optional `item` to address the displayed
 frame independently of other selected frames. An unselected id is refused. An edit without `index` follows the
 selected point's displayed frame and row; it refuses a mark on a different paint kind. Frame points remain while dragged
 inside the frame or its painted stroke. With `aligned: true` and an explicit `item`, fill, stroke, gradient,
@@ -1192,12 +1193,14 @@ for a type path. The Transparency panel and Control bar require an active paint 
 without one, their opacity controls are disabled. Unfinished values reset when switching between whole-object and
 frame paint rows. Other `appearance.*` commands without `ids` or `id`, except defaults-only sampling, are refused while type paths are
 selected. `appearance.copyFrom` requires `ids` for explicit object targets; a singular `id` does not bypass the
-frame-selection guard. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path draws behind
+frame-selection guard. Create Outlines keeps a painted type path as a path behind the outlined characters. It refuses
+type in perspective with stored frame paint; detach the type from perspective before converting it. The type path draws behind
 the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai` files write and read a solid fill and a plain
 stroke on the text object's frame or path, and write other fills and strokes as a path behind the type; the editing data
 of other `.ai` files leaves them out, with a warning. Selecting ordinary objects ends the type path selection. Removing
 selected type paths, including removal through `select.toggle`, keeps the remaining type paths in this mode. Selection
-restoration records the type path mode for replay. Copy and paste carry the frame's paint resources, renaming conflicts.
+restoration filters hidden, locked, and isolated-out type paths before recording the selection for replay.
+Copy and paste carry the frame's paint resources, renaming conflicts.
 Geometry and raster export preparation process the frame separately from the characters; EPS reports omitted raster
 effects for callers that bypass preparation.
 ([Select a type path](https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312))

@@ -969,9 +969,21 @@ impl Writer<'_> {
                     self.line(&format!("<g{id}{a}>"));
                     self.depth += 1;
                     if let Some(background) = &paint.background {
+                        // A synthetic background can wrap several pieces with the same source
+                        // id. Give its identity to one wrapper when no character part owns it.
+                        let owns_identity = paint.fill.is_none() && paint.stroke.is_none();
+                        if owns_identity {
+                            let id = self.id_attr(clip);
+                            self.line(&format!("<g{id}>"));
+                            self.depth += 1;
+                        }
                         let suppressed = std::mem::replace(&mut self.suppress_identity, true);
                         self.node(background);
                         self.suppress_identity = suppressed;
+                        if owns_identity {
+                            self.depth -= 1;
+                            self.line("</g>");
+                        }
                     }
                     self.line(&format!("<g clip-path=\"url(#{cid})\">"));
                 } else {

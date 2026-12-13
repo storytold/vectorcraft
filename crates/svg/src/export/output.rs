@@ -171,6 +171,18 @@ impl Writer<'_> {
                 art.insert(n.id);
             });
         }
+        // Unpainted clip geometry is emitted only inside an anonymous clip definition.
+        // Its name must not reserve the identity of the visible art split from it.
+        self.doc.walk(|n| {
+            if n.clips()
+                && let Some(clip) = n.children().and_then(|children| children.first()).filter(|clip| clip.name.is_some())
+            {
+                let paint = clip.clip_paint();
+                if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
+                    art.insert(clip.id);
+                }
+            }
+        });
         let mut named: Vec<(NodeId, String)> = Vec::new();
         self.doc.walk(|n| {
             // Ruler guides are not written, so their names reserve no id.

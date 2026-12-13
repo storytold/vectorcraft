@@ -484,22 +484,19 @@ fn split_line(s: &mut Session, p: &Value) -> Result<Value> {
 fn select_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.selectPoint";
     let owner = point_owner(s, p, C, s.fill_active)?;
-    let named = p
-        .get("typePath")
-        .map(|v| {
-            let ids = super::typepath::targets(s, p)?;
-            let id = v.as_u64().map(NodeId).filter(|id| ids.contains(id)).ok_or_else(|| bad(C, "`typePath` must name a selected type path"))?;
-            let item = super::typepath::item(s, p, &[id], s.fill_active, C)?;
-            let shape =
-                super::typepath::shape_of(s.doc()?.doc.node(id).ok_or(super::EngineError::NoNode(id))?).ok_or_else(|| bad(C, NOT_FREEFORM))?;
-            shape.proxy_freeform(!s.fill_active, item).ok_or_else(|| bad(C, NOT_FREEFORM))
-        })
-        .transpose()?;
     let index = match p.get("index") {
         None => return Err(bad(C, "missing `index` (a point index, or null to clear)")),
         Some(Value::Null) => None,
         Some(v) => {
             let i = v.as_u64().map(index).ok_or_else(|| bad(C, "`index` must be a whole number or null"))?;
+            let named = if p.get("typePath").is_some() {
+                let (id, item) = owner.type_path_target().ok_or_else(|| bad(C, NOT_FREEFORM))?;
+                let shape =
+                    super::typepath::shape_of(s.doc()?.doc.node(id).ok_or(super::EngineError::NoNode(id))?).ok_or_else(|| bad(C, NOT_FREEFORM))?;
+                Some(shape.proxy_freeform(!s.fill_active, item).ok_or_else(|| bad(C, NOT_FREEFORM))?)
+            } else {
+                None
+            };
             let (f, _) = named.or_else(|| s.proxy_freeform(!s.fill_active)).ok_or_else(|| bad(C, no_proxy_freeform(s, !s.fill_active)))?;
             check_index(&f, i).map_err(|e| bad(C, e))?;
             Some(i)

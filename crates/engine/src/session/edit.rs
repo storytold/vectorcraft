@@ -376,7 +376,8 @@ impl Session {
 
     /// Give document `uid` back a selection it had, new art included, through the selection
     /// filters as they are now: guides locked since, hidden or locked slices and art on a locked
-    /// artboard that is not new art are left out. In the active document, outside a command and an
+    /// artboard that is not new art are left out. Saved type paths also leave out targets hidden,
+    /// locked or outside isolation, matching `select.typePath`. In the active document, outside a command and an
     /// interaction, the journal records the selection that comes back, with the current layer kept,
     /// in the open undo groups too, and the paints for new art load from it as `select.set` loads
     /// them (with New Art Has Basic Appearance on, a symbol part or an Objects on Path member does
@@ -388,6 +389,13 @@ impl Session {
         let (made, layer) = (st.selection.clone(), st.active_layer);
         st.selection_record = None;
         st.selection = selection;
+        // A frame selection is journaled through select.typePath, which rejects hidden,
+        // locked and isolated-out targets. Filter them before restoring or recording it.
+        if st.selection.is_type_paths() {
+            let locks = st.doc.locked_artboards();
+            st.selection.objects.retain(|id| st.doc.is_editable_with(&locks, *id) && cmd::select::is_selectable(&st.doc, st.isolation, &locks, *id));
+            st.selection.prune(&st.doc);
+        }
         self.select_in_document(uid, |_, _| {})?;
         if !active {
             return Ok(());

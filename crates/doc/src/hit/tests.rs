@@ -5027,3 +5027,66 @@ fn ancestor_clip_lines_keep_only_common_visible_portions() {
     empty.extras_mut().clip_intersect = true;
     assert!(AncestorClips(vec![PreparedClip::new(&empty, true)]).clip_line(line).is_empty());
 }
+
+/// A clipping frame's outer stroke is selectable, but ancestor clips still hide it.
+#[test]
+fn review13_clipping_frame_outer_stroke_hit() {
+    use crate::{CharStyle, TextKind, TextObject};
+    for (ancestor, symbol) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut d = Document::new(400.0, 400.0);
+        let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)) };
+        t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 20.0)));
+        let id = d.alloc_id();
+        let foreground = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(120.0, 120.0, 180.0, 180.0)), Appearance::default_art());
+        let foreground_id = foreground.id;
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(Node::new(id, NodeKind::Text(Box::new(t)))), Arc::new(foreground)]);
+        group.set_clips(true);
+        if ancestor {
+            let clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+            group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(group)]);
+            group.set_clips(true);
+        }
+        let expected = if symbol {
+            d.symbols.push(crate::Symbol { name: "Clip".into(), dynamic: false, art: Arc::new(group) });
+            let instance = d.alloc_id();
+            group = Node::new(instance, NodeKind::SymbolInstance { symbol: "Clip".into(), xf: craft_geom::Affine::IDENTITY });
+            instance
+        } else {
+            id
+        };
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+        let opt = HitOptions { tol: 1.0, ..Default::default() };
+        assert_eq!(hit_test(&d, Point::new(205.0, 150.0), opt).map(|h| h.leaf), if ancestor { None } else { Some(expected) });
+        assert!(hit_test(&d, Point::new(230.0, 150.0), opt).is_none());
+        if symbol {
+            let inst = d.node(expected).unwrap();
+            assert_eq!(symbol_part_at(&d, inst, Point::new(205.0, 150.0), opt), (!ancestor).then(|| vec![0]));
+            assert!(symbol_part_at(&d, inst, Point::new(230.0, 150.0), opt).is_none());
+            if !ancestor {
+                assert_eq!(symbol_part_at(&d, inst, Point::new(150.0, 150.0), opt), Some(vec![1]));
+                let mut locked = d.clone();
+                let root = Arc::make_mut(&mut locked.symbols[0].art);
+                Arc::make_mut(&mut root.children_mut().unwrap()[0]).locked = true;
+                let inst = locked.node(expected).unwrap();
+                assert!(symbol_part_at(&locked, inst, Point::new(205.0, 150.0), opt).is_none());
+                assert_eq!(hit_test(&locked, Point::new(205.0, 150.0), opt).map(|h| h.leaf), Some(expected));
+            }
+        }
+        if !symbol {
+            if !ancestor {
+                assert_eq!(
+                    hit_test(&d, Point::new(150.0, 150.0), opt).map(|h| h.leaf),
+                    Some(foreground_id),
+                    "clipped foreground art paints above the frame background"
+                );
+            }
+            d.node_mut(id).unwrap().locked = true;
+            assert_eq!(locked_objects_at(&d, Point::new(205.0, 150.0), opt).contains(&id), !ancestor);
+            let mut full: Vec<_> = (0..MAX_LOCKED_AT).map(|i| NodeId(i as u64)).collect();
+            let before = full.clone();
+            locked_children(&d.layers[0].children().unwrap()[0], Point::new(205.0, 150.0), opt, &d.symbol_boxes(), &mut full);
+            assert_eq!(full, before, "a full result list stays within its limit");
+        }
+    }
+}

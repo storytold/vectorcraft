@@ -1067,6 +1067,9 @@ pub fn locked_objects_at(doc: &Document, p: Point, opt: HitOptions) -> Vec<NodeI
 /// [`locked_objects_at`] through the children of `parent`, front first: a locked child is tested
 /// whole, and an unlocked layer, group, blend or envelope in Edit Contents is searched inside.
 fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, out: &mut Vec<NodeId>) {
+    if out.len() >= MAX_LOCKED_AT {
+        return;
+    }
     let Some(children) = parent.children() else { return };
     // A group or layer whose own geometry effects reshape what it holds: the locked objects drawn
     // under `p` ([`drawn_hit`]).
@@ -1085,7 +1088,13 @@ fn locked_children(parent: &Node, p: Point, opt: HitOptions, symbols: &SymbolBox
         art.iter().rev().any(|a| art_hit(a, p, opt, symbols, &mut list));
         return;
     }
-    if parent.clips() && !edits_inside(parent, opt.scope) && children.first().is_some_and(|clip| !clip_contains(clip, p, opt.outline)) {
+    if parent.clips()
+        && !edits_inside(parent, opt.scope)
+        && let Some(clip) = children.first().filter(|clip| !clip_contains(clip, p, opt.outline))
+    {
+        if clip.locked && may_hit(parent, 0, clip, p, opt, symbols, false) && clip_background_hit(clip, p, opt, symbols, false).is_some() {
+            out.push(clip.id);
+        }
         return;
     }
     if compound_area(symbols, parent, opt).as_deref().is_some_and(|art| !area_hits(art, p, opt, symbols)) {
@@ -1655,18 +1664,30 @@ fn clip_outline(clip: &Node, p: Point, opt: HitOptions) -> Option<HitKind> {
     stroke_contains(&bp, 0.0, opt.tol, p).then_some(HitKind::Outline)
 }
 
-/// For the selection tools ([`HitOptions::clip_outlines`]), a press on the outline of `clip`, the
-/// clipping path of `parent` (a clip group or a layer with a clipping mask), within the tolerance:
+/// A press on clipping text's painted frame, or for selection tools ([`HitOptions::clip_outlines`])
+/// on the outline of `clip`, the clipping path of `parent`, within the tolerance:
 /// it is hit before the art it clips. There Direct Selection takes its segments, and the
 /// Selection tool the clip group. The reference app reshapes a clipping path with Direct Selection
 /// (<https://helpx.adobe.com/illustrator/desktop/manage-objects/edit-objects/edit-clipping-masks.html>);
 /// without this, art drawn over the path's edge is hit first and its segments can't be dragged.
 /// The clipping path must be one a click may hit ([`may_hit`]: visible, editable, within reach).
 fn clip_outline_hit(parent: &Node, clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> Option<HitKind> {
-    if !opt.clip_outlines || !editable_only || !may_hit(parent, 0, clip, p, opt, symbols, editable_only) {
+    if !may_hit(parent, 0, clip, p, opt, symbols, editable_only) {
         return None;
     }
-    clip_outline(clip, p, opt)
+    if let Some(hit) = clip_background_hit(clip, p, opt, symbols, editable_only) {
+        return Some(hit);
+    }
+    (opt.clip_outlines && editable_only).then(|| clip_outline(clip, p, opt)).flatten()
+}
+
+/// Frame paint is outside its own glyph clip, but remains inside ancestor clips.
+fn clip_background_hit(clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> Option<HitKind> {
+    if opt.outline || opt.type_path_only || !matches!(clip.kind, NodeKind::Text(_)) || clip_contains(clip, p, false) {
+        return None;
+    }
+    let background = clip.clip_paint().background?;
+    object_hit(&background, p, opt, symbols, editable_only).then_some(HitKind::Bounds)
 }
 
 /// Does isolation mode (`scope`) edit what `parent` holds: is `parent` the isolated container, or
@@ -1892,6 +1913,11 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
                 if opt.clip_outlines
                     && clip.visible
                     && let Some(kind) = clip_outline(clip, p, opt)
+                    && accept(clip.id, kind)
+                {
+                    return true;
+                }
+                if let Some(kind) = clip_background_hit(clip, p, opt, symbols, false)
                     && accept(clip.id, kind)
                 {
                     return true;
@@ -2309,10 +2335,15 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
         return art.iter().rev().find_map(|a| hit_any(a, p, opt, symbols));
     }
     match &n.kind {
-        // A clip group only hits inside its clipping path.
+        // A frame background paints outside its own glyph clip, as in hit_children.
         NodeKind::Group { children, clip } => {
-            if *clip && children.first().is_some_and(|c| !clip_contains(c, p, opt.outline)) {
-                return None;
+            if *clip && let Some(c) = children.first() {
+                if let Some(kind) = clip_background_hit(c, p, opt, symbols, false) {
+                    return Some(kind);
+                }
+                if !clip_contains(c, p, opt.outline) {
+                    return None;
+                }
             }
             children.iter().enumerate().rev().find_map(|(i, c)| plain(i == 0 && *clip, || hit_any(c, p, opt, symbols)))
         }
@@ -2543,6 +2574,13 @@ impl FindPart<'_> {
                 && !first.locked
                 && !self.skips_guide(first)
                 && let Some(kind) = clip_outline(&clip, self.p, opt)
+            {
+                path.push(0);
+                return Some(kind);
+            }
+            if first.visible
+                && (self.whole_instance || !first.locked)
+                && let Some(kind) = clip_background_hit(&clip, self.p, opt, self.symbols, !self.whole_instance)
             {
                 path.push(0);
                 return Some(kind);

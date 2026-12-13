@@ -1112,18 +1112,25 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 
 /// `b`, the visual bounds of `n`, grown to the region a clip group's or clipping layer's clipping
 /// path clips to when geometry effects in it move or grow that region ([`effects::clip_outline`])
-/// past its plain shape, and to where its stroke paints along it. Other objects keep `b`.
+/// past its plain shape, and to where its stroke and unclipped frame background paint. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
     match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => match children.first() {
-            Some(c) if effects::needs_bake(c) => {
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+            let Some(c) = children.first() else { return b };
+            let background = matches!(c.kind, NodeKind::Text(_))
+                .then(|| c.clip_paint().background)
+                .flatten()
+                .and_then(|n| crate::brush_fx::cull_bounds(symbols, &n));
+            let b = craft_geom::union_opt(Some(b), background).unwrap_or(b);
+            if effects::needs_bake(c) {
                 let s = c.appearance.outset();
                 let region = effects::clip_outline(c).map(|(bp, _)| bp.bounding_box().inflate(s, s));
                 let painted = if has_fx(c) { visual_bounds(symbols, c) } else { None };
                 craft_geom::union_opt(craft_geom::union_opt(Some(b), region), painted).unwrap_or(b)
+            } else {
+                b
             }
-            _ => b,
-        },
+        }
         _ => b,
     }
 }

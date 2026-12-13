@@ -2752,3 +2752,170 @@ fn review11_freeform_implicit_tool_colors_remain_uneditable() {
     s.execute("paint.freeform.setPoint", &json!({"typePath": id.0, "index": 1, "color": "#ff00ff"})).unwrap();
     assert_ne!(text(&s, id), before);
 }
+
+/// Restoring frame selections filters targets that selection commands cannot replay.
+#[test]
+fn review13_restore_frame_selection_is_replayable() {
+    for state in ["visible", "hidden", "locked", "isolated", "allHidden"] {
+        let mut s = session();
+        let a = area(&mut s);
+        let b = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+        let saved = s.doc().unwrap().selection.clone();
+        let uid = s.doc().unwrap().uid;
+        s.execute("select.none", &json!({})).unwrap();
+        if state == "allHidden" {
+            s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        }
+        let st = s.active_mut().unwrap();
+        match state {
+            "hidden" => Arc::make_mut(&mut st.doc).node_mut(a).unwrap().visible = false,
+            "locked" => Arc::make_mut(&mut st.doc).node_mut(a).unwrap().locked = true,
+            "isolated" => st.isolation = Some(b),
+            "allHidden" => {
+                Arc::make_mut(&mut st.doc).node_mut(a).unwrap().visible = false;
+                Arc::make_mut(&mut st.doc).node_mut(b).unwrap().visible = false;
+            }
+            _ => {}
+        }
+        let start = s.journal.len();
+        s.restore_selection(uid, saved).unwrap();
+        let selected = s.doc().unwrap().selection.clone();
+        assert_eq!(selected.contains(a), state == "visible", "{state}");
+        assert_eq!(selected.contains(b), state != "allHidden");
+        let steps = s.journal.since(start).to_vec();
+        s.execute("select.none", &json!({})).unwrap();
+        for (command, params) in steps {
+            s.execute(&command, &params).unwrap();
+        }
+        assert_eq!(s.doc().unwrap().selection.objects, selected.objects);
+        assert_eq!(s.doc().unwrap().selection.is_type_paths(), state != "allHidden");
+    }
+}
+
+/// Clearing a named mark validates the target and row, but needs no remaining gradient.
+#[test]
+fn review13_named_freeform_clear_after_repaint() {
+    let mut s = session();
+    let a = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    s.execute("paint.freeform.selectPoint", &json!({"typePath": a.0, "item": 0, "index": 1})).unwrap();
+    assert!(s.freeform_point.is_some());
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let mark = s.freeform_point;
+    for p in
+        [json!({"typePath": a.0 + 100, "index": null}), json!({"typePath": a.0, "item": 100, "index": null}), json!({"typePath": a.0, "index": 0})]
+    {
+        assert!(s.execute("paint.freeform.selectPoint", &p).is_err());
+        assert_eq!(s.freeform_point, mark);
+    }
+    s.execute("paint.freeform.selectPoint", &json!({"typePath": a.0, "item": 0, "index": null})).unwrap();
+    assert!(s.freeform_point.is_none());
+    s.execute("paint.freeform.selectPoint", &json!({"typePath": a.0, "index": null})).unwrap();
+}
+
+/// Picker no-op detection compares frame paints, including links and missing rows.
+#[test]
+fn review13_picker_compares_frame_paints() {
+    for stroke in [false, true] {
+        let mut s = session();
+        let a = area(&mut s);
+        let b = area(&mut s);
+        let command = if stroke { "paint.setStroke" } else { "paint.setFill" };
+        for (id, color) in [(a, "#000000"), (b, "#ff0000")] {
+            s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+            s.execute(command, &json!({"color": color})).unwrap();
+        }
+        s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+        assert!(!s.proxy_shows_all(stroke));
+        s.execute(command, &json!({"color": "#000000"})).unwrap();
+        assert!(s.proxy_shows_all(stroke));
+        s.edit("Change only frame paint link", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(b).unwrap().kind else { panic!("text") };
+            let ap = t.type_path_paint.as_mut().unwrap();
+            let p = if stroke { &mut ap.stroke_mut().unwrap().paint } else { &mut ap.fill_mut().unwrap().paint };
+            let Paint::Solid { swatch, .. } = p else { panic!("solid") };
+            *swatch = Some("Linked".into());
+            Ok(())
+        })
+        .unwrap();
+        assert!(!s.proxy_shows_all(stroke), "links matter despite equal colors");
+        s.execute(command, &json!({"color": "#000000"})).unwrap();
+        let row = type_path(&s, a).items.iter().rposition(|it| it.is_fill() != stroke).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+        assert!(s.proxy_shows_all(stroke));
+        s.edit("Remove second frame paint", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(b).unwrap().kind else { panic!("text") };
+            t.type_path_paint = None;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!s.proxy_shows_all(stroke), "an absent row differs from the shown paint");
+    }
+}
+
+/// Threaded copies move placed frame paint with their new origin.
+#[test]
+fn review13_threaded_frame_moves_placed_paint() {
+    for target in [json!({"at": [220,20]}), json!({"rect": [220,20,160,120]})] {
+        let mut s = session();
+        let a = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+        s.execute("paint.editGradient", &json!({"kind": "linear"})).unwrap();
+        s.execute("paint.setGradientGeom", &json!({"start": [20,20], "end": [180,20]})).unwrap();
+        s.edit("Add a placed pattern row", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(a).unwrap().kind else { panic!("text") };
+            t.type_path_paint.as_mut().unwrap().items.push(vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(Paint::Pattern {
+                pattern: "Tile".into(),
+                xf: Affine::translate((3.0, 4.0)),
+            })));
+            Ok(())
+        })
+        .unwrap();
+        let original = text(&s, a);
+        let before = s.doc().unwrap().doc.clone();
+        let undo = undo_len(&s);
+        assert!(s.execute("text.thread.add", &json!({"from": a.0, "at": [220]})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(undo_len(&s), undo);
+        let mut params = target;
+        params["from"] = json!(a.0);
+        let v = s.execute("text.thread.add", &params).unwrap();
+        let b = id_of(&v);
+        let mut expected = original.type_path_paint.clone().unwrap();
+        expected.transform_gradients(Affine::translate((200.0, 0.0)));
+        let Paint::Pattern { xf, .. } = expected.items.last_mut().unwrap().paint_mut() else { panic!("pattern") };
+        *xf = Affine::translate((203.0, 4.0));
+        assert_eq!(text(&s, b).type_path_paint.as_deref(), Some(&*expected));
+        assert_eq!(text(&s, a).type_path_paint, original.type_path_paint);
+    }
+}
+
+/// Outlining refuses to discard hidden frame paint, while ordinary conversions still work.
+#[test]
+fn review13_outlines_preserve_hidden_frame_paint() {
+    for (perspective, painted) in [(true, true), (true, false), (false, true)] {
+        let mut s = session();
+        let a = area(&mut s);
+        if painted {
+            s.execute("select.typePath", &json!({"ids":[a.0]})).unwrap();
+            s.execute("paint.setFill", &json!({"color":"#ff0000"})).unwrap();
+        }
+        s.execute("select.set", &json!({"ids":[a.0]})).unwrap();
+        if perspective {
+            Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(a).unwrap().extras_mut().perspective =
+                Some(Box::new(vectorcraft_doc::PerspectiveAttachment::new("left", 0.0)));
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let undo = undo_len(&s);
+        let result = s.execute("type.createOutlines", &json!({}));
+        if perspective && painted {
+            assert!(result.is_err());
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(undo_len(&s), undo);
+        } else {
+            result.unwrap();
+        }
+    }
+}

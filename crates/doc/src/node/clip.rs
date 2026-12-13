@@ -168,6 +168,7 @@ impl Node {
                 n
             })
         };
+        let (fill, stroke) = (part(true), part(false));
         let background =
             self.type_path_shape().filter(|frame| self.visible && frame.appearance.items.iter().any(|i| item(i.is_fill(), i))).map(|mut frame| {
                 if !self.appearance.effects.is_empty() {
@@ -181,9 +182,15 @@ impl Node {
                 frame.isolate = self.isolate;
                 frame.locked = self.locked;
                 frame.extras_mut().mask = self.extras().mask.clone();
+                // With no character artwork, this is the only surviving owner of the
+                // source identity, including after geometry baking gives pieces fresh ids.
+                if fill.is_none() && stroke.is_none() {
+                    frame.name = self.name.clone();
+                    frame.extras_mut().attrs = self.extras().attrs.clone();
+                }
                 frame
             });
-        ClipPaint { background, fill: part(true), stroke: part(false) }
+        ClipPaint { background, fill, stroke }
     }
 }
 
