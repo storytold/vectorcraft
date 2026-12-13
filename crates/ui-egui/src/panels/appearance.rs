@@ -1411,7 +1411,7 @@ fn activate(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
                 vectorcraft_doc::NodeKind::Text(_) => open_row_popup(app, "color", key),
                 vectorcraft_doc::NodeKind::Image(_) => {}
                 _ => {
-                    app.run("appearance.targetContents", json!({})).ok();
+                    app.run("appearance.targetContents", json!({"id": n.id.0})).ok();
                 }
             }
         }

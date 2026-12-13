@@ -889,6 +889,20 @@ fn first_subject_is_the_node_the_document_holds() {
 }
 
 #[test]
+fn the_displayed_compound_contents_row_targets_its_members() {
+    let mut app = app_with_a_selected_rectangle();
+    let first = node(&app).id.0;
+    let other = app.run("shape.rectangle", json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [first, other]})).unwrap();
+    app.run("object.compoundShape.make", json!({})).unwrap();
+    app.run("select.set", json!({"ids": [other]})).unwrap();
+    let shown = node(&app);
+    activate(&mut app, &shown, RowKey::Contents);
+    let selection = &app.session.active().unwrap().selection.objects;
+    assert_eq!(selection, &[NodeId(first), NodeId(other)]);
+}
+
+#[test]
 fn a_compound_members_active_row_edits_the_stack_that_draws_it() {
     for command in ["object.compoundPath.make", "object.compoundShape.make"] {
         let mut app = app_with_a_selected_rectangle();

@@ -8,7 +8,7 @@ use vectorcraft_doc::appearance::{FillLayer, StrokeLayer};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, GraySource, Node, NodeId, NodeKind};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
-use super::appearance::{ItemTarget, edit_items, edit_items_then, item_target, row_targets};
+use super::appearance::{ItemTarget, aligned_row, edit_items, edit_items_then, item_target, row_targets};
 use super::gradient::{item_paint_bounds, place_paint, place_run_paint, run_paint_mut, run_stroke_weight, unplaced};
 use super::{
     Affine, CommandSpec, Result, Session, always, appearance_owner, bad, bool_or, check_numbers, check_switches, cmd, color_value, has_doc,
@@ -697,17 +697,22 @@ impl DocState {
             painted(n, true, true, &mut strokes);
         }
         let differ = |stroke: bool| {
-            let item = first.and_then(|f| f.appearance.item_of_kind(item, !stroke));
-            let set = if item.is_some() {
+            let active = first.and_then(|f| f.appearance.item_of_kind(item, !stroke).map(|index| (&*f.appearance, index)));
+            let set = if active.is_some() {
                 &selected
             } else if stroke {
                 &strokes
             } else {
                 &fills
             };
-            let mut paints = set.iter().flat_map(|n| match picked_paints(n, if stroke || item.is_some() { &[] } else { points }) {
-                c if c.is_empty() => vec![proxy_paint(n, stroke, item)],
-                c => c,
+            let mut paints = set.iter().flat_map(|n| {
+                if let Some((first, index)) = active {
+                    return vec![proxy_paint(n, stroke, Some(aligned_row(first, &n.appearance, index)))];
+                }
+                match picked_paints(n, if stroke { &[] } else { points }) {
+                    c if c.is_empty() => vec![proxy_paint(n, stroke, None)],
+                    c => c,
+                }
             });
             let Some(p0) = paints.next() else { return false };
             paints.any(|p| !same_in_proxy(&p0, &p))

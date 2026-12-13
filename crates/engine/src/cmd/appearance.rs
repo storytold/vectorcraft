@@ -187,6 +187,11 @@ pub(crate) fn selected_appearance_owner<'a>(st: &'a crate::DocState, node: &'a N
     if st.selection.target == Some(node.id) { node } else { super::appearance_owner(&st.doc, node) }
 }
 
+/// The corresponding row in another stack, falling back to the same index as paint edits do.
+pub(super) fn aligned_row(first: &Appearance, other: &Appearance, index: usize) -> usize {
+    if std::ptr::eq(first, other) { index } else { shared_stack(first, other).item_in(index, 1).unwrap_or(index) }
+}
+
 impl Session {
     /// The method returns explicit target parameters and the selected appearance effect list.
     pub fn appearance_effect_target(&self, params: &Value) -> Option<(Value, &[vectorcraft_doc::Effect])> {
@@ -587,8 +592,13 @@ pub(crate) fn subject_roots(s: &Session) -> Result<Vec<NodeId>> {
 /// With `target: "contents"`, plain groups and layers expand without promotion to their appearance
 /// owners ([`super::contents_targets`]), excluding the hidden source paths of Live Paint groups.
 pub(crate) fn appearance_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
-    let roots = appearance_roots(s, p)?;
-    if !targets_contents(p)? {
+    targets_from_roots(s, p, true)
+}
+
+fn targets_from_roots(s: &Session, p: &Value, resolve_owners: bool) -> Result<Vec<NodeId>> {
+    let contents = targets_contents(p)?;
+    let roots = appearance_roots(s, p, resolve_owners && !contents)?;
+    if !contents {
         return Ok(roots);
     }
     let (_, _, hidden) = super::paint::live_paint_split(&s.doc()?.doc, &roots);
@@ -598,10 +608,10 @@ pub(crate) fn appearance_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> 
 }
 
 /// The objects [`appearance_targets`] starts from: `ids`/`id`, else the [`subject_roots`].
-fn appearance_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+fn appearance_roots(s: &Session, p: &Value, resolve_owners: bool) -> Result<Vec<NodeId>> {
     if p.get("ids").is_none() && p.get("id").is_none() {
         let roots = subject_roots(s)?;
-        if targets_contents(p)? { Ok(roots) } else { appearance_owners(s, &roots) }
+        if resolve_owners { appearance_owners(s, &roots) } else { Ok(roots) }
     } else {
         let d = &s.doc()?.doc;
         Ok(outermost(d, targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some()).collect()))
@@ -626,7 +636,7 @@ pub(crate) fn contents_skipped(s: &Session, p: &Value, fill: bool) -> Result<Has
     if !targets_contents(p)? {
         return Ok(HashSet::new());
     }
-    Ok(super::paint::live_paint_contents_skipped(&s.doc()?.doc, &appearance_roots(s, p)?, fill))
+    Ok(super::paint::live_paint_contents_skipped(&s.doc()?.doc, &appearance_roots(s, p, false)?, fill))
 }
 
 /// The faces and the edges of the Live Paint groups whose contents `p` targets (`target: "contents"`). A command that
@@ -636,7 +646,7 @@ pub(crate) fn contents_parts(s: &Session, p: &Value) -> Result<(HashSet<NodeId>,
     if !targets_contents(p)? {
         return Ok((HashSet::new(), HashSet::new()));
     }
-    let (faces, edges, _) = super::paint::live_paint_split(&s.doc()?.doc, &appearance_roots(s, p)?);
+    let (faces, edges, _) = super::paint::live_paint_split(&s.doc()?.doc, &appearance_roots(s, p, false)?);
     Ok((faces, edges))
 }
 
@@ -1061,9 +1071,11 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
     if ids.is_empty() {
         // A selected Live Paint group left with only its hidden source paths has nothing to edit: it is
         // still a selection, so the edit changes nothing.
-        let roots = appearance_roots(s, p)?;
-        if targets_contents(p)? && !roots.is_empty() && !super::paint::live_paint_split(&s.doc()?.doc, &roots).2.is_empty() {
-            return ok();
+        if targets_contents(p)? {
+            let roots = appearance_roots(s, p, false)?;
+            if !roots.is_empty() && !super::paint::live_paint_split(&s.doc()?.doc, &roots).2.is_empty() {
+                return ok();
+            }
         }
         return Err(bad(cmd, "select objects or give ids"));
     }
@@ -1917,7 +1929,7 @@ fn move_contents(s: &mut Session, ids: &[NodeId], to: usize) -> Result<Value> {
 }
 
 fn target_contents(s: &mut Session, p: &Value) -> Result<Value> {
-    let roots = appearance_targets(s, p)?;
+    let roots = targets_from_roots(s, p, false)?;
     let d = &s.doc()?.doc;
     let ids: Vec<NodeId> = roots
         .iter()

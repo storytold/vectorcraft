@@ -1460,9 +1460,13 @@ enum Attribute {
 
 fn same_attribute(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "select.same.appearanceAttribute";
-    let item = index_opt(p, "item", cmd)?.or(s.appearance_item());
+    let explicit = index_opt(p, "item", cmd)?;
     let st = s.doc()?;
     let (refn, _) = same_reference(st, cmd)?;
+    let (refn, item) = match (explicit, s.appearance_item()) {
+        (None, Some(index)) => (super::appearance::selected_appearance_owner(st, refn), Some(index)),
+        _ => (refn, explicit),
+    };
     let ap = &refn.appearance;
     let attr = match (item.and_then(|i| ap.items.get(i)), ap.effects.first()) {
         (Some(it), _) => Attribute::Item(it.clone()),

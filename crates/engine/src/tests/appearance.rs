@@ -84,7 +84,37 @@ fn compound_appearance_contrast_measures_the_active_fill() {
     run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
     let red = run(&mut s, "color.contrast", json!({"color": "#ff0000", "against": "#ffffff"}));
     let active = run(&mut s, "color.contrast", json!({"against": "#ffffff"}));
+    assert!(red["ratio"].is_number());
     assert_eq!(active["ratio"], red["ratio"]);
+}
+
+#[test]
+fn compound_appearance_matches_the_active_fill_across_stacks() {
+    let mut s = session();
+    let (first, _) = compound_with_color_rows(&mut s);
+    let (second, owner) = compound_with_color_rows(&mut s);
+    run(&mut s, "appearance.addFill", json!({"ids": [owner.0]}));
+    run(&mut s, "appearance.setItem", json!({"ids": [owner.0], "index": 4, "color": "#00ff00"}));
+    run(&mut s, "appearance.moveItem", json!({"ids": [owner.0], "from": 4, "to": 2}));
+    run(&mut s, "select.set", json!({"ids": [first.0, second.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    assert!(!s.proxy_mixed().0);
+    let red = run(&mut s, "color.contrast", json!({"color": "#ff0000", "against": "#ffffff"}));
+    let active = run(&mut s, "color.contrast", json!({"against": "#ffffff"}));
+    assert_eq!(active["ratio"], red["ratio"]);
+}
+
+#[test]
+fn compound_appearance_compares_other_paints_when_no_rows_match() {
+    let mut s = session();
+    let (member, _) = compound_with_color_rows(&mut s);
+    let other = rect(&mut s, 200.0);
+    run(&mut s, "appearance.setItem", json!({"ids": [other.0], "index": 0, "color": "#008000"}));
+    run(&mut s, "select.set", json!({"ids": [member.0, other.0]}));
+    run(&mut s, "appearance.setActiveItem", json!({"index": 2}));
+    assert!(s.proxy_mixed().0);
+    let error = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap_err();
+    assert!(error.to_string().contains("colors differ"), "{error}");
 }
 
 #[test]

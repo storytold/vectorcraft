@@ -702,7 +702,7 @@ impl Session {
     pub fn can_reorder_selected_effects(&self) -> bool {
         let Ok(st) = self.doc() else { return false };
         let Ok(roots) = edit_targets(self, &Value::Null, "effect.move") else { return false };
-        let selected: HashSet<_> = st.selection.subjects().iter().copied().collect();
+        let selected: HashSet<_> = st.selection.subjects().iter().filter_map(|id| self.appearance_subject(*id).map(|node| node.id)).collect();
         roots.len() == selected.len() && roots.iter().all(|id| selected.contains(id) && st.doc.is_editable(*id))
     }
 }
