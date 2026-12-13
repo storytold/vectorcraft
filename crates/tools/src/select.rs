@@ -171,6 +171,8 @@ enum State {
         bx: OrientedBox,
         start: Point,
         press: PointerEvent,
+        /// Document at the edge press, before the shear interaction begins.
+        revision: (u64, u64),
     },
     Marquee {
         start: Point,
@@ -558,6 +560,10 @@ struct Measured {
     bounds: Option<Option<Rect>>,
     oriented: Option<Option<OrientedBox>>,
     by_object: HashMap<NodeId, Option<Option<Rect>>>,
+    /// Visual source bounds by node and optional appearance item, independent of Use Preview Bounds.
+    raster_sources: HashMap<(NodeId, Option<usize>), Option<Rect>>,
+    /// Evaluated container art for raster margins, before measuring its potentially shared ids.
+    raster_art: HashMap<NodeId, Option<std::sync::Arc<Node>>>,
     /// [`painted_bounds`] in Preview and in Outline view.
     painted: [Option<Option<Rect>>; 2],
     /// [`selected_part_boxes`].
@@ -665,6 +671,8 @@ impl PreviewMemo {
             bounds: None,
             oriented: None,
             by_object: HashMap::new(),
+            raster_sources: HashMap::new(),
+            raster_art: HashMap::new(),
             painted: [None, None],
             part_boxes: None,
             behind: None,
@@ -918,6 +926,248 @@ fn shear_edge(cx: &ToolContext, b: &OrientedBox, p: Point, mods: Mods) -> Option
     if mods.cmd || mods.ctrl || mods.shift || mods.space || b.rect.is_zero_area() {
         return None;
     }
+    shear_strip(cx, b, p).filter(|_| !over_raster_margin(cx, p))
+}
+
+/// Raster-effect margins keep ordinary art picking and marquee behavior.
+fn over_raster_margin(cx: &ToolContext, p: Point) -> bool {
+    let symbols = cx.doc.symbol_boxes();
+    over_raster_margin_with(cx, p, |n| vectorcraft_effects::preview::visual_bounds(&symbols, n))
+}
+
+fn over_raster_margin_with(cx: &ToolContext, p: Point, mut measure: impl FnMut(&Node) -> Option<Rect>) -> bool {
+    over_raster_margin_with_evaluator(cx, p, &mut measure, |n| vectorcraft_effects::evaluate_container(Some(cx.doc), n))
+}
+
+fn over_raster_margin_with_evaluator(
+    cx: &ToolContext,
+    p: Point,
+    mut measure: impl FnMut(&Node) -> Option<Rect>,
+    mut evaluate: impl FnMut(&Node) -> Option<Node>,
+) -> bool {
+    let mut source = |n: &Node, item| raster_source(n, item, &mut measure);
+    let Some(mut st) = cx.preview_memo.and_then(|memo| memo.0.try_borrow_mut().ok()) else {
+        return raster_margin_walk(cx, p, source, |n| evaluate(n).map(std::sync::Arc::new));
+    };
+    // Check the selection/revision key once per query, as with_object_bounds does.
+    let (mut measured, mut evaluated) = (0, 0);
+    let entry = PreviewMemo::current(&mut st, cx);
+    let over = raster_margin_walk(
+        cx,
+        p,
+        |n, item| {
+            *entry.raster_sources.entry((n.id, item)).or_insert_with(|| {
+                measured += 1;
+                source(n, item)
+            })
+        },
+        |n| {
+            entry
+                .raster_art
+                .entry(n.id)
+                .or_insert_with(|| {
+                    evaluated += 1;
+                    evaluate(n).map(std::sync::Arc::new)
+                })
+                .clone()
+        },
+    );
+    st.measurements += measured + evaluated;
+    over
+}
+
+/// Measure one independent appearance source, keeping its geometry effects.
+fn raster_source(n: &Node, item: Option<usize>, measure: &mut impl FnMut(&Node) -> Option<Rect>) -> Option<Rect> {
+    if let Some(index) = item {
+        let mut part = n.clone();
+        part.appearance.items = vec![n.appearance.items[index].clone()];
+        measure(&part)
+    } else {
+        measure(n)
+    }
+}
+
+fn raster_margin_walk(
+    cx: &ToolContext,
+    p: Point,
+    mut measure: impl FnMut(&Node, Option<usize>) -> Option<Rect>,
+    mut evaluate: impl FnMut(&Node) -> Option<std::sync::Arc<Node>>,
+) -> bool {
+    fn add_region(regions: &mut Vec<Rect>, mut b: Rect) {
+        let contains = |a: Rect, b: Rect| a.x0 <= b.x0 && a.y0 <= b.y0 && a.x1 >= b.x1 && a.y1 >= b.y1;
+        let mut i = 0;
+        while i < regions.len() {
+            let r = regions[i];
+            if contains(r, b) {
+                return;
+            }
+            // A bounding box preserves the union only for containment or matching spans.
+            let rectangular =
+                (b.x0 == r.x0 && b.x1 == r.x1 && b.y0 <= r.y1 && r.y0 <= b.y1) || (b.y0 == r.y0 && b.y1 == r.y1 && b.x0 <= r.x1 && r.x0 <= b.x1);
+            if contains(b, r) || rectangular {
+                b = b.union(regions.swap_remove(i));
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
+        regions.push(b);
+        // Repeated displaced shadows can double the regions. Beyond 32, conservatively use
+        // their bounding box; blank corners may stop shearing at this complexity limit.
+        if regions.len() > 32 {
+            let bounds = regions.iter().copied().fold(b, |a, r| a.union(r));
+            regions.clear();
+            regions.push(bounds);
+        }
+    }
+
+    fn spread(fx: &[vectorcraft_effects::RasterFx], mut regions: Vec<Rect>, ppi: f64) -> Vec<Rect> {
+        use vectorcraft_effects::RasterFx;
+        // Later shadows cast from the source plus earlier effects (Renderer::raster_fx).
+        for fx in fx {
+            let mut next = Vec::new();
+            for b in regions {
+                match fx {
+                    RasterFx::DropShadow { dx, dy, blur, .. } => {
+                        add_region(&mut next, b);
+                        add_region(&mut next, (b + Vec2::new(*dx, *dy)).inflate(1.5 * blur, 1.5 * blur));
+                    }
+                    _ => add_region(&mut next, fx.at_document_ppi(ppi).spread(b, 72.0 / ppi)),
+                }
+            }
+            regions = next;
+        }
+        regions
+    }
+
+    fn has_raster(n: &Node) -> bool {
+        let raster = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
+        raster(&n.appearance.effects)
+            || n.appearance.items.iter().any(|i| raster(i.effects()))
+            || n.children().is_some_and(|children| children.iter().any(|child| has_raster(child)))
+            || n.extras().mask.as_deref().is_some_and(|mask| has_raster(&mask.art))
+    }
+
+    fn walk(
+        cx: &ToolContext,
+        n: &Node,
+        p: Point,
+        need_source: bool,
+        measure: &mut dyn FnMut(&Node, Option<usize>) -> Option<Rect>,
+        evaluate: &mut dyn FnMut(&Node) -> Option<std::sync::Arc<Node>>,
+    ) -> (Vec<Rect>, bool) {
+        use vectorcraft_effects::RasterFx;
+
+        // These states suppress the whole subtree. Empty group appearances still paint children.
+        if !n.visible || n.opacity <= 0.0 {
+            return (Vec::new(), false);
+        }
+        if !need_source && !has_raster(n) {
+            return (Vec::new(), false);
+        }
+        // Cache evaluated art only for original nodes. Transformed copies can share ids but
+        // occupy different boxes, so their evaluation and source measurements stay local.
+        if (vectorcraft_effects::has_geometry(&n.appearance.effects)
+            || n.appearance.items.iter().any(|i| vectorcraft_effects::has_geometry(i.effects())))
+            && let Some(art) = evaluate(n)
+        {
+            let symbols = cx.doc.symbol_boxes();
+            return walk(
+                cx,
+                &art,
+                p,
+                need_source,
+                &mut |n, item| raster_source(n, item, &mut |n| vectorcraft_effects::preview::visual_bounds(&symbols, n)),
+                &mut |n| vectorcraft_effects::evaluate_container(Some(cx.doc), n).map(std::sync::Arc::new),
+            );
+        }
+        let effects = |e: &[vectorcraft_doc::Effect]| {
+            vectorcraft_effects::raster_effects(e)
+                .into_iter()
+                .filter(|fx| {
+                    !matches!(fx, RasterFx::DropShadow { opacity, .. } | RasterFx::OuterGlow { opacity, .. } | RasterFx::InnerGlow { opacity, .. } if *opacity <= 0.0)
+                })
+                .collect::<Vec<_>>()
+        };
+        let own = effects(&n.appearance.effects);
+        let items: Vec<_> = n
+            .appearance
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.visible() && !i.paint().is_none())
+            .map(|(index, i)| (index, effects(i.effects())))
+            .collect();
+        let has_fx = !own.is_empty() || items.iter().any(|(_, fx)| !fx.is_empty());
+        // Effect-free branches need bounds only when supplying an ancestor's raster source.
+        // Containers supply their children's regions and their own painted appearance items,
+        // never the aggregate box spanning the gaps between members.
+        let container = n.children().is_some();
+        // Paths render only their painted appearance items. Intrinsic contents such as images
+        // and text can still render without object-level fill or stroke items.
+        let paints_source = !items.is_empty() || !matches!(n.kind, NodeKind::Path { .. });
+        let b = ((need_source || has_fx) && !container && paints_source).then(|| measure(n, None)).flatten();
+        let mut painted = Vec::new();
+        if let Some(b) = b {
+            add_region(&mut painted, b);
+        }
+        let ppi = cx.doc.raster_ppi();
+        // Each appearance item has an independent stack.
+        for (index, fx) in &items {
+            if (!fx.is_empty() || (container && (need_source || !own.is_empty())))
+                && let Some(source) = measure(n, Some(*index))
+            {
+                for region in spread(fx, vec![source], ppi) {
+                    add_region(&mut painted, region);
+                }
+            }
+        }
+        let mut over = false;
+        let mut children = Vec::new();
+        for child in n.children().into_iter().flatten() {
+            let (regions, child_over) = walk(cx, child, p, need_source || !own.is_empty(), measure, evaluate);
+            over |= child_over;
+            for region in regions {
+                add_region(&mut children, region);
+            }
+        }
+        // The renderer's clip_of uses clip_outline (render/src/renderer/nodes.rs:238).
+        // Clip the source before the outer stack can cast a shadow from hidden child effects.
+        if n.clips() {
+            use craft_geom::kurbo::Shape;
+            let clip = n.children().and_then(|c| c.first()).and_then(|c| vectorcraft_effects::clip_outline(c)).map(|(path, _)| path.bounding_box());
+            children = children.into_iter().filter_map(|b| clip.map(|clip| b.intersect(clip)).filter(|b| !b.is_zero_area())).collect();
+        }
+        for region in children {
+            add_region(&mut painted, region);
+        }
+        // Outside a mask is black precisely when clip != invert (render/src/blobs.rs:185).
+        let mask =
+            n.extras().mask.as_deref().filter(|m| !m.disabled && m.clip != m.invert).map(|mask| walk(cx, &mask.art, p, true, measure, evaluate).0);
+        // A group's outer stack wraps rendered children, including their raster effects:
+        // render/src/fx/renderer.rs:642 and render/src/renderer/nodes.rs:645-646.
+        let mut painted = spread(&own, painted, ppi);
+        // Opacity masks also wrap the completed stack (render/src/renderer/nodes.rs:365).
+        // Restrict both outgoing sources and the hits inherited from masked descendants.
+        if let Some(regions) = &mask {
+            painted = painted.into_iter().flat_map(|b| regions.iter().map(move |mask| b.intersect(*mask))).filter(|b| !b.is_zero_area()).collect();
+            over &= regions.iter().any(|b| b.contains(p));
+        }
+        // Ancestor clips still constrain the hit after this node's outer stack.
+        over |= has_fx
+            && !b.is_some_and(|b| b.contains(p))
+            && vectorcraft_doc::hit::ancestor_clips_contain(cx.doc, n.id, p, cx.selection_hit_options())
+            && painted.iter().any(|b| b.contains(p));
+        (painted, over)
+    }
+
+    cx.selection.objects.iter().any(|id| {
+        !vectorcraft_doc::hit::object_outline(cx.doc, *id, cx.selection_hit_options())
+            && cx.doc.node(*id).is_some_and(|n| walk(cx, n, p, false, &mut measure, &mut evaluate).1)
+    })
+}
+
+fn shear_strip(cx: &ToolContext, b: &OrientedBox, p: Point) -> Option<Handle> {
     let p = b.to_local(p);
     let r = b.rect;
     let inside_span = |at, min, max| min < at && at < max;
@@ -1427,6 +1677,16 @@ impl Tool for SelectionTool {
     /// A press takes the selection's widgets, a ruler guide, a selected object's centre point or
     /// the art; the drags then move, scale, rotate, shear, marquee or drag what it took.
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        // An external edit can change the box before this press has begun an interaction.
+        // Drop the whole pending gesture, including release-only drags, without canceling edits.
+        if matches!(ev.kind, PointerKind::Drag | PointerKind::Up)
+            && self.last_box_pos.is_none()
+            && let State::Shearing { revision, .. } = self.state
+            && revision != cx.revision
+        {
+            self.state = State::Idle;
+            return vec![];
+        }
         self.cmd.note(ev);
         self.note_loaded_at_press(ev.kind);
         self.note_pressed_behind(cx, ev);
@@ -1518,7 +1778,7 @@ impl Tool for SelectionTool {
                 }
                 vec![Action::Preview("object.transform".into(), params)]
             }
-            (PointerKind::Drag, State::Shearing { handle, bx, start, press }) => {
+            (PointerKind::Drag, State::Shearing { handle, bx, start, press, .. }) => {
                 if self.last_box_pos.is_none() && p.distance(press.pos) < Self::drag_threshold(cx) {
                     return vec![];
                 }
@@ -1869,7 +2129,7 @@ impl SelectionTool {
         self.last_backquote = false;
         self.last_box_alt = false;
         self.last_box_pos = None;
-        self.state = State::Shearing { handle, bx, start: bx.to_local(ev.pos), press: *ev };
+        self.state = State::Shearing { handle, bx, start: bx.to_local(ev.pos), press: *ev, revision: cx.revision };
         Some(vec![])
     }
 

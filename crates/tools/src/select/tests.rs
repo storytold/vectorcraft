@@ -3718,3 +3718,165 @@ fn a_shear_begins_only_at_the_threshold_and_cancels_only_after_beginning() {
         }
     }
 }
+
+/// Effect-free ancestors must not trigger recursive preview measurements on every hover.
+#[test]
+fn selection_edge_raster_margin_measures_only_effect_bearing_nodes() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let art = d.alloc_id();
+    let mut tree = Node::path(art, craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+    for _ in 0..32 {
+        tree = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(tree)], clip: false });
+    }
+    let root = tree.id;
+    d.insert(Some(layer), 0, tree).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    s.set([root]);
+    let at = Point::new(92.0, 40.0);
+    let mut measured = Vec::new();
+    assert!(!over_raster_margin_with(&cx(&d, &s, &p), at, |n| {
+        measured.push(n.id);
+        n.visual_bounds()
+    }));
+    assert!(measured.is_empty(), "effect-free art was measured: {measured:?}");
+    d.node_mut(art).unwrap().appearance.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 40, "y": 0, "blur": 0}),
+        visible: true,
+    });
+    assert!(over_raster_margin_with(&cx(&d, &s, &p), at, |n| {
+        measured.push(n.id);
+        n.visual_bounds()
+    }));
+    assert_eq!(measured, [art], "only the shadow-bearing node needs bounds");
+    measured.clear();
+    let memo = PreviewMemo::default();
+    let c = ToolContext { preview_memo: Some(&memo), ..cx(&d, &s, &p) };
+    for at in [at, Point::new(93.0, 40.0)] {
+        assert!(over_raster_margin_with(&c, at, |n| {
+            measured.push(n.id);
+            n.visual_bounds()
+        }));
+    }
+    assert_eq!(measured, [art], "moving the pointer reuses the source bounds");
+    let revised = ToolContext { revision: (1, 2), ..c };
+    assert!(over_raster_margin_with(&revised, at, |n| {
+        measured.push(n.id);
+        n.visual_bounds()
+    }));
+    assert_eq!(measured, [art, art], "a document revision invalidates the memo");
+}
+
+#[test]
+fn selection_edge_raster_margin_keeps_appearance_stacks_separate() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    let mut art = Node::path(id, craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 6, "y": 0, "blur": 0}), visible: true };
+    let mut fill = art.appearance.items[0].clone();
+    fill.effects_mut().push(shadow.clone());
+    art.appearance.items = vec![fill.clone(), fill];
+    d.insert(Some(layer), 0, art).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    s.set([id]);
+    let at = Point::new(90.0, 40.0);
+    assert!(!over_raster_margin(&cx(&d, &s, &p), at), "parallel fills do not cast shadows of each other");
+    d.node_mut(id).unwrap().appearance.items[0].effects_mut().push(shadow);
+    assert!(over_raster_margin(&cx(&d, &s, &p), at), "two shadows within one fill accumulate");
+}
+
+#[test]
+fn selection_edge_raster_margin_prunes_unpainted_subtrees_and_keeps_visible_siblings() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    for hidden in [true, false] {
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        let mut art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+        art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 40, "y": 0, "blur": 0}), visible: true });
+        let mut sibling = art.clone();
+        sibling.id = d.alloc_id();
+        let sibling_id = sibling.id;
+        let mut unpainted = Node::new(d.alloc_id(), NodeKind::Group { children: vec![std::sync::Arc::new(art)], clip: false });
+        if hidden {
+            unpainted.visible = false;
+        } else {
+            unpainted.opacity = 0.0;
+        }
+        let root = d.alloc_id();
+        d.insert(
+            Some(layer),
+            0,
+            Node::new(root, NodeKind::Group { children: vec![std::sync::Arc::new(unpainted), std::sync::Arc::new(sibling)], clip: false }),
+        )
+        .unwrap();
+        let (mut s, p) = (Selection::default(), paint());
+        s.set([root]);
+        let mut measured = Vec::new();
+        assert!(over_raster_margin_with(&cx(&d, &s, &p), Point::new(92.0, 40.0), |n| {
+            measured.push(n.id);
+            n.visual_bounds()
+        }));
+        assert_eq!(measured, [sibling_id], "prune the unpainted subtree, then visit the painted sibling");
+    }
+}
+
+#[test]
+fn selection_edge_raster_free_transformed_group_skips_evaluation() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let child = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), Appearance::default_art());
+    let root = d.alloc_id();
+    let mut group = Node::new(root, NodeKind::Group { children: vec![std::sync::Arc::new(child)], clip: false });
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 2}), visible: true });
+    d.insert(Some(layer), 0, group).unwrap();
+    let (mut s, p) = (Selection::default(), paint());
+    s.set([root]);
+    let memo = PreviewMemo::default();
+    let c = ToolContext { preview_memo: Some(&memo), ..cx(&d, &s, &p) };
+    let mut evaluations = 0;
+    for x in [90.0, 91.0, 92.0] {
+        assert!(!over_raster_margin_with_evaluator(&c, Point::new(x, 40.0), Node::visual_bounds, |n| {
+            evaluations += 1;
+            vectorcraft_effects::evaluate_container(Some(&d), n)
+        }));
+    }
+    assert_eq!(evaluations, 0, "raster-free transformed art must not be evaluated for the shear strip");
+    assert_eq!(memo.measurements(), 0, "raster-free art needs no margin measurements");
+
+    // Once a child has raster art, evaluate the transformed container once per memo key.
+    let child_id = d.node(root).unwrap().children().unwrap()[0].id;
+    d.node_mut(child_id).unwrap().appearance.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 40, "y": 0, "blur": 0}),
+        visible: true,
+    });
+    let c = ToolContext { preview_memo: Some(&memo), revision: (1, 2), ..cx(&d, &s, &p) };
+    for x in [90.0, 91.0, 92.0] {
+        assert!(over_raster_margin_with_evaluator(&c, Point::new(x, 40.0), Node::visual_bounds, |n| {
+            evaluations += 1;
+            vectorcraft_effects::evaluate_container(Some(&d), n)
+        }));
+    }
+    assert_eq!(evaluations, 1, "moving the pointer reuses the evaluated container art");
+    let measured = memo.measurements();
+    assert!(measured > 0);
+    assert!(over_raster_margin_with_evaluator(&c, Point::new(93.0, 40.0), Node::visual_bounds, |n| {
+        evaluations += 1;
+        vectorcraft_effects::evaluate_container(Some(&d), n)
+    }));
+    assert_eq!(memo.measurements(), measured, "the same memo key needs no further measurements");
+    let revised = ToolContext { revision: (1, 3), ..c };
+    assert!(over_raster_margin_with_evaluator(&revised, Point::new(93.0, 40.0), Node::visual_bounds, |n| {
+        evaluations += 1;
+        vectorcraft_effects::evaluate_container(Some(&d), n)
+    }));
+    assert_eq!(evaluations, 2, "a revision invalidates evaluated art");
+}
