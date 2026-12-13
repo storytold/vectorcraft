@@ -347,6 +347,8 @@ enum PanelDone {
 struct PanelJob {
     /// [`PANEL_READ`] or [`PANEL_WRITE`].
     action: &'static str,
+    #[cfg(not(target_arch = "wasm32"))]
+    target: (String, vectorcraft_cut::device::Connection),
     control: Arc<vectorcraft_cut::send::Control>,
     /// What came back, or why the request stopped, once it ends.
     done: mpsc::Receiver<Result<PanelDone, String>>,
@@ -1069,7 +1071,8 @@ fn start_panel(app: &mut VectorcraftApp, action: &'static str) -> Result<(), Str
         return Err("the cutter's panel is being read or written already".into());
     }
     let fields = fields_of(app).ok_or("Cut is not open")?;
-    let series = catalog.machine(&fields).and_then(|m| Series::of_id(&m.id)).ok_or("choose a GCC machine to read or write its panel settings")?;
+    let machine = catalog.machine(&fields).map(|m| m.id.clone()).ok_or("choose a GCC machine to read or write its panel settings")?;
+    let series = Series::of_id(&machine).ok_or("choose a GCC machine to read or write its panel settings")?;
     let connection = connection(&catalog, &fields)?;
     if matches!(connection, Connection::File { .. }) {
         return Err("a cutter's panel is read and written over a USB, serial or network connection, not a file".into());
@@ -1082,6 +1085,7 @@ fn start_panel(app: &mut VectorcraftApp, action: &'static str) -> Result<(), Str
     } else {
         None
     };
+    let target = (machine, connection.clone());
     let control = Arc::new(vectorcraft_cut::send::Control::default());
     let (tell, done) = mpsc::channel();
     let shared = Arc::clone(&control);
@@ -1102,7 +1106,7 @@ fn start_panel(app: &mut VectorcraftApp, action: &'static str) -> Result<(), Str
         })
         .map_err(|e| e.to_string())?;
     if let Some(open) = app.cut_dialog.as_mut() {
-        open.panel = Some(PanelJob { action, control, done, thread: Some(thread) });
+        open.panel = Some(PanelJob { action, target, control, done, thread: Some(thread) });
     }
     set_field(app, PANEL, Some(FieldValue::Json(json!({"running": action}))));
     Ok(())
@@ -1137,8 +1141,22 @@ fn show_panel(app: &mut VectorcraftApp) {
         let _ = thread.join();
     }
     let action = job.action;
+    #[cfg(not(target_arch = "wasm32"))]
+    let target = job.target.clone();
     if let Some(open) = app.cut_dialog.as_mut() {
         open.panel = None;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let current = app.cut_dialog.as_ref().and_then(|open| {
+            let fields = fields_of(app)?;
+            let machine = open.catalog.machine(&fields)?;
+            Some((machine.id.clone(), connection(&open.catalog, &fields).ok()?))
+        });
+        if current.as_ref() != Some(&target) {
+            set_field(app, PANEL, None);
+            return;
+        }
     }
     let state = match result {
         Ok(PanelDone::Wrote) => json!({"ok": true, "action": action}),

@@ -1156,6 +1156,25 @@ fn read_panel_settings_fills_the_rows_with_what_the_cutter_reports() {
 }
 
 #[test]
+fn a_finished_panel_read_does_not_fill_rows_for_a_new_connection() {
+    let mut app = opened();
+    set(&mut app, "machine", json!("gcc-jaguar-v-61"));
+    set(&mut app, "connection", json!("network"));
+    set(&mut app, "address", json!("127.0.0.1:1234"));
+    let old = vectorcraft_cut::device::Connection::Network { address: "127.0.0.1:4321".into() };
+    let (send, done) = mpsc::channel();
+    let conditions = vectorcraft_cut::gcc::parse_conditions(b"1,30,120,500,3,1,0,0\r\n").unwrap();
+    send.send(Ok(PanelDone::Read(vectorcraft_cut::panel::Report { conditions, model: None, media: None, unread: vec![] }))).unwrap();
+    app.cut_dialog.as_mut().unwrap().panel =
+        Some(PanelJob { action: PANEL_READ, target: ("gcc-jaguar-v-61".into(), old), control: Arc::default(), done, thread: None });
+    set_field(&mut app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_READ}))));
+    frame(&mut app);
+    assert!(app.cut_dialog.as_ref().unwrap().panel.is_none(), "the old request has finished");
+    assert!(fields(&app).number("panelForce").is_none(), "the previous cutter reported 120 g");
+    assert!(fields(&app).get(PANEL).is_none(), "the previous cutter's result is no longer shown");
+}
+
+#[test]
 fn write_panel_settings_sends_the_rows_and_they_are_not_remembered() {
     use std::io::Read as _;
     use vectorcraft_cut::gcc::{BladeOffset, PanelSettings, Series, panel_settings};
