@@ -146,10 +146,20 @@ impl Session {
                             }
                         }
                     }
-                    // Instances now show the final edited symbol, so their attached paths use its new bounds.
-                    if symbol_synced.is_ok() && st.doc.connectors && st.doc.symbol_edit.is_some() {
-                        cmd::connector::refresh(Arc::make_mut(&mut st.doc), None, &mut st.selection);
-                    }
+                    let synced_art = symbol_synced.and_then(|()| {
+                        // Instances show the final edited symbol. Dimensions compare the connector
+                        // with its geometry just before this reroute to keep their links and gap.
+                        if st.doc.connectors && st.doc.symbol_edit.is_some() {
+                            let before_route = st.doc.dimensions.then(|| st.doc.clone());
+                            let doc = Arc::make_mut(&mut st.doc);
+                            if cmd::connector::refresh(doc, None, &mut st.selection)
+                                && let Some(before_route) = before_route
+                            {
+                                cmd::dimension::refresh(&before_route, doc)?;
+                            }
+                        }
+                        Ok(())
+                    });
                     // Asset Export: assets let go of deleted art.
                     if !st.doc.assets.is_empty() {
                         Arc::make_mut(&mut st.doc).prune_assets();
@@ -159,7 +169,7 @@ impl Session {
                         Arc::make_mut(&mut st.doc).prune_variable_bindings();
                     }
                     st.inline_resolved = resolved;
-                    if let Err(e) = symbol_synced {
+                    if let Err(e) = synced_art {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.

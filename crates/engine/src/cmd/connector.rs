@@ -95,9 +95,10 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Keep updates in the same history step as the edit that moved a bound object. An ordinary
 /// anchor edit can detach one end; unrelated edits leave the connector's geometry alone.
-pub(crate) fn refresh(doc: &mut Document, prior_edit: Option<(&Document, &Selection)>, selection: &mut Selection) {
+/// Returns whether a connector's binding or path changed.
+pub(crate) fn refresh(doc: &mut Document, prior_edit: Option<(&Document, &Selection)>, selection: &mut Selection) -> bool {
     if !doc.connectors {
-        return;
+        return false;
     }
     let mut pending = Vec::new();
     let mut any = false;
@@ -140,6 +141,7 @@ pub(crate) fn refresh(doc: &mut Document, prior_edit: Option<(&Document, &Select
     });
     drop(boxes);
     doc.connectors = any;
+    let changed = !pending.is_empty();
     for (id, edit) in pending {
         let Some(node) = doc.node_mut(id) else { continue };
         node.extras_mut().connector = edit.as_ref().map(|(c, _)| *c);
@@ -161,6 +163,7 @@ pub(crate) fn refresh(doc: &mut Document, prior_edit: Option<(&Document, &Select
             *path = new;
         }
     }
+    changed
 }
 
 fn last_anchor(path: &PathData) -> Option<usize> {
@@ -267,7 +270,8 @@ mod tests {
             .as_u64()
             .unwrap();
         let measure = |session: &Session| {
-            session.doc().unwrap().doc.node(NodeId(dimension)).unwrap().extras().dimension.unwrap().b
+            let doc = &session.doc().unwrap().doc;
+            doc.node(NodeId(dimension)).unwrap().extras().dimension.unwrap().b
         };
         let before_measure = measure(&session);
         assert_eq!(before_measure, Point::new(310.0, 210.0));
