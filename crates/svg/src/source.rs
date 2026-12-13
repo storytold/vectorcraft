@@ -60,8 +60,7 @@ fn other_attrs<'a, 'input>(node: Node<'a, 'input>, editable: bool) -> BTreeMap<(
 
 fn valid_id(value: &str) -> bool {
     let mut chars = value.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// An edit may change the ID, CSS class list and path data of an existing object. Structure and
