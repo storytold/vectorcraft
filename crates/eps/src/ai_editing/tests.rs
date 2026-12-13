@@ -6353,6 +6353,46 @@ fn type_in_a_copy_its_postscript_name_alone_doesnt_give_keeps_it() {
     assert_eq!(back.iter().map(|r| r.1.as_str()).collect::<Vec<_>>(), ["RvdupsaveInk"]);
 }
 
+/// Type whose family is named by another of the font's names (its Japanese family name, or its
+/// PostScript name) is written under the face's PostScript name, without a note, and comes back in
+/// the family's own name and the face's style. A style the family lacks, asked for by another of
+/// the family's names, keeps the name given, and a family that isn't installed keeps its own name.
+#[test]
+fn type_in_a_font_named_by_another_of_its_names_is_written_under_its_postscript_name() {
+    let font = vectorcraft_text::test_fonts::localized_font("Loctest Gothic", "ロクテスト角ゴ", "W3", "LoctestGothic-W3").unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let saved = |family: &str, font_style: &str| {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let st = vectorcraft_doc::CharStyle { font_family: family.into(), font_style: font_style.into(), ..style(18.0, Color::BLACK) };
+        let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 70.0), "Kept", st));
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        let td = text_document(&program(&doc));
+        let back = read_back(&doc);
+        let NodeKind::Text(t) = &back.layers[0].children().unwrap()[0].kind else { panic!("type comes back as type") };
+        (warnings, td, (t.runs[0].style.font_family.clone(), t.runs[0].style.font_style.clone()))
+    };
+    let own = ("Loctest Gothic".to_string(), "W3".to_string());
+    for (family, font_style) in [("ロクテスト角ゴ", "W3"), ("LoctestGothic-W3", "Regular")] {
+        let (warnings, td, back) = saved(family, font_style);
+        assert!(warnings.is_empty(), "{family}: {warnings:?}");
+        // The installed face's record: its PostScript name, and TrueType outlines (`/2 1`).
+        assert!(td.contains("LoctestGothic-W3) /2 1"), "{family}: {td}");
+        assert_eq!(back, own, "{family}");
+    }
+    // A style the family doesn't have, asked for by the family's Japanese name, keeps the name and
+    // style given, and comes back in them without a note.
+    let (warnings, td, back) = saved("ロクテスト角ゴ", "Bold");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(td.contains("-Bold)") && !td.contains("LoctestGothic-W3)"), "{td}");
+    assert_eq!(back, ("ロクテスト角ゴ".to_string(), "Bold".to_string()));
+    let (warnings, td, back) = saved("Loctest Missing", "W3");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(td.contains("Loctest Missing-W3)"), "{td}");
+    assert_eq!(back, ("Loctest Missing".to_string(), "W3".to_string()));
+}
+
 /// A version string longer than the reader takes (256 bytes) isn't one it can pick a copy by: type
 /// in such a copy, which its name alone doesn't give back, is reported as losing its font.
 #[test]
