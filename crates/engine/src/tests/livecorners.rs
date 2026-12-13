@@ -354,7 +354,7 @@ fn direct_selection_drags_the_rounded_corner_of_an_expanded_octagon() {
     run(&mut s, json!({"id": id.0, "radius": 14, "corners": [0, 2, 4, 6]}));
     let corner = BTreeSet::from([0]);
     let before = node_path(&s, id).0.clone();
-    let rounded = LiveCorners::of(node(&s, id)).unwrap();
+    let rounded = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
     let picks = rounded.anchors_of(&corner);
     assert_eq!(picks.len(), 2);
     let initial_radius = rounded.drawn_radius(0);
@@ -372,7 +372,7 @@ fn direct_selection_drags_the_rounded_corner_of_an_expanded_octagon() {
         picked[0].1
     };
     s.execute("object.expandShape", &json!({})).unwrap();
-    assert!(node(&s, id).live_shape().is_none(), "the starting outline is expanded");
+    assert!(node_path(&s, id).1.is_none(), "the starting outline is expanded");
     s.execute("select.none", &json!({})).unwrap();
     let pointer = |s: &mut Session, kind, point: Point| s.pointer(&PointerEvent::new(kind, point.x, point.y), view).unwrap();
     let from = Point::new(bounds.min_x() - 5.0, bounds.min_y() - 16.0);
@@ -387,7 +387,7 @@ fn direct_selection_drags_the_rounded_corner_of_an_expanded_octagon() {
     pointer(&mut s, PointerKind::Down, at);
     pointer(&mut s, PointerKind::Drag, inward);
     pointer(&mut s, PointerKind::Up, inward);
-    let edited = LiveCorners::of(node(&s, id)).unwrap();
+    let edited = LiveCorners::of(s.doc().unwrap().doc.node(id).unwrap()).unwrap();
     assert!(edited.drawn_radius(0) > initial_radius, "dragging the widget increases the radius");
     let after = node_path(&s, id).0;
     assert_eq!(after.anchor_count(), before.anchor_count());
