@@ -54,9 +54,15 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             } else {
                 let Some(path) = outline_of(&n) else { continue };
-                // A gradient mesh has one outline and no holes, so an object of more than one
-                // subpath stays as it is instead of losing all but its largest subpath.
-                if path.subpaths.iter().filter(|sp| sp.anchors.len() >= 2).count() > 1 {
+                // A gradient mesh has one outline and no holes, so an object of more than one drawn
+                // subpath stays as it is instead of losing all but its largest subpath. A closed
+                // subpath of one anchor is drawn as the dot of a round or projecting cap.
+                let draws_dots = n
+                    .appearance
+                    .painted_strokes()
+                    .any(|s| s.width > 0.0 && s.opacity > 0.0 && matches!(s.cap, vectorcraft_doc::LineCap::Round | vectorcraft_doc::LineCap::Square));
+                let drawable_subpaths = path.subpaths.iter().filter(|sp| sp.anchors.len() >= 2 || (sp.anchors.len() == 1 && sp.closed && draws_dots));
+                if drawable_subpaths.take(2).count() > 1 {
                     let e = bad(
                         C,
                         if matches!(n.kind, NodeKind::Compound { .. }) {

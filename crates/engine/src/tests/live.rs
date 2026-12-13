@@ -1216,6 +1216,48 @@ fn create_gradient_mesh_refuses_a_compound_path_of_several_subpaths() {
     assert_eq!(r["warning"].as_str(), Some(skipped[&ring.0].as_str()), "{r}");
 }
 
+/// A closed one-anchor subpath that a round or projecting stroke cap draws as a dot counts as a
+/// second outline, so Create Gradient Mesh and a Mesh tool click leave the path as it is; a
+/// one-anchor subpath that draws nothing, and an empty one, do not stop the path converting.
+#[test]
+fn create_gradient_mesh_keeps_a_path_with_a_stroked_dot() {
+    use vectorcraft_doc::LineCap;
+
+    for (closed, cap, draws_dot) in
+        [(true, LineCap::Round, true), (true, LineCap::Square, true), (true, LineCap::Butt, false), (false, LineCap::Round, false)]
+    {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+        s.edit("Add subpaths", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.cap = cap;
+            stroke.width = 4.0;
+            let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
+            path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(140.0, 40.0)], closed));
+            path.subpaths.push(craft_geom::SubPath::new(Vec::new(), true));
+            Ok(())
+        })
+        .unwrap();
+        sel(&mut s, &[id]);
+        if draws_dot {
+            let before = s.doc().unwrap().doc.clone();
+            let undos = undo_len(&s);
+            for params in [json!({"rows": 1, "cols": 1}), json!({"at": [50, 50]})] {
+                let err = s.execute("object.mesh.create", &params).unwrap_err().to_string();
+                assert!(err.contains("a path of several subpaths can't become a gradient mesh"), "{err}");
+                assert_eq!(*s.doc().unwrap().doc, *before);
+                assert_eq!(undo_len(&s), undos);
+            }
+        } else {
+            let r = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+            assert_eq!(r["ids"], json!([id.0]));
+            assert!(matches!(node(&s, id).kind, NodeKind::Mesh(_)));
+        }
+    }
+}
+
 /// A mesh point's `color` with an alpha part (`#rrggbbaa` or `#rgba`) is refused and changes
 /// nothing, also when `opacity` is given and when Add Mesh Line takes it; `#rrggbb` still sets it.
 #[test]
