@@ -627,6 +627,28 @@ fn a_graphic_style_library_in_a_ai_file_without_layers_loads_its_styles() {
     assert_eq!(styles, [("Red", 1), ("Green", 2), ("Blue", 3), ("Red outline", 4)], "{r}");
 }
 
+/// Other Library… on a `.ai` whose style list names styles none of which can be read (its art style
+/// section has an unbalanced `(`) is refused with the reader's note, and nothing is listed; the file
+/// still opens, with the default graphic styles and the note.
+#[test]
+fn a_ai_style_library_whose_styles_cant_be_read_is_refused() {
+    let style = "/KnownStyle :\n(Red( /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 0 0 1 0 0 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
+    let styles = format!("%AI9_BeginArtStyles\n{style}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Red)\n%AI9_EndArtStyleList\n");
+    let file = ai::ai(&compressed(ai::editing_data(200.0, 100.0, &styles).as_bytes()), "1 0 0 rg 10 50 30 40 re f");
+    let mut s = Session::new();
+    let p = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "broken.ai"});
+    let e = s.execute("graphicStyle.loadLibrary", &p).unwrap_err().to_string();
+    assert!(e.contains("`broken.ai`") && e.contains(vectorcraft_eps::STYLES_UNREAD), "{e}");
+    let list = s.execute("graphicStyle.libraries", &json!({})).unwrap();
+    assert!(list["libraries"].as_array().unwrap().iter().all(|l| l["category"] != "loaded"), "{list}");
+    let r = open(&mut s, "broken.ai", &file, json!({})).unwrap();
+    let defaults: Vec<String> = vectorcraft_doc::Document::new(1.0, 1.0).graphic_styles.iter().map(|g| g.name.clone()).collect();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.graphic_styles.iter().map(|g| g.name.clone()).collect::<Vec<_>>(), defaults, "{r}");
+    assert!(r.to_string().contains(vectorcraft_eps::STYLES_UNREAD), "{r}");
+}
+
 /// A `.ai` graphic style library's styles that paint with one of the file's gradients by name (a
 /// fill style's, and the fill or stroke of a style of one paint) load with that gradient at the
 /// style's angle, fitted to the bounds of each object the style is applied to; one naming a gradient

@@ -8812,7 +8812,9 @@ with the same extension and bytes as one there, loads as that User Defined libra
 fill or stroke with one of the file's gradients by name loads with that gradient at the style's angle. The style stores
 only the gradient's name and angle, so the gradient is fitted to the bounds of each object the style is applied to; this
 placement is VectorCraft's own rule. A style that names a gradient the file doesn't define, or paints with a pattern, is
-left out.
+left out. A `.ai` or EPS whose style list names styles none of which can be read (for example when its art style section
+has an unbalanced `(`) is refused with an error that carries the file's import notes, and no library is listed; File ›
+Open still opens such a file with the default graphic styles and a note saying the listed ones couldn't be read.
 
 ## Symbol libraries
 

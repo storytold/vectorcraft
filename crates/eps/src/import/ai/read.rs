@@ -173,7 +173,7 @@ pub(crate) use types::MAX_NODES;
 use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead};
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, LINKED_PLACEHOLDERS, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
-pub use types::{PlacedEps, PlacedPage};
+pub use types::{PlacedEps, PlacedPage, STYLES_UNREAD};
 pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
@@ -681,6 +681,9 @@ struct Reader<'a> {
     styles: HashMap<String, super::style::ArtStyle>,
     /// The style list (`%AI9_BeginArtStyleList`): the Graphic Styles panel's names, in its order.
     style_list: Vec<Vec<u8>>,
+    /// `None` until the style list is read; then whether it holds something other than white space,
+    /// whether or not that reads as names.
+    style_list_filled: Option<bool>,
     /// The objects read as themselves with the style their `1 (style) XW` names: their id and the
     /// style's name, as written.
     style_links: Vec<(NodeId, String)>,
@@ -928,6 +931,7 @@ impl<'a> Reader<'a> {
             container_undo: None,
             styles: HashMap::new(),
             style_list: vec![],
+            style_list_filled: None,
             style_links: vec![],
             palette: super::palette::Palette::default(),
             restyled: vec![],
