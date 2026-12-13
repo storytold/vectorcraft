@@ -343,6 +343,20 @@ impl DirectSelectionTool {
         {
             return None;
         }
+        // Match the controls that take Down before an ordinary path segment. This also
+        // keeps Cmd/Ctrl borrowing consistent with the preview.
+        let ev = PointerEvent::new(PointerKind::Down, p.x, p.y).with_mods(mods);
+        if CornerDrag::hit(cx, &ev, true).is_some_and(|c| !(c.on_unpicked() && c.widget_center().is_some_and(|w| yields_to_point(cx, p, w))))
+            || (!over_path_type_anchor(cx, p) && BracketDrag::hit_any(cx, &ev).is_some())
+            || self.spine.filter(|(id, _)| cx.selection.contains(*id)).and_then(|sel| hit_spine_handle(cx, sel, p, point)).is_some()
+            || self.mesh.hit(cx, &cx.selection.objects, p).is_some()
+            || hit_spine_point(cx, p, point).is_some()
+            || hit_frame_edge(cx, p, cx.pick_tol()).is_some()
+            || hit_spine_segment(cx, p, cx.pick_tol()).is_some_and(|(_, _, _, straight)| !straight)
+            || crate::rulerguide::guide_at(cx, p).is_some()
+        {
+            return None;
+        }
         let hit = hit_test(cx.doc, p, cx.selection_hit_options())?;
         SegmentEdit::at(cx, &hit, p, mods)
     }
