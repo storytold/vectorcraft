@@ -918,13 +918,22 @@ pub struct ProofView {
     pub color_single_plate: bool,
 }
 
-static VIEW: RwLock<Option<ProofView>> = RwLock::new(None);
+struct ProofViewState {
+    view: ProofView,
+    _carried: Option<cms::DocumentProfile>,
+}
+
+static VIEW: RwLock<Option<ProofViewState>> = RwLock::new(None);
 
 pub fn view() -> ProofView {
-    VIEW.read().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default()
+    VIEW.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|state| state.view.clone()).unwrap_or_default()
 }
 
 pub fn set_view(v: ProofView) {
+    let carried = match &v.setup.target {
+        ProofTarget::Rgb(name) | ProofTarget::Cmyk(name) => cms::carried_profile(name),
+        _ => None,
+    };
     let proof = proof_from_view(v.clone());
     let target = proof.as_ref().and_then(|p| match &p.target {
         ProofTarget::Rgb(name) => Some((name.as_str(), cms::ProfileKind::Rgb)),
@@ -932,7 +941,7 @@ pub fn set_view(v: ProofView) {
         _ => None,
     });
     cms::installed::track_proof_target(target);
-    *VIEW.write().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    *VIEW.write().unwrap_or_else(|e| e.into_inner()) = Some(ProofViewState { view: v, _carried: carried });
 }
 
 /// The proof to pass in [`RenderOptions::proof`] for the current view state.
@@ -950,10 +959,10 @@ fn proof_from_view(v: ProofView) -> Option<ProofSetup> {
 
 /// Whether [`RenderOptions::overprint_preview`] should be on (Separations Preview implies it).
 pub fn overprint_preview_on() -> bool {
-    VIEW.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|v| v.overprint || v.separations.is_some())
+    VIEW.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|state| state.view.overprint || state.view.separations.is_some())
 }
 
 /// Whether one visible plate should use its ink color.
 pub fn color_single_plate() -> bool {
-    VIEW.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|v| v.color_single_plate)
+    VIEW.read().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|state| state.view.color_single_plate)
 }

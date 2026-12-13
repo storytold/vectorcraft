@@ -75,7 +75,7 @@ const EMBED_PROFILES: FormatOption = FormatOption {
     name: "embedProfiles",
     ty: "boolean",
     default: "true",
-    description: "carry the ICC profiles the document is tagged with that were loaded from files (Edit → Assign Profile), so the document keeps them where they aren't installed",
+    description: "carry the ICC profiles the document is tagged with that were loaded from files (Edit → Assign Profile). Set false to save assignments by profile name without ICC data",
 };
 
 /// The save and export options of a `.ai` file (a PDF carrying the native document; its PDF
@@ -153,6 +153,7 @@ struct NativeOptions {
 pub(super) struct Extras {
     preview: bool,
     pdf: bool,
+    embed_profiles: bool,
 }
 
 /// The options in `p` for saving `doc`, checked, with the profiles to embed (the preview and PDF
@@ -167,13 +168,14 @@ pub(super) fn save_options(cmd: &str, f: &Format, doc: &Document, p: &Value) -> 
         precision: o.precision.map(|v| precision(cmd, &v)).transpose()?,
         ..SaveOptions::default()
     };
-    if o.embed_profiles.unwrap_or(true) {
+    let embed_profiles = o.embed_profiles.unwrap_or(true);
+    if embed_profiles {
         so.profiles = embedded_profiles(doc);
     }
     so.check().map_err(|e| bad(cmd, e.to_string()))?;
     let pdf = o.pdf_compatible.unwrap_or(true);
     so.pdf_compatible = Some(pdf);
-    Ok((so, Extras { preview: o.preview, pdf }))
+    Ok((so, Extras { preview: o.preview, pdf, embed_profiles }))
 }
 
 /// The `precision` option `v`: a whole number of decimal places, 0 to
@@ -222,7 +224,7 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
         so.pdf = Some(super::pdf::encode_at(cmd, &drawn, &json!({ "range": "all", "preserveEditing": false }), at)?.0);
     }
     drop(drawn);
-    let native = match full {
+    let mut native = match full {
         Cow::Owned(full) if so.include_linked && so.version >= vectorcraft_format::PLACED_SINCE => {
             // Include available bytes without replacing missing, relinkable placed objects.
             let mut original = doc.clone();
@@ -231,6 +233,16 @@ pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: imp
         }
         other => other,
     };
+    if !extras.embed_profiles
+        && [&native.color_profiles.rgb, &native.color_profiles.cmyk].into_iter().flatten().any(|name| cms::document_profile_name(name).is_some())
+    {
+        let profiles = &mut native.to_mut().color_profiles;
+        for name in [&mut profiles.rgb, &mut profiles.cmyk].into_iter().flatten() {
+            if let Some(original) = cms::document_profile_name(name) {
+                *name = original.to_owned();
+            }
+        }
+    }
     // Without an Export for Screens folder outside the read roots.
     let native = super::access::with_readable_settings_folder(&native);
     so.pretty = so.pretty_fits(&native);
@@ -263,16 +275,40 @@ fn embedded_profiles(doc: &Document) -> BTreeMap<String, Vec<u8>> {
 /// Most profiles read from one file.
 const MAX_PROFILES: usize = 8;
 
-/// Make the profiles a file carries available (those not installed here), named as in the file →
+/// Make the profiles a file carries available and remap its tags to their resolved identities →
 /// a warning per profile that can't be used.
-pub(super) fn install_profiles(profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
+pub(super) fn install_profiles(doc: &mut Document, profiles: BTreeMap<String, Vec<u8>>) -> Vec<String> {
     // A document is tagged with an RGB and a CMYK profile at most: more is junk.
     profiles
         .into_iter()
         .take(MAX_PROFILES)
-        .filter(|(name, _)| cms::profile(name).is_none())
-        .filter_map(|(name, icc)| {
-            cms::register_icc(&icc, Some(name.clone())).err().map(|e| format!("the colour profile “{name}” the file carries can't be used: {e}"))
+        .filter_map(|(name, icc)| match cms::register_document_icc(&icc, &name) {
+            Ok((info, owner)) => {
+                let mut used = false;
+                let mut wrong_kind = false;
+                for (tag, expected) in [(&mut doc.color_profiles.rgb, cms::ProfileKind::Rgb), (&mut doc.color_profiles.cmyk, cms::ProfileKind::Cmyk)]
+                {
+                    if tag.as_deref() == Some(&name) {
+                        if info.kind == expected {
+                            *tag = Some(info.name.clone());
+                            used = true;
+                        } else {
+                            wrong_kind = true;
+                        }
+                    }
+                }
+                if used {
+                    doc.carried_profiles.extend(owner);
+                }
+                wrong_kind.then(|| {
+                    let label = cms::document_profile_name(&name).unwrap_or(&name);
+                    format!("The embedded profile “{label}” has a different color model from its document assignment.")
+                })
+            }
+            Err(e) => {
+                let label = cms::document_profile_name(&name).unwrap_or(&name);
+                Some(format!("the colour profile “{label}” the file carries can't be used: {e}"))
+            }
         })
         .collect()
 }

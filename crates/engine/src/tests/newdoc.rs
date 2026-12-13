@@ -1353,9 +1353,8 @@ fn the_new_document_links_from_the_profile_file() {
     assert_eq!(s.doc().unwrap().links_from, None);
 }
 
-/// A color profile the profile's file carries is installed when this machine lacks it, as opening
-/// the file installs it, so the new document keeps it and a save carries it; one that can't be used
-/// is a warning.
+/// A color profile the preset carries gets a document identity when its name is unknown.
+/// The new document keeps it and a save carries it; unusable data produces a warning.
 #[test]
 fn a_profile_brings_the_color_profile_its_file_carries() {
     if !super::in_own_process("tests::newdoc::a_profile_brings_the_color_profile_its_file_carries") {
@@ -1372,18 +1371,21 @@ fn a_profile_brings_the_color_profile_its_file_carries() {
     std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).color_profiles.rgb = Some(name.clone());
     let file = String::from_utf8(bytes_of(&s.execute("file.saveCopy", &json!({"compress": false})).unwrap()["dataBase64"])).unwrap();
     cms::unregister_icc(&name);
-    // A profile made on another machine names a color profile this one lacks.
+    // The preset names a color profile that is not registered.
     let elsewhere = format!("Profile RGB elsewhere {}", std::process::id());
     assert!(cms::profile(&elsewhere).is_none());
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("Web.vectorcraft"), file.replace(&name, &elsewhere)).unwrap();
     let r = s.execute("file.new", &json!({"preset": "Web 1920×1080"})).unwrap();
     assert!(r["profile"] == "Web" && r.get("warnings").is_none(), "{r}");
-    assert_eq!(cms::profile(&elsewhere).map(|p| p.kind), Some(cms::ProfileKind::Rgb));
-    assert_eq!(s.doc().unwrap().doc.color_profiles.rgb.as_deref(), Some(elsewhere.as_str()));
+    let identity = s.doc().unwrap().doc.color_profiles.rgb.clone().unwrap();
+    assert_eq!(cms::document_profile_name(&identity), Some(elsewhere.as_str()));
+    assert!(cms::profile(&elsewhere).is_none(), "the original name stays available for installed profiles");
+    assert_eq!(cms::profile(&identity).map(|p| p.kind), Some(cms::ProfileKind::Rgb));
     let saved: Value = serde_json::from_slice(&bytes_of(&s.execute("file.saveCopy", &json!({"compress": false})).unwrap()["dataBase64"])).unwrap();
-    assert_eq!(vectorcraft_format::base64_decode(saved["profiles"][&elsewhere]["data"].as_str().unwrap()).unwrap(), icc);
-    cms::unregister_icc(&elsewhere);
+    assert_eq!(saved["document"]["color_profiles"]["rgb"], identity);
+    assert_eq!(vectorcraft_format::base64_decode(saved["profiles"][&identity]["data"].as_str().unwrap()).unwrap(), icc);
+    assert!(!cms::unregister_icc(&identity), "the document owns its carried profile");
     // Damaged profile data starts the document with a warning.
     let broken = format!("Profile RGB broken {}", std::process::id());
     let mut v: Value = serde_json::from_str(&file.replace(&name, &broken)).unwrap();
