@@ -216,14 +216,15 @@ impl WidthTool {
     /// The hovered stroke while the tool still edits it: a brush applied since the last pointer
     /// move takes away its handles and its edit cursor.
     fn live_hover(&self, cx: &ToolContext) -> Option<Spot> {
-        self.hover.filter(|s| !self.keeps_size(cx, s.owner))
+        let editable = cx.editable_in_isolation();
+        self.hover.filter(|s| editable(s.id) && editable(s.owner) && !self.keeps_size(cx, s.owner))
     }
 
-    /// The stroked path nearest to `p` within reach (stroke half-width + a few pixels), passing over
-    /// the strokes whose owner `skip` returns true for. `skip` is asked only about strokes within
-    /// reach.
+    /// The stroked path nearest to `p` within reach (stroke half-width + a few pixels), in isolation
+    /// mode in the isolated object, passing over the strokes whose owner `skip` returns true for.
+    /// `skip` is asked only about strokes within reach.
     fn spot_at(cx: &ToolContext, p: Point, skip: &dyn Fn(NodeId) -> bool) -> Option<Spot> {
-        let editable = cx.doc.editable();
+        let editable = cx.editable_in_isolation();
         let consider = |id: NodeId| -> Option<(f64, Spot)> {
             if !editable(id) {
                 return None;
@@ -231,6 +232,9 @@ impl WidthTool {
             let n = cx.doc.node(id)?;
             let NodeKind::Path { path, guide: false, .. } = &n.kind else { return None };
             let owner = stroke_owner(cx.doc, id);
+            if !editable(owner) {
+                return None;
+            }
             let st = stroke_of(cx.doc, owner)?;
             let widest = st.profile.as_ref().map_or(1.0, |pr| pr.points.iter().map(|q| q.1.max(q.2)).fold(1.0, f64::max));
             let reach = widest * st.width / 2.0 + cx.tol(4.0);
@@ -323,6 +327,9 @@ impl WidthTool {
 
     /// The indices of the selected width points of `id` (both sides of a discontinuous point).
     fn selected_indices(&self, cx: &ToolContext, id: NodeId) -> Vec<usize> {
+        if !cx.editable_in_isolation()(id) {
+            return vec![];
+        }
         let Some(pr) = stroke_of(cx.doc, id).and_then(|s| s.profile.as_ref()) else { return vec![] };
         (0..pr.points.len()).filter(|i| self.is_selected(id, pr.points[*i].0)).collect()
     }
@@ -635,6 +642,7 @@ impl Tool for WidthTool {
         // longer edits them.
         if let Some((owner, _)) = &self.selected
             && focus.is_none_or(|s| s.owner != *owner)
+            && cx.editable_in_isolation()(*owner)
             && !self.keeps_size(cx, *owner)
         {
             show(*owner, &mut out);
@@ -679,6 +687,34 @@ mod tests {
     use craft_geom::Point;
     use craft_geom::{PathData, SubPath};
     use vectorcraft_doc::{Appearance, Node, Selection, WidthProfile};
+
+    #[test]
+    fn retained_width_picks_follow_isolation_for_delete_and_overlays() {
+        let (mut d, id) = doc_three_points();
+        let other = d.alloc_id();
+        let mut other_node = d.node(id).unwrap().clone();
+        other_node.id = other;
+        d.insert(Some(d.layers[0].id), 1, other_node).unwrap();
+        let (s, p) = (Selection::default(), paint());
+        for scope in [None, Some(id), Some(other)] {
+            let mut c = cx(&d, &s, &p);
+            c.isolation = scope;
+            let mut t = WidthTool { selected: Some((id, vec![0.25])), ..Default::default() };
+            let allowed = scope != Some(other);
+            for key in [ToolKey::Delete, ToolKey::Backspace, ToolKey::Escape] {
+                assert_eq!(t.claims_key(&c, key), allowed);
+            }
+            assert_eq!(!t.overlays(&c).is_empty(), allowed);
+            assert_eq!(!t.key(&c, ToolKey::Delete, Mods::default()).is_empty(), allowed);
+        }
+        let mut missing = d.clone();
+        missing.remove(id).unwrap();
+        let c = cx(&missing, &s, &p);
+        let mut t = WidthTool { selected: Some((id, vec![0.25])), ..Default::default() };
+        assert!(!t.claims_key(&c, ToolKey::Delete));
+        assert!(t.key(&c, ToolKey::Delete, Mods::default()).is_empty());
+        assert!(t.overlays(&c).is_empty());
+    }
 
     fn doc_line() -> (Document, NodeId) {
         let mut d = Document::new(500.0, 500.0);
@@ -767,6 +803,21 @@ mod tests {
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, 150.0, 201.0));
         assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::WidthAdd);
         assert_eq!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 201.0)), vec![Action::Begin("Width Point".into())]);
+    }
+
+    #[test]
+    fn width_hover_rechecks_isolation_without_pointer_motion() {
+        let (d, id) = doc_line();
+        let (s, p) = (Selection::default(), paint());
+        let mut c = cx(&d, &s, &p);
+        let mut t = WidthTool::default();
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, 150.0, 201.0));
+        assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::WidthAdd);
+        c.isolation = Some(NodeId(u64::MAX));
+        assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::Width);
+        assert!(t.overlays(&c).is_empty());
+        c.isolation = Some(id);
+        assert_eq!(t.cursor(&c, Point::new(150.0, 201.0), Mods::default()), Cursor::WidthAdd);
     }
 
     /// A brush applied to the hovered stroke, with the pointer still, takes away its handles and its

@@ -802,6 +802,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{panel, anchor, zone?: tab|center|left|right|top|bottom|above|below, before?: panel, group?: bool, placement?} move a panel (with `group`, its whole group) into the group holding `anchor`: as a tab (before the `before` panel; null appends), a split beside it, or (`above` / `below`) a group of its own above or below it in its dock column or floating window; `placement` (a serialized Placement) replaces zone and before",
     ),
     ("window.panel.activate", "Activate Panel", "", "{panel} show and select a panel in its current group"),
+    (
+        "window.focusSelectionProperties",
+        "Focus Selection Properties",
+        "Alt+Shift+F9",
+        "{} show the Properties panel and give the selected artwork's Rotate field keyboard focus → {field: \"rotate\"}; requires selected artwork with editable transform properties; unavailable in Presentation Mode",
+    ),
     ("window.panel.close", "Close Panel", "", "{panel} hide a panel"),
     (
         "window.panel.collapse",
@@ -970,6 +976,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} → {current, units: the current workspace's units {stroke?, type?}, workspaces: every name, custom: the saved workspaces' records with their names}",
     ),
+    ("window.workspace.import", "Import Workspace…", "", "{path?} adds a saved workspace, keeping the current layout"),
+    ("window.workspace.export", "Export Workspace…", "", "{name, path?} writes a saved workspace file"),
     (
         "window.newWindow",
         "New Window",
@@ -1019,6 +1027,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} make the open document before the current one in tab order the current one, as a click on its tab does (before the first document it goes to the last, and from the Home screen to the last); each view window.newWindow opened is a step of its own; returns {index}, with `view` for a document with more than one view",
     ),
     ("tool.select", "Select Tool", "", "{tool: id} (see tools) → {tool}; a tool that cannot be chosen returns the error"),
+    (
+        crate::panels::transform::SCALE_PERCENTAGE,
+        "Scale by Percentage…",
+        "",
+        "{} open the Scale dialog from the Transform panel using its current reference point → {dialog: object.scale}. Enter percentages; turn off Uniform to scale width and height separately. Requires a selection",
+    ),
     (
         "tool.selectLastSelection",
         "Select Last Selection Tool",
@@ -1674,7 +1688,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.colorPanel",
         "Color Panel Options",
         "",
-        "{mode?: grayscale|rgb|hsb|cmyk|websafe, options?: bool, recentColors?: bool, rgbPercent?: bool} pick the Color panel's mode as its panel menu does (the active color converts to the mode's model as one undo step, and a rejected conversion leaves the previous mode selected), Show Options (true) or Hide Options (false), check (true) or uncheck (false) Show Recent Colors, which shows or hides the panel's Recent Colors row (applied colors still join the list while it is hidden; the Swatches panel keeps its row), and show the RGB mode's R, G and B in percent (true) or from 0 to 255 (false), as a double-click right of an RGB field switches them (the color does not change; Web Safe RGB and the hex field stay in 0 to 255); all four are kept with the preferences; RGB, HSB, Web Safe RGB and hex values use the working RGB space (ui.inspect: ui.color_mode, ui.color_hide_options, ui.color_show_recent_colors, ui.color_rgb_percent) → {mode (null: none picked yet), options, recentColors, rgbPercent, shown: the mode the panel shows the color in, or tint for a tint of a global or spot swatch}",
+        "{mode?: grayscale|rgb|hsb|cmyk|websafe, options?: bool, recentColors?: bool, rgbPercent?: bool, popup?: bool} pick the Color panel's mode as its panel menu does (the active color converts to the mode's model as one undo step, and a rejected conversion leaves the previous mode selected), Show Options (true) or Hide Options (false), check (true) or uncheck (false) Show Recent Colors, which shows or hides the panel's Recent Colors row (applied colors still join the list while it is hidden; the Swatches panel keeps its row), and show the RGB mode's R, G and B in percent (true) or from 0 to 255 (false), as a double-click right of an RGB field switches them (the color does not change; Web Safe RGB and the hex field stay in 0 to 255); popup true sets and answers the options and recentColors of the pop-ups that show the panel (the Color Mixer of the Fill and Stroke chips and the gradient stop's, which has no Recent Colors row; both start shown) instead of the Color panel's, while mode and rgbPercent are the same for both; all the settings are kept with the preferences; RGB, HSB, Web Safe RGB and hex values use the working RGB space (ui.inspect: ui.color_panel {mode, hideOptions, recentColors, rgbPercent} and ui.color_popup {hideOptions, recentColors}) → {mode (null: none picked yet), options, recentColors, rgbPercent, shown: the mode the panel shows the color in, or tint for a tint of a global or spot swatch}",
     ),
     (
         "ui.colorRgbPercent",

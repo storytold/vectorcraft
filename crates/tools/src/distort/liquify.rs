@@ -18,6 +18,7 @@
 use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::{Anchor, AnchorKind, PathData, Point, Rect, SubPath, Vec2};
 use serde_json::{Value, json};
+use vectorcraft_doc::NodeId;
 
 use super::ellipse_path;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
@@ -711,13 +712,15 @@ impl LiquifyTool {
     }
 
     /// The command + params for the stroke so far (with each sample's pressure while Use Pressure
-    /// Pen is on).
+    /// Pen is on). Only the selected objects inside the isolated object are named; with none of
+    /// them, the command takes its own targets.
     pub fn command(&self, cx: &ToolContext) -> (String, Value) {
         let mut v = self.params.to_json();
         let pressure = self.params.use_pressure;
         v["points"] = Value::Array(self.points.iter().map(|(p, f)| if pressure { json!([p.x, p.y, f]) } else { json!([p.x, p.y]) }).collect());
-        if !cx.selection.is_empty() {
-            v["ids"] = crate::json_ids(&cx.selection.objects);
+        let ids: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| crate::in_isolation(cx.doc, cx.isolation, *id)).collect();
+        if !ids.is_empty() {
+            v["ids"] = crate::json_ids(&ids);
         }
         ("object.liquify".into(), v)
     }
