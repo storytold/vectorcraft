@@ -723,6 +723,7 @@ impl Session {
             preview: None,
             tool: false,
             dialog: false,
+            dialog_preview: false,
             tool_joined: false,
             paint,
             used_defaults_only: false,

@@ -28,6 +28,10 @@ pub struct Interaction {
     /// own under it, as it does under a drag, so the next preview, OK and Cancel keep its edit
     /// (a `file.*` command still runs inside it).
     pub dialog: bool,
+    /// A dialog's live preview began it and still owns it. A panel's drag that begins over it
+    /// takes it over: the drag's preview replaces the dialog's, the step gets the drag's label,
+    /// and this flag and [`Interaction::dialog`] are cleared.
+    pub dialog_preview: bool,
     /// A tool began or joined this interaction through `Action::Begin`.
     pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
