@@ -64,8 +64,8 @@ use vectorcraft_doc::{Document, NodeId, Selection, Unit};
 
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
-mod context;
 pub mod connector;
+mod context;
 mod cursor;
 mod input;
 mod readout;
