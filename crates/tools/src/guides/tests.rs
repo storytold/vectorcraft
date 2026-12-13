@@ -740,6 +740,34 @@ fn draw_snap_gathers_once_per_document_state() {
     assert!((q.y - 0.0).abs() < 1e-9, "{q:?}");
 }
 
+#[test]
+fn proximity_grid_snapping_keeps_a_constant_screen_distance_as_the_view_zooms() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let normal = ToolContext { snap_to_grid: true, force_snap_to_grid: false, zoom: 1.0, ..cx(&d, &s, &p) };
+    let point = Point::new(101.5, 109.0);
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.hover(&normal, point, &[], None), Point::new(100.0, 109.0), "only the near axis is pulled");
+    let zoomed = ToolContext { zoom: 2.0, ..normal };
+    assert_eq!(snap.hover(&zoomed, point, &[], None), point, "the same point is outside the on-screen tolerance after zooming in");
+}
+
+#[test]
+fn changing_grid_force_invalidates_a_stationary_hover() {
+    let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let forced = ToolContext { snap_to_grid: true, force_snap_to_grid: true, ..cx(&d, &s, &p) };
+    let near = ToolContext { snap_to_grid: true, force_snap_to_grid: false, ..cx(&d, &s, &p) };
+    let pointer = Point::new(108.0, 108.0);
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.hover(&forced, pointer, &[], None), Point::new(100.0, 100.0));
+    assert!(!snap.is_current(&near, &[]), "the cached hover must be refreshed without pointer movement");
+    assert!(super::SnapSettings::of(&forced) != super::SnapSettings::of(&near));
+    assert_eq!(snap.hover(&near, pointer, &[], None), pointer);
+}
+
 /// A document holding point type `text` at (100, 300), 60 pt, turned `angle` radians about
 /// where it starts, and the type.
 fn glyph_doc(text: &str, angle: f64) -> (vectorcraft_doc::Document, vectorcraft_doc::TextObject) {

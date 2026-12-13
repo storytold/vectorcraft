@@ -53,7 +53,7 @@ use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind};
 
 use super::paint_owner;
 use crate::params::color_json;
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, HoverTarget, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 #[derive(Default)]
 pub struct EyedropperTool {
@@ -595,8 +595,9 @@ impl Tool for EyedropperTool {
                 let params = json!({ "index": index, "stroke": !cx.fill_active, "color": color_json(&color), "keepModel": true });
                 vec![Action::Exec("paint.freeform.setPoint".into(), params), Action::SwitchTool(back)]
             }
-            Click::MeshPoints(id, points, color) => {
-                let params = json!({ "id": id.0, "points": points, "color": color_json(&color), "keepModel": true });
+            Click::MeshPoints(id, points) => {
+                let mut params = json!({ "id": id.0, "points": points });
+                crate::params::add_point_paint(&mut params, cx.doc, &cx.paint.fill);
                 vec![Action::Exec("object.mesh.setPointColor".into(), params)]
             }
             Click::CopyFrom(src, how) => {
@@ -621,8 +622,8 @@ impl Tool for EyedropperTool {
 
     /// The object a click there samples, recolors or copies attributes to, as [`Self::click`]
     /// finds it.
-    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<NodeId> {
-        self.click(cx, p, mods)?.object()
+    fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
+        self.click(cx, p, mods)?.object().map(|id| HoverTarget { id, arrow: None })
     }
 
     /// Expose a transient text range alongside gradient-stop and brush-key sampling state.
@@ -745,7 +746,7 @@ enum Click {
     /// This color, sampled from this object, goes to the armed freeform point.
     SamplePoint(Color, NodeId, usize, String),
     /// The fill color goes to these points of this selected gradient mesh.
-    MeshPoints(NodeId, Vec<usize>, Color),
+    MeshPoints(NodeId, Vec<usize>),
     /// `appearance.copyFrom` this source, with `reverse` or `append` or neither.
     CopyFrom(NodeId, Option<&'static str>),
     /// This color, sampled from `source`, goes to the picked points of `meshes`, else to the
@@ -806,10 +807,10 @@ impl EyedropperTool {
         if stop.is_none()
             && !mods.alt
             && !mods.shift
-            && let Paint::Solid { color, .. } = &cx.paint.fill
+            && matches!(cx.paint.fill, Paint::Solid { .. })
             && let Some((id, points)) = selected_mesh_points(cx, p)
         {
-            return Some(Click::MeshPoints(id, points, *color));
+            return Some(Click::MeshPoints(id, points));
         }
         // Reading a source is independent of its editability. Only Alt's reverse operation
         // writes to the clicked object; Shift+Alt appends its appearance to the selection.
@@ -2258,7 +2259,7 @@ mod tests {
         let (s, p) = (Selection::default(), paint());
         let shift = Mods { shift: true, ..Default::default() };
         let t = EyedropperTool::default();
-        let names = |x: f64, y: f64| t.hover_object(&cx(&d, &s, &p), Point::new(x, y), shift);
+        let names = |x: f64, y: f64| t.hover_object(&cx(&d, &s, &p), Point::new(x, y), shift).map(|t| t.id);
         assert_eq!(names(360.0, 310.0), Some(blend), "a blend step");
         assert_eq!(names(335.0, 310.0), Some(green), "a gap between the steps");
         assert_eq!(names(480.0, 480.0), None, "no art");
@@ -2364,7 +2365,7 @@ mod tests {
         let (s, p) = (Selection::default(), paint());
         let shift = Mods { shift: true, ..Default::default() };
         let t = EyedropperTool::default();
-        let names = |x: f64, y: f64| t.hover_object(&cx(&d, &s, &p), Point::new(x, y), shift);
+        let names = |x: f64, y: f64| t.hover_object(&cx(&d, &s, &p), Point::new(x, y), shift).map(|t| t.id);
         assert_eq!(names(360.0, 310.0), Some(envelope), "the distorted contents");
         assert_eq!(names(360.0, 332.0), Some(green), "a point the contents leave empty");
     }
@@ -2386,7 +2387,7 @@ mod tests {
         let at = Point::new(150.0, 150.0);
         let a = t.pointer(&cx(&d, &s, &p), &PointerEvent::new(PointerKind::Down, at.x, at.y));
         assert!(matches!(a.first(), Some(Action::Exec(id, _)) if id == "object.mesh.setPointColor"), "{a:?}");
-        assert_eq!(t.hover_object(&cx(&d, &s, &p), at, Mods::default()), Some(mesh));
+        assert_eq!(t.hover_object(&cx(&d, &s, &p), at, Mods::default()).map(|t| t.id), Some(mesh));
         t.set_option("imageTraceIgnoreColor", &json!({"binding": 1}));
         assert_eq!(t.hover_object(&cx(&d, &s, &p), at, Mods::default()), None);
     }

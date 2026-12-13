@@ -126,6 +126,11 @@ pub fn status_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
                 message = message.tooltip(listed_notes(notes, MAX_LISTED_NOTES));
             }
             message.show(ui);
+            // The desktop app marks the crash log entries reported once this notice was drawn.
+            if app.ui.status == crate::troubleshooting::EARLIER_SESSION_ERROR {
+                let notice = crate::troubleshooting::earlier_session_error_drawn();
+                ui.ctx().data_mut(|data| data.insert_temp(notice, true));
+            }
         }
     });
 
@@ -410,6 +415,20 @@ mod tests {
             assert_eq!(app.session.active().unwrap().doc, document);
             assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
         }
+    }
+
+    #[test]
+    fn drawing_the_crash_log_notice_marks_it_drawn() {
+        let drawn = |panel: &Panel| panel.ctx().data_mut(|d| d.remove_temp::<bool>(crate::troubleshooting::earlier_session_error_drawn()));
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.status("Something else");
+        let mut panel = Panel::new(app, status_bar);
+        panel.room(egui::vec2(1200.0, 300.0));
+        panel.frame();
+        assert_eq!(drawn(&panel), None, "another message is not the notice");
+        crate::troubleshooting::earlier_session_error(&mut panel.app());
+        panel.frame();
+        assert_eq!(drawn(&panel), Some(true));
     }
 
     thread_local! {
@@ -912,7 +931,5 @@ pub(super) fn listed_notes(notes: &[String], most: usize) -> String {
     lines.join("\n")
 }
 
-/// Contextual hint for the active tool: segments of (text, bold). Keys in bold segments are
-/// written as shortcuts are ("Alt+Click"); [`hint_segments`] names them for the platform.
 /// The hint of the Zoom tool with Performance › Animated Zoom on.
 pub(super) const ANIMATED_ZOOM_HINT: &str = "zoom.animated";

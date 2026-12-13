@@ -265,13 +265,21 @@ impl Session {
 
     /// Deactivate the tool and apply the actions it returns. In a batch, a Cancel is left out: the
     /// batch settled the tool's drag when it began, and the open interaction holds the batch's
-    /// steps, which the batch keeps or rolls back as a whole.
+    /// steps, which the batch keeps or rolls back as a whole. A drag with the button still held that
+    /// the tool neither kept nor canceled is dropped ([`Self::drop_tool_press`]): left open, the
+    /// next tool's drag would take it over and undo what it drew.
     pub(crate) fn deactivate_tool(&mut self, view: ViewInfo) -> Result<()> {
         let mut acts = self.with_tool_cx(view, |t, cx| t.deactivate(cx));
         if self.batch_stash.is_some() {
             acts.retain(|a| !matches!(a, Action::Cancel));
         }
         self.apply_actions(acts)?;
+        if self.pointer_held && self.batch_stash.is_none() {
+            self.put_back_interaction();
+            if self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool) {
+                self.drop_tool_press(view)?;
+            }
+        }
         Ok(())
     }
 
@@ -294,8 +302,8 @@ impl Session {
     /// selection tool from other tools (Alt on the lent Direct Selection gesture stays copy/subtract).
     /// Cmd alone lends Direct Selection the Selection tool, whose bounding box transforms the
     /// object (#3901; <https://community.adobe.com/t5/illustrator-discussions/handles-disappar-on-shape-with-direct-selection-tool/m-p/14848662>).
-    /// Group Selection lends the Selection tool, and the Selection tool lends Direct Selection or
-    /// Group Selection, whichever was chosen last (Direct Selection until one is).
+    /// Group Selection lends the Selection tool. The Selection tool lends Group Selection with
+    /// Cmd+Alt, or the last-used Direct or Group Selection with Cmd alone.
     /// Perspective Selection keeps Cmd+Alt drags to copy objects on their perspective plane.
     /// None for the view tools.
     fn lent_tool(&self, id: &str, mods: &Mods) -> Option<&'static str> {
@@ -310,7 +318,7 @@ impl Session {
             return Some("selection");
         }
         if id == "selection" && mods.cmd {
-            return Some(self.last_part_selection_tool.unwrap_or("directSelection"));
+            return Some(if mods.alt { "groupSelection" } else { self.last_part_selection_tool.unwrap_or("directSelection") });
         }
         if id == "perspectiveSelection" && mods.cmd && mods.alt {
             return None;
@@ -427,7 +435,8 @@ impl Session {
     /// direction handle to mirror the opposite handle.
     fn lent_tool_at(&mut self, p: Point, mods: &Mods, view: ViewInfo) -> Option<&'static str> {
         let id = self.lent_tool(self.tool.id(), mods)?;
-        let behind = self.tool.id() == "selection" && self.with_tool_cx(view, |_, cx| vectorcraft_tools::select::selects_behind_at(cx, p));
+        let behind =
+            self.tool.id() == "selection" && !mods.alt && self.with_tool_cx(view, |_, cx| vectorcraft_tools::select::selects_behind_at(cx, p));
         let kept = !behind && self.with_tool_cx(view, |t, cx| t.keeps_cmd_press(cx, p, *mods));
         (!behind && !kept).then_some(id)
     }
@@ -693,6 +702,7 @@ impl Session {
             spacing_guides: self.prefs.spacing_guides,
             distance_guides: self.prefs.distance_guides,
             snap_to_last_location: self.prefs.snap_to_last_location,
+            force_snap_to_grid: self.prefs.force_snap_to_grid,
             snapping_tolerance: self.prefs.snapping_tolerance,
             construction_angles: if self.prefs.construction_guides {
                 vectorcraft_tools::guides::construction_angles(&self.prefs.construction_angles)
@@ -960,7 +970,8 @@ impl Session {
     /// tool lent a selection tool for the press (a Cmd-drag). Setting an option stores all of the
     /// tool's options, the press's changes included, so the dropped press then stores the options
     /// it puts back. A dropped Type press restores the prior selection. The freeform gradient
-    /// point selected once the tool took the press is selected again. A press held while the tool
+    /// point selected once the tool took the press is selected again, keeping any selection or
+    /// deselection an outside command made during the press. A press held while the tool
     /// computes an edit on another thread has not reached the tool: it is removed from the held
     /// input with the pointer events and tool keys held after it, and the tool is left as it is.
     /// A perspective plane key held after it stays held, since the plane it picks outlasts a
@@ -1084,8 +1095,8 @@ impl Session {
         self.leave_draw_inside(ev, view)?;
         self.tell_tool_history_moved();
         self.note_cmd_held(&ev.mods);
-        // A Cmd press with the Selection tool, lent or not, arms Select Behind for the next one.
-        let arms = ev.kind == PointerKind::Down && ev.mods.cmd && self.lender.is_none() && self.tool.id() == "selection";
+        // A Cmd press with the Selection tool arms Select Behind. Cmd+Alt is for Group Selection.
+        let arms = ev.kind == PointerKind::Down && ev.mods.cmd && !ev.mods.alt && self.lender.is_none() && self.tool.id() == "selection";
         let (ev, settled) = self.lend_selection_tool(ev, view)?;
         if arms {
             self.behind_armed = Some(self.active().map(|d| d.uid));
@@ -1664,9 +1675,9 @@ impl Session {
     }
 
     /// The object a click of the active tool at `p` with `mods` would act on
-    /// ([`vectorcraft_tools::Tool::hover_object`]), for Smart Guides › Object Highlighting. None
-    /// while Cmd lends a selection tool to the press ([`Self::lent_tool_at`]).
-    pub fn hover_object(&mut self, p: Point, mods: Mods, view: ViewInfo) -> Option<NodeId> {
+    /// ([`vectorcraft_tools::Tool::hover_object`]), which the canvas outlines. None while Cmd lends
+    /// a selection tool to the press ([`Self::lent_tool_at`]).
+    pub fn hover_object(&mut self, p: Point, mods: Mods, view: ViewInfo) -> Option<vectorcraft_tools::HoverTarget> {
         if mods.cmd && self.lender.is_none() && !self.tool_editing() && self.lent_tool_at(p, &mods, view).is_some() {
             return None;
         }

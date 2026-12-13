@@ -221,6 +221,8 @@ pub struct ToolContext<'a> {
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
     pub snap_to_grid: bool,
+    /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
+    pub force_snap_to_grid: bool,
     /// Bounding box shown (View → Show/Hide Bounding Box).
     pub show_bbox: bool,
     /// View → Snap to Pixel. Which edits it snaps is [`Self::pixel_snap`]'s choice
@@ -482,6 +484,30 @@ impl ToolContext<'_> {
     /// What Snap to Grid snaps to: the grid's subdivisions (or its lines without any).
     pub fn grid_step(&self) -> f64 {
         self.doc.grid.spacing / self.doc.grid.subdivisions.max(1) as f64
+    }
+    /// The distance a gridline pulls in document units. The forced mode reaches every point in a grid cell.
+    pub(crate) fn grid_tolerance(&self) -> f64 {
+        if self.force_snap_to_grid { self.grid_step() } else { self.tol(2.0) }
+    }
+    /// A grid adjustment along one axis.
+    pub(crate) fn grid_adjustment(&self, delta: f64) -> f64 {
+        if self.force_snap_to_grid || delta.abs() <= self.grid_tolerance() { delta } else { 0.0 }
+    }
+    /// Choose a reachable gridline by its axis distance, then travel along unit direction `u`.
+    pub(crate) fn grid_adjustment_along(&self, pull: Vec2, u: Vec2) -> f64 {
+        [(pull.x, u.x), (pull.y, u.y)]
+            .into_iter()
+            .filter(|(p, c)| c.abs() > 1e-9 && (self.force_snap_to_grid || p.abs() <= self.grid_tolerance()))
+            .map(|(p, c)| p / c)
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .unwrap_or(0.0)
+    }
+    pub(crate) fn snap_grid_axis(&self, value: f64) -> f64 {
+        let snapped = craft_geom::snap::snap_to_grid(value, self.grid_step(), 0.0);
+        if self.force_snap_to_grid || (snapped - value).abs() <= self.grid_tolerance() { snapped } else { value }
+    }
+    pub(crate) fn snap_grid_point(&self, point: Point) -> Point {
+        Point::new(self.snap_grid_axis(point.x), self.snap_grid_axis(point.y))
     }
     /// The selection tolerance in document units ([`Self::selection_tolerance`]).
     pub fn pick_tol(&self) -> f64 {
