@@ -1345,7 +1345,7 @@ pub(crate) fn controls(app: &mut VectorcraftApp, ui: &mut Ui, rows: CharacterRow
     }
 }
 
-/// Whether the panel can show the options that apply to selected type.
+/// Whether the panel has a text context, including a text-editing caret or text in selected groups.
 pub(crate) fn has_text(app: &VectorcraftApp) -> bool {
     text_style(app).is_some()
 }

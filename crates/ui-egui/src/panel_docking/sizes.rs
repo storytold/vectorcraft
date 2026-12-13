@@ -15,6 +15,16 @@ use crate::panels::{part_hidden, set_part_hidden};
 enum Part {
     /// A Hide flag of the panels' hidden parts ([`part_hidden`]), true while hidden.
     Hide(&'static str),
+    /// The Character panel's rendered Hide Options state.
+    CharacterOptions,
+    /// The Paragraph panel's rendered Hide Options state.
+    ParagraphOptions,
+    /// The Stroke panel's rendered Hide Options state.
+    StrokeOptions,
+    /// The Transparency panel's rendered Hide Options state.
+    TransparencyOptions,
+    /// The Transparency panel's rendered Hide Thumbnails state.
+    TransparencyThumbnails,
     /// The Color panel's Hide Options, kept with its panel state.
     ColorOptions,
     /// The Info panel's Hide Options, which its panel menu flips too.
@@ -37,18 +47,18 @@ const OPTIONS: &[&[bool]] = &[&[false], &[true]];
 const PANELS: &[Sizes] = &[
     Sizes { panel: "align", parts: &[Part::Hide("align-hide-options")], sizes: OPTIONS },
     Sizes { panel: "attributes", parts: &[Part::Hide("attr-hide-options")], sizes: OPTIONS },
-    Sizes { panel: "character", parts: &[Part::Hide("ch-hide-options")], sizes: OPTIONS },
+    Sizes { panel: "character", parts: &[Part::CharacterOptions], sizes: OPTIONS },
     Sizes { panel: "color", parts: &[Part::ColorOptions], sizes: OPTIONS },
     Sizes { panel: crate::panels::flattener_preview::ID, parts: &[Part::FlattenerOptions], sizes: OPTIONS },
     Sizes { panel: "gradient", parts: &[Part::Hide("gradient-hide-options")], sizes: OPTIONS },
     Sizes { panel: "info", parts: &[Part::InfoOptions], sizes: OPTIONS },
-    Sizes { panel: "paragraph", parts: &[Part::Hide("pa-hide-options")], sizes: OPTIONS },
-    Sizes { panel: "stroke", parts: &[Part::Hide("stroke-hide-options")], sizes: OPTIONS },
+    Sizes { panel: "paragraph", parts: &[Part::ParagraphOptions], sizes: OPTIONS },
+    Sizes { panel: "stroke", parts: &[Part::StrokeOptions], sizes: OPTIONS },
     Sizes { panel: "transform", parts: &[Part::Hide("xf-hide-options")], sizes: OPTIONS },
     // Thumbnails and options, then thumbnails alone, then neither.
     Sizes {
         panel: "transparency",
-        parts: &[Part::Hide("tr-hide-thumbs"), Part::Hide("tr-hide-options")],
+        parts: &[Part::TransparencyThumbnails, Part::TransparencyOptions],
         sizes: &[&[false, false], &[false, true], &[true, true]],
     },
 ];
@@ -57,7 +67,7 @@ fn sizes_of(panel: &str) -> Option<&'static Sizes> {
     PANELS.iter().find(|s| s.panel == panel)
 }
 
-/// Whether the panel is currently showing any of the parts the button can change.
+/// Why the panel cannot change display size in the current context.
 fn unavailable(app: &VectorcraftApp, panel: &str) -> Option<&'static str> {
     use crate::panels::{character, flattener_preview, paragraph, transform};
 
@@ -73,6 +83,11 @@ fn unavailable(app: &VectorcraftApp, panel: &str) -> Option<&'static str> {
 fn hidden(app: &VectorcraftApp, part: Part) -> bool {
     match part {
         Part::Hide(key) => part_hidden(app, key),
+        Part::CharacterOptions => app.ui.character_hide_options,
+        Part::ParagraphOptions => app.ui.paragraph_hide_options,
+        Part::StrokeOptions => app.ui.stroke_panel.hide_options,
+        Part::TransparencyOptions => app.ui.transparency_panel.hide_options,
+        Part::TransparencyThumbnails => app.ui.transparency_panel.hide_thumbs,
         Part::ColorOptions => app.ui.color_panel.hide_options,
         Part::InfoOptions => app.ui.info_hide_options,
         Part::FlattenerOptions => !app.ui.flattener_preview.show_options,
@@ -82,6 +97,11 @@ fn hidden(app: &VectorcraftApp, part: Part) -> bool {
 fn set_hidden(app: &mut VectorcraftApp, part: Part, hide: bool) {
     match part {
         Part::Hide(key) => set_part_hidden(app, key, hide),
+        Part::CharacterOptions => app.ui.character_hide_options = hide,
+        Part::ParagraphOptions => app.ui.paragraph_hide_options = hide,
+        Part::StrokeOptions => app.ui.stroke_panel.hide_options = hide,
+        Part::TransparencyOptions => app.ui.transparency_panel.hide_options = hide,
+        Part::TransparencyThumbnails => app.ui.transparency_panel.hide_thumbs = hide,
         Part::ColorOptions => app.ui.color_panel.hide_options = hide,
         Part::InfoOptions => app.ui.info_hide_options = hide,
         Part::FlattenerOptions => app.ui.flattener_preview.show_options = !hide,
