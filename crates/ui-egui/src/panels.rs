@@ -1222,6 +1222,7 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
 /// shows its options and presets ([`popup_view`]).
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
+    let mixer = view == ChipView::Mixer;
     let mut picked = None;
     Row::new().show(ui, |ui, _| {
         let views = [
