@@ -515,6 +515,9 @@ impl<'a> Reader<'a> {
             self.image_link = Self::image_link(&vals);
             return Ok(());
         }
+        if let Some(raster) = &mut self.raster {
+            raster.header_read = true;
+        }
         self.linked_image(vals, hidden)
     }
 
@@ -543,6 +546,9 @@ impl<'a> Reader<'a> {
     /// An image of operands `vals` and samples `data` (`decoded`: bytes already, whatever the
     /// operands say).
     pub(super) fn image_from(&mut self, vals: Vec<V>, data: &[u8], decoded: bool) -> Result<(), String> {
+        if let Some(raster) = &mut self.raster {
+            raster.header_read = true;
+        }
         // A file `XG` named before this image isn't the file of a later `XF`.
         self.image_link = None;
         let space = self.raster.as_ref().and_then(|r| r.space.clone()).unwrap_or_default();

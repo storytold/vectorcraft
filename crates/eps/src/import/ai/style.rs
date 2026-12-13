@@ -217,6 +217,8 @@ pub(super) struct ArtStyle {
     /// paint is a pattern: its [`StyleItem::Pattern`]. A text document's characters name such
     /// styles for their fills and strokes (`ate`). `None` for any other paint or style.
     pub simple_pattern: Option<StyleItem>,
+    /// Its simple fill is a pattern and is not explicitly disabled, even when conversion fails.
+    pub simple_pattern_fill: bool,
     /// A style that is one paint, when that paint is a colour with a swatch (a spot ink or a
     /// global process colour, `x`, `Xx`, `Xk`; Registration): the paint at its tint, linked to the
     /// swatch, with the named colour that makes the swatch (none for Registration). Only when the
@@ -227,7 +229,7 @@ pub(super) struct ArtStyle {
     /// A style that is one paint: its fill and stroke, bottom first, each there when its
     /// `stroke fill Xd` turns it on (none when neither is on). `Err` when it turns on a fill or
     /// stroke whose paint isn't read here (a gradient that names no swatch or isn't in a gradient
-    /// instance, a pattern, a color that isn't read) or has
+    /// instance, a pattern stroke, a color that isn't read) or has
     /// no `Xd`. `None` for a style with filters, whose paint is [`Self::items`].
     pub one_paint: Option<Result<Vec<StyleItem>, ()>>,
 }
@@ -508,6 +510,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
                     st.transparency = Some((opacity, super::read::blend_mode(mode), isolate, knockout));
                 }
                 st.named.extend(one.paint.named.iter().cloned());
+                st.simple_pattern_fill = one.fill_pattern.is_some() && (!one.xd || one.paint.paints.1);
                 st.one_paint = Some(one.items());
             }
             styles.insert(name, st);

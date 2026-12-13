@@ -188,7 +188,9 @@ impl<'a> Reader<'a> {
         } else if line.starts_with("AI5_EndRaster") {
             // A file `XG` named in this raster object is no later one's.
             self.image_link = None;
-            if let Some(Raster { operands: Some(vals), mut samples, half, max, ink, .. }) = self.raster.take() {
+            let raster = self.raster.take();
+            self.images_incomplete |= raster.as_ref().is_some_and(|r| r.operands.is_none() && !r.header_read);
+            if let Some(Raster { operands: Some(vals), mut samples, half, max, ink, .. }) = raster {
                 end_hex(&mut samples, half, max);
                 // The image's ink (`XC`) stays for `image_from` to read.
                 self.raster = Some(Raster { ink, ..Raster::default() });
@@ -524,8 +526,15 @@ impl<'a> Reader<'a> {
     fn keep_pattern(&mut self, mut sub: Reader<'_>, whole: bool, v7: bool) {
         // Both open rasters and images dropped earlier leave the tile incomplete.
         let whole = whole && sub.raster.is_none() && !sub.images_incomplete;
-        let (Some(head), Some(frame)) = (sub.pattern.take(), sub.frames.pop()) else { return };
-        let Some(tile) = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0 && !frame.children.is_empty()) else {
+        let Some(head) = sub.pattern.take() else { return };
+        let tile = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0);
+        let Some((tile, frame)) = tile.zip(sub.frames.pop()).filter(|(_, frame)| !frame.children.is_empty()) else {
+            // A later definition owns the name even when its artwork cannot be kept.
+            self.pattern_tiles.remove(&head.name);
+            self.v7_patterns.remove(&head.name);
+            let shown = self.global_names.get(Global::Pattern, &head.name);
+            self.doc.patterns.retain(|p| p.name != shown);
+            self.pattern_looks.remove(shown);
             return;
         };
         let art: Vec<Arc<Node>> = frame

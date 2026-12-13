@@ -1322,6 +1322,112 @@ fn a_recovered_style_requires_its_pattern_raster_to_finish() {
 }
 
 #[test]
+fn rejected_pattern_replacements_do_not_reuse_earlier_artwork() {
+    let raster = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    let complete = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{raster}E\n%AI3_EndPattern"));
+    let unfinished = complete.replace("%AI5_EndRaster\n", "");
+    let truncated = complete.replace("%FF0000", "%FF");
+    let styles = styles_and_list(&[tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]")], &["Tiled"]);
+    for earlier in [DOTS.to_string(), pattern7("Dots", "(0 g) @ _ &\n")] {
+        for name in ["Dots", "Dots\\n1"] {
+            for (replacement, accepted) in [(&complete, true), (&unfinished, false), (&truncated, false)] {
+                let setup = format!("{earlier}{replacement}{styles}").replace("(Dots)", &format!("({name})"));
+                let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
+                assert_eq!(!result.styles.is_empty(), accepted, "{name}: {:?}", result.warning);
+                if accepted {
+                    assert!(result.warning.is_none());
+                    assert_eq!(result.patterns[0].art.len(), 2, "the later complete tile replaces the earlier one");
+                } else {
+                    assert!(result.patterns.is_empty());
+                    let warning = result.warning.unwrap();
+                    assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Tiled") && warning.contains("Dots"), "{warning}");
+                    assert!(read_ok(&format!("{setup}{}", layer(""))).doc.patterns.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_pattern_style_conversions_are_reported_alongside_valid_styles() {
+    let pattern = fill_filter("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p");
+    let missing = fill_filter("1 (Missing) 0 0 0 1 1 0 0 1 0 0 Bg");
+    for filters in [vec![pattern.clone()], vec![pattern.clone(), missing.clone()], vec![missing.clone(), pattern.clone()]] {
+        let accepted = filters.len() == 1;
+        let defs = [stacked_style(&filters), fill_style("Solid", "0 g\n")];
+        let setup = format!("{DOTS}{}", styles_and_list(&defs, &["Stacked", "Solid"]));
+        let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(result.styles.iter().any(|s| s.name == "Stacked"), accepted);
+        assert!(result.styles.iter().any(|s| s.name == "Solid"));
+        if accepted {
+            assert!(result.warning.is_none());
+        } else {
+            let warning = result.warning.expect("the rejected patterned style must be reported");
+            assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Stacked"), "{warning}");
+            assert!(!warning.contains("Tile `Dots`"), "the tile itself was complete: {warning}");
+        }
+    }
+    // A failed ordinary style keeps the existing behavior when another listed style survives.
+    let setup = styles_and_list(&[stacked_style(&[missing]), fill_style("Solid", "0 g\n")], &["Stacked", "Solid"]);
+    let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
+    assert_eq!(result.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Solid"]);
+    assert!(result.warning.is_none());
+    // A simple pattern fill can fail before its resolver runs, in either paint order.
+    let pattern = "(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n";
+    let unread = "(Missing) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] P\n";
+    for (paints, xd, accepted, warned) in [
+        (pattern.to_string(), "0 1 Xd", true, false),
+        (format!("{pattern}{unread}"), "1 1 Xd", false, true),
+        (format!("{unread}{pattern}"), "1 1 Xd", false, true),
+        (format!("{pattern}{unread}0 g\n"), "1 1 Xd", false, false),
+        (pattern.to_string(), "", false, true),
+        (format!("{pattern}{unread}"), "1 0 Xd", false, false),
+    ] {
+        let simple = format!("/KnownStyle :\n(Simple) /Name ,\n/SimpleStyle :\n0 O\n{paints}{xd}\n/Paint ;\n/Def ;\n");
+        let setup = format!("{DOTS}{}", styles_and_list(&[simple, fill_style("Solid", "0 g\n")], &["Simple", "Solid"]));
+        let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(result.styles.iter().any(|s| s.name == "Simple"), accepted);
+        if !warned {
+            assert!(result.warning.is_none());
+        } else {
+            let warning = result.warning.expect("a simple patterned style failure must also be reported");
+            assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Simple"), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn a_pattern_raster_without_an_image_header_is_rejected() {
+    let complete = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    let no_header = complete.lines().filter(|line| !line.ends_with(" XI")).map(|line| format!("{line}\n")).collect::<String>();
+    let binary = "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n[ 1 0 0 1 2 2 ] 2 1 0 Xh\n[ 1 0 0 1 2 2 ] 0 0 2 1 2 1 8 3 0 0 1 0 4 4 0 0\n%%BeginData: 6\rXI\nABCDEF%%EndData\r\nXH\r\n%AI5_EndRaster\r\nN\n";
+    let linked = raster7("(tile.png) 0 XG\n", "[ 1 0 0 1 2 2 ]", (1, 1), "XF", "");
+    let direct_link = linked.replace("%AI5_BeginRaster\n", "").replace("%AI5_EndRaster\n", "");
+    let unnamed_link = linked.replace("(tile.png) 0 XG\n", "");
+    for (raster, accepted) in [
+        ("", true),
+        ("%AI5_EndRaster\n", true),
+        (complete.as_str(), true),
+        (binary, true),
+        (linked.as_str(), true),
+        (direct_link.as_str(), true),
+        (unnamed_link.as_str(), false),
+        (no_header.as_str(), false),
+    ] {
+        let tile = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{raster}E\n%AI3_EndPattern"));
+        let styles = format!("{}%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n", tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]"));
+        let result = graphic_styles(stream(&format!("{tile}{styles}")).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(!result.styles.is_empty(), accepted);
+        if accepted {
+            assert!(result.warning.is_none());
+        } else {
+            let warning = result.warning.unwrap();
+            assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Tiled") && warning.contains("Dots"), "{warning}");
+        }
+    }
+}
+
+#[test]
 fn recovered_pattern_review_rejects_dropped_rasters() {
     let complete = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
     for (samples, alpha, accepted) in [("%FF0000", false, true), ("%FF", false, false), ("%FF0000FF", true, true), ("%FF0000", true, false)] {
