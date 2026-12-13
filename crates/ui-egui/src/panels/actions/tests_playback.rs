@@ -882,7 +882,9 @@ fn review_successful_restricted_dataset_playback() {
     image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255])).save(&red).unwrap();
     image::RgbaImage::from_pixel(2, 2, image::Rgba([0, 0, 255, 255])).save(&blue).unwrap();
     for (restricted, outer) in [(false, false), (true, false), (true, true)] {
-        for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
+        for (speed, standalone) in
+            [(PlaybackSpeed::Accelerated, false), (PlaybackSpeed::Accelerated, true), (PlaybackSpeed::Step, false), (PlaybackSpeed::Step, true)]
+        {
             let mut app = VectorcraftApp::new(Session::new(), Default::default());
             app.run("file.new", json!({})).unwrap();
             let id = app.run("file.place", json!({"path": red})).unwrap()["ids"][0].as_u64().unwrap();
@@ -899,7 +901,7 @@ fn review_successful_restricted_dataset_playback() {
                         "command.batch",
                         json!({"commands": [
             {"command": "dataset.select", "params": {"name": "Blue"}, "fileAccess": !restricted || outer}
-        ], "fileAccess": !outer}),
+        ], "fileAccess": !outer, "standalonePaints": standalone}),
                     )],
                 )],
             );
@@ -918,7 +920,7 @@ fn review_successful_restricted_dataset_playback() {
 
 #[test]
 fn review_playback_rejects_malformed_outer_options_before_saving() {
-    for key in ["fileAccess", "requireSavePath"] {
+    for key in ["fileAccess", "requireSavePath", "standalonePaints"] {
         for speed in [PlaybackSpeed::Accelerated, PlaybackSpeed::Step] {
             let mut app = VectorcraftApp::new(Session::new(), Default::default());
             app.run("file.new", json!({})).unwrap();

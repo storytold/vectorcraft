@@ -26,12 +26,13 @@ fn playback_steps(action: &Action) -> Vec<PlayStep> {
                 .iter()
                 .map(|c| {
                     let mut command = c.clone();
-                    for (key, restrictive) in [("fileAccess", false), ("requireSavePath", true)] {
+                    for (key, restrictive) in [("fileAccess", Some(false)), ("requireSavePath", Some(true)), ("standalonePaints", None)] {
                         if let Some(value) = step.params.get(key)
-                            && (value.as_bool() == Some(restrictive) || !(value.is_boolean() || (key == "fileAccess" && value.is_null())))
+                            && (restrictive.is_some_and(|restricted| value.as_bool() == Some(restricted))
+                                || !(value.is_boolean() || (key == "fileAccess" && value.is_null())))
                             && let Some(options) = command.as_object_mut()
                         {
-                            // Keep malformed options too, so preflight rejects them before any step runs.
+                            // Keep malformed batch options for preflight. Valid standalone paints remain a step option.
                             options.insert(key.into(), value.clone());
                         }
                     }

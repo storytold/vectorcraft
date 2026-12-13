@@ -4324,6 +4324,11 @@ fn review_view_sync_keeps_location_restoration_notification() {
     assert!(app.ui.gradient_panel.location_restored, "view sync queues the restored selection announcement");
     app.sync_views();
     assert!(app.ui.gradient_panel.location_restored, "another sync does not consume the notification");
+    let ctx = egui::Context::default();
+    ctx.run_ui(Default::default(), |ui| announce_location_changes(&mut app, ui)).drop_without_applying_deltas();
+    assert!(!app.ui.gradient_panel.location_restored, "drawing the panel consumes the notification once");
+    app.sync_views();
+    assert!(!app.ui.gradient_panel.location_restored, "later synchronization does not repeat the announcement");
 }
 
 /// A Color Wheel opacity drag on the stop a Location gesture moved past its neighbor inside another edit's preview

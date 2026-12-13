@@ -3970,18 +3970,29 @@ fn review_restricted_dataset_replay_keeps_the_original_image() {
     let blue = dir.file("blue.png");
     write(&red, &png(40, 30, RED));
     write(&blue, &png(80, 60, BLUE));
-    let mut s = session();
-    let id = place(&mut s, &red);
-    s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
-    s.execute("variable.bind", &json!({"variable": "Photo", "ids": [id.0]})).unwrap();
-    s.execute("dataset.new", &json!({"name": "Blue", "values": {"Photo": blue}})).unwrap();
-    s.execute("command.batch", &json!({"commands": [{"command": "dataset.select", "params": {"name": "Blue"}, "fileAccess": false}]})).unwrap();
-    assert_eq!(image(&s, id).link.as_ref().unwrap().path, red);
-    let mut replay = Session::new();
-    for (command, params) in s.journal.since(0) {
-        replay.replay(command, params).unwrap();
+    for combined in [false, true] {
+        let mut s = session();
+        let id = place(&mut s, &red);
+        s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
+        s.execute("variable.bind", &json!({"variable": "Photo", "ids": [id.0]})).unwrap();
+        s.execute("dataset.new", &json!({"name": "Blue", "values": {"Photo": blue}})).unwrap();
+        let params = json!({"commands": [{"command": "dataset.select", "params": {"name": "Blue"}}], "fileAccess": false});
+        if combined {
+            s.begin_interaction("Data set").unwrap();
+            s.preview("command.batch", &params).unwrap();
+            s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            s.commit_interaction().unwrap();
+        } else {
+            let step = json!({"command": "dataset.select", "params": {"name": "Blue"}, "fileAccess": false});
+            s.execute("command.batch", &json!({"commands": [step]})).unwrap();
+        }
+        assert_eq!(image(&s, id).link.as_ref().unwrap().path, red);
+        let mut replay = Session::new();
+        for (command, params) in s.journal.since(0) {
+            replay.replay(command, params).unwrap();
+        }
+        assert_eq!(image(&replay, id).link.as_ref().unwrap().path, red);
+        replay.execute("dataset.select", &json!({"name": "Blue"})).unwrap();
+        assert_eq!(image(&replay, id).link.as_ref().unwrap().path, blue, "the available image changes without the restriction");
     }
-    assert_eq!(image(&replay, id).link.as_ref().unwrap().path, red);
-    replay.execute("dataset.select", &json!({"name": "Blue"})).unwrap();
-    assert_eq!(image(&replay, id).link.as_ref().unwrap().path, blue, "the available image changes without the restriction");
 }
