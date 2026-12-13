@@ -1017,7 +1017,7 @@ impl Writer<'_> {
                     props.push(("image-rendering", "pixelated".into()));
                 }
                 let a = self.attrs(&props);
-                if let Some(shared) = self.shared_images.get(&(im.key.clone(), im.width, im.height)) {
+                if let Some(shared) = self.shared_images.get(&self.shared_image_key(im)) {
                     let shared = shared.clone();
                     self.line(&format!("<use{id} transform=\"{m}\"{a} xlink:href=\"#{shared}\"/>"));
                     return;
