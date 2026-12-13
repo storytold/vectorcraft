@@ -463,6 +463,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.livePaintGaps" => flag(&mut app.ui.view.live_paint_gaps),
         "view.curvatureComb" if !(p.is_null() || p.as_object().is_some_and(|m| m.is_empty())) => Err("view.curvatureComb takes no parameters".into()),
         "view.curvatureComb" => flag(&mut app.ui.view.curvature_comb),
+        "view.objectCenters" => flag(&mut app.ui.view.object_centers),
         "effect.last" => match app.last_effect.clone() {
             Some((e, params)) => crate::dialogs::effect::open_last(app, &e, params),
             None => Err("no effect applied yet".into()),

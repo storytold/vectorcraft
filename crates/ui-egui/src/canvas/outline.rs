@@ -222,6 +222,19 @@ pub(super) fn walk_drawn<'a>(n: &'a Node, hides: ViewHides, f: &mut impl FnMut(&
     }
 }
 
+/// Nodes whose centers can be marked while the view keeps object centers visible: drawn members, including
+/// the contents of clipping groups (their centers remain useful outside the clip), but not an envelope's
+/// content, whose displayed geometry is warped as a surface.
+pub(super) fn walk_visible_centers<'a>(n: &'a Node, hides: ViewHides, f: &mut impl FnMut(&'a Node)) {
+    f(n);
+    if matches!(n.kind, NodeKind::Envelope { .. }) {
+        return;
+    }
+    for c in hides.children(n) {
+        walk_visible_centers(c, hides, f);
+    }
+}
+
 /// The topmost editable object under document point `p` at `zoom`, as what is drawn there
 /// ([`hit_with`]): a swatch or a symbol dropped on art.
 pub(super) fn hit_at(app: &VectorcraftApp, p: Point, zoom: f64) -> Option<vectorcraft_doc::hit::Hit> {

@@ -420,6 +420,9 @@ pub struct ViewFlags {
     /// View → Show/Hide Curvature Comb: draw the curvature comb of the selected paths.
     #[serde(default)]
     pub curvature_comb: bool,
+    /// View → Show/Hide Object Centers: keep the centers of objects that show one visible when deselected.
+    #[serde(default)]
+    pub object_centers: bool,
     /// Type → Show Hidden Characters.
     pub hidden_chars: bool,
     /// Edit › Spelling › Auto Spell Check: a red underline under the words of the type its
@@ -454,6 +457,7 @@ impl Default for ViewFlags {
             gradient_annotator: true,
             live_paint_gaps: false,
             curvature_comb: false,
+            object_centers: false,
             hidden_chars: false,
             auto_spell_check: false,
             templates: true,

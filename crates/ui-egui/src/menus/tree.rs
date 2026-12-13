@@ -704,6 +704,7 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 c("Hide Corner Widget", "view.cornerWidget"),
                 c("Show Live Paint Gaps", "view.livePaintGaps"),
                 c("Show Curvature Comb", "view.curvatureComb"),
+                c("Show Object Centers", "view.objectCenters"),
                 Sep,
                 sub(
                     "Guides",

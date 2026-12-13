@@ -1358,6 +1358,48 @@ fn an_empty_selection_has_no_marks() {
     assert_eq!(dots(&app, st).centers.len() + dots(&app, st).origins.len(), 0);
 }
 
+#[test]
+fn the_view_toggle_keeps_deselected_shape_centers_at_anchor_size() {
+    let mut app = blank();
+    let first = id_of(&app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 40, "height": 20})).unwrap());
+    let opted_out = id_of(&app.run("shape.ellipse", json!({"x": 100, "y": 80, "width": 30, "height": 50})).unwrap());
+    let opted_in = id_of(&app.run("path.create", json!({"d": "M200 10 L240 10 L240 50 L200 50 Z"})).unwrap());
+    app.run("attributes.set", json!({"ids": [opted_out.0], "showCenter": false})).unwrap();
+    app.run("attributes.set", json!({"ids": [opted_in.0], "showCenter": true})).unwrap();
+    let clip = id_of(&app.run("shape.rectangle", json!({"x": 300, "y": 10, "width": 40, "height": 40})).unwrap());
+    let clipped = id_of(&app.run("shape.rectangle", json!({"x": 310, "y": 20, "width": 80, "height": 70})).unwrap());
+    app.run("select.set", json!({"ids": [clip.0, clipped.0]})).unwrap();
+    app.run("object.clippingMask.make", json!({})).unwrap();
+    assert!(!app.ui.view.object_centers, "off by default");
+
+    app.run("select.none", json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    assert!(dots(&app, st).centers.is_empty(), "deselected centers stay hidden by default");
+
+    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(true));
+    let st = app.session.active().unwrap();
+    let shown = dots(&app, st);
+    assert_eq!(shown.centers.len(), 4, "live shapes and objects opted into Show Center are shown after deselection");
+    assert!(shown.centers.iter().any(|(p, _)| *p == craft_geom::Point::new(30.0, 30.0)));
+    assert!(shown.centers.iter().any(|(p, _)| *p == craft_geom::Point::new(220.0, 30.0)), "a path with Show Center enabled is included");
+    assert!(shown.centers.iter().any(|(p, _)| *p == craft_geom::Point::new(350.0, 55.0)), "a visible shape inside a clipping group is included");
+
+    app.session.prefs.anchor_size = 7;
+    assert_eq!(dots(&app, app.session.active().unwrap()).grow, 4.0, "center marks follow Selection & Anchor Display › Size");
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    let before = dots(&app, app.session.active().unwrap()).centers;
+    assert_eq!(before.len(), 4);
+    app.run("object.move", json!({"dx": 5, "dy": 0})).unwrap();
+    let after = dots(&app, app.session.active().unwrap()).centers;
+    assert!(after.iter().any(|(p, _)| *p == craft_geom::Point::new(35.0, 30.0)), "the selected center moves");
+    assert!(after.iter().any(|(p, _)| *p == craft_geom::Point::new(220.0, 30.0)), "a deselected opted-in center stays put");
+    assert!(after.iter().any(|(p, _)| *p == craft_geom::Point::new(350.0, 55.0)), "centers inside a clipping group stay with its art");
+
+    assert_eq!(app.run("view.objectCenters", json!({})).unwrap(), json!(false));
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    assert_eq!(dots(&app, app.session.active().unwrap()).centers.len(), 1, "the existing selected-object center remains");
+}
+
 /// A path key that counts the comparisons made with it.
 #[derive(Clone, Copy, Debug)]
 struct Counted<'a>(u64, &'a std::cell::Cell<usize>);

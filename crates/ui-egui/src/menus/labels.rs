@@ -31,6 +31,7 @@ const FLIPS: &[Flip] = &[
     ("view.gradientAnnotator", "Hide Gradient Annotator", "Show Gradient Annotator", |app| app.ui.view.gradient_annotator),
     ("view.livePaintGaps", "Hide Live Paint Gaps", "Show Live Paint Gaps", |app| app.ui.view.live_paint_gaps),
     ("view.curvatureComb", "Hide Curvature Comb", "Show Curvature Comb", |app| app.ui.view.curvature_comb),
+    ("view.objectCenters", "Hide Object Centers", "Show Object Centers", |app| app.ui.view.object_centers),
     ("view.artboards", "Hide Artboards", "Show Artboards", |app| app.ui.view.artboards),
     ("view.rulers", "Hide Rulers", "Show Rulers", |app| app.ui.view.rulers),
     ("view.videoRulers", "Hide Video Rulers", "Show Video Rulers", |app| app.ui.view.video_rulers && app.ui.view.rulers),
