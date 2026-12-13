@@ -19,6 +19,9 @@ mod path_layout;
 mod radial_layout;
 mod scatter_layout;
 
+use crate::repeater_recursion::{RepeaterRecursion, checked_recursion_tiles};
+use crate::repeater_shapes::RepeaterShapes;
+use crate::repeater_template::{NamedTile, RepeaterTemplate};
 pub use backdrop::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterBackdrop};
 pub use path_layout::{GuideShape, PathMode, RepeaterPath};
 pub use radial_layout::{RepeaterRadial, SpiralShape, SpiralSide};
@@ -63,6 +66,9 @@ pub enum RepeaterGeometry {
     Halton,
     Hammersley,
     Scattered,
+    Shapes,
+    Template,
+    Recursion,
 }
 
 impl RepeaterGeometry {
@@ -106,6 +112,12 @@ pub struct RepeaterGrid {
     pub radial_options: Box<RepeaterRadial>,
     #[serde(default, skip_serializing_if = "RepeaterScatter::is_default")]
     pub scatter_options: Box<RepeaterScatter>,
+    #[serde(default, skip_serializing_if = "RepeaterShapes::is_default")]
+    pub shape_options: Box<RepeaterShapes>,
+    #[serde(default, skip_serializing_if = "RepeaterRecursion::is_default")]
+    pub recursion_options: Box<RepeaterRecursion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<Box<RepeaterTemplate>>,
     /// The orientation already applied to the source by transforms of the whole Repeater.
     #[serde(default, skip_serializing_if = "crate::skip::is_default")]
     pub guide_art_angle: f64,
@@ -162,6 +174,9 @@ impl RepeaterGrid {
             path_options: Box::default(),
             radial_options: Box::default(),
             scatter_options: Box::default(),
+            shape_options: Box::default(),
+            recursion_options: Box::default(),
+            template: None,
             guide_art_angle: 0.0,
             extent_w: w,
             extent_h: h,
@@ -200,6 +215,20 @@ impl RepeaterGrid {
             && self.radial_options.valid()
             && self.scatter_options.valid()
             && self.guide_art_angle.is_finite()
+            && self.shape_options.valid()
+            && self.recursion_options.valid()
+            && self.template.as_deref().is_none_or(RepeaterTemplate::valid)
+            && (self.geometry != RepeaterGeometry::Template || self.template.is_some())
+    }
+
+    /// A Recursion layout needs the boundary sample even without a colorizer or size adjustment.
+    pub fn needs_backdrop(&self) -> bool {
+        self.geometry == RepeaterGeometry::Recursion || self.backdrop.reads_art()
+    }
+
+    /// The normalized luminance of a stored sample, when available.
+    pub fn backdrop_luminance_at(&self, center: Point) -> Option<f64> {
+        self.backdrop.sample.as_ref().map(|sample| f64::from(backdrop::rgb_lightness(sample.color(center))))
     }
 
     /// The steps from one cell to the next across (x) and down (y), before Fixed Tile Count.
@@ -252,6 +281,16 @@ impl RepeaterGrid {
         let reflected = a.determinant() < 0.0;
         let relative = self.guide_art_angle - self.angle;
         self.guide_art_angle = (angle + if reflected { -relative } else { relative }).rem_euclid(360.0);
+        let scale = sx.sqrt() * sy.sqrt();
+        if self.geometry == RepeaterGeometry::Shapes {
+            self.shape_options.scale(scale);
+        }
+        if self.geometry == RepeaterGeometry::Recursion {
+            self.recursion_options.scale(scale);
+        }
+        if let Some(template) = &mut self.template {
+            template.scale(sx, if reflected { -sy } else { sy });
+        }
         if self.geometry != RepeaterGeometry::Grid {
             let p = &mut self.path_options;
             p.spacing = (p.spacing * sx).clamp(0.001, 1e6);
@@ -414,6 +453,11 @@ impl BoundaryIndex {
     }
     fn overlaps(&self, cell: Rect) -> bool {
         self.visit(cell, &mut |_, _| true)
+    }
+    /// Keep a box inside the fill or one that a boundary segment may cross.
+    fn overlaps_fill(&self, bounds: Rect, work_left: &mut usize) -> Option<bool> {
+        let inside = self.inside_limited(self.rule, bounds.center(), work_left)?;
+        Some(inside || self.overlaps(bounds))
     }
     /// Conservative inner-coordinate spans for a row or column. Exact intersections fill
     /// interiors; edge boxes retain small components that none of the probes can see.
@@ -795,6 +839,8 @@ pub fn checked_repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: 
 pub(crate) struct RepeatInstance {
     pub transform: Affine,
     pub color: Option<[u8; 3]>,
+    /// A named Template area draws this source only; other layouts use the source policy.
+    pub source: Option<usize>,
 }
 
 fn backdrop_at(grid: &RepeaterGrid, center: Point) -> (f64, f64, Option<[u8; 3]>) {
@@ -805,6 +851,100 @@ fn backdrop_at(grid: &RepeaterGrid, center: Point) -> (f64, f64, Option<[u8; 3]>
     let rgb = backdrop.sample.as_ref().map_or([255; 3], |sample| sample.color(center));
     let (scale, turn) = backdrop.modifiers(rgb);
     (scale, turn, (backdrop.colorizer == BackdropMode::BackdropContent).then_some(rgb))
+}
+
+fn recursion_instances(grid: &RepeaterGrid, source: Rect, region: Rect, frame: Affine, index: &BoundaryIndex) -> Option<Vec<RepeatInstance>> {
+    let handedness = if grid.reverse_rows { -1.0 } else { 1.0 };
+    let from_layout = Affine::scale_non_uniform(1.0, handedness);
+    let tiles = checked_recursion_tiles(region, grid.recursion_options.spec(), |center| {
+        grid.backdrop_luminance_at(frame * (from_layout * center)).unwrap_or(1.0)
+    })?;
+    let mut remaining = MAX_REPEATER_WORK;
+    let mut result = Vec::new();
+    let source_to_doc = grid.source_frame().inverse();
+    let doc_to_boundary = frame.inverse();
+    let to_origin = Affine::translate(-(source_to_doc * source.center()).to_vec2());
+    for tile in tiles {
+        remaining = remaining.checked_sub(1)?;
+        let at = from_layout.transform_rect_bbox(tile.bounds).center();
+        if !grid.clipped && !index.inside_limited(index.rule, at, &mut remaining)? {
+            continue;
+        }
+        let center = frame * at;
+        let (scale, rotation, mut color) = backdrop_at(grid, center);
+        if grid.recursion_options.sample_colors {
+            color = Some(grid.backdrop.sample.as_ref().map_or([255; 3], |sample| sample.color(center)));
+        }
+        let fit = |extent: f64, size: f64| if size > 1e-9 { extent / size } else { f64::INFINITY };
+        let fit = fit(tile.bounds.width(), source.width()).min(fit(tile.bounds.height(), source.height()));
+        let transform = Affine::translate(center.to_vec2())
+            * Affine::rotate(rotation)
+            * Affine::scale(fit * grid.path_options.scaling / 100.0 * scale)
+            * to_origin;
+        if !transform.is_finite() {
+            return None;
+        }
+        if grid.clipped {
+            let bounds = (doc_to_boundary * transform * source_to_doc).transform_rect_bbox(source);
+            if !index.overlaps_fill(bounds, &mut remaining)? {
+                continue;
+            }
+        }
+        result.push(RepeatInstance { transform, color, source: None });
+    }
+    Some(result)
+}
+
+fn template_instances(
+    grid: &RepeaterGrid,
+    region: Rect,
+    frame: Affine,
+    index: &BoundaryIndex,
+    sources: &[NamedTile<'_>],
+) -> Option<Vec<RepeatInstance>> {
+    let template = grid.template.as_deref()?;
+    let darkest = if grid.backdrop.sample.is_some() { [0; 3] } else { [255; 3] };
+    let (max_scale, max_rotation) = grid.backdrop.modifiers(darkest);
+    let candidates = if grid.clipped && (max_scale > 1.0 || max_rotation != 0.0) {
+        // Fitted art is centered and contained in its authored area. Account for
+        // growth along each axis and for the other axis turning into it.
+        let growth = (max_scale - 1.0).max(0.0);
+        let turn = max_scale * max_rotation.abs().min(std::f64::consts::FRAC_PI_2).sin();
+        let reach = template.areas().iter().fold(Vec2::ZERO, |reach, area| {
+            let x = area.bounds.width() / 2.0;
+            let y = area.bounds.height() / 2.0;
+            Vec2::new(reach.x.max(growth * x + turn * y), reach.y.max(growth * y + turn * x))
+        });
+        region.inflate(reach.x, reach.y)
+    } else {
+        region
+    };
+    let mut remaining = MAX_REPEATER_WORK;
+    let mut result = Vec::new();
+    let source_frame = grid.source_frame();
+    for placement in template.placements(candidates, sources)? {
+        remaining = remaining.checked_sub(1)?;
+        let area = placement.area_transform.transform_rect_bbox(template.areas().get(placement.area)?.bounds);
+        if !grid.clipped && !index.inside_limited(index.rule, area.center(), &mut remaining)? {
+            continue;
+        }
+        let at = area.center().to_vec2();
+        let (scale, rotation, color) = backdrop_at(grid, frame * area.center());
+        let adjustment = Affine::translate(at) * Affine::rotate(rotation) * Affine::scale(scale) * Affine::translate(-at);
+        let transform = frame * adjustment * placement.art_transform * source_frame;
+        if !transform.is_finite() {
+            return None;
+        }
+        if grid.clipped {
+            let source = sources.get(placement.source)?.bounds;
+            let bounds = (adjustment * placement.art_transform).transform_rect_bbox(source);
+            if !index.overlaps_fill(bounds, &mut remaining)? {
+                continue;
+            }
+        }
+        result.push(RepeatInstance { transform, color, source: Some(placement.source) });
+    }
+    Some(result)
 }
 
 fn guide_instances(
@@ -853,7 +993,7 @@ fn guide_instances(
         if !around_boundary && !on_boundary(at, work)? && !overlaps() {
             return Some(None);
         }
-        Some(Some(RepeatInstance { transform, color }))
+        Some(Some(RepeatInstance { transform, color, source: None }))
     };
     let mut visit = |place, work: &mut usize| {
         result.extend(instance(place, work)?);
@@ -891,6 +1031,9 @@ fn guide_instances(
         }
     } else if grid.geometry.is_radial() {
         grid.radial_options.visit(grid.geometry, bounds, p, source.height(), &mut work_left, visit)?;
+    } else if grid.geometry == RepeaterGeometry::Shapes {
+        let guide = local_to_guide * local.clone();
+        grid.shape_options.visit(&guide, bounds, p.spacing_mode(), p.shift, &mut work_left, visit)?;
     } else {
         let guide = local_to_guide * local.clone();
         p.visit(grid.geometry, &guide, bounds, source.height(), &mut work_left, visit)?;
@@ -899,6 +1042,16 @@ fn guide_instances(
 }
 
 pub(crate) fn checked_repeater_instances(grid: &RepeaterGrid, source: Rect, boundary: &BezPath, rule: FillRule) -> Option<Vec<RepeatInstance>> {
+    checked_repeater_instances_with_sources(grid, source, boundary, rule, &[])
+}
+
+pub(crate) fn checked_repeater_instances_with_sources(
+    grid: &RepeaterGrid,
+    source: Rect,
+    boundary: &BezPath,
+    rule: FillRule,
+    sources: &[NamedTile<'_>],
+) -> Option<Vec<RepeatInstance>> {
     let size = source.size();
     if !grid.valid() || !(size.width.is_finite() && size.height.is_finite()) || (size.width <= 1e-9 && size.height <= 1e-9) {
         return None;
@@ -911,13 +1064,20 @@ pub(crate) fn checked_repeater_instances(grid: &RepeaterGrid, source: Rect, boun
     // cells are, and the bounds of each of its segments.
     let local = Affine::translate(-bounds.center().to_vec2()) * local;
     let mut index = BoundaryIndex::new(local.segments().collect(), rule);
+    let region = Rect::from_center_size(Point::ZERO, bounds.size());
+    if grid.geometry == RepeaterGeometry::Template {
+        return template_instances(grid, region, frame, &index, sources);
+    }
+    if grid.geometry == RepeaterGeometry::Recursion {
+        return recursion_instances(grid, source, region, frame, &index);
+    }
     if grid.geometry != RepeaterGeometry::Grid {
         let guide = if grid.geometry == RepeaterGeometry::AlongPath && grid.path_options.shape == GuideShape::Default {
             frame.inverse() * boundary.clone()
         } else {
             local
         };
-        return guide_instances(grid, source, &guide, frame, rule, Rect::from_center_size(Point::ZERO, bounds.size()), &index);
+        return guide_instances(grid, source, &guide, frame, rule, region, &index);
     }
     let mut contour = BezPath::new();
     let mut components = vec![];
@@ -968,7 +1128,7 @@ pub(crate) fn checked_repeater_instances(grid: &RepeaterGrid, source: Rect, boun
             let (scale, turn, color) = backdrop_at(grid, center);
             let transform =
                 Affine::translate(center.to_vec2()) * rotate * Affine::rotate(turn) * flip * Affine::scale(s * scale) * to_origin * unrotate;
-            transform.is_finite().then_some(RepeatInstance { transform, color })
+            transform.is_finite().then_some(RepeatInstance { transform, color, source: None })
         })
         .collect()
 }

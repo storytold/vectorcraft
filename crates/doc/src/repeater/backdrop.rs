@@ -64,14 +64,17 @@ impl RepeaterBackdrop {
 
     /// The scale multiplier and rotation in radians for the backdrop's darkness at a cell.
     pub(super) fn modifiers(&self, rgb: [u8; 3]) -> (f64, f64) {
-        let lightness =
-            vectorcraft_color::blend::MASK_LUM.into_iter().zip(rgb).map(|(weight, channel)| weight * f32::from(channel) / 255.0).sum::<f32>();
-        let tone = f64::from((1.0 - lightness).clamp(0.0, 1.0));
+        let tone = f64::from((1.0 - rgb_lightness(rgb)).clamp(0.0, 1.0));
         let scale =
             if self.scaling == BackdropMode::BackdropContent { (self.scale_min + (self.scale_max - self.scale_min) * tone) / 100.0 } else { 1.0 };
         let rotation = if self.rotate_by_tone { self.tone_rotation.to_radians() * tone } else { 0.0 };
         (scale, rotation)
     }
+}
+
+pub(super) fn rgb_lightness(rgb: [u8; 3]) -> f32 {
+    let lightness = vectorcraft_color::blend::MASK_LUM.into_iter().zip(rgb).map(|(weight, channel)| weight * f32::from(channel) / 255.0).sum::<f32>();
+    lightness.clamp(0.0, 1.0)
 }
 
 /// An RGB sample and the mapping from its pixel coordinates to document points.

@@ -42,6 +42,27 @@ pub fn path_placements(path: &BezPath, spacing: PathSpacing, shift: f64, limit: 
     checked_path_placements(path, spacing, shift, limit.min(MAX_REPEATER_CELLS)).unwrap_or_default()
 }
 
+/// Offer guide placements to a shared boundary/copy visitor. A false result means the copy
+/// budget is full. An exhausted work budget returns no layout rather than a partial result.
+pub(crate) fn visit_path_guide(
+    guide: &BezPath,
+    spacing: PathSpacing,
+    shift: f64,
+    work: &mut usize,
+    mut visit: impl FnMut(PathPlacement, &mut usize) -> Option<bool>,
+) -> Option<bool> {
+    *work = work.checked_sub(guide.elements().len())?;
+    let limit = *work;
+    let placements = checked_path_placements(guide, spacing, shift, limit)?;
+    let exhausted = placements.len() == limit;
+    for at in placements {
+        if !visit(at, work)? {
+            return Some(false);
+        }
+    }
+    (!exhausted).then_some(true)
+}
+
 /// A guide over the path complexity limit must be distinguished from a valid empty guide.
 pub(crate) fn checked_path_placements(path: &BezPath, spacing: PathSpacing, shift: f64, limit: usize) -> Option<Vec<PathPlacement>> {
     if !shift.is_finite() || !path.is_finite() || path.elements().len() > MAX_GUIDE_POINTS {

@@ -9368,6 +9368,24 @@ least one copy diagonal as the minimum separation. Shapes with limited space may
 copies than requested. `randomize: true` advances the seed as one undoable change. Saving with
 the same seed retains the layout.
 
+Shapes (`geometry: "shapes"`) places copies along concentric outlines. `shapeOptions` selects a circle, a rectangle,
+or a single closed `boundary` guide. `radius` sets the first outline's radius or half-size in points, with zero selecting
+it automatically. `ringSpacing` sets the signed distance between outlines. Use a positive distance to grow the outlines,
+or a negative distance to shrink them. `rings` limits the number of outlines, with zero fitting them automatically.
+`pathOptions` controls copy spacing, placement and scale along the outlines.
+
+Template (`geometry: "template"`) repeats named areas from a group. Pass the group's `templateId` to
+`object.repeater.make` with the source artwork and a boundary. Each area fits the first source object with the same
+name into its bounds. A symbol instance without a name uses its symbol definition's name. The template group stays
+editable in the document. Use `object.repeater.options {templateId}` to replace a Repeater's saved template areas.
+The Repeater panel can make a Template Repeater from a selected group, matching artwork and boundary, or use a selected
+group to update an existing Repeater.
+
+Recursion Tiles (`geometry: "recursion"`) compares samples of the boundary artwork. Neighboring tiles with similar
+luminance merge into larger tiles. `recursionOptions` takes `minSize` and `maxSize` in points, and `tolerance` from 0 to
+1. `sampleColors` paints copies with the colors sampled at the tile centers. Edits to the boundary update the sample.
+The layout options, template areas and samples save with the document.
+
 `object.repeat.options` and the Radial, Grid and Mirror commands refuse a selected Repeater.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing

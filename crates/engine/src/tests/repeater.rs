@@ -8,6 +8,8 @@ use vectorcraft_tools::{PointerEvent, PointerKind};
 use super::clip::{assert_outputs_agree, id_of, opaque, render, select};
 use crate::*;
 
+mod template_recursion;
+
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();

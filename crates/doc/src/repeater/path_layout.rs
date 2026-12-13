@@ -4,7 +4,7 @@ use craft_geom::kurbo::{Ellipse, Shape};
 use craft_geom::{Affine, BezPath, Point, Rect, shapes};
 use serde::{Deserialize, Serialize};
 
-use crate::repeater_path::{PathPlacement, PathSpacing, checked_path_placements, offset_guide, wave_guide};
+use crate::repeater_path::{PathPlacement, PathSpacing, offset_guide, visit_path_guide, wave_guide};
 
 use super::RepeaterGeometry;
 
@@ -110,18 +110,7 @@ impl RepeaterPath {
         mut place: impl FnMut(PathPlacement, &mut usize) -> Option<bool>,
     ) -> Option<()> {
         let spacing = self.spacing_mode();
-        let mut visit_guide = |guide: &BezPath, work: &mut usize| {
-            *work = work.checked_sub(guide.elements().len())?;
-            let limit = *work;
-            let placements = checked_path_placements(guide, spacing, self.shift, limit)?;
-            let exhausted = placements.len() == limit;
-            for at in placements {
-                if !place(at, work)? {
-                    return Some(false);
-                }
-            }
-            (!exhausted).then_some(true)
-        };
+        let mut visit_guide = |guide: &BezPath, work: &mut usize| visit_path_guide(guide, spacing, self.shift, work, &mut place);
         if geometry == RepeaterGeometry::AlongPath {
             let guide = if self.shape == GuideShape::Default { local.clone() } else { self.guide(size) };
             visit_guide(&guide, work)?;

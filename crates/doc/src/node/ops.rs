@@ -432,10 +432,11 @@ impl Node {
             NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
             NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),
             NodeKind::Mesh(m) => m.bounds(),
-            // Each copy is measured where the repeat draws it: `RepeatSpec::transforms` lays the
-            // copies out by the source's bounds measured without the document.
+            // Measure copies where the repeat draws them. Template also uses these symbol
+            // boxes to fit each named source by its own artwork.
             NodeKind::Repeat(r) => match symbols {
                 None => r.bounds(None),
+                Some(symbols) if r.template_layout() => r.template_bounds(symbols),
                 Some(symbols) => r.copies_bounds(union(r.repeated())?, Some(symbols.document())),
             },
             NodeKind::PlacedDocument(p) => Some(p.bounds()),

@@ -14,7 +14,12 @@ use std::sync::Arc;
 use craft_geom::Affine;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use vectorcraft_doc::repeater::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterGrid, RepeaterPath, RepeaterRadial, RepeaterScatter};
+use vectorcraft_doc::repeater::{
+    BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterGeometry, RepeaterGrid, RepeaterPath, RepeaterRadial, RepeaterScatter,
+};
+use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
+use vectorcraft_doc::repeater_shapes::RepeaterShapes;
+use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea, template_name};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Shared};
 use vectorcraft_render::effects::addons::halftone::MAX_SAMPLE_PIXELS;
 
@@ -44,7 +49,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater",
             ["Object", "Repeat"],
             None,
-            "{ids?: the shapes and the boundary (default: the selection; two or more objects), boundary?: id (the path or compound path the copies fill; default: the one among them with the largest bounds), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool, fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers, minimumSeparation?: pt}, randomize?: bool, extentW?, extentH?: pt (the cell; default: the shapes' size, at least 1 pt wide and high), spaceX?, spaceY?: pt (the grid gap; default: a quarter of the cell), shiftX?, shiftY?: % (alternate row and column shift; -1000..1000, default 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool, clipped?: bool (true), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg (clamped to -360..360; 45)} make a Repeater that arranges copies of source artwork → {id}",
+            "{ids?: the shapes and the boundary (default: the selection; two or more objects), boundary?: id (the path or compound path the copies fill; default: the one among them with the largest bounds), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool, fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers, minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary, radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, extentW?, extentH?: pt (the cell; default: the shapes' size, at least 1 pt wide and high), spaceX?, spaceY?: pt (the grid gap; default: a quarter of the cell), shiftX?, shiftY?: % (alternate row and column shift; -1000..1000, default 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool, clipped?: bool (true), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg (clamped to -360..360; 45)} make a Repeater that arranges copies of source artwork → {id}",
             has_selection,
             make
         ),
@@ -53,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Options",
             [],
             None,
-            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, scatterOptions?, randomize?: bool, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation? (as object.repeater.make)} set the Repeater options as one undo step; pathOptions, radialOptions and scatterOptions accept partial updates; no undo step when nothing changes → {changed: count}",
+            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, scatterOptions?, randomize?: bool, shapeOptions?, recursionOptions?, templateId? (null clears the template), extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation? (as object.repeater.make)} set the Repeater options as one undo step; layout option objects accept partial updates; no undo step when nothing changes → {changed: count}",
             has_doc,
             options
         ),
@@ -62,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Info",
             [],
             None,
-            "{} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, scatterOptions, extentW, extentH, spaceX, spaceY, shiftX, shiftY, content, angle, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]} for the selected Repeaters",
+            "{} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, scatterOptions, shapeOptions, recursionOptions, templateAreas, extentW, extentH, spaceX, spaceY, shiftX, shiftY, content, angle, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]} for the selected Repeaters",
             has_doc,
             info
         ),
@@ -127,11 +132,66 @@ fn apply_layout_options(p: &Value, grid: &mut RepeaterGrid, cmd: &str) -> Result
         }
         *grid.scatter_options = scatter;
     }
+    if let Some(v) = super::given(p, "shapeOptions") {
+        let options: RepeaterShapes = merge_settings(json!(grid.shape_options), v, "shapeOptions", cmd)?;
+        if !options.valid() {
+            return Err(bad(cmd, "shape options require a nonzero ring spacing and a valid radius and ring count"));
+        }
+        *grid.shape_options = options;
+    }
+    if let Some(v) = super::given(p, "recursionOptions") {
+        let options: RepeaterRecursion = merge_settings(json!(grid.recursion_options), v, "recursionOptions", cmd)?;
+        if !options.valid() {
+            return Err(bad(cmd, "recursion options require positive tile sizes, maxSize at least minSize, and tolerance from 0 to 1"));
+        }
+        *grid.recursion_options = options;
+    }
     if switch_or(p, "randomize", false, cmd)? {
         if !grid.geometry.is_scatter() {
             return Err(bad(cmd, "randomize requires a scatter geometry"));
         }
         grid.scatter_options.seed = grid.scatter_options.seed.wrapping_add(1);
+    }
+    Ok(())
+}
+
+/// A source group is read once. The layout keeps the named areas, so it has no external node reference.
+fn template_id(p: &Value, cmd: &str) -> Result<Option<NodeId>> {
+    p.get("templateId")
+        .filter(|value| !value.is_null())
+        .map(|value| value.as_u64().map(NodeId).ok_or_else(|| bad(cmd, "templateId must be a group id")))
+        .transpose()
+}
+
+fn template_from_group(doc: &Document, id: NodeId, cmd: &str) -> Result<RepeaterTemplate> {
+    let Some(NodeKind::Group { children, .. }) = doc.node(id).map(|node| &node.kind) else {
+        return Err(bad(cmd, "the template must be a group of named areas"));
+    };
+    let symbols = doc.symbol_boxes();
+    let areas = children
+        .iter()
+        .filter(|node| node.visible && !matches!(node.kind, NodeKind::Path { clipping: true, .. }))
+        .filter_map(|node| {
+            let (name, bounds) = (template_name(node)?, node.geometric_bounds_with(&symbols)?);
+            (bounds.width() > 0.0 && bounds.height() > 0.0).then(|| TemplateArea { name: name.to_owned(), bounds })
+        })
+        .collect();
+    RepeaterTemplate::new(areas).ok_or_else(|| bad(cmd, "the template group needs named areas with positive width and height"))
+}
+
+fn validate_template_sources(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Document, cmd: &str) -> Result<()> {
+    if grid.geometry == RepeaterGeometry::Template
+        && let Some(template) = &grid.template
+    {
+        let names: std::collections::HashSet<_> = template.areas().iter().map(|area| area.name.as_str()).collect();
+        let symbols = doc.symbol_boxes();
+        let fits = spec.repeated().iter().any(|node| {
+            template_name(node).is_some_and(|name| names.contains(name))
+                && node.geometric_bounds_with(&symbols).is_some_and(|bounds| bounds.width() > 0.0 && bounds.height() > 0.0)
+        });
+        if !fits {
+            return Err(bad(cmd, "name at least one source object with positive width and height to match a template area"));
+        }
     }
     Ok(())
 }
@@ -221,7 +281,7 @@ fn refreshed_backdrop(doc: &Document, root: &Arc<Node>, old: Option<&Arc<Node>>,
     let mut result = None;
     if let NodeKind::Repeat(spec) = &root.kind
         && let RepeatKind::Repeater(grid) = &spec.kind
-        && grid.backdrop.reads_art()
+        && grid.needs_backdrop()
         && let Some(boundary) = spec.boundary()
     {
         // A live boundary replacement needs its current painting, even if a transform moved
@@ -264,11 +324,17 @@ fn refreshed_backdrop(doc: &Document, root: &Arc<Node>, old: Option<&Arc<Node>>,
 
 /// Set the options `p` gives on `g`. An option of the wrong type, or values the layout does not
 /// take, is an error, and `g` is then left as it was.
-fn apply(p: &Value, g: &mut RepeaterGrid, cmd: &str) -> Result<()> {
+fn apply(p: &Value, g: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<()> {
     check_numbers(p, &NUMBERS, cmd)?;
     check_switches(p, &SWITCHES, cmd)?;
     let mut n = g.clone();
     apply_layout_options(p, &mut n, cmd)?;
+    if p.get("templateId").is_some() {
+        n.template = template_id(p, cmd)?.map(|id| template_from_group(doc, id, cmd).map(Box::new)).transpose()?;
+    }
+    if n.geometry == RepeaterGeometry::Template && n.template.is_none() {
+        return Err(bad(cmd, "choose a named template group"));
+    }
     let num = |key: &str, v: f64| number_or(p, key, v, cmd);
     n.extent_w = num("extentW", n.extent_w)?;
     n.extent_h = num("extentH", n.extent_h)?;
@@ -295,7 +361,7 @@ fn apply(p: &Value, g: &mut RepeaterGrid, cmd: &str) -> Result<()> {
     if n.backdrop.scale_min > n.backdrop.scale_max {
         return Err(bad(cmd, "scaleMin must be at most scaleMax"));
     }
-    if !n.backdrop.reads_art() {
+    if !n.needs_backdrop() {
         n.backdrop.sample = None;
     }
     if !(n.extent_w > 0.0 && n.extent_h > 0.0) {
@@ -321,7 +387,10 @@ fn apply(p: &Value, g: &mut RepeaterGrid, cmd: &str) -> Result<()> {
 
 fn make(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.repeater.make";
-    let roots = roots(s, p, C)?;
+    let mut roots = roots(s, p, C)?;
+    if let Some(template) = template_id(p, C)? {
+        roots.retain(|id| *id != template);
+    }
     if roots.len() < 2 {
         return Err(bad(C, "select the shapes to repeat and the boundary they fill (two or more objects)"));
     }
@@ -349,19 +418,20 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let shapes: Vec<Arc<Node>> = roots.iter().filter(|id| **id != boundary).filter_map(|id| doc.node(*id).cloned().map(Arc::new)).collect();
     let mut grid = RepeaterGrid::for_source(vectorcraft_doc::live::nodes_bounds(&shapes).unwrap_or(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
-    apply(p, &mut grid, C)?;
+    apply(p, &mut grid, doc, C)?;
     let boundary_node = doc.node(boundary).ok_or_else(|| bad(C, "missing boundary"))?;
-    if grid.backdrop.reads_art() {
+    if grid.needs_backdrop() {
         grid.backdrop.sample = sample_backdrop(doc, boundary_node).map(Arc::new);
     }
     let proposed = RepeatSpec {
         kind: RepeatKind::Repeater(Box::new(grid.clone())),
         source: shapes.iter().cloned().chain(std::iter::once(Arc::new(boundary_node.clone()))).collect(),
     };
+    validate_template_sources(&proposed, &grid, doc, C)?;
     if proposed.repeater_frame().is_none() {
         return Err(bad(C, "the boundary must enclose a filled area in a finite grid frame"));
     }
-    if !proposed.repeater_fit_valid() {
+    if !proposed.repeater_fit_valid_with_doc(doc) {
         return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
     }
     let id = s.edit("Make Repeater", |d, sel| {
@@ -412,14 +482,15 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     for r in &reps {
         let Some(old) = grid_of(s, *r) else { continue };
         let mut g = old.clone();
-        apply(p, &mut g, C)?;
+        apply(p, &mut g, doc, C)?;
         if let Some(NodeKind::Repeat(spec)) = doc.node(*r).map(|n| &n.kind) {
-            if g.backdrop.reads_art() && g.backdrop.sample.is_none() {
+            if g.needs_backdrop() && g.backdrop.sample.is_none() {
                 g.backdrop.sample = spec.boundary().and_then(|n| sample_backdrop(doc, n)).map(Arc::new);
             }
             let mut proposed = spec.clone();
             proposed.kind = RepeatKind::Repeater(Box::new(g.clone()));
-            if !proposed.repeater_fit_valid() {
+            validate_template_sources(&proposed, &g, doc, C)?;
+            if !proposed.repeater_fit_valid_with_doc(doc) {
                 return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
             }
         }
@@ -449,6 +520,9 @@ pub(crate) fn grid_json(g: &RepeaterGrid) -> Value {
         "pathOptions": g.path_options,
         "radialOptions": g.radial_options,
         "scatterOptions": g.scatter_options,
+        "shapeOptions": g.shape_options,
+        "recursionOptions": g.recursion_options,
+        "templateAreas": g.template.as_deref().map_or(0, |template| template.areas().len()),
         "extentW": g.extent_w,
         "extentH": g.extent_h,
         "spaceX": g.space_x,
