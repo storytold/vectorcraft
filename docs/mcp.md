@@ -109,7 +109,9 @@ the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
 pairs in `pairs` and lists skipped characters in `unmapped`. Review the pairs
 before passing them to `document.setFontSettings`. Wait for pending tool edits
 to finish before requesting suggestions. You can save spacing settings while
-glyphs are still blank. Suggestions check the advances of sampled glyphs
+glyphs are blank or paths are open. Saving rechecks the current artboard
+mapping even when the settings match the saved values. Suggestions check
+the advances of sampled glyphs
 and stop at 10,920 total pairs. The result sets `atCapacity` to true at
 that limit. Export checks every mapped glyph. Fully
 transparent gradients contribute no ink. TrueType outlines must retain a
@@ -142,8 +144,41 @@ filled area after rounding to font units.
    with the artwork. Under **Export**, choose **TTF** for TrueType outlines,
    **OTF** for cubic CFF outlines, **WOFF** or **WOFF2** for web fonts,
    **SVG** for a legacy SVG font or **UFOZ** for an editable UFO 3 archive.
-   The editor creates one regular monochrome style and adds a space with
-   a 300-unit advance.
+   The editor adds a space with a 300-unit advance.
+
+### OpenType features
+
+Open **OpenType features** in **Create Font** or pass a `features` object to
+`document.setFontSettings` or `document.exportFont`. An explicit object replaces
+the saved rules for the operation. Use `{}` to export without the features.
+Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
+one script and direction. Use the NFC spelling when the font maps all
+characters in the normalized sequence. Map each source and
+replacement character to a separate artboard. You can
+name helper artboards with private-use values such as `U+E000` and enter the
+corresponding character in a rule. Helper characters remain mapped in the font.
+Separate rules with commas. The characters `,` and `=` delimit rules.
+Kerning suggestions use the original sample characters. To measure a pair
+with a ligature or alternate, enter the replacement character in the sample.
+
+| Field | Example | Effect |
+| --- | --- | --- |
+| `ligatures` | `fi=ﬁ,ffi=ﬃ` | The font substitutes a glyph for 2 to 32 characters. Longer matches take priority. Scripts that disable `liga`, including Devanagari and Khmer, use required ligatures (`rlig`). |
+| `alternates` | `A=BC` | The `salt` feature offers B and C as alternate forms of A. |
+| `layers` | `A=B#FF0000+C#0066FF` | COLR and CPAL draw B in red and then C in blue. The A outline is the monochrome fallback. |
+| `weightMasters` | `A=B,V=W` | The `wght` axis interpolates from the original glyph at 400 to the second drawing at 900. |
+
+For color layers, align the artboards and keep automatic margins off to
+preserve offsets. For variable weights, match contour order, winding, point
+order and curve types across the two drawings. The converted TrueType
+outlines must have matching point counts and types. Unpaired glyphs stay
+fixed. Use TTF, WOFF or WOFF2 for variable weights. Static OTF also supports
+ligatures, alternates and color. SVG and UFOZ require empty feature rules.
+
+Set `previewWeight` from 400 to 900 and `previewAlternate` from 0 to 32 for the
+editor preview or PNG proof. The defaults are 400 and 0. Zero keeps the
+original glyph. Applications that use the exported font control these
+settings independently.
 
 ## Missing-link canvas markers
 
