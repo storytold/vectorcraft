@@ -782,6 +782,8 @@ pub(super) const DENIED: &[&str] = &[
     "conceptVector.insert",
     "conceptVector.providers",
     "conceptVector.results",
+    "document.editSvgSource",
+    "document.svgSource",
     "effect.refreshDeferred",
     "graphicStyle.setOptions",
     "object.blend.createSpine",
