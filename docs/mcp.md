@@ -826,6 +826,12 @@ The wheel scrolls and zooms the view, and a middle-button drag or a drag with Sp
 canvas do not reach the tools or sample a color.
 `ui.colorPanel {"recentColors": false}` unchecks the panel menu's Show Recent Colors, which hides the Color panel's
 Recent Colors row, and `true` shows it again; applied colors still join the list while it is hidden.
+`ui.colorPanel {"popup": true, "options": false}` hides the options in the pop-ups that show the Color panel: the Color
+Mixer of the Fill and Stroke chips (Control bar and Properties panel) and the gradient stop's. With `popup` true,
+`options` and `recentColors` set and answer the pop-ups' own choices, which start shown; without it, or with `false`,
+they are the Color panel's. The gradient stop's pop-up has no Recent Colors row, so `recentColors` does not change it.
+`mode` and `rgbPercent` are the same for both. The menu commands `colorPanel.toggleOptions`
+and `colorPanel.showRecentColors` take `popup` too.
 `ui.colorPanel {"rgbPercent": true}` shows the Color panel's RGB fields in percent, as a double-click right of an RGB
 field does, and `false` shows them from 0 to 255 again. `ui.colorRgbPercent` (Toggle RGB Percent in the command
 palette and Keyboard Shortcuts) switches between the two and answers true when the fields show in percent.
@@ -12147,6 +12153,15 @@ Guides off, this drag leaves a 70 × 50 and a 90 × 50 copy and the 110 × 70 re
   dimmed, the press runs what the same chord without Shift is bound to.
 - `missingGlyphProtection` (on by default): `text.setStyle` and `text.setRangeStyle` changing the font leave the
   characters the new font has no glyph for in the font that had one.
+- `keepPointTypeInPlace` (off by default): Preferences › Type › Keep Point Type in Place When Changing Alignment. On,
+  the alignment buttons of the Paragraph panel, the Control bar and the Properties panel, the alignment shortcuts
+  (`type.alignLeft`, `type.alignCenter`, `type.alignRight`, `type.justifyLeft` and `type.justifyAll`) and Reset Panel
+  send `text.setStyle {justify, keepPosition: true}`, with a Type tool editing the text too, so the longest line of
+  point type stays where it is. Off, the lines move about the point the type was placed at. It is VectorCraft's own
+  option. `text.setStyle` does not read it: give `keepPosition` yourself. A paragraph style that sets an alignment
+  leaves the object on its anchor. Reset Panel keeps the text in place when it sets the alignment; the other
+  formatting it takes off, such as the direction, indents, a list marker or tab stops, moves the text as it does with
+  the preference off.
 - `typeSelectionByPathOnly` (off by default): on, the Selection tools (`pointer_gesture` with `selection`, and the
   mouse) pick type on its type path only — the baseline of each of its lines (a vertical column's centre line), area
   type's frame, type on a path's path — within `selectionTolerance`; a click among the glyphs, between the lines or
@@ -13359,7 +13374,11 @@ is mixed with middle gray by its alpha.
 
 Texturizer (`texture.texturizer`) and Rough Pastels (`artistic.roughPastels`) take `params.textureImage` the same
 way, as the surface that Scaling, Relief, Light Direction and Invert act on. With `texture: "loaded"` and no stored
-texture they draw Canvas.
+texture they draw Canvas. When a visible Transform effect later in the same appearance stack rotates or reflects
+the art once, the Texturizer surface and both directions of Angled Strokes (`brushStrokes.angledStrokes`) follow it.
+Putting Transform before either filter applies the filter to the already transformed art using its own axes.
+Both filters preserve a baked texture frame in `_textureBasis: [a, b, c, d]`. The coefficients must be finite
+and form a basis with a finite inverse. Keep this key when reapplying parameters returned by `effect.list`.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.apply","params":{"effect":"artistic.roughPastels","params":{"relief":12,"textureImage":{"path":"/tmp/texture.png"}}}}}
@@ -17627,6 +17646,18 @@ stops, the command changes nothing and records no undo step. `text.tabs.set` rej
 8 characters, a position outside 0 to 100000 pt, and more than 256 stops unless every paragraph it targets already
 holds at least that many, so stops can be removed from a paragraph that holds more. It sorts the stops by position and
 keeps the first of stops at one position.
+
+`text.setStyle {justify, keepPosition: true}` also moves point type so the longest of all its lines stays where it is,
+the last of them when several are equally long; by default the object stays on its anchor and its lines move. Type with
+one line does not move at all. With a range, the object moves only when its longest line is in a paragraph the command
+aligns; otherwise the other paragraphs move about the anchor. The move follows turned, scaled and vertical type, and
+gradients and patterns placed on the characters stay with them; one that paints characters of one style over several
+lines stays with the longest of those lines, and the others can shift against it. The leader of a tab repeats on a grid
+measured from the anchor, so its characters can shift by less than one repeat. A justified alignment aligns point
+type to its side, so `justifyAll` keeps it as `left` does. A size, font or other character attribute in the same call
+changes the type about its anchor first, as it does without `keepPosition`, and the alignment then keeps the line that
+gives. Area type and type on a path are aligned and do not move. The alignment and the move are one undo step, and there
+is none when every paragraph already has the alignment. A `keepPosition` that is text or a number fails.
 
 `text.setFormat {paragraphIndents: [{id, start, leftIndent?, firstLineIndent?}…]}` gives each paragraph indents of its
 own in one call: each entry names one paragraph of a type object by the byte `start` where the paragraph begins, and

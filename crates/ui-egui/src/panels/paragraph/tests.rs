@@ -553,6 +553,121 @@ fn paragraph_mixed_alignment_explicit_rtl_and_empty_controls() {
     assert_eq!(selected(&empty), [Justify::Left]);
 }
 
+fn type_of(app: &VectorcraftApp, id: &Value) -> vectorcraft_doc::TextObject {
+    let NodeKind::Text(t) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+    (**t).clone()
+}
+
+/// Where the first line of `id` starts on the page.
+fn start(app: &VectorcraftApp, id: &Value) -> f64 {
+    let t = type_of(app, id);
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    (t.xf * craft_geom::Point::new(lay.lines[0].x0, 0.0)).x
+}
+
+/// Keep Point Type in Place When Changing Alignment: each way to set an alignment leaves the text of point type where it
+/// is while the preference is on, and moves it about its anchor while it is off, as by default. Each is one undo step.
+#[test]
+fn alignment_keeps_point_type_in_place_only_with_the_preference_on() {
+    use crate::tests::panel_harness::Panel;
+
+    type Route = (&'static str, fn(VectorcraftApp) -> Panel);
+    let routes: [Route; 4] = [
+        ("Paragraph panel", |app| {
+            let mut p = Panel::new(app, show);
+            p.click("Center text");
+            p
+        }),
+        ("Control bar", |app| {
+            let mut p = Panel::new(app, |app, ui| {
+                control_bar(app, ui);
+            });
+            p.click("Align center");
+            p
+        }),
+        ("Properties panel", |app| {
+            let mut p = Panel::new(app, crate::panels::properties::type_sections);
+            p.click("Align center");
+            p
+        }),
+        ("shortcut command", |mut app| {
+            crate::menus::run_ui_command(&mut app, "type.alignCenter", &json!({})).unwrap().unwrap();
+            Panel::new(app, show)
+        }),
+    ];
+    for (route, center) in routes {
+        for (editing, on) in [(false, false), (false, true), (true, true)] {
+            let (mut app, id) = editing_text("One line");
+            if !editing {
+                app.session.set_tool_option("stopEditing", &json!(true));
+            }
+            assert!(!app.session.prefs.keep_point_type_in_place, "off by default");
+            if on {
+                app.run("prefs.set", json!({"key": "keepPointTypeInPlace", "value": true})).unwrap();
+            }
+            let (before, x) = (type_of(&app, &id), start(&app, &id));
+            let steps = app.session.active().unwrap().history.undo.len();
+            let p = center(app);
+            let mut app = p.app();
+            assert_eq!(type_of(&app, &id).para_at(0).justify, Justify::Center, "{route}");
+            assert_eq!((start(&app, &id) - x).abs() < 1e-6, on, "{route}, editing: {editing}");
+            assert_eq!(type_of(&app, &id).xf == before.xf, !on, "{route}: the anchor stays only with the preference off");
+            assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1, "{route}");
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(type_of(&app, &id), before, "{route}: one undo step");
+        }
+    }
+}
+
+/// With the preference on, Reset Panel's return to Auto alignment keeps point type in place too, also when the reset takes
+/// off the direction that Auto follows, as one undo step; a reset with nothing to reset is none. The command run without
+/// `keepPosition` moves the text about its anchor.
+#[test]
+fn reset_panel_keeps_point_type_in_place_and_the_command_ignores_the_preference() {
+    for (justify, direction) in [("right", "auto"), ("right", "rightToLeft"), ("center", "auto")] {
+        let (mut app, id) = editing_text("One line");
+        app.session.set_tool_option("stopEditing", &json!(true));
+        app.run("prefs.set", json!({"key": "keepPointTypeInPlace", "value": true})).unwrap();
+        let (anchor, placed) = (type_of(&app, &id).xf, start(&app, &id));
+        app.run("text.setFormat", json!({"id": id, "direction": direction})).unwrap();
+        app.run("text.setStyle", json!({"id": id, "justify": justify})).unwrap();
+        assert_eq!(type_of(&app, &id).xf, anchor);
+        let x = start(&app, &id);
+        assert!(x < placed - 1.0, "the command moves the text: {justify} {direction}");
+        let (before, steps) = (type_of(&app, &id), app.session.active().unwrap().history.undo.len());
+        reset_panel(&mut app);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(type_of(&app, &id), before);
+        app.run("edit.redo", json!({})).unwrap();
+        assert_eq!((selected(&app), type_of(&app, &id).para_at(0).direction), (vec![Justify::Left], None));
+        assert!((start(&app, &id) - x).abs() < 1e-6, "{justify} {direction}");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
+        reset_panel(&mut app);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1, "nothing left to reset");
+    }
+}
+
+/// Reset Panel on type whose alignment is Auto already leaves the same object with the preference on as with it off: an
+/// indent on the side the line is not aligned to and a tab stop, in right-to-left type.
+#[test]
+fn reset_panel_without_an_alignment_to_change_does_the_same_with_the_preference_on_and_off() {
+    let reset = |on: bool| {
+        let (mut app, id) = editing_text("שלום\tעולם");
+        app.session.set_tool_option("stopEditing", &json!(true));
+        app.run("text.setFormat", json!({"id": id, "leftIndent": 30})).unwrap();
+        app.run("text.tabs.set", json!({"id": id, "stops": [{"position": 200}]})).unwrap();
+        app.run("prefs.set", json!({"key": "keepPointTypeInPlace", "value": on})).unwrap();
+        let before = type_of(&app, &id);
+        assert_eq!(before.para_at(0).justify, Justify::Auto);
+        reset_panel(&mut app);
+        let after = type_of(&app, &id);
+        assert!(after.para_at(0).tabs.is_empty() && after.para_at(0).left_indent == 0.0);
+        assert_eq!(after.xf, before.xf);
+        after
+    };
+    assert_eq!(reset(true), reset(false));
+}
+
 #[test]
 fn paragraph_mixed_alignment_object_group_and_no_text_controls() {
     let (mut app, id) = editing_text("A\nB");
