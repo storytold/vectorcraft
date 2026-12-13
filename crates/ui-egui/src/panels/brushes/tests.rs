@@ -956,3 +956,64 @@ fn a_brushs_menu_acts_on_it_or_on_the_selection_it_is_in() {
     t.right_click("Charcoal");
     assert_eq!(rows_of(&t, &["Delete Brush"]), [false]);
 }
+
+#[test]
+fn brush_actions_find_lower_rows_across_all_selected_targets() {
+    let empty = VectorcraftApp::new(Session::new(), Default::default());
+    assert_eq!(brush_actions(&empty), (false, false));
+    let mut t = Trial::new();
+    let (a, b) = (rect(&t, 10.0), rect(&t, 30.0));
+    t.run("select.set", json!({"ids": [a.0, b.0]}));
+    let shape = NodeId(t.run("object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    t.run("brush.apply", json!({"name": "3 pt. Round"}));
+    t.run("appearance.addStroke", json!({}));
+    // A new top stroke is plain, while the lower row keeps the brush.
+    t.app()
+        .session
+        .edit("Plain top stroke", |d, _| {
+            d.node_mut(shape).unwrap().appearance.stroke_mut().unwrap().brush = None;
+            Ok(())
+        })
+        .unwrap();
+    let loose = rect(&t, 100.0);
+    t.run("brush.remove", json!({"ids": [loose.0]}));
+    t.run("select.set", json!({"ids": [loose.0, a.0]}));
+    t.fixture.settle();
+    assert_eq!(selected_brush(&t.app()), None, "highlighting still follows the top stroke");
+    for label in ["Remove Brush Stroke", "Expand Brush Strokes"] {
+        assert!(t.enabled(&t.target(label)), "{label} accepts a lower brushed row");
+    }
+    let check_menu = |t: &Trial, remove: bool, expand: bool| {
+        let mut states = CommandStates::new();
+        menu_states(&t.app(), &mut states);
+        for (id, on) in [("brush.remove", remove), ("object.expandBrush", expand)] {
+            assert_eq!(states.get(&CommandRef::new(id)), Some(&CommandState::new().enabled(on)));
+        }
+    };
+    check_menu(&t, true, true);
+    t.app()
+        .session
+        .edit("Hide brushed row", |d, _| {
+            for item in &mut d.node_mut(shape).unwrap().appearance.items {
+                if let vectorcraft_doc::AppearanceItem::Stroke(row) = item
+                    && row.brush.is_some()
+                {
+                    row.visible = false;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    t.fixture.settle();
+    assert!(t.enabled(&t.target("Remove Brush Stroke")));
+    assert!(!t.enabled(&t.target("Expand Brush Strokes")));
+    check_menu(&t, true, false);
+    t.run("brush.remove", json!({}));
+    t.fixture.settle();
+    check_menu(&t, false, false);
+    assert!(!t.enabled(&t.target("Remove Brush Stroke")));
+    assert!(!t.enabled(&t.target("Expand Brush Strokes")));
+    assert!(t.app().run("object.expandBrush", json!({})).is_err());
+    t.run("select.none", json!({}));
+    check_menu(&t, false, false);
+}

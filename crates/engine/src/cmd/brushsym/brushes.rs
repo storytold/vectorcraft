@@ -1007,6 +1007,17 @@ pub(super) fn expand_brush(s: &mut Session, p: &Value) -> Result<Value> {
     // A compound keeps one editable base, and its brush pieces do not evaluate stroke-row effects.
     // Check every target before editing, even when a preceding target could expand successfully.
     let d = &s.doc()?.doc;
+    let lib = brush::library(d);
+    for n in ids.iter().filter_map(|id| d.node(*id)) {
+        for item in &n.appearance.items {
+            if let AppearanceItem::Stroke(st) = item
+                && let Some(name) = &st.brush
+                && !lib.iter().any(|b| b.name == *name)
+            {
+                return Err(EngineError::Other(format!("Expand: no brush named `{name}`")));
+            }
+        }
+    }
     for n in ids.iter().filter_map(|id| d.node(*id)).filter(|n| n.is_compound_shape()) {
         compound_brush_below_paint(n)?;
         if n.appearance

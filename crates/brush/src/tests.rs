@@ -3317,3 +3317,53 @@ fn a_null_calligraphic_modes_setting_stays_when_another_value_changes() {
     let plain = calli(0.0, 100.0, 3.0).stroke_options_that_differ(&map(json!({"modes": null}))).unwrap();
     assert!(plain.is_empty(), "{plain:?}");
 }
+
+#[test]
+fn expanding_composites_each_stroke_row_once_and_keeps_piece_transparency() {
+    use vectorcraft_color::BlendMode;
+    let mut d = Document::new(200.0, 200.0);
+    let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    art.opacity = 0.8;
+    art.blend = BlendMode::Screen;
+    let b = Brush { name: "Overlap".into(), kind: BrushKind::Scatter(Scatter { art, spacing: (25.0, 25.0), ..Default::default() }) };
+    store(&mut d, std::slice::from_ref(&b));
+    for (opacity, blend) in [(0.5, BlendMode::Normal), (1.0, BlendMode::Multiply), (0.5, BlendMode::Multiply), (1.0, BlendMode::Normal)] {
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let st = ap.stroke_mut().unwrap();
+        st.brush = Some(b.name.clone());
+        st.opacity = opacity;
+        st.blend = blend;
+        let expected = stroke_pieces(&d, &b, &line(0.0, 0.0, 80.0, 0.0), st);
+        assert!(expected.len() > 1, "overlapping scatter copies exercise row compositing");
+        let n = Node::path(NodeId(1), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 80.0, 0.0)), ap);
+        let g = expand(&d, &n).unwrap();
+        let children = g.children().unwrap();
+        if opacity < 1.0 || blend != BlendMode::Normal {
+            assert_eq!(children.len(), 1, "a row composites all pieces together");
+            let row = &children[0];
+            assert_eq!((row.opacity, row.blend), (opacity, blend));
+            assert_eq!(row.children().unwrap().iter().map(AsRef::as_ref).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+        } else {
+            assert_eq!(children.iter().map(AsRef::as_ref).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+        }
+        let mut silent = n.clone();
+        silent.appearance.stroke_mut().unwrap().visible = false;
+        assert!(expand(&d, &silent).unwrap().children().unwrap().is_empty());
+        silent.appearance.stroke_mut().unwrap().brush = Some("Missing".into());
+        assert!(expand(&d, &silent).is_none());
+    }
+}
+
+#[test]
+fn expanding_keeps_unresolved_strokes_in_the_editable_base() {
+    let d = Document::new(100.0, 100.0);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    ap.stroke_mut().unwrap().brush = Some("Missing".into());
+    let missing = ap.stroke().unwrap().clone();
+    let mut known = missing.clone();
+    known.brush = Some("3 pt. Round".into());
+    ap.items.push(vectorcraft_doc::AppearanceItem::Stroke(known));
+    let n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), ap);
+    let expanded = expand(&d, &n).unwrap();
+    assert_eq!(expanded.children().unwrap()[0].appearance.stroke(), Some(&missing));
+}

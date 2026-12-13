@@ -930,3 +930,92 @@ fn release_of_an_unmasked_compound_path_keeps_a_front_paths_own_mask() {
     assert_eq!(mask(&s, front), Some((art, true, true)));
     assert_eq!(mask(&s, back), None);
 }
+
+#[test]
+fn expanding_with_a_missing_brush_is_atomic_for_every_target_kind() {
+    for make in ["object.compoundShape.make", "object.compoundPath.make"] {
+        let (mut s, shape, _, loose) = compound_with_unused_paint(make);
+        for id in [shape, loose] {
+            run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [id.0]}));
+        }
+        for missing_target in [shape, loose] {
+            s.edit("Missing brush", |d, _| {
+                let n = d.node_mut(missing_target).unwrap();
+                let mut missing = n.appearance.stroke().unwrap().clone();
+                missing.brush = Some("Missing".into());
+                n.appearance.items.push(vectorcraft_doc::AppearanceItem::Stroke(missing));
+                Ok(())
+            })
+            .unwrap();
+            let before = s.doc().unwrap().doc.clone();
+            let selected = s.doc().unwrap().selection.clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            let err = s.execute("object.expandBrush", &json!({"ids": [loose.0, shape.0]})).unwrap_err().to_string();
+            assert!(err.contains("Missing"), "{err}");
+            assert_eq!(s.doc().unwrap().doc, before);
+            assert_eq!(s.doc().unwrap().selection, selected);
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+            // Reversing target order must still refuse without any edit.
+            let err = s.execute("object.expandBrush", &json!({"ids": [shape.0, loose.0]})).unwrap_err().to_string();
+            assert!(err.contains("Missing"));
+            run(&mut s, "edit.undo", json!({}));
+        }
+        assert!(!run(&mut s, "object.expandBrush", json!({"ids": [loose.0]}))["ids"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn expanding_keeps_hidden_sources_hidden_and_can_show_the_base() {
+    for make in ["object.compoundShape.make", "object.compoundPath.make"] {
+        for visible in [false, true] {
+            for transformed in [false, true] {
+                let (mut s, shape, _, loose) = compound_with_unused_paint(make);
+                for id in [shape, loose] {
+                    run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [id.0]}));
+                }
+                if transformed && make == "object.compoundShape.make" {
+                    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 90}, "ids": [shape.0], "item": null}));
+                }
+                s.edit("Visibility", |d, _| {
+                    d.node_mut(shape).unwrap().visible = visible;
+                    d.node_mut(loose).unwrap().visible = visible;
+                    Ok(())
+                })
+                .unwrap();
+                let before = s.doc().unwrap().doc.clone();
+                let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0, loose.0]}));
+                for id in out["ids"].as_array().unwrap() {
+                    let n = s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap();
+                    assert_eq!(n.visible, visible);
+                    assert!(n.children().unwrap().iter().all(|c| c.visible), "showing the group shows its base too");
+                }
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(s.doc().unwrap().doc, before);
+            }
+        }
+    }
+}
+
+#[test]
+fn expanding_a_compound_composites_stroke_rows_with_and_without_effects() {
+    for transformed in [false, true] {
+        let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
+        run(&mut s, "brush.apply", json!({"name": "Dots", "ids": [shape.0]}));
+        s.edit("Row transparency", |d, _| {
+            let st = d.node_mut(shape).unwrap().appearance.stroke_mut().unwrap();
+            st.opacity = 0.5;
+            st.blend = BlendMode::Multiply;
+            Ok(())
+        })
+        .unwrap();
+        if transformed {
+            run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"moveH": 90}, "ids": [shape.0], "item": null}));
+        }
+        let out = run(&mut s, "object.expandBrush", json!({"ids": [shape.0]}));
+        let n = s.doc().unwrap().doc.node(NodeId(out["ids"][0].as_u64().unwrap())).unwrap();
+        let row = n.children().unwrap().iter().find(|c| !c.is_compound_shape()).unwrap();
+        assert_eq!((row.opacity, row.blend), (0.5, BlendMode::Multiply));
+        assert!(row.children().unwrap().len() > 1, "all scatter copies share a row composite");
+        assert!(row.children().unwrap().iter().all(|c| c.opacity == 1.0 && c.blend == BlendMode::Normal));
+    }
+}

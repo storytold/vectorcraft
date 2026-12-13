@@ -1345,8 +1345,9 @@ fn leave_out_brushed(doc: &Document, nodes: &mut Vec<Node>, known: &mut Known) {
     }
 }
 
-/// Pieces for every brushed stroke of `n` (a path or compound path), in appearance order, each
-/// with the stroke's opacity folded into the piece opacity. `None` if nothing is brushed.
+/// Pieces for every brushed stroke of `n` (a path or compound path), in appearance order.
+/// A stroke's pieces share one group when its opacity is below 1 or its blend is not Normal,
+/// preserving each piece's own transparency. `None` if nothing is brushed.
 pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
     let bp = node_bezpath(n)?;
     // The library is parsed for a stroke that names a brush, not for every path.
@@ -1364,12 +1365,14 @@ pub fn node_pieces(doc: &Document, n: &Node) -> Option<Vec<Node>> {
             continue;
         }
         any = true;
-        for mut p in stroke_pieces(doc, b, &bp, st) {
-            p.opacity *= st.opacity;
-            if st.blend != vectorcraft_color::BlendMode::Normal {
-                p.blend = st.blend;
-            }
-            out.push(p);
+        let pieces = stroke_pieces(doc, b, &bp, st);
+        if st.opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal {
+            let mut row = Node::group(NodeId(0), pieces.into_iter().map(Arc::new).collect());
+            row.opacity = st.opacity;
+            row.blend = st.blend;
+            out.push(row);
+        } else {
+            out.extend(pieces);
         }
     }
     any.then_some(out)
@@ -1445,7 +1448,10 @@ pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item 
     pieces.extend(strokes.flatten());
     let mut children: Vec<Arc<Node>> = vec![];
     let mut base = n.clone();
-    base.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));
+    let lib = library(doc);
+    base.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if keeps_brush_size(&lib, s)));
+    // Visibility belongs to the replacement so showing it later also shows the editable base.
+    base.visible = true;
     let painted = base.appearance.items.iter().any(|i| match i {
         AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
         AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
@@ -1456,6 +1462,7 @@ pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item 
     }
     children.extend(pieces.into_iter().map(Arc::new));
     let mut g = Node::group(NodeId(0), children);
+    g.visible = n.visible;
     g.opacity = n.opacity;
     g.blend = n.blend;
     g.name = n.name.clone();
