@@ -578,14 +578,14 @@ pub fn save_as(ui: &mut UiState, name: &str) -> Result<(), String> {
     let (name, existing) =
         ui.workspaces.set.check_name(name).map(|(n, e)| (n.to_owned(), e.map(str::to_owned))).map_err(|e| refusal(e, name.trim()))?;
     if resolve(&ui.workspaces.set, &name).is_some_and(|w| Some(w.id.as_str()) != existing.as_deref()) {
-        return Err(tl!("This workspace name is not available").into());
+        return Err("This workspace name is not available".into());
     }
     // Preview the actual allocator rather than duplicating its slug and suffix rules.
     let mut next = ui.workspaces.set.clone();
     let id =
         next.save(&name, DockWorkspace::clone(&ui.dock_workspace), chrome_of(&record(ui)), WorkspaceKeeps::NONE).map_err(|e| refusal(e, &name))?;
     if resolve(&ui.workspaces.set, &id).is_some_and(|w| w.id != id) {
-        return Err(tl!("This workspace name is not available").into());
+        return Err("This workspace name is not available".into());
     }
     // The workspace left keeps its toolbars and units, which the one saved starts with a copy of.
     if existing.as_deref() != Some(ui.workspaces.set.current.as_str()) {
@@ -628,31 +628,31 @@ fn export_workspace(app: &mut VectorcraftApp, key: &str, path: Option<String>) -
     };
     let bytes = serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?;
     if bytes.len() > WORKSPACE_FILE_LIMIT {
-        return Err(tl!("This workspace is too large to export").into());
+        return Err("This workspace is too large to export".into());
     }
     let filters = vec![FileFilter::new(tl!("VectorCraft Workspace"), &[WORKSPACE_EXT])];
     let context = WriteContext { owner: Owner::Free, over: None };
     write_named_in(app, context, path, "Workspace.vcworkspace", filters, bytes, |app, path| {
-        app.status(tl!("Workspace exported"));
+        app.status("Workspace exported");
         Ok(json!({"path": path}))
     })
 }
 
 fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, String> {
     if bytes.len() > WORKSPACE_FILE_LIMIT {
-        return Err(tl!("This workspace file is too large").into());
+        return Err("This workspace file is too large".into());
     }
-    let file: WorkspaceFile = serde_json::from_slice(bytes).map_err(|_| tl!("Invalid VectorCraft workspace file").to_string())?;
+    let file: WorkspaceFile = serde_json::from_slice(bytes).map_err(|_| "Invalid VectorCraft workspace file".to_string())?;
     if file.format != WORKSPACE_FORMAT {
-        return Err(tl!("Invalid VectorCraft workspace file").into());
+        return Err("Invalid VectorCraft workspace file".into());
     }
     if file.version != 1 {
-        return Err(tl!("Unsupported VectorCraft workspace file version").into());
+        return Err("Unsupported VectorCraft workspace file version".into());
     }
-    file.layout.validate().map_err(|_| tl!("Invalid VectorCraft workspace layout").to_string())?;
+    file.layout.validate().map_err(|_| "Invalid VectorCraft workspace layout".to_string())?;
     let base = file.name.trim();
     if base.is_empty() {
-        return Err(tl!("The workspace file has no name").into());
+        return Err("The workspace file has no name".into());
     }
     let set = &mut ui.workspaces.set;
     // Each workspace reserves its name, title and ID, plus a name the generated ID might match.
@@ -679,20 +679,20 @@ fn import_workspace_bytes(ui: &mut UiState, bytes: &[u8]) -> Result<String, Stri
         ui.workspaces.records.insert(id, file.record);
         return Ok(name);
     }
-    Err(tl!("No available workspace name").into())
+    Err("No available workspace name".into())
 }
 
 fn import_workspace(app: &mut VectorcraftApp, path: Option<String>) -> Result<Value, String> {
     let finish = |app: &mut VectorcraftApp, bytes: Vec<u8>| {
         let name = import_workspace_bytes(&mut app.ui, &bytes)?;
-        app.status(format!("{} {name}", tl!("Imported workspace")));
+        app.status(format!("Imported workspace {name}"));
         Ok(json!({"workspace": name}))
     };
     let read = move |app: &mut VectorcraftApp, path: &str| {
         let bytes = match (&app.services.read_head, &app.services.read) {
             (Some(read), _) => read(path, WORKSPACE_FILE_LIMIT + 1)?,
             (None, Some(read)) => read(path)?,
-            _ => return Err(tl!("No file reader is available").into()),
+            _ => return Err("No file reader is available".into()),
         };
         finish(app, bytes)
     };
@@ -915,9 +915,24 @@ mod tests {
     use craft::behavior::dock::{Action, Permissions};
 
     use super::*;
+    use crate::i18n::LangExt;
 
     fn app() -> VectorcraftApp {
         VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default())
+    }
+
+    #[test]
+    fn workspace_import_returns_an_english_error_for_automation() {
+        let mut editor = app();
+        editor.services.read = Some(Box::new(|_| Ok(b"{}".to_vec())));
+        let previous = crate::i18n::current();
+        let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+        crate::i18n::set_current(swedish);
+        let result = run_command(&mut editor, "window.workspace.import", &json!({"path": "test.vcworkspace"}));
+        crate::i18n::set_current(previous);
+        let error = result.expect("workspace import command").expect_err("invalid workspace");
+        assert_eq!(error, "Invalid VectorCraft workspace file");
+        assert_ne!(crate::i18n::message(swedish, &error), error);
     }
 
     /// Whether `panel` is the one its group shows.

@@ -399,11 +399,6 @@ pub(crate) struct RgbInCmyk {
 /// ([`RgbInCmyk::warning`]).
 pub const CMYK_DOCUMENT: &str = "this CMYK document has ";
 
-/// `n` `thing`s, in the plural unless `n` is 1.
-fn count(n: usize, thing: &str) -> String {
-    format!("{n} {thing}{}", if n == 1 { "" } else { "s" })
-}
-
 impl RgbInCmyk {
     pub(super) fn merge(&mut self, other: RgbInCmyk) {
         self.colours.extend(other.colours);
@@ -415,7 +410,11 @@ impl RgbInCmyk {
     pub(super) fn warning(&self) -> Option<String> {
         let (c, i, k) = (self.colours.len(), self.converted.len(), self.kept.len());
         let mut sentences = vec![];
-        let converted: Vec<_> = [(c, "RGB colour"), (i, "RGB image")].into_iter().filter(|(n, _)| *n > 0).map(|(n, t)| count(n, t)).collect();
+        let converted: Vec<_> = [(c, "RGB colour", "RGB colours"), (i, "RGB image", "RGB images")]
+            .into_iter()
+            .filter(|(n, _, _)| *n > 0)
+            .map(|(n, one, other)| format!("{n} {}", if n == 1 { one } else { other }))
+            .collect();
         if !converted.is_empty() {
             sentences.push(format!(
                 "{}: they are converted to CMYK through the colour settings, so dark ones can come out as rich blacks on several plates; paint them with CMYK colours (Edit › Edit Colors › Convert to CMYK) for pure black ink",
@@ -423,10 +422,13 @@ impl RgbInCmyk {
             ));
         }
         if k > 0 {
-            let (it, is) = if k == 1 { ("it", "is") } else { ("them", "are") };
+            let kept_in_rgb = if k == 1 {
+                format!("{k} RGB image that is written in RGB, not CMYK: to write it in CMYK")
+            } else {
+                format!("{k} RGB images that are written in RGB, not CMYK: to write them in CMYK")
+            };
             sentences.push(format!(
-                "{} that {is} written in RGB, not CMYK: to write {it} in CMYK, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset",
-                count(k, "RGB image")
+                "{kept_in_rgb}, choose Output › Color conversion › Convert to destination with a CMYK destination, or the PDF/X-1a:2001 preset"
             ));
         }
         (!sentences.is_empty()).then(|| format!("{CMYK_DOCUMENT}{}", sentences.join("; and ")))
