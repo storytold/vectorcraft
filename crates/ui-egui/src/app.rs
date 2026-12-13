@@ -1,4 +1,5 @@
 use craft::automation::ControlChannel;
+use craft::color_ui::ui::InkDecimals;
 use craft::host::{AppInfo, Host, Wake};
 use craft::layers::ui::filter::ObjectsSearch;
 use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
@@ -75,6 +76,7 @@ impl VectorcraftApp {
     /// and the like). It registers the app's icon sets, starts cataloguing the installed fonts at
     /// once, gives Data Recovery the host's store and makes a view for each open document.
     pub fn new(mut session: Session, mut services: Services) -> Self {
+        session.subscribe_swatch_changes();
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::icons::register();
         craft::ui::primitives::register_app_icons(&super::icons::CLASSIC_ICONS);
@@ -1012,6 +1014,9 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     root.values.set(NumberLook::Inline);
     // The canvas's rulers carry no text or page ruler markers, so their strips are the framework's slim ones.
     root.values.set(RulerStrip::Slim);
+    // CMYK and Gray percents show and take up to two decimals ("74.61") in every row built on the framework's rule for
+    // an ink percent: the Color panel's, the Color Picker's CMYK fields and the gradient stop pop-up's.
+    root.values.set(InkDecimals::Hundredths);
     // Push buttons that ask for no look are filled tiles with no edge at rest, as production's were.
     root.values.set(PushButtonLook::Filled);
     // Every icon button that is on (the current tool, Snap, Guides, a panel toggle) shows production's highlight: the
