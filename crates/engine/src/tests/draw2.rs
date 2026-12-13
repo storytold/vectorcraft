@@ -1520,11 +1520,13 @@ fn curvature_edits_any_selected_path() {
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.select_tool("curvature", v).unwrap();
     let before = path(&s, id).subpaths[0].clone();
-    // Drag a point: only its two segments change.
+    // Drag a point: the nearby non-smooth anchors keep their outer handles.
     assert_eq!(gesture(&mut s, &[(350.0, 280.0), (360.0, 320.0), (370.0, 340.0)], Mods::default()), 1);
     let sp = path(&s, id).subpaths[0].clone();
     assert_eq!(sp.anchors[2].p, Point::new(370.0, 340.0));
-    assert_eq!((sp.segment(0), sp.segment(3)), (before.segment(0), before.segment(3)));
+    for (neighbor, segment) in [(1, 0), (3, 3)] {
+        assert_eq!(sp.segment(segment) == before.segment(segment), before.anchors[neighbor].kind != craft_geom::AnchorKind::Smooth);
+    }
     assert_eq!(s.doc().unwrap().selection.anchors.get(&id).map(|a| a.len()), Some(1), "the point is current");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(path(&s, id).subpaths[0], before);
@@ -1563,6 +1565,29 @@ fn curvature_edits_any_selected_path() {
     s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
     gesture(&mut s, &[(700.0, 550.0)], Mods::default());
     assert_eq!(paths(&s).len(), 2);
+}
+
+#[test]
+fn dragging_an_existing_curvature_point_reflows_the_bend_in_one_undo_step() {
+    let mut s = session();
+    let points = [(100, 240), (190, 170), (280, 250), (390, 170), (480, 240)];
+    let points: Vec<_> = points.iter().map(|&(x, y)| json!({"x": x, "y": y})).collect();
+    let id = NodeId(s.execute("path.curvature", &json!({"points": points})).unwrap()["id"].as_u64().unwrap());
+    let before = path(&s, id).subpaths[0].clone();
+    s.select_tool("curvature", view()).unwrap();
+    assert_eq!(gesture(&mut s, &[(280.0, 250.0), (295.0, 325.0), (302.0, 360.0)], Mods::default()), 1);
+    let after = path(&s, id).subpaths[0].clone();
+    assert_eq!(after.anchors[2].p, Point::new(302.0, 360.0));
+    for i in [0, 1, 3, 4] {
+        assert_eq!(after.anchors[i].p, before.anchors[i].p);
+    }
+    for segment in [0, 3] {
+        assert_ne!(after.segment(segment), before.segment(segment));
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(path(&s, id).subpaths[0], before);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(path(&s, id).subpaths[0], after);
 }
 
 #[test]

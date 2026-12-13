@@ -687,6 +687,17 @@ pub(crate) fn set_stops_keeping_models(app: &mut VectorcraftApp, stops: &[Gradie
     write_stops(app, json!({ "stops": stops_json(stops), "keepModel": true }), select, phase);
 }
 
+/// Write `stops` to the gradient behind the active proxy (live while dragging), as [`set_stops`] does without a stop to
+/// select, and return the edit's error. With `keep_model`, the stops keep the color models given, as
+/// [`set_stops_keeping_models`] does.
+pub(crate) fn try_set_stops(app: &mut VectorcraftApp, stops: &[GradientStop], keep_model: bool, phase: Live) -> Result<(), String> {
+    let mut params = json!({ "stops": stops_json(stops), "stroke": !app.session.fill_active });
+    if keep_model {
+        params["keepModel"] = json!(true);
+    }
+    super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)
+}
+
 /// Edit one stop on each targeted paint, selecting `select` when the gesture ends.
 pub(crate) fn edit_stop(
     app: &mut VectorcraftApp,
