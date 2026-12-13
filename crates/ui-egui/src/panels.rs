@@ -70,8 +70,8 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
 use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchRows, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, ListDrag, Pad, PopupKind, Props as _, Show as _, ShowCollection as _,
-    ShowContainer as _, Sizing, SpaceAction, Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, PopupKind, Props as _, Show as _,
+    ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
@@ -948,9 +948,9 @@ pub(crate) fn current_stroke(app: &VectorcraftApp) -> Option<StrokeLayer> {
     app.session.shown_stroke()
 }
 
-/// Which Stroke panel values the selection doesn't share and whether Align Stroke applies
-/// ([`vectorcraft_engine::DocState::stroke_mixed`]), cached per document revision. While the Type
-/// tool edits text, the selected characters' stroke shows as it is, and aligns to their glyphs.
+/// Returns which Stroke panel values the edited strokes do not share and whether Align Stroke applies
+/// ([`vectorcraft_engine::Session::stroke_mixed`]), cached by document revision and active Appearance row.
+/// While the Type tool edits text, the selected characters' stroke shows as it is, and aligns to their glyphs.
 /// While the Live Paint Bucket is active, the panel shows the one stroke it paints with, as it does
 /// with nothing selected.
 pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeMixed {
@@ -961,11 +961,11 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
         return StrokeMixed { can_align: true, ..Default::default() };
     }
     let Some(st) = app.session.active() else { return StrokeMixed::default() };
-    let key = (st.uid, st.revision);
-    match pstate::<Option<((u64, u64), StrokeMixed)>>(ctx, "stroke-mixed") {
+    let key = (st.uid, st.revision, app.session.appearance_item());
+    match pstate::<Option<((u64, u64, Option<usize>), StrokeMixed)>>(ctx, "stroke-mixed") {
         Some((k, mixed)) if k == key => mixed,
         _ => {
-            let mixed = st.stroke_mixed();
+            let mixed = app.session.stroke_mixed();
             set_pstate(ctx, "stroke-mixed", Some((key, mixed)));
             mixed
         }
@@ -1199,8 +1199,10 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
 
 /// The body of a Fill/Stroke chip popover: a Swatches / Color Mixer / Gradient toggle above that panel's body.
 /// The mixer is the Color panel, so its menu comes along: the color modes (Grayscale, RGB, HSB,
-/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). The mixer edits the gradient stop selected in the
-/// Gradient view, and a double-click on a stop there opens its color.
+/// CMYK, Web Safe RGB), Invert, Complement and the rest (#4249). Its Hide Options and Show Recent Colors set the
+/// pop-up's own view, not the Color panel's ([`color::Place`]). The mixer is a dock column wide with its options shown
+/// or hidden. It edits the gradient stop selected in the Gradient view, and a double-click on a stop there opens its
+/// color.
 fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let view = app.ui.paint_popover.map_or(ChipView::Swatches, |p| p.view);
     let mixer = view == ChipView::Mixer;
@@ -1219,7 +1221,7 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
         if mixer {
             let button = IconButton::new(IconId::new("menu")).label(tl!("Panel menu")).popup(PopupKind::Menu).show(ui).response;
             Menu::new(tl!("Panel menu")).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
-                PanelMenu::new(color::menu_rows(app), Vec::new()).show(ui);
+                PanelMenu::new(color::popup_menu_rows(), Vec::new()).show(ui);
             });
         }
     });
@@ -1228,7 +1230,9 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     Divider::horizontal().show(ui);
     match view {
-        ChipView::Mixer => color::show(app, ui),
+        ChipView::Mixer => {
+            Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| color::show_popup(app, ui));
+        }
         ChipView::Gradient => gradient::show(app, ui),
         ChipView::Swatches => swatches::popover(app, ui),
     }
@@ -1267,6 +1271,14 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
         // As the scrub's undo step was, the gesture's previews stay in their document when another becomes active.
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
+            // A drag that begins over a dialog's live preview takes its interaction over: the drag's preview replaces
+            // the dialog's, so the step is named for the drag, and commands from outside run inside it as they do in
+            // any panel's drag.
+            if it.dialog_preview && label != it.label {
+                it.label = label.to_string();
+                it.dialog = false;
+                it.dialog_preview = false;
+            }
         }
         let edit = app.session.preview(cmd, &params).map_err(|e| e.to_string());
         match &edit {
@@ -1747,6 +1759,8 @@ mod tests {
         assert_eq!(paint_params(&tint), json!({"swatch": "Ink", "tint": 50.0}), "a tint keeps its percentage");
     }
 }
+#[cfg(test)]
+mod tests_access_names;
 #[cfg(test)]
 mod tests_appearance;
 #[cfg(test)]

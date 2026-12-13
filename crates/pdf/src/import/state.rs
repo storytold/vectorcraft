@@ -356,7 +356,7 @@ pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps)
     }
     // To a hundredth of a point in the document, within reason at extreme scales.
     let tolerance = (0.01 / scale).clamp(1e-4, 1.0);
-    let mut out = kurbo::stroke(path.iter(), &style, &kurbo::StrokeOpts::default(), tolerance);
+    let mut out = vectorcraft_effects::stroke::expand(path, &style, tolerance);
     out.apply_affine(transform);
     (!out.elements().is_empty()).then_some(out)
 }

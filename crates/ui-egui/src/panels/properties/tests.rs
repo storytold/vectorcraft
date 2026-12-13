@@ -10,6 +10,123 @@ use crate::i18n::LangExt;
 use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
+#[test]
+fn selection_properties_focus_rejects_presentation_and_clears_pending_focus() {
+    let mut app = new_app();
+    let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
+    app.run("select.set", json!({"ids": [selected]})).unwrap();
+    let command = "window.focusSelectionProperties";
+    // All modes that show panels accept the request, including both full screen modes.
+    for mode in 0..3 {
+        app.run("view.screenMode", json!({"mode": mode})).unwrap();
+        app.run(command, json!({})).unwrap();
+        assert!(app.ui.properties_panel.focus_selection.is_some());
+    }
+    app.run("view.presentation", json!({})).unwrap();
+    app.run("window.panel.close", json!({"panel": "properties"})).unwrap();
+    let layout = crate::panel_docking::layout_of(&app.ui).clone();
+    let open_panel = app.ui.open_panel.clone();
+    assert_eq!(app.run(command, json!({})).unwrap_err(), "panels can't be shown in Presentation Mode");
+    assert!(app.ui.properties_panel.focus_selection.is_none(), "rejection leaves no deferred request");
+    assert_eq!(crate::panel_docking::layout_of(&app.ui), &layout, "rejection leaves Properties closed");
+    assert_eq!(app.ui.open_panel, open_panel, "rejection opens no flyout");
+    app.run("view.screenMode", json!({"mode": 0})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    assert!(panel.app().ui.properties_panel.focus_selection.is_none(), "leaving Presentation Mode cannot revive the request");
+    assert!(!panel.focused("Rotate"), "the rejected request cannot take keyboard focus later");
+    panel.app().run(command, json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(panel.focused("Rotate"));
+    panel.type_text("90");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let bounds = panel.app().run("document.node", json!({"id": selected, "summary": true})).unwrap()["bounds"].clone();
+    assert!(bounds["width"].as_f64().unwrap() < bounds["height"].as_f64().unwrap(), "a fresh request rotates the artwork: {bounds}");
+}
+
+#[test]
+fn selection_properties_focus_accepts_keyboard_input_and_discards_stale_requests() {
+    let mut app = new_app();
+    let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
+    let other = rect(&mut app, 120.0, 20.0, 80.0, 40.0);
+    app.run("select.set", json!({"ids": [selected.clone()]})).unwrap();
+    let mut panel = Panel::new(app, show);
+
+    let command = "window.focusSelectionProperties";
+    assert_eq!(panel.app().run(command, json!({})), Ok(json!({"field": "rotate"})));
+    panel.frame();
+    panel.frame();
+    panel.type_text("90");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let bounds = panel.app().run("document.node", json!({"id": selected, "summary": true})).unwrap()["bounds"].clone();
+    assert!((bounds["width"].as_f64().unwrap() - 40.0).abs() < 0.01, "{bounds}");
+
+    panel.app().run(command, json!({})).unwrap();
+    panel.app().run("select.set", json!({"ids": [other]})).unwrap();
+    panel.frame();
+    assert!(panel.app().ui.properties_panel.focus_selection.is_none());
+    panel.app().run("select.none", json!({})).unwrap();
+    assert!(panel.app().run(command, json!({})).is_err());
+}
+
+#[test]
+fn selection_properties_focus_cancels_when_properties_is_hidden() {
+    for (hide, params) in [
+        ("window.panel.close", json!({"panel": "properties"})),
+        ("window.panel.activate", json!({"panel": "layers"})),
+        ("window.collapseDock", json!({"collapsed": true})),
+        ("view.presentation", json!({})),
+    ] {
+        let mut app = new_app();
+        let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
+        app.run("select.set", json!({"ids": [selected]})).unwrap();
+        app.run("window.focusSelectionProperties", json!({})).unwrap();
+        // A failed close must preserve the request while Properties remains visible.
+        assert!(app.run("window.panel.close", json!({"panel": "missing"})).is_err());
+        assert!(app.ui.properties_panel.focus_selection.is_some());
+        app.run(hide, params).unwrap();
+        assert!(app.ui.properties_panel.focus_selection.is_none(), "{hide} must cancel pending focus");
+        app.run("view.screenMode", json!({"mode": 0})).unwrap();
+        app.run("window.collapseDock", json!({"collapsed": false})).unwrap();
+        app.run("window.panel.activate", json!({"panel": "properties"})).unwrap();
+        let mut panel = Panel::new(app, show);
+        assert!(!panel.focused("Rotate"), "reopening after {hide} cannot revive focus");
+        panel.app().run("window.focusSelectionProperties", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused("Rotate"), "a fresh request works after {hide}");
+    }
+}
+
+#[test]
+fn selection_properties_focus_tracks_anchor_and_segment_identity() {
+    for (command, key) in [("select.anchors", "anchors"), ("select.segments", "segments")] {
+        let mut app = new_app();
+        let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
+        app.run(command, json!({"id": selected, key: [[0, 0], [0, 1]]})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.app().run("window.focusSelectionProperties", json!({})).unwrap();
+        // A rejected selection edit leaves the original target intact.
+        assert!(panel.app().run(command, json!({"id": selected, key: [[0, 0], [0, 1]], "mode": "invalid"})).is_err());
+        assert!(panel.app().ui.properties_panel.focus_selection.is_some());
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused("Rotate"), "unchanged {key} accept focus");
+        panel.key(Key::Tab, Modifiers::NONE);
+        panel.app().run("window.focusSelectionProperties", json!({})).unwrap();
+        panel.app().run(command, json!({"id": selected, key: [[0, 1], [0, 2]]})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(panel.app().ui.properties_panel.focus_selection.is_none());
+        assert!(!panel.focused("Rotate"), "different {key} must cancel focus even with the same count");
+        panel.app().run("window.focusSelectionProperties", json!({})).unwrap();
+        panel.frame();
+        panel.frame();
+        assert!(panel.focused("Rotate"), "a fresh request accepts the changed {key}");
+    }
+}
+
 /// Two selected groups offer Ungroup and not Isolate Group. The same holds when a path is
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
 #[test]
@@ -2384,6 +2501,60 @@ fn objects_on_path_options_set_pivot_and_rotate_in_one_undo_step() {
         "both groups' Pivot"
     );
     assert_eq!(undo_depth(&panel.app()), depth + 1, "one undo step for both groups");
+}
+
+/// Releasing Rotate after an outside fill reapplies the angle to the rolled-back document.
+/// Repeated frames still skip redundant writes, and Escape keeps only the independent fill.
+#[test]
+fn a_rotate_scrub_keeps_its_angle_and_outside_fill_as_separate_steps() {
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::env::{ScrubDrags, with_env};
+    fn show_scrub(app: &mut VectorcraftApp, ui: &mut Ui) {
+        with_env(
+            ui,
+            |env| {
+                env.values.set(ScrubDrags::FieldAndLabel);
+            },
+            |ui| objects_on_path_options(app, ui),
+        );
+    }
+    for cancel in [false, true] {
+        let mut app = new_app();
+        let other = rect(&mut app, 10.0, 10.0, 10.0, 10.0);
+        let group = objects_on_path(&mut app, 150.0, 0.0);
+        let mut panel = Panel::new(app, show_scrub);
+        let base = undo_depth(&panel.app());
+        panel.drag_hold_role("Rotate", Role::SPIN_BUTTON, egui::vec2(30.0, 0.0));
+        let angle = pivot_rotate(&panel.app(), &group).1;
+        assert_ne!(angle, 0.0, "the scrub applies an angle");
+        let journaled = panel.app().session.journal.len();
+        panel.frame();
+        assert_eq!(panel.app().session.journal.len(), journaled, "unchanged Updates do not write again");
+        panel.app().run("paint.setFill", json!({"id": other, "color": "#ff0000"})).unwrap();
+        let filled = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other.as_u64().unwrap())).unwrap().appearance.clone();
+        if cancel {
+            panel.key(Key::Escape, Modifiers::NONE);
+        } else {
+            panel.release();
+        }
+        assert_eq!(pivot_rotate(&panel.app(), &group).1, if cancel { 0.0 } else { angle }, "the final angle survives Commit only");
+        assert_eq!(undo_depth(&panel.app()), base + if cancel { 1 } else { 2 }, "the fill has its own step");
+        if !cancel {
+            panel.app().run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(pivot_rotate(&panel.app(), &group).1, 0.0, "Undo restores the angle");
+        assert_eq!(
+            panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other.as_u64().unwrap())).unwrap().appearance,
+            filled,
+            "the fill survives undoing the angle"
+        );
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_ne!(
+            panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other.as_u64().unwrap())).unwrap().appearance,
+            filled,
+            "the next Undo restores the fill"
+        );
+    }
 }
 
 /// Clicks Rotate, selects its text and types `3+`, leaving the value unfinished.
