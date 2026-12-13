@@ -175,6 +175,7 @@ enum Press {
     /// places the third point and the circle passes through `snapped`. A press within
     /// [`REACH_PX`] of the first point, or one that snaps to it (`on_first`), is a press on it: let
     /// go there it places nothing, and dragged out it draws the circle on the diameter it drags out.
+    /// `on_first` keeps where it was pressed; a typed value overrides that behavior while typed.
     /// With `dragThird` off, a drag moves the second point and the release places it.
     Second { at: Point, snapped: Point, aim: Aim, from: Point, on_first: bool, dragged: bool },
     /// With `dragThird` off, the press after the second point was placed, at `at` (snapped). Let go
@@ -331,7 +332,8 @@ impl CircleTool {
     fn reaimed(&self, cx: &ToolContext) -> Option<Point> {
         let ready = self.reaim && self.value_box_open() && self.pointer.is_some();
         let aim = match self.press {
-            Some(Press::First { dragged: false, .. } | Press::Second { on_first: true, dragged: false, .. }) => None,
+            Some(Press::First { dragged: false, .. }) => None,
+            Some(Press::Second { on_first: true, dragged: false, .. }) if !self.values.is_typed() => None,
             Some(Press::Second { aim, dragged: false, .. }) => Some(aim),
             _ => self.aim,
         };
@@ -376,16 +378,19 @@ impl CircleTool {
     fn retype(&mut self, cx: &ToolContext) {
         let (Some(a), Some(aim)) = (self.first, self.aim) else { return };
         let p = self.second_at(cx, a, aim);
+        // With dragThird off, a dragged second point keeps the latest aim.
+        if !self.options.drag_third
+            && let Some(Press::Second { aim: pressed_aim, on_first: false, dragged: true, .. }) = &mut self.press
+        {
+            *pressed_aim = aim;
+        }
         // A release back at the press uses its saved aim with the current values.
         let pressed = match self.press {
             Some(Press::Second { aim, .. }) => Some(self.second_at(cx, a, aim)),
             _ => None,
         };
-        if let Some(Press::Second { at, on_first, .. }) = &mut self.press {
+        if let Some(Press::Second { at, .. }) = &mut self.press {
             *at = pressed.unwrap_or(p);
-            if self.values.is_typed() {
-                *on_first = false;
-            }
         }
         self.pointer = Some(p);
     }
@@ -466,7 +471,7 @@ impl CircleTool {
         match self.press {
             Some(Press::First { .. }) | None => out.extend(self.pointer.filter(|_| self.first.is_some())),
             // A press on the first point adds no point: a drag from it drags out a diameter.
-            Some(Press::Second { on_first: true, dragged, .. }) => out.extend(self.pointer.filter(|_| dragged)),
+            Some(Press::Second { on_first: true, dragged, .. }) if !self.values.is_typed() => out.extend(self.pointer.filter(|_| dragged)),
             // On two points, the second follows the pointer once the press has been dragged; until
             // then it is the pressed point, which a release within DRAG_PX draws through.
             Some(Press::Second { dragged: true, .. }) if self.on_two_points() => out.extend(self.pointer),
@@ -565,7 +570,7 @@ impl Tool for CircleTool {
                     }
                     Press::Second { at, aim, on_first, dragged, .. } => {
                         *dragged = false;
-                        (*at, *on_first, *aim)
+                        (*at, *on_first && !self.values.is_typed(), *aim)
                     }
                     // With `dragThird` off, a click on the third point's press: the point goes back
                     // to where it was pressed.
@@ -628,8 +633,7 @@ impl Tool for CircleTool {
                         let aim = self.aim_at(cx, ev.pos, snapped, leave.as_ref(), ev.mods);
                         self.aim = Some(aim);
                         let at = self.second_at(cx, a, aim);
-                        // With a value typed, a press there places the second point the box gives.
-                        let on_first = !self.values.is_typed() && (snapped == a || ev.pos.distance(a) <= cx.tol(REACH_PX));
+                        let on_first = snapped == a || ev.pos.distance(a) <= cx.tol(REACH_PX);
                         self.press = Some(Press::Second { at, snapped, aim, from: ev.pos, on_first, dragged: false });
                         self.pointer = Some(at);
                     }
@@ -756,7 +760,7 @@ impl Tool for CircleTool {
             // The circle shown, with an option set since the pointer moved. None shows once the
             // pointer left the canvas with nothing typed.
             ToolKey::Enter if open => {
-                let on_first = matches!(self.press, Some(Press::Second { on_first: true, dragged: false, .. }));
+                let on_first = matches!(self.press, Some(Press::Second { on_first: true, dragged: false, .. })) && !self.values.is_typed();
                 let aim = self.aim.filter(|_| self.pointer.is_some() && !on_first);
                 let second = self.reaimed(cx).or_else(|| self.first.zip(aim).map(|(a, aim)| self.second_at(cx, a, aim)));
                 return self.draw_shown(second);

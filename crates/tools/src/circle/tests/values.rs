@@ -385,6 +385,72 @@ fn a_typed_value_leaves_no_third_point() {
     assert_eq!(size_shown(&t.overlays(&cx)).as_deref(), Some("D: 100.00 pt"), "the label by the pointer");
 }
 
+/// Emptying a typed diameter during a held second drag keeps the dragged point with dragThird off.
+#[test]
+fn emptying_a_value_during_a_second_drag_keeps_the_dragged_point() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let first = Point::new(300.0, 300.0);
+    let to = Point::new(350.0, 400.0);
+    for enter in [true, false] {
+        let mut t = CircleTool::default();
+        t.set_option("dragThird", &json!(false));
+        assert!(click(&mut t, &cx, (first.x, first.y)).is_empty());
+        keys(&mut t, &cx, &["40"]);
+        assert!(t.pointer(&cx, &ev(PointerKind::Down, (400.0, 300.0), Mods::default())).is_empty());
+        assert!(t.pointer(&cx, &ev(PointerKind::Drag, (to.x, to.y), Mods::default())).is_empty());
+        keys(&mut t, &cx, &["Backspace", "Backspace"]);
+        assert!(!t.values.is_typed() && t.value_box_open());
+        assert_eq!(t.points(), vec![first, to]);
+        let shown = preview(&t.overlays(&cx)).unwrap();
+        let (center, radius) = circle_of(&[first, to]).unwrap();
+        assert!(close(shown.center(), center) && (shown.width() - 2.0 * radius).abs() < 1e-9);
+        let acts = if enter {
+            keys(&mut t, &cx, &["Enter"])
+        } else {
+            assert!(t.pointer(&cx, &ev(PointerKind::Up, (to.x, to.y), Mods::default())).is_empty());
+            assert_eq!(t.second.map(|(at, _)| at), Some(to));
+            click(&mut t, &cx, (to.x, to.y))
+        };
+        assert_eq!(acts, circle(&[(first.x, first.y), (to.x, to.y)]));
+    }
+}
+
+/// Emptying a size during a press on the first point restores the dragged-out diameter.
+#[test]
+fn emptying_a_value_during_a_press_on_the_first_point_restores_the_diameter() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    let first = Point::new(300.0, 300.0);
+    let to = Point::new(380.0, 360.0);
+    for drag_third in [true, false] {
+        for enter in [true, false] {
+            let mut t = CircleTool::default();
+            t.set_option("dragThird", &json!(drag_third));
+            assert!(click(&mut t, &cx, (first.x, first.y)).is_empty());
+            assert!(t.pointer(&cx, &ev(PointerKind::Down, (first.x, first.y), Mods::default())).is_empty());
+            keys(&mut t, &cx, &["40"]);
+            assert!(preview(&t.overlays(&cx)).is_some());
+            keys(&mut t, &cx, &["Backspace", "Backspace"]);
+            assert!(!t.values.is_typed() && t.value_box_open());
+            assert_eq!(t.first, Some(first));
+            assert_eq!(t.points(), vec![first]);
+            assert!(preview(&t.overlays(&cx)).is_none());
+            assert!(t.pointer(&cx, &ev(PointerKind::Drag, (to.x, to.y), Mods::default())).is_empty());
+            assert_eq!(t.first, Some(first));
+            assert_eq!(t.points(), vec![first, to]);
+            assert!(t.value_box_open());
+            let shown = preview(&t.overlays(&cx)).unwrap();
+            let (center, radius) = circle_of(&[first, to]).unwrap();
+            assert!(close(shown.center(), center) && (shown.width() - 2.0 * radius).abs() < 1e-9);
+            let acts = if enter { keys(&mut t, &cx, &["Enter"]) } else { t.pointer(&cx, &ev(PointerKind::Up, (to.x, to.y), Mods::default())) };
+            assert_eq!(acts, circle(&[(first.x, first.y), (to.x, to.y)]));
+        }
+    }
+}
+
 /// A value typed while the first drag is held is the circle its release draws.
 #[test]
 fn a_value_typed_during_the_drag_holds_at_the_release() {
