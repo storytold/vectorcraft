@@ -457,7 +457,7 @@ pub(crate) fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
         let link = crate::panels::option_link(tl!("Paragraph:")).tooltip(tl!("Paragraph options")).show(ui);
         Popover::new(tl!("Paragraph"), Bind::kept())
             .overlay(|overlay| overlay.opened_by(&link.response, Trigger::Click))
-            .show(ui, |ui, _| show(app, ui));
+            .show(ui, |ui, _| super::popup_view::show(app, ui, show));
     });
     Row::new().fit_rank(crate::chrome::rank::TYPE).show(ui, |ui, _| alignment_toggles(app, ui, CONTROL_BAR_ALIGNMENTS));
     true

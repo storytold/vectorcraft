@@ -716,14 +716,17 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
         if warned {
             status = saved_status(r["path"].as_str().unwrap_or(shown), &r);
         }
+        let notes = notes_of(&r);
         if open_location
             && let Some(first) = first
             && let Err(e) = reveal_path(app, &first)
         {
-            let e = if hidden.is_some() { e.replace(folder, shown) } else { e };
-            status = format!("{status} ({e})");
+            let error = if hidden.is_some() { e.replace(folder, shown) } else { e };
+            show_with_notes(app, format!("{status} ({error})"), notes);
+            app.ui.status_reveal_error = Some((status, error));
+        } else {
+            show_with_notes(app, status, notes);
         }
-        show_with_notes(app, status, notes_of(&r));
     } else if let Some(download) = app.services.download.as_mut() {
         // A browser download has no folders: a file from a sub-folder (`2x/Logo@2x.png`) is named alone.
         let returned: Vec<(&str, &str)> = returned.iter().map(|(name, data)| (name.rsplit('/').next().unwrap_or(name), *data)).collect();

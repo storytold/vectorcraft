@@ -1330,11 +1330,12 @@ impl Plot {
         }
         if self.unknown > 0 {
             let n = self.unknown;
-            self.warnings.push(format!(
-                "{n} instruction{} of kinds VectorCraft doesn't read {} skipped",
-                if n == 1 { "" } else { "s" },
-                if n == 1 { "was" } else { "were" }
-            ));
+            let skipped = if n == 1 {
+                format!("{n} instruction of kinds VectorCraft doesn't read was skipped")
+            } else {
+                format!("{n} instructions of kinds VectorCraft doesn't read were skipped")
+            };
+            self.warnings.push(skipped);
         }
         self
     }

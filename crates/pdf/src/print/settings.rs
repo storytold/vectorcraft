@@ -332,7 +332,7 @@ pub struct PrintSettings {
     /// Leave out artboards with no art that prints.
     pub skip_blank: bool,
     pub media: Media,
-    /// Custom paper size (pt).
+    /// Custom paper size (pt), each side from [`MIN_PAPER_SIDE`] to [`MAX_PAPER_SIDE`].
     pub width: f64,
     pub height: f64,
     pub orientation: Orientation,
@@ -646,14 +646,22 @@ pub const MAX_COPIES: u32 = 999;
 /// The highest [`PrintAdvanced::bitmap_resolution`] (ppi).
 pub const MAX_BITMAP_RESOLUTION: f64 = 9600.0;
 
+/// The shortest side a custom paper can have (pt): the smallest page side PDF allows (ISO
+/// 32000-1, Annex C.2).
+pub const MIN_PAPER_SIDE: f64 = 3.0;
+
+/// The longest side a custom paper can have (pt): 200 in, the largest page side PDF allows
+/// without a `UserUnit`.
+pub const MAX_PAPER_SIDE: f64 = 14_400.0;
+
 impl PrintSettings {
     /// Refuse values out of range (ranges and tile overlap are checked against the document when
     /// it prints).
     pub fn check(&self) -> Result<(), PdfError> {
         within("copies", self.copies as f64, 1.0, MAX_COPIES as f64, "")?;
         if self.media == Media::Custom {
-            within("width", self.width, 72.0, 14_400.0, " pt")?;
-            within("height", self.height, 72.0, 14_400.0, " pt")?;
+            within("width", self.width, MIN_PAPER_SIDE, MAX_PAPER_SIDE, " pt")?;
+            within("height", self.height, MIN_PAPER_SIDE, MAX_PAPER_SIDE, " pt")?;
         }
         within("placement.x", self.placement.x, -14_400.0, 14_400.0, " pt")?;
         within("placement.y", self.placement.y, -14_400.0, 14_400.0, " pt")?;
