@@ -44,6 +44,17 @@ fn constant_width(regions: Option<&[Region]>) -> bool {
     regions.is_some_and(|r| r.iter().all(|r| (r.rect || r.polys.is_empty()) && r.wraps.is_empty()))
 }
 
+/// Advance removed at the start of the current line. A custom gap can add space instead.
+fn line_start_credit(para: &ParaStyle, glyph: &SGlyph, rtl: bool) -> f64 {
+    if rtl {
+        return 0.0;
+    }
+    if let Some(credit) = para.mojikumi_set.as_ref().and_then(|set| mojikumi::start_credit(set, glyph)) {
+        return credit;
+    }
+    if MojikumiRules::of(para.mojikumi).flush_start && glyph.lead <= 0.0 { punct_half(glyph, Punct::Opening).unwrap_or(0.0) } else { 0.0 }
+}
+
 /// Every-line composition of paragraph glyphs `sg` if applicable (area text, justified or ragged,
 /// in any frame shape, with or without text wrap); `None` falls back to the greedy single-line
 /// composer. With `continued`, the paragraph continues from the frame before,
@@ -95,10 +106,7 @@ fn compose_para(
     let total: f64 = sg.iter().map(|g| g.adv).sum();
     // The same rule as the line loop below: an opening bracket starting a wrapped line gives up
     // the space before it.
-    let start_credit = |i: usize| {
-        let flush = !rtl && MojikumiRules::of(para.mojikumi).flush_start;
-        sg.get(i).filter(|g| flush && g.lead <= 0.0).and_then(|g| punct_half(g, Punct::Opening)).unwrap_or(0.0)
-    };
+    let start_credit = |i: usize| sg.get(i).map_or(0.0, |glyph| line_start_credit(para, glyph, rtl));
     let mut sim = pen.clone();
     let mut widths = vec![];
     let mut acc = 0.0;
@@ -468,14 +476,10 @@ fn place_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, context: &mut PlacementC
     // Mojikumi: an opening bracket starting a line is set flush with the line's start (the
     // space before it goes), and the line has that much more room. At a paragraph's start
     // that is the first-line indent: JIS X 4051's principle (JLREQ 3.1.5, Figure 71 ①).
-    if !*rtl
-        && MojikumiRules::of(para.mojikumi).flush_start
-        && let Some(glyph) = sg.get_mut(*i)
-        && glyph.lead <= 0.0
-        && let Some(half) = punct_half(glyph, Punct::Opening)
-    {
-        glyph.adv -= half;
-        glyph.lead += half;
+    if let Some(glyph) = sg.get_mut(*i) {
+        let credit = line_start_credit(para, glyph, *rtl);
+        glyph.adv -= credit;
+        glyph.lead += credit;
     }
     // The line's first word, as narrow as the line sets it at both ends.
     let kinsoku = KinsokuRules::of(para);

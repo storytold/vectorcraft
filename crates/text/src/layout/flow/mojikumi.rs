@@ -40,6 +40,14 @@ fn leading_space(glyph: &SGlyph) -> f64 {
     (space - glyph.lead).max(0.0)
 }
 
+/// Removes the difference between the glyph's remaining leading space and the custom line-start gap.
+pub(super) fn start_credit(set: &MojikumiSet, glyph: &SGlyph) -> Option<f64> {
+    let rule = set.spacing(MojikumiClass::LineStart, class(glyph)?)?;
+    let desired = rule.ems()[1] * glyph.spacing_em;
+    let credit = leading_space(glyph) - desired;
+    credit.is_finite().then(|| credit.min(glyph.adv.max(0.0)))
+}
+
 /// Preferred advance change and the remaining room to adjust one controlled gap.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PairSpacing {
@@ -132,6 +140,23 @@ mod tests {
         assert_eq!(custom.glyphs.len(), 2);
         assert!((custom.glyphs[1].origin.x - original.glyphs[1].origin.x - 5.0).abs() < 0.01);
         assert!((custom.glyphs[1].advance - original.glyphs[1].advance - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn custom_mojikumi_line_start_moves_the_first_glyph_and_its_following_text() {
+        use MojikumiClass::{LineStart, WesternLetter};
+
+        let mut text = TextObject::point(Point::ZERO, "A1", CharStyle { size: 20.0, ..CharStyle::default() });
+        let original = layout(FontDb::global(), &text);
+        let mut set = MojikumiSet::new("Test spacing".into(), Mojikumi::None);
+        set.set_spacing(LineStart, WesternLetter, MojikumiSpacing::new(200, 200, 200, 0).unwrap());
+        text.para.mojikumi_set = Some(Arc::new(set));
+
+        let custom = layout(FontDb::global(), &text);
+        let first_shift = custom.glyphs[0].outline.bounding_box().x0 - original.glyphs[0].outline.bounding_box().x0;
+        let next_shift = custom.glyphs[1].origin.x - original.glyphs[1].origin.x;
+        assert!((first_shift - 4.0).abs() < 0.01);
+        assert!((next_shift - 4.0).abs() < 0.01);
     }
 
     #[test]
