@@ -475,6 +475,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str) -> bool {
         // A browser preview opens a file, and the web build has none to open.
         "file.saveForWeb.browser" | "file.export.svg.browser" => app.session.active().is_some() && !crate::io::is_web(app),
         "file.exportSelection" => app.session.active().is_some_and(|d| !d.selection.is_empty()),
+        "ui.collectForExport" => app.session.active().is_some(),
         "css.copy" | "css.exportFile" => app.session.active().is_some(),
         "print.printerSetup" => app.services.print.as_ref().is_some_and(|s| s.has_setup()),
         // Trim View hides the guides and the grid while it is on, so their Show/Hide items wait
