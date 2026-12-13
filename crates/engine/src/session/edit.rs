@@ -207,7 +207,7 @@ impl Session {
         let mut bound_art = vec![];
         // Objects attached to a path follow it, and dimensions follow the art they measure.
         let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection);
-        let result = match edited.and_then(|v| {
+        let result = match edited.map(|v| {
             let doc = Arc::make_mut(&mut st.doc);
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
@@ -227,7 +227,7 @@ impl Session {
                 cmd::keep_aligned_in(doc, &placed);
             }
             let bound_art = bound_art.into_iter().map(|id| (id, bound_node(&st.doc, id))).collect::<Vec<_>>();
-            Ok((v, bound_art))
+            (v, bound_art)
         }) {
             Ok((v, bound_art)) => match refresh_shaper_and_dimensions(&before, Arc::make_mut(&mut st.doc)) {
                 Err(e) => Err(e),

@@ -367,12 +367,12 @@ impl PlacementOrder {
                     rerouted[step] = change.path.is_some();
                     change.apply(Arc::make_mut(doc), route.id, selection);
                 }
-            } else if let Some(&(group, guide)) = self.groups.get(step - routes.len()) {
-                if rerouted[guide] {
-                    let doc = Arc::make_mut(doc);
-                    let placed = super::objects_on_path::place_groups(doc, &[group]);
-                    super::keep_aligned_in(doc, &placed);
-                }
+            } else if let Some(&(group, guide)) = self.groups.get(step - routes.len())
+                && rerouted[guide]
+            {
+                let doc = Arc::make_mut(doc);
+                let placed = super::objects_on_path::place_groups(doc, &[group]);
+                super::keep_aligned_in(doc, &placed);
             }
         }
         before_route
