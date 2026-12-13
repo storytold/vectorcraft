@@ -2,7 +2,7 @@
 //! SVG's `<metadata>` beside the native document: an import of the SVG as plain art restores them
 //! (#4646), where the art is. All SVG inputs here are synthetic and authored for these tests.
 
-use craft_geom::{Rect, shapes};
+use craft_geom::{Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Artboard, Document, Guide, Node, Unit};
 use vectorcraft_svg::{ExportOptions, export, export_full, import};
@@ -50,6 +50,111 @@ fn units_and_guides_reopen_where_the_art_is() {
         vec![(true, 30.0, None, Some(layer)), (false, 20.0, Some(board), Some(layer)), (false, 70.0, None, Some(layer))],
         "the second artboard's guide stays with its artboard, which the file doesn't hold"
     );
+}
+
+/// Angled ruler guides, on the canvas and on an artboard, reopen at their angles along the same lines, where the art is.
+#[test]
+fn angled_guides_reopen_at_their_angles() {
+    let mut d = doc();
+    let layer = d.layers[0].id;
+    let through = |angle: f64, p: Point| {
+        let g = Guide { angle, ..Guide::new(false, 0.0) };
+        Guide { pos: g.normal().dot(p.to_vec2()), ..g }
+    };
+    d.add_ruler_guide(&Guide { layer: Some(layer), ..through(30.0, Point::new(130.0, 70.0)) });
+    d.add_ruler_guide(&Guide { artboard: Some(1), ..through(-60.0, Point::new(200.0, 100.0)) });
+    let svg = export(&d, &on());
+    assert_eq!(svg.matches("orientation=\"angled\"").count(), 2, "{svg}");
+    let back = import(&svg).unwrap();
+    let angled: Vec<_> = back.ruler_guides().into_iter().filter(|g| g.slant().is_some()).collect();
+    let [canvas, board] = &angled[..] else { panic!("two angled guides: {:?}", back.ruler_guides()) };
+    // The file's user space starts at the artboard's corner, as the art does.
+    assert!((canvas.angle - 30.0).abs() < 1e-6 && canvas.offset(Point::new(30.0, 20.0)).abs() < 1e-3, "{canvas:?}");
+    assert_eq!((canvas.artboard, canvas.layer), (None, Some(back.layers[0].id)));
+    assert!((board.angle + 60.0).abs() < 1e-6 && board.offset(Point::new(100.0, 50.0)).abs() < 1e-3, "{board:?}");
+    assert_eq!(board.artboard, Some(back.artboards[0].id));
+}
+
+/// A root transform moves, scales and turns an angled guide's line as it does the art's: the guide comes back vertical,
+/// horizontal or angled as its line runs. A transform that collapses the line leaves the guide out with a warning, and an
+/// angled guide without an angle is skipped.
+#[test]
+fn angled_settings_guides_follow_the_root_transform() {
+    let svg = |transform: &str, guide: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" transform="{transform}"><metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">{guide}</vc:settings></metadata></svg>"#
+        )
+    };
+    let guide = r#"<vc:guide orientation="angled" position="0" angle="45"/>"#;
+    let steep = 2_f64.atan().to_degrees();
+    for (transform, vertical, angle, on) in [
+        ("", false, 45.0, Point::new(5.0, -5.0)),
+        ("translate(10 20)", false, 45.0, Point::new(15.0, 15.0)),
+        ("scale(1 2)", false, steep, Point::new(5.0, -10.0)),
+        ("rotate(90)", false, -45.0, Point::new(5.0, 5.0)),
+        ("scale(0 1)", true, 0.0, Point::new(0.0, 7.0)),
+    ] {
+        let (d, warnings) = vectorcraft_svg::import_with_report(&svg(transform, guide)).unwrap();
+        let [g] = &d.ruler_guides()[..] else { panic!("{transform}: {:?}", d.ruler_guides()) };
+        assert_eq!(g.vertical, vertical, "{transform}: {g:?}");
+        assert!((g.slant().unwrap_or(0.0) - angle).abs() < 1e-6 && g.offset(on).abs() < 1e-6, "{transform}: {g:?}");
+        assert!(warnings.is_empty(), "{transform}: {warnings:?}");
+    }
+    // A large translation with a small scale keeps the line: a slope of 0.4 through the origin crosses x 0 at y 50.
+    let shallow = 0.4_f64.atan().to_degrees();
+    let far = format!(r#"<vc:guide orientation="angled" position="0" angle="{shallow}"/>"#);
+    let (d, warnings) = vectorcraft_svg::import_with_report(&svg("translate(3000000 -1199950) scale(0.00001)", &far)).unwrap();
+    let [g] = &d.ruler_guides()[..] else { panic!("{:?}", d.ruler_guides()) };
+    assert!((g.angle - shallow).abs() < 1e-6 && g.offset(Point::new(0.0, 50.0)).abs() < 1e-6, "{g:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let shifted = r#"<vc:guide orientation="angled" position="1000000" angle="45"/>"#;
+    for (transform, slope) in [("matrix(1099511627776 1099511627776 0 0 0 50)", 1.0_f64), ("matrix(1099511627776 5497558138880 0 0 0 50)", 5.0)] {
+        let (d, warnings) = vectorcraft_svg::import_with_report(&svg(transform, shifted)).unwrap();
+        let [g] = &d.ruler_guides()[..] else { panic!("{transform}: {:?}, {warnings:?}", d.ruler_guides()) };
+        assert!((g.angle + slope.atan().to_degrees()).abs() < 1e-6 && g.offset(Point::new(0.0, 50.0)).abs() < 1e-6, "{transform}: {g:?}");
+        assert!(warnings.is_empty(), "{transform}: {warnings:?}");
+    }
+    let near_kernel = r#"<vc:guide orientation="angled" position="0" angle="45.0000000000001"/>"#;
+    let (d, warnings) = vectorcraft_svg::import_with_report(&svg("matrix(1 1 1 1 0 0)", near_kernel)).unwrap();
+    let [g] = &d.ruler_guides()[..] else { panic!("{:?}, {warnings:?}", d.ruler_guides()) };
+    assert!((g.angle + 45.0).abs() < 1e-6 && g.offset(Point::ZERO).abs() < 1e-6, "{g:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for pos in [-vectorcraft_doc::MAX_COORD, vectorcraft_doc::MAX_COORD] {
+        let at_limit = format!(r#"<vc:guide orientation="angled" position="{pos}" angle="10"/>"#);
+        let (d, warnings) = vectorcraft_svg::import_with_report(&svg("", &at_limit)).unwrap();
+        let [g] = &d.ruler_guides()[..] else { panic!("{pos}: {:?}, {warnings:?}", d.ruler_guides()) };
+        assert!((g.angle - 10.0).abs() < 1e-6 && (g.pos - pos).abs() < 1e-6 && g.pos.abs() <= vectorcraft_doc::MAX_COORD, "{g:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+    // A transform that lays a 45° guide nearly flat puts it where its line crosses x 0: at y 100√2 for position 100.
+    let flat = r#"<vc:guide orientation="angled" position="100" angle="45"/>"#;
+    let (d, warnings) = vectorcraft_svg::import_with_report(&svg("scale(2000000000 1)", flat)).unwrap();
+    let [g] = &d.ruler_guides()[..] else { panic!("{:?}", d.ruler_guides()) };
+    assert!(!g.vertical && (g.pos - 100.0 * 2_f64.sqrt()).abs() < 1e-3, "{g:?}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // A strong squeeze that keeps the line apart turns it rather than dropping it.
+    let tiny = 1e-14_f64;
+    let squeezed = format!(r#"<vc:guide orientation="angled" position="0" angle="{tiny}"/>"#);
+    let (d, warnings) = vectorcraft_svg::import_with_report(&svg("scale(0.000001 1000000000)", &squeezed)).unwrap();
+    let [g] = &d.ruler_guides()[..] else { panic!("{:?}, {warnings:?}", d.ruler_guides()) };
+    let turned = (1e9 * tiny.to_radians().sin()).atan2(1e-6 * tiny.to_radians().cos()).to_degrees();
+    assert!((g.angle - turned).abs() < 1e-6 && g.offset(Point::ZERO).abs() < 1e-6, "{g:?}, {turned}");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for (transform, guide) in
+        [("scale(0)", guide), ("matrix(1 1 1 1 0 0)", guide), ("scale(1 0)", r#"<vc:guide orientation="angled" position="0" angle="90"/>"#)]
+    {
+        let (d, warnings) = vectorcraft_svg::import_with_report(&svg(transform, guide)).unwrap();
+        assert!(d.ruler_guides().is_empty(), "{transform}: {:?}", d.ruler_guides());
+        assert!(warnings.iter().any(|w| w.contains("root transform")), "{transform}: {warnings:?}");
+    }
+    for damaged in [
+        r#"<vc:guide orientation="angled" position="0"/>"#,
+        r#"<vc:guide orientation="angled" position="0" angle="NaN"/>"#,
+        r#"<vc:guide orientation="angled" position="4000000.000001" angle="10"/>"#,
+    ] {
+        let (d, warnings) = vectorcraft_svg::import_with_report(&svg("", damaged)).unwrap();
+        assert!(d.ruler_guides().is_empty() && warnings.is_empty(), "{damaged}: {:?}, {warnings:?}", d.ruler_guides());
+    }
 }
 
 /// Written at the bounds of all art (no artboard), the file keeps every guide where it was

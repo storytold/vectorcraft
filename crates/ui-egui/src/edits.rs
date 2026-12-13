@@ -448,7 +448,7 @@ mod tests {
 
     fn app() -> VectorcraftApp {
         let mut app = VectorcraftApp::new(Session::new(), Services::default());
-        app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+        app.run("file.new", json!({"width": 200, "height": 100, "created": null})).unwrap();
         app
     }
 
@@ -657,6 +657,9 @@ mod tests {
         for (settle, reason) in [(false, None), (true, None), (true, Some(CancelReason::Escape)), (true, Some(CancelReason::Removed))] {
             let (mut a, _, _) = rectangle_app();
             let (mut expected, _, _) = rectangle_app();
+            // The independently opened documents can fall on different clock seconds.
+            let created = a.session.active().unwrap().doc.metadata.created;
+            Arc::make_mut(&mut expected.session.active_mut().unwrap().doc).metadata.created = created;
             let base = steps(&a);
             let id = GestureId::new(1);
             shear(&mut a, EditEvent::begin(id, Mixed::Same(Some(0.0)), Arc::from("Shear"), None));
