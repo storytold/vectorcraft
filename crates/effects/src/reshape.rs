@@ -3706,7 +3706,8 @@ fn group_marks(
             let layer = matches!(n.kind, NodeKind::Layer { .. });
             // A clip group whose clipping type's strokes paint around it is measured as that clip
             // group: the strokes outside the clip do not widen it ([`clip_bounds`]).
-            let clip = *clip || painted_clip_inner(n).is_some();
+            let inner = painted_clip_inner(n);
+            let clip_index = inner.and_then(|inner| children.iter().position(|c| std::ptr::eq(&**c, inner))).or((*clip).then_some(0));
             let skip = children.len().saturating_sub(n.editing_children().len());
             let (mut bounds, mut held) = (None, false);
             for (i, c) in children.iter().enumerate() {
@@ -3717,7 +3718,7 @@ fn group_marks(
                 }
                 at.pop();
                 // Only members measured in the bounds hold the group's gradients in place.
-                let counts = if clip { i == 0 } else { i >= skip && (c.visible || !layer) };
+                let counts = if let Some(index) = clip_index { i == index } else { i >= skip && (c.visible || !layer) };
                 if counts {
                     bounds = craft_geom::union_opt(bounds, b);
                     held |= h;
@@ -4225,4 +4226,26 @@ fn set_geometry(n: &mut Node, path: PathData, rule: FillRule) {
     } else {
         NodeKind::Path { path, rule, live: None, clipping, guide: false }
     };
+}
+
+#[cfg(test)]
+mod review11_marks {
+    use super::*;
+
+    /// Wrapper and ancestor gradients measure the inner clip even when the frame comes first.
+    #[test]
+    fn review11_wrapper_gradient_bounds() {
+        let shape = |id, r| Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(r), Appearance::default_art()));
+        let frame = shape(1, Rect::new(0.0, 0.0, 200.0, 100.0));
+        let glyphs = shape(1, Rect::new(20.0, 20.0, 40.0, 60.0));
+        let mut inner = Node::group(NodeId(2), vec![glyphs]);
+        inner.set_clips(true);
+        let wrapper = Node::group(NodeId(2), vec![frame, Arc::new(inner)]);
+        let ancestor = Node::group(NodeId(3), vec![Arc::new(wrapper)]);
+        let actual = group_marks(&ancestor, &mut vec![], &HashSet::new(), None, &mut vec![]).0;
+        assert_eq!(actual, clip_bounds(&ancestor));
+        assert!(actual.unwrap().width() < 200.0);
+        let empty = Node::group(NodeId(4), vec![]);
+        assert!(group_marks(&empty, &mut vec![], &HashSet::new(), None, &mut vec![]).0.is_none());
+    }
 }

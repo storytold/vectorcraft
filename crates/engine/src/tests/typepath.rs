@@ -2512,3 +2512,243 @@ fn review10_named_freeform_point_tracks_its_frame_and_row() {
     .unwrap();
     assert_eq!(s.selected_freeform_point(), None, "the mark on B must not appear on A's annotator");
 }
+
+/// An unsupported singular target cannot bypass the frame-copy guard.
+#[test]
+fn review11_copy_target_guard() {
+    let mut s = session();
+    let id = area(&mut s);
+    let source = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    let before = text(&s, id);
+    let undo = undo_len(&s);
+    assert!(s.execute("appearance.copyFrom", &json!({"source": source.0, "id": source.0})).is_err());
+    assert!(s.replay("appearance.copyFrom", &json!({"source": source.0, "id": source.0, "ids": null})).is_err());
+    assert_eq!(text(&s, id), before);
+    assert_eq!(undo_len(&s), undo);
+    s.execute("appearance.copyFrom", &json!({"source": source.0, "ids": [id.0]})).unwrap();
+    s.execute("appearance.copyFrom", &json!({"source": source.0, "defaultsOnly": true})).unwrap();
+}
+
+/// Stroke-row identity survives both first-fill insertion and replacement of the frame stack.
+#[test]
+fn review11_frame_insert_history() {
+    review11_frame_row_history(false);
+}
+
+#[test]
+fn review11_frame_reset_history() {
+    review11_frame_row_history(true);
+}
+
+fn review11_frame_row_history(reset: bool) {
+    {
+        let mut s = session();
+        let id = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        let (command, params) = if reset { ("paint.default", json!({})) } else { ("paint.setFill", json!({"color": "#0000ff"})) };
+        s.execute(command, &params).unwrap();
+        let after = s.appearance_item();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), Some(0), "{command}: undo restores stroke");
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.appearance_item(), after, "{command}: redo follows the row");
+        if !reset {
+            let undo = undo_len(&s);
+            s.execute(command, &params).unwrap();
+            assert_eq!(undo_len(&s), undo);
+            assert_eq!(s.appearance_item(), after);
+        }
+    }
+}
+
+/// Creating a radial stroke places it before applying its aspect; stop-only edits do not create rows.
+#[test]
+fn review11_missing_stroke_gradient_geometry() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": true, "stop": {"index": 0, "color": "#ffffff"}})).unwrap();
+    assert!(type_path(&s, id).stroke().is_none());
+    s.execute("paint.editGradient", &json!({"stroke": true, "kind": "radial", "aspect": 50})).unwrap();
+    let first = type_path(&s, id).stroke_paint();
+    assert!(matches!(&first, Paint::Gradient(g) if g.geom.is_some_and(|geom| (geom.aspect - 0.5).abs() < 1e-6)));
+    s.execute("paint.editGradient", &json!({"stroke": true, "aspect": 80})).unwrap();
+    assert_ne!(type_path(&s, id).stroke_paint(), first);
+    let before = text(&s, id);
+    assert!(s.execute("paint.editGradient", &json!({"stroke": true, "aspect": -50})).is_err());
+    assert_eq!(text(&s, id), before);
+}
+
+/// A missing stroke and an existing unpainted row start from the same ramp, edited once.
+#[test]
+fn review12_missing_stroke_gradient_edits_once() {
+    fn setup(existing: bool, custom_default: bool) -> (Session, NodeId) {
+        let mut s = session();
+        if custom_default {
+            s.execute(
+                "paint.editGradient",
+                &json!({"stroke": true, "defaultsOnly": true,
+                    "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}),
+            )
+            .unwrap();
+        }
+        let id = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        if existing {
+            s.edit("Unpainted frame stroke", |d, _| {
+                let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+                t.type_path_paint.get_or_insert_with(|| Box::new(Appearance::default())).set_stroke(Paint::None);
+                Ok(())
+            })
+            .unwrap();
+        }
+        (s, id)
+    }
+    for existing in [false, true] {
+        for custom_default in [false, true] {
+            let (mut control, control_id) = setup(true, custom_default);
+            control.execute("paint.editGradient", &json!({"stroke": true})).unwrap();
+            let Paint::Gradient(base) = type_path(&control, control_id).stroke_paint() else { panic!("gradient") };
+            let (mut s, id) = setup(existing, custom_default);
+            let before = text(&s, id);
+            let undo = undo_len(&s);
+            s.execute("paint.editGradient", &json!({"stroke": true, "reverse": true})).unwrap();
+            let Paint::Gradient(after) = type_path(&s, id).stroke_paint() else { panic!("gradient") };
+            assert_ne!(after.gradient, base.gradient, "reverse must change the ramp");
+            for t in [0.0, 0.25, 0.75, 1.0] {
+                assert_eq!(
+                    after.gradient.sample(t).0,
+                    base.gradient.sample(1.0 - t).0,
+                    "existing={existing}, custom_default={custom_default}, sample={t}"
+                );
+            }
+            assert!(type_path(&s, id).stroke_width() > 0.0);
+            assert_eq!(text(&s, id).runs, before.runs);
+            assert_eq!(undo_len(&s), undo + 1);
+            let edited = text(&s, id);
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(text(&s, id), before);
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(text(&s, id), edited);
+        }
+    }
+}
+
+/// Implicit queries report the frame row, while explicit IDs report the text object.
+#[test]
+fn review11_transparency_query_target() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 40, "blend": "Multiply"})).unwrap();
+    let row = s.execute("transparency.info", &json!({})).unwrap();
+    assert_eq!(row["opacity"], json!(40.0));
+    assert_eq!(s.replay("transparency.info", &json!({"ids": null, "id": null})).unwrap(), row);
+    s.execute("paint.none", &json!({})).unwrap();
+    assert_eq!(s.execute("transparency.info", &json!({})).unwrap(), row);
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let object = s.execute("transparency.info", &json!({"id": id.0})).unwrap();
+    assert_eq!(object["opacity"], json!(100.0));
+    assert_ne!(row["blend"], object["blend"]);
+    assert!(s.execute("appearance.setActiveItem", &json!({"index": 999})).is_err());
+    assert_eq!(s.execute("transparency.info", &json!({})).unwrap(), row);
+    s.execute("appearance.setActiveItem", &json!({"index": null})).unwrap();
+    assert!(s.execute("transparency.info", &json!({})).unwrap()["opacity"].is_null());
+    let other = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [other.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 60})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0, other.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let mixed = s.execute("transparency.info", &json!({})).unwrap();
+    assert!(mixed["opacity"].is_null() && mixed["blend"].is_null());
+    let missing = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [missing.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0, missing.0]})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert_eq!(s.execute("transparency.info", &json!({})).unwrap()["opacity"], json!(40.0));
+}
+
+/// A displayed mark belongs to one frame and one paint kind, including without an explicit index.
+#[test]
+fn review11_freeform_kind_owner() {
+    review11_freeform_mark_target(true);
+}
+
+#[test]
+fn review11_freeform_displayed_target() {
+    review11_freeform_mark_target(false);
+}
+
+fn review11_freeform_mark_target(check_kind: bool) {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [b.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    s.execute("paint.editGradient", &json!({"stroke": true, "kind": "freeform"})).unwrap();
+    let ids = if check_kind { vec![b.0] } else { vec![a.0, b.0] };
+    s.execute("select.typePath", &json!({"ids": ids})).unwrap();
+    s.fill_active = true;
+    s.execute("paint.freeform.selectPoint", &json!({"typePath": b.0, "index": 1})).unwrap();
+    let before_a = text(&s, a);
+    let before_b = text(&s, b);
+    if check_kind {
+        assert!(s.execute("paint.freeform.setPoint", &json!({"stroke": true, "color": "#0000ff"})).is_err());
+        assert_eq!(text(&s, b), before_b);
+    }
+    s.execute("paint.freeform.setPoint", &json!({"color": "#0000ff"})).unwrap();
+    assert_ne!(text(&s, b), before_b);
+    assert_eq!(text(&s, a), before_a);
+    s.execute("paint.freeform.setPoint", &json!({"typePath": b.0, "stroke": true, "index": 1, "color": "#0000ff"})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.freeform.selectPoint", &json!({"index": null})).unwrap();
+    assert!(s.selected_freeform_point().is_none(), "a cleared paint still allows deselection");
+}
+
+/// Placement-only stroke edits also create the stroke before resolving automatic geometry.
+#[test]
+fn review11_missing_stroke_vector_geometry() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setGradientGeom", &json!({"stroke": true, "aspect": 50})).unwrap();
+    let first = type_path(&s, id).stroke_paint();
+    assert!(matches!(&first, Paint::Gradient(g) if g.geom.is_some_and(|geom| (geom.aspect - 0.5).abs() < 1e-6)));
+    s.execute("paint.setGradientGeom", &json!({"stroke": true, "aspect": 80})).unwrap();
+    assert_ne!(type_path(&s, id).stroke_paint(), first);
+    let before = text(&s, id);
+    assert!(s.execute("paint.setGradientGeom", &json!({"stroke": true, "start": [20,20]})).is_err());
+    assert_eq!(text(&s, id), before);
+}
+
+/// Binding an implicit frame mark cannot turn a tool's default colors into editable artwork.
+#[test]
+fn review11_freeform_implicit_tool_colors_remain_uneditable() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    s.select_tool("livePaintBucket", ViewInfo::default()).unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.freeform.selectPoint", &json!({"typePath": id.0, "index": 1})).unwrap();
+    let before = text(&s, id);
+    let undo = undo_len(&s);
+    assert!(s.execute("paint.freeform.setPoint", &json!({"color": "#ff00ff"})).is_err());
+    assert_eq!(text(&s, id), before);
+    assert_eq!(undo_len(&s), undo);
+    assert!(s.execute("paint.freeform.setPoint", &json!({"color": "#ff00ff", "aligned": "yes"})).is_err());
+    assert_eq!(text(&s, id), before);
+    s.execute("paint.freeform.setPoint", &json!({"typePath": id.0, "index": 1, "color": "#ff00ff"})).unwrap();
+    assert_ne!(text(&s, id), before);
+}

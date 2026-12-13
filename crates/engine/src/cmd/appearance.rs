@@ -2039,7 +2039,8 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         s.eyedropper_sample = Some(src);
         return Ok(json!({ "ids": [id.0] }));
     }
-    if !defaults_only && !super::typepath::targets(s, p)?.is_empty() {
+    let copy_ids = if defaults_only { None } else { ids_param(p, "ids", C)? };
+    if !defaults_only && copy_ids.is_none() && s.doc()?.selection.is_type_paths() {
         return Err(bad(C, "select whole objects or give explicit ids to copy an appearance"));
     }
     let range = if !defaults_only && !reverse && !append && p.get("ids").is_none() {
@@ -2050,7 +2051,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     let selected = if defaults_only {
         vec![]
     } else {
-        match ids_param(p, "ids", C)? {
+        match copy_ids {
             Some(v) => outermost(&s.doc()?.doc, v),
             None => selected_roots(s)?,
         }

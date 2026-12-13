@@ -1320,6 +1320,9 @@ impl<'a> Scene<'a> {
             }
             return;
         }
+        if let Some(frame) = n.type_path_shape() {
+            self.node(&frame, true);
+        }
         if !n.appearance.items.is_empty() {
             self.warn(TYPE_ITEMS);
         }

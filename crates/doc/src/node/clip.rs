@@ -170,13 +170,17 @@ impl Node {
         };
         let background =
             self.type_path_shape().filter(|frame| self.visible && frame.appearance.items.iter().any(|i| item(i.is_fill(), i))).map(|mut frame| {
+                if !self.appearance.effects.is_empty() {
+                    let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
+                    outer.appearance.effects = self.appearance.effects.clone();
+                    frame = outer;
+                }
                 frame.visible = self.visible;
                 frame.opacity = self.opacity;
                 frame.blend = self.blend;
                 frame.isolate = self.isolate;
                 frame.locked = self.locked;
                 frame.extras_mut().mask = self.extras().mask.clone();
-                frame.appearance.effects.extend(self.appearance.effects.iter().cloned());
                 frame
             });
         ClipPaint { background, fill: part(true), stroke: part(false) }

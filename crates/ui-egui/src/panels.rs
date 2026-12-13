@@ -985,11 +985,16 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
     }
 }
 
-/// Opacity and blend mode as the Transparency panel and Control bar show them. Type paths without
+/// Opacity and blend mode as the Transparency panel and Control bar show them. The masked object
+/// takes precedence during mask editing. Type paths without
 /// an active row have no object transparency to edit. Otherwise: the Appearance
 /// panel's active item's (including a selected type path's own row), else the first picked gradient mesh point's opacity (which
 /// `transparency.set` changes then) with its object's blend mode, else the first selected object's.
 pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMode)> {
+    if app.session.active().is_some_and(|st| st.doc.mask_edit.is_some()) {
+        let info = app.session.transparency_info();
+        return info.opacity.zip(info.blend).map(|(opacity, blend)| ((opacity / 100.0) as f32, blend));
+    }
     if let Some(values) = app.session.appearance_item_transparency() {
         return Some(values);
     }

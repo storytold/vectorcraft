@@ -145,6 +145,7 @@ pub(crate) fn edit(s: &mut Session, ids: &[NodeId], label: &str, mut f: impl FnM
         && ids.contains(&id)
         && s.active().and_then(|st| st.doc.node(id)).is_some_and(|n| stored_items(n).iter().any(|it| it.is_fill()))
     {
+        rows_changed(s);
         s.reactivate_appearance_item(index + 1);
     }
     Ok(changed)
@@ -156,4 +157,16 @@ pub(crate) fn first_paint(s: &Session, ids: &[NodeId], stroke: bool, index: Opti
     let d = &s.doc().ok()?.doc;
     let n = shape_of(d.node(*ids.first()?)?)?;
     Some(super::paint::proxy_paint(&n, stroke, index))
+}
+
+/// Record a frame-row remap in the history entry that owns the paint edit.
+pub(crate) fn rows_changed(s: &mut Session) {
+    if let Some(st) = s.active_mut() {
+        if let Some(it) = st.interaction.as_mut() {
+            it.appearance_rows_changed = true;
+        } else if let Some(e) = st.history.undo.last_mut() {
+            e.appearance_item_changed = true;
+            e.appearance_item_remaps = e.appearance_item_remaps.saturating_add(1);
+        }
+    }
 }

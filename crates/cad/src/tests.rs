@@ -1972,3 +1972,23 @@ fn review10_clip_frame_background_matches_separate_art() {
         }
     }
 }
+
+/// Editable ordinary area text exports its frame once, including when the characters are empty.
+#[test]
+fn review11_editable_text_keeps_frame() {
+    for content in ["", "Hi"] {
+        let d = doc_with(|d| {
+            let mut t = TextObject::point(Point::ZERO, content, CharStyle::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 90.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::default_art()));
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        let n = &d.layers[0].children().unwrap()[0];
+        let expected = doc_with(|_| vec![n.type_path_shape().unwrap()]);
+        let o = DxfOptions { preserve: Preserve::Editability, outline_text: false, ..opts(&d) };
+        let out = entities(&export(&d, &o).unwrap());
+        let reference = entities(&export(&expected, &o).unwrap());
+        assert!(!reference.is_empty());
+        assert_eq!(out.iter().filter(|e| kind(e) != "TEXT").cloned().collect::<Vec<_>>(), reference);
+    }
+}

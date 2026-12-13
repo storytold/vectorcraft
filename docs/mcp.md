@@ -1147,7 +1147,8 @@ click does. It requires a type path selection and no `ids` or `id`; an invalid o
 The Gradient tool's vector and freeform annotators read the selected type path's gradient. Freeform point and line
 edits also use that paint and refuse a type path without a freeform gradient, leaving the characters unchanged.
 Freeform edits and point selection accept `typePath: objectId` with an optional `item` to address the displayed
-frame independently of other selected frames. An unselected id is refused. Frame points remain while dragged
+frame independently of other selected frames. An unselected id is refused. An edit without `index` follows the
+selected point's displayed frame and row; it refuses a mark on a different paint kind. Frame points remain while dragged
 inside the frame or its painted stroke. With `aligned: true` and an explicit `item`, fill, stroke, gradient,
 and recoloring edits resolve the same paint kind and rank in each frame. Frames without that row
 are skipped; without alignment, literal indexes require that row in every frame. Width profile and weight-step
@@ -1171,11 +1172,15 @@ row's blend unchanged. Object transparency (no row or `item: null`),
 object-only keys such as `isolate`, `knockout` and `knockoutShape`, and `target: "contents"` are refused; give the type
 object's id to edit its own transparency. `appearance.setActiveItem` also supports selected type paths and sets their
 active fill or stroke row. Inserting a fill keeps an active stroke selected; replacing the stack with `paint.default`
-clears the active row. The panel exposes item opacity, but no object opacity, effect editing, or thumbnail appearance drag
+clears the active row. Undo and Redo restore these row changes with the paint. `transparency.info` without
+an object ID reports the matched active frame rows, with null for mixed values. Masked-object transparency takes
+precedence during mask editing.
+The panel exposes item opacity, but no object opacity, effect editing, or thumbnail appearance drag
 for a type path. The Transparency panel and Control bar require an active paint row for frame opacity edits;
 without one, their opacity controls are disabled. Unfinished values reset when switching between whole-object and
 frame paint rows. Other `appearance.*` commands without `ids` or `id`, except defaults-only sampling, are refused while type paths are
-selected. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path draws behind
+selected. `appearance.copyFrom` requires `ids` for explicit object targets; a singular `id` does not bypass the
+frame-selection guard. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path draws behind
 the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai` files write and read a solid fill and a plain
 stroke on the text object's frame or path, and write other fills and strokes as a path behind the type; the editing data
 of other `.ai` files leaves them out, with a warning. Selecting ordinary objects ends the type path selection. Removing

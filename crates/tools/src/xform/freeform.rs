@@ -921,4 +921,30 @@ mod tests {
         assert_eq!(a, vec![select(Some(1)), Action::Dialog("gradientStop".into(), json!({"index": 1, "x": 180.0, "y": 120.0}))]);
         assert!(GradientTool::default().pointer(&cx, &ev(PointerKind::DoubleClick, 140.0, 150.0)).is_empty());
     }
+
+    /// Delete binds a displayed frame point to that frame and row; no mark claims no key.
+    #[test]
+    fn review11_delete_targets_displayed_frame() {
+        let (mut d, mut selection) = doc(FreeformMode::Points);
+        let id = selection.objects[0];
+        let node = d.node_mut(id).unwrap();
+        let frame = node.path_data().unwrap().clone();
+        let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "", vectorcraft_doc::CharStyle::default());
+        text.kind = vectorcraft_doc::TextKind::Area { frame };
+        text.type_path_paint = Some(Box::new((*node.appearance).clone()));
+        node.kind = vectorcraft_doc::NodeKind::Text(Box::new(text));
+        selection.set_type_paths([id]);
+        let p = paint();
+        let mut cx = cx(&d, &selection, &p);
+        let a = Annotator::of(&cx).unwrap();
+        let mut lines = Lines::default();
+        assert!(key(&cx, &a, &mut lines, ToolKey::Delete).is_empty());
+        cx.freeform_point = Some(0);
+        for k in [ToolKey::Delete, ToolKey::Backspace] {
+            assert_eq!(
+                key(&cx, &a, &mut lines, k),
+                vec![Action::Exec("paint.freeform.deletePoint".into(), json!({"index": 0, "stroke": false, "typePath": id.0, "item": null}))]
+            );
+        }
+    }
 }

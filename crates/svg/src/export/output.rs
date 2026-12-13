@@ -192,7 +192,7 @@ impl Writer<'_> {
     /// The id of `n`'s element (with its name when the id isn't it), then the object's own data
     /// as `data-*` attributes. Sublayers also retain their import marker.
     pub(super) fn id_attr(&mut self, n: &Node) -> String {
-        if self.anonymous {
+        if self.anonymous || self.suppress_identity {
             return String::new();
         }
         let mut out = self.names.get(&n.id).map_or_else(String::new, |id| format!(" id=\"{}\"", xml_escape(id)));

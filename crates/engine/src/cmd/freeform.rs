@@ -140,13 +140,28 @@ impl Session {
     }
 }
 
-/// The owner of a point selected or created on a named frame, including its resolved row.
+/// The owner of the requested paint kind and row, including the displayed or named frame.
 fn point_owner(s: &Session, p: &Value, cmd: &str, fill: bool) -> Result<StopOwner> {
-    let Some(v) = p.get("typePath") else { return Ok(StopOwner::of(s)) };
     let ids = super::typepath::targets(s, p)?;
-    let id = v.as_u64().map(NodeId).filter(|id| ids.contains(id)).ok_or_else(|| bad(cmd, "`typePath` must name a selected type path"))?;
-    let item = super::typepath::item(s, p, &[id], fill, cmd)?;
-    Ok(StopOwner::type_path(s, id, item, fill))
+    if let Some(v) = p.get("typePath") {
+        let id = v.as_u64().map(NodeId).filter(|id| ids.contains(id)).ok_or_else(|| bad(cmd, "`typePath` must name a selected type path"))?;
+        let item = super::typepath::item(s, p, &[id], fill, cmd)?;
+        return Ok(StopOwner::type_path(s, id, item, fill));
+    }
+    if !ids.is_empty() {
+        let rows = super::typepath::row_items(s, p, &ids, fill, cmd)?;
+        let found = ids.iter().find_map(|id| {
+            let item = *rows.get(id)?;
+            let shape = super::typepath::shape_of(s.active()?.doc.node(*id)?)?;
+            shape.proxy_freeform(!fill, item)?;
+            Some((*id, item))
+        });
+        // A cleared paint still has an owner, so deselecting its point remains possible.
+        let (id, item) =
+            found.or_else(|| ids.first().and_then(|id| rows.get(id).copied().map(|item| (*id, item)))).ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
+        return Ok(StopOwner::type_path(s, id, item, fill));
+    }
+    Ok(StopOwner::for_paint(s, fill, p.get("item").map(|v| v.as_u64().map(index))))
 }
 
 /// Where an edited paint lives: the map from the document to its space and the length its spreads
@@ -226,7 +241,7 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
     // finds none): an edit that names no target is refused. A bad `aligned`, `target` or `stroke`
     // is refused first, as it is otherwise.
     let kind = super::paint::tool_gradient_kind(s, p, cmd)?;
-    if super::paint::for_tool(s, p, kind) {
+    if p.get("typePath").is_none() && super::paint::for_tool(s, p, kind) {
         super::appearance::aligned(p, cmd)?;
         super::appearance::targets_contents(p)?;
         let none = tool_no_points(s, kind).unwrap_or(NOT_FREEFORM);
@@ -363,8 +378,29 @@ fn add_point(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "index": index }))
 }
 
+/// Bind an omitted point index to the displayed frame and row before editing.
+fn implicit_point_params(s: &Session, p: &Value, cmd: &str) -> Result<Value> {
+    let mut params = p.clone();
+    if p.get("index").is_none() && p.get("typePath").is_none() {
+        let kind = super::paint::tool_gradient_kind(s, p, cmd)?;
+        if super::paint::for_tool(s, p, kind) {
+            return Ok(params);
+        }
+        let item = super::gradient::gradient_item_target(s, p, cmd)?;
+        let stroke = super::gradient::gradient_edits_stroke(s, p, item, cmd)?;
+        let owner = point_owner(s, p, cmd, !stroke)?;
+        if let Some((id, row)) = owner.type_path_target() {
+            params["typePath"] = json!(id.0);
+            params["item"] = json!(row);
+        }
+    }
+    Ok(params)
+}
+
 fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.setPoint";
+    let params = implicit_point_params(s, p, C)?;
+    let p = &params;
     let i = point_index(s, p, C)?;
     super::paint::check_keep_model(p, C)?;
     let mode = super::gradient::color_mode(p).map_err(|e| bad(C, e))?;
@@ -388,6 +424,8 @@ fn set_point(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn delete_point(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "paint.freeform.deletePoint";
+    let params = implicit_point_params(s, p, C)?;
+    let p = &params;
     let i = point_index(s, p, C)?;
     let selected = s.freeform_point;
     let saved = s.press_point;

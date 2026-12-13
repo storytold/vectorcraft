@@ -123,9 +123,11 @@ impl Writer<'_> {
         let a = self.attrs(&css::transparency(n));
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
-        if let Some(mut frame) = framed {
-            frame.id = NodeId(u64::MAX);
+        if let Some(frame) = framed {
+            let suppressed = self.suppress_identity;
+            self.suppress_identity = true;
             self.node_body(&frame);
+            self.suppress_identity = suppressed;
         }
         let mut all = lay.to_bezpath();
         for (_, bar) in vectorcraft_text::decorations(&lay, db, t) {
@@ -138,7 +140,9 @@ impl Writer<'_> {
         let glyphs = |w: &mut Self, items: &[AppearanceItem]| {
             if !items.is_empty() {
                 let ap = vectorcraft_doc::Appearance { items: items.to_vec(), ..Default::default() };
-                w.shape(&Node::path(NodeId(u64::MAX), pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, tb);
+                let suppressed = std::mem::replace(&mut w.suppress_identity, true);
+                w.shape(&Node::path(n.id, pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, tb);
+                w.suppress_identity = suppressed;
             }
         };
         glyphs(self, below);
@@ -240,7 +244,9 @@ impl Writer<'_> {
             // An unnamed id: the pieces carry no id attribute (the group has it).
             let glyphs = Node::path(NodeId(u64::MAX), pd.clone(), run.style.appearance());
             let d = self.path_d(&pd, self.xf);
+            let suppressed = std::mem::replace(&mut self.suppress_identity, true);
             self.shape(&glyphs, &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
+            self.suppress_identity = suppressed;
         }
         self.xf = saved;
         self.depth -= 1;
@@ -426,7 +432,9 @@ impl Writer<'_> {
             let pd = PathData::from_bezpath(bp);
             let ap = vectorcraft_doc::Appearance { items: vec![AppearanceItem::Stroke(run.style.stroke_layer())], ..Default::default() };
             let d = self.path_d(&pd, self.xf);
+            let suppressed = std::mem::replace(&mut self.suppress_identity, true);
             self.shape(&Node::path(NodeId(u64::MAX), pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
+            self.suppress_identity = suppressed;
         }
         self.xf = saved;
     }

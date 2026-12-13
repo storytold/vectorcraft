@@ -379,6 +379,23 @@ impl StopOwner {
         Self { source: Some(id), source_item: item, type_paths: true, fill, painter: None, ..Self::of(s) }
     }
 
+    /// Resolve the proxy for the kind and row the point edit will change.
+    pub(crate) fn for_paint(s: &Session, fill: bool, item: Option<Option<usize>>) -> Self {
+        let source = s.proxy_source(!fill).map(|(n, row)| (n.id, row));
+        Self {
+            fill,
+            source: source.map(|(id, _)| id),
+            source_item: item.unwrap_or(source.and_then(|(_, row)| row)),
+            painter: s.painting_tool(!fill),
+            ..Self::of(s)
+        }
+    }
+
+    /// The frame and row of a frame mark, independent of the other selected frames.
+    pub(crate) fn type_path_target(self) -> Option<(NodeId, Option<usize>)> {
+        self.type_paths.then_some((self.source?, self.source_item))
+    }
+
     pub(crate) fn of(s: &Session) -> Self {
         let st = s.active();
         let source = s.proxy_source(!s.fill_active).map(|(n, item)| (n.id, item));
@@ -1257,6 +1274,10 @@ fn edit_gradient(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(&index) = rows.get(&id) else { return Ok(()) };
             if stroke && !stop_edit {
                 super::paint::restore_unpainted_stroke(ap, index, &new_default);
+                if ap.stroke_at(index).is_none() {
+                    // Create the row for its bounds; the object edit below supplies its gradient once.
+                    ap.set_stroke(Paint::None);
+                }
             }
             let b = if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) };
             let inside = shapes.get(&id).map(|n| n.contains_fn());
@@ -1507,6 +1528,9 @@ fn set_gradient_geom(s: &mut Session, p: &Value) -> Result<Value> {
             let cur = Paint::Gradient(Box::new(gradient_for_edit(ap.paint_at(index, !stroke).unwrap_or(&Paint::None), model.as_ref())));
             if stroke {
                 super::paint::restore_unpainted_stroke(ap, index, &cur);
+                if ap.stroke_at(index).is_none() {
+                    ap.set_stroke(cur.clone());
+                }
             }
             let b = if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) };
             if let Some(np) = vector_paint(&cur, &edit, Affine::IDENTITY, b, model.as_ref()).map_err(|e| bad(C, e))? {

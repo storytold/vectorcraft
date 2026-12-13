@@ -2109,13 +2109,16 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
         let style = super::newart::redefined_default_style(&s.doc()?.doc).cloned();
         let shapes: std::collections::HashMap<NodeId, Node> =
             type_paths.iter().filter_map(|id| Some((*id, super::typepath::shape_of(s.doc().ok()?.doc.node(*id)?)?))).collect();
-        super::typepath::edit(s, &type_paths, "Default Fill and Stroke", |ap, id, _| {
+        let changed = super::typepath::edit(s, &type_paths, "Default Fill and Stroke", |ap, id, _| {
             *ap = match (&style, shapes.get(&id)) {
                 (Some(g), Some(n)) => g.appearance_on(n).into_owned(),
                 _ => Appearance::default_art(),
             };
             Ok(())
         })?;
+        if changed > 0 {
+            super::typepath::rows_changed(s);
+        }
         s.active_appearance_item = None;
     }
     let targets = if type_paths.is_empty() { paint_targets(s, p)? } else { vec![] };

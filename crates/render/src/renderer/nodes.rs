@@ -142,6 +142,9 @@ impl Renderer {
             }
             _ => self.kept_bounds(symbols, a).unwrap_or_else(|| brush_fx::cull_bounds(symbols, a)),
         };
+        if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
+            self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
+        }
         self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, stamp: self.stamp });
         b
     }
@@ -257,7 +260,7 @@ impl Renderer {
         if let Some(was) = self.brush_library
             && self.brushes.library_key_now(doc, self.stamp) != was
         {
-            self.geom.retain(|_, e| !holds_measured_three_d(&e.node));
+            self.geom.retain(|_, e| !holds_measured_three_d(&e.node) && !holds_type_path_three_d(&e.node) && !holds_instance(&e.node));
             self.brush_library = None;
         }
     }

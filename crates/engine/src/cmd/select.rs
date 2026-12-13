@@ -609,7 +609,7 @@ fn type_path(s: &mut Session, p: &Value) -> Result<Value> {
         if !has_path || n.extras().perspective.is_some() {
             return Err(bad(C, format!("object {} is not area type or type on a path outside perspective", id.0)));
         }
-        if !d.is_editable(*id) || !is_selectable(d, st.isolation, &locks, *id) {
+        if !d.is_editable_with(&locks, *id) || !is_selectable(d, st.isolation, &locks, *id) {
             return Err(bad(C, format!("object {} is hidden, locked or outside the isolated object", id.0)));
         }
     }

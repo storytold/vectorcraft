@@ -1152,4 +1152,23 @@ mod tests {
         panel.frame();
         assert!(!panel.enabled_role("Opacity:", Role::SPIN_BUTTON));
     }
+
+    /// The Control bar reads the masked object even with a frame row active in its mask.
+    #[test]
+    fn review11_control_bar_mask_target() {
+        let (mut app, object) = frame_selection_app();
+        let mask = run_cmd(&mut app, "text.create", json!({"x": 0, "y": 0, "text": "Mask", "area": {"width": 80, "height": 60}}))["id"].clone();
+        run_cmd(&mut app, "select.set", json!({"ids": [object, mask]}));
+        run_cmd(&mut app, "transparency.makeOpacityMask", json!({}));
+        run_cmd(&mut app, "transparency.editOpacityMask", json!({}));
+        let frame = run_cmd(&mut app, "text.create", json!({"x": 0, "y": 0, "text": "Hi", "area": {"width": 80, "height": 60}}))["id"].clone();
+        run_cmd(&mut app, "select.typePath", json!({"ids": [frame]}));
+        run_cmd(&mut app, "paint.setFill", json!({"color": "#ff0000"}));
+        run_cmd(&mut app, "appearance.setActiveItem", json!({"index": 0}));
+        run_cmd(&mut app, "transparency.set", json!({"opacity": 40}));
+        let shown = crate::panels::current_transparency(&app).unwrap();
+        assert!((shown.0 - 0.4).abs() < 1e-6);
+        let info = app.session.transparency_info();
+        assert!((info.opacity.unwrap() - 40.0).abs() < 1e-6);
+    }
 }

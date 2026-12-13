@@ -6,7 +6,7 @@
 use super::*;
 use craft_geom::{Point, shapes};
 use vectorcraft_doc::text::{Bullet, ParaList};
-use vectorcraft_doc::{Document, JustificationOptions, Mojikumi, TextRun};
+use vectorcraft_doc::{Appearance, Document, JustificationOptions, Mojikumi, TextRun};
 
 /// The advances with `t` laid out again as a reader sets it, whatever it holds.
 fn laid_out_again(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: bool) -> HashMap<usize, (f64, f64)> {
@@ -378,4 +378,42 @@ fn svg_type_layout_timing() {
         median(filtered.clone()),
         median(bucketed.clone())
     );
+}
+
+/// Frame anonymity cannot collide with a valid maximum document ID.
+#[test]
+fn review11_frame_identity_is_explicit() {
+    for mode in 0..4 {
+        let mut d = Document::new(200.0, 100.0);
+        let mut t = point("Hi");
+        t.kind = TextKind::Area { frame: shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 160.0, 80.0)) };
+        if mode > 0 {
+            t.type_path_paint = Some(Box::new(Appearance::default_art()));
+        }
+        let mut n = Node::new(NodeId(u64::MAX), NodeKind::Text(Box::new(t)));
+        n.name = Some("maximum-node".into());
+        if mode == 2 {
+            n.appearance.set_fill(Paint::solid(vectorcraft_color::Color::BLACK));
+        }
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let opts = crate::ExportOptions { outline_text: mode == 0 || mode == 3, ..Default::default() };
+        let svg = crate::export(&d, &opts);
+        assert_eq!(svg.matches("id=\"maximum-node\"").count(), 1, "{svg}");
+    }
+}
+
+/// Splitting a clipping frame's identity preserves links on the character artwork.
+#[test]
+fn review11_clipping_text_keeps_url() {
+    let mut d = Document::new(200.0, 100.0);
+    let mut t = point("Hi");
+    t.kind = TextKind::Area { frame: shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 160.0, 80.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    n.edit_attrs(|a| a.url = "https://example.com/frame".into());
+    let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)]);
+    group.set_clips(true);
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    let svg = crate::export(&d, &crate::ExportOptions::default());
+    assert!(svg.contains("xlink:href=\"https://example.com/frame\""), "{svg}");
 }

@@ -969,7 +969,9 @@ impl Writer<'_> {
                     self.line(&format!("<g{id}{a}>"));
                     self.depth += 1;
                     if let Some(background) = &paint.background {
+                        let suppressed = std::mem::replace(&mut self.suppress_identity, true);
                         self.node(background);
+                        self.suppress_identity = suppressed;
                     }
                     self.line(&format!("<g clip-path=\"url(#{cid})\">"));
                 } else {
@@ -977,20 +979,17 @@ impl Writer<'_> {
                 }
                 self.depth += 1;
                 if let Some(fill) = &paint.fill {
-                    let anonymous = self.anonymous;
-                    self.anonymous |= paint.background.is_some();
                     self.node(fill);
-                    self.anonymous = anonymous;
                 }
                 self.group_children(n, rest);
                 self.depth -= 1;
                 self.line("</g>");
                 if let Some(stroke) = &paint.stroke {
                     // One element keeps the clipping path's id.
-                    let anonymous = self.anonymous;
-                    self.anonymous |= paint.background.is_some() || paint.fill.is_some();
+                    let suppressed = self.suppress_identity;
+                    self.suppress_identity |= paint.fill.is_some();
                     self.node(stroke);
-                    self.anonymous = anonymous;
+                    self.suppress_identity = suppressed;
                 }
                 if wrapped {
                     self.depth -= 1;

@@ -2646,3 +2646,53 @@ fn baking_nonempty_type_clip_keeps_guides_at_the_outer_level() {
         }
     }
 }
+
+/// Clipping backgrounds keep frame row effects inside the enclosing text effects in both bake routes.
+#[test]
+fn review11_clipping_frame_effect_order() {
+    for row in [false, true] {
+        let mut text = effect_order_type(false);
+        let turn = Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 90}), visible: true };
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text") };
+        let ap = t.type_path_paint.as_deref_mut().unwrap();
+        ap.items.retain(|i| i.is_fill());
+        if row {
+            ap.items[0].effects_mut().push(turn);
+        } else {
+            ap.effects.push(turn);
+        }
+        text.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200}), visible: true });
+        let background = text.clip_paint().background.unwrap();
+        let expected = Rect::new(0.0, 0.0, 80.0, 100.0).size();
+        for bake in [false, true] {
+            let art = if bake {
+                crate::bake_art(&mut Document::new(400.0, 400.0), &background).unwrap()
+            } else {
+                evaluate_container(None, &background).or_else(|| crate::reshape::own_effects_art(None, &background)).unwrap()
+            };
+            let b = art.geometric_bounds().unwrap();
+            assert!((b.width() - expected.width).abs() < 1e-6 && (b.height() - expected.height).abs() < 1e-6, "row={row}, bake={bake}: {b:?}");
+        }
+    }
+}
+
+/// A transformed clipping group's own paint goes inside the glyph clip, above its frame background.
+#[test]
+fn review11_clipping_container_keeps_own_paint() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let mut text = type_h();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("text") };
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)) };
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let mut group = Node::group(NodeId(81), vec![Arc::new(text)]);
+    group.set_clips(true);
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    group.appearance.set_fill(red.clone());
+    group.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 10}), visible: true });
+    let art = evaluate_container(None, &group).unwrap();
+    let mut found = false;
+    art.walk(&mut |n| found |= n.appearance.fill_paint() == red);
+    assert!(found, "container fill survives the frame-first wrapper");
+}
