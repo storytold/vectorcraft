@@ -1,8 +1,9 @@
 //! Artboard tool (Shift+O).
 //!
 //! Click an object to create an artboard fitted to its visible bounds, unless an artboard already
-//! has those bounds (then a click selects that artboard and a drag moves it, at any zoom, even
-//! under a later artboard that overlaps it); drag still moves the
+//! has those bounds (then a press without modifiers is on that artboard, at any zoom, even under a
+//! later artboard that overlaps it or just outside its edge: a click selects it and a drag moves
+//! it, unless it is locked); drag still moves the
 //! containing artboard or draws one on the pasteboard. The second click of a double-click on an
 //! object does not fit another artboard, and that double-click does not open Artboard Options.
 //! Double-click an empty part of an artboard to open Artboard Options. Click an empty
@@ -323,7 +324,8 @@ enum ArtPress {
     Fit(Rect),
     /// An artboard already has the art's bounds (each edge within [`SAME_AS_ARTBOARD_PX`]), as an
     /// opened PDF page's art does: the press is on that artboard (the topmost such one), which a
-    /// click selects and a drag moves, instead of a second artboard on top of it.
+    /// click selects and a drag moves (unless it is locked), instead of a second artboard on top
+    /// of it. Handles and add buttons still take the press first.
     Board(usize),
 }
 

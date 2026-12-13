@@ -884,6 +884,42 @@ fn a_press_just_outside_art_that_fills_an_artboard_moves_that_artboard() {
     assert_eq!(t.active, 1);
     let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, near.x + 50.0, near.y)));
     assert_eq!((v["index"].clone(), v["dx"].clone()), (json!(1), json!(50.0)), "{v}");
+    let mut t = ArtboardTool::default();
+    t.pointer(&c, &ev(PointerKind::Down, near.x, near.y).with_mods(alt));
+    assert_eq!(t.pointer(&c, &ev(PointerKind::Drag, near.x + 50.0, near.y + 50.0).with_mods(alt)), vec![], "no move or copy preview");
+    let a = t.pointer(&c, &ev(PointerKind::Up, near.x + 50.0, near.y + 50.0).with_mods(alt));
+    assert!(matches!(a.first(), Some(Action::Exec(id, _)) if id == "artboard.new"), "{a:?}");
+}
+
+/// An artboard counts as having the art's bounds when each edge is within one screen pixel of
+/// them, so the reach in points grows as the view zooms out; of several such artboards, the press
+/// takes the topmost.
+#[test]
+fn an_artboard_has_the_arts_bounds_within_one_screen_pixel() {
+    let (mut d, id) = doc_with_rect();
+    let fill = d.bounds_of(&[id], true).unwrap();
+    d.artboards.push(d.artboards[0].clone());
+    let (s, p) = (Selection::default(), paint());
+    let on_art = Point::new(150.0, 150.0);
+    for (off, zoom, board) in [(0.5, 1.0, true), (3.0, 1.0, false), (3.0, 0.25, true), (5.0, 0.25, false)] {
+        for edge in 0..4 {
+            let mut r = fill;
+            match edge {
+                0 => r.x0 -= off,
+                1 => r.y0 -= off,
+                2 => r.x1 += off,
+                _ => r.y1 += off,
+            }
+            d.artboards[1].rect = r;
+            let c = ToolContext { zoom, ..cx(&d, &s, &p) };
+            let want = if board { ArtPress::Board(1) } else { ArtPress::Fit(fill) };
+            assert_eq!(art_press(&c, on_art), Some(want), "edge {edge} {off} pt out at zoom {zoom}");
+        }
+    }
+    d.artboards[1].rect = fill;
+    d.artboards.push(d.artboards[1].clone());
+    let c = cx(&d, &s, &p);
+    assert_eq!(art_press(&c, on_art), Some(ArtPress::Board(2)), "the topmost of two");
 }
 
 /// Artboards share the axis-distance grid reach with selection moves, including copies.
