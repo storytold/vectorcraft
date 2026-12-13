@@ -392,7 +392,8 @@ fn turns_sharply(from: Vec2, to: Vec2) -> bool {
 }
 
 /// The shapes that draw `path` with `look`. A band is a line with a disc on each end and on each sharp corner, where
-/// the line is parted: a stroked line joins its corners with a miter or cuts them off.
+/// the line is parted: a stroked line joins its corners with a miter or cuts them off. At a shallow turn, the band
+/// keeps a miter that reaches slightly past the round footprint, by about 1.4% of the width at a 19 degree turn.
 fn line_shapes(path: &BezPath, color: [u8; 3], look: LineLook, key: &LinesKey) -> Vec<egui::Shape> {
     let color = data(color).0;
     let mut shapes = vec![];

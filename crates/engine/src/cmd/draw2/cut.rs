@@ -16,7 +16,7 @@ use vectorcraft_tools::draw2::{MAX_FIT_TOLERANCE, MIN_BRUSH_SIZE, MIN_FIT_TOLERA
 /// Longer sweeps keep the sampled cutter and avoid doing an additional whole-gesture fit.
 const MAX_ERASER_FIT_SAMPLES: usize = 1024;
 
-/// The maximum number of distance checks across a fitted spine before keeping the sampled cutter.
+/// The maximum number of distance checks per smooth path tried before rejecting that path.
 const MAX_ERASER_SPINE_CHECKS: u32 = 65_536;
 
 /// Split a filled path into connected pieces (each outer contour with its holes).
@@ -461,7 +461,8 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
 /// The smooth path an Eraser drag through `pts` follows, at most 1.5 times `fidelity` pt from it. Half of `fidelity`
 /// goes to [`steadied`] and half to the fit. Where a curve through the points bows out farther between two of them (a
 /// quick drag around a bend), the path is fitted to the straight steps instead. Returns None when that path leaves
-/// the drag too, the check budget runs out, or the drag has under 3 samples or over [`MAX_ERASER_FIT_SAMPLES`].
+/// the drag too or exhausts its check budget, or the drag has under 3 samples or over [`MAX_ERASER_FIT_SAMPLES`].
+/// The check budget applies per smooth path tried, with a fresh budget for the straight-step fit.
 fn fit_eraser_spine(pts: &[Point], fidelity: f64) -> Option<PathData> {
     if !(3..=MAX_ERASER_FIT_SAMPLES).contains(&pts.len()) {
         return None;

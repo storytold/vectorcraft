@@ -10203,11 +10203,12 @@ distance, at most a quarter of the tip's short axis, so the cut has few anchors.
 points with a fixed tip, and only where the smooth cut leaves less than half the anchors in the swept area. The smooth
 swept area must have as many separate outlines (its edge and its holes) as the swept area of the points, and the smooth
 path must be checked to lie along the drag. An outline no larger than the square of the fidelity in effect, such as a
-pinhole at a tight turn, does not count, and the smooth cut erases it with the rest. A drag too long for its
-fidelity, needing more than 65,536 checks, keeps the points as given. Artwork thinner than the fidelity next to the
-cut's edge can come out differently. Otherwise, or left out, the cut runs along the points as given. The Eraser sends
-one screen pixel. These are VectorCraft's own rules.
-`tool.setOption {tool: "eraser"}` takes the same keys, with `sizeVariation` from 0 to 1000.
+pinhole at a tight turn, does not count, and the smooth cut erases it with the rest. The check budget is 65,536 per
+smooth path tried, with a fresh budget for the straight-step fit if the curved fit fails. A path that needs more
+checks is rejected. Artwork thinner than the fidelity next to the cut's edge can come out differently. Otherwise, or
+left out, the cut runs along the points as given. The Eraser requests one screen pixel as its fit tolerance. These
+are VectorCraft's own rules. `fidelity` with `rect` is an error unless it is null.
+`tool.setOption {tool: "eraser"}` takes the same tip keys except `fidelity`, with `sizeVariation` from 0 to 1000.
 
 `path.blob` (the Blob Brush) takes `sizeMode` with `sizeVariation` (points, 0 to 1000), as the Size menu of Blob Brush
 Tool Options sets it: `"fixed"` (the default), `"pressure"` or `"stylusWheel"`. Pressure goes from the size less the

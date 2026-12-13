@@ -176,6 +176,15 @@ fn a_band_keeps_its_mesh_until_it_or_the_view_changes() {
     zoomed.view.zoom = 2.0;
     let zoomed = meshes(&[band(&a, 10.0), band(&b, 14.0)], zoomed);
     assert!(wider.iter().zip(&zoomed).all(|(x, y)| !Arc::ptr_eq(x, y)), "another view");
+    let mut denser_key = lines_key();
+    denser_key.view.zoom = 2.0;
+    denser_key.pixels_per_point *= 2.0;
+    let denser = meshes(&[band(&a, 10.0), band(&b, 14.0)], denser_key);
+    assert!(zoomed.iter().zip(&denser).all(|(x, y)| !Arc::ptr_eq(x, y)), "another pixel density");
+    let recolored = Overlay::Band { path: Arc::clone(&b), color: [64, 128, 192], width: 14.0 };
+    let recolored = meshes(&[band(&a, 10.0), recolored], denser_key);
+    assert!(Arc::ptr_eq(&denser[0], &recolored[0]), "the band in the same color keeps its mesh");
+    assert!(!Arc::ptr_eq(&denser[1], &recolored[1]), "another color");
     assert_eq!(meshes(&[band(&a, 10.0)], lines_key()).len(), 1);
     assert!(meshes(&[], lines_key()).is_empty());
 }

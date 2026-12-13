@@ -4,9 +4,10 @@
 //!
 //! A drag of more than [`PIECE_SEGMENTS`] segments is cut into pieces of that many segments. A
 //! piece ends halfway along the segment after its last point, where the next piece starts, so that
-//! a wide line turns at a piece's last point as one line does and no part of the line is drawn
-//! twice. A piece the drag has gone past is built once and returned again as the
-//! same shared path; only the last piece is built again, and only when the drag changed it. With
+//! a wide line turns at a piece's last point as one line does. When a drag starts a new piece,
+//! the piece before it is rebuilt once to end at the midpoint of the shared step, then returned
+//! again as the same shared path. Neighboring Eraser pieces overlap at their round ends. The
+//! last piece is built again only when the drag changed it. With
 //! Size on a mode that follows the pen each segment shows at its own width, so each segment is
 //! kept as its own path, and only a segment whose ends moved is built again.
 

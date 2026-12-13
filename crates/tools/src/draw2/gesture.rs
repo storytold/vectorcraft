@@ -92,8 +92,8 @@ const SMOOTH_SMOOTHNESS: f64 = 50.0;
 /// Eraser takes the 45° step it lies nearest to.
 const ERASER_SHIFT_PX: f64 = 3.0;
 
-/// How far from the drag the smooth edge of an Eraser cut may run, in screen pixels: a pointer that
-/// reports whole pixels gives the drag no closer than that.
+/// The fit tolerance the Eraser requests, in screen pixels. A release can use a smooth cut when
+/// it passes the fit checks and saves enough anchors. A pointer can report whole pixels.
 const ERASER_FIDELITY_PX: f64 = 1.0;
 
 /// Convert `px` screen pixels to a fit tolerance in points within the freehand fit bounds
@@ -1729,8 +1729,9 @@ impl GestureTool {
                     "mergeOnlySelection": self.merge_only_selection
                 }),
             )],
-            // The drag's band follows the samples. The release cuts along a smooth path fitted
-            // within a screen pixel of them, so a higher zoom fits closer.
+            // The drag's band follows the samples. The release requests one screen pixel as its
+            // fit tolerance and can cut along a smooth path when it passes the checks and
+            // saves enough anchors, so a higher zoom requests a closer fit.
             "eraser" => {
                 let mut params = json!({
                     "points": self.stroke_json(),
