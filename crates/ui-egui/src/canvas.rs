@@ -21,6 +21,7 @@ use crate::VectorcraftApp;
 use crate::doc_windows::{self, Win};
 use crate::state::ViewMove;
 
+mod accessibility;
 mod alternates_bar;
 mod artboards;
 pub(crate) mod bar_place;
@@ -47,6 +48,7 @@ pub(crate) mod task_bar;
 mod tool_adapter;
 mod widgets;
 
+pub(crate) use accessibility::SelectionDescription;
 pub(crate) use artboards::shows_transparency_grid;
 pub use cursor::{HOVER_STILL_SECS, STILL_SECS, ViewKey};
 pub use fill::Fill;
@@ -317,6 +319,7 @@ pub(crate) fn show_document(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kin
     {
         rulers::apply(app, ui, out);
     }
+    accessibility::describe_canvas(app, win, &output.response, kind == BodyKind::Live);
     let pressed = matches!(output.press.phase, PressPhase::Down { .. });
     let Body { reply, context_at, context_key, edited, hand_pan, arc_view, pan } = body;
     let request = reply

@@ -60,9 +60,10 @@ impl Default for SharedEdgeTool {
     }
 }
 
-/// The editable paths the brush touches, nearest first: (paint order, id).
+/// The editable paths (in isolation mode, those in the isolated object) the brush touches, nearest
+/// first: (paint order, id).
 fn paths_under(cx: &ToolContext, at: Point, radius: f64) -> Vec<(usize, NodeId)> {
-    let editable = cx.doc.editable();
+    let editable = cx.editable_in_isolation();
     let mut order = 0;
     let mut out: Vec<(f64, usize, NodeId)> = vec![];
     cx.doc.walk(|n| {
