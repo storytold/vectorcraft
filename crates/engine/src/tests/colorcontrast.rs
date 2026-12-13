@@ -778,6 +778,224 @@ fn a_picked_symbol_object_is_measured_against_the_rest_of_its_instance() {
     assert!(hex.starts_with("#ff") && (gb[1] - 0.5).abs() < 0.01 && (gb[2] - 0.5).abs() < 0.01, "{r}");
 }
 
+/// Black type on white under a 50% white rectangle draws gray: the rectangle is not the background
+/// behind the type, and the type's color alone does not give the contrast it draws with.
+#[test]
+fn art_drawn_over_the_selection_is_an_error_where_the_background_is_read() {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let text = id(s.execute("text.create", &json!({"x": 60, "y": 70, "text": "Label", "size": 24, "color": "#000000"})).unwrap());
+    let select_text = |s: &mut Session| s.active_mut().unwrap().selection.objects = vec![text];
+    // Art above the selection away from the point read leaves the answer.
+    s.execute("shape.rectangle", &json!({"x": 150, "y": 150, "width": 20, "height": 20})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    select_text(&mut s);
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert!((ratio(&r) - 21.0).abs() < 1e-3, "{r}");
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 50})).unwrap();
+    select_text(&mut s);
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "{e}");
+    // A given background stands for what is behind the type.
+    let given = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    assert!((ratio(&given) - 21.0).abs() < 1e-3, "{given}");
+}
+
+/// Container paint follows Contents even when unrelated later art forces a coverage render.
+#[test]
+fn contrast_ancestor_paint_follows_contents_in_documents() {
+    ancestor_paint_follows_contents(false, false, false);
+    ancestor_paint_follows_contents(false, true, false);
+}
+
+#[test]
+fn contrast_ancestor_paint_follows_contents_in_symbols() {
+    ancestor_paint_follows_contents(true, false, false);
+}
+
+#[test]
+fn contrast_ancestor_strokes_follow_contents() {
+    ancestor_paint_follows_contents(false, false, true);
+    ancestor_paint_follows_contents(false, true, true);
+    ancestor_paint_follows_contents(true, false, true);
+}
+
+fn ancestor_paint_follows_contents(symbol: bool, layer: bool, stroke: bool) {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let square = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let group = id(s.execute("object.group", &json!({})).unwrap());
+    if layer {
+        let node = Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(group).unwrap();
+        let children = node.children().unwrap().to_vec();
+        node.kind = vectorcraft_doc::Node::layer(group, "Painted Layer", vectorcraft_doc::LayerColor::Preset(0)).kind;
+        *node.children_mut().unwrap() = children;
+    }
+    s.execute(if stroke { "appearance.addStroke" } else { "appearance.addFill" }, &json!({"id": group.0})).unwrap();
+    let row = s.active().unwrap().doc.node(group).unwrap().appearance.items.len() - 1;
+    let mut paint = json!({"id": group.0, "index": row, "color": "#ff0000"});
+    if stroke {
+        paint["weight"] = json!(140);
+    }
+    s.execute("appearance.setItem", &paint).unwrap();
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(group).unwrap().appearance.set_contents_at(row + 1);
+    let instance = symbol.then(|| id(s.execute("symbol.new", &json!({"name": "Painted Container", "ids": [group.0], "type": "dynamic"})).unwrap()));
+    let later = id(s.execute("shape.rectangle", &json!({"x": 170, "y": 170, "width": 10, "height": 10})).unwrap());
+    s.active_mut().unwrap().selection.objects = vec![instance.unwrap_or(square)];
+    if let Some(instance) = instance {
+        s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance, path: vec![0] });
+    }
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ff0000", "below Contents stays in the background: {r}");
+    if instance.is_some() {
+        let art = &mut Arc::make_mut(&mut s.active_mut().unwrap().doc).symbols.iter_mut().find(|v| v.name == "Painted Container").unwrap().art;
+        Arc::make_mut(art).appearance.set_contents_at(0);
+    } else {
+        Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(group).unwrap().appearance.set_contents_at(0);
+    }
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "above Contents covers the selection: {e}");
+    assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok());
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).remove(later).unwrap();
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "ancestor paint alone covers the sample: {e}");
+}
+
+/// A selected framed image is absent from coverage and background reads, while a visible image
+/// above another selected object still blocks the measurement.
+#[test]
+fn contrast_clipped_images_respect_sample_exclusions() {
+    let mut s = session();
+    let pixels = craft_image_codecs::Image::from_raw(
+        20,
+        20,
+        craft_image_codecs::ChannelLayout::Rgba,
+        craft_image_codecs::SampleType::U8,
+        [255, 0, 0, 255].repeat(400),
+    )
+    .unwrap();
+    let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &Default::default()).unwrap();
+    let placed =
+        s.execute("file.place", &json!({"name": "square.png", "dataBase64": vectorcraft_format::base64_encode(&png), "at": [100, 100]})).unwrap();
+    let image = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let clip = s.execute("shape.rectangle", &json!({"x": 90, "y": 90, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [image.0, clip]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.active_mut().unwrap().selection.objects = vec![image];
+    let r = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap();
+    assert_eq!(r["against"], "#ffffff", "the selected image is hidden: {r}");
+    let square = s.execute("shape.rectangle", &json!({"x": 95, "y": 95, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.active_mut().unwrap().selection.objects = vec![vectorcraft_doc::NodeId(square)];
+    let e = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "the visible image still covers the sample: {e}");
+    assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
+}
+
+/// A clipping group draws its clipping path's stroke after the art it clips, so the stroke covers
+/// a selected object inside the group where it crosses the point read.
+#[test]
+fn the_stroke_of_a_clipping_path_around_the_selection_is_drawn_over_it() {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let square = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let clip = id(s.execute("shape.rectangle", &json!({"x": 98, "y": 20, "width": 82, "height": 160})).unwrap());
+    s.execute("select.set", &json!({"ids": [square.0, clip.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let select_square = |s: &mut Session| s.active_mut().unwrap().selection.objects = vec![square];
+    // The clipping path's left edge runs through the point read, unstroked.
+    select_square(&mut s);
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert!((ratio(&r) - 21.0).abs() < 1e-3, "{r}");
+    s.execute("select.set", &json!({"ids": [clip.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+    select_square(&mut s);
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "{e}");
+}
+
+/// Type as a clipping path paints its characters' fill behind the art it clips, so that fill is
+/// not drawn over a selected object inside the group.
+#[test]
+fn the_character_fill_of_a_clipping_type_is_not_drawn_over_the_selection() {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let text = id(s.execute("text.create", &json!({"x": 60, "y": 180, "text": "I", "size": 200})).unwrap());
+    let c = s.active().unwrap().doc.node(text).unwrap().geometric_bounds().unwrap().center();
+    let square = id(s.execute("shape.rectangle", &json!({"x": c.x - 20.0, "y": c.y - 20.0, "width": 40, "height": 40})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("object.arrange.bringToFront", &json!({"ids": [text.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [square.0, text.0]})).unwrap();
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [text.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.active_mut().unwrap().selection.objects = vec![square];
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ff0000", "{r}");
+}
+
+/// The fill of a piece nested inside a grouped clipping path is behind the selected square.
+#[test]
+fn a_grouped_clipping_paths_nested_fill_is_behind_the_selection() {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let square = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let clip = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap());
+    s.execute("select.set", &json!({"ids": [square.0, clip.0]})).unwrap();
+    let group = id(s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.execute("select.set", &json!({"ids": [clip.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.edit("Group Clipping Pieces", |d, sel| {
+        let piece = d.remove(clip)?;
+        let nested = Arc::new(vectorcraft_doc::Node::group(d.alloc_id(), vec![piece]));
+        let mut pieces = vectorcraft_doc::Node::group(d.alloc_id(), vec![nested]);
+        pieces.extras_mut().clip_pieces = true;
+        d.insert(Some(group), 0, pieces)?;
+        sel.set([square]);
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ff0000", "{r}");
+}
+
+/// A fill supplied by a dynamic symbol instance's override is behind the picked object it clips.
+#[test]
+fn a_symbol_clipping_paths_fill_override_is_behind_the_picked_object() {
+    let mut s = session();
+    let id = |v: Value| vectorcraft_doc::NodeId(v["id"].as_u64().unwrap());
+    let square = id(s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let clip = id(s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap());
+    s.execute("select.set", &json!({"ids": [square.0, clip.0]})).unwrap();
+    let group = id(s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.execute("select.set", &json!({"ids": [clip.0]})).unwrap();
+    s.execute("appearance.removeItem", &json!({"index": fill_index(&s)})).unwrap();
+    assert!(s.doc().unwrap().doc.node(clip).unwrap().appearance.fill().is_none());
+    let inst = id(s.execute("symbol.new", &json!({"name": "Clipped Square", "ids": [group.0], "type": "dynamic"})).unwrap());
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![0] });
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![1] });
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ff0000", "{r}");
+}
+
+/// The object of a symbol's art drawn after the picked object covers it as art in the document
+/// does.
+#[test]
+fn art_of_the_instance_drawn_over_a_picked_object_is_an_error() {
+    let mut s = picked_symbol_part();
+    s.active_mut().unwrap().selection.symbol_part.as_mut().unwrap().path = vec![0];
+    let e = s.execute("color.contrast", &json!({"opacity": 100})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "{e}");
+}
+
 #[test]
 fn a_picked_symbol_object_is_measured_with_its_instances_stain() {
     let mut s = picked_symbol_part();
@@ -1619,4 +1837,328 @@ fn for_takes_only_the_three_categories() {
         let e = s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff", "for": bad})).unwrap_err().to_string();
         assert!(e.contains("`for` must be one of normalText, largeText, graphics"), "{e}");
     }
+}
+
+/// Effective ancestor rows belong to one instance and cannot be restored after filtering.
+#[test]
+fn contrast_override_ancestor_rows_follow_contents() {
+    use vectorcraft_doc::symbol_overrides::SymbolOverride;
+    let mut s = black_square();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let inst = vectorcraft_doc::NodeId(
+        s.execute("symbol.new", &json!({"name": "Override", "ids": [group], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap(),
+    );
+    let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+    Arc::make_mut(&mut s.active_mut().unwrap().doc).node_mut(inst).unwrap().extras_mut().symbol_overrides =
+        vec![SymbolOverride { path: vec![], fill: Some(red), ..Default::default() }];
+    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![0] });
+    let before = s.active().unwrap().doc.clone();
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "{e}");
+    assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok());
+    let art = &mut Arc::make_mut(&mut s.active_mut().unwrap().doc).symbols.iter_mut().find(|v| v.name == "Override").unwrap().art;
+    // Later art away from the sample forces row filtering during the coverage read.
+    let mut later = art.children().unwrap()[0].as_ref().clone();
+    later.id = vectorcraft_doc::NodeId(u64::MAX - 1);
+    later.transform(craft_geom::Affine::translate((300.0, 0.0)), false);
+    Arc::make_mut(art).children_mut().unwrap().push(Arc::new(later));
+    // The override inserts a new fill below Contents, ahead of this unpainted stroke.
+    // Coverage must filter the inserted row too, without the renderer adding it back.
+    Arc::make_mut(art).appearance.set_stroke(vectorcraft_color::Paint::None);
+    Arc::make_mut(art).appearance.set_contents_at(1);
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ff0000", "the effective row below Contents is the background");
+    assert_eq!(s.active().unwrap().doc.node(inst).unwrap().extras().symbol_overrides, before.node(inst).unwrap().extras().symbol_overrides);
+}
+
+/// Hidden neutral subgroups must be excluded before knockout expansion, in both reads.
+#[test]
+fn contrast_knockout_excludes_earlier_subgroups() {
+    let mut s = black_square();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let earlier = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let selected = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    let later = s.execute("shape.rectangle", &json!({"x": 170, "y": 170, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    let later_group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [earlier, selected, later_group]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute("transparency.set", &json!({"knockout": "on"})).unwrap();
+    s.execute("select.set", &json!({"ids": [selected]})).unwrap();
+    let r = s.execute("color.contrast", &json!({})).unwrap();
+    assert_eq!(r["against"], "#ff0000", "earlier paint remains behind the selection");
+    s.execute("select.set", &json!({"ids": [later]})).unwrap();
+    s.execute("object.setBounds", &json!({"x": 90, "y": 90, "width": 20, "height": 20})).unwrap();
+    s.execute("select.set", &json!({"ids": [selected]})).unwrap();
+    let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "visible later subgroup: {e}");
+}
+
+/// Both private reads retain the fixed bands and natural size of sliced symbols.
+#[test]
+fn contrast_private_symbols_keep_slice_placement() {
+    for (later_x, size_case) in [(55, 0), (60, 0), (55, 1), (60, 1), (55, 2), (60, 2)] {
+        let mut s = session();
+        let mut ids = vec![];
+        for (x, width, color) in [(50, 100, "#ff0000"), (60, 2, "#000000"), (later_x, 2, "#ffffff")] {
+            ids.push(s.execute("shape.rectangle", &json!({"x": x, "y": 50, "width": width, "height": 100})).unwrap()["id"].as_u64().unwrap());
+            s.execute("paint.setFill", &json!({"color": color})).unwrap();
+            s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        }
+        let inst = vectorcraft_doc::NodeId(
+            s.execute("symbol.new", &json!({"name": "Sliced", "ids": ids, "type": "dynamic", "nineSlice": true})).unwrap()["id"].as_u64().unwrap(),
+        );
+        s.execute("object.setBounds", &json!({"x": 50, "y": 50, "width": 200, "height": 100, "reference": 0})).unwrap();
+        // Missing or invalid source sizes use the default, even with stale private-name metadata.
+        let doc = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+        let sizes = doc.unknown.get_mut(vectorcraft_doc::SYMBOL_SIZES).unwrap().as_object_mut().unwrap();
+        sizes.insert("Sliced 2".into(), json!([1000, 1000]));
+        match size_case {
+            1 => {
+                sizes.remove("Sliced");
+            }
+            2 => {
+                sizes.insert("Sliced".into(), json!([-1, 100]));
+            }
+            _ => {}
+        }
+        s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance: inst, path: vec![1] });
+        s.fill_active = true;
+        if later_x == 60 {
+            let e = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+            assert!(e.contains("art above the selection"), "fixed-band overlap: {e}");
+        } else {
+            let r = s.execute("color.contrast", &json!({})).unwrap();
+            assert_eq!(r["against"], "#ff0000", "the separate fixed-band object stays away");
+        }
+    }
+}
+
+/// Hidden sources cannot reappear under an ancestor's ID as generated 3D surfaces.
+#[test]
+fn contrast_excludes_hidden_sources_from_ancestor_3d_surfaces() {
+    // A document group, a symbol group, an instance, and a group around an instance.
+    let effects = ["threeD.rotate", "threeD.extrude", "threeD.inflate", "threeD.revolve"];
+    for (effect_id, scope) in effects.into_iter().flat_map(|effect| (0..4).map(move |scope| (effect, scope))) {
+        let mut s = black_square();
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        let selected = s.active().unwrap().selection.objects[0];
+        let distant = s.execute("shape.rectangle", &json!({"x": 170, "y": 170, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [selected.0, distant]})).unwrap();
+        let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let effect = json!({"effect": effect_id, "params": {"rotationX": 0, "rotationY": 0, "rotationZ": 0}});
+        if scope < 2 {
+            s.execute("effect.apply", &effect).unwrap();
+        }
+        let instance = (scope > 0).then(|| {
+            vectorcraft_doc::NodeId(
+                s.execute("symbol.new", &json!({"name": "Rotated", "ids": [group], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap(),
+            )
+        });
+        if scope == 3 {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        if scope >= 2 {
+            s.execute("effect.apply", &effect).unwrap();
+        }
+        let later = s.execute("shape.rectangle", &json!({"x": 170, "y": 170, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [instance.unwrap_or(selected).0]})).unwrap();
+        if let Some(instance) = instance {
+            s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance, path: vec![0] });
+        }
+        let original = s.active().unwrap().doc.clone();
+        let r = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap();
+        assert_eq!(r["against"], "#ffffff", "the selected geometry contributes no generated background");
+        assert!(ratio(&r) > 20.0, "the distant art does not cover the sample: {r}");
+        assert!(Arc::ptr_eq(&original, &s.active().unwrap().doc), "sampling leaves the original document untouched");
+        let selection = s.active().unwrap().selection.clone();
+        s.execute("select.set", &json!({"ids": [later]})).unwrap();
+        s.execute("object.setBounds", &json!({"x": 90, "y": 90, "width": 20, "height": 20, "reference": 0})).unwrap();
+        s.active_mut().unwrap().selection = selection;
+        let e = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap_err().to_string();
+        assert!(e.contains("art above the selection"), "visible later art still blocks the read: {e}");
+        assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
+        let doc = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+        doc.remove(vectorcraft_doc::NodeId(later)).unwrap();
+        if instance.is_some() {
+            let art = &mut doc.symbols.iter_mut().find(|v| v.name == "Rotated").unwrap().art;
+            let children = Arc::make_mut(art).children_mut().unwrap();
+            let delta = children[0].geometric_bounds().unwrap().center() - children[1].geometric_bounds().unwrap().center();
+            Arc::make_mut(&mut children[1]).transform(craft_geom::Affine::translate(delta), false);
+        } else {
+            let delta = doc.node(selected).unwrap().geometric_bounds().unwrap().center()
+                - doc.node(vectorcraft_doc::NodeId(distant)).unwrap().geometric_bounds().unwrap().center();
+            doc.node_mut(vectorcraft_doc::NodeId(distant)).unwrap().transform(craft_geom::Affine::translate(delta), false);
+        }
+        let e = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap_err().to_string();
+        assert!(e.contains("art above the selection"), "visible later generated surfaces still cover the sample: {e}");
+    }
+}
+
+/// Excluded extrema still place the shared frame: the remaining solid rotates away from the read.
+#[test]
+fn contrast_preserves_ancestor_3d_projection_frame() {
+    for effect_id in ["threeD.rotate", "threeD.extrude", "threeD.inflate", "threeD.revolve"] {
+        for scope in 0..4 {
+            for survivor_above in [false, true] {
+                let mut s = session();
+                let mut ids = vec![];
+                // Reverse the stack to exercise both background and coverage copies. The
+                // extremum and selected square are excluded from the coverage read; the
+                // selected square and extremum are excluded from the background read.
+                let xs = if survivor_above { [0, 50, 95] } else { [95, 50, 170] };
+                for (i, x) in xs.into_iter().enumerate() {
+                    let height = if i == 1 {
+                        100
+                    } else if effect_id == "threeD.revolve" {
+                        20
+                    } else {
+                        10
+                    };
+                    let id = s
+                        .execute("shape.rectangle", &json!({"x": x, "y": 100 - height / 2, "width": if i == 1 { 100 } else { 10 }, "height": height}))
+                        .unwrap()["id"]
+                        .as_u64()
+                        .unwrap();
+                    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+                    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+                    ids.push(id);
+                }
+                s.execute("select.set", &json!({"ids": ids})).unwrap();
+                let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+                // A full Revolve is symmetric about its vertical axis: a quarter turn moves
+                // its narrow vertical band away from the sample; the planes use a half turn.
+                let turn = if effect_id == "threeD.revolve" { 90 } else { 180 };
+                let effect = json!({"effect": effect_id, "params": {"rotationX": 0, "rotationY": 0, "rotationZ": turn}});
+                if scope < 2 {
+                    s.execute("effect.apply", &effect).unwrap();
+                }
+                let instance = (scope > 0)
+                    .then(|| s.execute("symbol.new", &json!({"name": "Frame", "ids": [group], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap());
+                if scope == 3 {
+                    s.execute("object.group", &json!({})).unwrap();
+                }
+                if scope >= 2 {
+                    s.execute("effect.apply", &effect).unwrap();
+                }
+                s.execute("select.set", &json!({"ids": [instance.unwrap_or(ids[1])]})).unwrap();
+                if let Some(instance) = instance {
+                    s.active_mut().unwrap().selection.symbol_part =
+                        Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![1] });
+                }
+                let original = s.active().unwrap().doc.clone();
+                let r = s.execute("color.contrast", &json!({"color": "#000000"}));
+                let r = r.unwrap_or_else(|e| panic!("{effect_id}, scope {scope}, above {survivor_above}: {e}"));
+                assert_eq!(r["against"], "#ffffff", "{effect_id}, scope {scope}, above {survivor_above}: {r}");
+                assert!(Arc::ptr_eq(&original, &s.active().unwrap().doc));
+            }
+        }
+    }
+}
+
+/// Selected clipping strokes paint after the clipped artwork, including inside symbols.
+#[test]
+fn contrast_selected_clipping_stroke_reads_clipped_art_below() {
+    for (picked, stroked) in [false, true].into_iter().flat_map(|picked| [false, true].map(move |stroked| (picked, stroked))) {
+        let mut s = session();
+        let square = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let clip = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [square, clip]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 100})).unwrap();
+        s.execute("paint.setStroke", &if stroked { json!({"color": "#000000"}) } else { json!({"none": true}) }).unwrap();
+        if picked {
+            let group = s.active().unwrap().doc.ancestry(vectorcraft_doc::NodeId(clip)).unwrap()[1];
+            let instance = s.execute("symbol.new", &json!({"name": "Clip", "ids": [group.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+            s.active_mut().unwrap().selection.symbol_part =
+                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![0] });
+        }
+        s.fill_active = !stroked;
+        let r = s.execute("color.contrast", &json!({"color": "#000000"}));
+        if stroked {
+            let r = r.unwrap();
+            assert_eq!(r["against"], "#ff0000", "picked={picked}: {r}");
+        } else {
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("art above the selection"), "a clipping fill paints before the clipped art: {e}");
+        }
+        assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
+    }
+}
+
+/// A clipping fill paints before clipped art; its stroke paints after it, in both walks.
+#[test]
+fn contrast_selected_clipping_paint_uses_the_active_pass() {
+    for picked in [false, true] {
+        let mut s = session();
+        let square = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let clip = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [square, clip]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+        if picked {
+            let group = s.active().unwrap().doc.ancestry(vectorcraft_doc::NodeId(clip)).unwrap()[1];
+            let instance = s.execute("symbol.new", &json!({"name": "Clip", "ids": [group.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+            s.active_mut().unwrap().selection.symbol_part =
+                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![0] });
+        }
+        for stroke in [false, true] {
+            s.fill_active = !stroke;
+            let r = s.execute("color.contrast", &json!({}));
+            if stroke {
+                let r = r.unwrap();
+                assert_eq!(r["against"], "#ff0000", "picked={picked}: {r}");
+            } else {
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("art above the selection"), "picked={picked}: a clipping fill paints before clipped art: {e}");
+            }
+            assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok());
+        }
+    }
+}
+
+/// Hidden profiles keep their projection frame but contribute no generated edges.
+#[test]
+fn contrast_excludes_selected_wireframe_sources() {
+    let mut s = session();
+    let triangle = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    {
+        let doc = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+        let n = doc.node_mut(vectorcraft_doc::NodeId(triangle)).unwrap();
+        if let vectorcraft_doc::NodeKind::Path { path, live, .. } = &mut n.kind {
+            *live = None;
+            *path = craft_geom::PathData::single(craft_geom::SubPath::new(
+                [(50.0, 50.0), (150.0, 50.0), (50.0, 150.0)]
+                    .into_iter()
+                    .map(|(x, y)| craft_geom::Anchor::corner(craft_geom::Point::new(x, y)))
+                    .collect(),
+                true,
+            ));
+        }
+    }
+    let later = s.execute("shape.rectangle", &json!({"x": 170, "y": 170, "width": 10, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [triangle, later]})).unwrap();
+    s.execute("object.group", &json!({})).unwrap();
+    s.execute(
+        "effect.apply",
+        &json!({"effect": "threeD.rotate", "params": {"rotationX": 0, "rotationY": 0, "rotationZ": 0, "render": {"mode": "wireframe"}}}),
+    )
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [triangle]})).unwrap();
+    let r = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap();
+    assert_eq!(r["against"], "#ffffff", "{r}");
+    let selection = s.active().unwrap().selection.clone();
+    s.execute("select.set", &json!({"ids": [later]})).unwrap();
+    s.execute("object.setBounds", &json!({"x": 100, "y": 90, "width": 10, "height": 20, "reference": 0})).unwrap();
+    s.active_mut().unwrap().selection = selection;
+    let e = s.execute("color.contrast", &json!({"color": "#000000"})).unwrap_err().to_string();
+    assert!(e.contains("art above the selection"), "{e}");
+    assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
 }
