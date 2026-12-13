@@ -869,7 +869,7 @@ fn german_script_status_preserves_authored_error_and_translates_native_error() {
 
 #[test]
 fn an_export_status_keeps_the_folder_and_translates_the_reveal_error() {
-    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let mut app = crate::testing::windowed(crate::VectorcraftApp::new(Session::new(), Default::default()));
     let dir = vectorcraft_testkit::TempDir::new("status-reveal-error");
     let folder = dir.join("out is not available");
     std::fs::create_dir(&folder).unwrap();
@@ -892,6 +892,7 @@ fn an_export_status_keeps_the_folder_and_translates_the_reveal_error() {
 #[test]
 fn swedish_script_status_keeps_the_name_and_translates_a_native_error() {
     let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.script_frames = false;
     let name = "Cannot duplicate PathItem demo.js";
     assert!(app.run("script.run", json!({"source": "const = 1;", "name": name})).is_err());
     assert!(app.ui.status.starts_with(name), "{}", app.ui.status);
