@@ -54,6 +54,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let field = TextField::new(tl!("SVG Source"), Bind::given(editor.draft.clone()))
         .id_salt(key.0)
         .lines(lines)
+        .max_lines(lines)
         .mono()
         .limit(vectorcraft_svg::source::MAX_BYTES)
         .enabled(!editor.source.is_empty())
