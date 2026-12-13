@@ -5,6 +5,7 @@ use craft::platform::clipboard::{Clipboard, ClipboardProbe, EventClipboard};
 use craft::platform::clock::monotonic_ms;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{ActiveLook, PushButtonLook};
+use craft::ui::canvas::RulerStrip;
 use craft::ui::choice::{ChoiceLook, SwatchCorners};
 use craft::ui::contract::{Bind, CaptionInk, GlyphColon, LinkLabelInk, LinkLabelUnderline, MoveBandCursor, QuietHeader, SectionRhythm};
 use craft::ui::docking::{FloatingGroupLook, IconGroupSeparator};
@@ -1009,6 +1010,8 @@ pub(crate) fn root_env(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, print
     // whole and lengths to a thousandth of a point (357.114 pt).
     root.values.set(NumberPrecision::Measured);
     root.values.set(NumberLook::Inline);
+    // The canvas's rulers carry no text or page ruler markers, so their strips are the framework's slim ones.
+    root.values.set(RulerStrip::Slim);
     // Push buttons that ask for no look are filled tiles with no edge at rest, as production's were.
     root.values.set(PushButtonLook::Filled);
     // Every icon button that is on (the current tool, Snap, Guides, a panel toggle) shows production's highlight: the
