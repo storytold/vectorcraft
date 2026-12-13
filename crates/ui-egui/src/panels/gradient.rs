@@ -482,7 +482,9 @@ fn scrub_of(app: &VectorcraftApp) -> Option<&LocationScrub> {
 }
 
 /// Discards a written Location gesture's remaining events when a selection clears its open preview's stop choice.
-fn retire_selected_location_scrub(app: &mut VectorcraftApp) {
+/// The app also calls it after every command, so a stop selected during the preview stays selected when a later
+/// command commits the preview before the next panel pass.
+pub(crate) fn retire_selected_location_scrub(app: &mut VectorcraftApp) {
     if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| owns_location_interaction(s, app) && !app.session.previews_stop())
         && let Some(s) = app.ui.gradient_panel.location_scrub.as_mut()
     {

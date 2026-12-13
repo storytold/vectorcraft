@@ -38,6 +38,7 @@ mod rasterize;
 mod setup;
 mod stackedmasks;
 mod strokegradient;
+mod strokeunion;
 mod thincoverage;
 mod tileedge;
 mod typeedges;
