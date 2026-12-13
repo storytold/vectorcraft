@@ -2101,11 +2101,12 @@ impl Session {
                             }
                             st.selection.clone_from(&it.selection);
                             let isolation = it.isolation;
+                            let isolation_changes = it.isolation_changes;
                             it.preview = Some((cmd, p));
                             it.preview_queued = true;
                             it.preview_commands.clear();
                             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
-                            st.restore_isolation(isolation, &undone);
+                            st.restore_isolation(isolation, &undone, isolation_changes);
                             crate::cmd::globaledit::follow_history(st);
                         }
                         self.sync_front_profiles();
