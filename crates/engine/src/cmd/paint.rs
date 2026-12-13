@@ -813,8 +813,8 @@ impl Session {
             if index.is_none() && !runs_share_paint(n, stroke) {
                 return false;
             }
-            let colors = if !stroke && index.is_none() { picked_colors(n, &points) } else { vec![] };
-            if colors.is_empty() { proxy_paint(n, stroke, index) == shown } else { colors.into_iter().all(|c| Paint::solid(c) == shown) }
+            let paints = if !stroke && index.is_none() { picked_paints(n, &points) } else { vec![] };
+            if paints.is_empty() { proxy_paint(n, stroke, index) == shown } else { paints.into_iter().all(|p| p == shown) }
         })
     }
 }
