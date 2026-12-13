@@ -354,6 +354,69 @@ fn the_picked_mode_comes_back_after_a_restart() {
     assert!(!deserialize_lenient_bool(json!("yes")).unwrap());
 }
 
+/// `ui.colorPanel {popup: true}` reads and sets the pop-ups' Hide Options and Show Recent Colors, and without it the
+/// Color panel's. The mode and the RGB units are the same for both.
+#[test]
+fn ui_color_panel_sets_the_panel_or_the_pop_ups() {
+    let mut app = app();
+    let read = |app: &mut VectorcraftApp, p: Value| {
+        let r = app.run("ui.colorPanel", p).unwrap();
+        (r["options"].as_bool().unwrap(), r["recentColors"].as_bool().unwrap())
+    };
+    assert_eq!(read(&mut app, json!({"popup": true, "options": false, "rgbPercent": true, "mode": "hsb"})), (false, true));
+    assert_eq!(read(&mut app, json!({})), (true, true), "the panel keeps its view");
+    assert_eq!((picked_mode(app.ui.color_panel.mode), app.ui.color_panel.rgb_percent), (Some(ColorPanelMode::HsbSliders), true));
+    assert_eq!(read(&mut app, json!({"popup": false, "recentColors": false})), (true, false));
+    assert_eq!(read(&mut app, json!({"popup": true})), (false, true), "the pop-ups keep theirs");
+    let before = (app.ui.color_panel, app.ui.color_popup);
+    let toggle = CommandRef::from(ColorPanelCommand::ToggleOptions).id;
+    for command in ["ui.colorPanel", toggle.as_str()] {
+        assert_eq!(app.run(command, json!({"popup": "yes", "options": true})).unwrap_err(), "`popup` must be true or false");
+    }
+    assert_eq!((app.ui.color_panel, app.ui.color_popup), before, "an error changes nothing");
+}
+
+/// Show Recent Colors in a pop-up's menu is checked by the pop-ups' setting, and in the Color panel's by the panel's.
+#[test]
+fn each_menus_check_follows_its_own_place() {
+    let mut app = app();
+    app.run("ui.colorPanel", json!({"popup": true, "recentColors": false})).unwrap();
+    let mut states = CommandStates::new();
+    menu_states(&app, &mut states);
+    let mut expected = CommandStates::new();
+    for (place, checked) in [(Place::Panel, true), (Place::Popup, false)] {
+        let row = place.command(ColorPanelCommand::ShowRecentColors);
+        let state = states.get(&row).expect("the menu has the row").clone();
+        expected.set(row.clone(), state.clone().checked(checked));
+        assert_eq!(states.get(&row), expected.get(&row), "{place:?}");
+    }
+}
+
+/// The panel's view and the pop-ups' come back after a restart. Preferences saved without the pop-ups' view, or with
+/// one that does not read, show the pop-ups' options and Recent Colors whatever the panel's view is.
+#[test]
+fn the_pop_ups_view_comes_back_after_a_restart() {
+    let restart = |saved: &Value| {
+        let bytes = serde_json::to_vec(saved).unwrap();
+        crate::UiState::read_preferences(&bytes).expect("the preferences read").ui
+    };
+    let mut app = app();
+    app.run("ui.colorPanel", json!({"options": false})).unwrap();
+    app.run("ui.colorPanel", json!({"popup": true, "recentColors": false})).unwrap();
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    let back = restart(&saved);
+    assert!(back.color_panel.hide_options && back.color_panel.recent_colors);
+    assert_eq!(back.color_popup, PopupView { hide_options: false, recent_colors: false });
+    for junk in [json!("hidden"), json!({"hideOptions": 1, "recentColors": "no"}), Value::Null] {
+        saved["color_popup"] = junk;
+        let back = restart(&saved);
+        assert_eq!(back.color_popup, PopupView::default());
+        assert!(back.color_panel.hide_options, "the rest of the preferences still load");
+    }
+    saved.as_object_mut().unwrap().remove("color_popup");
+    assert_eq!(restart(&saved).color_popup, PopupView::default());
+}
+
 #[test]
 fn lab_colours_show_lab_sliders_with_signed_ranges() {
     let lab = Color::lab(50.0, -20.0, 30.0);
@@ -948,4 +1011,54 @@ fn a_color_drag_keeps_recoloring_the_stop_a_preview_shows() {
     assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(crate::panels::current_paints(&app).0, before);
+}
+
+/// A slider drag in the Color panel while a dialog previews takes the preview's interaction over: the drag's step is
+/// named Color in Undo, commands from outside run inside the drag, and the dialog previews again after the drag,
+/// with Cancel keeping the drag's color.
+#[test]
+fn a_color_drag_over_a_dialog_preview_records_its_own_step() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for marked in [false, true] {
+        let mut app = app();
+        app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+        app.run("paint.setFill", json!({"color": "#336699", "keepModel": true})).unwrap();
+        app.run("ui.colorPanel", json!({"mode": "rgb", "rgbPercent": false})).unwrap();
+        let undo = app.session.active().unwrap().history.undo.len();
+        let mut preview = crate::dialogs::preview::LivePreview::default();
+        let moved = json!({"dx": 10, "dy": 0});
+        assert!(matches!(preview.run(&mut app, true, "Move", "object.move", &moved), Some(Ok(_))), "marked: {marked}");
+        if marked {
+            preview.keep_outside_edits(&mut app);
+        }
+
+        let mut panel = Panel::new(app, show);
+        panel.drag_hold_role("Red", Role::SLIDER, egui::vec2(-60.0, 0.0));
+        {
+            let app = panel.app();
+            let it = app.session.active().unwrap().interaction.as_ref().expect("the drag is in progress");
+            assert_eq!(it.label, "Color", "marked: {marked}");
+            assert!(!it.dialog, "commands from outside run inside the drag, marked: {marked}");
+        }
+        preview.clone().cancel(&mut panel.app());
+        assert!(panel.app().session.in_interaction(), "the dialog's Cancel leaves the drag running, marked: {marked}");
+        panel.release();
+        let dragged = paints_hex(&panel.app()).0;
+        assert_ne!(dragged, "#336699", "marked: {marked}");
+        {
+            let app = panel.app();
+            let history = &app.session.active().unwrap().history;
+            assert_eq!(history.undo.len(), undo + 1, "marked: {marked}");
+            assert_eq!(history.undo.last().unwrap().label, "Color", "marked: {marked}");
+        }
+
+        let mut app = panel.app();
+        assert!(matches!(preview.run(&mut app, true, "Move", "object.move", &moved), Some(Ok(_))), "the dialog previews again, marked: {marked}");
+        preview.cancel(&mut app);
+        assert!(!app.session.in_interaction(), "marked: {marked}");
+        assert_eq!(paints_hex(&app).0, dragged, "Cancel keeps the drag's color, marked: {marked}");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "marked: {marked}");
+    }
 }

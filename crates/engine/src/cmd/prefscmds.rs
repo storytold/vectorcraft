@@ -222,6 +222,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("typeSelectionByPathOnly", "Type", "Options", "Type Object Selection by Path Only", bool),
     p!("fontNamesInEnglish", "Type", "Options", "Show Font Names in English", bool),
     p!("autoSizeAreaType", "Type", "Options", "Auto Size New Area Type", bool),
+    p!("keepPointTypeInPlace", "Type", "Options", "Keep Point Type in Place When Changing Alignment", bool),
     p!("fontPreview", "Type", "Options", "Enable in-menu font previews", bool),
     p!("fontSamplesOnWhite", "Type", "Options", "Show samples on white", bool),
     p!("fontPreviewSize", "Type", "Options", "Font Preview Size", choice(&[("small", "Small"), ("medium", "Medium"), ("large", "Large")])),
@@ -276,6 +277,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("spacingGuides", "Smart Guides", "Display Options", "Spacing Guides", bool),
     p!("distanceGuides", "Smart Guides", "Display Options", "Invoke Distance Guides", bool),
     p!("snapToLastLocation", "Smart Guides", "Display Options", "Snap to Last Location", bool),
+    p!("forceSnapToGrid", "Smart Guides", "", "Force Snap to Grid", bool),
     p!("snappingTolerance", "Smart Guides", "", "Snapping Tolerance", num(0.0, 40.0, "pt")),
     p!("snapTangent", "Smart Guides", "Geometric Guides", "Snap to Tangent", bool),
     p!("snapPerpendicular", "Smart Guides", "Geometric Guides", "Snap to Perpendicular", bool),
@@ -841,7 +843,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             set
         ),
-        cmd!(query "prefs.reset", "Reset Preferences", [], None, "{category?: string} reset one category (or everything, with category left out or null) to defaults; an unknown category or one that is not a string is an error", always, reset),
+        cmd!(query "prefs.reset", "Reset Preferences", [], None, "{category?: string} reset one category (or everything, with category left out) to defaults; an unknown category or one that is not a string is an error", always, reset),
         cmd!(query "prefs.list", "List Preferences", [], None, "{} → [{key, category, section, label, kind, value, …}] every preference; under automation read roots a folder preference's value outside them is null", always, list),
         cmd!(
             query "prefs.export",

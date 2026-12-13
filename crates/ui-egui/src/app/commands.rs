@@ -240,6 +240,7 @@ impl VectorcraftApp {
         let guard = crate::addons::dialogs::artboard_deletion_guard(self);
         let previous_guard = std::mem::replace(&mut self.session.artboard_deletion_guard, guard);
         let result = self.run_now(id, params, for_download);
+        panels::gradient::retire_selected_location_scrub(self);
         self.session.artboard_deletion_guard = previous_guard;
         crate::prefs_dialog::apply_prefs_resets(self);
         if id == "prefs.import" && result.is_ok() {
@@ -247,6 +248,10 @@ impl VectorcraftApp {
         }
         if let Ok(r) = &result {
             crate::plugin_runs::show_notice(self, id, r);
+        }
+        // A reveal requested inside a dock pass takes effect after that pass finishes.
+        if id != "window.focusSelectionProperties" {
+            crate::panels::properties::cancel_inactive_focus(self);
         }
         placing::settle_swatch_paste(self);
         for (uid, from, to) in self.session.take_swatch_renames() {

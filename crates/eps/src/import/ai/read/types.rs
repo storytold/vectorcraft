@@ -452,6 +452,10 @@ pub(super) const SKIPPED: &[(&str, &str)] = &[
 /// alternative after the first is read too, so some art may come in twice.
 pub const VERSIONED_UNENDED: &str = "versioned content that doesn't end was read whole: some art may come in twice";
 
+/// The note for a style list (`%AI9_BeginArtStyleList`) that lists something but yields no graphic
+/// style: the art styles it names are missing or can't be read, so the default graphic styles stay.
+pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn't be read: the default graphic styles stay in their place";
+
 /// The note for a `/ForeignObject` (non-native art, the content of a placed PDF, which the editor
 /// shows but doesn't edit) whose PDF can't be read.
 pub const NON_NATIVE_ART_UNREAD: &str = "non-native art (a placed PDF's content) that VectorCraft can't read is left out";

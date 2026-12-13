@@ -2578,13 +2578,17 @@ fn a_pdf_of_its_second_artboard_is_compared_on_that_artboard() {
     let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(40.0, 20.0), "Hi", style);
     let (layer_id, id) = (pdf.layers[0].id, pdf.alloc_id());
     pdf.insert(Some(layer_id), 1, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
-    let (d, w, read) = crate::layered_ai(&private(&art), pdf, vec![], false, false, 1.0);
-    assert!(read, "{w:?}");
-    assert_eq!(d.artboards.len(), 2, "both artboards are kept");
-    let texts = text_of(&d.layers[0]);
-    assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Hi"], "{w:?}");
-    let [.., e, f] = texts[0].xf.as_coeffs();
-    assert!((e - 190.0).abs() < 1e-6 && (f - 20.0).abs() < 1e-6, "on the second artboard: {:?}", texts[0].xf);
+    for explicit_crop in [false, true] {
+        let layers = crate::AiLayers::decode(&private(&art));
+        let layers = if explicit_crop { layers.with_pdf_crop_box() } else { layers };
+        let (d, w, read) = crate::layered_ai_from(layers, pdf.clone(), vec![], false, false, 1.0, crate::NameEncoding::default());
+        assert!(read, "{w:?}");
+        assert_eq!(d.artboards.len(), 2, "both artboards are kept");
+        let texts = text_of(&d.layers[0]);
+        assert_eq!(texts.iter().map(|t| t.plain_text()).collect::<Vec<_>>(), ["Hi"], "{w:?}");
+        let [.., e, f] = texts[0].xf.as_coeffs();
+        assert!((e - 190.0).abs() < 1e-6 && (f - 20.0).abs() < 1e-6, "on the second artboard: {:?}", texts[0].xf);
+    }
 }
 
 /// Two 100-point artboards, the second 50 below the first (art space, y up), as the editing data
@@ -2608,6 +2612,26 @@ fn two_pages(second: Option<(f64, f64)>) -> Document {
         page.insert(Some(layer), 1, square).unwrap();
     }
     page
+}
+
+/// Every explicit crop page must match an editing artboard, including pages after the first.
+#[test]
+fn an_explicit_crop_box_checks_every_page_size() {
+    let art = private(&native(&(TWO_BOARDS.to_string() + &layer("Art", true, &square(10, 10)))));
+    let open = |page| crate::layered_ai_from(crate::AiLayers::decode(&art).with_pdf_crop_box(), page, vec![], false, true, 1.0, Default::default());
+    let page = two_pages(None);
+    let (_, notes, read) = open(page.clone());
+    assert!(read, "matching sizes accept trusted editing art: {notes:?}");
+    let mut mismatch = page;
+    mismatch.artboards[1].rect.x1 += 20.0;
+    let expected = mismatch.artboards.clone();
+    let (fallback, notes, read) = open(mismatch);
+    assert!(!read, "{notes:?}");
+    assert_eq!(fallback.artboards, expected);
+    assert!(notes.iter().any(|n| n.contains("artboards do not match the PDF crop boxes")), "{notes:?}");
+    let (_, notes, read) = open(Document::new(120.0, 100.0));
+    assert!(!read, "a mismatched first page fails too: {notes:?}");
+    assert!(notes.iter().any(|n| n.contains("editing data is for a")), "{notes:?}");
 }
 
 /// The layers are compared with every page: art that they draw on the second artboard and its page
@@ -2956,6 +2980,53 @@ fn editing_data_for_the_page_at_another_scale_names_the_scale() {
     let large = art.replace(" 0 0 100 100", " 0 0 2000 2000");
     let (_, w, _) = crate::layered_ai(&private(&large), Document::new(2000.8, 2000.8), vec![], false, false, 1.0);
     assert!(w.iter().any(|w| w.contains("for a 2000 × 2000 pt page, not the file's 2000.8 × 2000.8 pt page)")), "{w:?}");
+}
+
+/// Page-size warnings use points even when comparison uses user-space or declared canvas units.
+#[test]
+fn scaled_page_size_mismatches_report_points_without_scaling_the_ratio() {
+    for (unit, canvas) in [(10.0_f64, 1.0), (1.0, 10.0), (1.0, 1.0)] {
+        for (width, height, suffix) in [(50.0, 50.0, "at 2:1"), (50.0, 40.0, "")] {
+            let art = native_large_canvas(100.0, canvas, &layer("Art", true, &square(10, 10)))
+                .replace("BoundingBox: 0 0 100 100", &format!("BoundingBox: 0 0 {width} {height}"));
+            let scale = unit.max(canvas);
+            let page = Document::new(width * scale, height * scale);
+            let expected = page.clone();
+            let (doc, notes, read) = crate::layered_ai_from(
+                crate::AiLayers::decode(&private(&art)).with_pdf_crop_box(),
+                page,
+                vec![],
+                false,
+                true,
+                unit,
+                Default::default(),
+            );
+            assert!(!read, "{notes:?}");
+            assert_eq!(doc.artboards, expected.artboards);
+            assert_eq!(doc.layers, expected.layers);
+            let dimensions = format!(
+                "for a {} × {} pt page, {}the file's {} × {} pt page",
+                100.0 * scale,
+                100.0 * scale,
+                if suffix.is_empty() { "not " } else { "" },
+                width * scale,
+                height * scale,
+            );
+            assert!(notes.iter().any(|n| n.contains(&dimensions) && n.contains(suffix)), "{notes:?}");
+        }
+        // A matching scaled page still accepts its editable layers.
+        let art = native_large_canvas(100.0, canvas, &layer("Art", true, &square(10, 10)));
+        let (_, notes, read) = crate::layered_ai_from(
+            crate::AiLayers::decode(&private(&art)).with_pdf_crop_box(),
+            Document::new(100.0 * unit.max(canvas), 100.0 * unit.max(canvas)),
+            vec![],
+            false,
+            true,
+            unit,
+            Default::default(),
+        );
+        assert!(read, "{notes:?}");
+    }
 }
 
 /// Editing data that can't be decompressed leaves the `.ai` as its PDF part, after its notes, with a
@@ -6994,6 +7065,81 @@ fn an_envelope_of_type_waits_on_the_page_of_layers_that_would_open_alone() {
     let (envelopes, loose) = envelopes_and_type(&d);
     assert_eq!(envelopes, [vec!["FLUX".to_string()]], "{notes:?}");
     assert_eq!(loose, [("Note".to_string(), true)], "{notes:?}");
+}
+
+/// Editing data with standalone layers that wait on the page for an envelope of type.
+fn standalone_envelope_file(family: &str) -> Vec<u8> {
+    let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)];
+    let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
+    while ascii85(doc.as_bytes()).len() % 60 == 1 {
+        doc.push('\n');
+    }
+    let (drawn, _) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
+    let art = format!("u\n{}U\n{}", text_object(1), type_envelope(&arc_keys(0.3), &drawn));
+    private(&native_with_text(&layer("Art", true, &art), &doc))
+}
+
+/// Selecting the PDF frame discards the saved standalone route, while the default can still
+/// recover its editing layers when the page differs.
+#[test]
+fn an_explicit_crop_box_checks_layers_that_would_open_alone() {
+    let Some(family) = installed_family() else { return };
+    let file = standalone_envelope_file(&family);
+    let names = crate::NameEncoding::default();
+    let open = |page, crop| {
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
+        let layers = if crop { layers.with_pdf_crop_box() } else { layers };
+        crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names)
+    };
+    // Without an explicit frame, the standalone layers remain the recovery route.
+    let (native, notes, read) = open(pdf_part(80.0, 80.0), false);
+    assert!(read, "{notes:?}");
+    // A matching page retains editable layers even with the explicit frame.
+    let (matched, notes, read) = open(native.clone(), true);
+    assert!(read, "{notes:?}");
+    assert_eq!(matched.artboards, native.artboards);
+    // A different Crop Box must keep the PDF frame and report the editing layers as unread.
+    let mut page = pdf_part(80.0, 80.0);
+    page.artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 120.0, 120.0);
+    let expected = page.clone();
+    let (cropped, notes, read) = open(page, true);
+    assert!(!read, "{notes:?}");
+    assert_eq!(cropped.artboards, expected.artboards);
+    assert_eq!(cropped.layers, expected.layers);
+    assert!(notes.iter().any(|n| n.contains("editing data is for a")), "{notes:?}");
+    // Matching dimensions alone do not accept layers whose artwork differs from the page.
+    let page = pdf_part(80.0, 80.0);
+    let (fallback, notes, read) = open(page.clone(), true);
+    assert!(!read, "{notes:?}");
+    assert_eq!(fallback.layers, page.layers);
+}
+
+/// A painted-bounds frame also invalidates the saved standalone route. An absent source keeps
+/// that route available, as it does for the default page frame.
+#[test]
+fn a_bounding_source_checks_layers_that_would_open_alone() {
+    let Some(family) = installed_family() else { return };
+    let file = standalone_envelope_file(&family);
+    let names = crate::NameEncoding::default();
+    let open = |page, source| {
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
+        crate::layered_ai_from(layers.with_bounding_source(source), page, vec![], false, false, 1.0, names)
+    };
+    let (native, notes, read) = open(pdf_part(80.0, 80.0), None);
+    assert!(read, "{notes:?}");
+    let source = native.artboards[0].rect;
+    let crop = craft_geom::Rect::new(10.0, 10.0, 90.0, 90.0);
+    let mut page = native;
+    page.artboards[0].rect = crop;
+    let (matched, notes, read) = open(page, Some(source));
+    assert!(read, "{notes:?}");
+    assert_eq!(matched.artboards[0].rect, crop);
+    let mut page = pdf_part(80.0, 80.0);
+    page.artboards[0].rect = crop;
+    let (fallback, notes, read) = open(page.clone(), Some(source));
+    assert!(!read, "{notes:?}");
+    assert_eq!(fallback.artboards[0].rect, crop);
+    assert_eq!(fallback.layers, page.layers);
 }
 
 /// What `f` returns, with how many times it read a text document and scanned the text objects'

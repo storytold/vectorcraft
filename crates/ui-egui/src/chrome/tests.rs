@@ -436,9 +436,46 @@ fn hints_name_keys_as_the_menus_do() {
     assert!(text("rotate").contains(&pretty("Alt+Click")));
     assert!(text("eyedropper").contains(&pretty("Alt+Click")));
     assert!(text("perspectiveSelection").contains(&pretty("Alt+Drag")) && text("perspectiveSelection").contains("perpendicular"));
-    assert!(text("paintbrush").contains(&pretty("Cmd+Shift+/")), "the Search Commands shortcut");
+    // The place cursor is no tool of the catalog, so it has no hint of its own.
+    assert!(text("place").contains(&pretty("Cmd+Shift+/")), "the Search Commands shortcut");
     if !cfg!(target_os = "macos") {
-        assert!(text("zoom").contains("Alt+Click") && text("paintbrush").contains("Ctrl+Shift+/"));
+        assert!(text("zoom").contains("Alt+Click") && text("place").contains("Ctrl+Shift+/"));
+    }
+    // A modifier on its own is named as it is in a chord.
+    let (alone, chord) = if cfg!(target_os = "macos") { ("⌘ while", "⌘A") } else { ("Ctrl while", "Ctrl+A") };
+    assert_eq!(pretty("Cmd+A"), chord);
+    assert!(text("freeTransform").contains(alone), "{}", text("freeTransform"));
+    let (alone, chord) = if cfg!(target_os = "macos") { ("⌥ pressed", "⌥A") } else { ("Alt pressed", "Alt+A") };
+    assert_eq!(pretty("Alt+A"), chord);
+    assert!(text(vectorcraft_tools::quickpen::ID).contains(alone), "{}", text(vectorcraft_tools::quickpen::ID));
+}
+
+/// A tool of the catalog cannot ship without a hint: the help bar would show the generic Search Commands line for it.
+#[test]
+fn every_catalog_tool_has_a_hint_of_its_own() {
+    let without: Vec<&str> = vectorcraft_tools::catalog::all_tools().map(|t| t.id).filter(|id| super::tool_hint(id, false).is_none()).collect();
+    assert!(without.is_empty(), "tools without a hint in chrome/hints.rs: {without:?}");
+    assert!(super::tool_hint("place", false).is_none(), "a tool outside the catalog has none");
+}
+
+/// The Rotate View tool's hint names its drag, Shift's step and both ways to reset the rotation, which
+/// `tests::rotateview` and `toolbar::tests` run.
+#[test]
+fn the_rotate_view_hint_says_how_to_reset_the_rotation() {
+    let hint: String = super::tool_hint("rotateView", false).unwrap().into_iter().map(|(s, _)| s).collect();
+    assert!(hint.starts_with("Drag to turn the view") && hint.contains("in 15° steps"), "{hint}");
+    assert!(hint.contains("Double-click the canvas or the tool to reset the rotation"), "{hint}");
+}
+
+/// The translators' list leaves out what no language translates: keys of one character and a modifier on its own.
+#[test]
+fn hint_strings_leave_out_keys_that_stay_as_they_are() {
+    let strings = super::hint_strings();
+    for key in ["C", "E", "5", "Alt", "Cmd"] {
+        assert!(!strings.contains(&key), "{key}");
+    }
+    for text in ["Drag", "Double-click the tool", " to turn the view  |  "] {
+        assert!(strings.contains(&text), "{text}");
     }
 }
 

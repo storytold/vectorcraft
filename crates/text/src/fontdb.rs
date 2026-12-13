@@ -98,14 +98,15 @@ pub const MAX_FILE_FACES: usize = 4096;
 /// Process-wide font database.
 pub struct FontDb {
     faces: RwLock<Vec<Arc<FontFace>>>,
+    bundled: std::sync::OnceLock<()>,
     outlines: Mutex<HashMap<(u32, u32), Arc<BezPath>>>,
     /// [`FontDb::glyph_image`]'s answers per (face, glyph), misses too.
     images: Mutex<GlyphImages>,
     colours: Mutex<GlyphColours>,
     /// The installed fonts: the system font scan's faces, found by any of their names
     /// ([`FontDb::catalog`]). Lookups by family name wait for its first scan, so what they find
-    /// never depends on what ran before them. It also holds the bundled faces, added when the
-    /// database is made and read from the binary in place.
+    /// never depends on what ran before them. The first lookup registers the bundled faces,
+    /// read from the binary in place.
     catalog: Arc<Catalog>,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
@@ -389,7 +390,7 @@ mod race_tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
         let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![dir])));
         // Only the catalog knows Inter (the bundled faces are dropped).
-        db.faces.write().unwrap().retain(|f| f.family != "Inter");
+        db.write_faces().retain(|f| f.family != "Inter");
         let threads: Vec<_> = (0..8).map(|_| std::thread::spawn(move || db.face("Inter", "Regular").map(|f| f.family.clone()))).collect();
         for t in threads {
             assert_eq!(t.join().unwrap().as_deref(), Some("Inter"));
@@ -406,11 +407,12 @@ mod bundled_catalog_tests {
     }
 
     #[test]
-    fn the_bundled_fonts_are_in_the_catalog_from_the_start() {
+    fn the_first_font_lookup_registers_the_bundled_faces() {
         let db = FontDb::with_font_dirs(Vec::new());
-        assert!(!db.read_faces().is_empty(), "the database draws with its bundled faces from the start");
+        assert_eq!(bundled_in_catalog(&db.catalog), 0, "creating the database does not inspect bundled fonts");
+        assert!(!db.read_faces().is_empty(), "the first drawing lookup sees the bundled faces");
         let added = bundled_in_catalog(&db.catalog);
-        assert!(added > 0, "making the database adds the bundled fonts to the catalog");
+        assert!(added > 0, "the drawing lookup also registers the bundled faces for font pickers");
         // The catalog reads each bundled face from the bytes in the binary, not from a copy.
         let embedded: Vec<*const u8> = super::face::BUNDLED.iter().map(|b| b.as_ptr()).collect();
         for face in db.catalog.faces().iter().filter(|f| f.source == craft::font_catalog::Source::Bundled) {
