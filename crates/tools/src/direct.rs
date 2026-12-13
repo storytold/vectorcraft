@@ -2564,6 +2564,7 @@ impl DirectSelectionTool {
         // the topmost such blend; with Shift they are toggled. The blend stays selected. A plain
         // marquee that holds none of them drops the points picked before.
         let mut spined: Option<NodeId> = None;
+        let mut hit_spine = false;
         if !self.group {
             let found = selected_spines(cx).into_iter().find_map(|(id, path)| {
                 let inside: BTreeSet<usize> = path.anchors().filter(|(s, _, a)| *s == 0 && r.contains(a.p)).map(|(_, i, _)| i).collect();
@@ -2571,6 +2572,7 @@ impl DirectSelectionTool {
             });
             match found {
                 Some((id, inside)) => {
+                    hit_spine = true;
                     let held = self.spine.filter(|(h, _)| toggle && *h == id);
                     let before: BTreeSet<usize> = held.map(|(_, a)| self.spine_more.iter().copied().chain([a]).collect()).unwrap_or_default();
                     let picked: BTreeSet<usize> = if toggle { before.symmetric_difference(&inside).copied().collect() } else { inside };
@@ -2639,7 +2641,22 @@ impl DirectSelectionTool {
         let segments = crossed
             .iter()
             .map(|(id, segs)| Action::Exec("select.segments".into(), json!({"id": id.0, "segments": anchors_json(segs), "mode": mode})));
-        let mut out: Vec<Action> = std::iter::once(art).chain(join).chain(segments).chain(crate::rulerguide::marquee_select(cx, r, false)).collect();
+        let guides = crate::rulerguide::marquee_select(cx, r, false);
+        // Direct Selection: a marquee that reaches only linked PDF pages, which it selects whole,
+        // says why it picks no anchor points.
+        let only_pages = !self.group
+            && !sel.is_empty()
+            && sel.iter().all(|(id, v)| v.is_empty() && crate::xform::is_linked_page(cx, *id))
+            && joined.is_empty()
+            && crossed.is_empty()
+            && meshed.is_empty()
+            && framed.is_empty()
+            && !hit_spine
+            && guides.is_none();
+        let mut out: Vec<Action> = std::iter::once(art).chain(join).chain(segments).chain(guides).collect();
+        if only_pages {
+            out.push(Action::Status(crate::xform::LINKED_PAGE.into()));
+        }
         if !self.frame.is_empty() {
             out.push(Action::Notify(FRAME_PICKED.into()));
         }

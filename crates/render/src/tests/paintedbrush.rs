@@ -207,6 +207,74 @@ fn a_group_is_culled_by_its_members_brush_art() {
     }
 }
 
+/// Add takes the part of a brushed path a clip hides. Its result is culled with room for the full
+/// path's brush art, while effect bounds reach the full path without that room, also through a
+/// renderer.
+#[test]
+fn a_pathfinder_result_is_culled_by_its_brush_art_and_its_effect_bounds_leave_none() {
+    let mut d = document();
+    let member = brushed_path(&mut d);
+    // The clipping path covers the left half of the brushed path and hides the right half.
+    let mut clip = Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 40.0, 10.0, 60.0)),
+        Appearance::basic(Paint::None, Paint::None, 0.0),
+    );
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member.clone())], clip: true });
+    let mut g = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+    g.appearance.effects = vec![Effect { id: "pathfinder.add".into(), params: json!({}), visible: true }];
+    let d = with(d, g);
+    let g = d.layers[0].children().unwrap()[0].clone();
+    let symbols = d.symbol_boxes();
+    let own = crate::brush_fx::cull_bounds(&symbols, &member).unwrap();
+    let painted = crate::painted_bounds(&d, &g);
+    assert!(painted.is_some_and(|b| b.union(own) == b), "{painted:?} holds {own:?}");
+    let effect = crate::effect_bounds(&symbols, &g);
+    assert!(effect.is_some_and(|b| b.x0 > -1.0 && b.x1 < 21.0), "{effect:?}");
+    let geometry = member.geometric_bounds().unwrap();
+    assert!(effect.is_some_and(|b| b.union(geometry) == b), "{effect:?} holds the full path: {geometry:?}");
+    assert_eq!(Renderer::new().effect_bounds(&symbols, &g), effect);
+}
+
+/// Effect bounds of a group with a Drop Shadow exclude brush room from nested Pathfinder results.
+#[test]
+fn a_shadow_groups_effect_bounds_leave_no_brush_room_for_a_nested_pathfinder_result() {
+    let mut d = document();
+    let member = brushed_path(&mut d);
+    // The clipping path covers the left half of the brushed path and hides the right half.
+    let mut clip = Node::path(
+        d.alloc_id(),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 40.0, 10.0, 60.0)),
+        Appearance::basic(Paint::None, Paint::None, 0.0),
+    );
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+    let mut united = Node::group(d.alloc_id(), vec![Arc::new(clipped)]);
+    united.appearance.effects.push(Effect { id: "pathfinder.add".into(), params: json!({}), visible: true });
+    let mut outer = Node::group(d.alloc_id(), vec![Arc::new(united)]);
+    // A zero-offset shadow exercises the ancestor without the conservative margin for its offset.
+    outer.appearance.effects.push(Effect {
+        id: "stylize.dropShadow".into(),
+        params: json!({"x": 0, "y": 0, "blur": 0, "opacity": 100}),
+        visible: true,
+    });
+    let d = with(d, outer);
+    let outer = d.layers[0].children().unwrap()[0].clone();
+    let symbols = d.symbol_boxes();
+    let effect = crate::effect_bounds(&symbols, &outer);
+    assert!(effect.is_some_and(|b| b.x0 > -1.0 && b.x1 < 21.0), "the zero-offset shadow adds no horizontal brush room: {effect:?}");
+    assert_eq!(
+        Renderer::new().effect_bounds(&symbols, &outer),
+        crate::effect_bounds(&symbols, &outer),
+        "a renderer's effect bounds leave no brush room, as the effect bounds do"
+    );
+}
+
 /// A layer leaves the room its members' brushed strokes leave for brush art.
 #[test]
 fn a_layer_is_culled_by_its_members_brush_art() {
@@ -235,4 +303,31 @@ fn painted_pieces_without_a_brush_take_no_room_for_one() {
     assert_eq!(b, crate::fx::cull_bounds(&symbols, &n));
     assert!(b.is_some_and(|b| b.x0 > 100.0 && b.x1 < 150.0), "{b:?}");
     vectorcraft_plugins::registry::remove(ID);
+}
+
+#[test]
+fn a_retained_unpainted_path_keeps_the_paint_its_plugin_supplies() {
+    const ID: &str = "test.render.retained-output";
+    let mut d = document();
+    let mut n = source(&mut d, ID, false, false);
+    n.appearance.items.clear();
+    let mask = Node::path(d.alloc_id(), square_at(0.0), Appearance::basic(Paint::None, Paint::None, 0.0));
+    let layer = Arc::make_mut(&mut d.layers[0]);
+    *layer.children_mut().unwrap() = vec![Arc::new(mask), Arc::new(n)];
+    layer.set_clips(true);
+    layer.appearance.effects.push(Effect { id: "pathfinder.trap".into(), params: json!({}), visible: true });
+    let mut renderer = Renderer::new();
+    for installed in [false, true, false] {
+        if installed {
+            install(ID);
+        } else {
+            vectorcraft_plugins::registry::remove(ID);
+        }
+        let symbols = d.symbol_boxes();
+        for bounds in [crate::effect_bounds(&symbols, &d.layers[0]), renderer.effect_bounds(&symbols, &d.layers[0]), crate::encode::art_bounds(&d)] {
+            assert_eq!(bounds.is_some_and(|b| b.x1 >= 145.0), installed, "only an installed painting effect supplies the distant art: {bounds:?}");
+        }
+        let image = renderer.render(&d, 300, 100, Affine::IDENTITY, &RenderOptions { background: None, artboards: false, ..Default::default() });
+        assert_eq!(image.pixel(120, 50)[3] > 0, installed, "the retained path paints only through its available effect");
+    }
 }
