@@ -1168,6 +1168,44 @@ fn mesh_create_reports_the_distorted_image_it_skips() {
     assert!(out.get("skipped").is_none(), "{out}");
 }
 
+/// Create Gradient Mesh gives distorted images one cause in `warning`, and lists in `skipped` an
+/// image whose pixels can't be read and, with `at`, an object the point is outside, when another
+/// object converts. An `at` of `null` is refused and changes nothing.
+#[test]
+fn mesh_create_reports_every_object_it_leaves() {
+    let mut s = session();
+    let a = placed_image(&mut s);
+    s.execute("object.distort", &json!({ "corners": [[40, 0], [60, 0], [100, 100], [0, 100]] })).unwrap();
+    let b = placed_image(&mut s);
+    s.execute("object.distort", &json!({ "corners": [[30, 0], [70, 0], [100, 100], [0, 100]] })).unwrap();
+    let unread = placed_image(&mut s);
+    let path = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let out = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0, unread.0, path.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(out["ids"], json!([path.0]), "{out}");
+    let mut ids: Vec<u64> = out["skipped"].as_array().expect("skipped").iter().filter_map(|k| k["id"].as_u64()).collect();
+    ids.sort();
+    let mut want = vec![a.0, b.0, unread.0];
+    want.sort();
+    assert_eq!(ids, want, "{out}");
+    let warning = out["warning"].as_str().unwrap_or_default();
+    assert_eq!(warning.matches("Perspective Distort or Free Distort").count(), 1, "{warning}");
+    assert!(warning.contains("the image's pixels can't be read"), "{warning}");
+    // With `at`, the object the point is outside stays as it is and is listed.
+    let inside = rect(&mut s, 400.0, 0.0, 100.0, 100.0);
+    let outside = rect(&mut s, 400.0, 300.0, 10.0, 10.0);
+    let out = s.execute("object.mesh.create", &json!({"ids": [inside.0, outside.0], "at": [450, 50]})).unwrap();
+    assert_eq!(out["ids"], json!([inside.0]), "{out}");
+    assert_eq!(out["skipped"][0]["id"], json!(outside.0), "{out}");
+    assert!(out["warning"].as_str().unwrap_or_default().contains("point is outside the object"), "{out}");
+    // `at` given as null is refused.
+    let before = s.doc().unwrap().doc.clone();
+    let undo = undo_len(&s);
+    let e = s.execute("object.mesh.create", &json!({"ids": [outside.0], "at": null})).unwrap_err().to_string();
+    assert!(e.contains("`at` must be [x, y]"), "{e}");
+    assert_eq!(*s.doc().unwrap().doc, *before);
+    assert_eq!(undo_len(&s), undo);
+}
+
 /// A blend takes the warp's affine approximation whole, so an image inside it does not stop a
 /// distort whose corners an image could not follow.
 #[test]

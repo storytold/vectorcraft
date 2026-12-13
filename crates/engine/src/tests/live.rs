@@ -1217,20 +1217,48 @@ fn create_gradient_mesh_refuses_a_compound_path_of_several_subpaths() {
 }
 
 /// Create Gradient Mesh and a Mesh tool click refuse a second outline when a round or projecting
-/// stroke cap draws a dot at a closed one-anchor subpath. An inside-aligned dot outside the fill
-/// area, an undrawn one-anchor subpath, and an empty subpath allow conversion.
+/// stroke cap draws a dot at a closed one-anchor subpath that shows. An inside-aligned dot clear of
+/// the fill area, an outside-aligned dot wholly inside it, a dot a dash pattern leaves out, an
+/// undrawn one-anchor subpath, and an empty subpath allow conversion. A dash pattern that is
+/// invalid or too fine draws the dot; a solid stroke with a width profile draws none.
 #[test]
 fn create_gradient_mesh_keeps_a_path_with_a_stroked_dot() {
-    use vectorcraft_doc::{LineCap, StrokeAlign};
+    use vectorcraft_doc::{Dash, LineCap, StrokeAlign, WidthProfile};
 
-    for (closed, cap, align, x, draws_dot) in [
-        (true, LineCap::Round, StrokeAlign::Center, 140.0, true),
-        (true, LineCap::Square, StrokeAlign::Center, 140.0, true),
-        (true, LineCap::Butt, StrokeAlign::Center, 140.0, false),
-        (false, LineCap::Round, StrokeAlign::Center, 140.0, false),
-        (true, LineCap::Round, StrokeAlign::Outside, 140.0, true),
-        (true, LineCap::Round, StrokeAlign::Inside, 140.0, false),
-        (true, LineCap::Round, StrokeAlign::Inside, 40.0, true),
+    let dashes = |pattern: &[f64]| Some(Dash { pattern: pattern.to_vec(), offset: 0.0, align_corners: false });
+    let none = || None;
+    let taper = || Some(WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 1.0, 1.0)] });
+    for (closed, cap, align, x, dash, profile, draws_dot) in [
+        (true, LineCap::Round, StrokeAlign::Center, 140.0, None, none(), true),
+        (true, LineCap::Square, StrokeAlign::Center, 140.0, None, none(), true),
+        (true, LineCap::Butt, StrokeAlign::Center, 140.0, None, none(), false),
+        (false, LineCap::Round, StrokeAlign::Center, 140.0, None, none(), false),
+        (true, LineCap::Round, StrokeAlign::Outside, 140.0, None, none(), true),
+        (true, LineCap::Round, StrokeAlign::Inside, 140.0, None, none(), false),
+        (true, LineCap::Round, StrokeAlign::Inside, 40.0, None, none(), true),
+        // Drawn 8 pt wide: a dot 2 pt past the edge still paints 2 pt into the fill, one 5 pt past
+        // it paints nothing there, nor does a projecting cap's square 5 pt past it.
+        (true, LineCap::Round, StrokeAlign::Inside, 102.0, None, none(), true),
+        (true, LineCap::Round, StrokeAlign::Inside, 103.999, None, none(), true),
+        (true, LineCap::Round, StrokeAlign::Inside, 105.0, None, none(), false),
+        (true, LineCap::Square, StrokeAlign::Inside, 105.0, None, none(), false),
+        (true, LineCap::Square, StrokeAlign::Inside, 104.0, None, none(), false),
+        (true, LineCap::Square, StrokeAlign::Inside, 103.999, None, none(), true),
+        (true, LineCap::Square, StrokeAlign::Inside, 103.0, None, none(), true),
+        // Outside-aligned, the fill area is cut out of the stroke: a dot wholly inside it is gone.
+        (true, LineCap::Round, StrokeAlign::Outside, 40.0, None, none(), false),
+        (true, LineCap::Square, StrokeAlign::Outside, 40.0, None, none(), false),
+        (true, LineCap::Square, StrokeAlign::Outside, 96.0, None, none(), false),
+        (true, LineCap::Square, StrokeAlign::Outside, 96.001, None, none(), true),
+        (true, LineCap::Round, StrokeAlign::Outside, 98.0, None, none(), true),
+        (true, LineCap::Round, StrokeAlign::Center, 140.0, dashes(&[4.0, 2.0]), none(), false),
+        (true, LineCap::Round, StrokeAlign::Center, 140.0, dashes(&[-1.0, 2.0]), none(), true),
+        (true, LineCap::Round, StrokeAlign::Center, 140.0, dashes(&[1e-7]), none(), true),
+        // A dot on the outline where the outline's own dashes put one is still not drawn.
+        (true, LineCap::Round, StrokeAlign::Center, 100.0, dashes(&[0.0, 10.0]), none(), false),
+        (true, LineCap::Round, StrokeAlign::Center, 140.0, None, taper(), false),
+        (true, LineCap::Round, StrokeAlign::Center, 140.0, dashes(&[-1.0, 2.0]), taper(), false),
+        (true, LineCap::Round, StrokeAlign::Center, 140.0, dashes(&[1e-7]), taper(), false),
     ] {
         let mut s = session();
         let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
@@ -1241,6 +1269,8 @@ fn create_gradient_mesh_keeps_a_path_with_a_stroked_dot() {
             stroke.cap = cap;
             stroke.align = align;
             stroke.width = 4.0;
+            stroke.dash = dash.clone();
+            stroke.profile = profile.clone();
             let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
             path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(x, 40.0)], closed));
             path.subpaths.push(craft_geom::SubPath::new(Vec::new(), true));
@@ -1263,6 +1293,78 @@ fn create_gradient_mesh_keeps_a_path_with_a_stroked_dot() {
             assert!(matches!(node(&s, id).kind, NodeKind::Mesh(_)));
         }
     }
+}
+
+/// An inside-aligned square dot whose corner only touches the fill edge, or that lies beside a
+/// spike the outline runs out and back along, paints nothing and lets the path convert; next to a
+/// spike with a sliver of fill, it paints there and the path stays as it is.
+#[test]
+fn create_gradient_mesh_checks_fill_under_an_inside_aligned_dot() {
+    use vectorcraft_doc::{LineCap, StrokeAlign};
+
+    let triangle = [(0.0, 0.0), (100.0, 0.0), (0.0, 100.0)];
+    let spike = [(0.0, 0.0), (100.0, 0.0), (100.0, 40.0), (160.0, 40.0), (130.0, 40.0), (100.0, 40.0), (100.0, 100.0), (0.0, 100.0)];
+    let mut thin_spike = spike;
+    thin_spike[4].1 += 0.001;
+    for (outline, at, converts) in [
+        (triangle.as_slice(), Point::new(54.0, 54.0), true),
+        (spike.as_slice(), Point::new(130.0, 42.0), true),
+        (thin_spike.as_slice(), Point::new(130.0, 42.0), false),
+    ] {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+        s.edit("Set outline and dot", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.cap = LineCap::Square;
+            stroke.align = StrokeAlign::Inside;
+            stroke.width = 4.0;
+            let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
+            let points: Vec<_> = outline.iter().map(|&(x, y)| Point::new(x, y)).collect();
+            path.subpaths = vec![craft_geom::SubPath::polyline(&points, true), craft_geom::SubPath::polyline(&[at], true)];
+            Ok(())
+        })
+        .unwrap();
+        sel(&mut s, &[id]);
+        let result = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1}));
+        if converts {
+            assert_eq!(result.unwrap()["ids"], json!([id.0]));
+            assert!(matches!(node(&s, id).kind, NodeKind::Mesh(_)));
+        } else {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("a path of several subpaths can't become a gradient mesh"), "{err}");
+        }
+    }
+}
+
+/// Create Gradient Mesh takes a gradient fill's colours over the box the gradient is drawn in, which
+/// a lone anchor that draws nothing does not widen.
+#[test]
+fn create_gradient_mesh_takes_the_gradient_over_the_drawn_box() {
+    let colours = |lone: bool| {
+        let mut s = session();
+        let id = rect(&mut s, 0.0, 0.0, 100.0, 50.0);
+        s.execute("paint.setFill", &json!({"ids": [id.0], "gradient": {"kind": "linear"}})).unwrap();
+        s.edit("Add a lone anchor", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            if let Some(stroke) = n.appearance.stroke_mut() {
+                stroke.cap = vectorcraft_doc::LineCap::Butt;
+            }
+            let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
+            if lone {
+                path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(300.0, 25.0)], true));
+            }
+            Ok(())
+        })
+        .unwrap();
+        sel(&mut s, &[id]);
+        s.execute("object.mesh.create", &json!({"rows": 1, "cols": 2})).unwrap();
+        mesh_of(&s, id).points.iter().map(|q| q.color.to_hex()).collect::<Vec<_>>()
+    };
+    let plain = colours(false);
+    assert_ne!(plain.first(), plain.last(), "the gradient runs across the mesh: {plain:?}");
+    assert_eq!(colours(true), plain);
 }
 
 /// A mesh point's `color` with an alpha part (`#rrggbbaa` or `#rgba`) is refused and changes
