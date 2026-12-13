@@ -3,6 +3,8 @@ use super::{Affine, Arc, Document, NodeId, Selection, Value};
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
+    /// Unique identity of this gesture, unchanged when its baseline is replaced.
+    pub id: u64,
     pub label: String,
     pub(crate) swatch_edits: Vec<crate::swatch_state::SwatchEdit>,
     /// Identity edits already sent to subscribers, including any preview prefix needed by later commands.

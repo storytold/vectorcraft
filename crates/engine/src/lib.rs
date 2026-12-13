@@ -10,6 +10,11 @@
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
+mod font_design;
+pub mod font_export;
+mod font_formats;
+mod font_opentype;
+mod font_spacing;
 pub mod guard;
 pub mod inspect;
 pub mod journal;

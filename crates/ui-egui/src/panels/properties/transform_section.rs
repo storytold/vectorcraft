@@ -50,12 +50,44 @@ pub fn transform_section(app: &mut VectorcraftApp, ui: &mut Ui) {
             IconButton::command(vertical, "ui.transform.flipVertical").label(tl!("Flip Along Vertical Axis")).show(ui);
             more_options(app, ui);
         });
+        if let Some(angle) = selected_segment_angle(app) {
+            Field::new(tl!("Segment Angle")).show(ui, |ui, _| {
+                Text::new(format!("{angle:.1}°")).show(ui);
+            });
+        }
         if let Some(n) = first_selected(app)
             && let NodeKind::Path { live: Some(live), .. } = &n.kind
         {
             transform::live_shape_rows(app, ui, &n, live, false);
         }
     });
+}
+
+/// The direction of one selected straight segment, in the document. A single-segment path
+/// also has one unambiguous direction when selected whole.
+fn selected_segment_angle(app: &VectorcraftApp) -> Option<f64> {
+    let st = app.session.active()?;
+    let &[id] = st.selection.objects.as_slice() else { return None };
+    let path = st.doc.node(id)?.path_data()?;
+    let (subpath, segment) = if let Some(picked) = st.selection.segments.get(&id) {
+        if picked.len() != 1 {
+            return None;
+        }
+        *picked.first()?
+    } else {
+        let [subpath] = path.subpaths.as_slice() else { return None };
+        if st.selection.anchors.contains_key(&id) || subpath.segment_count() != 1 {
+            return None;
+        }
+        (0, 0)
+    };
+    let subpath = path.subpaths.get(subpath)?;
+    if segment >= subpath.segment_count() || !subpath.segment_is_line(segment) {
+        return None;
+    }
+    let curve = subpath.segment(segment);
+    let (length, angle, _, _) = vectorcraft_tools::xform::measure(curve.p0, curve.p3);
+    (length > 1e-6).then_some(angle)
 }
 
 /// The More Options icon and its popover: the Transform panel's Scale Corners and Scale Strokes &

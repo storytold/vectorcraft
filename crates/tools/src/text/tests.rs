@@ -800,6 +800,21 @@ fn select_all_and_styled_paste() {
 }
 
 #[test]
+fn a_styled_paste_over_the_same_text_takes_its_formatting() {
+    let (d, _, mut tool) = editing("abc");
+    tool.caret = 2;
+    tool.anchor = 1;
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    let big = TextRun { text: "b".into(), style: CharStyle { size: 40.0, ..Default::default() }, inline: None };
+    tool.set_option("copy", &json!(vec![big.clone()]));
+    let acts = tool.text_input(&c, "b");
+    let Action::Preview(_, params) = acts.last().unwrap() else { panic!() };
+    assert_eq!((params["start"].as_u64(), params["end"].as_u64()), (Some(1), Some(2)));
+    assert_eq!(serde_json::from_value::<Vec<TextRun>>(params["runs"].clone()).unwrap(), vec![big]);
+}
+
+#[test]
 fn insert_font_applies_only_to_the_next_text_input() {
     let (mut d, id, mut tool) = editing("abc");
     let snapshot = d.clone();
@@ -2387,6 +2402,37 @@ fn generic_families_and_a_dropped_press_ask_nothing_more() {
     assert_eq!(tool.editing, Some(generic));
 }
 
+/// A deferred paste whose runs match the document still owns its paragraphs and ruby.
+#[test]
+fn deferred_paste_keeps_attributes_for_typing_and_deletion() {
+    for delete in [false, true] {
+        let (d, id, mut tool) = editing("ab");
+        let (sel, p) = (Selection::default(), paint());
+        let c = cx(&d, &sel, &p);
+        let t = TypeTool::text(&c, id).unwrap();
+        let para = vectorcraft_doc::ParaStyle { left_indent: 9.0, ..t.para.clone() };
+        let ruby = vectorcraft_doc::RubySpan::new(0, 1, "aye");
+        let fragment = TypeFragment { runs: t.runs.clone(), paras: vec![para.clone()], ruby: vec![ruby.clone()] };
+        tool.anchor = 0;
+        tool.caret = 2;
+        tool.replace(&c, "", Some(fragment));
+        assert_eq!(tool.current(&c).unwrap().para_at(0), &para);
+        assert_eq!(tool.current(&c).unwrap().ruby.as_slice(), std::slice::from_ref(&ruby));
+        let actions = if delete { tool.delete_ranges(&c, &[(1, 2)]) } else { tool.replace(&c, "!", None) };
+        let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+        assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::ParaStyle>>(params["paras"].clone()).unwrap(), [para]);
+        assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::RubySpan>>(params["ruby"].clone()).unwrap(), [ruby]);
+        // An external text edit invalidates the session.
+        let mut changed = d.clone();
+        let NodeKind::Text(t) = &mut changed.node_mut(id).unwrap().kind else { panic!("text") };
+        t.runs[0].text = "external".into();
+        let changed_cx = cx(&changed, &sel, &p);
+        tool.replace(&changed_cx, "?", None);
+        assert!(!tool.typing.as_ref().unwrap().pasted);
+        assert!(tool.current(&changed_cx).unwrap().ruby.is_empty());
+    }
+}
+
 /// Pending runs remain authoritative until their preview is applied; an outside edit still wins.
 #[test]
 fn deferred_typing_uses_pending_runs_but_rejects_stale_text() {
@@ -2461,4 +2507,85 @@ fn insert_font_does_not_survive_rejected_or_malformed_input() {
         let NodeKind::Text(text) = &d.node(id).unwrap().kind else { panic!("text") };
         assert_eq!(text.runs, [TextRun::new("!abc", own)]);
     }
+}
+
+#[test]
+fn ordinary_same_text_replacement_replays_paragraphs_and_ruby() {
+    let (mut d, id, mut tool) = editing("a\nb");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.set_paragraph_styles(vec![
+        vectorcraft_doc::ParaStyle { left_indent: 10.0, ..Default::default() },
+        vectorcraft_doc::ParaStyle { left_indent: 20.0, ..Default::default() },
+    ]);
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 1, "aye")];
+    let ruby = t.ruby.clone();
+    let (sel, p) = (Selection::default(), paint());
+    tool.anchor = 1;
+    tool.caret = 2;
+    let actions = tool.replace(&cx(&d, &sel, &p), "\n", None);
+    let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+    assert!(params["end"].as_u64().unwrap() > params["start"].as_u64().unwrap(), "the repeated newline remains in the edit");
+    let paras: Vec<vectorcraft_doc::ParaStyle> = serde_json::from_value(params["paras"].clone()).unwrap();
+    assert_eq!(paras, tool.current(&cx(&d, &sel, &p)).unwrap().paragraph_styles());
+    assert_eq!(paras[0], paras[1]);
+    assert_eq!(serde_json::from_value::<Vec<vectorcraft_doc::RubySpan>>(params["ruby"].clone()).unwrap(), ruby);
+}
+
+#[test]
+fn canceling_composition_keeps_prior_same_text_paragraph_edit() {
+    let (mut d, id, mut tool) = editing("a\nb");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.set_paragraph_styles(vec![vectorcraft_doc::ParaStyle::default(), vectorcraft_doc::ParaStyle { left_indent: 20.0, ..Default::default() }]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.anchor = 1;
+    tool.caret = 2;
+    tool.replace(&c, "\n", None);
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    assert_eq!(tool.current(&c).unwrap().para_at(1), tool.current(&c).unwrap().para_at(0));
+}
+
+#[test]
+fn canceling_composition_keeps_story_deletions() {
+    let (mut d, id, mut tool) = editing("abc");
+    let frame = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)) };
+    let NodeKind::Text(first) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    first.kind = frame.clone();
+    let other = d.alloc_id();
+    let mut second = TextObject::point(Point::ZERO, "def", CharStyle::default());
+    second.kind = frame;
+    d.insert(Some(d.layers[0].id), 1, Node::new(other, NodeKind::Text(Box::new(second)))).unwrap();
+    d.text_threads = vec![vec![id, other]];
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.set_option("selectAll", &json!({"story": [id.0, other.0]}));
+    tool.replace(&c, "abc", None);
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    let Action::Preview(_, params) = actions.last().unwrap() else { panic!("preview") };
+    assert_eq!(params["clear"], json!([other.0]));
+}
+
+#[test]
+fn canceling_composition_keeps_prior_same_text_ruby_edit() {
+    let (mut d, id, mut tool) = editing("ab");
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 1, "aye")];
+    let runs = t.runs.clone();
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    tool.anchor = 0;
+    tool.caret = 1;
+    tool.replace(&c, "", None);
+    tool.replace(&c, "a", None);
+    assert_eq!(tool.current(&c).unwrap().runs, runs);
+    assert!(tool.current(&c).unwrap().ruby.is_empty());
+    tool.ime_preedit(&c, "x", None);
+    let actions = tool.ime_preedit(&c, "", None);
+    assert!(!actions.contains(&Action::Cancel));
+    assert_eq!(tool.current(&c).unwrap().runs, runs);
+    assert!(tool.current(&c).unwrap().ruby.is_empty());
 }

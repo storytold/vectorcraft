@@ -289,6 +289,82 @@ fn contrast_below_a_member_hides_its_compound() {
     }
 }
 
+/// The drawing owner sets the selection's place in the stack, including nested compounds and
+/// picked symbol members. Later artwork must still block the background read.
+#[test]
+fn contrast_below_a_compound_member_rejects_art_above_its_owner() {
+    for make in COMPOUNDS {
+        for nested in [false, true] {
+            for picked in [false, true] {
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+                let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 60.0));
+                run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+                let mut owner = NodeId(run(&mut s, make, json!({}))["id"].as_u64().unwrap());
+                // Compound paths are picked whole; compound shapes expose their members.
+                let mut path = if make == "object.compoundPath.make" { vec![] } else { vec![0] };
+                if nested {
+                    let c = rect(&mut s, 110.0);
+                    run(&mut s, "select.set", json!({"ids": [owner.0, c.0]}));
+                    owner = NodeId(run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+                    path.insert(0, 0);
+                }
+                run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [owner.0]}));
+                let instance = picked.then(|| {
+                    // A later symbol sibling forces coverage to render the private symbol copy.
+                    let distant = rect(&mut s, 160.0);
+                    path.insert(0, 0);
+                    let r = run(&mut s, "symbol.new", json!({"name": "Compounds", "ids": [owner.0, distant.0], "type": "dynamic"}));
+                    NodeId(r["id"].as_u64().unwrap())
+                });
+                let later = rect(&mut s, 160.0);
+                run(&mut s, "paint.setFill", json!({"color": "#000000", "ids": [later.0]}));
+                run(&mut s, "select.set", json!({"ids": [instance.unwrap_or(a).0]}));
+                if let Some(instance) = instance {
+                    let doc = &s.active().unwrap().doc;
+                    assert!(vectorcraft_doc::hit::symbol_part_outline(doc, doc.node(instance).unwrap(), &path).is_some(), "a valid symbol pick");
+                    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance, path });
+                }
+                let selection = s.active().unwrap().selection.clone();
+                let original = s.active().unwrap().doc.clone();
+                let r = run(&mut s, "color.contrast", json!({"color": "#ff0000", "against": "below"}));
+                assert_eq!(r["against"], "#ffffff", "{make} nested={nested} picked={picked}: the compound does not cover itself");
+                assert!(std::sync::Arc::ptr_eq(&original, &s.active().unwrap().doc), "sampling preserves the document");
+                run(&mut s, "select.set", json!({"ids": [later.0]}));
+                let bounds = if picked && !nested && make == "object.compoundShape.make" {
+                    json!({"x": 15, "y": 15, "width": 10, "height": 10, "reference": 0})
+                } else {
+                    json!({"x": 0, "y": 0, "width": 200, "height": 100, "reference": 0})
+                };
+                run(&mut s, "object.setBounds", bounds);
+                s.active_mut().unwrap().selection = selection;
+                let result = s.execute("color.contrast", &json!({"color": "#ff0000", "against": "below"}));
+                assert!(result.is_err(), "{make} nested={nested} picked={picked}: overlapping art must block the read: {result:?}");
+                let e = result.unwrap_err().to_string();
+                assert!(e.contains("art above the selection"), "{make} nested={nested} picked={picked}: {e}");
+                assert!(s.execute("color.contrast", &json!({"color": "#ff0000", "against": "#ffffff"})).is_ok());
+                if picked {
+                    // Move the overlap into the instance, above the compound owner.
+                    let doc = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+                    let mut overlap = doc.node(later).unwrap().clone();
+                    overlap.id = doc.alloc_id();
+                    doc.node_mut(later).unwrap().visible = false;
+                    let art = &mut doc.symbols.iter_mut().find(|sym| sym.name == "Compounds").unwrap().art;
+                    let from = overlap.geometric_bounds().unwrap();
+                    let to = art.geometric_bounds().unwrap();
+                    let xf = craft_geom::Affine::translate(to.center().to_vec2())
+                        * craft_geom::Affine::scale_non_uniform(to.width() / from.width(), to.height() / from.height())
+                        * craft_geom::Affine::translate(-from.center().to_vec2());
+                    overlap.transform(xf, false);
+                    std::sync::Arc::make_mut(art).children_mut().unwrap()[1] = std::sync::Arc::new(overlap);
+                    let e = s.execute("color.contrast", &json!({"color": "#ff0000"})).unwrap_err().to_string();
+                    assert!(e.contains("art above the selection"), "later symbol art still covers the compound: {e}");
+                }
+            }
+        }
+    }
+}
+
 /// The outermost compound shape draws everything in it, so a path in a compound path or a group in the
 /// compound shape, and that group, take and show the compound shape's paints.
 #[test]

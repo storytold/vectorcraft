@@ -1256,12 +1256,13 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     if clip.nodes.is_empty()
         && let Some(g) = st.selection.guides.first().and_then(|i| st.doc.ruler_guide(*i))
     {
-        let board = g.artboard.and_then(|id| st.doc.artboards.iter().find(|a| a.id == id)).or_else(|| {
-            st.doc
-                .artboards
-                .iter()
-                .find(|a| if g.vertical { (a.rect.x0..=a.rect.x1).contains(&g.pos) } else { (a.rect.y0..=a.rect.y1).contains(&g.pos) })
-        });
+        // A guide crosses an artboard when the artboard's corners are not all on one side of it.
+        let crosses = |r: craft_geom::Rect| {
+            let offsets = [(r.x0, r.y0), (r.x1, r.y0), (r.x0, r.y1), (r.x1, r.y1)].map(|(x, y)| g.offset(Point::new(x, y)));
+            offsets.iter().any(|o| *o <= 0.0) && offsets.iter().any(|o| *o >= 0.0)
+        };
+        let board =
+            g.artboard.and_then(|id| st.doc.artboards.iter().find(|a| a.id == id)).or_else(|| st.doc.artboards.iter().find(|a| crosses(a.rect)));
         clip.source_artboard = board.map(|a| a.rect);
     }
     if let Some(value) = p.get("artboard") {
@@ -1895,7 +1896,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         for xf in &guide_placements {
             let dv = xf.translation();
             for g in &clip.guides {
-                let pos = g.pos + if g.vertical { dv.x } else { dv.y };
+                let pos = g.moved(dv).pos;
                 if pos.is_finite() {
                     sel.guides.push(d.add_ruler_guide(&vectorcraft_doc::Guide { pos, layer: guide_layer, ..g.clone() }));
                 }
