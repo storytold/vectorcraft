@@ -479,6 +479,25 @@ pub(crate) mod testutil {
         (d, id)
     }
 
+    /// Adds to `d`'s first layer, on top, page 1 of file `path` linked as a placed document, in the
+    /// box `r`; returns its id. Its file is never read.
+    pub fn add_linked_page(d: &mut Document, r: Rect, path: &str) -> NodeId {
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo { page: Some(1), ..vectorcraft_doc::LinkInfo::new(path) },
+            key: "linked-page".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: r.width(),
+            height: r.height(),
+            xf: craft_geom::Affine::translate((r.x0, r.y0)),
+            placement: Default::default(),
+        };
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        d.insert(Some(l), usize::MAX, Node::new(id, vectorcraft_doc::NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        id
+    }
+
     /// #8531: 21 polygons of 1000 sides at (40, 30)–(80, 70), 21,000 anchors (more than the
     /// snap targets gather), drawn first, and over them a rectangle (200, 100)–(400, 300): the
     /// document and the rectangle.
