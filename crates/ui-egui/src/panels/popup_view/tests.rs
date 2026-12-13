@@ -74,7 +74,7 @@ fn hide_options_of_a_panel_leaves_its_pop_up_whole() {
         (&type_app, "ui.character.show", json!({"option": "options"}), "Character:", "Baseline shift", panels::character::show),
         (&type_app, "ui.paragraph.show", Value::Null, "Paragraph:", "Hyphenate", panels::paragraph::show),
         (&gradient_app, "ui.gradient.toggleOptions", Value::Null, "Fill", "Edit Gradient", panels::gradient::show),
-        (&gradient_app, "ui.gradient.togglePresets", Value::Null, "Fill", "Gradient Presets", panels::gradient::show),
+        (&gradient_app, "ui.gradient.togglePresets", Value::Null, "Fill", "Presets", panels::gradient::show),
     ];
     for (app, hide, params, opener, option, draw) in cases {
         assert!(Panel::new(app(), draw).shows(option), "{hide}: the panel shows {option} to start with");
