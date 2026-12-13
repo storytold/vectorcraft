@@ -78,8 +78,8 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
     let family = if family.trim().is_empty() { "Imported Font" } else { family.trim() };
     let mut glyphs = Vec::new();
     let mut metrics = BTreeMap::new();
-    let mut upper = f64::from(face.ascender()).max(0.);
-    let mut lower = f64::from(face.descender()).min(0.);
+    let mut upper = 0.0_f64;
+    let mut lower = 0.0_f64;
     let mut elements = 0;
     for ch in characters.chars() {
         vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
@@ -141,7 +141,13 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
         if advance > 16000. || !(-16000. ..=16000.).contains(&left) || width > 16000. {
             return Err(format!("The imported glyph exceeds the editor's coordinate limit.\n{ch}"));
         }
-        let normalized = Affine::new([scale, 0., 0., scale, 20. - bounds.x0 * scale, 0.]) * &path;
+        let mut normalized = Affine::new([scale, 0., 0., scale, 20. - bounds.x0 * scale, 0.]) * &path;
+        if normalized.area() == 0. {
+            let outline = PathData::from_bezpath(&normalized);
+            normalized = craft_pathops::try_boolean_n(&[(&outline, craft_geom::FillRule::NonZero)], |inside| !inside.is_empty())
+                .map_err(|error| format!("The glyph paths could not be combined.\n{ch} {error:?}"))?
+                .to_bezpath();
+        }
         let bearing = left as i16;
         let positioned = if bytes.starts_with(b"OTTO") {
             crate::font_formats::cff_outline(&normalized, Some(bearing)).and_then(|placed| {
@@ -159,8 +165,12 @@ fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
         board.id = (index + 1) as u32;
         board.name = format!("U+{:04X}", u32::from(ch));
         board.rect = Rect::new(x, y, x + width, y + 1000.);
-        doc.artboards.push(board.clone());
         path.apply_affine(Affine::new([scale, 0., 0., -scale, x + 20. - bounds.x0 * scale, y + f64::from(baseline)]));
+        let extent = board.rect.union(path.control_box());
+        if [extent.x0, extent.x1, extent.y0, extent.y1].into_iter().any(|edge| !edge.is_finite() || edge.abs() > vectorcraft_doc::MAX_COORD) {
+            return Err("Import fewer glyphs to keep the drawing within the canvas limits.".into());
+        }
+        doc.artboards.push(board.clone());
         let fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
         let appearance = Appearance::basic(fill, vectorcraft_color::Paint::None, 0.);
         let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), appearance);

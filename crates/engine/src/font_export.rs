@@ -347,8 +347,9 @@ fn map_artboards(
     if boards.is_empty() {
         return Err("Name each glyph artboard with a character or a code such as U+0041.".into());
     }
-    if let Some(text) = sample {
-        let mut used: String = if text.is_empty() { letters.keys().take(80).collect() } else { text.chars().take(80).collect() };
+    let sampled = sample.map(|text| if text.is_empty() { letters.keys().take(80).collect::<String>() } else { text.chars().take(80).collect() });
+    if let Some(sampled) = &sampled {
+        let mut used = sampled.clone();
         if !features.glyph_metrics.is_empty() {
             let masters = features.metric_masters()?;
             let helpers: String = used.chars().filter(|ch| features.glyph_metrics.contains_key(ch)).filter_map(|ch| masters.get(&ch)).collect();
@@ -356,14 +357,17 @@ fn map_artboards(
         }
         boards.retain(|(ch, _, _)| used.contains(*ch));
         for (ch, (_, advance)) in &mut letters.glyphs {
-            if !used.contains(*ch) {
+            if !sampled.contains(*ch) {
                 *advance = 1;
             }
         }
     }
     if !auto_space {
         for (ch, r, _) in &boards {
-            if !features.glyph_metrics.contains_key(ch) && !(1.0..=16000.).contains(&(r.width() * (1000. / r.height())).round()) {
+            if sampled.as_ref().is_none_or(|sample| sample.contains(*ch))
+                && !features.glyph_metrics.contains_key(ch)
+                && !(1.0..=16000.).contains(&(r.width() * (1000. / r.height())).round())
+            {
                 return Err(format!("The glyph artboard has an invalid size.\n{ch}"));
             }
         }
