@@ -32,7 +32,7 @@ impl TextObject {
     }
 
     /// `style` with `scale` taken into its attributes ([`Self::effective_char_style`]).
-    fn scaled_char_style(style: &CharStyle, scale: TextStyleScale) -> Option<CharStyle> {
+    pub(super) fn scaled_char_style(style: &CharStyle, scale: TextStyleScale) -> Option<CharStyle> {
         let mut style = style.clone();
         style.size *= scale.points;
         style.leading = style.leading.map(|v| v * scale.points);

@@ -19,13 +19,98 @@ use crate::{VectorcraftApp, io};
 
 pub use craft::print::ui::Printer;
 
-/// A print job: a print-ready PDF, every copy and page in it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use std::time::Instant as PpdInstant;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web_time::Instant as PpdInstant;
+
+/// The external file state used by both PPD preview caches.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PpdStamp {
+    path: String,
+    len: u64,
+    modified: std::time::SystemTime,
+    // Unix change time also changes when a replacement preserves modification time.
+    #[cfg(unix)]
+    changed: (i64, i64),
+    digest: Option<u64>,
+}
+
+/// Retry failures and check content at most once a second when metadata is unchanged.
+pub(crate) const PPD_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
+
+pub(crate) fn ppd_retry_due(failed: Option<PpdInstant>, now: PpdInstant) -> bool {
+    failed.is_some_and(|at| now.saturating_duration_since(at) >= PPD_RETRY)
+}
+
+/// Metadata changes refresh immediately; periodic bounded content checks cover preserved metadata.
+#[derive(Default)]
+pub(crate) struct PpdWatch {
+    stamp: Option<PpdStamp>,
+    checked: Option<PpdInstant>,
+}
+
+impl PpdWatch {
+    pub(crate) fn stamp(&mut self, path: &str) -> Option<PpdStamp> {
+        if path.is_empty() {
+            self.stamp = None;
+            self.checked = None;
+            return None;
+        }
+        let now = PpdInstant::now();
+        let metadata = vectorcraft_engine::file_access::check_read(path).ok().and_then(|_| std::fs::metadata(path).ok()).filter(|m| m.is_file());
+        let Some(metadata) = metadata else {
+            self.stamp = None;
+            self.checked = None;
+            return None;
+        };
+        let mut stamp = PpdStamp {
+            path: path.to_string(),
+            len: metadata.len(),
+            modified: metadata.modified().ok()?,
+            #[cfg(unix)]
+            changed: {
+                use std::os::unix::fs::MetadataExt;
+                (metadata.ctime(), metadata.ctime_nsec())
+            },
+            digest: None,
+        };
+        if let Some(previous) = &self.stamp {
+            stamp.digest = previous.digest;
+            if stamp == *previous && !ppd_retry_due(self.checked, now) {
+                return Some(previous.clone());
+            }
+        }
+        stamp.digest = ppd_digest(path);
+        self.checked = Some(now);
+        self.stamp = Some(stamp.clone());
+        Some(stamp)
+    }
+}
+
+/// Hash at most the parser's input limit plus one byte, including for oversized files.
+fn ppd_digest(path: &str) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    use std::io::Read;
+    vectorcraft_engine::file_access::check_read(path).ok()?;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take((vectorcraft_eps::MAX_PPD_BYTES + 1) as u64).read_to_end(&mut bytes).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// A print job: a print-ready PDF, every page in it.
 pub struct PrintJob<'a> {
     /// The printer; `None` = the system's default (the web: the browser's print dialog).
     pub printer: Option<&'a str>,
     /// The job's name in the print queue.
     pub title: &'a str,
     pub pdf: &'a [u8],
+    /// How many copies of `pdf` the print queue makes ([`PrintService::makes_copies`]); 1 when every copy is in it.
+    pub copies: u32,
+    /// Whether the queue's copies come out as complete sets.
+    pub collate: bool,
     /// The printer driver's keyword for the paper the job prints on (`Letter`, `CR80`, `iso_a4_210x297mm`), sent to
     /// CUPS as the job's `media`; `None` leaves the paper to the queue.
     pub paper: Option<&'a str>,
@@ -65,6 +150,11 @@ pub trait PrintService {
     /// `forPrinter`); Windows and the browser's print dialog turn them themselves.
     fn turns_landscape(&self) -> bool {
         true
+    }
+    /// Whether the print queue makes a job's copies ([`PrintJob::copies`]). Without it, every copy
+    /// is in the PDF.
+    fn makes_copies(&self) -> bool {
+        false
     }
     /// Whether Setup… can open the system's printer settings.
     fn has_setup(&self) -> bool {
@@ -361,8 +451,8 @@ pub fn printers(app: &mut VectorcraftApp) -> Value {
 /// print; `None` otherwise.
 pub fn script_printers(app: &mut VectorcraftApp) -> Option<Printers> {
     let service = app.services.print.as_mut().filter(|s| s.scripts_may_print())?;
-    let for_printer = !service.turns_landscape();
-    Some(Printers::new(service.printers().into_iter().map(|p| (p.name, p.default)), for_printer))
+    let (for_printer, spooler_copies) = (!service.turns_landscape(), service.makes_copies());
+    Some(Printers::new(service.printers().into_iter().map(|p| (p.name, p.default)), for_printer).with_spooler_copies(spooler_copies))
 }
 
 /// Runs the engine command `id`. A `script.run`, or a `script.startup.run` whose reason is not
@@ -521,7 +611,8 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
 fn send_each(submit: &mut dyn FnMut(&PrintJob<'_>) -> Result<String, String>, jobs: &[PreparedPrint]) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     for (sent, job) in jobs.iter().enumerate() {
-        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, paper: None, direct_pdf: false }) {
+        let &PreparedPrint { copies, collate, .. } = job;
+        match submit(&PrintJob { printer: Some(&job.printer), title: &job.title, pdf: &job.pdf, copies, collate, paper: None, direct_pdf: false }) {
             Ok(note) => notes.push(note),
             Err(e) if sent == 0 => return Err(e),
             Err(e) => return Err(format!("{e} ({sent} of {} print jobs were sent)", jobs.len())),
@@ -549,7 +640,7 @@ pub fn is_paper_keyword(k: &str) -> bool {
 /// over those of the print preset `preset` names) on `printer` (default: the system's default), or
 /// save the job as a PDF at `path` (else a picked file, the web downloads it) with `toFile`, a
 /// `path` or no print service. A PostScript file
-/// (`format: "postscript"` or a `.ps` path, at `level`, flattened with `flattenerPreset`) is saved
+/// (`format: "postscript"` or a `.ps` path, at `level` with `dataFormat`, flattened with `flattenerPreset`) is saved
 /// the same way.
 pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let s = |k: &str| p.get(k).and_then(Value::as_str).map(str::to_string);
@@ -561,7 +652,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         return Err("The print service cannot apply a paper keyword for this job.".into());
     }
     let mut q = json!({});
-    for k in ["preset", "settings", "format", "level", "flattenerPreset", "maxPages"] {
+    for k in ["preset", "settings", "format", "level", "dataFormat", "flattenerPreset", "maxPages"] {
         // An explicit null `maxPages` goes on, so the engine rejects it instead of printing every page.
         if let Some(v) = p.get(k).filter(|v| !v.is_null() || k == "maxPages") {
             q[k] = v.clone();
@@ -588,6 +679,10 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if app.services.print.as_ref().is_some_and(|s| !s.turns_landscape()) {
         q["forPrinter"] = json!(true);
     }
+    // A printer's own PDF interpreter gets every copy in the PDF: nothing else asks it for them.
+    if !direct_pdf && app.services.print.as_ref().is_some_and(|s| s.makes_copies()) {
+        q["spoolerCopies"] = json!(true);
+    }
     let mut v = app.session.execute("file.print", &q).map_err(|e| e.to_string())?;
     // A job past `maxPages` is not composed: the reply is `{pages, format}` and nothing is sent.
     if q.get("maxPages").is_some() && v.get("dataBase64").is_none() {
@@ -595,6 +690,8 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     }
     let data = v.as_object_mut().and_then(|o| o.remove("dataBase64"));
     let pdf = data.as_ref().and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or("the print job has no data")?;
+    let copies = v.get("copies").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
+    let collate = v.get("collate").and_then(Value::as_bool).unwrap_or(true);
     let title = app.session.active().map(|d| d.title()).unwrap_or_default();
     let printer = s("printer").filter(|n| !n.is_empty());
     let service = app.services.print.as_mut().ok_or("no print service")?;
@@ -608,7 +705,7 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             label,
             None,
             move |_| {
-                submit(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })
+                submit(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, copies, collate, paper: paper.as_deref(), direct_pdf })
                     .map(|note| json!({ "note": note, "printer": printer }))
             },
             move |app, result| {
@@ -632,7 +729,8 @@ pub fn run(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         }
         return Ok(v);
     }
-    let done = service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, paper: paper.as_deref(), direct_pdf })?;
+    let done =
+        service.print(&PrintJob { printer: printer.as_deref(), title: &title, pdf: &pdf, copies, collate, paper: paper.as_deref(), direct_pdf })?;
     app.status(done);
     v["printer"] = json!(printer);
     v["printed"] = json!(true);
@@ -654,4 +752,62 @@ fn show_failure(app: &mut VectorcraftApp, failure: String) {
     }
     io::show_with_notes(app, failure, notes);
     app.ui.script_print_failure_notes = tracked;
+}
+
+#[cfg(test)]
+mod ppd_watch_tests {
+    use super::*;
+
+    #[test]
+    fn ppd_retries_only_after_the_interval() {
+        let origin = PpdInstant::now();
+        assert!(!ppd_retry_due(None, origin));
+        assert!(!ppd_retry_due(Some(origin), origin));
+        assert!(!ppd_retry_due(Some(origin), origin + PPD_RETRY / 2));
+        assert!(ppd_retry_due(Some(origin), origin + PPD_RETRY));
+        assert!(!ppd_retry_due(Some(origin + PPD_RETRY), origin));
+    }
+
+    #[test]
+    fn ppd_watch_reuses_unchanged_files_and_checks_preserved_metadata() {
+        let dir = vectorcraft_testkit::TempDir::new("vc-watch-ppd");
+        let path = dir.join("fixture.ppd");
+        let path = path.to_str().unwrap();
+        let mut watch = PpdWatch::default();
+        assert!(watch.stamp("").is_none());
+        assert!(watch.stamp(path).is_none());
+        std::fs::write(path, b"first").unwrap();
+        let denied = vectorcraft_engine::file_access::AutomationRoots::none();
+        vectorcraft_engine::file_access::confine(Some(&denied), || {
+            assert!(watch.stamp(path).is_none());
+            assert!(ppd_digest(path).is_none());
+        });
+        let first = watch.stamp(path).unwrap();
+        let checked = watch.checked.unwrap();
+        let held = checked + std::time::Duration::from_secs(86_400);
+        watch.checked = Some(held);
+        assert_eq!(watch.stamp(path), Some(first.clone()));
+        assert_eq!(watch.checked, Some(held), "no content read before the controlled deadline");
+        let expired = checked - PPD_RETRY;
+        watch.checked = Some(expired);
+        assert_eq!(watch.stamp(path), Some(first.clone()), "unchanged content keeps the cache key");
+        assert_ne!(watch.checked, Some(expired));
+        std::fs::write(path, b"other").unwrap();
+        watch.checked = Some(expired);
+        let changed = watch.stamp(path).unwrap();
+        assert_ne!(changed, first);
+        assert_ne!(changed.digest, first.digest, "content checks detect equal-length edits");
+        // Simulate a platform whose metadata remains unchanged after the edit.
+        watch.stamp.as_mut().unwrap().digest = first.digest;
+        watch.checked = Some(expired);
+        assert_eq!(watch.stamp(path), Some(changed));
+        std::fs::remove_file(path).unwrap();
+        assert!(watch.stamp(path).is_none());
+        assert!(ppd_digest(path).is_none());
+        assert!(watch.stamp(std::env::temp_dir().to_str().unwrap()).is_none());
+        assert!(ppd_digest(std::env::temp_dir().to_str().unwrap()).is_none());
+        std::fs::write(path, b"other").unwrap();
+        assert!(watch.stamp(path).is_some(), "restoration refreshes without waiting");
+        std::fs::remove_file(path).unwrap();
+    }
 }

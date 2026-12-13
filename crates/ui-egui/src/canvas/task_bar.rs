@@ -61,7 +61,7 @@ fn picked_artboards_bounds(app: &VectorcraftApp) -> Option<Rect> {
 
 /// The Type tools whose Contextual Task Bar shows the text formatting controls. The Touch Type
 /// tool has no bar: its own handles take the place of one.
-const TYPE_TOOLS: [&str; 6] = ["type", "areaType", "typeOnPath", "verticalType", "verticalAreaType", "verticalTypeOnPath"];
+pub(super) const TYPE_TOOLS: [&str; 6] = ["type", "areaType", "typeOnPath", "verticalType", "verticalAreaType", "verticalTypeOnPath"];
 
 /// Whether every selected object is a type object, with no anchors picked out.
 fn only_type_selected(app: &VectorcraftApp) -> bool {
@@ -193,7 +193,7 @@ fn task_bar_shows_type(app: &VectorcraftApp) -> bool {
 /// A basic shape selected with the Selection tool shows a Shape Properties button in place of Lock.
 /// While a basic shape tool (Rectangle, Rounded Rectangle, Ellipse, Polygon or Star) has one closed
 /// path selected, as after it draws one, the bar offers Edit Path, Fill and Stroke, and Shape
-/// Properties for a live rectangle, rounded rectangle, ellipse or polygon; with nothing selected, or
+/// Properties for a live rectangle, rounded rectangle, ellipse, polygon or star; with nothing selected, or
 /// any other selection, those tools show no bar. While the Smooth tool has a path it can smooth
 /// selected, the bar shows the tool's Fidelity field and Tool Options…; with no such path it shows
 /// no bar. Selected type also shows the font family, font style and Font Size controls before its Fill.
@@ -225,6 +225,8 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
     let first = st.selection.objects.first().and_then(|id| st.doc.node(*id));
     let is_group = first.as_ref().is_some_and(|f| matches!(f.kind, NodeKind::Group { .. }));
     let is_image = first.as_ref().is_some_and(|f| matches!(f.kind, NodeKind::Image(_)));
+    let linked_image = first.as_ref().is_some_and(|f| matches!(&f.kind, NodeKind::Image(im) if im.link.is_some()));
+    let is_placed = first.as_ref().is_some_and(|f| matches!(f.kind, NodeKind::PlacedDocument(_)));
     let is_clip_group = first.as_ref().is_some_and(|f| matches!(f.kind, NodeKind::Group { clip: true, .. }));
     let is_compound = first.as_ref().is_some_and(|f| matches!(f.kind, NodeKind::Compound { .. }));
     let open_path = first.as_ref().is_some_and(|f| matches!(&f.kind, NodeKind::Path { path, .. } if !path.is_closed()));
@@ -239,7 +241,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
         && first.as_ref().is_some_and(|f| {
             f.name.as_deref() == Some("Image Trace") && f.children().is_some_and(|c| c.first().is_some_and(|i| matches!(i.kind, NodeKind::Image(_))))
         });
-    // A basic shape (a live rectangle, rounded rectangle, ellipse or polygon) selected whole with the
+    // A basic shape (a live rectangle, rounded rectangle, ellipse, polygon or star) selected whole with the
     // Selection tool or a basic shape tool: its properties take the place of Lock, as the help page
     // describes (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/contextual-task-bar-overview.html>).
     use vectorcraft_doc::LiveShape;
@@ -249,7 +251,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
                 && st.selection.anchors.is_empty()
                 && (app.session.tool_id() == "selection" || shaping)
                 && matches!(&f.kind, NodeKind::Path { live: Some(l), .. }
-                    if matches!(**l, LiveShape::Rectangle { .. } | LiveShape::Ellipse { .. } | LiveShape::Polygon { .. }))
+                    if matches!(**l, LiveShape::Rectangle { .. } | LiveShape::Ellipse { .. } | LiveShape::Polygon { .. } | LiveShape::Star { .. }))
         })
         .cloned()
         .map(std::sync::Arc::new);
@@ -281,6 +283,11 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             items.push((tl!("Crop Image"), "dc-pf-crop", "ui.cropImage", none()));
             items.push((tl!("Remove Background"), "eraser", crate::addons::image::REMOVE_BACKGROUND, none()));
             items.push((tl!("Concept to Vector"), "sparkles", crate::panels::concept_vector::OPEN, none()));
+            // A linked image also offers Embed and Edit Original, as the help page describes for a linked image
+            // (<https://helpx.adobe.com/illustrator/desktop/get-started/learn-the-basics/contextual-task-bar-overview.html>).
+            if linked_image {
+                link_items(app, st.selection.objects[0].0, &mut items);
+            }
         }
         // Direct-selected anchors take the place of a path's Offset Path and Simplify. For them the bar
         // offers Remove, Connect, Cut and Convert to corner or smooth, as the reference app does
@@ -345,6 +352,10 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             }
         } else if is_image {
             // Offset Path and Simplify don't apply to an image.
+        } else if is_placed {
+            // A placed document is always linked: it offers Embed and Edit Original, as a linked image does, and
+            // none of a path's actions.
+            link_items(app, st.selection.objects[0].0, &mut items);
         } else if !anchors && direct {
             // The two convert buttons convert every anchor of a path selected whole; Remove and Cut
             // need anchors picked out, so they wait for them. Simplify and Smooth open their
@@ -587,6 +598,8 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace) ->
         app.ui.status = e;
     }
     match run {
+        // Embed embeds the selected linked image or placed document, as Properties' Embed does.
+        Some((TASK_BAR_EMBED, p)) => crate::panels::links::embed_images(app, p["id"].as_u64().into_iter().collect()),
         // Image Trace traces the image at once with the Default preset. As a quick trace from
         // Properties or the Control bar, it leaves the Image Trace panel as it was.
         Some((TASK_BAR_IMAGE_TRACE, _)) => crate::menus::invoke(app, "imageTrace.make", json!({"preset": "Default"})),
@@ -643,11 +656,13 @@ impl Chip {
 /// (`window.taskBar.actions {action, visible?}`): each action's id, the command its button runs and
 /// the `tool` that command names, if any. An action that is off stays out of the bar, and More
 /// Options does not list it either; turning one off changes only the bar. Every action starts on.
-pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 38] = [
+pub(crate) const TASK_BAR_ACTIONS: [(&str, &str, Option<&str>); 40] = [
     ("imageTrace", TASK_BAR_IMAGE_TRACE, None),
     ("cropImage", "ui.cropImage", None),
     ("removeBackground", crate::addons::image::REMOVE_BACKGROUND, None),
     ("conceptToVector", crate::panels::concept_vector::OPEN, None),
+    ("embed", TASK_BAR_EMBED, None),
+    ("editOriginal", "links.editOriginal", None),
     ("removeAnchorPoints", "path.removeAnchors", None),
     ("join", "path.join", None),
     ("cutPath", "path.cutAtAnchors", None),
@@ -749,6 +764,20 @@ fn artboard_items(items: &mut Vec<Action>) {
     items.push((tl!("Export"), "share-2", "file.exportForScreens", json!({})));
 }
 
+/// The Contextual Task Bar's Embed and Edit Original for the one selected linked image or placed document `id`,
+/// as Properties offers them ([`crate::place::LinkAction::shown`]): an image placed from a DCS file has no Embed.
+fn link_items(app: &VectorcraftApp, id: u64, items: &mut Vec<Action>) {
+    use crate::place::LinkAction;
+    for action in LinkAction::shown(true, crate::place::is_dcs_image(app, id)) {
+        let (icon, cmd) = match action {
+            LinkAction::Embed => ("link-2-off", TASK_BAR_EMBED),
+            LinkAction::EditOriginal => ("external-link", "links.editOriginal"),
+            LinkAction::Unembed => continue,
+        };
+        items.push((action.label(), icon, cmd, json!({ "id": id })));
+    }
+}
+
 /// The Contextual Task Bar's Center on Top and Center on Bottom, as in the Type menu, for type on a
 /// closed path.
 fn center_on_path_items(app: &VectorcraftApp, items: &mut Vec<Action>) {
@@ -763,6 +792,9 @@ fn center_on_path_items(app: &VectorcraftApp, items: &mut Vec<Action>) {
 
 /// The Contextual Task Bar's Fidelity field with the Smooth tool.
 const TASK_BAR_FIDELITY: &str = "taskBar.fidelity";
+
+/// The Contextual Task Bar's Embed button for a linked image or placed document.
+const TASK_BAR_EMBED: &str = "taskBar.embed";
 
 /// The Contextual Task Bar's Image Trace button: a trace with the Default preset.
 const TASK_BAR_IMAGE_TRACE: &str = "taskBar.imageTrace";

@@ -217,7 +217,7 @@ impl ArtboardTool {
             return Point::new(p.x.round(), p.y.round());
         }
         if cx.snap_to_grid {
-            return craft_geom::snap::snap_point_to_grid(p, cx.grid_step());
+            return cx.snap_grid_point(p);
         }
         let Some(t) = &self.targets else { return p };
         let offsets: &[Vec2] = if bleed == Vec2::ZERO { &[] } else { &[bleed] };
@@ -236,7 +236,7 @@ impl ArtboardTool {
             return Vec2::new((tl.x + d.x).round() - tl.x, (tl.y + d.y).round() - tl.y);
         }
         if cx.snap_to_grid {
-            return craft_geom::snap::snap_point_to_grid(tl + d, cx.grid_step()) - tl;
+            return cx.snap_grid_point(tl + d) - tl;
         }
         let Some(t) = (if copy { &self.copy_targets } else { &self.targets }) else { return d };
         let moved = rect + d;
@@ -252,7 +252,8 @@ impl ArtboardTool {
     /// [`Self::snap_move`] for a move Shift keeps to its line (through the press, along `d`):
     /// every snap slides the move along that line. Whole pixels and the grid slide it by the
     /// shorter of the ways that put its top-left on a whole pixel or a gridline on either axis
-    /// ([`slide_along`]); Smart Guides slide it until an edge or the centre lines up
+    /// ([`slide_along`]). In proximity mode, grid candidates qualify by axis distance first.
+    /// Smart Guides slide it until an edge or the centre lines up
     /// ([`Targets::snap_rects_along`]). A move of zero length does not snap.
     fn snap_move_along(&mut self, cx: &ToolContext, rect: Rect, d: Vec2, copy: bool) -> Vec2 {
         self.guides.clear();
@@ -266,7 +267,8 @@ impl ArtboardTool {
             return d + u * slide_along(Vec2::new(tl.x.round() - tl.x, tl.y.round() - tl.y), u);
         }
         if cx.snap_to_grid {
-            return d + u * slide_along(craft_geom::snap::snap_point_to_grid(tl, cx.grid_step()) - tl, u);
+            let pull = craft_geom::snap::snap_point_to_grid(tl, cx.grid_step()) - tl;
+            return d + u * cx.grid_adjustment_along(pull, u);
         }
         let Some(t) = (if copy { &self.copy_targets } else { &self.targets }) else { return d };
         let moved = rect + d;
@@ -365,6 +367,20 @@ impl ArtboardTool {
     /// The add button under `p`, if any.
     fn edge_button_at(&self, cx: &ToolContext, p: Point) -> Option<ArtboardSide> {
         self.edge_buttons(cx).into_iter().find(|(_, at)| at.distance(p) <= cx.tol(EDGE_BUTTON_RADIUS)).map(|(side, _)| side)
+    }
+
+    /// Retain grid feedback only for edges that remain snapped after applying the artboard's minimum size.
+    fn keep_proportional_minimum(&mut self, cx: &ToolContext, rect: Rect, origin: Point) -> Rect {
+        let minimum = keep_min_side(rect, origin);
+        if minimum != rect {
+            let tolerance = cx.grid_step() * 1e-8;
+            self.guides.retain(|guide| {
+                let Overlay::GridSnapGuide { a, b, .. } = guide else { return true };
+                let (at, edges) = if a.x == b.x { (a.x, [minimum.x0, minimum.x1]) } else { (a.y, [minimum.y0, minimum.y1]) };
+                edges.into_iter().any(|edge| (at - edge).abs() <= tolerance)
+            });
+        }
+        minimum
     }
 }
 
@@ -514,7 +530,8 @@ impl Tool for ArtboardTool {
                 };
                 let mut nr = scale.transform_rect_bbox(rect);
                 if proportional {
-                    nr = keep_min_side(nr, if m.alt { rect.center() } else { handle.opposite().pos(rect) });
+                    let origin = if m.alt { rect.center() } else { handle.opposite().pos(rect) };
+                    nr = self.keep_proportional_minimum(cx, nr, origin);
                 }
                 self.preview = Some(nr);
                 let mut v = rect_json(index, nr);

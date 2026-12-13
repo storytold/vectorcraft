@@ -1,12 +1,22 @@
 use super::run::{normalize_panel, toolbar_double, toolbar_panel};
-use super::slots::{perspective_grid, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
+use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
 use craft::keymap::{Chord, CommandRef};
 use craft::ui::runtime::commands;
 
-/// Checked state for toggle items.
+/// Whether toggle `id` (params `p`) is on, as a button that shows it pressed reads it: the state a Show or Hide item's
+/// label follows ([`super::labels::flip_state`]), else its [`checked`] state.
+pub(crate) fn toggle_on(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
+    super::labels::flip_state(app, id).or_else(|| checked(app, id, p))
+}
+
+/// Checked state for toggle items. An item whose label flips between what it does (Show Rulers and Hide Rulers) is
+/// not a check item: its label shows the state ([`toggle_on`] reads it).
 pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
+    if super::labels::flips_label(id) {
+        return None;
+    }
     if id == "app.language" {
         let lang = p.get("lang").and_then(Value::as_str).unwrap_or("");
         let pref = app.session.prefs.interface_language.as_str();
@@ -47,7 +57,6 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
         // Dynamic Text of the first selected type, which the item turns the other way (point type
         // counts as off: the item turns it into area type with Block on).
         "type.dynamicText" => selected_text(|_| true).is_some_and(|t| t.dynamic_text && !matches!(t.kind, vectorcraft_engine::doc::TextKind::Point)),
-        "view.outline" => app.outline_view(),
         "view.pixelPreview" => v.pixel_preview,
         "view.trimView" => v.trim_view,
         "view.snapToPixel" => v.snap_to_pixel,
@@ -57,10 +66,8 @@ pub fn checked(app: &VectorcraftApp, id: &str, p: &Value) -> Option<bool> {
             .is_some_and(|t| p.get("effect").and_then(Value::as_str) == Some(t.path_effect.id())),
         "view.smartGuides" => v.smart_guides,
         "edit.autoSpellCheck" => v.auto_spell_check,
-        "view.grid" => v.grid,
         "view.snapToGrid" => v.snap_to_grid,
         "view.snapToPoint" => v.snap_to_point,
-        "view.rulers" => v.rulers,
         // A View › Rotate View item is checked when the active view is turned to its angle; without
         // a document no item is checked.
         "view.rotate" => app.view().zip(p.get("angle").and_then(Value::as_f64)).is_some_and(|(view, a)| (view.rotation - a).abs() < 1e-9),
@@ -170,9 +177,9 @@ fn east_asian_hidden(app: &VectorcraftApp, id: &str) -> bool {
 }
 
 /// How the menus show item `id` (params `p`) now: (enabled, checked: `Some` for an item that is on
-/// or off), or `None` while they leave it out: an empty slot ([`hidden_when_disabled`]), an item
-/// another stands in for ([`swapped_out`]) or an East Asian item with those options hidden
-/// ([`east_asian_hidden`]), or a disabled type conversion.
+/// or off), or `None` while they leave it out: an empty slot ([`hidden_when_disabled`]), a Recent
+/// Fonts slot past the fonts listed, an item another stands in for ([`swapped_out`]) or an East
+/// Asian item with those options hidden ([`east_asian_hidden`]), or a disabled type conversion.
 pub fn shown_state(app: &VectorcraftApp, id: &str, p: &Value) -> Option<(bool, Option<bool>)> {
     shown_state_with(app, id, p, &mut |id| why_off(app, id))
 }
@@ -197,7 +204,9 @@ pub(crate) fn shown_state_with(
         && (!vectorcraft_engine::cmd::plugin::is_command_id(id) || crate::dialogs::plugin::canvas_item_enabled(app, id, p));
     // Keep conversion labels in the catalog while leaving unavailable rows out of the Type menu.
     let hide_disabled = hidden_when_disabled(id) || matches!(id, "type.convertToAreaType" | "type.convertToPointType");
-    if (!en && hide_disabled) || swapped_out(id, why_off) || east_asian_hidden(app, id) {
+    // A Recent Fonts slot past the fonts listed is left out; a listed font stays, dimmed, while no document is open.
+    let unused_font_slot = id.starts_with("type.recentFont") && recent_font_slot(app, id).is_none();
+    if (!en && hide_disabled) || unused_font_slot || swapped_out(id, why_off) || east_asian_hidden(app, id) {
         return None;
     }
     Some((en, checked(app, id, p)))

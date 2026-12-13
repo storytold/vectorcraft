@@ -536,6 +536,14 @@ pub struct UiState {
     pub strips_hidden_with: std::collections::BTreeMap<String, Vec<String>>,
     /// The saved workspaces, the current one and the changes made in each since it was saved.
     pub workspaces: crate::workspaces::Workspaces,
+    /// Identity of the current workspace opening in this window. Replaced on transitions,
+    /// including New Workspace; held dialogs detect leaving and returning between frames.
+    #[serde(skip)]
+    pub(crate) workspace_transition: std::sync::Arc<()>,
+    /// The units the current workspace uses in place of Preferences ▸ Units (Window ▸ Workspace ▸
+    /// Workspace Options…); the session reads them ([`crate::workspaces::sync_units`]).
+    #[serde(skip_serializing_if = "vectorcraft_engine::units::UnitOverrides::is_empty")]
+    pub workspace_units: vectorcraft_engine::units::UnitOverrides,
     /// The panel fields of files from before the shared dock: read once to build
     /// [`Self::dock_workspace`] ([`crate::layout_migration::migrate_ui`]), never written.
     #[serde(flatten)]
@@ -595,6 +603,10 @@ pub struct UiState {
     /// Type › Find Font…'s last Find In choice (`find_font::FIND_IN`), kept while the app runs.
     #[serde(skip)]
     pub find_font_in: String,
+    #[serde(skip)]
+    pub(crate) font_studio: Option<crate::font_studio::Studio>,
+    #[serde(skip)]
+    pub(crate) font_drafts: std::collections::BTreeMap<u64, crate::font_studio::Studio>,
     /// Ellipse Properties' Constrain Pie Angle link (Transform and Properties panels): a Pie Start
     /// or End Angle typed while it is on keeps each selected ellipse's pie span. Kept while the app
     /// runs; off at every launch.
@@ -965,6 +977,11 @@ pub struct UiState {
     /// ([`crate::panels::color::deserialize_panel_state`]).
     #[serde(default, deserialize_with = "crate::panels::color::deserialize_panel_state")]
     pub color_panel: craft::color_ui::ui::ColorPanelState,
+    /// Hide Options and Show Recent Colors of the Color panel in pop-ups: the Fill and Stroke chips' Color Mixer and
+    /// the gradient stop's, which has no Recent Colors row (`ui.colorPanel {popup: true}`). A missing or unreadable value shows both
+    /// ([`crate::panels::color::deserialize_popup_view`]).
+    #[serde(default, deserialize_with = "crate::panels::color::deserialize_popup_view")]
+    pub color_popup: crate::panels::color::PopupView,
     /// The Color Wheel panel's session state. Not saved.
     #[serde(skip)]
     pub color_wheel_panel: crate::panels::color_wheel::WheelUi,
@@ -1018,6 +1035,9 @@ pub struct UiState {
     /// show first.
     #[serde(skip)]
     pub pending_fonts: Vec<u64>,
+    /// The graphics context whose Missing Fonts question has not been settled.
+    #[serde(skip)]
+    pub(crate) pending_font_answer: Option<u64>,
     /// The plug-ins the last launch was loading when it stopped (`{item, items}`, each
     /// `{id, file, name, label}`, `item` the first of `items`), while the user has not chosen what
     /// to do about them.
@@ -1160,6 +1180,10 @@ pub struct UiState {
     /// The open Fill/Stroke chip popover of the Control bar or the Properties panel. Not saved.
     #[serde(skip)]
     pub paint_popover: Option<crate::panels::PaintPopover>,
+    /// The largest size the open Fill/Stroke chip popover's body has taken, and the Color Mixer view it was taken
+    /// with. Not saved.
+    #[serde(skip)]
+    pub(crate) paint_popover_size: (crate::panels::color::PopupView, crate::panels::HeldSize),
     /// The Image Trace panel's shown settings and preset picker. Not saved.
     #[serde(skip)]
     pub(crate) image_trace_panel: crate::panels::image_trace::ImageTraceUi,
@@ -1529,6 +1553,8 @@ impl Default for UiState {
             tools_last_used: Default::default(),
             strips_hidden_with: Default::default(),
             workspaces: Default::default(),
+            workspace_transition: Default::default(),
+            workspace_units: Default::default(),
             legacy: LegacyDock::default(),
             open_panel: None,
             transient_panel: None,
@@ -1546,6 +1572,8 @@ impl Default for UiState {
             library_search: String::new(),
             color_settings_scroll: false,
             find_font_in: String::new(),
+            font_studio: None,
+            font_drafts: Default::default(),
             constrain_pie_angle: false,
             learn: Default::default(),
             discover: Default::default(),
@@ -1647,6 +1675,7 @@ impl Default for UiState {
             align_to: Default::default(),
             align_spacing: 0.0,
             color_panel: Default::default(),
+            color_popup: Default::default(),
             color_wheel_panel: Default::default(),
             color_themes_panel: Default::default(),
             color_guide_panel: Default::default(),
@@ -1662,6 +1691,7 @@ impl Default for UiState {
             text_import: Value::Null,
             text_opens: vec![],
             pending_fonts: vec![],
+            pending_font_answer: None,
             stopped_plugin: None,
             proof_setup: None,
             dialog_search: None,
@@ -1705,6 +1735,7 @@ impl Default for UiState {
             transform_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             paint_popover: None,
+            paint_popover_size: Default::default(),
             image_trace_panel: Default::default(),
             asset_export_panel: Default::default(),
             pattern_options_panel: Default::default(),

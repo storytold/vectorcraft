@@ -10,6 +10,11 @@
 pub mod cmd;
 pub mod concept_vector;
 pub mod file_access;
+mod font_design;
+pub mod font_export;
+mod font_formats;
+mod font_opentype;
+mod font_spacing;
 pub mod guard;
 pub mod inspect;
 pub mod journal;
@@ -20,6 +25,7 @@ pub mod plugin_events;
 pub mod schemas;
 pub mod steps;
 pub mod store;
+pub mod swatch_state;
 mod tooling;
 pub mod units;
 
@@ -65,13 +71,18 @@ pub struct ArtboardDeletionGuard {
     pub message: String,
 }
 
-/// The maximum number of newest swatch renames a session keeps until they are taken.
+/// The maximum retained compatibility renames.
 pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
+/// The maximum retained identity notifications between frontend drains.
+pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 
 pub struct Session {
     docs: Vec<DocState>,
     active: Option<usize>,
     pub prefs: Prefs,
+    /// The units the current workspace uses in place of Preferences ▸ Units ([`Session::unit`]);
+    /// the UI sets them when a workspace becomes current. Never saved with the preferences.
+    pub unit_overrides: units::UnitOverrides,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
     pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
@@ -130,6 +141,9 @@ pub struct Session {
     /// event or drew its overlays: when they differ at the next one, the tool is told first
     /// ([`vectorcraft_tools::Tool::history_moved`]). None until the first.
     pub(crate) tool_step: Option<(u64, (u64, u64))>,
+    /// How many times Undo or Redo has stepped through a document's history, on their own or as
+    /// steps of a batch ([`Session::unrecorded_gesture`]).
+    pub(crate) history_steps: u64,
     /// The selection of the active document (its uid) as Cmd lent `tool`: what the lent tool's
     /// gesture found, so that one that leaves it as it was picks nothing.
     pub(crate) selection_at_lend: Option<(u64, vectorcraft_doc::Selection)>,
@@ -337,9 +351,9 @@ pub struct Session {
     /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the
     /// command finally left.
     pub(crate) batch_paint_docs: Vec<u64>,
-    /// Committed swatch renames as (document uid, old name, new name), in execution order until taken by the frontend.
-    /// The uid is [`DocState::uid`]; the record is never saved in documents or history.
-    pub(crate) swatch_renames: Vec<(u64, String, String)>,
+    /// Bounded identity notifications for subscribed frontends and the compatibility rename record.
+    /// Contains names and tokens only, without retaining document or collection snapshots.
+    pub(crate) swatch_renames: swatch_state::Notifications,
     /// The composite fonts (lowercase names) that the open documents defined when the font
     /// database was last brought in step with them ([`cmd::compositefonts::sync`]).
     pub(crate) composite_names: Vec<String>,
@@ -498,7 +512,8 @@ pub struct Session {
     /// The engine saves the selection and active layer before a Type press and restores them if it drops.
     pub(crate) press_type_selection: Option<(Selection, Option<NodeId>)>,
     /// The freeform gradient point selected once the tool took the press under way, which a
-    /// dropped press selects again ([`Session::drop_tool_press`]).
+    /// dropped press selects again, with changes made by outside commands during the press
+    /// ([`Session::drop_tool_press`]).
     pub(crate) press_point: Option<Option<(usize, cmd::gradient::StopOwner)>>,
     /// A guide being dragged out of a ruler ([`Session::ruler_guide`]).
     pub(crate) ruler_guide: Option<vectorcraft_tools::rulerguide::NewGuide>,

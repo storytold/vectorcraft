@@ -62,6 +62,47 @@ fn field(a: &VectorcraftApp, key: &str) -> Value {
 }
 
 #[test]
+fn transparency_grid_preferences_preview_uses_the_draft_colors() {
+    let mut a = app();
+    let initial = a.session.prefs.to_json();
+    open(&mut a, Some("Guides & Grid"));
+    assert!(row_state(&mut a, "transparencyGridPreview").is_some());
+    set_field(&mut a, "transparencyGridSize", json!("large")).unwrap();
+    set_field(&mut a, "transparencyGridColor1", json!("#123456")).unwrap();
+    set_field(&mut a, "transparencyGridColor2", json!("#abcdef")).unwrap();
+
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), ..Default::default() };
+    let mut out = crate::testing::part_frame_uploads(&mut a, &ctx, raw, |a, ui| {
+        let mut w = a.prefs.take().expect("Preferences is open");
+        model::Live { app: a, w: &mut w }.custom_row(ui, "transparencyGridPreview");
+        a.prefs = Some(w);
+    });
+    let first = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+    let second = egui::Color32::from_rgb(0xab, 0xcd, 0xef);
+    let painted = out.textures_delta.set.values().flatten().any(|delta| {
+        let egui::ImageData::Color(img) = &delta.image;
+        img.size == [2, 2] && img.pixels == [first, second, second, first]
+    });
+    out.textures_delta.clear();
+    assert!(painted, "the preview paints both draft colors while the override is off");
+    cancel(&mut a);
+    assert_eq!(a.session.prefs.to_json(), initial);
+
+    open(&mut a, Some("Guides & Grid"));
+    set_field(&mut a, "transparencyGridOverride", json!(true)).unwrap();
+    set_field(&mut a, "transparencyGridSize", json!("small")).unwrap();
+    set_field(&mut a, "transparencyGridColor1", json!("#1e1e1e")).unwrap();
+    set_field(&mut a, "transparencyGridColor2", json!("#1e1e1e")).unwrap();
+    confirm(&mut a).unwrap();
+    let prefs = a.session.prefs.to_json();
+    assert_eq!(prefs["transparencyGridOverride"], json!(true));
+    assert_eq!(prefs["transparencyGridSize"], json!("small"));
+    assert_eq!(prefs["transparencyGridColor1"], json!("#1e1e1e"));
+    assert_eq!(prefs["transparencyGridColor2"], json!("#1e1e1e"));
+}
+
+#[test]
 fn applying_a_reset_allows_a_later_explicit_document_units_edit() {
     use craft::ui::patterns::preferences::PreferencesDraft as _;
     let mut a = app();
@@ -424,6 +465,35 @@ fn reset_preferences_keeps_an_edit_of_general_units() {
     confirm(&mut c).unwrap();
     assert_eq!(c.session.prefs.units_general, Prefs::default().units_general, "the saved unit is reset");
     assert_eq!(c.session.active().unwrap().doc.units.key(), Prefs::default().units_general, "the document's units stay");
+}
+
+/// A General unit chosen in Preferences still sets the document's units, with one undo step, when another page is
+/// reset before Apply or OK.
+#[test]
+fn a_reset_of_another_page_keeps_a_general_units_edit() {
+    use craft::ui::patterns::preferences::PreferencesDraft as _;
+    for apply in [true, false] {
+        let mut a = app();
+        a.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        a.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        let undo = a.session.active().unwrap().history.undo.len();
+        open(&mut a, Some("Units"));
+        set_field(&mut a, "unitsGeneral", json!("inches")).unwrap();
+        let mut w = a.prefs.take().expect("Preferences is open");
+        let mut m = model::Live { app: &mut a, w: &mut w };
+        m.reset_page("Type");
+        if apply {
+            m.apply().unwrap();
+        }
+        a.prefs = Some(w);
+        if !apply {
+            confirm(&mut a).unwrap();
+        }
+        let st = a.session.active().unwrap();
+        assert_eq!(st.doc.units, vectorcraft_doc::Unit::Inches, "apply: {apply}");
+        assert_eq!(st.history.undo.len(), undo + 1, "one undo step, apply: {apply}");
+        assert_eq!(a.session.prefs.units_general, "inches");
+    }
 }
 
 /// Smart Guides, Snap to Grid and Enable Contextual Task Bar, the UI-only rows.
@@ -1860,14 +1930,14 @@ fn interface_rtl(a: &mut VectorcraftApp) -> (bool, bool) {
     (root, ctx.global_style().right_to_left)
 }
 
-/// User Interface › Direction: Language lays an Arabic or Persian interface out right to left and an English one left to
-/// right, egui's own widgets included; Left to Right and Right to Left override the language both ways.
+/// User Interface › Direction: Language lays an Arabic, Persian or Hebrew interface out right to left and an English one
+/// left to right, egui's own widgets included; Left to Right and Right to Left override the language both ways.
 #[test]
 fn direction_follows_the_language_unless_set() {
     let mut a = app();
     assert_eq!(a.session.prefs.ui_direction, "language");
     assert_eq!(interface_rtl(&mut a), (false, false), "English runs left to right");
-    for rtl in ["ar", "fa"] {
+    for rtl in ["ar", "fa", "he"] {
         a.run("prefs.set", json!({"key": "interfaceLanguage", "value": rtl})).unwrap();
         assert_eq!(interface_rtl(&mut a), (true, true), "{rtl} runs right to left");
     }
@@ -1894,4 +1964,36 @@ fn direction_shows_before_ok_and_cancel_restores_it() {
     confirm(&mut a).unwrap();
     assert_eq!(a.session.prefs.ui_direction, "rtl");
     assert_eq!(interface_rtl(&mut a), (true, true), "OK keeps it");
+}
+
+/// An unavailable explicit preference keeps its identity and never claims to follow the locale.
+#[test]
+fn unavailable_interface_language_is_not_displayed_as_auto() {
+    use crate::i18n::{Lang, LangExt as _};
+    use craft::ui::patterns::preferences::RowKind;
+    let gu = Lang::from_code("gu").unwrap();
+    for (pref, available, expected, enabled) in [
+        ("gu", false, "gu", false),
+        ("gu", true, "gu", true),
+        ("auto", false, "auto", true),
+        ("en", false, "en", true),
+        ("GU", true, "gu", true),
+        ("unknown", false, "unknown", false),
+    ] {
+        let languages = if available { vec![Lang::EN, gu] } else { vec![Lang::EN] };
+        let RowKind::Choice { value, options, .. } = model::language_choice(pref, languages) else { panic!("language choice") };
+        assert_eq!(value, expected);
+        let entry = options.iter().find(|e| e.value() == Some(&value)).unwrap();
+        assert_eq!(entry.is_enabled(), enabled);
+        if !enabled {
+            assert_eq!(entry.label().as_str(), "Language unavailable");
+        }
+    }
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "interfaceLanguage", "value": "gu"})).unwrap();
+    open(&mut a, Some("User Interface"));
+    with_pages(&mut a, |_| {});
+    assert_eq!(field(&a, "interfaceLanguage"), json!("gu"));
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.interface_language, "gu");
 }

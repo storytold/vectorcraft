@@ -422,7 +422,7 @@ impl Node {
         match &self.kind {
             NodeKind::Path { path, .. } => path.bounds(),
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                children.first().and_then(|c| c.geometric(symbols))
+                children.first().and_then(|c| c.clip_box(symbols))
             }
             NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } => self
                 .editing_children()
@@ -554,6 +554,27 @@ impl Node {
         Some(appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
     }
 
+    /// The geometric box of the art this object clips as the clipping path of a clip group: its
+    /// geometric box, or for a group that clips by its members' overlap
+    /// ([`crate::NodeExtras::clip_intersect`]) the box of the region where its visible members
+    /// overlap, measured when the engine has registered how ([`crate::hit::set_clip_region`]), else
+    /// the box all of its visible members' boxes share; `None` when they share none.
+    fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+        if !matches!(self.kind, NodeKind::Group { clip: false, .. }) || !self.extras().clip_intersect {
+            return self.geometric(symbols);
+        }
+        if let Some(measured) = crate::hit::overlap_clip_box(self) {
+            return measured;
+        }
+        let mut boxes = self.children()?.iter().filter(|c| c.visible).map(|c| c.geometric(symbols));
+        let first = boxes.next()??;
+        boxes.try_fold(first, |acc, b| {
+            let b = b?;
+            let shared = Rect::new(acc.x0.max(b.x0), acc.y0.max(b.y0), acc.x1.min(b.x1), acc.y1.min(b.y1));
+            (shared.x0 <= shared.x1 && shared.y0 <= shared.y1).then_some(shared)
+        })
+    }
+
     /// The box of [`Node::visual_bounds`], or of [`Node::visual_bounds_with`] when `symbols` is
     /// given.
     pub(crate) fn visual(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
@@ -564,7 +585,7 @@ impl Node {
                 if matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || clip.extras().clip_pieces {
                     clip.visual(symbols)
                 } else {
-                    clip.geometric(symbols)
+                    clip.clip_box(symbols)
                 }
             }
             NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols))),
@@ -633,9 +654,13 @@ impl Node {
     }
 
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
-    /// end point, and the place a generator's art is drawn again at, with what `sc` scales.
+    /// end point, the place a generator's art is drawn again at, with what `sc` scales, and the axes
+    /// a graph's art is drawn square to.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
+        if let Some(graph) = &mut e.graph {
+            graph.angle = crate::orient::transformed_angle(graph.angle, a);
+        }
         if let Some(dimension) = &mut e.dimension {
             dimension.transform(a);
         }
@@ -1025,10 +1050,11 @@ impl Node {
     }
 
     /// Call `f` on the position (along the axis it crosses) of each ruler guide of this layer and
-    /// of its sublayers, with whether the guide is vertical. Only layers that hold one are copied.
+    /// of its sublayers, with whether the guide is vertical (an angled guide's position is its
+    /// distance from the origin, [`crate::Guide::angle`]). Only layers that hold one are copied.
     pub fn map_ruler_guide_positions(&mut self, f: &mut impl FnMut(bool, &mut f64)) {
         if let Some(held) = held_guides(self, &Self::is_ruler_guide) {
-            map_held(self, held, f);
+            map_held(self, held, &mut |vertical, pos, _| f(*vertical, pos));
         }
     }
 
@@ -1049,6 +1075,15 @@ impl Node {
     pub fn set_clips(&mut self, on: bool) {
         if let NodeKind::Group { clip, .. } | NodeKind::Layer { clip, .. } = &mut self.kind {
             *clip = on;
+            // Keep kind-specific marks consistent with native-file deserialization.
+            let overlap = !on && matches!(self.kind, NodeKind::Group { .. });
+            let wrapper = on && matches!(self.kind, NodeKind::Group { .. });
+            if self.extras().clip_intersect && !overlap {
+                self.extras_mut().clip_intersect = false;
+            }
+            if self.extras().clip_wrapper && !wrapper {
+                self.extras_mut().clip_wrapper = false;
+            }
         }
     }
 
@@ -1113,17 +1148,17 @@ pub(crate) fn strip_held(layer: &mut Node, held: HeldGuides) {
     });
 }
 
-/// Call `f` (whether it is vertical, its position) on each ruler guide of `layer` and of its
-/// sublayers that [`held_guides`] found (`held`), in the order they lie in. Only the sublayers
-/// holding one, and the guides, are copied, and only those sublayers are visited.
-pub(crate) fn map_held(layer: &mut Node, held: HeldGuides, f: &mut impl FnMut(bool, &mut f64)) {
+/// Call `f` (whether it is vertical, its position, its angle) on each ruler guide of `layer` and
+/// of its sublayers that [`held_guides`] found (`held`), in the order they lie in. Only the
+/// sublayers holding one, and the guides, are copied, and only those sublayers are visited.
+pub(crate) fn map_held(layer: &mut Node, held: HeldGuides, f: &mut impl FnMut(&mut bool, &mut f64, &mut f64)) {
     let Some(ch) = layer.children_mut() else { return };
     for (i, inner) in held.0 {
         let Some(c) = ch.get_mut(i) else { continue };
         if !inner.0.is_empty() {
             map_held(Arc::make_mut(c), inner, f);
-        } else if let NodeKind::RulerGuide { vertical, pos, .. } = &mut Arc::make_mut(c).kind {
-            f(*vertical, pos);
+        } else if let NodeKind::RulerGuide { vertical, pos, angle, .. } = &mut Arc::make_mut(c).kind {
+            f(vertical, pos, angle);
         }
     }
 }
@@ -1144,8 +1179,8 @@ impl Node {
 impl Node {
     /// Whether this object shows any transparency, itself or anything inside it: object, fill or
     /// stroke opacity below 100%, a blend mode, an opacity mask, effects, transparent gradient
-    /// stops (characters' fills and strokes included) or a colorized image. Hidden objects show
-    /// none.
+    /// stops (characters' fills and strokes included) or a colorized image that is not opaque
+    /// ([`Self::colorize_opaque`]). Hidden objects show none.
     pub fn shows_transparency(&self) -> bool {
         self.shows_transparency_with(&|_| true)
     }
@@ -1169,13 +1204,19 @@ impl Node {
         self.opacity < 1.0
             || self.blend != BlendMode::Normal
             || self.extras().mask.as_ref().is_some_and(|m| !m.disabled)
-            || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && colorize(self))
+            || matches!(&self.kind, NodeKind::Mesh(m) if m.points.iter().any(|p| p.opacity < 1.0))
+            || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && !self.colorize_opaque() && colorize(self))
             || effects(&self.appearance.effects)
             || self
                 .appearance
                 .items
                 .iter()
-                .any(|i| i.visible() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint()) || effects(i.effects())))
+                .any(|i| {
+                    i.visible()
+                        && ((!i.paint().is_none() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint())))
+                            // Symbol instances pass row effects to their art even without a row paint.
+                            || ((!i.paint().is_none() || matches!(self.kind, NodeKind::SymbolInstance { .. })) && effects(i.effects())))
+                })
             // Characters' own fills and strokes, which draw with the object.
             || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
     }

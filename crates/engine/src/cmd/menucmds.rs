@@ -198,12 +198,12 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
-/// The whole number `p` gives for `key`, written `4` or `4.0`, or `default` when `p` gives none or null. A value that
-/// is not a number gives the [`check_numbers`] error, and a fraction or a negative number gives
+/// The whole number `p` gives for `key`, written `4` or `4.0`, or `default` when `p` gives none. A value that
+/// is not a number, null included, gives the [`check_numbers`] error, and a fraction or a negative number gives
 /// "`{key}` must be a whole number".
 pub(crate) fn whole_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
     check_numbers(p, &[key], cmd)?;
-    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(default) };
+    let Some(v) = super::given(p, key) else { return Ok(default) };
     match (v.as_u64(), v.as_f64()) {
         (Some(n), _) => Ok(n),
         // A whole number past `u64::MAX` saturates to it.
@@ -224,7 +224,9 @@ pub(crate) fn squash(s: &mut Session, from: usize, label: &str) {
     if let Some(st) = s.active_mut() {
         let h = &mut st.history.undo;
         if h.len() > from {
-            h.truncate(from + 1);
+            let edits: Vec<_> = h.drain(from + 1..).flat_map(|e| e.swatch_edits).collect();
+            h[from].swatch_edits.extend(edits);
+            h[from].recost_paints();
             h[from].label = label.to_string();
             st.history.recost_last(&st.doc);
         }
@@ -810,11 +812,12 @@ fn cmyk_raster(
 
 /// The image Object › Rasterize makes of some art, before it goes in a document
 /// ([`rasterize_art`]).
+#[derive(Clone)]
 pub(crate) struct Rasterized {
     /// A PNG (greyscale for the Grayscale colour model), a 1-bit TIFF or greyscale PNG for Bitmap
     /// ([`vectorcraft_render::Rendered::to_bilevel`]), or a CMYK image of the art's inks
     /// ([`cmyk_raster`]).
-    blob: vectorcraft_doc::ImageBlob,
+    pub(super) blob: vectorcraft_doc::ImageBlob,
     /// A CMYK image's transparency, a greyscale PNG: it becomes the image's opacity mask.
     alpha: Option<Vec<u8>>,
     width: u32,
@@ -865,7 +868,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
     let mut look = doc.raster_effects.clone();
     let mut background = (look.background == vectorcraft_doc::Background::White).then_some([255; 3]);
     let mut anti_alias = if look.anti_alias { AntiAlias::Art } else { AntiAlias::None };
-    for (k, v) in p.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()) {
+    for (k, v) in p.as_object().into_iter().flatten().filter(|(key, _)| super::given(p, key).is_some()) {
         match k.as_str() {
             "background" => background = fileio::background(v).map_err(|e| bad(cmd, e))?,
             "antiAlias" => {
@@ -901,7 +904,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;
     let mut b = drawn.inflate(pad, pad);
     let mut clip_bounds = None;
-    if let Some(v) = p.get("clipBounds").filter(|v| !v.is_null()) {
+    if let Some(v) = super::given(p, "clipBounds") {
         let [x0, y0, x1, y1] = super::finite_numbers::<4>(v).ok_or_else(|| bad(cmd, "clipBounds must be four finite numbers [x0, y0, x1, y1]"))?;
         if x1 <= x0 || y1 <= y0 {
             return Err(bad(cmd, "clipBounds must have x1 greater than x0 and y1 greater than y0"));
@@ -1827,7 +1830,7 @@ pub(crate) fn detect_shape(path: &PathData) -> Option<LiveShape> {
 
 fn convert_to_shape(s: &mut Session, _: &Value) -> Result<Value> {
     let roots = selected_roots(s)?;
-    let n = s.edit("Convert to Shape", |d, _| {
+    let n = s.edit("Convert to Shape", |d, sel| {
         let mut n = 0;
         for id in &roots {
             let Some(NodeKind::Path { path, live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
@@ -1835,7 +1838,29 @@ fn convert_to_shape(s: &mut Session, _: &Value) -> Result<Value> {
                 continue;
             }
             if let Some(l) = detect_shape(path) {
-                *path = l.to_path();
+                let shape = l.to_path();
+                // A rectangle keeps the path's anchor order; an ellipse matches the closest contour order.
+                let to: Vec<Vec<Option<usize>>> = path
+                    .subpaths
+                    .iter()
+                    .zip(&shape.subpaths)
+                    .map(|(old, new)| {
+                        if matches!(l, LiveShape::Rectangle { .. }) {
+                            return (0..4).map(Some).collect();
+                        }
+                        let cost =
+                            |order: &[usize; 4]| old.anchors.iter().zip(order).map(|(a, &i)| a.p.distance_squared(new.anchors[i].p)).sum::<f64>();
+                        [1, 3]
+                            .into_iter()
+                            .flat_map(|step| (0..4).map(move |shift| std::array::from_fn(|i| (shift + step * i) % 4)))
+                            .min_by(|a, b| cost(a).total_cmp(&cost(b)))
+                            .unwrap_or([0, 1, 2, 3])
+                            .map(Some)
+                            .to_vec()
+                    })
+                    .collect();
+                sel.renumber_anchors(*id, &to, &shape);
+                *path = shape;
                 *live = Some(Box::new(l));
                 n += 1;
             }

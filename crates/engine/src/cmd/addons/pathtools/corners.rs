@@ -213,9 +213,7 @@ fn edit_corners(s: &mut Session, label: &str, corners: Vec<(NodeId, BTreeSet<usi
         s.edit(label, |d, sel| {
             for (id, picked) in corners {
                 let Some(NodeKind::Path { path, live, .. }) = d.node_mut(id).map(|n| &mut n.kind) else { continue };
-                // A cut changes the anchors, which is all a segment selection goes by.
-                sel.segments.remove(&id);
-                recut(path, live, sel.anchors.get_mut(&id), &picked, Some(radius), kind);
+                recut(path, live, sel, id, &picked, Some(radius), kind);
             }
             Ok(())
         })?;

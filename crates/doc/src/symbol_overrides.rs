@@ -151,30 +151,96 @@ pub fn dynamic_art(art: &Node, inst: &Node) -> Node {
     a
 }
 
+thread_local! {
+    static TRACK_INKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Retain the source inks of generated paints during `run`, including stains, mesh patches,
+/// brush colorization and geometry baking. Attribution travels with each appearance paint, is not saved,
+/// and does not change its color or swatch link. Nested scopes and unwinding restore the caller.
+pub fn with_source_inks<T>(run: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRACK_INKS.with(|slot| slot.set(self.0));
+        }
+    }
+    let _restore = Restore(TRACK_INKS.with(|slot| slot.replace(true)));
+    run()
+}
+
+/// Allocate attribution only in an export diagnostic scope. Generated copies can share it.
+pub fn source_inks(make: impl FnOnce() -> Vec<(Color, Option<String>)>) -> crate::PaintSources {
+    TRACK_INKS.with(std::cell::Cell::get).then(|| Arc::new(make()))
+}
+
+/// Sources for a solid paint while export diagnostics are active, retaining any earlier
+/// attribution. Non-solid paints and ordinary drawing need no additional allocation.
+pub fn paint_sources(paint: &Paint, sources: &crate::PaintSources) -> crate::PaintSources {
+    if sources.is_some() {
+        return sources.clone();
+    }
+    if TRACK_INKS.with(std::cell::Cell::get)
+        && let Paint::Solid { color, swatch, .. } = paint
+    {
+        return Some(Arc::new(vec![(*color, swatch.clone())]));
+    }
+    None
+}
+
+fn mixed_sources(
+    source: &Paint,
+    sources: &crate::PaintSources,
+    stain: &Paint,
+    stain_sources: &crate::PaintSources,
+    amount: f32,
+) -> crate::PaintSources {
+    if !TRACK_INKS.with(std::cell::Cell::get) {
+        return None;
+    }
+    let inks = |paint: &Paint, sources: &crate::PaintSources| {
+        sources.as_deref().cloned().unwrap_or_else(|| match paint {
+            Paint::Solid { color, swatch, .. } => vec![(*color, swatch.clone())],
+            _ => Vec::new(),
+        })
+    };
+    let mut result = inks(stain, stain_sources);
+    if amount < 1.0 {
+        result.extend(inks(source, sources));
+    }
+    Some(Arc::new(result))
+}
+
 /// Mix every solid paint under `n` towards `color` by `amount` (0..1): the Symbol Stainer.
 pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
+    tint_node_paint(n, &Paint::solid(*color), &None, amount);
+}
+
+fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32) {
+    let Some(color) = stain.color() else { return };
     let amount = amount.clamp(0.0, 1.0);
-    for it in &mut n.appearance.items {
-        let p = match it {
-            AppearanceItem::Fill(f) => &mut f.paint,
-            AppearanceItem::Stroke(s) => &mut s.paint,
-        };
+    let mix = |p: &mut Paint, sources: &mut crate::PaintSources| {
         if let Paint::Solid { color: c, .. } = p {
-            *p = Paint::solid(c.lerp(color, amount));
+            let mixed = Paint::solid(c.lerp(&color, amount));
+            *sources = mixed_sources(p, sources, stain, stain_sources, amount);
+            *p = mixed;
+        }
+    };
+    for it in &mut n.appearance.items {
+        match it {
+            AppearanceItem::Fill(f) => mix(&mut f.paint, &mut f.source_inks),
+            AppearanceItem::Stroke(s) => mix(&mut s.paint, &mut s.source_inks),
         }
     }
     if let NodeKind::Text(t) = &mut n.kind {
         for r in &mut t.runs {
-            for p in [&mut r.style.fill, &mut r.style.stroke] {
-                if let Paint::Solid { color: c, .. } = p {
-                    *p = Paint::solid(c.lerp(color, amount));
-                }
-            }
+            mix(&mut r.style.fill, &mut r.style.fill_source_inks);
+            mix(&mut r.style.stroke, &mut r.style.stroke_source_inks);
         }
     }
     if let Some(ch) = n.children_mut() {
         for c in ch.iter_mut() {
-            tint_node(Arc::make_mut(c), color, amount);
+            tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount);
         }
     }
 }
@@ -191,8 +257,10 @@ pub fn stain(inst: &Node) -> Option<(Color, f32)> {
 /// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]).
 pub fn instance_art(art: &Node, inst: &Node) -> Node {
     let mut a = dynamic_art(art, inst);
-    if let Some((c, amount)) = stain(inst) {
-        tint_node(&mut a, &c, amount);
+    if let Some((_, amount)) = stain(inst)
+        && let Some(fill) = inst.appearance.fill()
+    {
+        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount);
     }
     a
 }
@@ -215,6 +283,29 @@ mod tests {
     fn art() -> Node {
         let inner = Node::group(NodeId(3), vec![square(4), square(5)]);
         Node::group(NodeId(1), vec![square(2), Arc::new(inner)])
+    }
+
+    #[test]
+    fn stain_sources_follow_paints_without_changing_or_serializing_them() {
+        let mut inst = (*square(90)).clone();
+        inst.appearance.fill_mut().unwrap().paint = Paint::solid(Color::rgb8(0, 0, 255));
+        inst.appearance.fill_mut().unwrap().opacity = 0.5;
+        let mut leaf = (*square(91)).clone();
+        leaf.appearance.fill_mut().unwrap().paint = Paint::solid(Color::cmyk(0.8, 0.1, 0.4, 0.0));
+        let ordinary = instance_art(&leaf, &inst);
+        assert!(ordinary.appearance.fill().unwrap().source_inks.is_none());
+        let tracked = with_source_inks(|| {
+            let nested = with_source_inks(|| instance_art(&leaf, &inst));
+            assert!(nested.appearance.fill().unwrap().source_inks.is_some());
+            instance_art(&leaf, &inst)
+        });
+        assert!(tracked.appearance.fill().unwrap().source_inks.as_ref().unwrap().iter().any(|(c, _)| matches!(c, Color::Cmyk { .. })));
+        assert_eq!(tracked.appearance.fill_paint(), ordinary.appearance.fill_paint());
+        assert_eq!(serde_json::to_value(&*tracked.appearance).unwrap(), serde_json::to_value(&*ordinary.appearance).unwrap());
+        assert!(instance_art(&leaf, &inst).appearance.fill().unwrap().source_inks.is_none());
+        let failed = std::panic::catch_unwind(|| with_source_inks(|| panic!("end export")));
+        assert!(failed.is_err());
+        assert!(instance_art(&leaf, &inst).appearance.fill().unwrap().source_inks.is_none());
     }
 
     #[test]

@@ -252,7 +252,13 @@ pub fn run_button(app: &mut VectorcraftApp, b: Button) -> Result<Value, String> 
             }
             p
         }
-        Button::Spacing(axis) => json!({"axis": axis, "spacing": spacing_sent(app), "to": to}),
+        Button::Spacing(axis) => {
+            let mut p = json!({"axis": axis, "to": to});
+            if let Some(g) = spacing_sent(app) {
+                p["spacing"] = json!(g);
+            }
+            p
+        }
     };
     app.run(b.command(), p)
 }

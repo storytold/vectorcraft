@@ -48,6 +48,7 @@ mod fields;
 mod file_asks;
 pub mod find_font;
 pub mod font_menu;
+mod font_studio;
 mod frame_rate;
 mod free_transform;
 pub mod graphics;
@@ -112,7 +113,7 @@ mod testing;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
@@ -303,6 +304,10 @@ pub struct VectorcraftApp {
     /// The undo step each value gesture in progress edits under: a scrub or a slider drag is one
     /// step however many values it sets.
     pub(crate) edit_scopes: HashMap<GestureId, edits::OpenScope>,
+    /// The preview a panel field's gesture in progress opened.
+    pub(crate) open_preview: Option<edits::OpenPreview>,
+    /// The gestures whose previews or undo scopes another edit ends, ignored until they end or are removed.
+    pub(crate) settled_previews: HashSet<GestureId>,
     /// The parameter dialog of a command, while one is open.
     pub(crate) command_dialog: dialogs::command::CommandDialog,
     /// The open dialogs of the Effect menu.
@@ -423,7 +428,12 @@ impl VectorcraftApp {
     /// Whether a modal layer (job progress included), a popup or a pending app modal has the keys. An icon column's
     /// flyout is not counted: the panel it shows leaves the window's shortcuts to the window, as a docked panel does.
     /// The questions a file asks as it opens (its profile question, its Missing Fonts dialog, a text file's Text Import
-    /// Options) wait their turn while this is true, so they open while a panel shows in a flyout (#11411).
+    /// Options) wait their turn while this is true, so they open while a panel shows in a flyout (#11411). The startup
+    /// recovery offer, a restored document's link questions, a script's dialogs, an action's stop message, a checked
+    /// plug-in install and the linked-file checks behind Ask When Modified wait while it is true too. A package written
+    /// in the background does not ask to show its folder while it is true, and a Type tool press on type set in fonts
+    /// that aren't available starts no edit. A save of another document whose file comparison has answered waits while
+    /// it is true.
     pub(crate) fn dialog_has_keys(&self) -> bool {
         self.dialog_open(OpenFilter::Modal, false)
     }

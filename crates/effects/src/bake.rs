@@ -1021,7 +1021,13 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline_strokes: bool) -
                     }
                     None => {
                         let effects = st.effects.clone();
-                        let fill = FillLayer { opacity: st.opacity, blend: st.blend, effects, ..FillLayer::new(st.paint.stroke_as_fill()) };
+                        let fill = FillLayer {
+                            source_inks: st.source_inks.clone(),
+                            opacity: st.opacity,
+                            blend: st.blend,
+                            effects,
+                            ..FillLayer::new(st.paint.stroke_as_fill())
+                        };
                         piece(outline, FillRule::NonZero, AppearanceItem::Fill(fill))
                     }
                 }
@@ -1053,6 +1059,25 @@ fn bake_appearance_pieces(doc: Option<&Document>, n: &mut Node, outline_strokes:
 /// there is nothing to do (export it as is).
 pub fn bake_document(doc: &Document) -> Option<Document> {
     bake(doc, None)
+}
+
+/// `n`, art drawn in `doc` with the resources `doc` holds already (a placed document's art in a
+/// [`Document::with_placed_art`] copy), with its live geometry effects baked into plain paths;
+/// `None` when there is nothing to do.
+pub fn bake_art(doc: &mut Document, n: &Node) -> Option<Node> {
+    if !needs_bake(n) {
+        return None;
+    }
+    let _restore = Restore(
+        PLACING.with(|p| p.take()),
+        PLACED_NODES.with(|c| c.replace(0)),
+        DROPPED_NODES.with(|c| c.replace(0)),
+        LEVEL.with(|c| c.replace(1)),
+        UNWRITTEN.with(|c| c.replace(false)),
+    );
+    NESTED_NODES.with(|c| c.set(0));
+    NESTED_DROPPED.with(|c| c.set(0));
+    bake_node(doc, n)
 }
 
 /// [`bake_document`], and every symbol instance whose symbol's art draws something baking changes

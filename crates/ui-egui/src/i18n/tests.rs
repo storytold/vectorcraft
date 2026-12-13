@@ -329,6 +329,38 @@ fn arabic_is_offered_and_a_saved_preference_restores_it() {
     assert!(offered_codes(true, &[&["Arab"]]).contains(&"ar"));
 }
 
+/// On the web, a language whose served face failed to load is not offered: the picker leaves it
+/// out and a saved preference for it opens in English. A later load offers it again.
+#[test]
+fn web_stops_offering_a_language_whose_face_failed_to_load() {
+    let (gu, ar) = (lang("gu"), lang("ar"));
+    const GUJR: &str = "test://served/gujarati-face";
+    const ARAB: &str = "test://served/arabic-face";
+    let served: [(&str, &[&str]); 2] = [(GUJR, &["Gujr"]), (ARAB, &["Arab"])];
+    let faces = loaded_served(served);
+    assert!(drawable(gu, true, &faces) && drawable(ar, true, &faces));
+    note_served_face(GUJR, false);
+    note_served_face(GUJR, false);
+    let faces = loaded_served(served);
+    assert!(!drawable(gu, true, &faces), "Gujarati's only face failed to load");
+    assert!(drawable(ar, true, &faces));
+    assert!(drawable(gu, false, &faces), "the desktop does not depend on served faces");
+    let now = |l: Lang| drawable(l, true, &faces);
+    assert!(!picker_languages(now).contains(&gu));
+    assert!(picker_languages(now).contains(&ar));
+    assert_eq!(pref_language("gu", now), Lang::EN);
+    assert_eq!(pref_language("ar", now), ar);
+    note_served_face(ARAB, false);
+    assert!(!drawable(ar, true, &loaded_served(served)));
+    note_served_face(GUJR, true);
+    note_served_face(GUJR, true);
+    let faces = loaded_served(served);
+    assert!(drawable(gu, true, &faces), "a later load offers it again");
+    assert!(!drawable(ar, true, &faces), "another failed face stays unavailable");
+    assert_eq!(pref_language("gu", |l| drawable(l, true, &faces)), gu);
+    note_served_face(ARAB, true);
+}
+
 /// The web build serves Noto Sans Arabic before the first frame (a `startup` line of
 /// `crates/text/web-fonts.txt`), so the web offers Arabic. Checked where the craft-fonts checkout
 /// has the face.
@@ -343,6 +375,46 @@ fn web_offers_arabic_with_the_served_arabic_face() {
     assert!(has_face_for("ar", &web), "a served Arabic face counts on the web");
     assert!(offered_codes(true, &web).contains(&"ar"));
     assert!(!has_face_for("ar", &[&["Jpan"]]), "without it, nothing draws Arabic on the web");
+}
+
+/// Hebrew is offered in the picker by its own name, a saved `he` preference restores it, the
+/// system locales of Israel select it, and the interface takes its right-to-left direction. The
+/// web offers it only with a Hebrew face to draw it.
+#[test]
+fn hebrew_is_offered_and_a_saved_preference_restores_it() {
+    let he = lang("he");
+    assert_eq!(he.name(), "עברית");
+    assert!(Lang::for_picker().contains(&he));
+    assert!(he.complete_menus());
+    assert!(offered_codes(false, &[]).contains(&"he"));
+    assert!(!offered_codes(true, &[&["Arab", "Jpan"]]).contains(&"he"));
+    assert!(offered_codes(true, &[&["Hebr"]]).contains(&"he"));
+    let saved: vectorcraft_engine::Prefs = serde_json::from_value(serde_json::json!({ "interfaceLanguage": "he" })).unwrap();
+    let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.prefs = saved;
+    assert_eq!(app.ui_language(), he);
+    assert_eq!(app.ui_direction(), craft::i18n::Direction::Rtl);
+    assert_ne!(tr(he, "Layers"), "Layers");
+    for tag in ["he", "HE", "he-IL", "he_IL", "he_IL.UTF-8"] {
+        assert_eq!(shared().match_tag(tag), Some(he), "{tag}");
+    }
+}
+
+/// Hebrew counts pick the one, two and other forms of a catalog's plural rows, in plain plural
+/// strings and in status messages with a count; the shipped catalog's plural rows are checked
+/// against those three forms (`bundled_catalogs_are_consistent`).
+#[test]
+fn hebrew_plurals_pick_one_two_and_other() {
+    assert_eq!(craft::i18n::plural_forms("he"), 3);
+    let catalog = "@id\tlanguage.name\tעברית\n@plural\t{n} item|{n} items\tone {n}|two {n}|other {n}\n\
+                   @msgplural\t{n} file lost|{n} files lost\tone {n}|two {n}|other {n}\n";
+    let (i18n, problems) = I18n::from_owned([("he".to_string(), String::new(), catalog.to_string())], &["he"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    let he = i18n.from_code("he").expect("he offered in custom instance");
+    for (n, want) in [(1, "one 1"), (2, "two 2"), (0, "other 0"), (3, "other 3"), (21, "other 21")] {
+        assert_eq!(i18n.trn_plain(he, n, "{n} item", "{n} items"), want, "for n={n}");
+        assert_eq!(i18n.message(he, &msg_n(n, "{n} file lost", "{n} files lost", &[])), want, "message for n={n}");
+    }
 }
 
 #[test]
@@ -2258,7 +2330,7 @@ fn command_ids(s: &str) -> Vec<&str> {
 /// the messages each one lacks.
 const COMPLETE_MESSAGES: &[&str] = &[
     "cs", "de", "el", "es", "fr", "hi", "hu", "it", "ja", "ka", "ko", "pl", "pt-br", "ru", "sv", "uk", "vi", "zh-hans", "zh-hant", "fi", "tr", "ca",
-    "nl", "da", "id", "bg", "gu", "fa", "ar",
+    "nl", "da", "id", "bg", "gu", "fa", "ar", "he",
 ];
 
 /// Crates whose error and status messages reach the status bar, the crates whose errors the
@@ -2931,3 +3003,26 @@ const RENDER_SITE_ROWS: &[(&str, &str)] = &[
     ("lighting", "Light"),
     ("preflight-output", "Screen"),
 ];
+
+/// A fetch failure before the first catalog lookup must not freeze the language out forever.
+#[test]
+fn catalog_membership_survives_an_early_font_failure() {
+    const URL: &str = "test://catalog-initialization-gujarati";
+    let served = [craft::ui::fonts::ServedFace {
+        family: "Test Gujarati",
+        style: "Regular",
+        scripts: &["Gujr"],
+        index: 0,
+        url: URL,
+        size: 0,
+        integrity: "",
+        coverage: &[],
+    }];
+    let before = build_catalogs(true, &[], &served);
+    note_served_face(URL, false);
+    let failed = build_catalogs(true, &[], &served);
+    assert_eq!(failed.languages(), before.languages());
+    let gu = failed.from_code("gu").expect("the catalog survives a failed font");
+    note_served_face(URL, true);
+    assert_eq!(failed.from_code("gu"), Some(gu));
+}

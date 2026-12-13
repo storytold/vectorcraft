@@ -327,15 +327,35 @@ fn thread(app: &mut VectorcraftApp, t: u64) {
 
 /// Places a 2 by 2 pixel image from `dir` and returns its id.
 fn place_image(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder) -> u64 {
+    place_tile(app, dir, false)
+}
+
+/// Places a 2 by 2 pixel image from `dir`, `link`ed or embedded, and returns its id.
+fn place_tile(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder, link: bool) -> u64 {
     let raw = [0u8, 128, 255, 255].repeat(4);
     let image = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, raw).unwrap();
     let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
     let path = dir.file("tile.png", &png);
     app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
-    app.run("file.place", json!({"path": path, "link": false})).unwrap();
+    app.run("file.place", json!({"path": path, "link": link})).unwrap();
     let img = app.session.active().unwrap().selection.objects[0].0;
-    assert!(matches!(kind(app, img), NodeKind::Image(_)));
+    assert!(matches!(kind(app, img), NodeKind::Image(im) if im.link.is_some() == link));
     img
+}
+
+/// Saves a document holding a rectangle in `dir`, places it linked in the document that was active and
+/// returns the placed document's id.
+fn place_document(app: &mut VectorcraftApp, dir: &crate::tests_folder::Folder) -> u64 {
+    let path = dir.join("badge.vectorcraft").to_string_lossy().into_owned();
+    app.services.read = Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())));
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40})).unwrap();
+    app.run("document.save", json!({ "path": path })).unwrap();
+    app.run("file.close", json!({})).unwrap();
+    app.run("file.place", json!({"path": path, "link": true})).unwrap();
+    let placed = app.session.active().unwrap().selection.objects[0].0;
+    assert!(matches!(kind(app, placed), NodeKind::PlacedDocument(_)));
+    placed
 }
 
 /// An image selected with a new ellipse.
@@ -382,14 +402,13 @@ fn locked(app: &VectorcraftApp, id: u64) -> bool {
     app.session.active().unwrap().doc.node(NodeId(id)).unwrap().locked
 }
 
-/// The basic shape tools: the tool ids, and the Shape Properties heading each tool's shape shows
-/// (none for the star, a plain path).
-const SHAPE_TOOLS: [(&str, Option<&str>); 5] = [
-    ("rectangle", Some("Rectangle Properties:")),
-    ("roundedRectangle", Some("Rectangle Properties:")),
-    ("ellipse", Some("Ellipse Properties:")),
-    ("polygon", Some("Polygon Properties:")),
-    ("star", None),
+/// The basic shape tools: the tool ids, and the Shape Properties heading each tool's shape shows.
+const SHAPE_TOOLS: [(&str, &str); 5] = [
+    ("rectangle", "Rectangle Properties:"),
+    ("roundedRectangle", "Rectangle Properties:"),
+    ("ellipse", "Ellipse Properties:"),
+    ("polygon", "Polygon Properties:"),
+    ("star", "Star Properties:"),
 ];
 
 /// The Type tools whose bar shows the font and Fill controls.
@@ -446,7 +465,33 @@ fn selection_kinds_offer_their_actions() {
         app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
         select(app, &[l]);
     };
+    let files = std::rc::Rc::new(crate::tests_folder::Folder::new("ui-taskbar-links"));
+    let (linked, embedded, placed) = (files.clone(), files.clone(), files);
     check(vec![
+        row(
+            "a linked image",
+            move |app| {
+                place_tile(app, &linked, true);
+            },
+            &["Image Trace", "Embed", "Edit Original", "embed", "editOriginal", "Duplicate"],
+            &[],
+        ),
+        row(
+            "an embedded image",
+            move |app| {
+                place_tile(app, &embedded, false);
+            },
+            &["Image Trace"],
+            &["Embed", "Edit Original"],
+        ),
+        row(
+            "a placed document",
+            move |app| {
+                place_document(app, &placed);
+            },
+            &["Embed", "Edit Original", "embed", "editOriginal", "Duplicate"],
+            &["Edit Path", "Offset Path", "Simplify", "Image Trace"],
+        ),
         row(
             "an open path",
             |app| {
@@ -539,17 +584,17 @@ fn selection_kinds_offer_their_actions() {
             &["lock"],
             &["shapeProperties"],
         ),
-        row("a star keeps Lock", basic("shape.star", json!({"cx": 200, "cy": 150, "radius1": 40})), &["lock"], &["shapeProperties"]),
+        row("a star", basic("shape.star", json!({"cx": 200, "cy": 150, "radius1": 40})), &["shapeProperties"], &["lock"]),
         row(
-            "a star with live corners keeps Lock",
+            "a star with live corners",
             |app| {
                 let s = id(app.run("shape.star", json!({"cx": 300, "cy": 150, "radius1": 40})).unwrap());
                 select(app, &[s]);
                 app.run("object.setLiveShape", json!({"radius": 4})).unwrap();
                 assert!(matches!(live(app, s), vectorcraft_doc::LiveShape::Star { radii, .. } if !radii.is_empty()));
             },
-            &["lock"],
             &["shapeProperties"],
+            &["lock"],
         ),
         row(
             "a group keeps Lock",
@@ -1143,7 +1188,7 @@ fn clicking_an_action_runs_it() {
     let mut app = self::app();
     let g = clipping_group(&mut app);
     click(&mut app, "Release Clipping Mask");
-    assert!(!matches!(kind(&app, g), NodeKind::Group { clip: true, .. }), "no longer clipped");
+    assert!(app.session.active().unwrap().doc.node(NodeId(g)).is_none(), "the generated wrapper is removed");
     app.run("edit.undo", json!({})).unwrap();
     assert!(matches!(kind(&app, g), NodeKind::Group { clip: true, .. }));
 
@@ -1152,6 +1197,29 @@ fn clicking_an_action_runs_it() {
     click(&mut app, "Make Clipping Mask");
     let st = app.session.active().unwrap();
     assert!(matches!(st.doc.node(st.selection.objects[0]).unwrap().kind, NodeKind::Group { clip: true, .. }));
+}
+
+/// A selected placed document's Edit Original opens its file as a document of its own, and Embed embeds it with the
+/// Links panel's report; a linked image's Embed embeds its pixels.
+#[test]
+fn the_link_actions_run_on_the_selected_file() {
+    let dir = crate::tests_folder::Folder::new("ui-taskbar-link-actions");
+    let mut app = app();
+    let placed = place_document(&mut app, &dir);
+    let tabs = app.session.documents().len();
+    click(&mut app, "Edit Original");
+    assert_eq!(app.session.documents().len(), tabs + 1, "the placed file opens in a tab of its own");
+    app.run("file.close", json!({})).unwrap();
+    select(&mut app, &[placed]);
+    click(&mut app, "Embed");
+    assert!(app.session.active().unwrap().doc.node(NodeId(placed)).is_none_or(|n| !matches!(n.kind, NodeKind::PlacedDocument(_))));
+    assert!(app.ui.status.starts_with("Embedded 1 linked file"), "the Links panel's report: {}", app.ui.status);
+
+    let mut app = self::app();
+    let img = place_tile(&mut app, &dir, true);
+    click(&mut app, "Embed");
+    assert!(matches!(kind(&app, img), NodeKind::Image(im) if im.link.is_none()));
+    assert_eq!(app.ui.status, "Embedded 1 image");
 }
 
 /// The early-exit walk gives the count's answer for every selection: empty, one object, paths only,
@@ -1284,6 +1352,7 @@ fn a_basic_shape_shows_its_properties_in_place_of_lock() {
         (id(app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Rectangle Properties:"),
         (id(app.run("shape.ellipse", json!({"x": 40, "y": 40, "width": 80, "height": 60})).unwrap()), "Ellipse Properties:"),
         (id(app.run("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 40, "sides": 6})).unwrap()), "Polygon Properties:"),
+        (id(app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40})).unwrap()), "Star Properties:"),
     ];
     app.run("tool.select", json!({"tool": "selection"})).unwrap();
     for (shape, heading) in shapes {
@@ -1340,6 +1409,26 @@ fn the_shape_properties_popup_edits_the_shape() {
     assert_eq!(sides(&app), 5);
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(sides(&app), 6);
+
+    let star = id(app.run("shape.star", json!({"cx": 100, "cy": 100, "radius1": 40, "radius2": 20, "points": 7})).unwrap());
+    select(&mut app, &[star]);
+    let star_shape = |app: &VectorcraftApp| match live(app, star) {
+        vectorcraft_doc::LiveShape::Star { r1, r2, points, .. } => (points, r1, r2),
+        l => panic!("{l:?}"),
+    };
+    let undo = app.session.active().unwrap().history.undo.len();
+    edit(&mut app, "7", "9");
+    assert_eq!(star_shape(&app), (9, 40.0, 20.0), "Points");
+    on_canvas(&mut app, |rig| {
+        rig.click("Shape Properties");
+        let ratio = rig.field_after("Ratio");
+        rig.enter_value(ratio, "0.25");
+    });
+    assert_eq!(star_shape(&app), (9, 40.0, 10.0), "Ratio");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 2, "one undo step each");
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(star_shape(&app), (7, 40.0, 20.0));
 }
 
 /// The popup stays open while a polygon's Corner dropdown is open, so a corner type can be picked from it.
@@ -1477,10 +1566,9 @@ fn the_unlinked_corner_menus_fit_a_narrow_panel() {
     assert!(menus.iter().all(|(_, r)| r.right() <= width), "{menus:?}");
 }
 
-/// Each basic shape tool, just after it draws a shape, shows Edit Path, Fill and Stroke for it, and
-/// Shape Properties for a live rectangle, rounded rectangle, ellipse or polygon. The bar leaves out the
-/// selection tools' Duplicate, Offset Path, Simplify, Recolor Artwork and Lock, and shows nothing
-/// during the drag that draws the shape.
+/// Each basic shape tool, just after it draws a shape, shows Edit Path, Fill, Stroke and Shape Properties
+/// for it. The bar leaves out the selection tools' Duplicate, Offset Path, Simplify, Recolor Artwork and
+/// Lock, and shows nothing during the drag that draws the shape.
 #[test]
 fn shape_tools_show_edit_path_paint_and_properties_after_drawing() {
     let mut app = app();
@@ -1493,19 +1581,16 @@ fn shape_tools_show_edit_path_paint_and_properties_after_drawing() {
         assert_eq!(st.selection.objects.len(), 1, "{tool} drew and selected a shape");
         let shape = st.selection.objects[0].0;
         let o = offer(&mut app).unwrap_or_else(|| panic!("{tool}: the bar shows"));
-        for what in ["editPath", "fill", "stroke"] {
+        for what in ["editPath", "fill", "stroke", "shapeProperties"] {
             assert!(offers(&o, what), "{tool}: {what} in {:?}", names_of(&o));
         }
-        assert_eq!(offers(&o, "shapeProperties"), heading.is_some(), "{tool}: {:?}", names_of(&o));
         for what in ["duplicate", "offsetPath", "simplify", "recolor", "lock"] {
             assert!(!offers(&o, what), "{tool}: {what} is left out of {:?}", names_of(&o));
         }
         on_canvas(&mut app, |rig| {
             assert!(rig.target("More Options").is_some(), "{tool}: More Options");
-            if let Some(heading) = heading {
-                rig.click("Shape Properties");
-                assert!(rig.has_text(heading), "{tool}: {heading}");
-            }
+            rig.click("Shape Properties");
+            assert!(rig.has_text(heading), "{tool}: {heading}");
         });
         assert!(!locked(&app, shape), "{tool}: the button doesn't lock the shape");
     }

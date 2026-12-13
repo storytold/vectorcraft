@@ -77,7 +77,36 @@ impl Renderer {
                         }
                     }
                 }
+                // A group with a Pathfinder effect also takes in the effect's result, which can draw past
+                // its members: Add takes the art a clip hides, Outline strokes the edges of filled paths,
+                // and a placed document's file art can reach past its box.
+                if effects::has_pathfinder(a) {
+                    if patch.is_some_and(|f| {
+                        children.iter().any(|child| child.visible && subtree_needs_three_d_bounds(symbols, child)) && f.reject_patch()
+                    }) {
+                        return None;
+                    }
+                    acc = self.pathfinder_result_bounds(symbols, a, children, acc, patch);
+                    if patch.is_some_and(Frame::patch_rejected) {
+                        return None;
+                    }
+                }
                 acc
+            }
+            NodeKind::Layer { children, clip: true, .. } if effects::has_pathfinder(a) && !fx::has_object_fx(a) => {
+                if patch
+                    .is_some_and(|f| children.iter().any(|child| child.visible && subtree_needs_three_d_bounds(symbols, child)) && f.reject_patch())
+                {
+                    return None;
+                }
+                // The clip region and every visible result object contribute to viewport bounds.
+                let pad = brush_fx::pad(symbols, a);
+                let shown = fx::plain_cull_bounds(symbols, a).map(|b| b.inflate(pad, pad));
+                let b = self.pathfinder_result_bounds(symbols, a, children, shown, patch);
+                if patch.is_some_and(Frame::patch_rejected) {
+                    return None;
+                }
+                b
             }
             // A 3D effect's art, measured as this renderer draws and keeps it ([`Self::fx_art`]): one
             // build for the measure and the draw. Crop Marks and Vector Halftone draw other art, and
@@ -109,6 +138,29 @@ impl Renderer {
         };
         self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, stamp: self.stamp });
         b
+    }
+
+    /// Unions `acc` with every visible object in the cached Pathfinder result of `a`.
+    fn pathfinder_result_bounds(
+        &mut self,
+        symbols: &SymbolBoxes,
+        a: &Arc<Node>,
+        children: &[Arc<Node>],
+        mut acc: Option<Rect>,
+        patch: Option<&Frame<'_>>,
+    ) -> Option<Rect> {
+        let items = self.live_expanded(symbols, a, true);
+        let members: std::collections::HashSet<*const Node> = children.iter().map(Arc::as_ptr).collect();
+        for c in items.iter().filter(|c| c.visible) {
+            let _mode = enter_layer(c);
+            // Members use cached bounds; generated pieces stay outside the geometry cache.
+            let b = if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch) } else { brush_fx::cull_bounds(symbols, c) };
+            acc = craft_geom::union_opt(acc, b);
+            if patch.is_some_and(Frame::patch_rejected) {
+                return None;
+            }
+        }
+        acc
     }
 
     /// The kept path of long path or compound path `a` ([`KeptPath`]), made, or brought up to date
@@ -155,11 +207,39 @@ impl Renderer {
         })
     }
 
+    /// Drop the cached bounds of objects that hold a placed document or a symbol instance when a
+    /// placed file has been read or let go since the last check, along with kept live expansions
+    /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
+    /// that hold type, a placed document or a symbol instance when the fonts have changed
+    /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
+    /// apply to bounds kept for a pass over artboards.
+    pub(crate) fn check_reads_and_fonts(&mut self) {
+        let reads = vectorcraft_doc::placed_document::reads_revision();
+        if reads != self.placed_reads {
+            self.placed_reads = reads;
+            self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_pieces.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_result_art.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
+            self.live.expanded.retain(|e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+        }
+        let fonts = vectorcraft_text::layout_inputs();
+        if fonts != self.layout_fonts {
+            self.layout_fonts = fonts;
+            self.pass_bounds.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_pieces.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
+        }
+    }
+
     /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
     /// symbols are not those of the document last drawn (by name and art): those bounds measured
     /// the instances by their symbol's art. Likewise drop those of objects measured by a 3D
     /// effect's art, and of the objects that hold them, when the brush library has changed.
+    /// Also run [`Self::check_reads_and_fonts`].
     pub(crate) fn check_symbols(&mut self, doc: &Document) {
+        self.check_reads_and_fonts();
         let same = self.symbols.len() == doc.symbols.len()
             && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
         if !same {
@@ -192,11 +272,12 @@ impl Renderer {
     /// When a plug-in has been installed or removed since the last check
     /// ([`effects::plugin_revision`]), drop what the caches keep from plug-in effects: the effect
     /// geometry of paths with a plug-in effect, the cull bounds of objects that have one or hold one,
-    /// of symbol instances and of the objects that hold them, the regions of clipping paths that
+    /// of symbol instances and placed documents and of the objects that hold them, the regions of clipping paths that
     /// have one or hold one, and the art drawn for the effects of
     /// objects that have a plug-in effect or hold one. Rasters of raster effects and evaluations of live objects hold
     /// the revision in their keys when what they draw has a plug-in effect (`fx::Inputs`,
-    /// `live::resources_key`).
+    /// `live::resources_key`). Bounds kept for a pass over artboards are dropped for objects that
+    /// hold a plug-in effect, a symbol instance or a placed document.
     ///
     /// The same caches are dropped when a live-effect plug-in that paints its pieces is installed
     /// and the names of `doc`'s swatches or patterns have changed since the last check: whether its
@@ -215,9 +296,12 @@ impl Renderer {
             self.paint_names = names;
         }
         if stale {
+            self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.pass_pieces.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0));
-            self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node));
+            self.geom.retain(|_, e| !holds_plugin_effect(&e.node) && !holds_instance(&e.node) && !crate::holds_placed_document(&e.node));
             // The art of a group holds what its members' plug-in effects draw.
             self.fx_arts.retain(|(node, ..)| !holds_plugin_effect(node));
             // A clipping path's plug-in effects shape the region it clips to.
@@ -332,7 +416,14 @@ impl Renderer {
             && let Some(region) = self.clip_of(&m.art)
             && shape_masked_image(a, im, &region.0)
         {
-            self.draw_image_in(ctx, f, &f.doc.shown_image(a, im), Some(&region), images::image_tint(f.doc, a, f.ink), a.extras());
+            self.draw_image_in(
+                ctx,
+                f,
+                &f.doc.shown_image(a, im),
+                Some(&region),
+                images::image_tint(f.doc, a, f.ink, f.opts.proof.as_ref()),
+                a.extras(),
+            );
             self.stats.drawn += 1;
             return;
         }
@@ -394,8 +485,33 @@ impl Renderer {
         // A proof that preserves the colors' numbers leaves the mask's images as they are, as it
         // leaves its colors: the frame's, or the ink's in a pattern's tile drawn for that proof.
         let preserving = crate::proof::preserving(f.opts).is_some() || crate::ink::proof_of(f.ink).is_some_and(|p| crate::proof::preserves(&p));
-        let plates = if preserving { None } else { f.plates };
-        self.draw_kept_node(&mut mctx, &Frame { mt: false, exact_pans: true, ink: Ink::Display, plates, ..*f }, &m.art);
+        let separating = f.opts.proof.as_ref().is_some_and(|p| p.separations.is_some());
+        // Separation settings describe the object's inks, never the mask's luminance. This
+        // applies to colorized images, ordinary images and generated art inside the mask.
+        let original = f.unseparated;
+        let symbols = original.map(|doc| doc.symbol_boxes().quick());
+        let opts = if original.is_some() {
+            RenderOptions { proof: None, overprint_preview: false, ..f.opts.clone() }
+        } else {
+            RenderOptions { proof: f.opts.proof.clone().filter(|p| p.separations.is_none()), ..f.opts.clone() }
+        };
+        let frame = Frame {
+            mt: false,
+            exact_pans: true,
+            ink: Ink::Display,
+            plates: if preserving || separating || original.is_some() { None } else { f.plates },
+            doc: original.unwrap_or(f.doc),
+            symbols: symbols.as_ref().unwrap_or(f.symbols),
+            opts: &opts,
+            unseparated: None,
+            unseparated_art: None,
+            neutral_editor_marks: false,
+            editor_marks: None,
+            blended_editor_marks: None,
+            editor_probe: None,
+            ..*f
+        };
+        self.draw_kept_node(&mut mctx, &frame, &m.art);
         let incomplete = self.image_left_out.unwrap_or(false)
             || crate::pattern::images_left_out() > pattern_images_left_out
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
@@ -587,7 +703,15 @@ impl Renderer {
         if !outline && (opacity < 1.0 || n.blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
             let blends = self.blends_through(n);
             let bounds = if blends { self.node_bounds(f.symbols, n) } else { None };
-            let comp = Composite { blend: n.blend, opacity, isolated: n.isolate, blends, bounds, ..Default::default() };
+            let comp = Composite {
+                blend: n.blend,
+                editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, n),
+                opacity,
+                isolated: n.isolate,
+                blends,
+                bounds,
+                ..Default::default()
+            };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_content(c, fr, n, knockout));
         } else {
             self.draw_content(ctx, f, n, knockout);
@@ -649,12 +773,20 @@ impl Renderer {
                     // a clip layer (envelopes cut distorted images into many such pieces).
                     if let ([image], None, None) = (rest, &fill, &stroke)
                         && let NodeKind::Image(im) = &image.kind
+                        && !crate::node_checks::left_out(f.opts, f.doc, image)
                         && !image.is_distorted_image()
                         && plain_image(image, im, &region.0)
                     {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);
-                        self.draw_image_in(ctx, f, &im, Some(&region), images::image_tint(f.doc, image, f.ink), image.extras());
+                        self.draw_image_in(
+                            ctx,
+                            f,
+                            &im,
+                            Some(&region),
+                            images::image_tint(f.doc, image, f.ink, f.opts.proof.as_ref()),
+                            image.extras(),
+                        );
                         self.stats.drawn += 1;
                         return;
                     }
@@ -683,14 +815,15 @@ impl Renderer {
                     // [`MAX_GUIDE_DASHES`] (by its control polygon, which is at least as long) it
                     // is drawn solid.
                     let h = self.hairline;
-                    if dots && polygon_length(&screen) / (4.0 * h) <= MAX_GUIDE_DASHES {
-                        ctx.set_transform(Affine::IDENTITY);
-                        ctx.set_stroke(kurbo::Stroke::new(1.5 * h).with_dashes(0.0, [1.5 * h, 2.5 * h]));
-                        ctx.set_paint(f.ink.fixed([r, g, b, 255]));
-                        ctx.stroke_path(&screen);
+                    let stroke = if dots && polygon_length(&screen) / (4.0 * h) <= MAX_GUIDE_DASHES {
+                        kurbo::Stroke::new(1.5 * h).with_dashes(0.0, [1.5 * h, 2.5 * h])
                     } else {
-                        self.hairline(ctx, f, &bp, [r, g, b, 255]);
-                    }
+                        kurbo::Stroke::new(h)
+                    };
+                    ctx.set_transform(Affine::IDENTITY);
+                    ctx.set_stroke(stroke);
+                    ctx.set_paint(f.editor_paint([r, g, b, 255]));
+                    ctx.stroke_path(&screen);
                 } else {
                     self.draw_shape(ctx, f, n, &bp, *rule);
                 }
@@ -706,7 +839,7 @@ impl Renderer {
             NodeKind::Text(t) => self.draw_text(ctx, f, n, t),
             NodeKind::Image(im) if !n.is_distorted_image() => {
                 self.stacked = self.stack_of(f, n);
-                self.draw_image_in(ctx, f, &f.doc.shown_image(n, im), None, images::image_tint(f.doc, n, f.ink), n.extras());
+                self.draw_image_in(ctx, f, &f.doc.shown_image(n, im), None, images::image_tint(f.doc, n, f.ink, f.opts.proof.as_ref()), n.extras());
                 // Crossed by the node's own link: a color mask's copy of the image has none.
                 self.cross_linked_image(ctx, f, n);
             }
@@ -724,7 +857,12 @@ impl Renderer {
                     };
                     self.symbol_nodes = used;
                     if let Some((art, kept)) = placed {
-                        self.draw_placed_art(ctx, f, &art, kept);
+                        let original = f
+                            .unseparated
+                            .and_then(|doc| doc.symbols.iter().find(|s| s.name == *symbol))
+                            .map(|sym| vectorcraft_doc::symbol_overrides::instance_art(&sym.art, f.unseparated_node(n.id).unwrap_or(n)));
+                        let frame = Frame { unseparated_art: original.as_ref(), ..*f };
+                        self.draw_placed_art(ctx, &frame, &art, kept);
                     }
                 }
             }
@@ -933,7 +1071,18 @@ impl Renderer {
             return;
         }
         let backdrop = self.backdrop.take();
-        for c in Node::knockout_elements(children) {
+        // Apply frame exclusions before neutral containers disappear during flattening.
+        fn elements<'a>(f: &Frame, children: &'a [Arc<Node>], out: &mut Vec<&'a Arc<Node>>) {
+            for c in children.iter().filter(|c| !crate::node_checks::left_out(f.opts, f.doc, c)) {
+                match c.children() {
+                    Some(ch) if c.passes_knockout_through() => elements(f, ch, out),
+                    _ => out.push(c),
+                }
+            }
+        }
+        let mut visible = Vec::with_capacity(children.len());
+        elements(f, children, &mut visible);
+        for c in visible {
             if self.skipped(f, c) {
                 continue;
             }

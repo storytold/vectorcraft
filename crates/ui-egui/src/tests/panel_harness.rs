@@ -23,6 +23,33 @@ use crate::VectorcraftApp;
 /// The room every panel is drawn in: narrow like a docked panel, tall enough for its last section.
 pub(crate) const ROOM: Vec2 = vec2(300.0, 1600.0);
 
+/// The roles of controls, which [`Panel::unannounced`] expects a name on even while they are disabled and declare no
+/// action.
+const CONTROLS: [Role; 18] = [
+    Role::BUTTON,
+    Role::CHECK_BOX,
+    Role::RADIO_BUTTON,
+    Role::SWITCH,
+    Role::LINK,
+    Role::SLIDER,
+    Role::SPIN_BUTTON,
+    Role::TEXT_INPUT,
+    Role::MULTILINE_TEXT_INPUT,
+    Role::COMBO_BOX,
+    Role::COLOR_WELL,
+    Role::SCROLL_BAR,
+    Role::TAB,
+    Role::LIST_BOX_OPTION,
+    Role::MENU_ITEM,
+    Role::MENU_ITEM_CHECK_BOX,
+    Role::MENU_ITEM_RADIO,
+    Role::TREE_ITEM,
+];
+
+/// The roles of controls that hold a value, which [`Panel::unannounced`] expects them to report.
+const VALUED: [Role; 7] =
+    [Role::SLIDER, Role::SPIN_BUTTON, Role::TEXT_INPUT, Role::MULTILINE_TEXT_INPUT, Role::COMBO_BOX, Role::COLOR_WELL, Role::SCROLL_BAR];
+
 /// One panel (or a few drawn together) over an app, driven by accessible names.
 pub(crate) struct Panel {
     fixture: Fixture,
@@ -32,6 +59,11 @@ pub(crate) struct Panel {
 impl Panel {
     /// Draws `draw` over `app` and settles its first frames.
     pub(crate) fn new(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+        Self::showing(app, draw)
+    }
+
+    /// [`Panel::new`] for a `draw` that holds its own values, such as the id of the panel it shows.
+    pub(crate) fn showing(app: VectorcraftApp, mut draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
         let app = Rc::new(RefCell::new(app));
         let shown = Rc::clone(&app);
         let mut fixture = Fixture::new(move |ui| draw(&mut shown.borrow_mut(), ui));
@@ -344,6 +376,29 @@ impl Panel {
         self.after();
     }
 
+    /// Clicks the number field named `name`, then turns the wheel over it by `notches`, one a frame (up positive). The
+    /// wheel gesture stays open until [`Panel::end_wheel`].
+    pub(crate) fn wheel_field(&mut self, name: &str, notches: i32) {
+        self.click_role(name, Role::SPIN_BUTTON);
+        self.wheel_on(name, notches);
+    }
+
+    /// Goes on turning the wheel over the number field named `name`, as [`Panel::wheel_field`] does, without a click.
+    pub(crate) fn wheel_on(&mut self, name: &str, notches: i32) {
+        let at = self.aim(name, self.look_role(name, Role::SPIN_BUTTON)).center();
+        for _ in 0..notches.abs() {
+            self.frame_with(vec![Event::PointerMoved(at), craft::ui::testing::pointer::wheel_lines(notches.signum() as f32)]);
+        }
+        self.after();
+    }
+
+    /// Lets the gap that ends a wheel gesture pass.
+    pub(crate) fn end_wheel(&mut self) {
+        self.advance(craft::behavior::GESTURE_GAP * 2.0);
+        self.after();
+        self.after();
+    }
+
     /// Drags from the control named `from` to the one named `to`.
     pub(crate) fn drag(&mut self, from: &str, to: &str, mods: Modifiers) {
         let to = self.find_aimed(to).center();
@@ -382,6 +437,12 @@ impl Panel {
     pub(crate) fn double_click(&mut self, name: &str) {
         let target = self.find_aimed(name);
         self.fixture.click(&target).click(&target);
+        self.after();
+    }
+
+    /// Two clicks at `pos`, where no control needs to be, close enough in time to be a double click.
+    pub(crate) fn double_click_at(&mut self, pos: Pos2) {
+        self.fixture.click_at(pos).click_at(pos);
         self.after();
     }
 
@@ -489,6 +550,12 @@ impl Panel {
         (shapes, images)
     }
 
+    /// One frame with no input; the shapes it painted, nested shapes flattened, each with the clip it paints under.
+    pub(crate) fn clipped_shapes(&mut self) -> Vec<(Rect, egui::Shape)> {
+        self.take_input();
+        self.fixture.frame_clipped_shapes()
+    }
+
     /// The runs of text the latest frame painted, with their rects.
     pub(crate) fn texts(&self) -> Vec<(String, Rect)> {
         self.fixture.texts().iter().map(|t| (t.text.clone(), t.rect)).collect()
@@ -504,6 +571,11 @@ impl Panel {
         self.texts().into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect()
     }
 
+    /// The bounds, clip rectangle and elision state of each run matching the full source `text` in the latest frame.
+    pub(crate) fn painted_runs(&self, text: &str) -> Vec<(Rect, Rect, bool)> {
+        self.fixture.texts().iter().filter(|t| t.text == text).map(|t| (t.rect, t.clip, t.elided)).collect()
+    }
+
     /// The full texts of the runs the latest frame painted cut, with an ellipsis.
     pub(crate) fn cut_texts(&self) -> Vec<String> {
         self.fixture.texts().iter().filter(|t| t.elided).map(|t| t.text.clone()).collect()
@@ -517,6 +589,17 @@ impl Panel {
     /// Whether the latest frame painted `text` cut short with an ellipsis in any of its runs.
     pub(crate) fn elided(&self, text: &str) -> bool {
         self.fixture.texts().iter().any(|t| t.text == text && t.elided)
+    }
+
+    /// Asserts that the latest frame painted each of `labels`, every run of it whole (not cut to an ellipsis) and
+    /// within `width` from the left edge of the room.
+    pub(crate) fn assert_whole(&self, labels: &[&str], width: f32) {
+        for label in labels {
+            let runs: Vec<_> = self.fixture.texts().iter().filter(|t| t.text == *label).map(|t| (t.rect, t.elided)).collect();
+            assert!(!runs.is_empty(), "{label:?} is painted: {:?}", self.texts());
+            assert!(runs.iter().all(|(_, elided)| !elided), "{label:?} is painted whole, not cut to an ellipsis: {runs:?}");
+            assert!(runs.iter().all(|(r, _)| r.right() <= width + 0.5), "{label:?} is painted within {width} pt: {runs:?}");
+        }
     }
 
     /// Where the control of `role` named `name` is, where nodes of other roles share the name.
@@ -590,6 +673,41 @@ impl Panel {
     pub(crate) fn shows_value_with(&self, matches: impl Fn(&str) -> bool) -> bool {
         let tree = self.fixture.tree();
         tree.keys().into_iter().any(|key| tree.value_of(key).is_some_and(&matches))
+    }
+
+    /// Lists the role and rect of each control in the latest frame that a screen reader cannot announce in full.
+    /// This includes controls shown to assistive technology without a name, including disabled controls, and fields,
+    /// sliders, steppers, combo boxes, color wells, and scroll bars without a text or numeric value.
+    pub(crate) fn unannounced(&self) -> Vec<String> {
+        use craft::ui::testing::access::{is_interactive, name};
+        let tree = self.fixture.tree();
+        let mut found = Vec::new();
+        for key in tree.keys() {
+            let role = tree.role_of(key);
+            let control = is_interactive(tree, key) || role.is_some_and(|role| CONTROLS.contains(&role));
+            if tree.is_hidden(key) || !control {
+                continue;
+            }
+            let rect = tree.bounds_of(key);
+            let Some(name) = name(tree, key) else {
+                found.push(format!("{role:?} at {rect:?} has no name"));
+                continue;
+            };
+            let valued = role.is_some_and(|role| VALUED.contains(&role));
+            if valued
+                && tree.value_of(key).is_none()
+                && !tree.update().nodes.iter().any(|(id, node)| id.0 == key.raw() && node.numeric_value().is_some())
+            {
+                found.push(format!("{role:?} {name:?} at {rect:?} has no value"));
+            }
+        }
+        found
+    }
+
+    /// How many interactive nodes the latest frame shows to assistive technology.
+    pub(crate) fn controls(&self) -> usize {
+        let tree = self.fixture.tree();
+        tree.keys().into_iter().filter(|key| !tree.is_hidden(*key) && craft::ui::testing::access::is_interactive(tree, *key)).count()
     }
 
     /// The toggle state of the control named `name`.

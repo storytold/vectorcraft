@@ -36,7 +36,7 @@ use craft::theme::Srgba;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::choice::{Checkbox, Radio, RadioGroup, Segmented, Swatch};
-use craft::ui::contract::{Bind, EditResponse, Entry, MemoProps, Politeness, Props as _, Show as _, ShowContainer as _, Trigger, announce};
+use craft::ui::contract::{Bind, Entry, MemoProps, Politeness, Props as _, Show as _, ShowContainer as _, Trigger, announce};
 use craft::ui::display::{Divider, Icon, Shade, Text};
 use craft::ui::layout::CellAlign;
 use craft::ui::layout_components::{Grid, Row, Stack};
@@ -63,7 +63,7 @@ use super::{Live, active_paint, live_run, part_hidden, set_part_hidden};
 use crate::VectorcraftApp;
 // PLAN: assumed color-w18's `dialogs::gradient_stop::{open_at(app, index, at: Anchor), Anchor::Opener(Rect)}` (co.A5).
 use crate::dialogs::gradient_stop::{self, Anchor};
-use crate::edits::{EditPath, apply_edits, apply_event};
+use crate::edits::{EditPath, apply_edits, apply_event, apply_number};
 // PLAN: assumed widgets-w13's `paint_preview::{paint_face(&GradientPaint) -> FacePaint, paint_rect(&ContentPainterCx, Rect, &Paint)}` (wg.S6).
 use crate::paint_preview::{paint_face, rect_face};
 // PLAN: assumed widgets-w13's `panel_drag::PanelDrag` with `Paint { params, .. }` and `color(&self) -> Option<Color>` (wg.S7).
@@ -191,6 +191,11 @@ fn is_open_interaction(owner: &LocationInteraction, app: &VectorcraftApp) -> boo
 /// preview yet or its preview is still the open interaction.
 fn location_scrub_may_select(app: &VectorcraftApp) -> bool {
     app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| !s.retired && (s.interaction.is_none() || owns_location_interaction(s, app)))
+}
+
+/// The Location field's tracked gesture.
+pub(crate) fn location_gesture(app: &VectorcraftApp) -> Option<GestureId> {
+    app.ui.gradient_panel.location_scrub.as_ref().map(|s| s.id)
 }
 
 /// Selects the moved stop, or clears the selection if it cannot be identified, and drops the Location gesture's
@@ -360,6 +365,18 @@ fn announce_location_changes(app: &mut VectorcraftApp, ui: &Ui) {
     }
 }
 
+/// For a gradient, settles Location selections with [`announce_location_changes`] and returns the gradient read again
+/// afterwards, so the stops editor and the fields draw the stops the selection was settled against, even when an edit
+/// earlier in the pass (Reverse Gradient, a preset) changed them. Without a gradient, or when none is shown after
+/// settlement, `g` is returned unchanged.
+fn settle_location_changes(app: &mut VectorcraftApp, ui: &Ui, g: GradientPaint, is_grad: bool) -> GradientPaint {
+    if !is_grad {
+        return g;
+    }
+    announce_location_changes(app, ui);
+    current(app).unwrap_or(g)
+}
+
 /// Ends tracking of a non-retired Location gesture whose `event` belongs to it but must not write: its recorded
 /// interaction is no longer open, or the gradient it began on is no longer shown. In the first case the gesture
 /// settles its selection and retires. In the second case a preview the gesture opened and still owns ends on `Commit`
@@ -465,7 +482,9 @@ fn scrub_of(app: &VectorcraftApp) -> Option<&LocationScrub> {
 }
 
 /// Discards a written Location gesture's remaining events when a selection clears its open preview's stop choice.
-fn retire_selected_location_scrub(app: &mut VectorcraftApp) {
+/// The app also calls it after every command, so a stop selected during the preview stays selected when a later
+/// command commits the preview before the next panel pass.
+pub(crate) fn retire_selected_location_scrub(app: &mut VectorcraftApp) {
     if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| owns_location_interaction(s, app) && !app.session.previews_stop())
         && let Some(s) = app.ui.gradient_panel.location_scrub.as_mut()
     {
@@ -586,9 +605,10 @@ where
 }
 
 /// The Type row: Linear, Radial, Conic, Diamond and Freeform for the paint behind the active
-/// proxy (one of them lit when it is a gradient). The Gradient panel's and the Properties panel's.
+/// proxy (one of them lit when editing existing gradients). The Gradient panel's and the
+/// Properties panel's.
 pub(crate) fn type_row(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let kind = current(app).map(|g| g.gradient.kind);
+    let kind = if fill_draft(app).is_some() { None } else { current(app).map(|g| g.gradient.kind) };
     let entries = icon_entries([
         (GradientKind::Linear, "dc-grad-linear", tl!("Linear Gradient")),
         (GradientKind::Radial, "dc-grad-radial", tl!("Radial Gradient")),
@@ -600,7 +620,16 @@ pub(crate) fn type_row(app: &mut VectorcraftApp, ui: &mut Ui) {
         Text::new(tl!("Type:")).shade(Shade::Muted).show(ui);
         let pick = Segmented::new(tl!("Type"), lit(kind), &entries).show(ui);
         if let Some(k) = pick.events.committed() {
-            edit(app, json!({"kind": k.label().to_lowercase()}), Live::Released);
+            if kind.is_none()
+                && *k != GradientKind::Freeform
+                && let Some(draft) = fill_draft(app)
+            {
+                let mut ramp = draft.ramp(app);
+                ramp.gradient.kind = *k;
+                live_run(app, "Gradient", "paint.setFill", super::swatch_paint_params(&Paint::Gradient(Box::new(ramp))), Live::Released);
+            } else {
+                edit(app, json!({"kind": k.label().to_lowercase()}), Live::Released);
+            }
         }
     });
 }
@@ -653,6 +682,49 @@ fn current(app: &VectorcraftApp) -> Option<GradientPaint> {
     }
 }
 
+enum FillDraft {
+    Solid(GradientPaint),
+    Mixed,
+}
+
+impl FillDraft {
+    fn ramp(self, app: &VectorcraftApp) -> GradientPaint {
+        match self {
+            Self::Solid(ramp) => ramp,
+            // Applying the last gradient fits it to each object, discarding its old placement.
+            Self::Mixed => GradientPaint { geom: None, freeform: None, ..app.session.last_gradient.clone() },
+        }
+    }
+}
+
+fn fill_draft(app: &VectorcraftApp) -> Option<FillDraft> {
+    let session = &app.session;
+    if !session.fill_active || session.tool_paints(false) || session.active().is_none_or(|st| st.selection.is_empty()) {
+        return None;
+    }
+    // Compare only paints the new fill will replace, including each swatch and tint.
+    let (paint, paints) = session.gradient_fill_paints().ok()?;
+    if !paints.all_paints_match(|p| p == &paint) {
+        // Different existing gradients still expose their stops and freeform points for editing.
+        // Only a selection containing other paint types needs a replacement ramp.
+        let gradients = matches!(paint, Paint::Gradient(_)) && paints.all_paints_match(|paint| matches!(paint, Paint::Gradient(_)));
+        return (!gradients).then_some(FillDraft::Mixed);
+    }
+    session.gradient_from_fill_color(&paint).map(FillDraft::Solid)
+}
+
+fn apply_fill_draft(app: &mut VectorcraftApp) {
+    match fill_draft(app) {
+        Some(FillDraft::Solid(ramp)) => {
+            app.run("paint.setFill", super::swatch_paint_params(&Paint::Gradient(Box::new(ramp)))).ok();
+        }
+        Some(FillDraft::Mixed) => {
+            app.run("paint.lastGradient", json!({ "stroke": false })).ok();
+        }
+        None => edit(app, json!({}), Live::Released),
+    }
+}
+
 /// Edit the gradient behind the active proxy (`paint.editGradient` params).
 fn edit(app: &mut VectorcraftApp, params: Value, phase: Live) {
     let mut p = params;
@@ -671,6 +743,17 @@ pub(crate) fn set_stops(app: &mut VectorcraftApp, stops: &[GradientStop], select
 /// picked there: the stops keep the color models given, in a CMYK document too.
 pub(crate) fn set_stops_keeping_models(app: &mut VectorcraftApp, stops: &[GradientStop], select: Option<usize>, phase: Live) {
     write_stops(app, json!({ "stops": stops_json(stops), "keepModel": true }), select, phase);
+}
+
+/// Write `stops` to the gradient behind the active proxy (live while dragging), as [`set_stops`] does without a stop to
+/// select, and return the edit's error. With `keep_model`, the stops keep the color models given, as
+/// [`set_stops_keeping_models`] does.
+pub(crate) fn try_set_stops(app: &mut VectorcraftApp, stops: &[GradientStop], keep_model: bool, phase: Live) -> Result<(), String> {
+    let mut params = json!({ "stops": stops_json(stops), "stroke": !app.session.fill_active });
+    if keep_model {
+        params["keepModel"] = json!(true);
+    }
+    super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)
 }
 
 /// Edit one stop on each targeted paint, selecting `select` when the gesture ends.
@@ -813,9 +896,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The panel's rows, top to bottom. Hide Options leaves the thumbnail, the proxy and the slider;
 /// a freeform gradient shows its section in place of the angle, aspect and slider.
 fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let gp = current(app);
+    let draft = fill_draft(app);
+    let has_draft = draft.is_some();
+    let gp = if has_draft { None } else { current(app) };
     let is_grad = gp.is_some();
-    let g = gp.unwrap_or_else(|| GradientPaint::new(Gradient::default()));
+    let g = gp.unwrap_or_else(|| draft.map_or_else(|| GradientPaint::new(Gradient::default()), |draft| draft.ramp(app)));
     let kind = g.gradient.kind;
     let hidden = part_hidden(app, HIDE_OPTIONS);
     // Header: the thumbnail and its swatch menu, the type buttons and Edit Gradient.
@@ -840,9 +925,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     let points = is_grad && edits_points(app, &g);
     if hidden {
         if !points {
-            if is_grad {
-                announce_location_changes(app, ui);
-            }
+            let g = settle_location_changes(app, ui, g, is_grad);
             stops_editor(app, ui, &g, is_grad);
         }
         return;
@@ -851,7 +934,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         presets_picker(app, ui, is_grad.then_some(&g));
     }
     // How the gradient lies on the stroke behind the Stroke proxy (a linear or radial one).
-    let stroke_mode = (!app.session.fill_active && is_grad && !freeform).then(|| app.session.shown_stroke().map(|st| st.gradient_mode)).flatten();
+    let stroke_mode = (!app.session.fill_active && is_grad && !freeform).then(|| app.session.proxy_stroke_mode()).flatten();
     let modes = icon_entries([
         (StrokeGradientMode::Within, "dc-grad-stroke-within", tl!("Gradient within stroke")),
         (StrokeGradientMode::Along, "dc-grad-stroke-along", tl!("Gradient along stroke")),
@@ -865,7 +948,8 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
     });
     // Along and across, the gradient follows the path: its angle and aspect ratio don't apply.
-    let placed = stroke_mode.is_none_or(|m| m == StrokeGradientMode::Within);
+    let placed = stroke_mode.is_none_or(|m| m == StrokeGradientMode::Within) && kind != GradientKind::Freeform;
+    let placement_draft = has_draft.then_some(&g);
     if points {
         freeform_rows(app, ui, &g);
         return;
@@ -874,9 +958,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     // their fields.
     if freeform {
         draw_row(app, ui, shown_points(&g).mode);
-        if is_grad {
-            announce_location_changes(app, ui);
-        }
+        let g = settle_location_changes(app, ui, g, is_grad);
         stops_editor(app, ui, &g, is_grad);
         host_fields(app, ui, &g.gradient, is_grad);
         return;
@@ -888,7 +970,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
         super::proxy(app, ui);
         Stack::new().show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
-                angle_field(app, ui, &g, placed);
+                angle_field(app, ui, &g, placed, placement_draft);
                 let reverse = IconButton::new(IconId::new("dc-reverse"))
                     .label(tl!("Reverse Gradient"))
                     .tooltip(tl!("Reverse Gradient"))
@@ -898,12 +980,10 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
                     edit(app, json!({"reverse": true}), Live::Released);
                 }
             });
-            aspect_field(app, ui, &g, placed);
+            aspect_field(app, ui, &g, placed, placement_draft);
         });
     });
-    if is_grad {
-        announce_location_changes(app, ui);
-    }
+    let g = settle_location_changes(app, ui, g, is_grad);
     stops_editor(app, ui, &g, is_grad);
     host_fields(app, ui, &g.gradient, is_grad);
     // Dither applies to gradient fills only: off and dimmed behind the Stroke proxy.
@@ -922,23 +1002,13 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// Apply a number field's edits to the gradient behind the active proxy through `apply`: previewed
-/// while scrubbed or stepped, one undo step when the gesture ends. A blank value changes nothing.
-fn apply_number(app: &mut VectorcraftApp, edit: &EditResponse<Option<f64>>, mut apply: impl FnMut(&mut VectorcraftApp, f64, Live)) {
-    apply_edits(app, edit, EditPath::Preview, |app, value: &Option<f64>, phase| {
-        if let Some(v) = *value {
-            apply(app, v, phase);
-        }
-    });
-}
-
 /// A number field's preset rows: each number with its unit.
 fn number_presets(values: &[f64], unit: &str) -> Vec<Entry<NumberPick>> {
     values.iter().map(|v| Entry::new(NumberPick::Number(*v), format!("{v}{unit}"))).collect()
 }
 
-/// The Angle field with its icon, dimmed while the gradient follows a stroke.
-fn angle_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed: bool) {
+/// The Angle field with its icon, dimmed for freeform gradients or while the gradient follows a stroke.
+fn angle_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed: bool, draft: Option<&GradientPaint>) {
     Icon::new(IconSpec::svg(IconId::new("rotate-ccw"))).tooltip(tl!("Angle")).enabled(placed).show(ui);
     let angle = g.geom.map_or(g.angle, |x| x.angle_deg());
     let presets = number_presets(&ANGLE_PRESETS, "°");
@@ -949,13 +1019,13 @@ fn angle_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed:
         .enabled(placed)
         .edit_target(field_target(app))
         .show(ui);
-    apply_number(app, &field.edit, |app, a, phase| edit(app, json!({"angle": a}), phase));
+    apply_number(app, &field.edit, |app, a, phase| edit_placement(app, "angle", a, phase, draft));
 }
 
 /// The Aspect Ratio field with its icon. The default gradient (with nothing selected, or the Live
 /// Paint Bucket's) fits each object and has no aspect: the field is dimmed for it, and for a
 /// gradient that is not centred or follows a stroke.
-fn aspect_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed: bool) {
+fn aspect_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed: bool, draft: Option<&GradientPaint>) {
     let kind = g.gradient.kind;
     let radial = kind.is_centered() && placed && app.session.gradient_edit_has_objects(!app.session.fill_active);
     Row::new().show(ui, |ui, _| {
@@ -971,8 +1041,24 @@ fn aspect_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed
             .enabled(radial)
             .edit_target(field_target(app))
             .show(ui);
-        apply_number(app, &field.edit, |app, a, phase| edit(app, json!({"aspect": a * mirror}), phase));
+        apply_number(app, &field.edit, |app, a, phase| edit_placement(app, "aspect", a * mirror, phase, draft));
     });
+}
+
+/// A number scrub reapplies its edit to the original paint on every preview. Keep the draft
+/// from the first edit even after the preview itself is displayed as a gradient.
+fn edit_placement(app: &mut VectorcraftApp, key: &str, value: f64, phase: Live, draft: Option<&GradientPaint>) {
+    let preview = app.session.active().and_then(|state| state.interaction.as_ref()).and_then(|interaction| interaction.preview.as_ref());
+    let params = preview
+        .filter(|(command, params)| command == "paint.setFill" && params.get("gradient").is_some_and(|g| g.get(key).is_some()))
+        .map(|(_, params)| params.clone())
+        .or_else(|| draft.map(|ramp| super::swatch_paint_params(&Paint::Gradient(Box::new(ramp.clone())))));
+    if let Some(mut params) = params {
+        params["gradient"][key] = json!(value);
+        live_run(app, "Gradient", "paint.setFill", params, phase);
+    } else {
+        edit(app, json!({key: value}), phase);
+    }
 }
 
 /// The Method menu: how a linear or radial gradient mixes the colours between its stops, Classic
@@ -1155,11 +1241,13 @@ fn freeform_rows(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint) {
             // Blank while no point is selected.
             let shown = value.map(|v| (f64::from(v) * 1000.0).round() / 10.0);
             let field = NumberField::new(label, Bind::given(shown)).range(0.0..=100.0).unit("%").enabled(sel.is_some()).edit_target(target).show(ui);
-            if let Some(Some(v)) = field.edit.events.committed()
-                && let Some(i) = sel
-            {
-                edit_point(app, "paint.freeform.setPoint", json!({ "index": i, key: v.clamp(0.0, 100.0) / 100.0 }));
-            }
+            // An edit that clearing the point canceled still ends its preview.
+            apply_number(app, &field.edit, |app, v, phase| {
+                let Some(i) = sel else { return };
+                let params = json!({ "index": i, key: v.clamp(0.0, 100.0) / 100.0, "stroke": !app.session.fill_active });
+                // A refusal shows in the status bar.
+                let _ = try_edit_point(app, "Gradient", params, phase);
+            });
         }
         let can_del = sel.is_some() && f.points.len() > 1;
         let delete = IconButton::new(IconId::new("trash-2")).label(tl!("Delete Point")).tooltip(tl!("Delete Point")).enabled(can_del).show(ui);
@@ -1195,7 +1283,7 @@ fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: b
         if thumb.activation.is_some_and(|a| a.mods.cmd) {
             reset_to_linear_white_black(app);
         } else if !is_grad {
-            edit(app, json!({}), Live::Released);
+            apply_fill_draft(app);
         }
     }
     let swatches = gradient_swatches(app);
@@ -1569,9 +1657,19 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         .show(ui);
     let events = &out.edit.events;
     if !is_grad {
-        // The slider shows the default gradient: an edit of it applies a gradient first.
-        if events.committed().is_some() {
-            edit(app, json!({}), Live::Released);
+        // Apply the displayed ramp with its edited stops in one undo step.
+        if let Some(edited) = events.committed() {
+            let stops = app_stops(&g.gradient, &g.gradient.stops, edited);
+            if let Some(draft) = fill_draft(app) {
+                let mut ramp = draft.ramp(app);
+                if ramp.gradient.stops != stops {
+                    ramp.swatch = None;
+                }
+                ramp.gradient.stops = stops;
+                app.run("paint.setFill", super::swatch_paint_params(&Paint::Gradient(Box::new(ramp)))).ok();
+            } else {
+                set_stops(app, &stops, None, Live::Released);
+            }
         }
         return;
     }

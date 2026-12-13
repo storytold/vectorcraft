@@ -90,7 +90,10 @@ impl Session {
         // canceled preview) is laid out in the fonts now before the command reads it.
         self.poll_fonts();
         let corner_picks = matches!(id, "object.setLiveShape" | "command.batch").then(|| self.frame_corner_snapshot()).flatten();
-        let r = self.revealing(|s| s.execute_unwatched(id, params));
+        let r = self.revealing(|s| {
+            let saved = s.replaying;
+            cmd::reading_saved_step(saved, || s.execute_unwatched(id, params))
+        });
         if let Some(saved) = corner_picks {
             if r.is_ok() {
                 self.restore_frame_corner_snapshot(saved);
@@ -152,6 +155,7 @@ impl Session {
         if self.depth == 0 && waits_for_tool_edit(id) {
             self.finish_tool_edit_later()?;
         }
+        let gesture = if self.depth == 0 { self.unrecorded_gesture() } else { None };
         let outer = std::mem::replace(&mut self.reading, !spec.journal || JOURNALED_READS.contains(&id));
         // A command from outside the tool, while the tool's drag is in progress, is a step of its
         // own before the drag's ([`Session::outside_interaction`]). Find Objects with `select` is
@@ -169,6 +173,11 @@ impl Session {
         self.reading = outer;
         if self.script_in_run && self.depth > 0 && r.is_ok() {
             crate::script::note_style_lists(self);
+        }
+        if r.is_ok()
+            && let Some(gesture) = gesture
+        {
+            self.drop_gesture_after_history(gesture);
         }
         if self.depth == 0 {
             self.plugin_events_after_command();
@@ -343,7 +352,8 @@ impl Session {
             }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
-        if journaled && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
+        let unchanged_settings = id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false);
+        if journaled && !unchanged_settings && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
             let p = self.noted(params);
             self.note_shape_drawn(id, &p);
             self.journal.push((id.to_string(), p));
@@ -398,7 +408,10 @@ impl Session {
     /// [`Session::execute`] for saved steps: a journal entry or an action's steps, recorded by this
     /// version or an older one. Keys a command's params description doesn't name (a key it no longer
     /// reads, an effect parameter it no longer takes) are taken, by the commands it runs too, so what
-    /// was recorded still plays (#1442). Everything else is checked as `execute` checks it.
+    /// was recorded still plays (#1442). An explicit null for an optional value that the shared
+    /// param readers read (a switch, a number, a string, an index, a color or the objects) reads as
+    /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
+    /// checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
         let outer = self.set_replaying(true);
         let r = self.execute(id, params);
@@ -541,9 +554,11 @@ impl Session {
             .map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), (!in_run).then(|| d.history.clone())))
             .collect();
         let active = self.active().map(|d| d.uid);
+        let swatch_renames = self.swatch_renames.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
+                self.swatch_renames = swatch_renames;
                 self.depth = 0;
                 self.journal_note.clear();
                 for (uid, doc, selection, interaction, history) in snapshot {

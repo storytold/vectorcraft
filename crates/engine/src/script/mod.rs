@@ -485,6 +485,7 @@ fn engine_heap() -> usize {
 
 /// The state a script changes that a rollback puts back.
 struct World {
+    swatch_renames: crate::swatch_state::Notifications,
     docs: Vec<DocState>,
     active: Option<usize>,
     paint: PaintDefaults,
@@ -620,8 +621,10 @@ impl World {
         for st in &mut docs {
             st.history.undo.clear();
             st.history.redo.clear();
+            st.history.start_swatch_prefix();
         }
         Self {
+            swatch_renames: s.swatch_renames.working(),
             docs,
             active: s.active,
             paint: s.paint.clone(),
@@ -648,6 +651,7 @@ impl World {
     /// Exchanges this state with the session's.
     fn swap(&mut self, s: &mut Session) {
         use std::mem::swap;
+        swap(&mut self.swatch_renames, &mut s.swatch_renames);
         swap(&mut self.docs, &mut s.docs);
         swap(&mut self.active, &mut s.active);
         swap(&mut self.paint, &mut s.paint);
@@ -690,6 +694,7 @@ struct SavedDoc {
 /// What one command may need to put back when it fails inside a run: the state of [`World`] the
 /// command can reach.
 pub(crate) struct Savepoint {
+    swatch_renames: crate::swatch_state::Notifications,
     docs: Vec<SavedDoc>,
     active: Option<usize>,
     paint: PaintDefaults,
@@ -728,6 +733,7 @@ impl Savepoint {
             })
             .collect();
         Self {
+            swatch_renames: s.swatch_renames.clone(),
             docs,
             active: s.active,
             paint: s.paint.clone(),
@@ -780,6 +786,7 @@ impl Savepoint {
             };
             docs.push(state);
         }
+        s.swatch_renames = self.swatch_renames;
         s.docs = docs;
         s.active = self.active;
         s.paint = self.paint;
@@ -831,6 +838,10 @@ struct Host {
     /// A command ran a Copy or Cut ([`Session::copies`]), also inside a batch or an action, and
     /// the run kept it.
     copied: Cell<bool>,
+    /// The SVG of what the run's last kept Copy or Cut put on the clipboard would name a linked
+    /// image's file outside the read roots the run came in ([`Session::clipboard_svg_refused`]),
+    /// decided when the Copy or Cut ran.
+    copy_svg_refused: Cell<bool>,
     /// The run's number in its session, and the script's name, which its console lines carry.
     run: u64,
     name: Arc<str>,
@@ -1492,6 +1503,8 @@ fn vc_run(host: &Rc<Host>, args: Vec<Data>) -> std::result::Result<Data, HostErr
     let id = id.clone();
     let params = match args.get(1) {
         None | Some(Data::Undefined) => json!({}),
+        // The interpreter leaves out a property set to `undefined` at every depth (`read_plain` in
+        // vectorcraft-js), so the command takes its default; an explicit `null` stays null.
         Some(d @ Data::Object(_)) => to_json(d),
         Some(_) => return Err(HostError::Type(PARAMS_NOT_OBJECT.to_string())),
     };
@@ -1578,6 +1591,9 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     // A Copy or Cut counts for the run only once what it put on the clipboard is kept.
     if s.copies != copies {
         host.copied.set(true);
+        // The run's slices run in the scope `script.run` came in, so its read roots are in force
+        // here; the desktop app offers the clipboard to other apps after the run, outside them.
+        host.copy_svg_refused.set(s.clipboard_svg_refused());
     }
     drop(s);
     dom::after_command(host, before);
@@ -2512,6 +2528,7 @@ impl Session {
             log_bytes: Cell::new(0),
             written: RefCell::new(Written::default()),
             copied: Cell::new(false),
+            copy_svg_refused: Cell::new(false),
             run: self.script_runs,
             name: console::line_name(&name),
             console: RefCell::default(),
@@ -2833,6 +2850,8 @@ impl Session {
                 return self.script_failed(job, &e);
             }
         }
+        let notifications = std::mem::replace(&mut self.swatch_renames, std::mem::take(&mut job.world.swatch_renames));
+        self.swatch_renames.append(notifications);
         let mut changed_names = Vec::new();
         for st in &mut self.docs {
             let Some(b) = start.iter_mut().find(|b| b.uid == st.uid) else {
@@ -2848,10 +2867,23 @@ impl Session {
             // was recorded in the run.
             let recorded = !st.history.undo.is_empty();
             let changed = !st.same_content(&b.doc) && (recorded || !cmd::distortcmds::only_grid_view_changed(&st.doc, &b.doc));
+            let mut swatch_edits = st.history.take_swatch_prefix();
+            swatch_edits.extend(st.history.undo.iter_mut().flat_map(|e| std::mem::take(&mut e.swatch_edits)));
+            // Only retained edits count: a row edit the script undid must not restore a row.
+            let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
             st.history = std::mem::take(&mut b.history);
             st.recovery.clone_from(&b.recovery);
             if changed {
-                st.push_undo(STEP_LABEL.to_string(), b.doc.clone(), Arc::new(b.selection.clone()), Some(gradient_marks));
+                st.push_undo(STEP_LABEL.to_string(), st.saved_from(&b.doc), Arc::new(b.selection.clone()), Some(gradient_marks));
+                if let Some(e) = st.history.undo.last_mut() {
+                    e.swatch_edits.extend(swatch_edits);
+                    e.recost_paints();
+                    if row_remaps > 0 {
+                        e.appearance_item = Some(c.active_appearance_item.clone());
+                        e.appearance_item_changed = true;
+                        e.appearance_item_remaps = row_remaps;
+                    }
+                }
                 changed_names.push(st.title());
             }
             if changed || st.revision != b.revision {
@@ -2904,6 +2936,9 @@ impl Session {
             && let Some(o) = report.as_object_mut()
         {
             o.insert("copied".into(), json!(true));
+            if host.copy_svg_refused.get() {
+                o.insert("copySvgRefused".into(), json!(true));
+            }
         }
         // The jobs it prepared for a printer wait for the frontend now that its changes are kept.
         let prints = host.dom.take_prints();
@@ -3269,6 +3304,9 @@ thread_local! {
     pub(crate) static TEST_GROWTH_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the data a run may pass to and from commands in place of [`MAX_BRIDGE_BYTES`].
     pub(crate) static TEST_BRIDGE_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: the bytes the offset tables of the text frames' indexes may hold in a run, in place
+    /// of 64 MiB.
+    pub(crate) static TEST_INDEX_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: the swatch, symbol, style and brush objects a run may hold, in place of 100,000.
     pub(crate) static TEST_MAX_SLOTS: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: how many times the object model worked out where the points of each subpath of a
@@ -3284,4 +3322,135 @@ thread_local! {
     pub(crate) static TEST_ELAPSED: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
     /// Tests: runs have no clock, as in a wasm build.
     pub(crate) static TEST_NO_CLOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::swatch_state::SwatchEdit;
+
+    /// A failed branch must put the set-aside redo back without changing trimmed edits.
+    #[test]
+    fn script_swatch_prefix_survives_savepoint_restore_and_redo() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#336699", "global": true})).unwrap();
+        s.doc_mut().unwrap().history.limit = crate::History::MIN_STEPS;
+        let mut original = World::working(&s);
+        original.swap(&mut s);
+        s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Middle"})).unwrap();
+        for x in 0..16 {
+            let save = Savepoint::take(&mut s, "shape.rectangle");
+            s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 1, "height": 1})).unwrap();
+            save.keep(&mut s);
+            let history = &s.doc().unwrap().history;
+            assert!(history.undo.len() <= history.limit);
+        }
+        let prefix = s.doc().unwrap().history.clone().take_swatch_prefix();
+        assert_eq!(prefix, vec![SwatchEdit::Rename { from: "Ink".into(), to: "Middle".into() }]);
+        s.execute("swatch.edit", &json!({"name": "Middle", "newName": "Final"})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let bytes_before_failure = s.doc().unwrap().history.bytes();
+        let save = Savepoint::take(&mut s, "swatch.edit");
+        s.execute("swatch.edit", &json!({"name": "Middle", "newName": "Wrong"})).unwrap();
+        assert!(!s.doc().unwrap().history.set_aside.as_ref().unwrap().is_empty());
+        assert!(save.restore(&mut s));
+        assert_eq!(s.doc().unwrap().history.bytes(), bytes_before_failure);
+        assert_eq!(s.doc().unwrap().history.clone().take_swatch_prefix(), prefix);
+        assert!(s.doc().unwrap().doc.swatch("Middle").is_some());
+        s.take_swatch_renames();
+        s.execute("edit.redo", &json!({})).unwrap();
+        let renames = s.take_swatch_renames();
+        assert_eq!(renames.iter().map(|(_, from, to)| (from.as_str(), to.as_str())).collect::<Vec<_>>(), vec![("Middle", "Final")]);
+        assert_eq!(s.doc().unwrap().history.clone().take_swatch_prefix(), prefix);
+        let save = Savepoint::take(&mut s, "file.close");
+        let saved_bytes = save.docs[0].whole.as_ref().unwrap().bytes();
+        s.execute("file.close", &json!({})).unwrap();
+        assert!(s.doc().is_err());
+        assert!(save.restore(&mut s));
+        assert_eq!(s.doc().unwrap().history.bytes(), saved_bytes);
+        assert_eq!(s.doc().unwrap().history.clone().take_swatch_prefix(), prefix);
+    }
+
+    #[test]
+    fn consecutive_scripts_account_for_swatch_history_bytes() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#336699", "global": true})).unwrap();
+        s.doc_mut().unwrap().history.limit = crate::History::MIN_STEPS;
+        s.script_frames = true;
+        for (from, to) in [("Ink", "Middle"), ("Middle", "Final")] {
+            let source = format!(
+                "vc.run('swatch.edit', {{name:'{from}', newName:'{to}'}}); \
+                 for (var i=0; i<600; i++) {{ vc.run('shape.rectangle', {{x:i,y:0,width:1,height:1}}); }}"
+            );
+            assert_eq!(s.execute("script.run", &json!({"source": source})).unwrap()["running"], true);
+            JOBS.with(|jobs| {
+                let jobs = jobs.borrow();
+                let job = jobs.get(&s.script_key.as_ref().unwrap().id).unwrap();
+                let history = &job.world.docs[0].history;
+                assert_eq!(history.bytes(), 0, "each working history starts empty");
+            });
+            let mut trimmed = false;
+            loop {
+                let done = s.script_pump();
+                JOBS.with(|jobs| {
+                    if let Some(key) = &s.script_key
+                        && let Some(job) = jobs.borrow().get(&key.id)
+                    {
+                        let history = &job.world.docs[0].history;
+                        trimmed |= !history.clone().take_swatch_prefix().is_empty();
+                    }
+                });
+                if let Some(result) = done {
+                    assert_eq!(result.unwrap()["ok"], true);
+                    break;
+                }
+            }
+            assert!(trimmed, "each script trims its rename into the prefix before consolidation");
+            let history = &s.doc().unwrap().history;
+            assert!(history.clone().take_swatch_prefix().is_empty());
+            assert_eq!(history.bytes(), history.undo.iter().chain(&history.redo).map(|e| e.bytes).sum::<usize>());
+        }
+        assert!(s.doc().unwrap().doc.swatch("Final").is_some());
+    }
+
+    #[test]
+    fn script_swatch_history_keeps_limits_while_steps_expire() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#336699", "global": true})).unwrap();
+        let limit = crate::History::MIN_STEPS;
+        let budget = 1;
+        s.doc_mut().unwrap().history.limit = limit;
+        s.doc_mut().unwrap().history.byte_budget = budget;
+        s.script_frames = true;
+        let source = "vc.run('swatch.edit', {name:'Ink', newName:'Final'}); \
+            for (var i=0; i<600; i++) { vc.run('shape.rectangle', {x:i,y:0,width:1,height:1}); }";
+        assert_eq!(s.execute("script.run", &json!({"source": source})).unwrap()["running"], true);
+        let mut observed = false;
+        loop {
+            let done = s.script_pump();
+            JOBS.with(|jobs| {
+                for job in jobs.borrow().values() {
+                    for st in &job.world.docs {
+                        observed |= !st.history.undo.is_empty();
+                        assert!(st.history.undo.len() <= limit, "working history kept {} steps with limit {limit}", st.history.undo.len());
+                        assert_eq!(st.history.limit, limit);
+                        assert_eq!(st.history.byte_budget, budget);
+                    }
+                }
+            });
+            if let Some(result) = done {
+                assert_eq!(result.unwrap()["ok"], true);
+                break;
+            }
+        }
+        assert!(observed, "inspect the working history before consolidation");
+        s.take_swatch_renames();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.take_swatch_renames().iter().map(|(_, from, to)| (from.as_str(), to.as_str())).collect::<Vec<_>>(), vec![("Final", "Ink")]);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.take_swatch_renames().iter().map(|(_, from, to)| (from.as_str(), to.as_str())).collect::<Vec<_>>(), vec![("Ink", "Final")]);
+    }
 }
