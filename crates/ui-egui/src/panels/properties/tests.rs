@@ -11,6 +11,26 @@ use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
 #[test]
+fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
+    let mut app = new_app();
+    let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();
+    let mut panel = Panel::new(app, super::transform_section::transform_section);
+    assert!(panel.shows("Segment Angle") && panel.shows("45.0°"));
+    panel
+        .app()
+        .run(
+            "path.setAnchors",
+            json!({"id": id, "subpaths": [{"closed": false, "anchors": [
+                {"x": 40, "y": 150, "out": [70, 140]},
+                {"x": 140, "y": 50, "in": [110, 80]}
+            ]}]}),
+        )
+        .unwrap();
+    panel.frame();
+    assert!(!panel.shows("Segment Angle"), "a curve has no single geometric direction");
+}
+
+#[test]
 fn selection_properties_focus_rejects_presentation_and_clears_pending_focus() {
     let mut app = new_app();
     let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
