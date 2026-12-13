@@ -1200,7 +1200,12 @@ impl Node {
                 .appearance
                 .items
                 .iter()
-                .any(|i| i.visible() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint()) || effects(i.effects())))
+                .any(|i| {
+                    i.visible()
+                        && ((!i.paint().is_none() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint())))
+                            // Symbol instances pass row effects to their art even without a row paint.
+                            || ((!i.paint().is_none() || matches!(self.kind, NodeKind::SymbolInstance { .. })) && effects(i.effects())))
+                })
             // Characters' own fills and strokes, which draw with the object.
             || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
     }

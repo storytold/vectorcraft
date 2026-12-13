@@ -24,6 +24,10 @@ pub(super) struct Scratch {
     /// Preparation exposes decorated placements while preserving live painting until rendering.
     preparing: bool,
     preserve_strokes: bool,
+    /// Private names retain each placed file's definition until actual output regions choose it.
+    pub(super) placed_swatches: std::collections::BTreeMap<String, vectorcraft_color::Swatch>,
+    /// Keep placed definitions distinct while planning destination regions.
+    pub(super) alias_swatches: bool,
 }
 
 /// Images in a scratch document are immutable: baking inserts generated pixels under new keys.
@@ -77,6 +81,8 @@ impl Scratch {
             depth: 0,
             preparing: false,
             preserve_strokes: false,
+            placed_swatches: Default::default(),
+            alias_swatches: false,
         };
         sc.refresh_image_alpha();
         sc
@@ -220,27 +226,64 @@ impl Scratch {
         let prepare = self.prepared_placements.insert(p.key.clone());
         let clashing: BTreeSet<&str> =
             read.doc.swatches_iter().filter(|w| self.doc.swatch(&w.name).is_some_and(|ours| ours != *w)).map(|w| w.name.as_str()).collect();
-        if !clashing.is_empty() {
-            let mut unlink = |_: &mut Color, link: &mut Option<String>, _: &mut f32| link.take_if(|k| clashing.contains(k.as_str())).is_some();
-            vectorcraft_doc::swatches::map_node_solid_paints(&mut g, &mut unlink);
+        let aliases: std::collections::BTreeMap<String, String> = if self.alias_swatches {
+            read.doc
+                .swatches_iter()
+                .filter(|w| self.doc.swatch(&w.name).is_none())
+                .map(|w| {
+                    let alias = format!("{prefix}swatch/{}", w.name);
+                    (w.name.clone(), alias)
+                })
+                .collect()
+        } else {
+            Default::default()
+        };
+        let alias_swatches = self.alias_swatches;
+        let defined: BTreeSet<&str> = if alias_swatches {
+            read.doc.swatches_iter().map(|w| w.name.as_str()).chain(std::iter::once(vectorcraft_color::swatch::REGISTRATION)).collect()
+        } else {
+            BTreeSet::new()
+        };
+        if alias_swatches || !clashing.is_empty() {
+            let mut relink = |_: &mut Color, link: &mut Option<String>, _: &mut f32| {
+                if link.as_ref().is_some_and(|k| clashing.contains(k.as_str()) || (alias_swatches && !defined.contains(k.as_str()))) {
+                    *link = None;
+                    true
+                } else if let Some(alias) = link.as_ref().and_then(|k| aliases.get(k)) {
+                    *link = Some(alias.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            // Dependencies use this file's aliases and conflict policy too, never the mounted
+            // table's definitions from an unrelated placement.
+            for source in read.doc.swatches_iter() {
+                if let Some(alias) = aliases.get(&source.name) {
+                    let mut swatch = source.clone();
+                    swatch.paint.map_links(&mut relink);
+                    self.placed_swatches.insert(alias.clone(), swatch);
+                }
+            }
+            vectorcraft_doc::swatches::map_node_solid_paints(&mut g, &mut relink);
             if prepare {
                 // The symbols its art places are the document's under this prefix.
                 for s in self.doc.symbols.iter_mut().filter(|s| s.name.starts_with(&prefix)) {
-                    vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(&mut s.art), &mut unlink);
+                    vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(&mut s.art), &mut relink);
                 }
                 // Pattern tiles belong to this file; nested placements check their own definitions.
                 for source in &read.doc.patterns {
                     let name = format!("{prefix}{}", source.name);
                     if let Some(p) = self.doc.patterns.iter_mut().find(|p| p.name == name) {
                         for a in &mut p.art {
-                            vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(a), &mut unlink);
+                            vectorcraft_doc::swatches::map_node_solid_paints(Arc::make_mut(a), &mut relink);
                         }
                     }
                 }
             }
             for b in &mut self.brushes {
                 for a in b.art_mut() {
-                    vectorcraft_doc::swatches::map_node_solid_paints(a, &mut unlink);
+                    vectorcraft_doc::swatches::map_node_solid_paints(a, &mut relink);
                 }
             }
         }
@@ -303,8 +346,12 @@ impl Scratch {
 /// Whether `n`, art of `d`, has pattern fills whose tile art has transparency that `o`
 /// flattens.
 pub(super) fn shows_transparent_tiles(d: &Document, n: &Node, o: &FlattenOptions) -> bool {
-    let keys = o.no_transparency.clone().unwrap_or_default();
-    crate::cmd::expand::holds_transparent_image_patterns(d, n, &keys, &|d, n| o.counts_colorize(d, n))
+    if d.patterns.is_empty() {
+        return false;
+    }
+    let empty = BTreeSet::new();
+    let keys = o.no_transparency.as_ref().unwrap_or(&empty);
+    crate::cmd::expand::holds_transparent_image_patterns(d, n, keys, &|d, n| o.counts_colorize(d, n))
 }
 
 /// The art symbol instance `n` of `d` shows, with `n`'s transparency.
@@ -782,6 +829,133 @@ mod tests {
 
     fn holds_instance(n: &Node) -> bool {
         matches!(n.kind, NodeKind::SymbolInstance { .. }) || n.children().into_iter().flatten().any(|c| holds_instance(c))
+    }
+
+    #[test]
+    fn flatten_symbol_unpainted_row_effects_count_as_transparency() {
+        use vectorcraft_color::{BlendMode, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem};
+
+        for effect in ["blur.gaussian", "stylize.dropShadow", "stylize.feather"] {
+            for stroke in [false, true] {
+                for (symbol, painted, row_visible, effect_visible, node_visible) in [
+                    (true, false, true, true, true),
+                    (true, false, false, true, true),
+                    (true, false, true, false, true),
+                    (true, false, true, true, false),
+                    (false, false, true, true, true),
+                    (false, true, true, true, true),
+                ] {
+                    let mut d = Document::new(20.0, 20.0);
+                    let mut n = if symbol {
+                        instance(&mut d, "Ink")
+                    } else {
+                        Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0)), Default::default())
+                    };
+                    n.visible = node_visible;
+                    n.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+                    let row = &mut n.appearance.items[usize::from(stroke)];
+                    if painted {
+                        *row.paint_mut() = Paint::solid(Color::BLACK);
+                    }
+                    match row {
+                        AppearanceItem::Fill(f) => f.visible = row_visible,
+                        AppearanceItem::Stroke(s) => s.visible = row_visible,
+                    }
+                    row.effects_mut().push(Effect { id: effect.into(), params: serde_json::json!({"radius": 2}), visible: effect_visible });
+                    let expected = (symbol || painted) && row_visible && effect_visible && node_visible;
+                    assert_eq!(has_effects(&n), (symbol || painted) && row_visible && effect_visible, "effect evaluator: {effect}, stroke={stroke}");
+                    assert_eq!(n.shows_transparency(), expected, "{effect}, stroke={stroke}, symbol={symbol}");
+                    assert_eq!(n.shows_own_transparency(), expected);
+                    assert_eq!(n.shows_transparency_with(&|_| false), expected);
+                    // Row opacity and blending without paint do not transfer to symbol art.
+                    let row = &mut n.appearance.items[usize::from(stroke)];
+                    row.effects_mut().clear();
+                    *row.paint_mut() = Paint::None;
+                    match row {
+                        AppearanceItem::Fill(f) => {
+                            f.opacity = 0.25;
+                            f.blend = BlendMode::Multiply;
+                        }
+                        AppearanceItem::Stroke(s) => {
+                            s.opacity = 0.25;
+                            s.blend = BlendMode::Multiply;
+                        }
+                    }
+                    assert!(!n.shows_transparency(), "unpainted row opacity and blend: {effect}, stroke={stroke}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flatten_export_preserves_symbol_unpainted_row_effects() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::Appearance;
+
+        for effect in ["blur.gaussian", "stylize.dropShadow", "stylize.feather"] {
+            for stroke in [false, true] {
+                let mut d = Document::new(20.0, 20.0);
+                let art = Node::path(
+                    d.alloc_id(),
+                    craft_geom::shapes::rectangle(Rect::new(5.0, 5.0, 15.0, 15.0)),
+                    Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0),
+                );
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Ink".into(), art: Arc::new(art), dynamic: false });
+                let mut n = instance(&mut d, "Ink");
+                n.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+                n.appearance.items[usize::from(stroke)].effects_mut().push(Effect {
+                    id: effect.into(),
+                    params: serde_json::json!({"radius": 2, "blur": 2, "x": 2, "y": 2}),
+                    visible: true,
+                });
+                d.insert(Some(d.layers[0].id), 0, n).unwrap();
+                let flat = crate::cmd::flatten::flatten_expanded(&d, &Default::default()).unwrap();
+                let flat = flat.expect("export must flatten the symbol's row effect even without placed documents");
+                assert!(!flat.images.is_empty(), "{effect}, stroke={stroke}: raster effect must be baked");
+                let rendered = vectorcraft_render::Renderer::new().render_region(&flat, Rect::new(0.0, 0.0, 20.0, 20.0), 1.0, false);
+                assert!(rendered.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "flattened symbol remains visible");
+            }
+        }
+    }
+
+    #[test]
+    fn flatten_tile_transparency_uses_the_painted_row() {
+        use vectorcraft_color::Paint;
+        use vectorcraft_doc::{Appearance, AppearanceItem, PatternDef};
+        for (painted, visible, missing, node_opacity, transparent) in [
+            (false, true, false, 1.0, false),
+            (true, true, false, 1.0, true),
+            (true, false, false, 1.0, false),
+            (true, true, true, 1.0, false),
+            (false, true, false, 0.5, true),
+            (false, false, false, 0.5, false),
+        ] {
+            let mut d = Document::new(10.0, 10.0);
+            let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+            let mut tile = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(rect),
+                Appearance::basic(Paint::solid(Color::BLACK), if painted { Paint::solid(Color::BLACK) } else { Paint::None }, 1.0),
+            );
+            tile.visible = visible;
+            tile.opacity = node_opacity;
+            for row in &mut tile.appearance.items {
+                if let AppearanceItem::Stroke(stroke) = row {
+                    stroke.opacity = 0.25;
+                }
+            }
+            assert_eq!(tile.shows_transparency(), visible && (painted || node_opacity < 1.0), "painted rows and node opacity count separately");
+            if !missing {
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+            }
+            let path = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(rect),
+                Appearance::basic(Paint::Pattern { pattern: "Tile".into(), xf: Default::default() }, Paint::None, 0.0),
+            );
+            assert_eq!(shows_transparent_tiles(&d, &path, &Default::default()), transparent);
+        }
     }
 
     #[test]

@@ -2172,7 +2172,9 @@ fn flattening_regression_coverage_leaves_hidden_resource_art_hidden() {
         let mut group = Node::new(id, NodeKind::Group { children: vec![sides[0].clone(), Arc::new(symbol), sides[1].clone()], clip: false });
         group.opacity = 0.5;
         d.insert(Some(d.layers[0].id), 0, group).unwrap();
-        s.execute("object.flattenTransparency", &json!({"ids": [id.0], "antiAlias": false, "lineArtPpi": 72, "gradientPpi": 72})).unwrap();
+        let result =
+            s.execute("object.flattenTransparency", &json!({"ids": [id.0], "antiAlias": false, "lineArtPpi": 72, "gradientPpi": 72})).unwrap();
+        assert!(result["rasterized"].as_u64().unwrap() > 0, "{result}");
         let img = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, false);
         assert_eq!(img.pixel(200, 150)[3] > 0, shown, "hidden symbol coverage must not fill the gap");
         assert!(img.pixel(160, 150)[3] > 0 && img.pixel(230, 150)[3] > 0, "visible gradients remain");
@@ -2221,11 +2223,13 @@ fn flattening_regression_coverage_outlines_type_in_each_placed_files_fonts() {
                 };
                 let before = render(&s);
                 assert!(before.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "the fixture draws type");
-                s.execute(
-                    "object.flattenTransparency",
-                    &json!({"ids": [id.0], "balance": 0, "antiAlias": false, "preserveAlpha": true, "lineArtPpi": 72}),
-                )
-                .unwrap();
+                let result = s
+                    .execute(
+                        "object.flattenTransparency",
+                        &json!({"ids": [id.0], "balance": 0, "antiAlias": false, "preserveAlpha": true, "lineArtPpi": 72}),
+                    )
+                    .unwrap();
+                assert!(result["rasterized"].as_u64().unwrap() > 0, "{result}");
                 let after = render(&s);
                 let lost =
                     before.pixels.as_chunks::<4>().0.iter().zip(after.pixels.as_chunks::<4>().0).filter(|(a, b)| a[3] > 100 && b[3] == 0).count();
@@ -2322,23 +2326,36 @@ fn flattening_regression_nested_swatches_use_their_own_definitions() {
     let n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner ink".into(), xf: Default::default() });
     d.insert(Some(d.layers[0].id), 0, n).unwrap();
     write(&inner, &vectorcraft_format::save_file(&d));
-    let mut src = session();
-    place(&mut src, &inner);
-    Arc::make_mut(&mut src.doc_mut().unwrap().doc)
-        .swatches
-        .push(vectorcraft_color::Swatch { paint: Paint::solid(Color::rgb8(0, 0, 255)), ..ink.clone() });
-    save(&mut src, &outer);
-    let mut s = session();
-    Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.push(ink.clone());
-    let id = place(&mut s, &outer);
-    let over = see_through_rect(&mut s, 240.0);
-    s.execute("object.flattenTransparency", &json!({"ids": [id.0, over]})).unwrap();
-    let mut linked = false;
-    s.doc()
-        .unwrap()
-        .doc
-        .walk(|n| linked |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Solid { swatch: Some(name), .. } if name == "Shared name")));
-    assert!(linked, "the inner file agrees with the destination even though the outer file does not");
+    for parent_defines in [false, true] {
+        for host in [None, Some(red), Some(Color::BLACK)] {
+            let mut src = session();
+            place(&mut src, &inner);
+            if parent_defines {
+                Arc::make_mut(&mut src.doc_mut().unwrap().doc)
+                    .swatches
+                    .push(vectorcraft_color::Swatch { paint: Paint::solid(Color::rgb8(0, 0, 255)), ..ink.clone() });
+            }
+            save(&mut src, &outer);
+            let mut s = session();
+            if let Some(color) = host {
+                Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.push(vectorcraft_color::Swatch { paint: Paint::solid(color), ..ink.clone() });
+            }
+            let id = place(&mut s, &outer);
+            let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, placed(&s, id).key);
+            let mounted = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let inner_symbol = mounted.symbols.iter().find(|symbol| symbol.name.ends_with("/Inner ink")).unwrap();
+            assert!(!inner_symbol.name.starts_with(&prefix), "nested symbol namespaces do not match their parent's prefix");
+            let over = see_through_rect(&mut s, 240.0);
+            s.execute("object.flattenTransparency", &json!({"ids": [id.0, over]})).unwrap();
+            let mut linked = false;
+            s.doc().unwrap().doc.walk(|n| {
+                linked |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Solid { swatch: Some(name), .. } if name == "Shared name"))
+            });
+            assert_eq!(linked, host.is_none_or(|color| color == red), "inner symbol uses its own ink: parent {parent_defines}, host {host:?}");
+            let expected = vectorcraft_color::Swatch { paint: Paint::solid(host.unwrap_or(red)), ..ink.clone() };
+            assert_eq!(s.doc().unwrap().doc.swatch(&ink.name), Some(&expected));
+        }
+    }
 }
 
 #[test]
@@ -3048,7 +3065,8 @@ fn flattening_regression_coverage_keeps_baked_image_resources() {
         let mut s = session();
         let id = place(&mut s, &src);
         let before = picture(&s);
-        s.execute("object.flattenTransparency", &json!({"ids": [id.0], "preset": "high", "lineArtPpi": 144})).unwrap();
+        let result = s.execute("object.flattenTransparency", &json!({"ids": [id.0], "preset": "high", "lineArtPpi": 144})).unwrap();
+        assert!(result["rasterized"].as_u64().unwrap() > 0, "{result}");
         assert!(changed(&before, &picture(&s)) < 0.005, "adjusted {adjusted}");
     }
 }
@@ -3681,5 +3699,260 @@ fn flattening_regression_placed_retained_tiles_keep_faint_coverage() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn flattening_regression_unused_placed_swatches_do_not_choose_region_ink() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-unused-swatches");
+    let spot = |color| vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot: true };
+    let red = Color::rgb8(255, 0, 0);
+    let src = dir.file("red.vectorcraft");
+    strips_source(&src, &[spot(red)], &[Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }], 1.0);
+    let other = dir.file("unused.vectorcraft");
+    strips_source(&other, &[spot(Color::rgb8(0, 0, 255))], &[Paint::solid(Color::BLACK)], 1.0);
+    for reverse in [false, true] {
+        for host_conflict in [false, true] {
+            let mut s = session();
+            if host_conflict {
+                Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.push(spot(Color::BLACK));
+            }
+            let (id, unused) = if reverse {
+                let unused = s.execute("file.place", &json!({"path": other, "at": [600, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+                (place(&mut s, &src), unused)
+            } else {
+                let id = place(&mut s, &src);
+                let unused = s.execute("file.place", &json!({"path": other, "at": [600, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+                (id, unused)
+            };
+            let over = see_through_rect(&mut s, 240.0);
+            let result = s.execute("object.flattenTransparency", &json!({"ids": [id.0, over, unused]})).unwrap();
+            assert!(result["vector"].as_u64().unwrap() > 0, "{result}");
+            let d = &s.doc().unwrap().doc;
+            let mut linked = false;
+            d.walk(|n| {
+                linked |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Solid { swatch: Some(name), .. } if name == "Ink"));
+            });
+            assert_eq!(linked, !host_conflict, "reverse {reverse}, host conflict {host_conflict}");
+            assert_eq!(d.swatch("Ink"), Some(&spot(if host_conflict { Color::BLACK } else { red })));
+            assert!(matches!(d.node(NodeId(unused)).unwrap().kind, NodeKind::PlacedDocument(_)));
+        }
+    }
+    // Two affected files can also use the same name. Equal definitions share it;
+    // a different definition keeps its numeric color without taking over the plate.
+    for agree in [false, true] {
+        let color = if agree { red } else { Color::rgb8(0, 0, 255) };
+        let second = dir.file(&format!("used-{agree}.vectorcraft"));
+        strips_source(&second, &[spot(color)], &[Paint::Solid { color, swatch: Some("Ink".into()), tint: 1.0 }], 1.0);
+        let mut s = session();
+        let first = place(&mut s, &src);
+        let second = s.execute("file.place", &json!({"path": second, "at": [600, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+        let over = see_through_rect(&mut s, 240.0);
+        let over_second = s.execute("shape.rectangle", &json!({"x": 640, "y": 100, "width": 20, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.set", &json!({"ids": [over_second], "opacity": 50})).unwrap();
+        s.execute("object.flattenTransparency", &json!({"ids": [first.0, second, over, over_second]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.swatch("Ink"), Some(&spot(red)));
+        let mut linked = 0;
+        let mut unlinked_second = false;
+        d.walk(|n| {
+            for item in &n.appearance.items {
+                if let Paint::Solid { color: c, swatch, .. } = item.paint() {
+                    linked += usize::from(swatch.as_deref() == Some("Ink"));
+                    unlinked_second |= swatch.is_none() && *c == color;
+                }
+            }
+        });
+        assert_eq!(linked >= 2, agree, "matching definitions retain both links");
+        assert_eq!(unlinked_second, !agree, "conflicting definitions keep their source color");
+    }
+    // An unresolved source link must not borrow another placement's definition.
+    let orphan = dir.file("orphan.vectorcraft");
+    strips_source(&orphan, &[], &[Paint::Solid { color: red, swatch: Some("Ink".into()), tint: 1.0 }], 1.0);
+    let blue = Color::rgb8(0, 0, 255);
+    let defined = dir.file("defined.vectorcraft");
+    strips_source(&defined, &[spot(blue)], &[Paint::Solid { color: blue, swatch: Some("Ink".into()), tint: 1.0 }], 1.0);
+    for host in [false, true] {
+        let mut s = session();
+        if host {
+            Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.push(spot(blue));
+        }
+        let first = place(&mut s, &orphan);
+        let read = vectorcraft_doc::placed_document::read_cached(&placed(&s, first)).unwrap();
+        assert!(read.doc.swatch("Ink").is_none(), "the source has no definition");
+        let mut unresolved = false;
+        read.art.walk(&mut |n| {
+            unresolved |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Solid { swatch: Some(name), .. } if name == "Ink"));
+        });
+        assert!(unresolved, "the fixture retains its unresolved link");
+        let second = s.execute("file.place", &json!({"path": defined, "at": [600, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+        let over = see_through_rect(&mut s, 240.0);
+        let over_second = s.execute("shape.rectangle", &json!({"x": 640, "y": 100, "width": 20, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.set", &json!({"ids": [over_second], "opacity": 50})).unwrap();
+        s.execute("object.flattenTransparency", &json!({"ids": [first.0, second, over, over_second]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.swatch("Ink"), Some(&spot(blue)));
+        let mut red_region = false;
+        let mut blue_link = false;
+        d.walk(|n| {
+            for item in &n.appearance.items {
+                if let Paint::Solid { color, swatch, .. } = item.paint() {
+                    if *color == red {
+                        red_region = true;
+                        assert!(swatch.is_none(), "undefined source paint stays unlinked");
+                    }
+                    blue_link |= *color == blue && swatch.as_deref() == Some("Ink");
+                }
+            }
+        });
+        assert!(red_region && blue_link, "valid definitions stay linked and unresolved colors survive");
+    }
+}
+
+#[test]
+fn flattening_regression_host_tiles_prepare_linked_pages_before_export_probe() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-host-linked-tile");
+    for opacity in [0.5, 1.0] {
+        let src = dir.file(&format!("tile-{opacity}.vectorcraft"));
+        strips_source(&src, &[], &[Paint::solid(Color::BLACK)], opacity);
+        for used in [false, true] {
+            for missing in [false, true] {
+                let mut s = session();
+                let id = place(&mut s, &src);
+                let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                let mut tile = (*d.remove(id).unwrap()).clone();
+                if missing {
+                    if let NodeKind::PlacedDocument(p) = &mut tile.kind {
+                        p.key = "missing".into();
+                        p.link.path = dir.file("missing.vectorcraft");
+                    }
+                    d.images.clear();
+                }
+                d.patterns.push(vectorcraft_doc::PatternDef::new("Linked tile", vec![Arc::new(tile)]));
+                if used {
+                    let path = Node::path(
+                        d.alloc_id(),
+                        shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)),
+                        Appearance::basic(Paint::Pattern { pattern: "Linked tile".into(), xf: Default::default() }, Paint::None, 0.0),
+                    );
+                    d.insert(Some(d.layers[0].id), 0, path).unwrap();
+                }
+                assert_eq!(
+                    cmd::flatten::placed_art_shows_transparency(d, &Default::default()),
+                    used && !missing && opacity < 1.0,
+                    "used {used}, missing {missing}, opacity {opacity}"
+                );
+                assert_eq!(
+                    cmd::flatten::flatten_expanded(d, &Default::default()).unwrap().is_some(),
+                    used && !missing && opacity < 1.0,
+                    "the export gate sees linked tile art"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn flattening_regression_freeform_point_coverage_preserves_color_pass() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-freeform-coverage");
+    for explicit in [false, true] {
+        for opacity in [0.25, 1.0] {
+            let src = dir.file(&format!("gradient-{explicit}-{opacity}.vectorcraft"));
+            let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+            gradient.gradient.kind = vectorcraft_color::GradientKind::Freeform;
+            for stop in &mut gradient.gradient.stops {
+                stop.opacity = opacity;
+                stop.color = Color::rgb8(200, 30, 30);
+            }
+            if explicit {
+                gradient.freeform = Some(vectorcraft_color::freeform::Freeform {
+                    points: vec![vectorcraft_color::freeform::FreeformPoint {
+                        at: craft_geom::Point::new(50.0, 25.0),
+                        color: Color::rgb8(200, 30, 30),
+                        opacity,
+                        spread: 1.0,
+                    }],
+                    ..Default::default()
+                });
+            }
+            strips_source(&src, &[], &[Paint::Gradient(Box::new(gradient))], 1.0);
+            for preserve_alpha in [false, true] {
+                let mut s = session();
+                let id = place(&mut s, &src);
+                let region = Rect::new(0.0, 0.0, 400.0, 300.0);
+                let before = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, !preserve_alpha);
+                let result = s
+                    .execute(
+                        "object.flattenTransparency",
+                        &json!({"ids": [id.0], "preset": "high", "lineArtPpi": 72, "gradientPpi": 72, "preserveAlpha": preserve_alpha}),
+                    )
+                    .unwrap();
+                assert_eq!(result["rasterized"].as_u64().unwrap() > 0, opacity < 1.0, "{result}");
+                let after = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, !preserve_alpha);
+                for (want, got) in before.pixel(200, 150).into_iter().zip(after.pixel(200, 150)) {
+                    assert!(want.abs_diff(got) <= 2, "explicit {explicit}, opacity {opacity}, preserve alpha {preserve_alpha}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn flattening_regression_retained_swatches_include_source_dependencies() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-swatch-dependencies");
+    let src = dir.file("tints.vectorcraft");
+    let red = Color::rgb8(255, 0, 0);
+    let linked = |name: &str| Paint::Solid { color: red, swatch: Some(name.into()), tint: 0.5 };
+    let base = vectorcraft_color::Swatch { name: "Base".into(), paint: Paint::solid(red), global: true, spot: true };
+    let middle = vectorcraft_color::Swatch { name: "Middle".into(), paint: linked("Base"), global: true, spot: false };
+    let tint = vectorcraft_color::Swatch { name: "Tint".into(), paint: linked("Middle"), global: true, spot: false };
+    let unused = vectorcraft_color::Swatch { name: "Unused".into(), ..base.clone() };
+    for mode in ["missing", "matching", "conflicting", "undefined", "cycle"] {
+        let mut defs = vec![tint.clone(), middle.clone(), unused.clone()];
+        if mode != "undefined" {
+            defs.push(if mode == "cycle" { vectorcraft_color::Swatch { paint: linked("Tint"), ..base.clone() } } else { base.clone() });
+        }
+        strips_source(&src, &defs, &[linked("Tint")], 1.0);
+        let mut s = session();
+        let host = match mode {
+            "matching" => Some(base.clone()),
+            "conflicting" => Some(vectorcraft_color::Swatch { paint: Paint::solid(Color::BLACK), ..base.clone() }),
+            _ => None,
+        };
+        if let Some(host) = &host {
+            Arc::make_mut(&mut s.doc_mut().unwrap().doc).swatches.push(host.clone());
+        }
+        let id = place(&mut s, &src);
+        let over = see_through_rect(&mut s, 240.0);
+        s.execute("object.flattenTransparency", &json!({"ids": [id.0, over]})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(d.swatch("Tint"), Some(&tint), "{mode}");
+        let mut expected_middle = middle.clone();
+        if matches!(mode, "conflicting" | "undefined") {
+            expected_middle.paint.map_links(&mut |_, link, _| {
+                *link = None;
+                true
+            });
+        }
+        assert_eq!(d.swatch("Middle"), Some(&expected_middle), "{mode}");
+        if mode == "cycle" {
+            let mut cycle_base = base.clone();
+            cycle_base.paint = Paint::Solid { color: red, swatch: None, tint: 1.0 };
+            assert_eq!(d.swatch("Base"), Some(&cycle_base));
+        } else {
+            assert_eq!(d.swatch("Base"), host.as_ref().or(if mode == "undefined" { None } else { Some(&base) }), "{mode}");
+        }
+        assert!(d.swatch("Unused").is_none());
+        assert_eq!(d.swatch_link("Tint"), Some(("Middle".into(), 0.5)));
+        if mode == "missing" || mode == "matching" {
+            assert!(d.tint_paint("Base", 0.5).is_some(), "the imported base can be reapplied");
+        }
+        let mut retained = false;
+        d.walk(|n| retained |= n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Solid { swatch: Some(name), .. } if name == "Tint")));
+        assert!(retained, "the tint remains usable by retained vector art: {mode}");
     }
 }
