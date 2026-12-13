@@ -275,14 +275,24 @@ impl<'a> Device<'a> for Builder<'_> {
                 let key = resolved_space
                     .as_ref()
                     .map_or(key, |space| crate::import_scan::hash128(&(key, craft::pdf::interpret::CacheKey::cache_key(space))));
+                let nested_resource = self.nested > 0
+                    && cs.is_some_and(|space| matches!(space, craft::pdf::syntax::object::Object::Name(_)))
+                    && crate::import_image::resource_name(st).is_some();
                 if ambiguous && !white {
                     self.warn("an image has an unresolved or conflicting resource color space; its inks could not be preserved");
+                } else if nested_resource && !white && crate::import_image::draws_mixed_inks(&r) {
+                    self.warn("mixed DeviceN images with unsupported graphics state use their alternate appearance");
                 }
                 let indexed = crate::import_image::is_indexed(cs);
                 // A Matte soft mask declares preblended image colors, including palette entries.
                 // Keep both colors and alpha on the decoded path instead of retaining those inks.
                 let preserve = !ambiguous && !crate::import_image::has_matte(st) && !(indexed && transfer);
                 let (w, h) = (r.width(), r.height());
+                // Decide native mixed inks per placement before reusing an RGB fallback from
+                // a drawing whose graphics state could not keep its plates.
+                if !white && self.objects_left > 0 && self.draw_mixed_raster(key, &r, transform, cs) {
+                    return;
+                }
                 // Drawn before: the image is there already, so its pixels aren't converted again.
                 if !transfer
                     && !ambiguous

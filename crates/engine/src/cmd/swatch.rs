@@ -1,6 +1,6 @@
 //! The Swatches panel: new, delete and duplicate swatches, colour groups and sorting.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientStop, Paint, Swatch, SwatchGroup, tint_percent};
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Options",
             ["Window", "Swatches"],
             None,
-            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour; gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
+            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour; gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). Renaming an embedded image plate requires a name unused by process or other image plates, and a raster that is not shared with a linked image. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
             has_doc,
             swatch_edit
         ),
@@ -956,6 +956,46 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let spot = bool_or(p, "spot", sw.spot);
     let global = spot || bool_or(p, "global", sw.global);
     let to = name_param(p, "newName").filter(|n| *n != name).map_or_else(|| name.clone(), |n| d.free_swatch_name(&n));
+    let mut raster_inks = BTreeMap::new();
+    if to != name {
+        let taken_plate = d.images.values().any(|blob| blob.spot_plates().iter().any(|(plate, _)| *plate == to));
+        let mut keys = HashSet::new();
+        let mut linked = HashSet::new();
+        let mut resources = d.as_ref().clone();
+        vectorcraft_brush::stored_art::StoredArt::read(d).mount_as_stored(&mut resources);
+        let mut note = |im: &vectorcraft_doc::ImageObject| {
+            if im.link.is_none() {
+                keys.insert(im.key.clone());
+            } else {
+                linked.insert(im.key.clone());
+            }
+        };
+        resources.visit_images(|_, im| note(im));
+        for art in resources.pattern_edit.iter().filter_map(|edit| edit.original.as_ref()).flat_map(|pattern| &pattern.art) {
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |node| {
+                if let vectorcraft_doc::NodeKind::Image(im) = &node.kind {
+                    note(im);
+                }
+            });
+        }
+        let names = BTreeMap::from([(name.clone(), to.clone())]);
+        for key in keys {
+            if let Some(blob) = d.images.get(&key).filter(|blob| blob.spot_plates().iter().any(|(plate, _)| *plate == name)) {
+                if linked.contains(&key) {
+                    return Err(bad(C, format!("image plate `{name}` is also used by a linked image")));
+                }
+                if vectorcraft_color::cms::PROCESS_PLATES.contains(&to.as_str()) {
+                    return Err(bad(C, format!("`{to}` is a process plate name")));
+                }
+                if taken_plate {
+                    return Err(bad(C, format!("an image plate already uses `{to}`")));
+                }
+                let renamed =
+                    blob.with_spot_plate_names(&names).ok_or_else(|| bad(C, format!("image plate `{name}` cannot be renamed to `{to}`")))?;
+                raster_inks.insert(key, renamed);
+            }
+        }
+    }
     let relink = Relink { from: name.clone(), to: to.clone(), color: color.filter(|_| global).map(|c| d.linked_color(c, spot)), keep: global };
     let colorized_ok = super::paint::check_colorized(d).is_ok();
     let relinked = s.edit_swatch_rename("Swatch Options", &name, &to, |d, _| {
@@ -972,6 +1012,7 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let relinked = map_swatch_links(d, &mut |c, l, t| relink.apply(c, l, t));
+        d.images.extend(raster_inks);
         // A fold line role carried by the swatch follows its new name, as the strokes do.
         super::addons::role_swatch_edited(d, &name, &to, global);
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;

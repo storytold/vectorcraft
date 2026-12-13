@@ -348,6 +348,23 @@ impl ImageBlob {
         inks
     }
 
+    /// Rename spot plates while keeping their samples, resolution, and clipping path.
+    pub fn with_spot_plate_names(&self, names: &std::collections::BTreeMap<String, String>) -> Option<Self> {
+        let mut separated = (*self.separated()?).clone();
+        for plate in &mut separated.plates {
+            if !PROCESS_PLATES.contains(&plate.name.as_str())
+                && let Some(name) = names.get(&plate.name)
+            {
+                plate.name.clone_from(name);
+            }
+        }
+        let separated = Separated::new(separated.width, separated.height, separated.plates)?;
+        let mut blob =
+            Self::separated_tiff_clipped(&separated, crate::ppi::resolution(&self.bytes), &self.plate_files(), self.separated_clip().as_ref())?;
+        blob.proxy.clone_from(&self.proxy);
+        Some(blob)
+    }
+
     /// The plates of a separated image; `None` for other images, and ones whose plates can't be
     /// read. The plates of the last image read are kept for the next call (print separates one
     /// image plate after plate).

@@ -2127,6 +2127,18 @@ open in RGB so each draw keeps its transfer function. Images whose soft mask dec
 the decoded path, leaving color unpreblending to the decoder. Ordinary masks still preserve supported inks. In a file with a CMYK
 `/GTS_PDFX` output intent, a DeviceCMYK image carries the output intent's profile, except where it is drawn with a
 `/DefaultCMYK` in the resources in scope. Placing a CMYK TIFF keeps it CMYK too.
+A DeviceN image of one process plate and one spot ink can open as one separated image: a plate per ink in the file's
+order, the spot ink as a global spot swatch, and its gray soft mask as its opacity mask. This needs a four-entry DeviceN
+space with a DeviceCMYK alternate and an unfiltered calculator function that copies each ink into its own CMYK channels;
+8-bit samples that are unfiltered or ASCIIHex-encoded, in an image (and same-size DeviceGray soft mask) whose dictionaries
+omit entries such as Decode, Interpolate or Intent; at most 4,194,304 pixels; a drawing without transparency, blending, overprint,
+or an isolated or knockout group; and an unencrypted file of up to 1,024 cross-reference entries and 8 MB with a classic
+cross-reference table and no incremental updates, output intents, `DefaultCMYK` or `DefaultGray` spaces or transfer functions,
+and one definition of the spot ink. Editable placement copies the image's spot swatch and renames its plate when a
+different swatch already uses the name. Renaming the swatch of an embedded separated image also renames its plate.
+The new name cannot be a process plate or another image plate. The image cannot share its pixels with a linked image.
+Any other DeviceN image that mixes a spot ink with other
+colorants opens in RGB with a warning.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
 DeviceGray and DeviceRGB JPEGs retain embedded profiles with or without a mask. By default, export keeps valid profiles
 supported by the PDF compatibility setting. Don't Include Profiles removes the profile and its JPEG segments; PDF/X-1a omits the profile
