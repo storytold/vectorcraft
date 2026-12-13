@@ -343,6 +343,65 @@ fn a_drag_previews_one_corner_and_commits_one_step() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
 }
 
+#[test]
+fn direct_selection_drags_the_rounded_corner_of_an_expanded_octagon() {
+    use vectorcraft_tools::corners::CornerWidgets;
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let (mut s, _) = session();
+    let center = Point::new(200.0, 200.0);
+    let id = NodeId(s.execute("shape.polygon", &json!({"cx":center.x,"cy":center.y,"radius":100,"sides":8})).unwrap()["id"].as_u64().unwrap());
+    run(&mut s, json!({"id": id.0, "radius": 14, "corners": [0, 2, 4, 6]}));
+    let corner = BTreeSet::from([0]);
+    let before = node_path(&s, id).0.clone();
+    let rounded = LiveCorners::of(node(&s, id)).unwrap();
+    let picks = rounded.anchors_of(&corner);
+    assert_eq!(picks.len(), 2);
+    let initial_radius = rounded.drawn_radius(0);
+    assert!(initial_radius > 0.0);
+    let ends: Vec<_> = picks.iter().map(|&(_, ai)| before.subpaths[0].anchors[ai].p).collect();
+    let bounds = craft_geom::Rect::from_points(ends[0], ends[1]);
+    let view = ViewInfo::default();
+    s.select_tool("directSelection", view).unwrap();
+    s.execute("select.anchors", &json!({"id":id.0,"anchors":picks,"mode":"set"})).unwrap();
+    let at = {
+        let st = s.doc().unwrap();
+        let widgets = CornerWidgets::showing(&st.doc, &st.selection, view.zoom, true, true, 180.0).unwrap();
+        let picked: Vec<_> = widgets.visible_on().filter(|&(_, _, picked)| picked).collect();
+        assert_eq!(picked.len(), 1);
+        picked[0].1
+    };
+    s.execute("object.expandShape", &json!({})).unwrap();
+    assert!(node(&s, id).live_shape().is_none(), "the starting outline is expanded");
+    s.execute("select.none", &json!({})).unwrap();
+    let pointer = |s: &mut Session, kind, point: Point| s.pointer(&PointerEvent::new(kind, point.x, point.y), view).unwrap();
+    let from = Point::new(bounds.min_x() - 5.0, bounds.min_y() - 16.0);
+    let to = Point::new(bounds.max_x() + 5.0, bounds.max_y() + 5.0);
+    pointer(&mut s, PointerKind::Down, from);
+    pointer(&mut s, PointerKind::Drag, to);
+    pointer(&mut s, PointerKind::Up, to);
+    assert_eq!(selected_anchors(&s, id), Some(picks.clone()), "marquee picks the arc's two anchors");
+
+    let undo = s.doc().unwrap().history.undo.len();
+    let inward = at + (center - at).normalize() * 12.0;
+    pointer(&mut s, PointerKind::Down, at);
+    pointer(&mut s, PointerKind::Drag, inward);
+    pointer(&mut s, PointerKind::Up, inward);
+    let edited = LiveCorners::of(node(&s, id)).unwrap();
+    assert!(edited.drawn_radius(0) > initial_radius, "dragging the widget increases the radius");
+    let after = node_path(&s, id).0;
+    assert_eq!(after.anchor_count(), before.anchor_count());
+    for (i, (old, new)) in before.subpaths[0].anchors.iter().zip(&after.subpaths[0].anchors).enumerate() {
+        if picks.contains(&(0, i)) {
+            assert!(old.p.distance(new.p) > 1.0, "the selected arc endpoint moves along its side");
+        } else {
+            assert!(old.p.distance(new.p) < 1e-8, "anchor {i} stays put: {old:?} to {new:?}");
+        }
+    }
+    assert_eq!(selected_anchors(&s, id), Some(picks));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+}
+
 /// How far each corner's cut reaches along x and y (top-left, top-right, bottom-right,
 /// bottom-left) of a rectangle with four cut corners: equal for a circular arc.
 fn spans(s: &Session, id: NodeId) -> Vec<(f64, f64)> {
