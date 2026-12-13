@@ -603,6 +603,10 @@ pub struct UiState {
     /// Type › Find Font…'s last Find In choice (`find_font::FIND_IN`), kept while the app runs.
     #[serde(skip)]
     pub find_font_in: String,
+    #[serde(skip)]
+    pub(crate) font_studio: Option<crate::font_studio::Studio>,
+    #[serde(skip)]
+    pub(crate) font_drafts: std::collections::BTreeMap<u64, crate::font_studio::Studio>,
     /// Ellipse Properties' Constrain Pie Angle link (Transform and Properties panels): a Pie Start
     /// or End Angle typed while it is on keeps each selected ellipse's pie span. Kept while the app
     /// runs; off at every launch.
@@ -1176,6 +1180,10 @@ pub struct UiState {
     /// The open Fill/Stroke chip popover of the Control bar or the Properties panel. Not saved.
     #[serde(skip)]
     pub paint_popover: Option<crate::panels::PaintPopover>,
+    /// The largest size the open Fill/Stroke chip popover's body has taken, and the Color Mixer view it was taken
+    /// with. Not saved.
+    #[serde(skip)]
+    pub(crate) paint_popover_size: (crate::panels::color::PopupView, crate::panels::HeldSize),
     /// The Image Trace panel's shown settings and preset picker. Not saved.
     #[serde(skip)]
     pub(crate) image_trace_panel: crate::panels::image_trace::ImageTraceUi,
@@ -1564,6 +1572,8 @@ impl Default for UiState {
             library_search: String::new(),
             color_settings_scroll: false,
             find_font_in: String::new(),
+            font_studio: None,
+            font_drafts: Default::default(),
             constrain_pie_angle: false,
             learn: Default::default(),
             discover: Default::default(),
@@ -1725,6 +1735,7 @@ impl Default for UiState {
             transform_panel: Default::default(),
             hidden_parts: BTreeSet::new(),
             paint_popover: None,
+            paint_popover_size: Default::default(),
             image_trace_panel: Default::default(),
             asset_export_panel: Default::default(),
             pattern_options_panel: Default::default(),

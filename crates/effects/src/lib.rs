@@ -71,10 +71,12 @@ pub use adjust::{
     is_channel,
 };
 pub use bake::{
-    StrokeArt, WrittenLayers, bake_appearance, bake_document, bake_document_placing_symbols, bake_type_appearance, expand_art, expand_leaf,
+    StrokeArt, WrittenLayers, bake_appearance, bake_art, bake_document, bake_document_placing_symbols, bake_type_appearance, expand_art, expand_leaf,
     fresh_ids, needs_bake,
 };
-pub use clip::{WarpSeams, clip_outline, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent};
+pub use clip::{
+    PieceAlpha, WarpSeams, clip_outline, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
+};
 pub use group::{
     OutlineHook, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PathfinderEffectOptions,
     compound_shape_area, compound_shape_art, draws_effects, evaluate_container, has_container_appearance, has_pathfinder, is_pathfinder,

@@ -65,7 +65,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "preserveEditing",
         ty: "boolean",
         default: "false",
-        description: "embed the native document in <metadata> so VectorCraft reopens the SVG with nothing lost",
+        description: "embed the native document in <metadata> so VectorCraft reopens the SVG with nothing lost; plain-art import restores units and retained ruler guides when edits outside metadata make the native document stale or it cannot be read; pixel documents with no retained guides omit settings when the root reopens in pixels; one artboard omits other artboards' guides, and all-art output restores artboard guides as canvas guides for multiple artboards",
     },
     FormatOption {
         name: "metadata",

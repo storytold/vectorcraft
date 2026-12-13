@@ -5009,3 +5009,21 @@ fn clipped_marquee_culls_paths_before_building_shared_boundaries() {
     assert!(ids.iter().all(|id| !picked.contains(id)), "paths without bounds do not select");
     assert_eq!(work, 0, "missing path geometry does not evaluate mask boundaries");
 }
+
+#[test]
+fn ancestor_clip_lines_keep_only_common_visible_portions() {
+    let line = Line::new((-20.0, 50.0), (120.0, 50.0));
+    assert_eq!(AncestorClips(vec![]).clip_line(line), vec![line]);
+    let triangle = PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(0.0, 100.0)], true));
+    let mask = Node::path(NodeId(0), triangle, Default::default());
+    let nested = Node::path(NodeId(1), shapes::rectangle(Rect::new(20.0, 0.0, 80.0, 100.0)), Default::default());
+    let clips = AncestorClips(vec![PreparedClip::new(&mask, true), PreparedClip::new(&nested, true)]);
+    let visible = clips.clip_line(line);
+    assert_eq!(visible.len(), 1);
+    assert!(visible[0].p0.distance(Point::new(20.0, 50.0)) < 1e-6);
+    assert!(visible[0].p1.distance(Point::new(50.0, 50.0)) < 1e-6, "the triangular mask cuts inside its bounds");
+    assert!(clips.clip_line(Line::new((60.0, 60.0), (80.0, 80.0))).is_empty());
+    let mut empty = Node::group(NodeId(2), vec![]);
+    empty.extras_mut().clip_intersect = true;
+    assert!(AncestorClips(vec![PreparedClip::new(&empty, true)]).clip_line(line).is_empty());
+}

@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 
 use crate::VectorcraftApp;
+use crate::edits::keep_events;
 use crate::panels::stroke as stroke_panel;
 
 /// The ranks of the Control bar's members. A narrow bar drops the lowest rank first and, within a rank, the
@@ -132,14 +133,14 @@ fn corner_radius(app: &mut VectorcraftApp, ui: &mut Ui) {
     let label = tl!("Corner Radius:");
     let lengths = crate::canvas::general_lengths(app);
     let target = crate::panels::corner_target(app, &picked.corners);
-    let mut typed = None;
+    let mut edit = None;
     group(ui, rank::GROUP, |ui| {
         crate::panels::corners_link(app, ui);
         let number = NumberField::length(label, Bind::given(picked.radius), lengths).edit_target(target).show(ui);
-        typed = number.edit.events.committed().copied().flatten().or(typed);
+        keep_events(&mut edit, number.edit);
     });
-    if let Some(radius) = typed {
-        crate::panels::set_picked_corners(app, &picked, json!({"radius": radius.max(0.0)}));
+    if let Some(edit) = edit {
+        crate::panels::apply_picked_radius(app, &picked, &edit);
     }
 }
 
@@ -293,7 +294,7 @@ const PANEL_POPOVER_MIN_TALL: f32 = 200.0;
 /// dock column wide, as the docked panel is.
 fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: bool) {
     let label = tl!("Opacity:");
-    let (mut link, mut typed) = (false, None);
+    let (mut link, mut edit) = (false, None);
     let target = crate::panels::transparency_target(app);
     group(ui, rank::OPACITY, |ui| {
         let field = Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
@@ -305,7 +306,7 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
                 .edit_target(&target)
                 .show(ui);
             link |= number.link;
-            typed = number.edit.events.committed().copied().flatten().or(typed);
+            keep_events(&mut edit, number.edit);
         });
         let open_id = field.output.id.with("transparency_popover_open");
         let mut open = ui.data(|d| d.get_temp::<bool>(open_id).unwrap_or(false));
@@ -317,8 +318,8 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
         });
         ui.data_mut(|d| d.insert_temp(open_id, open));
     });
-    if let Some(o) = typed.filter(|_| selected) {
-        app.run("transparency.set", json!({"opacity": o.clamp(0.0, 100.0)})).ok();
+    if let Some(edit) = edit {
+        crate::panels::transparency::apply_opacity(app, &edit, selected);
     }
 }
 

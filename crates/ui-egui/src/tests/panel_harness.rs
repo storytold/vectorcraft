@@ -376,6 +376,29 @@ impl Panel {
         self.after();
     }
 
+    /// Clicks the number field named `name`, then turns the wheel over it by `notches`, one a frame (up positive). The
+    /// wheel gesture stays open until [`Panel::end_wheel`].
+    pub(crate) fn wheel_field(&mut self, name: &str, notches: i32) {
+        self.click_role(name, Role::SPIN_BUTTON);
+        self.wheel_on(name, notches);
+    }
+
+    /// Goes on turning the wheel over the number field named `name`, as [`Panel::wheel_field`] does, without a click.
+    pub(crate) fn wheel_on(&mut self, name: &str, notches: i32) {
+        let at = self.aim(name, self.look_role(name, Role::SPIN_BUTTON)).center();
+        for _ in 0..notches.abs() {
+            self.frame_with(vec![Event::PointerMoved(at), craft::ui::testing::pointer::wheel_lines(notches.signum() as f32)]);
+        }
+        self.after();
+    }
+
+    /// Lets the gap that ends a wheel gesture pass.
+    pub(crate) fn end_wheel(&mut self) {
+        self.advance(craft::behavior::GESTURE_GAP * 2.0);
+        self.after();
+        self.after();
+    }
+
     /// Drags from the control named `from` to the one named `to`.
     pub(crate) fn drag(&mut self, from: &str, to: &str, mods: Modifiers) {
         let to = self.find_aimed(to).center();

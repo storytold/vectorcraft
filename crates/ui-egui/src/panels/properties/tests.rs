@@ -11,6 +11,26 @@ use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
 #[test]
+fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
+    let mut app = new_app();
+    let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();
+    let mut panel = Panel::new(app, super::transform_section::transform_section);
+    assert!(panel.shows("Segment Angle") && panel.shows("45.0°"));
+    panel
+        .app()
+        .run(
+            "path.setAnchors",
+            json!({"id": id, "subpaths": [{"closed": false, "anchors": [
+                {"x": 40, "y": 150, "out": [70, 140]},
+                {"x": 140, "y": 50, "in": [110, 80]}
+            ]}]}),
+        )
+        .unwrap();
+    panel.frame();
+    assert!(!panel.shows("Segment Angle"), "a curve has no single geometric direction");
+}
+
+#[test]
 fn selection_properties_focus_rejects_presentation_and_clears_pending_focus() {
     let mut app = new_app();
     let selected = rect(&mut app, 20.0, 20.0, 80.0, 40.0);
@@ -473,6 +493,33 @@ fn global_edit_options_groups_are_a_stack_gap_apart() {
     let (above, below) = (caption.top() - size.bottom(), line.top() - canvas.bottom());
     assert!(above >= stack - 0.5, "On Artboards is {above} below Size, under the stack gap {stack}");
     assert!(below >= stack - 0.5, "Results is {below} below the last option, under the stack gap {stack}");
+}
+
+/// All Artboards turns the Range field on and off in place: the field is always shown, and the options below it do not
+/// move.
+#[test]
+fn all_artboards_leaves_the_options_below_it_in_place() {
+    use craft::ui::contract::Role;
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = new_app();
+    let a = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+    rect(&mut app, 200.0, 20.0, 40.0, 40.0);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let mut panel = Panel::new(app, super::appearance_section::global_edit_row);
+    panel.click("Global Edit Options");
+    let canvas = |panel: &Panel| panel.rect_role("Include Objects On Canvas", Role::CHECK_BOX);
+    let all = canvas(&panel);
+    assert!(!panel.enabled_role("Range:", Role::TEXT_INPUT), "All Artboards leaves the Range field unavailable");
+    panel.click_role("All Artboards", Role::CHECK_BOX);
+    panel.frame();
+    assert!(panel.app().session.global_edit_options.artboards.is_some(), "All Artboards is off");
+    assert!(panel.enabled_role("Range:", Role::TEXT_INPUT), "the Range field takes a range");
+    let range = canvas(&panel);
+    assert!((range.min - all.min).length() < 0.5, "the option below Range moved: {all:?} -> {range:?}");
+    panel.click_role("All Artboards", Role::CHECK_BOX);
+    panel.frame();
+    assert!(panel.app().session.global_edit_options.artboards.is_none(), "All Artboards is on again");
+    assert!((canvas(&panel).min - all.min).length() < 0.5, "the option below Range moved back");
 }
 
 /// The options' Results count is found once per document revision, options and selected
@@ -2906,6 +2953,55 @@ fn dynamic_text_gaps_drop_an_unfinished_value_when_the_selection_changes() {
         assert_eq!(at(&panel, b), 4.0, "{name}: an unchanged selection keeps the typed value");
         panel.app().run("type.dynamicText", json!({"ids": [b], "wordGap": 100, "lineGap": 2})).unwrap();
     }
+}
+
+/// The type follows a wheel run over Word Gap or Line Gap before the run ends, and the run is one undo step.
+#[test]
+fn a_wheel_run_on_a_dynamic_text_gap_shows_in_the_type_as_it_turns() {
+    for (name, turned) in [("Word Gap", (120.0, 2.0)), ("Line Gap", (100.0, 4.0))] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let (a, _) = dynamic_text_frames(&mut app);
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let steps = undo_depth(&app);
+        let mut panel = Panel::new(app, type_sections);
+        panel.wheel_field(name, 2);
+        assert_eq!(block_gaps(&panel.app(), a), turned, "{name} shows before the run ends");
+        assert_eq!(undo_depth(&panel.app()), steps, "{name}: the run is not over");
+        panel.end_wheel();
+        assert_eq!(block_gaps(&panel.app(), a), turned, "{name} keeps the value");
+        assert_eq!(undo_depth(&panel.app()), steps + 1, "{name} is one undo step");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(block_gaps(&panel.app(), a), (100.0, 2.0), "{name}");
+    }
+}
+
+/// A step arrow of Word Gap takes no focus, so a click on it leaves a Line Gap typed and not yet entered in its field.
+/// Both values stay, each as its own undo step, and Enter in Line Gap adds no third one.
+#[test]
+fn stepping_word_gap_keeps_a_line_gap_being_typed() {
+    use craft::ui::contract::Role;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, _) = dynamic_text_frames(&mut app);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let steps = undo_depth(&app);
+    let mut panel = Panel::new(app, type_sections);
+    panel.click_role("Line Gap", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("4");
+    let shown = |panel: &Panel| {
+        let app = panel.app();
+        (block_gaps(&app, a), undo_depth(&app))
+    };
+    assert_eq!(shown(&panel), ((100.0, 4.0), steps), "the typed gap shows");
+    panel.click_part("Word Gap", craft::ui::text::NumberField::STEP_UP, Modifiers::NONE);
+    let ((word, line), depth) = shown(&panel);
+    assert!(word > 100.0, "Word Gap steps up: {word}");
+    assert_eq!((line, depth), (4.0, steps + 2), "Line Gap keeps its typed value as a step of its own");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(shown(&panel), ((word, 4.0), steps + 2), "Enter changes nothing more");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(block_gaps(&panel.app(), a), (100.0, 4.0), "Undo takes back Word Gap alone");
+    assert!(!panel.app().session.in_interaction(), "no preview is open");
 }
 
 /// The gap fields' unfinished value follows the area type frames Dynamic Text changes, not the selected objects: a

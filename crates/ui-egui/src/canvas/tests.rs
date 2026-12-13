@@ -19,6 +19,53 @@ use crate::panels::actions::tests_support::{cancel_dialog, is_open};
 use crate::tests::taskbar::{BAR, click, offer, on_canvas};
 
 #[test]
+fn canvas_accessibility_exposes_an_angled_ruler_guide() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.ui.view.guides = true;
+    let st = app.session.active_mut().unwrap();
+    let guide = vectorcraft_doc::Guide { angle: 45.0, ..vectorcraft_doc::Guide::new(false, 300.0) };
+    let id = std::sync::Arc::make_mut(&mut st.doc).add_ruler_guide(&guide);
+    let frame = |app: &mut VectorcraftApp| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw)
+            .platform_output
+            .accesskit_update
+            .expect("the canvas publishes accessibility nodes")
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.role() == egui::accesskit::Role::GraphicsObject && node.label() == Some("Angled Guide"))
+            .expect("the angled guide is in the accessibility tree")
+    };
+    let (node_id, node) = frame(&mut app);
+    assert_eq!(node.is_selected(), Some(false));
+    assert!(!node.is_read_only());
+
+    app.session.active_mut().unwrap().selection.set_guides([id]);
+    let (selected_id, node) = frame(&mut app);
+    assert_eq!(selected_id, node_id);
+    assert_eq!(node.is_selected(), Some(true));
+
+    app.run("view.guides.lock", json!({"locked": true})).unwrap();
+    let (locked_id, node) = frame(&mut app);
+    assert_eq!(locked_id, node_id);
+    assert!(node.is_read_only());
+
+    app.run("view.guides.lock", json!({"locked": false})).unwrap();
+    let (unlocked_id, node) = frame(&mut app);
+    assert_eq!(unlocked_id, node_id);
+    assert!(!node.is_read_only());
+
+    let st = app.session.active_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap().locked = true;
+    let (locked_id, node) = frame(&mut app);
+    assert_eq!(locked_id, node_id);
+    assert!(node.is_read_only());
+}
+
+#[test]
 fn canvas_accessibility_describes_selection_and_announces_committed_changes() {
     let ctx = crate::testing::ui_context();
     ctx.enable_accesskit();
@@ -7120,6 +7167,162 @@ fn the_contour_bar_sets_corners_and_bakes() {
     // Bake: the live effect is gone and the art stays.
     click(&mut app, "Bake");
     assert!(offsets(&app).is_empty(), "baked");
+}
+
+/// Turns the wheel over the Contour bar's Distance by `notches`, one a frame (up positive), and leaves the wheel gesture
+/// open until [`end_wheel`].
+fn turn_distance(rig: &mut crate::tests::taskbar::Rig, notches: i32) {
+    use craft::ui::testing::pointer::{moved, wheel_lines};
+    for _ in 0..notches.abs() {
+        let at = rig.fx.by_label("Distance").unwrap().center();
+        rig.run_fired();
+        rig.fx.frame(vec![moved(at), wheel_lines(notches.signum() as f32)]);
+    }
+    rig.fx.frame(vec![]);
+}
+
+/// Lets the gap that ends a wheel gesture pass.
+fn end_wheel(rig: &mut crate::tests::taskbar::Rig) {
+    rig.fx.advance(craft::behavior::GESTURE_GAP * 2.0).idle(3);
+}
+
+/// The Contour bar keeps its place while a wheel run over Distance grows the Contour under it, so the pointer stays over
+/// the field, and hangs clear of the grown Contour after the run.
+#[test]
+fn the_contour_bar_stays_under_the_pointer_while_the_wheel_turns() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    app.select_tool("contour");
+    on_canvas(&mut app, |rig| {
+        rig.click("Distance");
+        let place = rig.fx.by_label("Distance").unwrap().rect;
+        turn_distance(rig, 8);
+        assert_eq!(rig.fx.by_label("Distance").unwrap().rect, place, "the bar holds still during the run");
+        end_wheel(rig);
+        assert!(rig.target("Distance").unwrap().rect.top() < place.top(), "the bar clears the grown Contour after it");
+    });
+}
+
+/// The canvas follows a wheel run over the Contour bar's Distance before the run ends: a Contour shows at once and grows
+/// with each notch. The run is one undo step, and a run back to the distance it began with changes nothing.
+#[test]
+fn a_wheel_run_on_the_contour_distance_shows_on_the_canvas_as_it_turns() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    app.select_tool("contour");
+    let state = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        let mut found = vec![];
+        st.doc.walk(|n| found.extend(n.appearance.effects.iter().find(|e| e.id == "path.offsetPath").map(|e| e.params["offset"].as_f64().unwrap())));
+        (found, st.history.undo.len())
+    };
+    let steps = state(&app).1;
+    on_canvas(&mut app, |rig| {
+        rig.click("Distance");
+        turn_distance(rig, 4);
+        assert_eq!(state(&rig.app()), (vec![2.0], steps), "a new Contour shows before the run ends");
+        end_wheel(rig);
+        assert_eq!(state(&rig.app()), (vec![2.0], steps + 1), "the run is one undo step");
+
+        rig.click("Distance");
+        turn_distance(rig, 2);
+        assert_eq!(state(&rig.app()), (vec![3.0], steps + 1), "the selected Contour grows, with none added");
+        turn_distance(rig, -2);
+        end_wheel(rig);
+        assert_eq!(state(&rig.app()), (vec![2.0], steps + 1), "back at 2 pt, nothing changed");
+
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(state(&rig.app()), (vec![], steps));
+        rig.click("Distance");
+        turn_distance(rig, 1);
+        assert_eq!(state(&rig.app()).0, [0.5]);
+        turn_distance(rig, -1);
+        end_wheel(rig);
+        assert_eq!(state(&rig.app()), (vec![], steps), "back at 0, no Contour is made");
+    });
+}
+
+/// An arrow press during a wheel run commits the run and steps from its distance, even back to where the run began.
+#[test]
+fn a_step_during_a_contour_distance_wheel_run_can_return_to_its_start() {
+    use egui::{Key, Modifiers};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    app.run("addon.contour.set", json!({"offset": 2.0, "corners": "sharp"})).unwrap();
+    app.select_tool("contour");
+    let state = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        let mut found = vec![];
+        st.doc.walk(|n| found.extend(n.appearance.effects.iter().find(|e| e.id == "path.offsetPath").map(|e| e.params["offset"].as_f64().unwrap())));
+        (found, st.history.undo.len())
+    };
+    let steps = state(&app).1;
+    on_canvas(&mut app, |rig| {
+        rig.click("Distance");
+        turn_distance(rig, 1);
+        assert_eq!(state(&rig.app()), (vec![2.5], steps), "the wheel run previews before the step");
+        rig.fx.key(Key::ArrowDown, Modifiers::NONE).settle();
+        assert_eq!(state(&rig.app()), (vec![2.0], steps + 2), "the run and the step each add an undo step");
+    });
+}
+
+/// Arrow presses in the Contour bar's Distance step on from the Contour the first press made, and a value typed for one
+/// shape and not yet entered does not reach another shape.
+#[test]
+fn the_contour_distance_steps_the_contour_it_made_and_drops_a_draft_with_its_shape() {
+    use egui::{Key, Modifiers};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let rect = |app: &mut VectorcraftApp, x: i32| {
+        app.session.execute("shape.rectangle", &json!({"x": x, "y": 100, "width": 80, "height": 60})).unwrap()["id"].as_u64().unwrap()
+    };
+    let (a, b) = (rect(&mut app, 50), rect(&mut app, 200));
+    app.select_tool("contour");
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let offsets = |app: &VectorcraftApp| {
+        let mut found = vec![];
+        app.session.active().unwrap().doc.walk(|n| {
+            if let Some(e) = n.appearance.effects.iter().find(|e| e.id == "path.offsetPath") {
+                found.push(e.params["offset"].as_f64().unwrap());
+            }
+        });
+        found
+    };
+    on_canvas(&mut app, |rig| {
+        rig.click("Distance");
+        for want in [0.5, 1.0] {
+            rig.fx.key(Key::ArrowUp, Modifiers::NONE).settle();
+            assert_eq!(offsets(&rig.app()), [want], "each press steps the one Contour");
+        }
+        rig.app().run("edit.undo", json!({})).unwrap();
+        rig.app().run("edit.undo", json!({})).unwrap();
+        rig.app().run("select.set", json!({"ids": [a]})).unwrap();
+        rig.click("Distance");
+        rig.fx.key(Key::A, Modifiers::COMMAND).type_text("3+").settle();
+        rig.app().run("select.set", json!({"ids": [b]})).unwrap();
+        rig.fx.settle();
+        rig.fx.type_text("1").key(Key::Enter, Modifiers::NONE).settle();
+        assert_eq!(offsets(&rig.app()), [1.0], "the other shape takes 1 pt, not 3+1");
+
+        // Another shape selected while a run previews ends the run on the shape it began with.
+        rig.app().run("edit.undo", json!({})).unwrap();
+        rig.app().run("select.set", json!({"ids": [a]})).unwrap();
+        rig.click("Distance");
+        turn_distance(rig, 4);
+        rig.app().run("select.set", json!({"ids": [b]})).unwrap();
+        turn_distance(rig, 2);
+        end_wheel(rig);
+        let app = rig.app();
+        assert_eq!(offsets(&app), [2.0], "the Contour of the first shape stays at 2 pt, and the other gets none");
+        let doc = &app.session.active().unwrap().doc;
+        let mut made = vec![];
+        doc.walk(|n| made.extend(n.appearance.effects.iter().any(|e| e.id == "path.offsetPath").then_some(n.id)));
+        let first = doc.bounds_of(&[vectorcraft_doc::NodeId(a)], false);
+        assert_eq!(doc.bounds_of(&made, false), first, "the Contour stands over the first shape");
+    });
 }
 
 /// A frame the render worker finished for `job`: white pixels of the job's size.
