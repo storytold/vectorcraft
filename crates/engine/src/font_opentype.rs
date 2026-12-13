@@ -273,6 +273,11 @@ impl Features {
             }
         }
         plan.anchors = self.component_plan(letters, None, build)?;
+        for (&base, &master) in &plan.masters {
+            if build && letters[&base].1 > 0 && letters[&master].1 == 0 {
+                return Err(format!("Use a weight master with an advance for a spacing glyph.\n{base}={master}"));
+            }
+        }
         letters.plan = plan;
         Ok(())
     }

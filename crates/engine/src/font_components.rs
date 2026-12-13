@@ -324,6 +324,24 @@ mod tests {
     use craft_geom::{Rect, Shape};
 
     #[test]
+    fn weight_master_with_a_composed_mark_requires_an_advance() {
+        let base = Rect::new(10., 0., 400., 600.).to_path(0.1);
+        let accent = Rect::new(0., 0., 70., 90.).to_path(0.1);
+        let mut letters = Letters::from([('A', (base, 500)), ('\u{300}', (accent, 100)), ('\u{301}', (BezPath::new(), 100))]);
+        let error = Features {
+            components: "\u{301}=\u{300}".into(),
+            base_anchors: "A=top:300:650".into(),
+            mark_anchors: "\u{300}=top:10:0".into(),
+            weight_masters: "A=\u{301}".into(),
+            ..Default::default()
+        }
+        .apply(&mut letters)
+        .unwrap_err();
+        assert_eq!(letters[&'\u{301}'].1, 0);
+        assert!(error.starts_with("Use a weight master with an advance"), "{error}");
+    }
+
+    #[test]
     fn components_inherit_base_advance_and_export_mark_positioning() -> Result<(), String> {
         let base = Rect::new(10., 0., 400., 600.).to_path(0.1);
         let accent = Rect::new(0., 0., 70., 90.).to_path(0.1);
