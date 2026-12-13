@@ -23,7 +23,7 @@ fn temp_file(name: &str, text: &[u8]) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// A 300 × 200 document with a rectangle and a 2 × 2 image.
+/// A 300 × 200 document with a rectangle.
 fn session() -> Session {
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();

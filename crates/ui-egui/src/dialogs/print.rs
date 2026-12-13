@@ -147,8 +147,8 @@ struct Open {
     ppd_failed: Option<crate::print::PpdInstant>,
 }
 
-/// The document (uid, revision) and the settings a cached preview belongs to.
-type Stamp = (String, (u64, u64));
+/// The settings, document (uid, revision), and external PPD state a cached preview belongs to.
+type Stamp = (String, (u64, u64), Option<crate::print::PpdStamp>);
 
 /// The document (uid, revision), layers, area and size a picture of the art was made for, and for a plate its ink with
 /// the output and color settings, as JSON.
@@ -958,7 +958,7 @@ fn normalize_ppd(fields: &mut DialogFields, ppd: Option<&Result<Value, String>>)
 
 /// Cache successful previews; retry failed PPD previews independently of metadata reads.
 fn load_preview(app: &mut VectorcraftApp, open: &mut Open, settings: &Value, doc: (u64, u64), now: crate::print::PpdInstant) -> bool {
-    let stamp = (settings.to_string(), doc);
+    let stamp = (settings.to_string(), doc, open.ppd_stamp.clone());
     let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
     let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp) || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now));
     if changed {
@@ -1842,6 +1842,47 @@ mod plate_cache_tests {
 #[cfg(test)]
 mod ppd_refresh_tests {
     use super::*;
+
+    #[test]
+    fn ppd_preview_stamp_refreshes_when_restored_metadata_matches() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        let path = std::env::temp_dir().join(format!("vc-preview-stamp-{}.ppd", std::process::id()));
+        let ppd = |width| format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[{width} 800]\"\n");
+        std::fs::write(&path, ppd(600)).unwrap();
+        app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
+        app.run("print.setup", json!({"settings": {"ppd": {"path": path, "pageSize": "A"}, "autoRotate": false}})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let info = open.ppd.1.clone();
+        let stamp = open.ppd_stamp.clone();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let dialogs = app.dialogs().unwrap();
+        let mut settings = on(&dialogs, settings_of).unwrap();
+        let original_settings = settings.clone();
+        let doc = app.session.active().map(|s| (s.uid, s.revision)).unwrap();
+        let now = crate::print::PpdInstant::now();
+        // Metadata describes the original file, but the preview reads an intervening edit.
+        std::fs::write(&path, ppd(900)).unwrap();
+        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert_eq!(open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap()["sheets"][0]["width"], 900.0);
+        std::fs::write(&path, ppd(600)).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(modified + std::time::Duration::from_secs(2)).unwrap();
+        open.ppd_watch = Default::default(); // Force a content poll on every platform.
+        load_ppd(&mut app, &dialogs, &mut open, &mut settings);
+        assert_eq!(open.ppd.1, info, "restored metadata compares equal");
+        assert_eq!(settings, original_settings);
+        assert_ne!(open.ppd_stamp, stamp);
+        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        let restored = open.preview.as_ref().unwrap().1.clone();
+        assert_eq!(restored.as_ref().as_ref().unwrap()["sheets"][0]["width"], 600.0);
+        assert!(!load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(Arc::ptr_eq(&restored, &open.preview.as_ref().unwrap().1));
+        // A missing file also changes the stamp and must replace a successful preview.
+        std::fs::remove_file(&path).unwrap();
+        load_ppd(&mut app, &dialogs, &mut open, &mut settings);
+        assert!(load_preview(&mut app, &mut open, &settings, doc, now));
+        assert!(open.preview.as_ref().unwrap().1.is_err());
+    }
 
     #[test]
     fn ppd_preview_read_failures_retry_independently_of_metadata() {
