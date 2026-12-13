@@ -610,14 +610,141 @@ const MAX_TIFF_ICC: u64 = 16 << 20;
 /// reads, as its bytes; `None` without one and for one over [`MAX_TIFF_ICC`] bytes.
 fn tiff_icc(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<Vec<u8>> {
     use tiff::tags::{Tag, Type, ValueBuffer};
+    tiff_icc_len(d)?;
     let mut ifd = d.image_ifd();
-    let entry = ifd.find_entry(Tag::IccProfile)?;
-    if !matches!(entry.field_type(), Type::UNDEFINED | Type::BYTE) || entry.count() == 0 || entry.count() > MAX_TIFF_ICC {
-        return None;
-    }
     let mut buf = ValueBuffer::empty(Type::UNDEFINED);
     ifd.find_tag_buf(Tag::IccProfile, &mut buf).ok()??;
     Some(buf.as_bytes().to_vec())
+}
+
+/// JPEG strip or tile storage read from the first TIFF directory: the largest decoded chunk's
+/// bytes outside the decoder's limits, and its compressed bytes plus tables within the limits.
+/// The declared chunk length is clamped to the file's length. When any chunk's JPEG (its
+/// JPEGTables followed by the chunk) is progressive, or its first scan carries fewer components
+/// than its frame, the decoder also holds two bytes a coefficient for each component of the whole
+/// chunk, with sides rounded up to 32 (the largest MCU); those bytes are outside the limits too.
+/// Returns `(0, 0)` for other compressions, and `None` when the JPEG headers can't be read within
+/// the steps [`oversized_tiff`] allows.
+pub fn tiff_jpeg_chunk_bytes(bytes: &[u8]) -> Option<(u64, u64)> {
+    use tiff::decoder::ChunkType;
+    use tiff::tags::Tag;
+    let mut d = tiff_decoder(bytes)?;
+    let (compression, compressed) = tiff_chunk_bytes(&mut d, bytes.len() as u64)?;
+    if compression != 7 {
+        return Some((0, 0));
+    }
+    let (w, h) = d.chunk_dimensions();
+    let samples = if planar(&mut d) { 1 } else { d.find_tag_unsigned::<u64>(Tag::SamplesPerPixel).ok()?.unwrap_or(1) };
+    let chunk_type = d.get_chunk_type();
+    // A strip may declare more rows than the image has.
+    let h = match chunk_type {
+        ChunkType::Strip => h.min(d.dimensions().ok()?.1),
+        ChunkType::Tile => h,
+    };
+    let tables = d.image_ifd().find_entry(Tag::JPEGTables).map_or(0, |entry| entry.count());
+    // The decoder reads the JPEGTables without their first and last two bytes, followed by each
+    // chunk after its first two bytes. The tables are read where the file holds them, without a
+    // copy; tables of another field type, or that run past the end of the file, can't be read.
+    let table_bytes = match last_entry(bytes, 347) {
+        None => &[][..],
+        Some((1 | 7, count, at)) => bytes.get(at..at.checked_add(usize::try_from(count).ok()?)?)?,
+        Some(_) => return None,
+    };
+    let table_part = table_bytes.get(2..table_bytes.len().saturating_sub(2)).unwrap_or_default();
+    let offsets = d.get_tag_u64_vec(match chunk_type {
+        ChunkType::Strip => Tag::StripOffsets,
+        ChunkType::Tile => Tag::TileOffsets,
+    });
+    let mut steps = 0u64;
+    let mut components = None::<u8>;
+    for at in offsets.ok()? {
+        let part = usize::try_from(at).ok().and_then(|at| bytes.get(at.checked_add(2)?..)).unwrap_or_default();
+        if let Some(n) = jpeg_coefficient_components([table_part, part], &mut steps)? {
+            components = Some(components.map_or(n, |c| c.max(n)));
+        }
+    }
+    let decoded = u64::from(w).checked_mul(u64::from(h))?.checked_mul(samples)?;
+    let pad = |n: u32| u64::from(n).div_ceil(32) * 32;
+    let coefficients = match components {
+        Some(n) => (pad(w) * pad(h)).checked_mul(2 * u64::from(n).max(samples))?,
+        None => 0,
+    };
+    Some((decoded.checked_add(coefficients)?, compressed.checked_add(tables)?))
+}
+
+/// The frame's component count when the JPEG decoder keeps coefficients for the whole image: a
+/// progressive frame, or a sequential one whose first scan carries fewer components than the
+/// frame. `Some(None)` for an interleaved sequential frame and for headers without a frame and a
+/// scan. The JPEG is the bytes after its start-of-image marker, `parts[0]` followed by `parts[1]`,
+/// read as [`jpeg_frames`] reads them; `None` when `steps` runs past [`MAX_JPEG_HEADER_STEPS`].
+fn jpeg_coefficient_components(parts: [&[u8]; 2], steps: &mut u64) -> Option<Option<u8>> {
+    let byte = |i: usize| match i.checked_sub(parts[0].len()) {
+        None => parts[0].get(i).copied(),
+        Some(j) => parts[1].get(j).copied(),
+    };
+    let u16_at = |i: usize| Some(u16::from_be_bytes([byte(i)?, byte(i.checked_add(1)?)?]));
+    let mut p = 0usize;
+    // The frame's components, and whether it is progressive.
+    let mut frame = None::<(u8, bool)>;
+    loop {
+        *steps += 1;
+        if *steps > MAX_JPEG_HEADER_STEPS {
+            return None;
+        }
+        let Some(b) = byte(p) else { return Some(None) };
+        p += 1;
+        if b != 0xFF {
+            continue;
+        }
+        while matches!(byte(p), Some(0xFF | 0)) {
+            p += 1;
+            *steps += 1;
+            if *steps > MAX_JPEG_HEADER_STEPS {
+                return None;
+            }
+        }
+        let Some(marker) = byte(p) else { return Some(None) };
+        p += 1;
+        if marker == 0xD9 {
+            return Some(None);
+        }
+        if marker == 0xDA {
+            // Length (2 bytes), then the number of components in the scan.
+            let (Some((components, progressive)), Some(scan)) = (frame, byte(p.saturating_add(2))) else { return Some(None) };
+            return Some((progressive || scan < components).then_some(components));
+        }
+        let Some(len) = u16_at(p) else { return Some(None) };
+        if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF)
+            && let Some(components) = byte(p.saturating_add(7))
+        {
+            frame = Some((components, matches!(marker, 0xC2 | 0xC6 | 0xCA | 0xCE)));
+        }
+        if len < 2 {
+            return Some(None);
+        }
+        p = p.saturating_add(usize::from(len));
+    }
+}
+
+/// The largest declared strip or tile length of an uncompressed TIFF's first image, clamped to
+/// the file's length; zero for other compressions. Compression 1 and an absent tag are uncompressed.
+/// `tiff` checks this length against its intermediate limit even though it streams these bytes
+/// into its output without allocating a chunk buffer.
+pub fn tiff_uncompressed_chunk_bytes(bytes: &[u8]) -> Option<u64> {
+    let (compression, largest) = tiff_chunk_bytes(&mut tiff_decoder(bytes)?, bytes.len() as u64)?;
+    Some(if compression == 1 { largest } else { 0 })
+}
+
+/// The first directory's compression and largest declared chunk length, at most `file_len`.
+fn tiff_chunk_bytes(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>, file_len: u64) -> Option<(u16, u64)> {
+    use tiff::decoder::ChunkType;
+    use tiff::tags::Tag;
+    let compression = d.find_tag_unsigned::<u16>(Tag::Compression).ok()?.unwrap_or(1);
+    let tag = match d.get_chunk_type() {
+        ChunkType::Strip => Tag::StripByteCounts,
+        ChunkType::Tile => Tag::TileByteCounts,
+    };
+    Some((compression, d.get_tag_u64_vec(tag).ok()?.into_iter().max()?.min(file_len)))
 }
 
 /// The ICC profile of TIFF `bytes`' first image (tag 34675), up to [`MAX_TIFF_ICC`] bytes whatever
@@ -625,6 +752,75 @@ fn tiff_icc(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<Vec<u8>> {
 pub fn tiff_icc_profile(bytes: &[u8]) -> Option<Vec<u8>> {
     let (_, mut d) = tiff(bytes)?;
     tiff_icc(&mut d)
+}
+
+/// The byte length of a supported ICC tag, without reading its payload.
+fn tiff_icc_len(d: &mut tiff::decoder::Decoder<Cursor<&[u8]>>) -> Option<u64> {
+    use tiff::tags::{Tag, Type};
+    let ifd = d.image_ifd();
+    let entry = ifd.find_entry(Tag::IccProfile)?;
+    (matches!(entry.field_type(), Type::UNDEFINED | Type::BYTE) && (1..=MAX_TIFF_ICC).contains(&entry.count())).then_some(entry.count())
+}
+
+/// The bytes in TIFF `bytes`' supported ICC profile, without materializing the tag. `None`
+/// for other images, absent or invalid tags, and profiles over the supported size limit.
+pub fn tiff_icc_profile_len(bytes: &[u8]) -> Option<u64> {
+    let (_, mut d) = tiff(bytes)?;
+    tiff_icc_len(&mut d)
+}
+
+/// [`tiff_icc_profile_len`] when the profile's bytes lie within the file: held in the entry
+/// itself (four bytes or fewer), or at an offset where all of them can be read. The decoder uses
+/// the last ICCProfile entry of the first directory, so its offset is read from that entry.
+/// `None` for a profile that [`tiff_icc_profile_len`] does not give and for one that runs past
+/// the end of the file.
+pub fn tiff_icc_profile_stored_len(bytes: &[u8]) -> Option<u64> {
+    let len = tiff_icc_profile_len(bytes)?;
+    let (_, _, at) = last_entry(bytes, 34675)?;
+    (u64::try_from(at).ok()?.checked_add(len)? <= bytes.len() as u64).then_some(len)
+}
+
+/// The last entry of `tag` in the first directory of TIFF `bytes` whose field type the decoder
+/// knows, which is the entry the decoder keeps: its field type, its number of values, and where
+/// its values are (in the entry when they fit in its last four bytes, otherwise where those bytes
+/// point). `None` without one, and for bytes that aren't a TIFF (a BigTIFF included).
+fn last_entry(bytes: &[u8], tag: u16) -> Option<(u16, u64, usize)> {
+    let le = bytes.starts_with(b"II*\0");
+    if !le && !bytes.starts_with(b"MM\0*") {
+        return None;
+    }
+    let u16_at = |at: usize| -> Option<u16> {
+        let b: [u8; 2] = bytes.get(at..at.checked_add(2)?)?.try_into().ok()?;
+        Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let b: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    };
+    // The bytes one value of each field type takes; 0 for types the decoder doesn't know.
+    let width_of = |ty: u16| -> u64 {
+        match ty {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 | 16..=18 => 8,
+            _ => 0,
+        }
+    };
+    let ifd = usize::try_from(u32_at(4)?).ok()?;
+    let mut found = None;
+    for i in 0..usize::from(u16_at(ifd)?) {
+        let e = ifd.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        let (Some(t), Some(ty), Some(count)) = (u16_at(e), u16_at(e.checked_add(2)?), u32_at(e.checked_add(4)?)) else { break };
+        if t != tag || width_of(ty) == 0 {
+            continue;
+        }
+        let count = u64::from(count);
+        let value = e.checked_add(8)?;
+        let at = if width_of(ty).checked_mul(count).is_some_and(|n| n <= 4) { value } else { usize::try_from(u32_at(value)?).ok()? };
+        found = Some((ty, count, at));
+    }
+    found
 }
 
 /// The ICC profile of a JPEG, put together from all its numbered `ICC_PROFILE` APP2 segments;
@@ -1825,6 +2021,54 @@ mod tests {
         put(&mut f, 0, word);
         f.extend(tail);
         f
+    }
+
+    #[test]
+    fn tiff_profile_lengths_reject_unsupported_tags_without_reading_payloads() {
+        let big = false;
+        let base = vec![
+            (256, 4, vec![1]),
+            (257, 4, vec![1]),
+            (258, 3, vec![8]),
+            (262, 3, vec![1]),
+            (273, 4, vec![if big { 16 } else { 8 }]),
+            (277, 3, vec![1]),
+            (278, 4, vec![1]),
+            (279, 4, vec![1]),
+        ];
+        assert!(tiff_icc_profile_len(&tiff_file(big, &base, &[90])).is_none());
+        for (ty, payload) in [(1, vec![10, 20, 30]), (7, vec![10, 20, 30]), (3, vec![10, 20, 30]), (7, vec![])] {
+            let mut entries = base.clone();
+            entries.push((34675, ty, payload.clone()));
+            let bytes = tiff_file(big, &entries, &[90]);
+            let supported = matches!(ty, 1 | 7) && !payload.is_empty();
+            let len = tiff_icc_profile_len(&bytes);
+            assert_eq!(len.is_some(), supported);
+            if supported {
+                assert_eq!(len, Some(payload.len() as u64));
+                // A profile of four bytes or fewer is held in the entry itself.
+                assert_eq!(tiff_icc_profile_stored_len(&bytes), len);
+                assert_eq!(tiff_icc_profile(&bytes), Some(payload.iter().map(|&v| v as u8).collect()));
+            } else {
+                assert!(tiff_icc_profile_stored_len(&bytes).is_none());
+            }
+        }
+        // Point a supported out-of-line tag beyond EOF: its size can still be read safely.
+        let mut entries = base;
+        entries.push((34675, 7, vec![10; 16]));
+        let mut bytes = tiff_file(big, &entries, &[90]);
+        assert_eq!(tiff_icc_profile_stored_len(&bytes), Some(16));
+        bytes.truncate(bytes.len() - 16);
+        assert_eq!(tiff_icc_profile_len(&bytes), Some(16));
+        assert!(tiff_icc_profile_stored_len(&bytes).is_none());
+        assert!(tiff_icc_profile(&bytes).is_none());
+        // One byte short of the declared length is outside the file too.
+        let mut short = tiff_file(big, &entries, &[90]);
+        short.truncate(short.len() - 1);
+        assert!(tiff_icc_profile_stored_len(&short).is_none());
+        // The profile reader continues to reject BigTIFF headers.
+        assert!(tiff_icc_profile_len(&tiff_file(true, &entries, &[90])).is_none());
+        assert!(tiff_icc_profile_len(b"not an image").is_none());
     }
 
     /// A JPEG of four components whose progressive frame header declares `w` × `h` pixels, with a
