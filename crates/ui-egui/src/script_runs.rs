@@ -77,10 +77,11 @@ pub fn poll(app: &mut VectorcraftApp) {
                 app.status(format!("Ran {name}"));
             }
             // What the script's Copy or Cut left on the clipboard is offered to other apps, as
-            // Edit › Copy does.
+            // Edit › Copy does. The SVG is left out when it would name a linked image's file outside
+            // the read roots the run came in.
             if report["copied"] == true {
                 let limit = limited.then(|| app.ui.status.clone());
-                app.publish_clipboard(false);
+                app.publish_script_copy(report["copySvgRefused"] == true);
                 // The limit's message is set again, so the notes of the Copy's formats do not
                 // replace it, whether they are written later or at once (while the worker has a
                 // save, an export, a print or a recovery copy to finish). A write failure reported

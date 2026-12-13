@@ -13,6 +13,8 @@ fn laid_out_again(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: b
     let mut set = TextObject { kind: TextKind::Point, ..t.clone() };
     for p in std::iter::once(&mut set.para).chain(set.paras.iter_mut()) {
         p.mojikumi = Mojikumi::None;
+        p.mojikumi_before_roman = None;
+        p.mojikumi_after_roman = None;
         p.justification = JustificationOptions::default();
     }
     if !kerning {
@@ -90,6 +92,37 @@ fn japanese_type_with_mojikumi_is_laid_out_again() {
     let mut none = point("「かな」、漢字とLatin。");
     none.para.mojikumi = Mojikumi::None;
     assert_eq!(layouts_again(&none, true), 0);
+}
+
+#[test]
+fn live_svg_preserves_custom_mojikumi_gaps_with_the_none_preset() {
+    let mut t = point("雅A楽");
+    t.para.mojikumi = Mojikumi::None;
+    let (plain, _) = export_layouts_again(vec![t.clone()]);
+    assert!(plain.contains(">雅A楽</tspan>"), "{plain}");
+
+    t.para.mojikumi_before_roman = Some(500);
+    t.para.mojikumi_after_roman = Some(750);
+    let lay = vectorcraft_text::layout(FontDb::global(), &t);
+    assert_eq!(lay.glyphs.len(), 3);
+    let mut plain_text = t.clone();
+    plain_text.para.mojikumi_before_roman = None;
+    plain_text.para.mojikumi_after_roman = None;
+    let plain_lay = vectorcraft_text::layout(FontDb::global(), &plain_text);
+    assert_eq!(reader_advances(&t, &lay, true), reader_advances(&plain_text, &plain_lay, true));
+    assert_eq!(layouts_again(&t, true), 1);
+    let (spaced, again) = export_layouts_again(vec![t]);
+    assert_eq!(again, 1, "{spaced}");
+    for (letter, glyph) in ["雅", "A", "楽"].into_iter().zip(&lay.glyphs) {
+        let end = spaced.find(&format!(">{letter}</tspan>")).unwrap();
+        let tag = &spaced[..end];
+        let tag = &tag[tag.rfind("<tspan").unwrap()..];
+        for (axis, expected) in [("x", glyph.origin.x), ("y", glyph.origin.y)] {
+            let attr = format!("{axis}=\"");
+            let value = tag.split_once(&attr).unwrap().1.split('"').next().unwrap().parse::<f64>().unwrap();
+            assert!((value - expected).abs() < 0.001, "{letter} {axis}: {value} != {expected}");
+        }
+    }
 }
 
 /// A middle dot is a character the Mojikumi sets space: type holding only middle dots is laid out

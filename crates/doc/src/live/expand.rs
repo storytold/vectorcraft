@@ -232,15 +232,16 @@ pub(crate) fn mesh_warp_image_with(
     if let Some(e) = g.extras_if_any() {
         e.colorize = None;
         e.colorize_overprint = false;
+        e.colorize_opaque = false;
         e.image_quad = None;
         e.embedded_profile = false;
     }
     if mesh_warp_cost(k) > MAX_GENERATED {
         return g;
     }
-    // A grayscale image's fill color colorizes each piece, overprinting as the image's does; the
-    // group of pieces takes none.
-    let (colorize, colorize_overprint) = (n.extras().colorize.clone(), n.extras().colorize_overprint);
+    // A grayscale image's fill color colorizes each piece, overprinting and opaque as the image's
+    // does; the group of pieces takes none.
+    let (colorize, colorize_overprint, colorize_opaque) = (n.extras().colorize.clone(), n.extras().colorize_overprint, n.extras().colorize_opaque);
     // Each piece shows what the image shows: its color mask's masked pixels, and its inks through
     // the profile it shows them through.
     let (color_mask, embedded_profile) = (n.extras().color_mask.clone(), n.extras().embedded_profile);
@@ -276,6 +277,7 @@ pub(crate) fn mesh_warp_image_with(
                 image.extras_mut().pixelated = pixelated;
                 image.extras_mut().colorize = colorize.clone();
                 image.extras_mut().colorize_overprint = colorize_overprint;
+                image.extras_mut().colorize_opaque = colorize_opaque;
                 image.extras_mut().color_mask = color_mask.clone();
                 image.extras_mut().embedded_profile = embedded_profile;
                 if masked {
@@ -407,16 +409,39 @@ pub fn is_drawn_live(n: &Node) -> bool {
 /// Mesh tessellation as flat-filled paths (no stroke): each patch cut `n`×`n`, its quads joined
 /// where the colour hardly changes ([`GradientMesh::pieces`]).
 pub fn mesh_quad_nodes(m: &GradientMesh, n: usize) -> Vec<Node> {
-    let sources = crate::symbol_overrides::source_inks(|| m.points.iter().map(|p| (p.color, None)).collect());
+    let mut patch = None;
+    let mut sources = None;
     m.pieces(n)
         .into_iter()
         .map(|q| {
+            // Pieces of one patch share attribution, including after envelopes move them.
+            if patch != Some(q.patch) {
+                let (r, c) = q.patch;
+                sources = crate::symbol_overrides::source_inks(|| {
+                    [m.idx(r, c), m.idx(r, c + 1), m.idx(r + 1, c), m.idx(r + 1, c + 1)]
+                        .into_iter()
+                        .map(|i| {
+                            let p = &m.points[i];
+                            (p.color, p.swatch.clone().filter(|_| p.tint > 0.0))
+                        })
+                        .collect()
+                });
+                patch = Some(q.patch);
+            }
+            let lost = sources
+                .as_ref()
+                .filter(|s| matches!(q.paint, Paint::Solid { swatch: None, .. }) && s.iter().any(|(_, name)| name.is_some()))
+                .cloned();
             let mut ap = Appearance::default();
-            let mut fl = FillLayer::new(Paint::solid(q.color));
+            let mut fl = FillLayer::new(q.paint);
             fl.source_inks = sources.clone();
             fl.opacity = q.opacity;
             ap.items.push(AppearanceItem::Fill(fl));
-            Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap)
+            let mut node = Node::path(NodeId(0), PathData::single(SubPath::polyline(&q.pts, true)), ap);
+            if lost.is_some() {
+                node.extras_mut().mesh_ink_sources = lost;
+            }
+            node
         })
         .collect()
 }

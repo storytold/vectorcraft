@@ -221,7 +221,7 @@ Tool options: double-clicking a tool button runs `tool.options {tool}`. For `gra
 for `eyedropper` it opens Eyedropper Options, an `eyedropperOptions` dialog (fields `sampleSize` 1/3/5, `pickUp` and
 `apply`, the attribute trees of `eyedropper.setOptions`) whose `ui.dialog.confirm` runs `eyedropper.setOptions` (what
 `appearance.copyFrom` copies). For `hand` it fits the artboard in the window (`view.fitArtboard`) and for `zoom` it
-shows 100% (`view.actualSize`). For `rotate`, `scale`, `reflect` and `shear` it opens the same dialog as Object ›
+shows 100% (`view.actualSize`). For `rotateView` it resets the view's rotation (`view.rotateReset`). For `rotate`, `scale`, `reflect` and `shear` it opens the same dialog as Object ›
 Transform (`key` in `ui.inspect`: `object.<tool>`, such as `object.rotate`), or fails with `nothing selected`.
 The returned `dialog` field holds `rotate`, `scale`, `reflect` or `shear`, respectively. For `selection`, `directSelection` and
 `groupSelection` it opens the Move dialog (`key` in `ui.inspect`: `object.move`), with the same failure, and returns
@@ -300,7 +300,7 @@ Edit or Apply Colors runs `ui.recolorDialog {colors, library?}` with the harmony
 recolours as usual; with nothing selected the colours themselves are the rows and `ui.dialog.confirm` saves them as a
 new colour group (`swatch.newGroup`, named by the `groupName` field).
 
-Color panel options: `ui.colorPanel {mode?, options?, recentColors?, rgbPercent?}` picks the panel's mode as its
+Color panel options: `ui.colorPanel {mode?, options?, recentColors?, rgbPercent?, popup?}` picks the panel's mode as its
 panel menu does (`grayscale`, `rgb`, `hsb`, `cmyk` or `websafe`; the active color converts to the mode's model as one
 undo step, and a rejected conversion leaves the previous mode selected), shows (`options: true`) or hides (`false`)
 the options, and checks (`recentColors: true`) or unchecks
@@ -309,13 +309,15 @@ while the row is hidden, and the Swatches panel keeps its own row. `rgbPercent: 
 in percent and `false` shows them from 0 to 255, as a double-click right of an RGB field switches them; the color does
 not change, and Web Safe RGB and the hex field stay in 0 to 255. The color mixer in the popovers of the Fill and
 Stroke chips (Control bar and Properties panel) and the gradient stop dialog show the Color panel's rows and follow
-the same setting. It answers `{mode, options, recentColors, rgbPercent,
+the same mode and `rgbPercent`. They have their own `options` and `recentColors`, shown to begin with, which
+`popup: true` sets and answers instead of the Color panel's; the gradient stop dialog has no Recent Colors row, so
+`recentColors` does not change it. `ui.colorPanel` answers `{mode, options, recentColors, rgbPercent,
 shown}`: `mode` is null until a mode is picked, and `shown` is the mode the panel shows the color in, or `tint` for a
-tint of a global or spot swatch. Another mode, `lab` included, answers an error, as does an `options`, `recentColors`
-or `rgbPercent` value that is not true or false. The desktop app keeps the four settings with its preferences, and
-`ui.inspect` reports them as `ui.color_mode`, `ui.color_hide_options`, `ui.color_show_recent_colors` and
-`ui.color_rgb_percent`. `ui.colorRgbPercent {}` (Toggle RGB Percent in the command palette and Keyboard Shortcuts)
-switches R, G and B between percent and 0 to 255 and answers true when they show in percent; a parameter answers an
+tint of a global or spot swatch. Another mode, `lab` included, answers an error, as does an `options`, `recentColors`,
+`rgbPercent` or `popup` value that is not true or false. The desktop app keeps the settings with its preferences, and
+`ui.inspect` reports the Color panel's as `ui.color_panel` (`mode`, `hideOptions`, `recentColors`, `rgbPercent`) and
+the pop-ups' as `ui.color_popup` (`hideOptions`, `recentColors`). `ui.colorRgbPercent {}` (Toggle RGB Percent in the
+command palette and Keyboard Shortcuts) switches R, G and B between percent and 0 to 255 and answers true when they show in percent; a parameter answers an
 error and changes nothing.
 
 Swatch Strip panel (`window.panel {panel: "swatchStrip"}`): a None chip, then the document's color swatches (the
@@ -952,6 +954,8 @@ center and 8 the bottom right, and `clip`; `align` and `clip` take input only wh
 `ui.dialog.confirm` runs `links.placementOptions` with them as
 one undo step, on the images the dialog opened on even when the selection has changed since. After that document is
 reverted, or after an Undo or Redo in it, the confirm is refused and the dialog stays open; reopen it to continue.
+`ui.dialog.confirm` refuses an `align` outside the integer range 0 to 8 and leaves the dialog open unless `preserve` is
+`bounds`, in which case OK omits that `align` from `links.placementOptions` and keeps the saved alignment.
 
 Relink: the Links panel's Relink… button and flyout item (or `ui.relinkDialog {ids?}` for agents) open the `relink`
 dialog for the selected images and placed documents (fields `ids`, `links`: `[{name, ids}]`, one row per linked file,

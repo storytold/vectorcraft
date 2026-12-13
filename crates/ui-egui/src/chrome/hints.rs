@@ -12,6 +12,9 @@ use craft::ui::style::Span;
 /// The key of the bottom slot that holds the hint bar.
 pub const HINT_SLOT: craft::ui::runtime::env::SlotKey = "hints";
 
+/// What the gestures of `tool` do, as (text, bold) segments with the gestures bold and a `|` between two of them.
+/// A hint describes the tool with its default options.
+/// Keys are written as shortcuts are ("Alt+Click"); [`shown_segments`] names them for the platform.
 fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
     Some(match tool {
         "dimension" => &[
@@ -80,7 +83,41 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Esc", true),
             (" to finish", false),
         ],
-        "type" => &[
+        "addAnchor" => {
+            &[("Click", true), (" a path to add an anchor point  |  ", false), ("Alt+Click", true), (" an anchor point to remove it", false)]
+        }
+        "deleteAnchor" => {
+            &[("Click", true), (" an anchor point to remove it  |  ", false), ("Alt+Click", true), (" a path to add an anchor point", false)]
+        }
+        "anchorPoint" => &[
+            ("Click", true),
+            (" a smooth point to make it a corner  |  ", false),
+            ("Drag", true),
+            (" a point to pull out its handles  |  ", false),
+            ("Drag a handle", true),
+            (" to move it on its own", false),
+        ],
+        vectorcraft_tools::quickpen::ID => &[
+            ("Click", true),
+            (" to add a point  |  ", false),
+            ("Alt", true),
+            (" pressed and let go on its own switches between lines and arcs  |  ", false),
+            ("Click the first point", true),
+            (" to close  |  ", false),
+            ("Enter", true),
+            (" to finish", false),
+        ],
+        vectorcraft_tools::addons::smart_pen::ID => &[
+            ("Click", true),
+            (" to add a point  |  ", false),
+            ("Drag", true),
+            (" to add a smooth point  |  ", false),
+            ("Tab", true),
+            (" to make the last segment straight or curved  |  ", false),
+            ("Enter", true),
+            (" to finish", false),
+        ],
+        "type" | "verticalType" => &[
             ("Click", true),
             (" to create point type  |  ", false),
             ("Drag", true),
@@ -88,7 +125,115 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Esc", true),
             (" to exit editing", false),
         ],
-        "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" => &[
+        "areaType" | "verticalAreaType" => &[
+            ("Click", true),
+            (" a closed path to type inside it  |  ", false),
+            ("Alt+Click", true),
+            (" to type along it  |  ", false),
+            ("Esc", true),
+            (" to exit editing", false),
+        ],
+        "typeOnPath" | "verticalTypeOnPath" => &[
+            ("Click", true),
+            (" a path to type along it  |  ", false),
+            ("Alt+Click", true),
+            (" to type inside a closed path  |  ", false),
+            ("Esc", true),
+            (" to exit editing", false),
+        ],
+        vectorcraft_tools::touchtype::ID => &[
+            ("Click", true),
+            (" a character to select it  |  ", false),
+            ("Drag", true),
+            (" to move it  |  ", false),
+            ("Drag a handle", true),
+            (" to scale or rotate it", false),
+        ],
+        "magicWand" => &[
+            ("Click", true),
+            (" an object to select similar ones  |  ", false),
+            ("Shift+Click", true),
+            (" to add  |  ", false),
+            ("Alt+Click", true),
+            (" to remove  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "lasso" => &[
+            ("Drag", true),
+            (" around anchor points to select them  |  ", false),
+            ("Shift+Drag", true),
+            (" to add  |  ", false),
+            ("Alt+Drag", true),
+            (" to remove", false),
+        ],
+        vectorcraft_tools::addons::enclosing_lasso::ID => &[
+            ("Drag", true),
+            (" around whole objects to select them  |  ", false),
+            ("Shift+Drag", true),
+            (" to add  |  ", false),
+            ("Alt+Drag", true),
+            (" to remove", false),
+        ],
+        vectorcraft_tools::addons::polygonal_lasso::ID => &[
+            ("Click", true),
+            (" to set the corners of a loop around anchor points  |  ", false),
+            ("Double-click", true),
+            (" to close it  |  ", false),
+            ("Delete", true),
+            (" to remove the last corner", false),
+        ],
+        "lineSegment" => &[
+            ("Drag", true),
+            (" to draw  |  ", false),
+            ("Shift+Drag", true),
+            (" in 45° steps  |  ", false),
+            ("Alt+Drag", true),
+            (" from center  |  ", false),
+            ("Click", true),
+            (" for exact size", false),
+        ],
+        "arc" => &[
+            ("Drag", true),
+            (" to draw  |  ", false),
+            ("Up or Down", true),
+            (" while dragging to change the curve  |  ", false),
+            ("C", true),
+            (" while dragging to open or close it  |  ", false),
+            ("Click", true),
+            (" for exact size", false),
+        ],
+        "spiral" => &[
+            ("Drag", true),
+            (" to draw  |  ", false),
+            ("Up or Down", true),
+            (" while dragging to change the number of segments  |  ", false),
+            ("Click", true),
+            (" for exact size", false),
+        ],
+        "rectangularGrid" | "polarGrid" => &[
+            ("Drag", true),
+            (" to draw  |  ", false),
+            ("Shift+Drag", true),
+            (" to constrain proportions  |  ", false),
+            ("Alt+Drag", true),
+            (" from center  |  ", false),
+            ("Arrow keys", true),
+            (" while dragging to change the number of dividers  |  ", false),
+            ("Click", true),
+            (" for exact size", false),
+        ],
+        vectorcraft_tools::three_point_arc::ID => &[
+            ("Click", true),
+            (" the two ends, then a point to shape the arc  |  ", false),
+            ("Shift+Click", true),
+            (" to set the second end in 45° steps  |  ", false),
+            ("Esc", true),
+            (" to start over  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "rectangle" | "roundedRectangle" | "ellipse" => &[
             ("Drag", true),
             (" to draw  |  ", false),
             ("Shift+Drag", true),
@@ -98,6 +243,153 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Click", true),
             (" for exact size", false),
         ],
+        "polygon" | "star" => &[
+            ("Drag", true),
+            (" from the center to draw  |  ", false),
+            ("Shift+Drag", true),
+            (" to keep it upright  |  ", false),
+            ("Up or Down", true),
+            (" while dragging to change the number of sides or points  |  ", false),
+            ("Click", true),
+            (" for exact size", false),
+        ],
+        vectorcraft_tools::circle::ID => &[
+            ("Drag", true),
+            (" to draw  |  ", false),
+            ("Click", true),
+            (" two points to draw a circle, or press the second and drag to a third  |  ", false),
+            ("Shift+Drag", true),
+            (" in 45° steps  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        vectorcraft_tools::curvature_circle::ID => &[
+            ("Click", true),
+            (" a curve to draw the circle that fits it there  |  ", false),
+            ("Shift+Click", true),
+            (" for the other side of the curve  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "flare" => &[
+            ("Drag", true),
+            (" to draw the center, then click to place the other end  |  ", false),
+            ("Up or Down", true),
+            (" while dragging to change the number of rays  |  ", false),
+            ("Click", true),
+            (" for options", false),
+        ],
+        "paintbrush" => &[
+            ("Drag", true),
+            (" to paint a stroke  |  ", false),
+            ("Alt", true),
+            (" as you release to close the path  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "blobBrush" => &[
+            ("Drag", true),
+            (" to paint a filled shape  |  ", false),
+            ("Shift+Drag", true),
+            (" to paint level or upright  |  ", false),
+            ("Alt+Drag", true),
+            (" to smooth selected paths  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "shaper" => &[
+            ("Drag", true),
+            (" to sketch a line, rectangle, ellipse or polygon  |  ", false),
+            ("Scribble", true),
+            (" over shapes to merge or remove their areas  |  ", false),
+            ("Click", true),
+            (" a merged shape to select it", false),
+        ],
+        "pencil" => &[
+            ("Drag", true),
+            (" to draw a path  |  ", false),
+            ("Shift+Drag", true),
+            (" to draw a straight line in 45° steps  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "smooth" => &[("Drag", true), (" along a selected path to smooth it  |  ", false), ("Double-click the tool", true), (" for options", false)],
+        "pathEraser" => &[("Drag", true), (" along a selected path to erase that part of it", false)],
+        "join" => &[
+            ("Drag", true),
+            (" over the ends of open paths to join them  |  ", false),
+            ("Drag", true),
+            (" over ends that cross to trim and join them", false),
+        ],
+        "eraser" => &[
+            ("Drag", true),
+            (" over art to erase it  |  ", false),
+            ("Shift+Drag", true),
+            (" in 45° steps  |  ", false),
+            ("Alt+Drag", true),
+            (" to erase inside a rectangle  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "scissors" => &[("Click", true), (" a path to split it there  |  ", false), ("Alt+Click", true), (" a path to add an anchor point", false)],
+        "knife" => &[
+            ("Drag", true),
+            (" across shapes to cut them  |  ", false),
+            ("Alt+Drag", true),
+            (" to cut along a straight line  |  ", false),
+            ("Alt+Shift+Drag", true),
+            (" in 45° steps", false),
+        ],
+        vectorcraft_tools::addons::trim::ID => &[
+            ("Click", true),
+            (" part of a path to remove it up to the next crossings  |  ", false),
+            ("Drag", true),
+            (" across parts to remove them  |  ", false),
+            ("Alt+Drag", true),
+            (" to remove the parts a rectangle touches", false),
+        ],
+        "mirrorCut" => &[
+            ("Drag", true),
+            (" the axis across selected paths to cut and mirror them  |  ", false),
+            ("Alt", true),
+            (" as you release to keep the other side  |  ", false),
+            ("Esc", true),
+            (" cancels", false),
+        ],
+        "lineCut" => &[
+            ("Drag", true),
+            (" across selected paths to cut them along a line  |  ", false),
+            ("Shift+Drag", true),
+            (" in 45° steps  |  ", false),
+            ("Esc", true),
+            (" cancels", false),
+        ],
+        "rectCut" => &[
+            ("Drag", true),
+            (" over selected paths to crop them to a rectangle  |  ", false),
+            ("Shift+Drag", true),
+            (" to constrain proportions  |  ", false),
+            ("Alt+Drag", true),
+            (" from center  |  ", false),
+            ("Esc", true),
+            (" cancels", false),
+        ],
+        "reshape" => &[
+            ("Click", true),
+            (" a selected path to set the point that moves  |  ", false),
+            ("Shift+Click", true),
+            (" to add or remove more  |  ", false),
+            ("Drag", true),
+            (" a point to stretch the path", false),
+        ],
+        "freeTransform" => &[
+            ("Drag a handle", true),
+            (" to transform the selection  |  ", false),
+            ("Drag outside a corner", true),
+            (" to rotate it in the Free Transform mode  |  ", false),
+            ("Cmd", true),
+            (" while dragging a handle to distort or shear", false),
+        ],
         "rotate" | "reflect" | "scale" | "shear" => &[
             ("Click", true),
             (" to set the reference point  |  ", false),
@@ -105,6 +397,244 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             (" to transform  |  ", false),
             ("Alt+Click", true),
             (" for exact values", false),
+        ],
+        "shapeBuilder" => &[
+            ("Drag", true),
+            (" across areas of selected paths to merge them  |  ", false),
+            ("Shift+Drag", true),
+            (" to merge the areas a rectangle touches  |  ", false),
+            ("Alt+Click", true),
+            (" to remove an area  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "fillArea" => {
+            &[("Click", true), (" an area that paths enclose to fill it  |  ", false), ("Double-click the tool", true), (" for options", false)]
+        }
+        "livePaintBucket" => &[
+            ("Click or drag", true),
+            (" over areas to paint them  |  ", false),
+            ("Shift+Click", true),
+            (" to paint strokes instead of fills, or the other way around  |  ", false),
+            ("Alt+Click", true),
+            (" an object to pick up its paint  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "livePaintSelection" => &[
+            ("Click", true),
+            (" part of a Live Paint group to select it  |  ", false),
+            ("Shift+Click", true),
+            (" to add or remove more  |  ", false),
+            ("Drag", true),
+            (" to select the parts a rectangle touches  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "perspectiveGrid" => &[
+            ("Drag", true),
+            (" the grid's handles to change it  |  ", false),
+            ("Click", true),
+            (" a face of the plane widget to draw on that plane  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "mesh" => &[
+            ("Click", true),
+            (" a filled object to add a mesh point  |  ", false),
+            ("Drag", true),
+            (" a mesh point or its handles to reshape the mesh  |  ", false),
+            ("Alt+Click", true),
+            (" a mesh point to remove it", false),
+        ],
+        "measure" => &[("Drag", true), (" between two points to measure  |  ", false), ("Shift+Drag", true), (" in 45° steps", false)],
+        vectorcraft_tools::addons::measure_inspect::ID => &[
+            ("Drag", true),
+            (" between two points to measure  |  ", false),
+            ("Shift+Drag", true),
+            (" in 45° steps  |  ", false),
+            ("Point at a path", true),
+            (" to read its lengths and area", false),
+        ],
+        "objectsOnPath" => {
+            &[("Click", true), (" a path to attach the selected objects to it  |  ", false), ("Double-click the tool", true), (" for options", false)]
+        }
+        "symbolSprayer" => &[
+            ("Click or drag", true),
+            (" to spray symbols  |  ", false),
+            ("Alt+Drag", true),
+            (" to remove them  |  ", false),
+            ("[ or ]", true),
+            (" to size the brush  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        "symbolShifter" => &[
+            ("Drag", true),
+            (" over symbols to move them  |  ", false),
+            ("Shift+Click", true),
+            (" to bring them forward  |  ", false),
+            ("Alt+Shift+Click", true),
+            (" to send them backward  |  ", false),
+            ("[ or ]", true),
+            (" to size the brush", false),
+        ],
+        "symbolScruncher" => &[
+            ("Click or drag", true),
+            (" over symbols to pull them together  |  ", false),
+            ("Alt+Drag", true),
+            (" to push them apart  |  ", false),
+            ("[ or ]", true),
+            (" to size the brush", false),
+        ],
+        "symbolSizer" => &[
+            ("Click or drag", true),
+            (" over symbols to enlarge them  |  ", false),
+            ("Alt+Drag", true),
+            (" to shrink them  |  ", false),
+            ("[ or ]", true),
+            (" to size the brush", false),
+        ],
+        "symbolSpinner" => {
+            &[("Drag", true), (" over symbols to turn them with the pointer  |  ", false), ("[ or ]", true), (" to size the brush", false)]
+        }
+        "symbolStainer" => &[
+            ("Click or drag", true),
+            (" over symbols to tint them with the fill color  |  ", false),
+            ("Alt+Drag", true),
+            (" to reduce the tint  |  ", false),
+            ("[ or ]", true),
+            (" to size the brush", false),
+        ],
+        "symbolScreener" => &[
+            ("Click or drag", true),
+            (" over symbols to make them more transparent  |  ", false),
+            ("Alt+Drag", true),
+            (" to make them more opaque  |  ", false),
+            ("[ or ]", true),
+            (" to size the brush", false),
+        ],
+        "symbolStyler" => &[
+            ("Click or drag", true),
+            (" over symbols to apply a graphic style's fill  |  ", false),
+            ("Alt+Drag", true),
+            (" to remove their fill and stroke overrides  |  ", false),
+            ("[ or ]", true),
+            (" to size the brush", false),
+        ],
+        "columnGraph" | "stackedColumnGraph" | "barGraph" | "stackedBarGraph" | "lineGraph" | "areaGraph" | "scatterGraph" | "pieGraph"
+        | "radarGraph" => &[
+            ("Drag", true),
+            (" to draw  |  ", false),
+            ("Shift+Drag", true),
+            (" to constrain proportions  |  ", false),
+            ("Alt+Drag", true),
+            (" from center  |  ", false),
+            ("Click", true),
+            (" for exact size", false),
+        ],
+        "slice" => &[
+            ("Drag", true),
+            (" to draw  |  ", false),
+            ("Shift+Drag", true),
+            (" to constrain proportions  |  ", false),
+            ("Alt+Drag", true),
+            (" from center", false),
+        ],
+        "sliceSelection" => &[
+            ("Click", true),
+            (" a slice to select it  |  ", false),
+            ("Drag", true),
+            (" to move  |  ", false),
+            ("Double-click", true),
+            (" for options  |  ", false),
+            ("Delete", true),
+            (" to remove the selected slices", false),
+        ],
+        "rotateView" => &[
+            ("Drag", true),
+            (" to turn the view  |  ", false),
+            ("Shift+Drag", true),
+            (" in 15° steps  |  ", false),
+            ("Double-click", true),
+            (" the canvas or the tool to reset the rotation  |  ", false),
+            ("Esc", true),
+            (" also resets it", false),
+        ],
+        "printTiling" => {
+            &[("Drag", true), (" to move the printed pages  |  ", false), ("Double-click", true), (" the canvas or the tool to put them back", false)]
+        }
+        vectorcraft_tools::addons::contour::ID => &[
+            ("Drag", true),
+            (" away from a selected shape's edge for a larger copy, or inward for a smaller one  |  ", false),
+            ("Shift+Drag", true),
+            (" by whole points", false),
+        ],
+        vectorcraft_tools::addons::box3d::ID => &[
+            ("Drag", true),
+            (" to draw  |  ", false),
+            ("Shift+Drag", true),
+            (" to constrain proportions  |  ", false),
+            ("Alt+Drag", true),
+            (" from center  |  ", false),
+            ("Arrow keys", true),
+            (" while dragging to turn a 3D box", false),
+        ],
+        vectorcraft_tools::addons::anchor_eraser::ID => &[
+            ("Drag", true),
+            (" over selected paths to remove anchor points they can do without  |  ", false),
+            ("Alt+Drag", true),
+            (" to remove more  |  ", false),
+            ("[ or ]", true),
+            (" to size the brush  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        vectorcraft_tools::addons::extend_path::ID => &[
+            ("Drag", true),
+            (" an end of an open path to make it longer or shorter  |  ", false),
+            ("E", true),
+            (" to switch between a line, a curve and an arc  |  ", false),
+            ("Double-click the tool", true),
+            (" for options", false),
+        ],
+        vectorcraft_tools::addons::parametric_shape::ID => &[
+            ("Drag", true),
+            (" from the center to draw  |  ", false),
+            ("Click", true),
+            (" a parametric shape to show its handles  |  ", false),
+            ("Double-click", true),
+            (" to place one with the last settings", false),
+        ],
+        vectorcraft_tools::addons::corner_tool::ID => &[
+            ("Click", true),
+            (" a corner point to cut it  |  ", false),
+            ("Drag", true),
+            (" to size the cut  |  ", false),
+            ("Double-click", true),
+            (" a cut corner to restore it", false),
+        ],
+        vectorcraft_tools::addons::slide_anchor::ID => &[
+            ("Drag", true),
+            (" an anchor point along its path  |  ", false),
+            ("Shift+Drag", true),
+            (" to stop where the path runs in a 45° direction", false),
+        ],
+        vectorcraft_tools::addons::shared_edge::ID => &[
+            ("Click", true),
+            (" between two matching anchors to merge the edges there  |  ", false),
+            ("Shift+Click", true),
+            (" to follow the upper path  |  ", false),
+            ("Alt+Click", true),
+            (" to follow the lower path", false),
+        ],
+        vectorcraft_tools::addons::tangent_circle::ID => &[
+            ("Click", true),
+            (" two path segments for a circle that touches both  |  ", false),
+            ("Drag", true),
+            (" from the second to set the radius  |  ", false),
+            ("Esc", true),
+            (" to start over", false),
         ],
         "hand" => &[("Drag", true), (" to pan the view", false)],
         "zoom" => &[
@@ -146,7 +676,7 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Drag", true),
             (" a stroke to add a width point  |  ", false),
             ("Alt+Drag", true),
-            (" to change one side  |  ", false),
+            (" a handle to change one side  |  ", false),
             ("Alt+Shift+Click", true),
             (" to add a width point  |  ", false),
             ("Shift+Click", true),
@@ -214,16 +744,16 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
     })
 }
 
-/// The hint bar's segments for `tool`, with keys named as the menus name them (Alt and Ctrl on
-/// Windows and Linux, ⌥ and ⌘ on macOS). Tools without a hint point to Search Commands.
 /// Every hint-bar fragment (the action after the last `+` of a chord included), so the catalog tests
-/// can insist a complete language covers them.
+/// can insist a complete language covers them. Keys that no language translates are left out: a
+/// digit, a letter, and a modifier on its own ([`lone_modifier`]).
 pub fn hint_strings() -> Vec<&'static str> {
     let mut v = Vec::new();
     for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([ANIMATED_ZOOM_HINT]) {
         for &(text, bold) in hint_for(tool).unwrap_or(&[]) {
             let text = if bold { text.rsplit_once('+').map_or(text, |(_, k)| k) } else { text };
-            if !text.is_empty() && !text.chars().all(|c| c.is_ascii_digit()) && !v.contains(&text) {
+            let key = bold && (text.chars().count() == 1 || lone_modifier(text).is_some());
+            if !text.is_empty() && !key && !v.contains(&text) {
                 v.push(text);
             }
         }
@@ -231,6 +761,21 @@ pub fn hint_strings() -> Vec<&'static str> {
     v
 }
 
+/// The platform's name of a hint's modifier key written on its own ("Alt", "Cmd"), as the menus write it
+/// in a chord; none for any other text.
+fn lone_modifier(text: &str) -> Option<String> {
+    let chord = match text {
+        "Alt" => "Alt+A",
+        "Cmd" => "Cmd+A",
+        _ => return None,
+    };
+    let shown = crate::keymap::chord_text(chord);
+    Some(shown.strip_suffix('A').map_or(text, |m| m.trim_end_matches('+')).to_string())
+}
+
+/// Returns the hint bar's segments for `tool`, with keys named as the menus name them (Alt and Ctrl on
+/// Windows and Linux, ⌥ and ⌘ on macOS). Every tool in the catalog and the Zoom tool's animated variant
+/// has a hint of its own. Other identifiers, such as the place cursor, have no tool hint and point to Search Commands.
 pub(super) fn hint_segments(app: &VectorcraftApp, tool: &str) -> Vec<(Cow<'static, str>, bool)> {
     if let Some(segments) = hint_for(tool) {
         return shown_segments(segments);
@@ -245,8 +790,9 @@ pub(super) fn hint_segments(app: &VectorcraftApp, tool: &str) -> Vec<(Cow<'stati
     }
 }
 
-/// The hint bar's segments for `tool` as [`hint_segments`] shows them, the Zoom tool's for animated
-/// zoom when `animated_zoom` is on; none for a tool without a hint of its own.
+/// Returns the hint bar's segments for `tool` as [`hint_segments`] shows them, using the Zoom tool's animated
+/// variant when `animated_zoom` is on. Every tool in the catalog and the Zoom tool's animated variant has a hint.
+/// Returns `None` for any other identifier, such as the place cursor.
 pub(crate) fn tool_hint(tool: &str, animated_zoom: bool) -> Option<Vec<(Cow<'static, str>, bool)>> {
     let tool = if tool == "zoom" && animated_zoom { ANIMATED_ZOOM_HINT } else { tool };
     hint_for(tool).map(shown_segments)
@@ -260,6 +806,9 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
             // the platform and only the action after the last `+` translates.
             if !bold {
                 return (Cow::Borrowed(tl!(text)), bold);
+            }
+            if let Some(key) = lone_modifier(text) {
+                return (Cow::Owned(key), bold);
             }
             match text.rsplit_once('+') {
                 Some((_, key)) if !key.is_empty() => {
