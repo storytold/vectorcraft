@@ -458,8 +458,8 @@ pub(crate) struct GradientStopPopover {
     /// A command the popover's Color mode menu ran, which runs outside `pump`: the document's history step when it
     /// ran, the mode it picked, and whether the Color panel already showed that mode at an earlier pass.
     own_mode: Option<OwnMode>,
-    /// The size reserved for the Color and Swatches views after the first real pass.
-    view_size: Option<HeldSize>,
+    /// The Hide Options setting last applied to Color and the size reserved after the first real pass.
+    view_size: Option<(bool, HeldSize)>,
 }
 
 impl GradientStopPopover {
@@ -557,15 +557,17 @@ impl StackDialog for GradientStopPopover {
 /// location (a point: spread). What the user edits is filed in `filed`. On the first pass the view that is not shown is
 /// measured without drawing it, and the shown view keeps the larger size of the two and the largest it takes later
 /// (`view_size`), so switching views does not move the popover's edges or the opacity and location fields. A color mode with
-/// more rows can grow the reserved size once.
-fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, filed: &mut Filed, view_size: &mut Option<HeldSize>) -> bool {
+/// more rows can grow the reserved size once. Hide Options lets the Color view settle at a new height, keeping its width.
+fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, filed: &mut Filed, view_size: &mut Option<(bool, HeldSize)>) -> bool {
     let mut outside = false;
     Stack::new().show(ui, |ui, _| {
-        let mut size = match *view_size {
-            Some(size) => {
+        let hide_options = panel.hide_options;
+        let color = *tab == Tab::Color;
+        let (sized_for, mut size) = match *view_size {
+            Some(saved) => {
                 // Keep the real view's widget IDs after the measuring child is no longer needed.
                 ui.skip_ahead_auto_ids(1);
-                size
+                saved
             }
             None => {
                 let mut hidden_tab = match *tab {
@@ -579,12 +581,19 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
                     show_view(&mut child, feed, &mut hidden_tab, &mut hidden_panel, &mut Filed::default(), true);
                     child.min_rect().size()
                 });
-                HeldSize::with_minimum(size)
+                (hide_options, HeldSize::with_minimum(size))
             }
         };
+        if color && sized_for != hide_options {
+            size.restart_height();
+        }
+        if *tab == Tab::Swatches {
+            size.keep_height();
+        }
         outside = held_size(ui, &mut size, |ui| show_view(ui, feed, tab, panel, filed, false));
         if !ui.is_sizing_pass() && !measure::active(ui.ctx()) {
-            *view_size = Some(size);
+            // A tab picked inside show_view takes its pending height change on the next pass.
+            *view_size = Some((if color && *tab == Tab::Color { hide_options } else { sized_for }, size));
         }
         Row::new().show(ui, |ui, _| {
             filed.fields.opacity = percent_field(ui, tl!("Opacity").to_owned(), feed.opacity).or(filed.fields.opacity);
@@ -1213,6 +1222,58 @@ mod tests {
         set(&panel.app(), "tab", json!("swatches")).unwrap();
         panel.frame();
         panel
+    }
+
+    /// Popup options can compact the Color view without moving an open Swatches view or changing its width.
+    #[test]
+    fn popup_options_resize_only_the_color_view() {
+        let mut panel = swatches_view(app());
+        set(&panel.app(), "tab", json!("color")).unwrap();
+        for _ in 0..4 {
+            panel.frame();
+        }
+        let full = panel.rect("Gradient stop");
+        assert!(panel.app().run("ui.colorPanel", json!({"popup": true, "options": "invalid"})).is_err());
+        panel.frame();
+        assert_eq!(panel.rect("Gradient stop").size(), full.size(), "a rejected option keeps the size");
+        panel.app().run("ui.colorPanel", json!({"options": false})).unwrap();
+        for _ in 0..4 {
+            panel.frame();
+        }
+        assert_eq!(panel.rect("Gradient stop").size(), full.size(), "docked options do not resize the popup");
+        panel.app().run("ui.colorPanel", json!({"popup": true, "options": false})).unwrap();
+        for _ in 0..4 {
+            panel.frame();
+        }
+        let compact = panel.rect("Gradient stop");
+        assert!(compact.height() < full.height(), "Hide Options compacts the Color view: {full:?} -> {compact:?}");
+        assert!((compact.width() - full.width()).abs() < 0.5, "Hide Options keeps the width");
+        set(&panel.app(), "tab", json!("swatches")).unwrap();
+        for _ in 0..4 {
+            panel.frame();
+        }
+        let swatches = panel.rect("Gradient stop");
+        panel.app().run("ui.colorPanel", json!({"popup": true, "options": true})).unwrap();
+        for _ in 0..4 {
+            panel.frame();
+        }
+        assert_eq!(panel.rect("Gradient stop"), swatches, "pending Color options do not move Swatches");
+        panel.click("Color");
+        for _ in 0..4 {
+            panel.frame();
+        }
+        let expanded = panel.rect("Gradient stop");
+        assert!(expanded.height() > compact.height(), "Color applies the pending options");
+        panel.click("Swatches");
+        panel.app().run("ui.colorPanel", json!({"popup": true, "options": false})).unwrap();
+        for _ in 0..4 {
+            panel.frame();
+        }
+        panel.click("Color");
+        for _ in 0..4 {
+            panel.frame();
+        }
+        assert!(panel.rect("Gradient stop").height() < expanded.height(), "a Color click also applies pending Hide Options");
     }
 
     /// Empty and short lists need no scrolling; an overflowing list keeps both fields in the window and lets its

@@ -1253,7 +1253,7 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
         size.restart_height();
     }
     if !mixer {
-        size.settling = false;
+        size.keep_height();
     }
     held_size(ui, &mut size, |ui| match view {
         ChipView::Mixer => {
@@ -1280,8 +1280,13 @@ impl HeldSize {
         Self { size, settling: false }
     }
 
+    /// Stops following a folding Color view when a different view is shown.
+    pub(crate) fn keep_height(&mut self) {
+        self.settling = false;
+    }
+
     /// Follows the body's height until two runs agree, then keeps the largest height again.
-    fn restart_height(&mut self) {
+    pub(crate) fn restart_height(&mut self) {
         self.size.y = 0.0;
         self.settling = true;
     }
