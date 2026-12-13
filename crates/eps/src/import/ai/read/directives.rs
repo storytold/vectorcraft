@@ -183,6 +183,7 @@ impl<'a> Reader<'a> {
         if line.starts_with("AI5_BeginRaster") {
             // An `XG` outside a raster object names no image in it.
             self.image_link = None;
+            self.images_incomplete |= self.raster.is_some();
             self.raster = Some(Raster::default());
         } else if line.starts_with("AI5_EndRaster") {
             // A file `XG` named in this raster object is no later one's.
@@ -521,8 +522,8 @@ impl<'a> Reader<'a> {
     /// Keep the pattern `sub` read, when it read it `whole`, as a pattern swatch; `v7` when it was
     /// defined in the version 7 form.
     fn keep_pattern(&mut self, mut sub: Reader<'_>, whole: bool, v7: bool) {
-        // A raster still open at the end of the tile has not produced its artwork.
-        let whole = whole && sub.raster.is_none();
+        // Both open rasters and images dropped earlier leave the tile incomplete.
+        let whole = whole && sub.raster.is_none() && !sub.images_incomplete;
         let (Some(head), Some(frame)) = (sub.pattern.take(), sub.frames.pop()) else { return };
         let Some(tile) = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0 && !frame.children.is_empty()) else {
             return;
@@ -637,6 +638,7 @@ impl<'a> Reader<'a> {
         // Unmarked foreign symbols do not declare the coordinate convention of their patterns.
         // Our writer explicitly declares symbol-art space, so those definitions can retain paint.
         let whole = !head.left_out
+            && !sub.images_incomplete
             && sub.unread.is_empty()
             && sub.hidden_unread.is_empty()
             && (head.pattern_space || !kids.iter().any(|n| paints_pattern(n, 0)));

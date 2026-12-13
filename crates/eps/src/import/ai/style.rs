@@ -176,6 +176,8 @@ const PATHFINDER_OPTIONS: [(&str, Kind, f64); 12] = [
 /// A plain style's paint, as the object comes in.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct ArtStyle {
+    /// Full ink definitions supplied by its paint operators.
+    pub named: Vec<paint::Named>,
     /// The style reads as [`Self::items`] and [`Self::effects`].
     pub plain: bool,
     /// It is one fill and one stroke at most, none of them [`Self::uneven`], in solid colours or the object's own gradient, with
@@ -324,6 +326,7 @@ enum Kind {
 
 #[derive(Debug)]
 struct Filter {
+    named: Vec<paint::Named>,
     name: String,
     visible: bool,
     /// The compound filter it is in (`None`: the style's first).
@@ -369,6 +372,7 @@ struct Filter {
 impl Default for Filter {
     fn default() -> Self {
         Self {
+            named: Vec::new(),
             name: String::new(),
             visible: true,
             parent: None,
@@ -503,6 +507,7 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names) -> HashMap<String, A
                     let (isolate, knockout) = one.paint.xy_group.unwrap_or((false, Knockout::Off));
                     st.transparency = Some((opacity, super::read::blend_mode(mode), isolate, knockout));
                 }
+                st.named.extend(one.paint.named.iter().cloned());
                 st.one_paint = Some(one.items());
             }
             styles.insert(name, st);
@@ -730,7 +735,8 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) {
     match op {
         "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" | "xa" | "xx" | "xk" | "xs"
         | "xz" => {
-            let Some((p, _)) = paint::color_op_in(op, vals, names) else { return };
+            let Some((p, named)) = paint::color_op_in(op, vals, names) else { return };
+            f.named.extend(named);
             if op.ends_with(|c: char| c.is_ascii_lowercase()) {
                 (f.fill, f.fill_last) = (Some(p), LastPaint::Color);
             } else {
@@ -1939,7 +1945,7 @@ fn affine(p: &serde_json::Value) -> bool {
 }
 
 fn style(filters: &[Filter]) -> ArtStyle {
-    let mut st = ArtStyle { plain: true, ..ArtStyle::default() };
+    let mut st = ArtStyle { named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(), plain: true, ..ArtStyle::default() };
     let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return st };
     let mut b = Builder { filters, plain: true };
     let chained = filters[root].compound && filters[root].name == CHAIN;

@@ -1321,6 +1321,118 @@ fn a_recovered_style_requires_its_pattern_raster_to_finish() {
     assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Tiled") && warning.contains("Dots"), "{warning}");
 }
 
+#[test]
+fn recovered_pattern_review_rejects_dropped_rasters() {
+    let complete = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    for (samples, alpha, accepted) in [("%FF0000", false, true), ("%FF", false, false), ("%FF0000FF", true, true), ("%FF0000", true, false)] {
+        let mut raster = complete.replace("%FF0000", samples);
+        if alpha {
+            raster = raster.replace("8 3 0 0 0 0 XI", "8 3 1 0 0 0 XI");
+        }
+        let tile = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{raster}E\n%AI3_EndPattern"));
+        let styles = format!("{}%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n", tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]"));
+        let result = graphic_styles(stream(&format!("{tile}{styles}")).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(!result.styles.is_empty(), accepted, "{samples}");
+        if accepted {
+            assert!(result.warning.is_none() && !result.images.is_empty());
+        } else {
+            let warning = result.warning.unwrap();
+            assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Tiled") && warning.contains("Dots"), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn recovered_pattern_review_rejects_replaced_rasters() {
+    let complete = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    for (first, accepted) in [(complete.clone(), true), (complete.replace("%AI5_EndRaster\n", ""), false)] {
+        let tile = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{first}{complete}E\n%AI3_EndPattern"));
+        let styles = format!("{}%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n", tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]"));
+        let result = graphic_styles(stream(&format!("{tile}{styles}")).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(!result.styles.is_empty(), accepted);
+        if accepted {
+            assert!(result.warning.is_none());
+            assert_eq!(result.patterns[0].art.len(), 3, "the vector and both images survive");
+        } else {
+            let warning = result.warning.unwrap();
+            assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Tiled") && warning.contains("Dots"), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn recovered_pattern_review_rejects_overwritten_raster_operands() {
+    let complete = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    let repeated = complete.replace("%FF0000", "[ 1 0 0 1 2 2 ] 0 0 1 1 1 1 8 3 0 0 0 0 XI\n%FF0000");
+    for (raster, accepted) in [(&complete, true), (&repeated, false)] {
+        let tile = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{raster}E\n%AI3_EndPattern"));
+        let styles = format!("{}%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n", tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]"));
+        let result = graphic_styles(stream(&format!("{tile}{styles}")).as_bytes(), false, &[], None, true, &mut Names::default());
+        assert_eq!(!result.styles.is_empty(), accepted);
+        if !accepted {
+            assert!(crate::is_graphic_style_tile_loss(&result.warning.unwrap()));
+        }
+    }
+}
+
+#[test]
+fn recovered_pattern_review_rejects_replaced_rasters_in_symbols() {
+    let complete = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    for (first, accepted) in [(complete.clone(), true), (complete.replace("%AI5_EndRaster\n", ""), false)] {
+        let setup = format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{}{}", symbols(&symbol("Pic", &format!("{first}{complete}"), 5)), layer(""));
+        let result = read_ok(&setup);
+        assert_eq!(!result.doc.symbols.is_empty(), accepted);
+    }
+}
+
+#[test]
+fn recovered_pattern_review_reports_every_unavailable_style() {
+    for known_frame in [true, false] {
+        let paint = |tile: &str| format!("({tile}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n");
+        let defs = [fill_style("A", &paint("X")), fill_style("B", &paint("Y")), fill_style("Solid", "0 g\n")];
+        let data = stream(&styles_and_list(&defs, &["A", "A", "B", "Solid"]));
+        let result = graphic_styles(data.as_bytes(), false, &[], None, known_frame, &mut Names::default());
+        assert_eq!(result.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Solid"]);
+        let warning = result.warning.unwrap();
+        assert!(crate::is_graphic_style_tile_loss(&warning));
+        assert_eq!(warning.matches("`A`").count(), 1);
+        for detail in ["`A`", "`X`", "`B`", "`Y`"] {
+            assert!(warning.contains(detail), "{warning}");
+        }
+    }
+}
+
+#[test]
+fn recovered_pattern_review_keeps_style_only_ink_definitions() {
+    let stroke = stroke_filter(2.0).replace("0 0 0 1 0 0 0 XA", "0 0 1 0 (Only Stroke) 0.75 0 XX");
+    let patterned = stacked_style(&[stroke, fill_filter("(Dots) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p")]);
+    let simple = "/KnownStyle :\n(Simple) /Name ,\n/SimpleStyle :\n0 0 1 0 (Only Simple) 0.75 0 XX\n2 w\n1 0 Xd\n/Paint ;\n/Def ;\n";
+    let patterned = patterned.replace("%AI9_EndArtStyles", &format!("{simple}%AI9_EndArtStyles"));
+    let setup = format!("{DOTS}{patterned}%AI9_BeginArtStyleList\n(Stacked)\n(Simple)\n%AI9_EndArtStyleList\n");
+    let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, true, &mut Names::default());
+    assert!(result.warning.is_none());
+    let document = read_ok(&format!("{setup}{}", layer(""))).doc;
+    for (style, ink) in [("Stacked", "Only Stroke"), ("Simple", "Only Simple")] {
+        let style = result.styles.iter().find(|s| s.name == style).unwrap();
+        let swatch = result.swatches.iter().find(|s| s.name == ink).expect("the style's ink definition survives");
+        assert!(swatch.spot);
+        assert_eq!(document.swatch(ink), Some(swatch));
+        assert_eq!(swatch.paint, Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
+        assert!(matches!(style.appearance.stroke_paint(), Paint::Solid { swatch: Some(name), tint, .. } if name == ink && tint < 1.0));
+    }
+    assert!(result.swatches.iter().all(|s| s.name == "Only Stroke" || s.name == "Only Simple"));
+}
+
+#[test]
+fn recovered_pattern_review_preserves_header_ink_definitions() {
+    let style = "/KnownStyle :\n(Solid) /Name ,\n/SimpleStyle :\n0 0 1 0 (Ink) 0.75 0 XX\n2 w\n1 0 Xd\n/Paint ;\n/Def ;\n";
+    let data = stream(&styles_and_list(&[style.into()], &["Solid"])).replace("%%EndComments", "%%CMYKCustomColor: 0 1 0 0 (Ink)\n%%EndComments");
+    let result = graphic_styles(data.as_bytes(), false, &[], None, true, &mut Names::default());
+    let ink = result.swatches.iter().find(|s| s.name == "Ink").unwrap();
+    assert_eq!(ink.paint, Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+    assert!(ink.spot && result.warning.is_none());
+}
+
 /// An art style `Stacked` whose stack holds `filters` (basic filters, top first).
 fn stacked_style(filters: &[String]) -> String {
     format!(

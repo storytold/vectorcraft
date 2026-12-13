@@ -682,9 +682,22 @@ pub fn symbols(data: &[u8], visible: &Document, names: &mut obj::Names) -> Optio
 }
 
 impl Reader<'_> {
+    /// Style-only ink definitions, in a stable order after artwork and header definitions.
+    fn style_colors(&self) -> impl Iterator<Item = &super::Named> {
+        let mut styles: Vec<_> = self.styles.iter().collect();
+        styles.sort_by_key(|(name, _)| *name);
+        styles.into_iter().flat_map(|(_, style)| &style.named)
+    }
+
     /// The named inks defined by the file whose names the kept artwork links to.
     fn referenced_file_swatches(&self, mut linked: std::collections::HashSet<String>) -> Vec<Swatch> {
-        let colors = self.spots.iter().chain(&self.stop_spots).map(|n| (n, n.spot)).chain(self.custom_colors.iter().map(|n| (n, true)));
+        let colors = self
+            .spots
+            .iter()
+            .chain(&self.stop_spots)
+            .map(|n| (n, n.spot))
+            .chain(self.custom_colors.iter().map(|n| (n, true)))
+            .chain(self.style_colors().map(|n| (n, n.spot)));
         colors
             .filter(|(n, _)| linked.remove(&n.name))
             .map(|(n, spot)| Swatch { name: n.name.clone(), paint: Paint::solid(n.color), global: true, spot })
@@ -1225,7 +1238,7 @@ impl<'a> Reader<'a> {
     ///
     /// The colour operators' definitions come first: a gradient, defined before the art, names a
     /// global process colour as a stop and would otherwise make it an ink (#1771). The header's
-    /// custom colors follow. The first definition of a name makes its swatch, and takes the place
+    /// custom colors follow, then definitions found only in styles. The first definition makes its swatch and takes the place
     /// of a default swatch of that name when the file has no palette of its own (`own_palette`; a
     /// reserved name in brackets, such as `[None]`, keeps its swatch). Then each pattern gets a
     /// swatch. A color whose name a gradient or pattern swatch of the palette has, and a pattern
@@ -1242,8 +1255,14 @@ impl<'a> Reader<'a> {
         // The names a swatch of another kind than a gradient or pattern has.
         let mut solid: std::collections::HashSet<String> =
             doc.swatches_iter().filter(|s| !matches!(s.paint, Paint::Gradient(_) | Paint::Pattern { .. })).map(|s| s.name.clone()).collect();
-        let colors =
-            self.spots.iter().chain(&self.stop_spots).chain(type_colors).map(|n| (n, n.spot)).chain(self.custom_colors.iter().map(|n| (n, true)));
+        let colors = self
+            .spots
+            .iter()
+            .chain(&self.stop_spots)
+            .chain(type_colors)
+            .map(|n| (n, n.spot))
+            .chain(self.custom_colors.iter().map(|n| (n, true)))
+            .chain(self.style_colors().map(|n| (n, n.spot)));
         for (n, spot) in colors {
             let first = defined.insert(n.name.clone());
             let swatch = Swatch { name: n.name.clone(), paint: Paint::solid(n.color), global: true, spot };
@@ -1356,14 +1375,15 @@ impl<'a> Reader<'a> {
 
     /// The graphic styles of the style list, in its order: each listed name the art styles define with
     /// an appearance [`appearance_from_art_style`] reads, once (a name listed again, empty or not
-    /// defined is left out), with ids from 1. Also the id of each kept name and the first unread tile.
+    /// defined is left out), with ids from 1. Also the id of each kept name and every unread patterned style.
     fn graphic_styles(&self, space: Affine) -> (Vec<GraphicStyle>, HashMap<String, u32>, Option<String>) {
         let mut styles: Vec<GraphicStyle> = vec![];
         let mut ids = HashMap::new();
-        let mut warning = None;
+        let mut notes = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for raw in &self.style_list {
             let name = self.names.quiet(raw);
-            if name.is_empty() || ids.contains_key(&name) {
+            if name.is_empty() || !seen.insert(name.clone()) {
                 continue;
             }
             let Some(st) = self.styles.get(&name) else { continue };
@@ -1371,16 +1391,14 @@ impl<'a> Reader<'a> {
             let scribbled =
                 patterned && st.effects.iter().chain(st.looks.iter().flat_map(|look| &look.effects)).any(|e| e.visible && e.id == "stylize.scribble");
             if patterned && (scribbled || !st.plain) {
-                warning.get_or_insert_with(|| {
-                    let detail = if scribbled { "Scribble on its pattern could not be recreated." } else { "Its pattern settings are unsupported." };
-                    format!("{} `{name}`. {detail}", crate::import::GRAPHIC_STYLE_LOOK_UNREAD)
-                });
+                let detail = if scribbled { "Scribble on its pattern could not be recreated." } else { "Its pattern settings are unsupported." };
+                notes.push(format!("{} `{name}`. {detail}", crate::import::GRAPHIC_STYLE_LOOK_UNREAD));
                 continue;
             }
             let pattern = |tile: &str, matrix, controls: &[f64]| {
                 let paint = super::ops::style_pattern(tile, matrix, controls, &self.pattern_tiles, &self.v7_patterns, &self.global_names, space);
-                if paint.is_none() && warning.is_none() {
-                    warning = Some(format!("{} `{name}`. Tile `{tile}` could not be restored.", crate::import::GRAPHIC_STYLE_TILE_UNREAD));
+                if paint.is_none() {
+                    notes.push(format!("{} `{name}`. Tile `{tile}` could not be restored.", crate::import::GRAPHIC_STYLE_TILE_UNREAD));
                 }
                 paint
             };
@@ -1398,7 +1416,7 @@ impl<'a> Reader<'a> {
             }
             styles.push(style);
         }
-        (styles, ids, warning)
+        (styles, ids, (!notes.is_empty()).then(|| notes.join(" ")))
     }
 
     pub(super) fn finish(mut self) -> Result<Structure, String> {

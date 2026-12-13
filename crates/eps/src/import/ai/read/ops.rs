@@ -465,6 +465,7 @@ impl<'a> Reader<'a> {
             "XI" if self.raster.is_some() => {
                 let max = self.sample_bytes(&vals);
                 if let Some(r) = self.raster.as_mut() {
+                    self.images_incomplete |= r.operands.is_some();
                     r.operands = Some(vals);
                     r.max = max;
                 }

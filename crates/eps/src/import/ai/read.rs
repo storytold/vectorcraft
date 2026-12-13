@@ -541,6 +541,8 @@ struct Reader<'a> {
     /// a global process colour, so these make swatches only for names no colour operator defines.
     stop_spots: Vec<Named>,
     raster: Option<Raster>,
+    /// An image was dropped or replaced before it finished.
+    images_incomplete: bool,
     /// The samples of the image being read are on `%_` lines (`%_%%BeginData`): it is the copy of
     /// a styled object there, as the other objects on those lines are.
     image_hidden: bool,
@@ -870,6 +872,7 @@ impl<'a> Reader<'a> {
             spots: Vec::new(),
             stop_spots: Vec::new(),
             raster: None,
+            images_incomplete: false,
             image_hidden: false,
             image_link: None,
             place: None,

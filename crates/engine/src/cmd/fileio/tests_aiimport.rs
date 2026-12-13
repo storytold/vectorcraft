@@ -738,20 +738,21 @@ fn a_library_reports_a_scribbled_pattern_style_that_cannot_recreate_its_look() {
          0.8 /Real (SpacingVariation) ,\n0.23 /Real (ScribbleVariation) ,\n4 /Real (EdgeOverlapVariation) ,\n67 /Real (Angle) ,\n\
          2.3 /Real (StrokeWidth) ,\n-7 /Real (EdgeOverlap) ,\n0.17 /Real (Scribbliness) ,\n13 /Real (Spacing) ,\n; /Dict ;\n /Part ,\n;\n"
     );
+    let another = scribbled.replace("Scribbled Tile", "Another Scribbled Tile");
     let setup = format!(
-        "{tile}%AI9_BeginArtStyles\n{plain}{scribbled}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Plain Tile)\n(Scribbled Tile)\n%AI9_EndArtStyleList\n"
+        "{tile}%AI9_BeginArtStyles\n{plain}{scribbled}{another}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Plain Tile)\n(Scribbled Tile)\n(Another Scribbled Tile)\n%AI9_EndArtStyleList\n"
     );
     let file = ai::ai(&compressed(ai::editing_data(200.0, 100.0, &setup).as_bytes()), "0 g 20 20 30 40 re f");
     let mut s = Session::new();
     let args = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "Styled.ai"});
     let error = s.execute("graphicStyle.loadLibrary", &args).expect_err("the scribbled pattern needs a loss warning").to_string();
-    assert!(error.contains("Scribbled Tile") && error.contains("Scribble on its pattern"), "{error}");
+    assert!(error.contains("`Scribbled Tile`") && error.contains("`Another Scribbled Tile`") && error.contains("Scribble on its pattern"), "{error}");
 
     let opened = open(&mut s, "Styled.ai", &file, json!({})).unwrap();
     assert!(opened["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("Scribbled Tile"))), "{opened}");
     let d = &s.doc().unwrap().doc;
     assert!(d.graphic_style("Plain Tile").is_some());
-    assert!(d.graphic_style("Scribbled Tile").is_none());
+    assert!(d.graphic_style("Scribbled Tile").is_none() && d.graphic_style("Another Scribbled Tile").is_none());
     assert!(d.art_bounds().is_some());
 }
 

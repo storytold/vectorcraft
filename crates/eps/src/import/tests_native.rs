@@ -1787,6 +1787,35 @@ fn a_fallback_graphic_style_pattern_preserves_a_conflicting_page_ink() {
 }
 
 #[test]
+fn recovered_pattern_review_installs_an_undeclared_stroke_ink_beside_the_page_ink() {
+    use vectorcraft_color::{Color, Paint, Swatch};
+
+    let tile = "%AI3_BeginPattern: (Process Tile)\n(Process Tile) 0 0 4 4\n%_0 g\n%_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
+    let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Tile Stroke) /Name ,\n/SimpleStyle :\n(Process Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 0 1 0 (Ink) 0.75 0 XX\n2 w\n1 1 Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Tile Stroke)\n%AI9_EndArtStyleList\n";
+    for conflict in [false, true] {
+        let mut page = pdf_part(10.0, 86.0);
+        let page_ink = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        if conflict {
+            page.swatches.push(Swatch { name: "Ink".into(), paint: page_ink.clone(), global: true, spot: true });
+        }
+        let (d, warnings, read) = crate::layered_ai(&private(&native(&format!("{tile}{styles}"))), page, vec![], false, true, 1.0);
+        assert!(!read, "{warnings:?}");
+        let name = if conflict { "Ink 2" } else { "Ink" };
+        let ink = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+        let swatch = d.swatch(name).expect("the stroke's full ink must be installed");
+        assert!(swatch.spot);
+        assert_eq!(swatch.paint, Paint::solid(ink));
+        assert_eq!(
+            d.graphic_style("Tile Stroke").unwrap().appearance.stroke_paint(),
+            Paint::Solid { color: ink.tinted(0.25), swatch: Some(name.into()), tint: 0.25 }
+        );
+        if conflict {
+            assert_eq!(d.swatch("Ink").unwrap().paint, page_ink);
+        }
+    }
+}
+
+#[test]
 fn a_fallback_graphic_style_pattern_shares_its_renamed_ink_with_symbols() {
     use vectorcraft_color::{Color, Paint, Swatch};
 

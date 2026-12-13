@@ -586,6 +586,9 @@ impl<'a> Reader<'a> {
             self.image_left_out("an image whose data is cut short was left out");
             return Ok(());
         };
+        if alpha_len > 0 && opacity.is_none() {
+            self.images_incomplete = true;
+        }
         let opacity = opacity.filter(|_| alpha_len > 0);
         // An image in one ink's Separation space (`XC`): its samples are the ink's tints, the most
         // at 100 % (255, or a set bit). It comes in as a grayscale image of them, black at 100 %,
@@ -862,9 +865,11 @@ impl<'a> Reader<'a> {
         self.add_image_colorized(im, mask, colorize, self.image_hidden)
     }
 
-    /// An image that isn't read is left out, with `warning`; in a symbol's art, the symbol isn't
-    /// read whole, so its instances come in as the page draws them.
+    /// Leave the image out with `warning`. In a symbol's art, the symbol is not read whole,
+    /// so its instances come in as the page draws them. Mark the pattern tile or symbol
+    /// being read as incomplete.
     fn image_left_out(&mut self, warning: &str) {
+        self.images_incomplete = true;
         if self.symbol.is_some() {
             self.left_out_of_symbol();
         } else {
