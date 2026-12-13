@@ -82,7 +82,8 @@ fn pair_adjustment(left: &BezPath, advance: u16, right: &BezPath, gap: u16, budg
     if !space.is_finite() {
         return Ok(None);
     }
-    let delta = (f64::from(gap) - space).ceil().max(1. - f64::from(advance));
+    let minimum = if advance == 0 { 0. } else { 1. - f64::from(advance) };
+    let delta = (f64::from(gap) - space).ceil().max(minimum);
     Ok((delta >= f64::from(i16::MIN) && delta <= f64::from(i16::MAX)).then_some(delta as i16))
 }
 
@@ -130,6 +131,7 @@ mod tests {
         let left = Rect::new(10., 0., 50., 200.).to_path(0.1);
         let right = Rect::new(400., 0., 450., 200.).to_path(0.1);
         assert_eq!(pair_adjustment(&left, 500, &right, 40, &mut 500_000), Ok(Some(-499)));
+        assert_eq!(pair_adjustment(&left, 0, &right, 40, &mut 500_000), Ok(Some(0)));
     }
     #[test]
     fn staggered_serifs_only_face_the_opposite_stem() {

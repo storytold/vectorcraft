@@ -10,7 +10,7 @@ use skrifa::{
 use std::collections::BTreeMap;
 use vectorcraft_doc::{Appearance, Document, Node};
 
-const MAX_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_FONT_IMPORT_BYTES: usize = 32 * 1024 * 1024;
 const CMD: &str = "document.importFontOutlines";
 
 #[derive(Default)]
@@ -174,12 +174,16 @@ pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Re
     let bytes = match (params.get("path"), params.get("name"), params.get("dataBase64")) {
         (Some(path), None, None) => {
             let path = path.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "Choose a font file."))?;
-            fileio::with_read_limit(MAX_BYTES, || fileio::read_file(path))?
+            fileio::with_read_limit(MAX_FONT_IMPORT_BYTES, || fileio::read_file(path))?
         }
         (None, Some(name), Some(data)) if name.as_str().is_some_and(|s| !s.trim().is_empty()) => {
-            let encoded =
-                data.as_str().filter(|s| s.len() <= MAX_BYTES.div_ceil(3) * 4).ok_or_else(|| bad(CMD, "Choose a font file of at most 32 MiB."))?;
-            vectorcraft_format::base64_decode(encoded).filter(|b| b.len() <= MAX_BYTES).ok_or_else(|| bad(CMD, "Invalid font file data."))?
+            let encoded = data
+                .as_str()
+                .filter(|s| s.len() <= MAX_FONT_IMPORT_BYTES.div_ceil(3) * 4)
+                .ok_or_else(|| bad(CMD, "Choose a font file of at most 32 MiB."))?;
+            vectorcraft_format::base64_decode(encoded)
+                .filter(|b| b.len() <= MAX_FONT_IMPORT_BYTES)
+                .ok_or_else(|| bad(CMD, "Invalid font file data."))?
         }
         _ => return Err(bad(CMD, "Supply a path or a file name and its bytes.")),
     };

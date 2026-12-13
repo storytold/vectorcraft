@@ -80,6 +80,11 @@ impl Studio {
                 if let craft::host::Picked::Failed(error) = picked {
                     return Err(error);
                 }
+                if let craft::host::Picked::Contents(files) = &picked
+                    && files.first().is_some_and(|(_, bytes)| bytes.len() > vectorcraft_engine::font_export::MAX_FONT_IMPORT_BYTES)
+                {
+                    return Err("Choose a font file of at most 32 MiB.".into());
+                }
                 let Some(mut params) = file_asks::open_params(&picked) else { return Ok(serde_json::Value::Null) };
                 params.insert("characters".into(), characters.into());
                 let result = app.run("document.importFontOutlines", params.into())?;

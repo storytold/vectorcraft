@@ -172,7 +172,7 @@ pub(crate) fn cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
     Ok(Bbox { x_min: b.x0 as i16, y_min: b.y0 as i16, x_max: b.x1 as i16, y_max: b.y1 as i16 })
 }
 
-pub(crate) fn cff_outline<'a>(path: &'a BezPath, bearing: Option<i16>) -> Result<std::borrow::Cow<'a, BezPath>, String> {
+pub(crate) fn cff_outline(path: &BezPath, bearing: Option<i16>) -> Result<std::borrow::Cow<'_, BezPath>, String> {
     let Some(bearing) = bearing else { return Ok(std::borrow::Cow::Borrowed(path)) };
     let mut rounded = rounded_cubic(path);
     let offset = f64::from(bearing) - rounded.bounding_box().x0.floor();

@@ -1,5 +1,6 @@
 use crate::cmd::{bad, fileio};
 pub use crate::font_design::Letters;
+pub use crate::font_import::MAX_FONT_IMPORT_BYTES;
 pub use crate::font_opentype::{Features, GlyphMetrics};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Shape};
 use serde_json::{Value, json};
