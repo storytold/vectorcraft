@@ -269,6 +269,10 @@ pub(crate) fn apply(
             };
             parts.push((part, placement));
         }
+        let first_components = std::iter::successors(origins.get(&ch).copied(), |source| origins.get(source).copied());
+        if !is_nonspacing_mark(ch) && first_components.take(8).any(|source| anchors.attaches(source)) {
+            return Err(format!("Start a spacing glyph with a component that has an advance.\n{ch}"));
+        }
         if !(1..=8).contains(&parts.len()) || composites.insert(ch, parts).is_some() {
             return Err("Use one recipe of up to eight components per glyph.".into());
         }

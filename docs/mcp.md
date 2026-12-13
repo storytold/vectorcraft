@@ -168,6 +168,7 @@ positioning with TTF, OTF, WOFF, or WOFF2. Spacing accent glyphs keep
 their artboard advances when used as components.
 Automatic margins move anchors horizontally with their source outlines.
 An anchor on a composed glyph follows the first component's margin shift.
+A spacing glyph must start with a component with an advance.
 **Save Settings** stores recipes before the artwork is finished. Preview
 and export require empty target artboards and drawn component sources.
 
