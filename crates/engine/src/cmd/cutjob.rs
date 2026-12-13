@@ -442,14 +442,21 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
                     let drawn = shapes::ellipse(Rect::new(center.x - r, center.y - r, center.x + r, center.y + r));
                     let want: Vec<Anchor> = drawn.subpaths.iter().flat_map(|s| s.anchors.contiguous().as_ref().to_vec()).collect();
                     let near = |a: Point, b: Point| (a.x - b.x).abs() * MM_PER_PT <= 0.01 && (a.y - b.y).abs() * MM_PER_PT <= 0.01;
-                    // The circle as Add Registration Marks draws it, moved: each anchor and its handles
-                    // match one of the drawn circle's, in either direction around it.
-                    let matches = |a: &Anchor| {
-                        want.iter().any(|w| {
-                            near(a.p, w.p) && ((near(a.h_in, w.h_in) && near(a.h_out, w.h_out)) || (near(a.h_in, w.h_out) && near(a.h_out, w.h_in)))
-                        })
-                    };
-                    if anchors.len() != want.len() || !anchors.iter().all(matches) || !want.iter().all(|w| anchors.iter().any(|a| near(a.p, w.p))) {
+                    // Accept a rotated starting anchor or reversed traversal of the same circle.
+                    let count = want.len();
+                    let same_circle = anchors.len() == count
+                        && (0..count).any(|start| {
+                            [false, true].into_iter().any(|reverse| {
+                                anchors.iter().enumerate().all(|(i, anchor)| {
+                                    let index = if reverse { (start + count - i) % count } else { (start + i) % count };
+                                    let expected = &want[index];
+                                    let (incoming, outgoing) =
+                                        if reverse { (expected.h_out, expected.h_in) } else { (expected.h_in, expected.h_out) };
+                                    near(anchor.p, expected.p) && near(anchor.h_in, incoming) && near(anchor.h_out, outgoing)
+                                })
+                            })
+                        });
+                    if !same_circle {
                         return Err(bad(
                             cmd,
                             "a registration circle must be a 10 mm circle with four anchors, as Add Registration Marks draws it, within 0.01 mm",

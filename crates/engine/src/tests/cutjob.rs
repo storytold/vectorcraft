@@ -401,6 +401,19 @@ fn marked_page(s: &mut Session) -> (u64, Value) {
 }
 
 #[test]
+fn roland_marks_created_by_the_command_are_read_back_by_cut_preview() {
+    for (system, language) in [("roland-3", "cammGx24"), ("roland-4", "cammGxPro")] {
+        let mut s = session();
+        let r = id_of(&s.execute("shape.rectangle", &json!({"x": pt(50.0), "y": pt(60.0), "width": pt(10.0), "height": pt(10.0)})).unwrap());
+        s.execute("cut.marks", &json!({"system": system})).unwrap();
+        let preview = s.execute("cut.preview", &json!({"ids": [r]})).unwrap();
+        assert_eq!(preview["registration"]["system"], system);
+        assert_eq!(preview["language"], language);
+        assert_eq!(preview["pathCount"], 1, "registration marks must stay out of the job");
+    }
+}
+
+#[test]
 fn with_registration_marks_the_cut_follows_the_page_and_never_cuts_the_marks() {
     let mut s = session();
     let (r, marks) = marked_page(&mut s);
