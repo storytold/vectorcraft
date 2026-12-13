@@ -485,29 +485,29 @@ impl VectorcraftApp {
         b
     }
 
-    /// The art and the artboards together, the span of the canvas's scroll bars: measured once
-    /// per revision, as the canvas reads it every frame.
+    /// The art and the artboards together, the span of the canvas's scroll bars.
     pub fn content_bounds(&mut self) -> Option<craft_geom::Rect> {
         let index = self.session.active_index()?;
         self.content_bounds_of(index)
     }
 
     /// The art and the artboards together of the document at `index`, the size each of its windows' canvases fits
-    /// and scrolls in: measured once per revision of each open document, as every canvas pass reads it.
+    /// and scrolls in. Selection changes keep the drawing snapshot, so they keep its measurements too.
     pub(crate) fn content_bounds_of(&mut self, index: usize) -> Option<craft_geom::Rect> {
         let docs = self.session.documents();
         let st = docs.get(index)?;
-        let key = (st.uid, st.revision);
-        if let Some((_, b)) = self.canvas.content_bounds.iter().find(|(k, _)| *k == key) {
-            return *b;
+        let fonts = vectorcraft_text::shared_layout_inputs();
+        let art = std::sync::Arc::as_ptr(&st.doc);
+        if let Some(kept) = self.canvas.content_bounds.iter().find(|b| b.uid == st.uid && b.doc.as_ptr() == art && b.fonts == fonts) {
+            return kept.rect;
         }
         #[cfg(test)]
         CONTENT_MEASURES.with(|n| n.set(n.get() + 1));
         let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
         let b = craft_geom::union_opt(st.doc.art_bounds(), boards);
-        // An older revision of this document and the documents that have closed leave the cache.
-        self.canvas.content_bounds.retain(|((uid, _), _)| *uid != key.0 && docs.iter().any(|d| d.uid == *uid));
-        self.canvas.content_bounds.push((key, b));
+        // An older snapshot of this drawing and the drawings that have closed leave the cache.
+        self.canvas.content_bounds.retain(|kept| kept.uid != st.uid && docs.iter().any(|d| d.uid == kept.uid));
+        self.canvas.content_bounds.push(crate::caches::ContentBounds { uid: st.uid, doc: std::sync::Arc::downgrade(&st.doc), fonts, rect: b });
         b
     }
 }
