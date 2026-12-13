@@ -8668,3 +8668,34 @@ fn selection_edge_click_keeps_the_press_modifiers() {
         }
     }
 }
+
+#[test]
+fn selection_edge_click_and_escape_preserve_an_existing_preview() {
+    for cancel in [false, true] {
+        for jitter in [false, true] {
+            let mut s = session();
+            let id = rect(&mut s, 100.0, 100.0, 200.0, 160.0);
+            s.select_tool("selection", view()).unwrap();
+            let original = path(&s, id);
+            let undo = undo_steps(&s);
+            s.begin_interaction("External move").unwrap();
+            s.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, 0, 20]})).unwrap();
+            let preview = path(&s, id);
+            assert_ne!(preview, original);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 160.0, 112.0), view()).unwrap();
+            if jitter {
+                s.pointer(&PointerEvent::new(PointerKind::Drag, 161.0, 112.0), view()).unwrap();
+            }
+            if cancel {
+                s.tool_key(ToolKey::Escape, Mods::default(), view()).unwrap();
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 161.0, 112.0), view()).unwrap();
+            }
+            assert_eq!(path(&s, id), preview, "cancel {cancel}, jitter {jitter}");
+            assert!(s.in_interaction());
+            assert_eq!(undo_steps(&s), undo);
+            s.cancel_interaction().unwrap();
+            assert_eq!(path(&s, id), original);
+        }
+    }
+}

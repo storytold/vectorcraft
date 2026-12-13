@@ -1314,11 +1314,12 @@ impl Tool for SelectionTool {
             return vec![];
         }
         if key == ToolKey::Escape && !matches!(self.state, State::Idle) {
+            let pending_shear = matches!(self.state, State::Shearing { .. }) && self.last_box_pos.is_none();
             self.state = State::Idle;
             self.measure = None;
             self.guides.clear();
             (self.targets, self.moving, self.snapped) = (None, None, false);
-            return vec![Action::Cancel];
+            return if pending_shear { vec![] } else { vec![Action::Cancel] };
         }
         if key == ToolKey::Escape { self.guide.cancel() } else { vec![] }
     }
@@ -1521,6 +1522,10 @@ impl Tool for SelectionTool {
                 if self.last_box_pos.is_none() && p.distance(press.pos) < Self::drag_threshold(cx) {
                     return vec![];
                 }
+                let mut out = vec![];
+                if self.last_box_pos.is_none() {
+                    out.push(Action::Begin("Shear".into()));
+                }
                 self.last_backquote = ev.backquote;
                 self.last_box_alt = m.alt;
                 let delta = bx.to_local(p) - start;
@@ -1532,7 +1537,8 @@ impl Tool for SelectionTool {
                     params["objects"] = json!(false);
                     params["patterns"] = json!(true);
                 }
-                vec![Action::Preview("object.transform".into(), params)]
+                out.push(Action::Preview("object.transform".into(), params));
+                out
             }
             (PointerKind::Drag, State::Marquee { start, toggle, enclosed, directional_inside, .. }) => {
                 self.state =
@@ -1864,18 +1870,18 @@ impl SelectionTool {
         self.last_box_alt = false;
         self.last_box_pos = None;
         self.state = State::Shearing { handle, bx, start: bx.to_local(ev.pos), press: *ev };
-        Some(vec![Action::Begin("Shear".into())])
+        Some(vec![])
     }
 
     fn finish_box_transform(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         // An edge press below the drag threshold is an ordinary click at the original press,
-        // with its modifiers. Cancel the empty transform before applying its selection actions.
+        // with its modifiers. No transform interaction has begun, so none is canceled.
         if let State::Shearing { press, .. } = self.state
             && self.last_box_pos.is_none()
             && ev.pos.distance(press.pos) < Self::drag_threshold(cx)
         {
-            let mut out = self.key(cx, ToolKey::Escape, ev.mods);
-            out.extend(self.press_art(cx, &press));
+            self.state = State::Idle;
+            let mut out = self.press_art(cx, &press);
             out.extend(self.pointer(cx, ev));
             return out;
         }

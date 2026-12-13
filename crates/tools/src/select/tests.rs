@@ -3693,3 +3693,28 @@ fn a_shear_measurement_appears_only_after_the_threshold_and_clears_on_finish() {
         assert!(!t.overlays(&c).iter().any(|o| matches!(o, Overlay::Measure { .. })), "cancel: {cancel}");
     }
 }
+
+#[test]
+fn a_shear_begins_only_at_the_threshold_and_cancels_only_after_beginning() {
+    let (d, id) = doc_with_rect();
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let c = cx(&d, &s, &p);
+    for crosses in [false, true] {
+        for dropped in [false, true] {
+            let mut t = SelectionTool::default();
+            assert!(t.pointer(&c, &ev(PointerKind::Down, 160.0, 92.0)).is_empty());
+            assert!(t.pointer(&c, &ev(PointerKind::Drag, 161.0, 92.0)).is_empty());
+            if crosses {
+                let actions = t.pointer(&c, &ev(PointerKind::Drag, 180.0, 92.0));
+                assert!(matches!(actions.as_slice(), [Action::Begin(_), Action::Preview(_, _)]));
+                let again = t.pointer(&c, &ev(PointerKind::Drag, 181.0, 92.0));
+                assert!(matches!(again.as_slice(), [Action::Preview(_, _)]));
+            }
+            let actions = if dropped { t.drop_press(&c) } else { t.key(&c, ToolKey::Escape, Mods::default()) };
+            assert_eq!(actions.iter().any(|a| matches!(a, Action::Cancel)), crosses);
+            assert!(matches!(t.state, State::Idle));
+            assert!(t.pointer(&c, &ev(PointerKind::Down, 160.0, 92.0)).is_empty());
+        }
+    }
+}
