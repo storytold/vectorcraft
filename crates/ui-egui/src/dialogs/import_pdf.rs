@@ -129,18 +129,19 @@ pub(super) fn render_preview(
     ctx: &egui::Context,
     doc: &vectorcraft_engine::doc::Document,
 ) -> Option<Arc<egui::ColorImage>> {
-    render_page_preview(&mut app.canvas.renderer, ctx.pixels_per_point(), doc)
+    render_page_preview(&mut app.canvas.renderer, ctx.pixels_per_point(), doc, true)
 }
 
 fn render_page_preview(
     renderer: &mut vectorcraft_render::Renderer,
     pixels_per_point: f32,
     doc: &vectorcraft_engine::doc::Document,
+    white: bool,
 ) -> Option<Arc<egui::ColorImage>> {
     let region = doc.artboards.first()?.rect;
     let px = PREVIEW_PX * pixels_per_point as f64;
     let scale = px / region.width().max(region.height()).max(1.0);
-    let img = renderer.render_region_words(doc, region, scale, true);
+    let img = renderer.render_region_words(doc, region, scale, white);
     Some(Arc::new(crate::canvas::color_image_owned(img)))
 }
 
@@ -849,7 +850,8 @@ fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: 
     } else {
         fileio::page_document(&s.file.bytes, page, &opts).ok()?.0
     };
-    render_page_preview(renderer, pixels_per_point, &doc)
+    let illustrator_place = s.place.is_some() && fileio::detect(&s.name, &s.file.bytes).is_some_and(|format| matches!(format.id, "ai" | "ait"));
+    render_page_preview(renderer, pixels_per_point, &doc, !illustrator_place)
 }
 
 /// The host pump: judges the OK the dialog holds (opening or placing the file; a refusal keeps the dialog open with
@@ -967,10 +969,14 @@ mod tests {
                 if page == 1 {
                     assert!(paper.r() < 80 && paper.g() > 160 && paper.b() < 90, "colored paper, compatibility {compatible}: {paper:?}");
                 } else {
-                    assert!(paper.r() > 230 && paper.g() > 230 && paper.b() > 230, "unfilled paper, compatibility {compatible}: {paper:?}");
+                    assert_eq!(paper.a(), 0, "unfilled Illustrator paper keeps its alpha, compatibility {compatible}: {paper:?}");
                 }
             }
-            if !compatible {
+            if compatible {
+                state.place = None;
+                let preview = preview_image(&mut renderer, 1.0, &state).expect("the compatible artboard has an Open preview");
+                assert_eq!(preview.pixels[5 * preview.size[0] + 5].a(), 255, "Open keeps the opaque preview backdrop");
+            } else {
                 state.crop = CropTo::Bounding;
                 let preview = preview_image(&mut renderer, 1.0, &state).expect("the art bounds have a preview");
                 let [width, height] = preview.size;
