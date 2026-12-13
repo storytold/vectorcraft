@@ -1594,9 +1594,24 @@ fn a_camm_cut_at_the_top_edge_whose_height_rounds_up_still_exports() {
 }
 
 #[test]
-fn camm_refuses_registration_marks() {
+fn camm_refuses_silhouette_registration_marks() {
     let sq = square(1, 100.0, 100.0, 10.0);
     let mut plan = plan(&[&sq], &Options { language: Language::Camm(Camm::Gx24), ..Options::default() }).unwrap();
     plan.marks = Some(Marks::on_page(MarkSystem::Silhouette, 210.0, 297.0, 10.0).unwrap());
     assert!(matches!(program(&plan), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn camm_requests_the_roland_mark_search_before_cutting() {
+    let art = poly(1, &[(pt(50.0), pt(60.0)), (pt(60.0), pt(60.0))], false);
+    for (system, camm, count) in [(MarkSystem::RolandThree, Camm::Gx24, 3), (MarkSystem::RolandFour, Camm::GxPro, 4)] {
+        let options = Options { language: Language::Camm(camm), ..page_at(0.0, 0.0, system) };
+        let planned = plan(&[&art], &options).unwrap();
+        let output = String::from_utf8(encode(&planned).unwrap().0).unwrap();
+        let search = format!("@PJL DO CROPMARK 0,0,7200,10680,{count};\r\n");
+        assert!(output.contains(&format!("{search}@PJL ENTER LANGUAGE = CAMMGL3\r\nIN;\r\n")), "{output:?}");
+        assert!(output.contains("PU1600,9080;\r\nPD2000,9080;"), "{output:?}");
+        assert!(output.ends_with("!PG;\r\n\x1b%-12345X@PJL RESET\r\n@PJL ENTER LANGUAGE = RESET\r\n"), "{output:?}");
+        assert!(planned.warnings.iter().any(|warning| warning == ROLAND_MARKS_UNVERIFIED));
+    }
 }
