@@ -390,6 +390,23 @@ impl ArtboardTool {
             .collect()
     }
 
+    /// A press at `p` with `m` on art ([`art_press`]), without modifiers: keeps the click that fits
+    /// a new artboard to the art on release, or returns the artboard that already has its bounds.
+    /// Fitting matches Fit to Selected Art, and does not stretch zero-sized art to the artboard
+    /// command's minimum side or pass non-finite bounds to it ([`object_bounds`]).
+    fn press_on_art(&mut self, cx: &ToolContext, p: Point, m: Mods) -> Option<usize> {
+        if m != Mods::default() {
+            return None;
+        }
+        match art_press(cx, p)? {
+            ArtPress::Fit(r) => {
+                self.click_art = Some((p, r));
+                None
+            }
+            ArtPress::Board(i) => Some(i),
+        }
+    }
+
     /// The add button under `p`, if any.
     fn edge_button_at(&self, cx: &ToolContext, p: Point) -> Option<ArtboardSide> {
         self.edge_buttons(cx).into_iter().find(|(_, at)| at.distance(p) <= cx.tol(EDGE_BUTTON_RADIUS)).map(|(side, _)| side)
@@ -440,16 +457,7 @@ impl Tool for ArtboardTool {
                     self.drag = Some(Drag::Resize { index: self.active, handle, rect: r, grab: handle.pos(r) - p, began: false });
                     return vec![];
                 }
-                let mut art_board = None;
-                if m == Mods::default() {
-                    // Match Fit to Selected Art, and do not stretch zero-sized art to the
-                    // artboard command's minimum side or pass non-finite bounds to it.
-                    match art_press(cx, p) {
-                        Some(ArtPress::Fit(r)) => self.click_art = Some((p, r)),
-                        Some(ArtPress::Board(i)) => art_board = Some(i),
-                        None => {}
-                    }
-                }
+                let art_board = self.press_on_art(cx, p, m);
                 if m.shift {
                     // Shift-drag inside an artboard draws a new one there, and a Shift-click
                     // toggles the artboard on release. Shift-drag outside every artboard is a
@@ -799,13 +807,9 @@ impl Tool for ArtboardTool {
         // The artboard a press would move (the one that has the bounds of the art under the
         // pointer, else the topmost under the pointer, as `artboard_at` finds it): a locked one
         // shows the arrow.
-        let art_board = if m == Mods::default() {
-            match art_press(cx, p) {
-                Some(ArtPress::Board(i)) => Some(i),
-                _ => None,
-            }
-        } else {
-            None
+        let art_board = match (m == Mods::default()).then(|| art_press(cx, p)).flatten() {
+            Some(ArtPress::Board(i)) => Some(i),
+            _ => None,
         };
         match art_board.or_else(|| cx.doc.artboard_at(p)).and_then(|i| cx.doc.artboards.get(i)) {
             Some(a) if a.locked => Cursor::Arrow,

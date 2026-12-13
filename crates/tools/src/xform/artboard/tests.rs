@@ -859,29 +859,31 @@ fn an_alt_click_on_a_locked_artboards_add_button_does_not_duplicate_it() {
     assert_eq!(a, vec![Action::Exec("artboard.new".into(), json!({"beside": 0, "side": "left"})), Action::Notify("created".into())]);
 }
 
-/// The cursor over art whose bounds artboard 2 has names the artboard a press takes: artboard 2,
-/// even under a later artboard 3. Locked, it shows the arrow; unlocked, the move cursor.
+/// Just outside an artboard whose bounds the art under the pointer has (within the pick
+/// tolerance of its edge), a press moves that artboard, and the cursor says so; with Alt the
+/// press is on the pasteboard and draws a new artboard.
 #[test]
-fn the_cursor_over_art_that_fills_an_artboard_follows_that_artboard() {
+fn a_press_just_outside_art_that_fills_an_artboard_moves_that_artboard() {
     let (mut d, id) = doc_with_rect();
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 50.0, 50.0);
     let fill = d.bounds_of(&[id], true).unwrap();
-    for (rect, name) in [(fill, "Artboard 2"), (Rect::new(120.0, 120.0, 400.0, 400.0), "Artboard 3")] {
-        let mut ab = d.artboards[0].clone();
-        ab.rect = rect;
-        ab.name = name.into();
-        d.artboards.push(ab);
-    }
-    d.artboards[1].locked = true;
+    let mut ab = d.artboards[0].clone();
+    ab.rect = fill;
+    ab.name = "Artboard 2".into();
+    d.artboards.push(ab);
     let (s, p) = (Selection::default(), paint());
-    let c = cx(&d, &s, &p);
-    let t = ArtboardTool::default();
-    let on_art = Point::new(150.0, 150.0);
-    assert_eq!(t.cursor(&c, on_art, Mods::default()), Cursor::Arrow, "locked artboard 2 is what a press takes");
+    let c = ToolContext { smart_guides: false, ..cx(&d, &s, &p) };
+    let mut t = ArtboardTool::default();
+    let near = Point::new(fill.x1 + 1.0, 150.0);
+    assert_eq!(d.artboard_at(near), None, "the pointer is outside every artboard");
+    assert_eq!(art_press(&c, near), Some(ArtPress::Board(1)));
+    assert_eq!(t.cursor(&c, near, Mods::default()), Cursor::Move);
     let alt = Mods { alt: true, ..Default::default() };
-    assert_eq!(t.cursor(&c, on_art, alt), Cursor::Move, "with Alt the press takes artboard 3, the topmost");
-    d.artboards[1].locked = false;
-    let c = cx(&d, &s, &p);
-    assert_eq!(t.cursor(&c, on_art, Mods::default()), Cursor::Move);
+    assert_eq!(t.cursor(&c, near, alt), Cursor::Crosshair);
+    t.pointer(&c, &ev(PointerKind::Down, near.x, near.y));
+    assert_eq!(t.active, 1);
+    let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, near.x + 50.0, near.y)));
+    assert_eq!((v["index"].clone(), v["dx"].clone()), (json!(1), json!(50.0)), "{v}");
 }
 
 /// Artboards share the axis-distance grid reach with selection moves, including copies.
