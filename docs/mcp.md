@@ -7529,6 +7529,28 @@ already walks Image Trace. Short agent entry points:
 - Image Trace: `imageTrace.presets`, `imageTrace.make {id?, preset?, params?, view?}` (or `imageTrace.makeAndExpand`),
   `imageTrace.setView`, `imageTrace.expand`, `imageTrace.release`. A key inside `params` that is not one of the trace
   settings, such as `colours`, is an error that names it and the nearest setting (`colors`), as for a command's own keys.
+  In a CMYK document the traced fills and gradient stops are CMYK, separated from the traced display colors through the
+  document's CMYK profile, unless the palette's swatch library supplies the color. A CMYK image is traced as its inks
+  show on the canvas (through the document's CMYK profile, or through the image's embedded profile when shown with it),
+  except when either source dimension exceeds 65,535 pixels: those images use decoded RGB for both the canvas and
+  tracing, with a warning. In an RGB document, traced colors shown through a profile are converted into the document's
+  RGB profile. In Color mode in a CMYK document, an image shown through the document's CMYK profile has each traced
+  color filled with the image's own ink amounts that show closest to it, unless its nontransparent pixels have more than
+  65,536 distinct ink amounts; then colors needing source inks are separated through the document's CMYK profile and a warning is
+  returned only if an output paint needs that separation. A library palette whose output paints all come from swatches
+  does not return this ink-count warning, even with gradients on when no gradients are found.
+  Within the canvas profile display dimension limit, unreadable CMYK alpha samples stop the trace.
+  If other CMYK inks cannot be read, the trace uses the decoded RGB
+  and returns a warning that its colors may differ from the canvas. A library palette matches the swatches' RGB
+  whenever tracing uses decoded RGB. When tracing through a profile, it matches each swatch by the color it shows
+  as through the profile the image is shown with. The paths keep the
+  swatch's own paint. Ignore Color samples the same colors the CMYK trace uses and rejects fully transparent pixels.
+  CMYK raster conversion preserves source alpha through fitting and excludes fully transparent pixels from source-ink
+  matching. The canvas preserves the same alpha in display colors and ink planes, including reduced images.
+  The Eyedropper continues to sample stored ink amounts; Image Trace samples straight inks when alpha is associated.
+  The samplers share the cached ink buffer for opaque images.
+  Fitting CMYK inks shown through a profile to the tracing pixel limit uses at most 24 KiB of column sums,
+  regardless of image width.
   `imageTrace.setView {view: "split", split?}` is VectorCraft's own view: the window shows the source image on the part of
   the image left of a divider across it and the tracing result everywhere else. `split` (0 to 1, default 0.5) is the fraction of the source
   image's width, measured from its left edge in its own pixels, that shows the image, so the divider turns with the
@@ -7538,7 +7560,8 @@ already walks Image Trace. Short agent entry points:
   panels show a Divider slider that the arrow keys move a percent at a time.
   With `byColor: true`, `imageTrace.expand` and `imageTrace.makeAndExpand` put each color's paths in a group of their
   own, named by the global swatch the color links to (a tint with its percentage, as `Sky 50%`) or as `#rrggbb`;
-  gradient fills share a group named `Gradients`. The groups stack in the order of the lowest path in each, and each
+  gradient fills share a group named `Gradients`. Colors with different components, such as two CMYK mixes, get a group
+  each even when both are named by the same `#rrggbb`. The groups stack in the order of the lowest path in each, and each
   keeps its paths' order. For either Expand command, a path that would move under a path of another
   color whose painted bounds, effects and shadows included, come within one document point of it starts another group
   of its color instead of joining an earlier one. Paths whose painted bounds come within one document point of an
