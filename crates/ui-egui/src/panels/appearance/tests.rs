@@ -929,6 +929,12 @@ fn a_compound_members_active_row_edits_the_stack_that_draws_it() {
 
         let lower = node(&app).appearance.items.iter().position(|item| item.is_fill()).unwrap();
         assert_ne!(lower, fill, "the compound has two independently editable fills");
+        select_row(&mut app, Sel::ItemOpacity(fill));
+        let shown = node(&app);
+        assert_eq!(current_sel(&app, Some(&shown)), Sel::ItemOpacity(fill));
+        set_active(&mut app, Sel::Item(fill));
+        app.ui.appearance_panel.selection = Selection::new(vec![RowKey::Item(lower), RowKey::Item(fill)], Some(RowKey::Item(fill)), Some(RowKey::Item(lower)));
+        assert_eq!(selected_items(&app, &shown, current_sel(&app, Some(&shown))), [lower, fill]);
         let source = app.run("shape.rectangle", json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
         app.run("paint.setFill", json!({"ids": [source], "color": "#0084ff"})).unwrap();
         app.run("select.set", json!({"ids": [member]})).unwrap();

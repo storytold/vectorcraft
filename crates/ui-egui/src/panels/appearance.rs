@@ -283,18 +283,13 @@ impl Sel {
     }
 }
 
-/// The object whose rows the panel lists, which the panel's selection belongs to.
-fn subject(app: &VectorcraftApp) -> Option<NodeId> {
-    app.session.active().and_then(|d| d.selection.subjects().first().copied())
-}
-
 /// Make `sel` the active row; its fill/stroke becomes the active item that paint and effect edits
 /// target. The picked rows stay as they are.
 fn set_active(app: &mut VectorcraftApp, sel: Sel) {
     if app.session.appearance_item() != sel.item() {
         app.run("appearance.setActiveItem", json!({ "index": sel.item() })).ok();
     }
-    app.ui.appearance_panel.owner = subject(app);
+    app.ui.appearance_panel.owner = app.session.first_appearance_subject().map(|node| node.id);
 }
 
 /// Select a row; its fill/stroke becomes the active item that paint and effect edits target.
