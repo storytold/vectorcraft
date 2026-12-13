@@ -1005,6 +1005,32 @@ impl Tool for ShapeTool {
         // A line on a common tangent shows that snap's guides, and its length and angle.
         let tangent = self.tangent_line.line().filter(|_| self.start.is_some());
         let mut o = if tangent.is_some() { self.tangent_line.guides(cx) } else { self.snap.guides().to_vec() };
+        if let Some(start) = self.start.filter(|_| self.began && self.mods.shift)
+            && o.iter().any(|overlay| matches!(overlay, Overlay::GridSnapGuide { .. }))
+        {
+            match self.id {
+                "polygon" | "star" => {
+                    // Shift fixes the orientation independently of the snapped radius.
+                    let axes = craft_geom::constrain_axes(cx.constrain_angle).unwrap_or(Affine::IDENTITY);
+                    let radius = start.distance(self.last).max(0.01);
+                    let vertex = start + (axes * Point::new(0.0, -radius)).to_vec2();
+                    o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
+                    o.extend(crate::guides::grid_snap_guides(cx, [vertex]));
+                }
+                "rectangle" | "roundedRectangle" | "ellipse" => {
+                    // Shift squares the box in the drawing axes, potentially moving its corner
+                    // off the gridline reached by the cursor.
+                    let (r, axes) = turned_box(start, self.last, self.mods, cx.constrain_angle);
+                    let axes = axes.unwrap_or(Affine::IDENTITY);
+                    let inverse = axes.inverse();
+                    let d = inverse * self.last - inverse * start;
+                    let corner = axes * Point::new(if d.x < 0.0 { r.x0 } else { r.x1 }, if d.y < 0.0 { r.y0 } else { r.y1 });
+                    o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
+                    o.extend(crate::guides::grid_snap_guides(cx, [corner]));
+                }
+                _ => {}
+            }
+        }
         if self.id == "lineSegment"
             && self.began
             && tangent.is_none()

@@ -293,12 +293,21 @@ impl Writer<'_> {
     /// The `href` of image `im`: its file with [`ImageMode::Link`] (or when its pixels are
     /// missing), else its bytes. `None` when it has neither.
     pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject) -> Option<String> {
-        let (doc, link) = (self.doc, self.opts.images == ImageMode::Link);
-        match (im.link.as_ref().filter(|_| link), doc.image_blob(im)) {
-            (Some(l), _) => Some(l.path.clone()),
-            (None, Some(b)) if !b.bytes.is_empty() => Some(self.blob_href(&web_image(b))),
-            _ => im.link.as_ref().map(|l| l.path.clone()),
+        if let Some(href) = self.linked_image_href(im) {
+            return Some(href.to_owned());
         }
+        let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        Some(self.blob_href(&web_image(blob)))
+    }
+
+    fn linked_image_href<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a str> {
+        let link = im.link.as_ref()?;
+        let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
+        external.then_some(link.path.as_str())
+    }
+
+    pub(super) fn shared_image_key(&self, im: &vectorcraft_doc::ImageObject) -> super::SharedImageKey {
+        (im.key.clone(), im.width, im.height, self.linked_image_href(im).map(str::to_owned))
     }
 
     /// Images drawn more than once in `art` (the pieces of a distorted image) go into the defs
@@ -306,7 +315,7 @@ impl Writer<'_> {
     pub(super) fn share_images(&mut self, art: &Node) {
         self.count_colorized_images(art);
         // Each image's count and its first piece, which shows what they all show.
-        let mut seen: HashMap<(String, u32, u32), (usize, vectorcraft_doc::ImageObject)> = HashMap::new();
+        let mut seen: HashMap<super::SharedImageKey, (usize, vectorcraft_doc::ImageObject)> = HashMap::new();
         walk_drawn(art, self.opts.hidden_layers, &mut |c| {
             if let NodeKind::Image(im) = &c.kind {
                 let shown = self.doc.shown_image(c, im);
@@ -316,14 +325,15 @@ impl Writer<'_> {
                 {
                     return;
                 }
-                seen.entry((im.key.clone(), im.width, im.height)).or_insert_with(|| (0, im.clone())).0 += 1;
+                seen.entry(self.shared_image_key(im)).or_insert_with(|| (0, im.clone())).0 += 1;
             }
         });
         let mut repeated: Vec<_> = seen.into_iter().filter(|(k, (n, _))| *n > 1 && !self.shared_images.contains_key(k)).collect();
         repeated.sort_by(|a, b| a.0.cmp(&b.0));
-        for ((key, width, height), (_, im)) in repeated {
+        for (key, (_, im)) in repeated {
             let Some(href) = self.image_href(&im) else { continue };
             let id = self.fresh_id("image");
+            let (width, height) = (im.width, im.height);
             self.def(
                 0,
                 &format!(
@@ -331,7 +341,7 @@ impl Writer<'_> {
                     xml_escape(&href)
                 ),
             );
-            self.shared_images.insert((key, width, height), id);
+            self.shared_images.insert(key, id);
         }
     }
 

@@ -12,7 +12,7 @@ pub const MAX_PPD_BYTES: usize = 4 << 20;
 /// The most page sizes kept from one file.
 const MAX_PAGE_SIZES: usize = 4096;
 /// The paper sizes kept (pt): those a custom print paper can be.
-const PAPER: std::ops::RangeInclusive<f64> = 72.0..=14_400.0;
+const PAPER: std::ops::RangeInclusive<f64> = vectorcraft_pdf::MIN_PAPER_SIDE..=vectorcraft_pdf::MAX_PAPER_SIDE;
 
 /// What a PPD file says about its printer.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -40,7 +40,8 @@ pub struct PpdPageSize {
     pub width: f64,
     pub height: f64,
     /// `*ImageableArea`: `[left, bottom, right, top]` in pt from the paper's lower left corner.
-    /// `None` when the file gives none, or one that isn't inside the paper.
+    /// `None` when missing, malformed, inverted or outside the paper. Zero and subpoint areas
+    /// are kept so print layout can refuse them rather than falling back to margins.
     pub imageable: Option<[f64; 4]>,
 }
 
@@ -164,7 +165,7 @@ pub fn parse_ppd(bytes: &[u8]) -> Result<Ppd, String> {
             continue;
         }
         let imageable = areas.get(&name).copied().filter(|&[l, b, r, t]| {
-            [l, b, r, t].iter().all(|v| v.is_finite()) && l >= 0.0 && b >= 0.0 && r <= width && t <= height && r - l >= 1.0 && t - b >= 1.0
+            [l, b, r, t].iter().all(|v| v.is_finite()) && l >= 0.0 && b >= 0.0 && r <= width && t <= height && r >= l && t >= b
         });
         ppd.page_sizes.push(PpdPageSize { name, label, width, height, imageable });
     }
@@ -235,7 +236,7 @@ fn resolution(s: &str) -> Option<(u32, u32)> {
 mod tests {
     use super::{MAX_PPD_BYTES, parse_ppd};
 
-    const SAMPLE: &str = "*PPD-Adobe: \"4.3\"\r\n*% A comment: *PageSize Fake/Fake: \"\"\r\n*ModelName: \"Model\"\r\n*NickName: \"Test Printer v1\"\r\n*LanguageLevel: \"2\"\r\n*DefaultResolution: 600x1200dpi\r\n*OpenUI *PageSize/Media Size: PickOne\r\n*DefaultPageSize: A4\r\n*PageSize Letter/US Letter: \"<</PageSize[612 792]/ImageableArea[18 36 594 756]>>setpagedevice\"\r\n*End\r\n*PageSize A4/A4 210 x 297 mm: \"<</PageSize[595 842]>>\r\nsetpagedevice\"\r\n*End\r\n*PageSize Tiny: \"<</PageSize[10 10]>>setpagedevice\"\r\n*PageSize Custom/Custom: \"\"\r\n*PageSize Card/Card: \"<</PageSize [288 432]>>setpagedevice\"\r\n*CloseUI: *PageSize\r\n*ImageableArea Letter/US Letter: \"18 36 594 756\"\r\n*ImageableArea A4: \"12 12 700 830\"\r\n*PaperDimension Letter/US Letter: \"612 792\"\r\n*PaperDimension A4/A4: \"595 842\"\r\n";
+    const SAMPLE: &str = "*PPD-Adobe: \"4.3\"\r\n*% A comment: *PageSize Fake/Fake: \"\"\r\n*ModelName: \"Model\"\r\n*NickName: \"Test Printer v1\"\r\n*LanguageLevel: \"2\"\r\n*DefaultResolution: 600x1200dpi\r\n*OpenUI *PageSize/Media Size: PickOne\r\n*DefaultPageSize: A4\r\n*PageSize Letter/US Letter: \"<</PageSize[612 792]/ImageableArea[18 36 594 756]>>setpagedevice\"\r\n*End\r\n*PageSize A4/A4 210 x 297 mm: \"<</PageSize[595 842]>>\r\nsetpagedevice\"\r\n*End\r\n*PageSize Tiny: \"<</PageSize[2 2]>>setpagedevice\"\r\n*PageSize Label/25 mm Label: \"<</PageSize[70 70]>>setpagedevice\"\r\n*PageSize Custom/Custom: \"\"\r\n*PageSize Card/Card: \"<</PageSize [288 432]>>setpagedevice\"\r\n*CloseUI: *PageSize\r\n*ImageableArea Letter/US Letter: \"18 36 594 756\"\r\n*ImageableArea A4: \"12 12 700 830\"\r\n*PaperDimension Letter/US Letter: \"612 792\"\r\n*PaperDimension A4/A4: \"595 842\"\r\n";
 
     #[test]
     fn a_ppd_gives_its_page_sizes_level_and_resolution() {
@@ -245,7 +246,10 @@ mod tests {
         assert_eq!(ppd.default_resolution, Some((600, 1200)));
         let names: Vec<&str> = ppd.page_sizes.iter().map(|p| p.name.as_str()).collect();
         // Tiny is smaller than a print paper can be, Custom has no size and the comment is no option.
-        assert_eq!(names, ["Letter", "A4", "Card"]);
+        // Label stock under an inch is kept.
+        assert_eq!(names, ["Letter", "A4", "Label", "Card"]);
+        let label = ppd.page_size("Label").unwrap();
+        assert_eq!((label.label.as_str(), label.width, label.height), ("25 mm Label", 70.0, 70.0));
         let letter = ppd.page_size("letter").unwrap();
         assert_eq!((letter.label.as_str(), letter.width, letter.height), ("US Letter", 612.0, 792.0));
         assert_eq!(letter.imageable, Some([18.0, 36.0, 594.0, 756.0]));
@@ -281,10 +285,30 @@ mod tests {
 
     #[test]
     fn ppd_imageable_area_must_stay_inside_each_paper_edge() {
-        for area in ["10 10 612 792", "10 10 612.4 780", "10 10 600 792.4", "-0.1 10 600 780", "10 -0.1 600 780", "10 10 10 780"] {
+        for area in [
+            "10 10 612 792",
+            "10 10 612.4 780",
+            "10 10 600 792.4",
+            "-0.1 10 600 780",
+            "10 -0.1 600 780",
+            "10 10 9 780",
+            "10 10 600 9",
+            "NaN 10 600 780",
+            "10 10 inf 780",
+        ] {
             let text = format!("*PPD-Adobe: \"4.3\"\n*PageSize A: \"/PageSize[612 792]\"\n*ImageableArea A: \"{area}\"\n");
             let ppd = parse_ppd(text.as_bytes()).unwrap();
             assert_eq!(ppd.page_sizes[0].imageable.is_some(), area == "10 10 612 792", "{area}");
+        }
+    }
+
+    #[test]
+    fn ppd_keeps_zero_and_subpoint_imageable_areas() {
+        for area in ["35 0 35 70", "0 35 70 35", "35 35 35 35", "35 0 35.5 70", "0 35 70 35.5"] {
+            let text = format!("*PPD-Adobe: \"4.3\"\n*PageSize Label: \"/PageSize[70 70]\"\n*ImageableArea Label: \"{area}\"\n");
+            let ppd = parse_ppd(text.as_bytes()).unwrap();
+            let expected: Vec<f64> = area.split_whitespace().map(|n| n.parse().unwrap()).collect();
+            assert_eq!(ppd.page_sizes[0].imageable.unwrap().as_slice(), expected, "{area}");
         }
     }
 

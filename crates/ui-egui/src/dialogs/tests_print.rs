@@ -301,8 +301,8 @@ fn a_document_never_set_up_opens_print_on_the_paper_kept_last() {
     confirm(&mut app);
     assert_eq!(app.session.prefs.last_print_paper, kept, "the same paper is kept");
 
-    // A kept paper that no longer reads (narrower than 72 pt) leaves the defaults.
-    app.session.prefs.last_print_paper.insert("width".into(), json!(5.0));
+    // A kept paper that no longer reads (narrower than 3 pt) leaves the defaults.
+    app.session.prefs.last_print_paper.insert("width".into(), json!(2.0));
     app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
     app.run("file.print", json!({})).unwrap();
     pump(&mut app);
@@ -756,13 +756,23 @@ fn a_ppd_lists_its_paper_dimensions_by_name() {
         *PaperDimension Letter: \"612 792\"\r\n\
         *PaperDimension CR80: \"153 243\"\r\n\
         *PaperDimension CR80: \"100 100\"\r\n\
-        *PaperDimension Stamp/Stamp: \"20 20\"\r\n\
+        *PaperDimension Label/25 mm Label: \"70 70\"\r\n\
+        *PaperDimension Speck/Speck: \"2 2\"\r\n\
         *PaperDimension Bad: \"612\"\r\n\
         *PaperDimension Roll/Banner Roll: \"612 14400\"\r\n";
     let papers = crate::print::ppd_papers(ppd);
     let got: Vec<(&str, &str, f64, f64)> = papers.iter().map(|p| (p.key.as_str(), p.label.as_str(), p.width, p.height)).collect();
-    // The repeated CR80, a size below 72 pt and a line without a height are left out.
-    assert_eq!(got, [("Letter", "US Letter", 612.0, 792.0), ("CR80", "CR80 Card", 153.0, 243.0), ("Roll", "Banner Roll", 612.0, 14400.0)]);
+    // Label stock under an inch is listed. The repeated CR80, a size below 3 pt and a line without a height are
+    // left out.
+    assert_eq!(
+        got,
+        [
+            ("Letter", "US Letter", 612.0, 792.0),
+            ("CR80", "CR80 Card", 153.0, 243.0),
+            ("Label", "25 mm Label", 70.0, 70.0),
+            ("Roll", "Banner Roll", 612.0, 14400.0)
+        ]
+    );
 }
 
 #[test]
@@ -770,26 +780,30 @@ fn windows_paper_sizes_are_read_in_hundredths_of_an_inch() {
     let out = "1\tLetter\t850\t1100\r\n\
         256\tCard\t213\t338\r\n\
         256\tBanner\t850\t2000\r\n\
-        256\t\t213\t338\r\nbroken line\r\n9\tTiny\t10\t10\r\n";
+        256\t\t213\t338\r\nbroken line\r\n9\tTiny\t10\t10\r\n10\tSpeck\t4\t4\r\n";
     let papers = crate::print::windows_papers(out);
     let got: Vec<(&str, &str, f64, f64)> = papers.iter().map(|p| (p.key.as_str(), p.label.as_str(), p.width, p.height)).collect();
-    assert_eq!(got.len(), 4, "{got:?}");
+    assert_eq!(got.len(), 5, "{got:?}");
     assert_eq!((got[0].0, got[0].1), ("Letter", "Letter"));
     assert!((got[0].2 - 612.0).abs() < 1e-9 && (got[0].3 - 792.0).abs() < 1e-9);
     assert_eq!((got[1].0, got[1].1), ("Card", "Card"));
     assert_eq!((got[2].0, got[2].1), ("Banner", "Banner"));
     assert_eq!((got[3].0, got[3].1), ("256", "256"), "no name: the number");
+    // A tenth of an inch (7.2 pt) is listed; Speck, under 3 pt, is left out.
+    assert_eq!((got[4].0, got[4].1), ("Tiny", "Tiny"));
+    assert!((got[4].2 - 7.2).abs() < 1e-9 && (got[4].3 - 7.2).abs() < 1e-9, "{:?}", got[4]);
 }
 
 #[test]
 fn a_queue_without_a_ppd_lists_the_paper_sizes_lpoptions_reports() {
     let out = "ColorModel/Color Mode: Gray *RGB\n\
         PageSize/Media Size: *Letter A4 Legal na_index-4x6_4x6in iso_a5_148x210mm B5 ISOB4 Custom.WIDTHxHEIGHT Unknown Letter\r\n\
-        media/Media: om_cr80_54x85.6mm tiny_1x1mm\n\
+        media/Media: om_cr80_54x85.6mm om_label_25x25mm tiny_1x1mm\n\
         InputSlot/Source: *Auto Tray1\n";
     let papers = crate::print::lpoptions_papers(out);
     let got: Vec<(&str, i64, i64)> = papers.iter().map(|p| (p.key.as_str(), p.width.round() as i64, p.height.round() as i64)).collect();
-    // The custom size, the keyword of unknown size, the repeated Letter and a size below 72 pt are left out.
+    // The custom size, the keyword of unknown size, the repeated Letter and a size below 3 pt are left out; 25 mm
+    // label stock is listed.
     assert_eq!(
         got,
         [
@@ -801,7 +815,8 @@ fn a_queue_without_a_ppd_lists_the_paper_sizes_lpoptions_reports() {
             // CUPS names the JIS B sizes B4 and B5, and the ISO ones ISOB4 and ISOB5.
             ("B5", 516, 729),
             ("ISOB4", 709, 1001),
-            ("om_cr80_54x85.6mm", 153, 243)
+            ("om_cr80_54x85.6mm", 153, 243),
+            ("om_label_25x25mm", 71, 71)
         ]
     );
     assert!(crate::print::lpoptions_papers("PageSize: \nbroken\nInputSlot: *A4\n").is_empty());

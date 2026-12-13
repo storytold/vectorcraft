@@ -2397,3 +2397,34 @@ fn a_pick_of_character_formatting_preserves_disabled_stroke_geometry() {
         }
     }
 }
+
+#[test]
+fn review_scope_restores_preview_appearance_row() {
+    for joined in [false, true] {
+        for explicit in [false, true] {
+            let mut s = session();
+            let id = rect(&mut s, 10.0);
+            s.execute("appearance.addFill", &json!({})).unwrap();
+            let row = node(&s, id).appearance.items.iter().position(|item| item.is_fill()).unwrap();
+            s.execute("appearance.setActiveItem", &json!({"index": row})).unwrap();
+            let before = s.appearance_item();
+            if joined {
+                s.begin_undo_group();
+            }
+            let scope = s.begin_undo_scope().unwrap();
+            s.execute("object.move", &json!({"dx": 5, "dy": 0})).unwrap();
+            s.begin_interaction("Fill").unwrap();
+            s.preview("appearance.addFill", &json!({})).unwrap();
+            assert_ne!(s.appearance_item(), before, "the preview selects its newly inserted fill");
+            if explicit {
+                s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+            }
+            s.end_undo_scope(scope, true);
+            assert_eq!(s.appearance_item(), if explicit { Some(0) } else { before });
+            s.cancel_interaction().unwrap();
+            if joined {
+                s.end_undo_group(false);
+            }
+        }
+    }
+}
