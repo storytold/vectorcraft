@@ -2562,8 +2562,8 @@ fn check_empty_type_clip_guides(outline: bool) {
         text.appearance.effects.push(offset_10());
         assert!(crate::reshape::clip_region_path(&text).is_none());
         let guides = vec![
-            Arc::new(Node::new(NodeId(80), NodeKind::RulerGuide { vertical: true, pos: 17.0, artboard: None })),
-            Arc::new(Node::new(NodeId(81), NodeKind::RulerGuide { vertical: false, pos: 29.0, artboard: None })),
+            Arc::new(Node::new(NodeId(80), NodeKind::RulerGuide { vertical: true, pos: 17.0, angle: 0.0, artboard: None })),
+            Arc::new(Node::new(NodeId(81), NodeKind::RulerGuide { vertical: false, pos: 29.0, angle: 0.0, artboard: None })),
         ];
         let mut layer = Node::layer(NodeId(72), "Test", vectorcraft_doc::LayerColor::Preset(0));
         *layer.children_mut().unwrap() = vec![Arc::new(text), sq(71, 0.0, Color::BLACK)].into_iter().chain(guides.iter().cloned()).collect();
@@ -2608,6 +2608,41 @@ fn outlining_nonempty_type_clip_preserves_plain_and_effected_frames() {
             assert!(background.visual_bounds().unwrap().width() > original.visual_bounds().unwrap().width(), "frame effect is evaluated");
         } else {
             assert_eq!(**background, original, "plain frame is retained unchanged");
+        }
+    }
+}
+
+/// Baking keeps a clipping layer's guides outside wrappers for frame and character paint.
+#[test]
+fn baking_nonempty_type_clip_keeps_guides_at_the_outer_level() {
+    for frame in [false, true] {
+        for stroke in [false, true] {
+            let mut doc = Document::new(500.0, 500.0);
+            let paint = if stroke { Paint::solid(Color::BLACK) } else { Paint::None };
+            let style = CharStyle { stroke: paint, stroke_width: 2.0, ..Default::default() };
+            let mut t = TextObject::point(Point::ZERO, "H", style);
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+            if frame {
+                t.type_path_paint = Some(Box::new(Appearance::default_art()));
+            }
+            let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            text.appearance.effects.push(offset_10());
+            assert!(crate::reshape::clip_region_path(&text).is_some(), "fixture has a nonempty glyph clip");
+            let guides = vec![
+                Arc::new(Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 17.0, angle: 0.0, artboard: None })),
+                Arc::new(Node::new(doc.alloc_id(), NodeKind::RulerGuide { vertical: false, pos: 29.0, angle: 0.0, artboard: None })),
+            ];
+            let mut layer = Node::layer(doc.alloc_id(), "Test", vectorcraft_doc::LayerColor::Preset(0));
+            *layer.children_mut().unwrap() = std::iter::once(Arc::new(text)).chain(guides.iter().cloned()).collect();
+            layer.set_clips(true);
+            let baked = crate::bake_art(&mut doc, &layer).unwrap();
+            let children = baked.children().unwrap();
+            assert!(children.len() >= guides.len(), "guides survive baking");
+            assert_eq!(&children[children.len() - guides.len()..], guides.as_slice(), "guides stay last, outside the glyph clip");
+            assert_eq!(baked.clips(), !frame && !stroke, "only painted wrappers remove outer clipping");
+            let mut all = vec![];
+            ruler_guides_in(&baked, &mut all);
+            assert_eq!(all.len(), guides.len(), "guides occur once");
         }
     }
 }

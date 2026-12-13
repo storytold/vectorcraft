@@ -1188,8 +1188,9 @@ pub(crate) fn outline_nested_text(doc: Option<&Document>, n: &mut Node, clipping
 /// ([`Node::clip_paint`]), make it the art the canvas draws for it: a path of the region the type
 /// clips to clips ([`clip_region_path`]), its fills as art ([`as_art`]) paint behind the clipped
 /// art inside the clip, and its strokes as art paint over it, outside the clip. Each part is the
-/// type's art with only those fills or strokes, their own geometry effects applied. With strokes,
-/// `n` becomes a group (keeping its id, name, visibility and transparency) that holds a clip group
+/// type's art with only those fills or strokes, their own geometry effects applied. With frame
+/// artwork or character strokes, `n` becomes a group (keeping its id, name, visibility and
+/// transparency) that holds a clip group
 /// of the clipping path, the character fills and the other members, with `n`'s id, then the strokes.
 /// Frame artwork paints before that clip group; a
 /// clipping layer keeps its ruler guides last. [`knockout_inside`] sets the Knockout Group of both,

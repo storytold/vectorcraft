@@ -503,8 +503,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
 /// once behind that clip. The character fills (with their
 /// effects baked) paint behind the clipped art inside the clip, and its strokes paint over it
 /// outside the clip, in a group that `n` becomes with its clip group inside ([`Node::clip_paint`]).
-/// The other members are baked as usual. `None` for other objects and when the type has nothing to
-/// clip by.
+/// The other members are baked as usual, with ruler guides kept last outside the glyph clip.
+/// An empty glyph region keeps only frame artwork and guides. `None` when no baking applies.
 fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     let (first, rest) = n.children()?.split_first()?;
     if !n.clips()
@@ -536,7 +536,7 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     let background = art(d, paint.background);
     let fill = art(d, paint.fill);
     let stroke = art(d, paint.stroke);
-    let members: Vec<Arc<Node>> =
+    let mut members: Vec<Arc<Node>> =
         std::iter::once(Arc::new(clip)).chain(fill).chain(rest.iter().map(|c| bake_node(d, c).map(Arc::new).unwrap_or_else(|| c.clone()))).collect();
     let mut m = n.clone();
     if background.is_none() && stroke.is_none() {
@@ -545,12 +545,13 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
         }
         return Some(m);
     }
-    // `n` keeps its id, name and transparency, and holds the clip group and the strokes over it.
+    // Keep guides at the outer level after frame artwork, the glyph clip and character strokes.
+    let guides = members.split_off(Node::guide_run_start(&members));
     let mut inner = Node::new(d.alloc_id(), NodeKind::Group { children: members, clip: true });
     knockout_inside(&mut m, &mut inner);
     match &mut m.kind {
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
-            *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).collect();
+            *children = background.into_iter().chain(std::iter::once(Arc::new(inner))).chain(stroke).chain(guides).collect();
             *clip = false;
         }
         _ => return None,
