@@ -236,8 +236,7 @@ fn add_positioning(
             return Err("Use spacing glyphs in kerning pairs when mark positioning is enabled.".into());
         }
         let key = (*ids.get(&a).ok_or(invalid)?, *ids.get(&b).ok_or(invalid)?);
-        let includes_mark =
-            anchors.positions_marks() && (vectorcraft_text::retype::is_nonspacing_mark(a) || vectorcraft_text::retype::is_nonspacing_mark(b));
+        let includes_mark = anchors.positions_marks() && (anchors.is_mark(a) || anchors.is_mark(b));
         if pairs.insert(key, (value, includes_mark)).is_some() {
             return Err(invalid.into());
         }

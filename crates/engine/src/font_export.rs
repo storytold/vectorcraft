@@ -248,6 +248,13 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
     if option("features").is_some_and(|v| !v.is_object()) {
         return Err(bad(cmd, "Use an object for font features."));
     }
+    if suggest
+        && p.get("features")
+            .and_then(Value::as_object)
+            .is_some_and(|fields| fields.keys().any(|key| !matches!(key.as_str(), "components" | "baseAnchors" | "markAnchors")))
+    {
+        return Err(bad(cmd, "Use only components and anchors as feature overrides for kerning suggestions."));
+    }
     let features: Features =
         option("features").map(|v| serde_json::from_value(v.clone()).map_err(|e| bad(cmd, e.to_string()))).transpose()?.unwrap_or_default();
     let requested = if suggest { Some((text("sample")?.unwrap_or(""), features.components.as_str())) } else { None };
@@ -267,8 +274,26 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         }
         features.apply_spacing(&mut letters, &sample).map_err(|e| bad(cmd, e))?;
         let anchors = &letters.plan.anchors;
-        let spacing_sample: String =
-            if anchors.positions_marks() { sample.chars().filter(|&ch| !anchors.attaches(ch)).collect() } else { sample.clone() };
+        let spacing_sample: String = if anchors.positions_marks() {
+            let manual_pairs: std::collections::BTreeSet<_> =
+                crate::font_design::parse_pairs(pairs).map_err(|error| bad(cmd, error))?.into_iter().map(|(left, right, _)| (left, right)).collect();
+            let mut text = String::new();
+            let mut chars = sample.chars().peekable();
+            let mut previous = None;
+            while let Some(ch) = chars.next() {
+                if !letters.contains_key(&ch) || !anchors.is_mark(ch) {
+                    text.push(ch);
+                } else if previous.is_some_and(|left| manual_pairs.contains(&(left, ch)))
+                    || chars.peek().is_some_and(|&right| manual_pairs.contains(&(ch, right)))
+                {
+                    text.push('\n');
+                }
+                previous = Some(ch);
+            }
+            text
+        } else {
+            sample.clone()
+        };
         validate(&letters, "Proof", pairs).map_err(|e| bad(cmd, e))?;
         let pairs = crate::font_spacing::suggest_pairs(&letters, &spacing_sample, pairs, gap as u16).map_err(|e| bad(cmd, e))?;
         validate(&letters, "Proof", &pairs).map_err(|e| bad(cmd, e))?;
@@ -470,6 +495,39 @@ fn collect_outlines(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn component_kerning_ignores_an_unanchored_nonspacing_mark() -> crate::Result<()> {
+        use craft_geom::shapes;
+        use vectorcraft_doc::{Appearance, Node};
+        let mut doc = Document::new(600., 1000.);
+        let layer = doc.layers[0].id;
+        let template = doc.artboards.pop().unwrap();
+        for (i, ch) in ['A', 'V', '\u{300}', '\u{301}'].into_iter().enumerate() {
+            let x = 640. * i as f64;
+            let mut board = template.clone();
+            board.id = (i + 1) as u32;
+            board.name = format!("U+{:04X}", u32::from(ch));
+            board.rect = Rect::new(x, 0., x + 600., 1000.);
+            doc.artboards.push(board);
+            let path = shapes::rectangle(Rect::new(x + 20., 80., x + 200., 650.));
+            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            doc.insert(Some(layer), i, node).map_err(|error| bad("document.suggestKerning", error.to_string()))?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc, None);
+        let result = session.execute(
+            "document.suggestKerning",
+            &json!({"sample": "A\u{300}V", "features": {"baseAnchors": "A=top:200:700", "markAnchors": "\u{301}=top:0:0"}}),
+        )?;
+        assert_eq!(result["pairs"], "AV -370");
+        let result = session.execute(
+            "document.suggestKerning",
+            &json!({"sample": "A\u{300}V", "pairs": "A\u{300} -20", "features": {"baseAnchors": "A=top:200:700", "markAnchors": "\u{301}=top:0:0"}}),
+        )?;
+        assert_eq!(result["pairs"], "A\u{300} -20");
+        Ok(())
+    }
 
     #[test]
     fn authored_small_caps_fractions_and_context_shape_in_the_proof() -> Result<(), String> {

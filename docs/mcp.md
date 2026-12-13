@@ -104,8 +104,10 @@ integers from 0 to 500 and defaults to 50. The original artwork stays in place.
 
 Use `document.suggestKerning` to read suggested adjustments without changing
 the document. It accepts optional `sequence`, `baseline`, `pairs`, `sample`,
-`autoSpace`, `margin`, `gap`, and `features`. An explicit `features`
-object replaces the saved rules for the suggestion. The target gap accepts integers from 0 to
+`autoSpace`, `margin`, `gap`, and `features`. A suggestion's `features`
+object accepts only `components`, `baseAnchors`, and `markAnchors`. It
+replaces the saved component and anchor rules for that request.
+The target gap accepts integers from 0 to
 500 and defaults to 50. The result includes the existing and suggested
 pairs in `pairs` and lists skipped characters in `unmapped`. Review the pairs
 before passing them to `document.setFontSettings`. Wait for pending tool edits
@@ -170,15 +172,17 @@ Automation accepts `components`, `baseAnchors`, and `markAnchors` in
 `features`. Separate recipes or anchors with commas. Each field accepts
 up to 4,096 bytes. Each component recipe can use up to eight parts and
 eight levels of nesting. Kerning suggestions use the composed outlines
-when the sample contains a composed character. Suggestions skip attached
-combining marks. Manual kerning pairs can use glyphs without mark attachments.
+when the sample contains a composed character. When the font positions marks,
+suggestions skip mapped nonspacing marks that are not bases. When a manual
+kerning pair applies to a mark in the sample, suggestions skip that gap. Manual kerning pairs
+can use glyphs without mark attachments.
 SVG and UFOZ can export the combined outlines
 when the font uses no mark positioning.
 
 ### OpenType features
 
 Open **OpenType features** in **Create Font** or pass a `features` object to
-`document.setFontSettings`, `document.suggestKerning`, or `document.exportFont`. An explicit object replaces
+`document.setFontSettings` or `document.exportFont`. An explicit object replaces
 the saved rules for the operation. Use `{}` to export without the features.
 Each rule field accepts up to 4,096 UTF-8 bytes. Keep each ligature within
 one script and direction. Use the NFC spelling when the font maps all

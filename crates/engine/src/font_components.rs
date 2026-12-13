@@ -52,6 +52,10 @@ impl Anchors {
         is_nonspacing_mark(ch) && self.marks.get(&ch).is_some_and(|(class, _)| self.bases.values().any(|points| points.contains_key(class)))
     }
 
+    pub(crate) fn is_mark(&self, ch: char) -> bool {
+        is_nonspacing_mark(ch) && !self.bases.contains_key(&ch)
+    }
+
     pub(crate) fn validate_export(&self) -> Result<(), String> {
         for &ch in self.marks.keys() {
             if is_nonspacing_mark(ch) && !self.attaches(ch) {
@@ -102,7 +106,7 @@ impl Anchors {
             BaseArray::new(bases),
         );
         let bases = self.bases.keys().map(|ch| (glyph_id(ch), 1));
-        let marks = ids.keys().filter(|&&ch| is_nonspacing_mark(ch) && !self.bases.contains_key(&ch)).map(|ch| (glyph_id(ch), 3));
+        let marks = ids.keys().filter(|&&ch| self.is_mark(ch)).map(|ch| (glyph_id(ch), 3));
         let classes: ClassDef = bases.chain(marks).collect();
         let lookup = PositionLookup::MarkToBase(Lookup::new(LookupFlag::empty(), vec![table]));
         Some((lookup, Gdef::new(Some(classes), None, None, None)))

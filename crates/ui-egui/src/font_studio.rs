@@ -69,9 +69,14 @@ impl Studio {
             return Err("Finish the current tool edit before working with the font.".into());
         }
         if ext == "kern" {
+            let features = serde_json::json!({
+                "components": self.features.components,
+                "baseAnchors": self.features.base_anchors,
+                "markAnchors": self.features.mark_anchors,
+            });
             let params = serde_json::json!({
                 "sample": self.sample, "pairs": self.pairs, "sequence": self.sequence, "baseline": self.baseline.unwrap_or(800),
-                "autoSpace": self.auto_space, "margin": self.margin, "gap": self.gap.unwrap_or(50), "features": self.features
+                "autoSpace": self.auto_space, "margin": self.margin, "gap": self.gap.unwrap_or(50), "features": features
             });
             let result = app.session.execute("document.suggestKerning", &params).map_err(|e| match e {
                 vectorcraft_engine::EngineError::BadParams { msg, .. } => msg,
