@@ -1,12 +1,15 @@
 //! Perspective Grid dialogs: Define Grid, the presets manager and the tool options.
 
+use craft::ui::contract::Role;
 use craft::ui::dialog::{DialogHost, HeldOk, dialog_id};
+use egui::{Key, Modifiers};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 use vectorcraft_tools::distort::perspective::PerspectiveGrid;
 
 use super::perspective_grid::GridDialog;
 use crate::VectorcraftApp;
+use crate::tests::panel_harness::Panel;
 
 /// One whole app frame, then the pump of the dialogs, which takes the answers the dialogs filed.
 fn frame(app: &mut VectorcraftApp) {
@@ -227,11 +230,6 @@ fn enter(app: &mut VectorcraftApp) {
 /// list with the dialog open and its fields as they were, and Enter applies the entry.
 #[test]
 fn a_highlighted_define_grid_choice_applies_only_once_it_is_chosen() {
-    use craft::ui::contract::Role;
-    use egui::{Key, Modifiers};
-
-    use crate::tests::panel_harness::Panel;
-
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
     let mut panel = Panel::new(app, crate::tests::picks::dialogs);
@@ -263,11 +261,6 @@ fn a_highlighted_define_grid_choice_applies_only_once_it_is_chosen() {
 /// value it had before it.
 #[test]
 fn a_canceled_define_grid_number_edit_restores_the_value_before_it() {
-    use craft::ui::contract::Role;
-    use egui::{Key, Modifiers};
-
-    use crate::tests::panel_harness::Panel;
-
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
     app.run("perspective.grid.preset", json!({"kind": 3})).unwrap();
@@ -296,10 +289,6 @@ fn a_canceled_define_grid_number_edit_restores_the_value_before_it() {
 /// of its own label.
 #[test]
 fn define_grid_controls_start_at_one_left_edge_in_each_section() {
-    use craft::ui::contract::Role;
-
-    use crate::tests::panel_harness::Panel;
-
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
     let mut panel = Panel::new(app, crate::tests::picks::dialogs);
@@ -324,6 +313,247 @@ fn define_grid_controls_start_at_one_left_edge_in_each_section() {
             assert!((left - x).abs() < 0.5, "{name} starts at x {left}, {first} at x {x}");
         }
     }
+}
+
+/// Define Grid open on a new document's grid, at 1:1, over the saved presets "Half" (1:2) and "Two to Three" (2:3).
+fn scale_panel() -> Panel {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    for (name, scale) in [("Half", [1, 2]), ("Two to Three", [2, 3])] {
+        app.run("perspective.presets.save", json!({"name": name, "scale": scale})).unwrap();
+    }
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1280.0, 1100.0));
+    panel.app().run("ui.perspectiveGridDialog", json!({})).unwrap();
+    panel.frame();
+    panel
+}
+
+/// Chooses `entry` from the Scale menu.
+fn choose_scale(panel: &mut Panel, entry: &str) {
+    panel.click_role("Scale:", Role::COMBO_BOX);
+    panel.click_role(entry, Role::LIST_BOX_OPTION);
+    panel.frame();
+}
+
+/// Chooses the preset `name` from the Preset menu.
+fn choose_preset(panel: &mut Panel, name: &str) {
+    panel.click_role("Preset:", Role::COMBO_BOX);
+    panel.click(name);
+    panel.frame();
+}
+
+/// Replaces the text of the scale field `name` with `text` and leaves the field focused.
+fn type_scale(panel: &mut Panel, name: &str, text: &str) {
+    panel.click_role(name, Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text(text);
+    panel.frame();
+}
+
+/// The Scale menu's entry, and what the Artboard and Real World fields read where they show.
+fn shown_scale(panel: &Panel) -> (String, Option<[String; 2]>) {
+    let menu = panel.value_role("Scale:", Role::COMBO_BOX).expect("the Scale menu has a value");
+    let parts = ["Artboard:", "Real World:"].map(|name| panel.shows_role(name, Role::SPIN_BUTTON));
+    assert_eq!(parts[0], parts[1], "the two scale fields show together");
+    let fields = parts[0].then(|| ["Artboard:", "Real World:"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).unwrap_or_default()));
+    (menu, fields)
+}
+
+/// The scale the dialog's fields hold.
+fn scale(panel: &Panel) -> Value {
+    field(&panel.app(), "scale")
+}
+
+/// [`shown_scale`] of Custom with its fields reading `parts`.
+fn custom(parts: [&str; 2]) -> (String, Option<[String; 2]>) {
+    ("Custom".into(), Some(parts.map(str::to_owned)))
+}
+
+/// [`shown_scale`] of a named scale.
+fn named(scale: &str) -> (String, Option<[String; 2]>) {
+    (scale.into(), None)
+}
+
+/// Choosing Custom shows the Artboard and Real World fields on the scale there was, and typing a ratio the menu names
+/// keeps them. OK defines the grid with the ratio in one undo step, and Cancel changes nothing.
+#[test]
+fn define_grids_custom_scale_shows_its_fields_at_a_named_ratio() {
+    for accept in [true, false] {
+        let mut panel = scale_panel();
+        assert_eq!(shown_scale(&panel), named("1:1"));
+        let before = panel.app().session.active().unwrap().doc.clone();
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        let opening = host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields));
+        choose_scale(&mut panel, "Custom");
+        assert_eq!(shown_scale(&panel), custom(["1", "1"]), "choosing Custom shows its fields");
+        assert_eq!(host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields)), opening, "Custom starts from the scale shown");
+        // 25 passes through 1:2.
+        type_scale(&mut panel, "Real World:", "2");
+        assert_eq!(scale(&panel), json!([1.0, 2.0]));
+        assert_eq!(shown_scale(&panel), custom(["1", "2"]), "a ratio the menu names keeps the fields");
+        panel.type_text("5");
+        panel.key(Key::Tab, Modifiers::NONE);
+        assert_eq!(shown_scale(&panel), custom(["1", "25"]));
+        panel.click(if accept { "OK" } else { "Cancel" });
+        panel.frame();
+        panel.frame();
+        assert_eq!(kind(&panel.app()), None, "the dialog closes");
+        if accept {
+            assert_eq!(panel.app().run("perspective.grid.get", json!({})).unwrap()["define"]["scale"], json!([1.0, 25.0]));
+            assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1, "OK is one undo step");
+            panel.app().run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(panel.app().session.active().unwrap().doc, before);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps);
+    }
+}
+
+/// Choosing a named scale hides Custom's fields and drops the typing one of them held.
+#[test]
+fn a_named_define_grid_scale_replaces_the_custom_one_being_typed() {
+    const SHOWN: &str = "The Artboard and Real World scale fields are shown.";
+    const HIDDEN: &str = "The Artboard and Real World scale fields are hidden.";
+    // Chooses `entry` from the Scale menu: whether the frame of the click or the one after it announces `message`, and
+    // whether a frame half a second later, after the status node lets the announcement go, announces it again.
+    let announced = |panel: &mut Panel, entry: &str, message: &str| {
+        panel.click_role("Scale:", Role::COMBO_BOX);
+        let at = panel.rect_role(entry, Role::LIST_BOX_OPTION).center();
+        panel.click_at_next_frame(at);
+        let mut now = panel.announces(message);
+        panel.frame();
+        now |= panel.announces(message);
+        panel.advance(0.5);
+        panel.frame();
+        (now, panel.announces(message))
+    };
+    let mut panel = scale_panel();
+    assert_eq!(announced(&mut panel, "Custom", SHOWN), (true, false), "choosing Custom announces its fields once");
+    assert_eq!(announced(&mut panel, "Custom", SHOWN), (false, false), "choosing Custom again leaves the fields as they were");
+    type_scale(&mut panel, "Real World:", "7");
+    assert!(!panel.announces(SHOWN), "typing leaves the fields as they were");
+    assert_eq!(scale(&panel), json!([1.0, 7.0]));
+    assert_eq!(announced(&mut panel, "1:2", HIDDEN), (true, false), "choosing a named scale announces the hidden fields once");
+    assert_eq!(shown_scale(&panel), named("1:2"), "a named scale hides the fields");
+    assert_eq!(scale(&panel), json!([1.0, 2.0]));
+    choose_scale(&mut panel, "Custom");
+    panel.frame();
+    assert_eq!(shown_scale(&panel), custom(["1", "2"]), "the dropped typing does not come back");
+    assert_eq!(scale(&panel), json!([1.0, 2.0]));
+}
+
+/// Presets and scripted scale changes announce when the scale fields appear or disappear; opening stays quiet.
+#[test]
+fn define_grid_announces_scale_field_visibility_changes_from_presets_and_scripts() {
+    const SHOWN: &str = "The Artboard and Real World scale fields are shown.";
+    const HIDDEN: &str = "The Artboard and Real World scale fields are hidden.";
+    // Checks this frame and the next, then checks again after the status node lets the announcement go.
+    let announced = |panel: &mut Panel, message: &str| {
+        let mut now = panel.announces(message);
+        panel.frame();
+        now |= panel.announces(message);
+        panel.advance(0.5);
+        panel.frame();
+        (now, panel.announces(message))
+    };
+    let mut panel = scale_panel();
+    assert!(!panel.announces(SHOWN) && !panel.announces(HIDDEN), "opening announces no visibility change");
+    panel.frame();
+    assert!(!panel.announces(SHOWN) && !panel.announces(HIDDEN), "opening stays quiet on the next frame");
+    panel.advance(0.5);
+    panel.frame();
+    assert!(!panel.announces(SHOWN) && !panel.announces(HIDDEN), "opening stays quiet on later frames");
+    assert_eq!(shown_scale(&panel), named("1:1"));
+
+    choose_preset(&mut panel, "Two to Three");
+    assert_eq!(announced(&mut panel, SHOWN), (true, false), "a custom preset announces the shown fields once");
+    assert_eq!(shown_scale(&panel), custom(["2", "3"]));
+    choose_preset(&mut panel, "Half");
+    assert_eq!(announced(&mut panel, HIDDEN), (true, false), "a named-scale preset announces the hidden fields once");
+    assert_eq!(shown_scale(&panel), named("1:2"));
+
+    set(&mut panel.app(), "scale", json!([2, 3])).unwrap();
+    panel.frame();
+    assert_eq!(announced(&mut panel, SHOWN), (true, false), "a scripted custom scale announces the shown fields once");
+    assert_eq!(shown_scale(&panel), custom(["2", "3"]));
+    set(&mut panel.app(), "scale", json!([1, 4])).unwrap();
+    panel.frame();
+    assert_eq!(announced(&mut panel, HIDDEN), (true, false), "a scripted named scale announces the hidden fields once");
+    assert_eq!(shown_scale(&panel), named("1:4"));
+}
+
+/// A preset chosen in the dialog shows its scale as the menu names it. A preset with a ratio of its own is Custom, and
+/// stays Custom while its fields are edited through a ratio the menu names.
+#[test]
+fn a_define_grid_preset_shows_its_own_scale() {
+    let mut panel = scale_panel();
+    choose_scale(&mut panel, "Custom");
+    choose_preset(&mut panel, "Half");
+    assert_eq!(scale(&panel), json!([1.0, 2.0]), "the preset's scale is loaded");
+    assert_eq!(shown_scale(&panel), named("1:2"), "a preset with a named scale hides the fields");
+    choose_preset(&mut panel, "Two to Three");
+    assert_eq!(shown_scale(&panel), custom(["2", "3"]));
+    type_scale(&mut panel, "Artboard:", "1");
+    type_scale(&mut panel, "Real World:", "2");
+    assert_eq!(shown_scale(&panel), custom(["1", "2"]), "editing a loaded ratio keeps its fields");
+}
+
+/// The dialog's `scale` field, set as a script sets it: a named ratio hides Custom's fields, even while one is being
+/// typed in, another ratio shows them, and a refused value or another field leaves them.
+#[test]
+fn setting_define_grids_scale_field_shows_that_scale() {
+    let mut panel = scale_panel();
+    choose_scale(&mut panel, "Custom");
+    type_scale(&mut panel, "Real World:", "7");
+    assert!(set(&mut panel.app(), "scale", json!([0, 0])).is_err());
+    set(&mut panel.app(), "opacity", json!(40)).unwrap();
+    panel.frame();
+    assert_eq!(shown_scale(&panel), custom(["1", "7"]), "a refused scale and another field keep Custom");
+    set(&mut panel.app(), "scale", json!([1, 4])).unwrap();
+    panel.frame();
+    assert_eq!(shown_scale(&panel), named("1:4"), "a named ratio hides the fields");
+    assert_eq!(scale(&panel), json!([1.0, 4.0]), "the dropped typing sets nothing");
+    set(&mut panel.app(), "scale", json!([2, 3])).unwrap();
+    panel.frame();
+    assert_eq!(shown_scale(&panel), custom(["2", "3"]));
+}
+
+/// A refused batch keeps every field and Custom's display mode, even after a scale change in the batch.
+#[test]
+fn a_refused_define_grid_batch_keeps_custom_scale_at_a_named_ratio() {
+    let mut panel = scale_panel();
+    choose_scale(&mut panel, "Custom");
+    assert_eq!(shown_scale(&panel), custom(["1", "1"]));
+    let before = host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields));
+    for ratio in [[1, 1], [1, 2]] {
+        let ctx = window(&panel.app());
+        let fields = vec![("scale".into(), json!(ratio)), ("opacity".into(), json!(40)), ("distance".into(), json!(-5))];
+        let result = host(&panel.app(), |h| h.set_json_fields(&ctx, dialog_id(super::perspective_grid::KIND), &fields));
+        assert!(result.is_err(), "the later invalid distance refuses the batch");
+        assert_eq!(host(&panel.app(), |h| h.open_dialogs().pop().and_then(|d| d.fields)), before, "the batch changes no fields");
+        panel.frame();
+        assert_eq!(shown_scale(&panel), custom(["1", "1"]), "the refused batch keeps Custom and both scale fields");
+    }
+}
+
+/// A refusal of OK stays while Custom shows the same ratio, and goes once the ratio changes.
+#[test]
+fn choosing_custom_scale_keeps_why_ok_was_refused() {
+    let mut panel = scale_panel();
+    panel.click("Cancel");
+    panel.app().run("ui.savePerspectivePreset", json!({})).unwrap();
+    panel.frame();
+    set(&mut panel.app(), "name", json!("[2P-Normal View]")).unwrap();
+    panel.frame();
+    panel.click("OK");
+    panel.frame();
+    let held = |panel: &Panel| host(&panel.app(), |h| h.held_state(dialog_id(super::perspective_grid::KIND)));
+    let refused = held(&panel);
+    assert!(matches!(refused, Some(HeldOk::Refused(_))), "a built-in preset's name is refused: {refused:?}");
+    choose_scale(&mut panel, "Custom");
+    assert_eq!(held(&panel), refused, "Custom at the same ratio keeps the refusal");
+    type_scale(&mut panel, "Real World:", "2");
+    assert!(!matches!(held(&panel), Some(HeldOk::Refused(_))), "another ratio clears the refusal");
 }
 
 #[test]

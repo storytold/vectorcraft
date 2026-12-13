@@ -26,7 +26,9 @@ use craft::ui::layout_components::Row;
 use craft::ui::patterns::form_dialogs::FormDialog;
 use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource, PresetState};
 use craft::ui::pickers::Select;
+use craft::ui::runtime::access::{Politeness, announce};
 use craft::ui::runtime::env::{Label, LengthUnits, UnitKind};
+use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::style::TypeRole;
 use craft::ui::text::{NumberField, TextField};
@@ -91,9 +93,19 @@ pub(super) enum GridMode {
 pub(super) struct GridDraft {
     /// The grid as the dialog shows it.
     def: GridDefinition,
+    /// Whether Scale shows Custom even at a named scale's ratio.
+    custom_scale: bool,
 }
 
 impl GridDraft {
+    /// The entry of [`SCALES`] that Scale shows; none when it shows Custom.
+    fn named_scale(&self) -> Option<usize> {
+        if self.custom_scale {
+            return None;
+        }
+        SCALES.iter().position(|(_, scale)| *scale == self.def.scale)
+    }
+
     /// The type, 1 to 3.
     fn kind(&self) -> u8 {
         self.def.kind.clamp(1, 3)
@@ -175,6 +187,8 @@ pub(super) struct GridDialog {
     /// The document and loaded contents whose grid Define Grid edits.
     source_document: Option<(u64, u64)>,
     draft: GridDraft,
+    /// Whether the last settings pass showed the Artboard and Real World scale fields.
+    scale_fields_shown: Option<bool>,
     /// The presets the Preset row offers, as the document and the preferences have them.
     presets: Vec<GridDefinition>,
     /// The Preset row's rows, for `presets`.
@@ -187,8 +201,8 @@ pub(super) struct GridDialog {
     bare_points: bool,
     picker: PresetState<String>,
     held: HeldAnswer<GridDefinition>,
-    /// The draft the filed answer was refused for: the reason shows until the draft changes.
-    refused_at: Option<GridDraft>,
+    /// The grid the filed answer was refused for: the reason shows until the grid changes.
+    refused_at: Option<GridDefinition>,
     open: bool,
 }
 
@@ -205,7 +219,8 @@ impl GridDialog {
             id: dialog_id(KIND),
             mode,
             source_document,
-            draft: GridDraft { def },
+            draft: GridDraft { def, custom_scale: false },
+            scale_fields_shown: None,
             presets: Vec::new(),
             rows: Vec::new(),
             new_name,
@@ -245,7 +260,7 @@ impl GridDialog {
 
     /// The app refused the filed answer for `reason`.
     fn refuse(&mut self, reason: Label) {
-        self.refused_at = Some(self.draft.clone());
+        self.refused_at = Some(self.draft.def.clone());
         self.held.answer(Err(reason));
     }
 
@@ -271,12 +286,19 @@ struct Pass<'p> {
 
 impl Pass<'_> {
     /// The rows; whether the draft can be accepted. `save` is set when Save Preset… was pressed.
-    fn body(&self, ui: &mut egui::Ui, draft: &mut GridDraft, picker: &mut PresetState<String>, save: &mut bool) -> bool {
+    fn body(
+        &self,
+        ui: &mut egui::Ui,
+        draft: &mut GridDraft,
+        picker: &mut PresetState<String>,
+        scale_fields_shown: &mut Option<bool>,
+        save: &mut bool,
+    ) -> bool {
         self.name(ui, draft, picker, save);
         // Each section's labels share one column, so its controls start at one x.
         crate::panels::section(word("Perspective Grid Settings"))
             .id_salt("settings")
-            .show(ui, |ui, _| FieldGroup::new(word("Perspective Grid Settings")).show(ui, |ui, _| self.settings(ui, draft)));
+            .show(ui, |ui, _| FieldGroup::new(word("Perspective Grid Settings")).show(ui, |ui, _| self.settings(ui, draft, scale_fields_shown)));
         crate::panels::section(word("Grid Color & Opacity"))
             .id_salt("colors")
             .show(ui, |ui, _| FieldGroup::new(word("Grid Color & Opacity")).show(ui, |ui, _| colors(ui, draft)));
@@ -307,14 +329,14 @@ impl Pass<'_> {
                 .placeholder(CUSTOM)
                 .show(ui);
             if let Some(preset) = shown.picked.and_then(|name| self.presets.iter().find(|p| p.name == name)) {
-                draft.def = preset.clone();
+                *draft = GridDraft { def: preset.clone(), custom_scale: false };
             }
             let button = Button::new(word("Save Preset…")).tooltip(word("Save these settings as a preset")).show(ui);
             *save |= clicked(&button);
         });
     }
 
-    fn settings(&self, ui: &mut egui::Ui, draft: &mut GridDraft) {
+    fn settings(&self, ui: &mut egui::Ui, draft: &mut GridDraft, scale_fields_shown: &mut Option<bool>) {
         let kind = draft.kind();
         let types: Vec<Entry<u8>> = (1..=3).zip(TYPES).map(|(k, name)| Entry::new(k, word(name))).collect();
         choose(ui, "Type:", "type", &types, kind, |k| draft.def.kind = k);
@@ -323,13 +345,33 @@ impl Pass<'_> {
 
         let unit = draft.def.unit();
         let lengths = crate::fields::bare_points(LengthUnits::new(unit_kind(unit), unit_kind(unit), self.ppi), self.bare_points);
-        let scale = draft.def.scale;
-        let named = SCALES.iter().position(|(_, s)| *s == scale);
         let mut scales: Vec<Entry<usize>> = SCALES.iter().enumerate().map(|(i, (label, _))| Entry::new(i, *label)).collect();
         scales.push(Entry::new(SCALES.len(), word("Custom")));
         // Custom starts from the scale shown.
-        choose(ui, "Scale:", "scale", &scales, named.unwrap_or(SCALES.len()), |i| draft.def.scale = SCALES.get(i).map_or(scale, |(_, s)| *s));
-        if named.is_none() {
+        choose(ui, "Scale:", "scale", &scales, draft.named_scale().unwrap_or(SCALES.len()), |i| {
+            let named = SCALES.get(i);
+            draft.custom_scale = named.is_none();
+            if let Some((_, scale)) = named {
+                draft.def.scale = *scale;
+            }
+        });
+        let shown = draft.named_scale().is_none();
+        if measure::effect(ui.ctx(), "Define Grid records whether the scale fields show")
+            && scale_fields_shown.replace(shown).is_some_and(|before| before != shown)
+        {
+            let message = if shown {
+                tl!("The Artboard and Real World scale fields are shown.")
+            } else {
+                tl!("The Artboard and Real World scale fields are hidden.")
+            };
+            announce(ui.ctx(), message, Politeness::Polite);
+        }
+        let scale = draft.def.scale;
+        if shown {
+            // The fields stay while the ratio typed into them passes through a named scale.
+            if measure::effect(ui.ctx(), "Define Grid keeps the custom scale fields shown") {
+                draft.custom_scale = true;
+            }
             Row::new().id_salt("custom-scale").show(ui, |ui, _| {
                 for (i, label) in [word("Artboard:"), word("Real World:")].into_iter().enumerate() {
                     let field = NumberField::new(label, Bind::given(Some(scale[i]))).range(SCALE_RANGE).show(ui);
@@ -465,6 +507,21 @@ impl StackDialog for GridDialog {
             return Ok(());
         }
         self.draft.def = self.draft.def.merged(&json!({ field: value.clone() })).map_err(|_| rejects())?;
+        if field == "scale" {
+            self.draft.custom_scale = false;
+        }
+        Ok(())
+    }
+
+    /// Restores the whole draft, including Custom's display mode, when any field is refused.
+    fn set_json_fields(&mut self, ctx: &egui::Context, fields: &[(String, Value)]) -> Result<(), String> {
+        let before = self.draft.clone();
+        for (field, value) in fields {
+            if let Err(reason) = self.set_json_field(ctx, field, value.clone()) {
+                self.draft = before;
+                return Err(reason);
+            }
+        }
         Ok(())
     }
 
@@ -478,7 +535,7 @@ impl StackDialog for GridDialog {
 
     fn show(&mut self, ui: &mut egui::Ui, _: &DialogStack) -> Option<DialogResult<()>> {
         let finish = self.held.is_accepted();
-        if self.refused_at.as_ref().is_some_and(|at| *at != self.draft) {
+        if self.refused_at.as_ref().is_some_and(|at| *at != self.draft.def) {
             self.refused_at = None;
             self.held.clear_refusal();
         }
@@ -493,6 +550,7 @@ impl StackDialog for GridDialog {
             refusal: self.held.refusal().map(|(reason, _)| reason),
         };
         let picker = &mut self.picker;
+        let scale_fields_shown = &mut self.scale_fields_shown;
         let accepted = Cell::new(false);
         // OK files the answer and the dialog stays; it closes once the app accepted it.
         let shown = FormDialog::new(title, Bind::bound(&mut self.draft))
@@ -503,7 +561,7 @@ impl StackDialog for GridDialog {
                 if finish {
                     form.request_close_as(CloseReason::Activated);
                 }
-                let valid = pass.body(ui, draft, picker, &mut save);
+                let valid = pass.body(ui, draft, picker, scale_fields_shown, &mut save);
                 accepted.set(valid);
                 valid
             });
