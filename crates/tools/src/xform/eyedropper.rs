@@ -155,6 +155,8 @@ struct Sampler<'a> {
     /// The objects in the art of the document's symbols, which a hit test may measure.
     symbol_nodes: usize,
     work: usize,
+    /// Only the sample's initial root hit test receives the one-unit charge.
+    initial_hit: bool,
     /// The work ran out: the sample gives no color.
     exhausted: bool,
     /// How many patterns the art being sampled is inside.
@@ -200,26 +202,29 @@ pub(crate) fn sample_color_at(cx: &ToolContext, p: Point) -> Option<Color> {
 /// blend or envelope whose art is sampled, or an object below them that was passed over to.
 /// Each sample records newly reached placed documents. Resolve them and sample again within one
 /// shared work budget, using cached art on hover or reading linked files on a click.
-/// Failed lookups are retained so each key and source path is attempted at most once.
+/// Failed lookups are retained within their source document and effective read mode.
 fn sample_at(cx: &ToolContext, p: Point, read_files: bool) -> Option<(Color, NodeId)> {
     sample_with_work(cx, p, read_files, MAX_WORK)
 }
 
 fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usize) -> Option<(Color, NodeId)> {
     let (doc, opts, raster_sample) = (cx.doc, sample_options(cx), cx.raster_sample);
-    let sample = |reads: &HashMap<(String, String), Option<Arc<placed::ReadDocument>>>, work| {
+    // Reads retain their source documents for the entire sample, keeping these identities stable.
+    type Lookup = (usize, bool, String, String);
+    let sample = |reads: &HashMap<Lookup, Option<Arc<placed::ReadDocument>>>, work, initial_hit| {
         vectorcraft_doc::depth::with_deep_stack(|| {
             let unread = std::cell::RefCell::new(HashMap::new());
             let placed = |file: &Document, pd: &PlacedDocument| {
-                let key = (pd.key.clone(), pd.link.path.clone());
+                let root = std::ptr::eq(file, doc);
+                let key = (std::ptr::from_ref(file) as usize, read_files && root, pd.key.clone(), pd.link.path.clone());
                 let read = reads.get(&key).cloned().flatten();
                 if !reads.contains_key(&key) {
-                    unread.borrow_mut().entry(key).or_insert_with(|| (pd.clone(), file.images.get(&pd.key).cloned(), std::ptr::eq(file, doc)));
+                    unread.borrow_mut().entry(key).or_insert_with(|| (pd.clone(), file.images.get(&pd.key).cloned(), root));
                 }
                 read
             };
             let symbol_nodes = doc.symbols.iter().map(|s| s.art.count()).sum();
-            let mut s = Sampler { doc, placed: &placed, opts, raster_sample, symbol_nodes, work, exhausted: false, patterns: 0 };
+            let mut s = Sampler { doc, placed: &placed, opts, raster_sample, symbol_nodes, work, initial_hit, exhausted: false, patterns: 0 };
             let mut levels: Vec<Option<Document>> = (0..MAX_NESTING).map(|_| None).collect();
             let c = color_under(&mut s, doc, &mut levels, p, opts);
             let left = s.work;
@@ -227,8 +232,10 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
         })
     };
     let mut reads = HashMap::new();
+    let mut initial_hit = true;
     loop {
-        let (color, unread, left) = sample(&reads, work);
+        let (color, unread, left) = sample(&reads, work, initial_hit);
+        initial_hit = false;
         work = left;
         if unread.is_empty() {
             return color;
@@ -239,7 +246,7 @@ fn sample_with_work(cx: &ToolContext, p: Point, read_files: bool, mut work: usiz
             work = work.checked_sub(1)?;
             let read = blob.and_then(|blob| {
                 let bytes = if read_files && root { placed::full_bytes(&pd, &blob)? } else { placed::full_bytes_cached(&pd, &blob)? };
-                if read_files && root { placed::read(&pd, &bytes) } else { placed::read_cached(&pd) }
+                if read_files && root { placed::read(&pd, &bytes) } else { placed::read_cached_file(&pd, &bytes) }
             });
             reads.insert(key, read);
         }
@@ -256,10 +263,10 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
     let mut passed: HashSet<NodeId> = HashSet::new();
     let mut size = None;
     loop {
-        // The first hit test in the sampled document is the one a click makes anyway; each one
-        // after it, and every one in the art of a tile or instance, may visit every object again
-        // and measure the symbols' art.
-        let cost = if passed.is_empty() && std::ptr::eq(doc, s.doc) {
+        // Only the initial root test is the one a click makes anyway. Replays and tests
+        // inside art may visit every object again and measure the symbols' art.
+        let cost = if s.initial_hit && std::ptr::eq(doc, s.doc) {
+            s.initial_hit = false;
             1
         } else {
             *size.get_or_insert_with(|| s.symbol_nodes + doc.layers.iter().map(|l| l.count()).sum::<usize>())
@@ -392,6 +399,7 @@ fn placed_color_at(s: &mut Sampler, levels: &mut [Option<Document>], pd: &Placed
         raster_sample: s.raster_sample,
         symbol_nodes,
         work: s.work,
+        initial_hit: false,
         exhausted: false,
         patterns: s.patterns,
     };
@@ -716,13 +724,15 @@ impl Tool for EyedropperTool {
     /// The object a click there samples, recolors or copies attributes to, as [`Self::click`]
     /// finds it.
     fn hover_object(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<HoverTarget> {
-        // Name an uncached placed document without parsing its file on hover.
+        // With no saved preview or cached art, name the page without reading its file.
+        // A saved preview must go through pixel sampling so transparent areas pass through.
         if !self.picking()
             && !mods.alt
             && picked_meshes(cx, &self.mesh_points).is_empty()
             && let Some((id, _)) = sample_source(cx, p)
             && let Some(NodeKind::PlacedDocument(pd)) = cx.doc.node(id).map(|n| &n.kind)
             && placed::read_cached(pd).is_none()
+            && !cx.doc.images.get(&pd.key).is_some_and(|blob| blob.is_proxy() || blob.proxy.is_some())
         {
             return Some(HoverTarget { id, arrow: None });
         }
@@ -1516,14 +1526,13 @@ mod tests {
     }
 
     fn test_preview() -> ImageBlob {
-        let image = craft_image_codecs::Image::from_raw(
-            1,
-            1,
-            craft_image_codecs::ChannelLayout::Rgba,
-            craft_image_codecs::SampleType::U8,
-            vec![255, 0, 0, 255],
-        )
-        .unwrap();
+        preview_pixel([255, 0, 0, 255])
+    }
+
+    fn preview_pixel(rgba: [u8; 4]) -> ImageBlob {
+        let image =
+            craft_image_codecs::Image::from_raw(1, 1, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, rgba.to_vec())
+                .unwrap();
         let bytes =
             Arc::new(craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap());
         ImageBlob { mime: "image/png".into(), bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() }
@@ -1540,6 +1549,123 @@ mod tests {
         blob.bytes = Arc::new(pd.key.as_bytes().to_vec());
         placed::prime(pd, blob.bytes.clone(), (Document::new(20.0, 20.0), art, frame));
         blob
+    }
+
+    #[test]
+    fn linked_page_root_lookup_survives_a_nested_proxy_miss() {
+        let child = test_page("scope-collision-child");
+        let root_blob = test_page_art(&child, Some(Color::rgb8(0, 0, 255)));
+        let mut file = Document::new(20.0, 20.0);
+        file.images.insert(child.key.clone(), preview_pixel([0, 0, 0, 0]));
+        let parent = test_page("scope-collision-parent");
+        let bytes = Arc::new(parent.key.as_bytes().to_vec());
+        placed::prime(&parent, bytes.clone(), (file, Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child.clone()))), parent.natural()));
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(child.key.clone(), root_blob);
+        d.images.insert(
+            parent.key.clone(),
+            ImageBlob { mime: "application/pdf".into(), bytes, proxy: Some(test_preview().bytes), file_font: Default::default() },
+        );
+        for pd in [child.clone(), parent] {
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(pd)))).unwrap();
+        }
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(10.0, 10.0);
+        for read_files in [false, true] {
+            assert_eq!(sample_at(&cx(&d, &selection, &paint), at, read_files).map(|x| x.0), Some(Color::rgb8(0, 0, 255)));
+        }
+        d.images.remove(&child.key);
+        assert!(sample_at(&cx(&d, &selection, &paint), at, true).is_none(), "failed lookups stay scoped and terminate");
+    }
+
+    #[test]
+    fn linked_page_replayed_root_hit_tests_spend_the_full_work() {
+        let mut d = Document::new(100.0, 100.0);
+        let page = test_page("replay-budget-page");
+        d.images.insert(page.key.clone(), test_page_art(&page, Some(Color::rgb8(0, 0, 255))));
+        for _ in 0..30 {
+            let id = d.alloc_id();
+            d.insert(Some(d.layers[0].id), usize::MAX, Node::group(id, vec![])).unwrap();
+        }
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page)))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(10.0, 10.0);
+        assert!(sample_with_work(&cx(&d, &selection, &paint), at, false, 10).is_none(), "a replay cannot afford the root traversal");
+        assert_eq!(sample_with_work(&cx(&d, &selection, &paint), at, false, 200).map(|x| x.0), Some(Color::rgb8(0, 0, 255)));
+        let (plain, _) = doc_with_rect();
+        assert!(
+            sample_with_work(&cx(&plain, &selection, &paint), Point::new(150.0, 150.0), false, 1).is_some(),
+            "the initial root test still costs one"
+        );
+        assert!(sample_with_work(&cx(&plain, &selection, &paint), at, false, 0).is_none());
+    }
+
+    #[test]
+    fn linked_page_cached_art_must_match_the_available_bytes() {
+        let page = test_page("byte-identity-page");
+        let mut blob = test_page_art(&page, Some(Color::rgb8(0, 255, 0)));
+        let original = blob.bytes.clone();
+        let mut d = Document::new(100.0, 100.0);
+        // The cache now belongs to another revision of the same legacy link.
+        let frame = page.natural();
+        let art = Node::path(
+            NodeId(1),
+            craft_geom::shapes::rectangle(frame),
+            vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb8(0, 0, 255)), Paint::None, 0.0),
+        );
+        placed::prime(&page, Arc::new(b"different revision".to_vec()), (Document::new(20.0, 20.0), art.clone(), frame));
+        d.images.insert(page.key.clone(), blob.clone());
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(page.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(10.0, 10.0);
+        assert_eq!(
+            sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0),
+            Some(Color::rgb8(255, 0, 0)),
+            "stale full art falls back to this document's preview"
+        );
+        blob.proxy = None;
+        d.images.insert(page.key.clone(), blob);
+        assert!(sample_at(&cx(&d, &selection, &paint), at, false).is_none(), "a stale cache without a preview gives no color");
+        placed::prime(&page, original, (Document::new(20.0, 20.0), art, frame));
+        assert_eq!(sample_at(&cx(&d, &selection, &paint), at, false).map(|x| x.0), Some(Color::rgb8(0, 0, 255)), "matching bytes use cached art");
+    }
+
+    #[test]
+    fn linked_page_hover_skips_transparent_saved_preview_pixels() {
+        linked_page_test_reader();
+        let (mut d, below) = doc_with_rect();
+        let mut page = test_page("transparent-hover-page");
+        page.xf = Affine::translate((140.0, 140.0));
+        d.images.insert(page.key.clone(), preview_pixel([0, 0, 0, 0]));
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), usize::MAX, Node::new(id, NodeKind::PlacedDocument(Box::new(page.clone())))).unwrap();
+        let (selection, paint) = (Selection::default(), paint());
+        let at = Point::new(150.0, 150.0);
+        let reads = LINKED_FILE_READS.with(std::cell::Cell::get);
+        let tool = EyedropperTool::default();
+        for mods in [Mods::default(), Mods { shift: true, ..Default::default() }] {
+            assert_eq!(tool.hover_object(&cx(&d, &selection, &paint), at, mods).map(|x| x.id), Some(below));
+        }
+        d.remove(below).unwrap();
+        assert!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).is_none());
+        d.images.insert(page.key.clone(), test_preview());
+        assert_eq!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).map(|x| x.id), Some(id));
+        let invalid = Arc::new(b"invalid preview".to_vec());
+        d.images.insert(
+            page.key.clone(),
+            ImageBlob { mime: "image/png".into(), bytes: invalid.clone(), proxy: Some(invalid), file_font: Default::default() },
+        );
+        assert!(tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).is_none(), "an unreadable preview supplies no pixel");
+        d.images.remove(&page.key);
+        assert_eq!(
+            tool.hover_object(&cx(&d, &selection, &paint), at, Mods::default()).map(|x| x.id),
+            Some(id),
+            "a page without any preview keeps its box target"
+        );
+        assert_eq!(LINKED_FILE_READS.with(std::cell::Cell::get), reads, "hover never reads the linked file");
     }
 
     #[test]
@@ -1587,7 +1713,10 @@ mod tests {
         let mut proxy = test_page_art(&child, Some(Color::rgb8(0, 0, 255)));
         proxy.mime = "image/png".into();
         proxy.bytes = proxy.proxy.clone().unwrap();
-        assert!(placed::full_bytes(&child, &proxy).is_some());
+        let bytes = placed::full_bytes(&child, &proxy).unwrap();
+        // Bind the parsed fixture to the exact bytes returned by the file cache, as a read does.
+        let read = placed::read_cached(&child).unwrap();
+        placed::prime(&child, bytes, ((*read.doc).clone(), (*read.art).clone(), read.frame));
         let mut file = Document::new(20.0, 20.0);
         file.images.insert(child.key.clone(), proxy);
         let nested = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child.clone())));
@@ -1650,7 +1779,10 @@ mod tests {
         let mut proxy = test_page_art(&child, Some(Color::rgb8(0, 0, 255)));
         proxy.mime = "image/png".into();
         proxy.bytes = proxy.proxy.clone().unwrap();
-        assert!(placed::full_bytes(&child, &proxy).is_some());
+        let bytes = placed::full_bytes(&child, &proxy).unwrap();
+        // Bind the parsed fixture to the exact bytes returned by the file cache, as a read does.
+        let read = placed::read_cached(&child).unwrap();
+        placed::prime(&child, bytes, ((*read.doc).clone(), (*read.art).clone(), read.frame));
         let mut file = Document::new(20.0, 20.0);
         file.images.insert(child.key.clone(), proxy);
         let nested = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(child)));
@@ -1658,7 +1790,10 @@ mod tests {
         let bytes = Arc::new(parent.key.as_bytes().to_vec());
         placed::prime(&parent, bytes.clone(), (file, nested, Rect::new(0.0, 0.0, 20.0, 20.0)));
         let mut d = Document::new(100.0, 100.0);
-        d.images.insert(parent.key.clone(), ImageBlob { mime: "application/pdf".into(), bytes, proxy: None, file_font: Default::default() });
+        d.images.insert(
+            parent.key.clone(),
+            ImageBlob { mime: "application/pdf".into(), bytes, proxy: Some(test_preview().bytes), file_font: Default::default() },
+        );
         let id = d.alloc_id();
         d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(parent)))).unwrap();
         let (selection, paint) = (Selection::default(), paint());
@@ -2089,6 +2224,7 @@ mod tests {
                 raster_sample: cx.raster_sample,
                 symbol_nodes,
                 work: MAX_WORK,
+                initial_hit: true,
                 exhausted: false,
                 patterns: 0,
             };
@@ -2139,6 +2275,7 @@ mod tests {
             raster_sample: cx.raster_sample,
             symbol_nodes,
             work: MAX_WORK,
+            initial_hit: true,
             exhausted: false,
             patterns: 0,
         };
@@ -2281,6 +2418,7 @@ mod tests {
                                     raster_sample: 1,
                                     symbol_nodes: 0,
                                     work: MAX_WORK,
+                                    initial_hit: true,
                                     exhausted: false,
                                     patterns: 0,
                                 };
@@ -2441,6 +2579,7 @@ mod tests {
             raster_sample: cx.raster_sample,
             symbol_nodes: 0,
             work: 1_000,
+            initial_hit: true,
             exhausted: false,
             patterns: 0,
         };
@@ -2762,6 +2901,7 @@ mod tests {
             raster_sample: cx.raster_sample,
             symbol_nodes: 0,
             work: 900,
+            initial_hit: true,
             exhausted: false,
             patterns: 0,
         };
@@ -2775,6 +2915,7 @@ mod tests {
             raster_sample: cx.raster_sample,
             symbol_nodes: 0,
             work: MAX_WORK,
+            initial_hit: true,
             exhausted: false,
             patterns: 0,
         };
@@ -2819,6 +2960,7 @@ mod tests {
             raster_sample: cx.raster_sample,
             symbol_nodes: 0,
             work: 1_000,
+            initial_hit: true,
             exhausted: false,
             patterns: 0,
         };
@@ -2832,6 +2974,7 @@ mod tests {
             raster_sample: cx.raster_sample,
             symbol_nodes: 0,
             work: MAX_WORK,
+            initial_hit: true,
             exhausted: false,
             patterns: 0,
         };
