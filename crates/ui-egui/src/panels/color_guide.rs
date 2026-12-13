@@ -431,7 +431,7 @@ pub(crate) fn check_spot(app: &mut VectorcraftApp, ran: Ran) {
 }
 
 /// The global swatch and tint (0..1) a solid paint links to.
-fn paint_link(p: &Paint) -> Option<(String, f32)> {
+pub(crate) fn paint_link(p: &Paint) -> Option<(String, f32)> {
     match p {
         Paint::Solid { swatch: Some(n), tint, .. } => Some((n.clone(), *tint)),
         _ => None,
