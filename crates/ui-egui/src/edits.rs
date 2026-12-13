@@ -157,6 +157,21 @@ pub(crate) fn apply_number(app: &mut VectorcraftApp, edit: &EditResponse<Option<
     });
 }
 
+/// Ends the preview that a gesture other than `id` opened and still owns, before a value of gesture `id` (or of a
+/// `Set`, `None`) applies: that preview's value stays as its own undo step. A step arrow takes no focus, so a value
+/// typed in another field and not yet entered keeps its preview open when the arrow's `Set` arrives. The Gradient
+/// panel's Location field settles its own preview.
+fn settle_other_preview(app: &mut VectorcraftApp, id: Option<&GestureId>) {
+    if app.open_preview.as_ref().is_none_or(|open| Some(&open.id) == id || crate::panels::gradient::location_gesture(app) == Some(open.id)) {
+        return;
+    }
+    if let Some(open) = app.open_preview.take()
+        && interaction_mark(app).is_some_and(|now| now.ptr_eq(&open.interaction))
+    {
+        end_preview(app, CancelReason::Removed);
+    }
+}
+
 /// Applies one event. Only the events of the pass that received the input are applied, so a rerun
 /// pass gives none and nothing runs twice.
 pub(crate) fn apply_event<V: Clone>(
@@ -181,6 +196,7 @@ pub(crate) fn apply_event<V: Clone>(
                 apply(app, value, Live::Released);
                 note_own_edit(app, id);
             } else {
+                settle_other_preview(app, Some(id));
                 let before = interaction_mark(app);
                 apply(app, value, Live::Dragging);
                 // A gesture that joins another edit's preview does not own it.
@@ -191,6 +207,9 @@ pub(crate) fn apply_event<V: Clone>(
         }
         EditEvent::Commit { id, after, .. } => {
             app.open_preview.take_if(|open| open.id == *id);
+            if !scoped {
+                settle_other_preview(app, Some(id));
+            }
             apply(app, after, Live::Released);
             if scoped && let Some(open) = app.edit_scopes.remove(id) {
                 app.session.end_undo_scope(open.scope, false);
@@ -207,7 +226,12 @@ pub(crate) fn apply_event<V: Clone>(
                 end_preview(app, *reason);
             }
         }
-        EditEvent::Set { after, .. } => apply(app, after, Live::Released),
+        EditEvent::Set { after, .. } => {
+            if !scoped {
+                settle_other_preview(app, None);
+            }
+            apply(app, after, Live::Released);
+        }
         _ => {}
     }
 }
@@ -408,6 +432,35 @@ mod tests {
         end_removed(&mut a, &[GestureId::new(4)]);
         assert!(a.session.in_interaction(), "a later preview is not the gesture's");
         assert_eq!(steps(&a), base + 1);
+    }
+
+    /// A value of another gesture, or a `Set`, ends the preview a gesture opened as one step of its own before it
+    /// applies. A gesture's own values keep its preview open, and a preview that began after the gesture's ended is
+    /// left alone.
+    #[test]
+    fn another_gesture_settles_the_preview_a_gesture_opened() {
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Preview, &[begin(1), update(1, 1.0), update(1, 2.0)]);
+        assert_eq!(steps(&a), base, "the gesture's own values keep its preview");
+        feed(&mut a, EditPath::Preview, &[begin(2), update(2, 3.0)]);
+        assert_eq!(steps(&a), base + 1, "the first gesture's preview is a step of its own");
+        assert!(a.session.in_interaction(), "the second gesture previews");
+        let set = EditEvent::set(Mixed::Same(0.0), 4.0, Arc::from("Test"), None);
+        feed(&mut a, EditPath::Preview, &[set]);
+        assert_eq!(steps(&a), base + 3, "a set keeps the second preview as a step, then is a step of its own");
+        assert!(!a.session.in_interaction());
+        feed(&mut a, EditPath::Preview, &[commit(2, 3.0)]);
+        assert_eq!(steps(&a), base + 4, "the second gesture's own commit runs its value");
+
+        // A preview that is not the gesture's any more stays open.
+        feed(&mut a, EditPath::Preview, &[begin(5), update(5, 1.0)]);
+        a.session.cancel_interaction().unwrap();
+        a.begin_interaction("Other edit").unwrap();
+        feed(&mut a, EditPath::Preview, &[begin(6), commit(6, 2.0)]);
+        assert_eq!(steps(&a), base + 5, "the other edit takes the value");
+        assert!(!a.session.in_interaction(), "the commit ends the edit it joined");
+        assert!(a.open_preview.is_none());
     }
 
     /// Object `id`'s stroke and fill, in the document with [`vectorcraft_engine::DocState::uid`] `uid`.
