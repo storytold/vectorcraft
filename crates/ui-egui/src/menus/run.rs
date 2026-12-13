@@ -270,6 +270,7 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             app.ui.font_studio.get_or_insert_with(Default::default).open = true;
             Ok(Value::Null)
         }
+        "type.preflightFont" => crate::dialogs::font_preflight::command(app, p),
         "type.findFont" => {
             crate::find_font::open(app);
             Ok(Value::Null)

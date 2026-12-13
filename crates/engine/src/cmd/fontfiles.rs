@@ -12,7 +12,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_text::{FontDb, FontMatch, WantedFont, WantedFonts};
 
 use super::findfiles::{self, Limits, Visitor};
-use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, fileio, has_doc, text_param};
 use crate::DocState;
 
 /// The most fonts listed, or looked for at once.
@@ -46,6 +46,15 @@ const NO_NAME: &str = "every numbered name for it is taken in the Fonts folder";
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
+            query "text.preflightFont",
+            "Preflight Font File",
+            [],
+            None,
+            "{path | dataBase64, name?} inspect a standalone TTF, OTF, WOFF or WOFF2 file before sharing it. Use an allowed path or the file's bytes. Checks the OpenType directory, required table records, outline indexes and checksums and reports the first structural problem. No document or font registration changes. Returns {name, valid, format?, tables?, glyphs?, problem?}.",
+            always,
+            preflight
+        ),
+        cmd!(
             query "text.missingFonts",
             "Missing Fonts",
             [],
@@ -73,6 +82,116 @@ pub fn specs() -> Vec<CommandSpec> {
             add
         ),
     ]
+}
+
+fn preflight(_: &mut Session, p: &Value) -> Result<Value> {
+    use craft_font_store::{FontBinaryFormat, preflight_font};
+    use vectorcraft_format::{base64_decode, base64_decoded_len};
+
+    const C: &str = "text.preflightFont";
+    let params = p.as_object().ok_or_else(|| bad(C, "Choose a font file or provide its bytes."))?;
+    if params.keys().any(|key| !matches!(key.as_str(), "path" | "dataBase64" | "name")) {
+        return Err(bad(C, "Choose a font file by path or bytes, with an optional name."));
+    }
+    let path = text_param(p, "path", C)?;
+    let bytes = text_param(p, "dataBase64", C)?;
+    let name = text_param(p, "name", C)?;
+    if name.is_some_and(|name| name.len() > MAX_NAME) || path.is_some_and(|path| path.len() > MAX_PATH || path.trim().is_empty()) {
+        return Err(bad(C, "Choose a font file with a valid name and path."));
+    }
+    let name = name
+        .map(std::borrow::Cow::Borrowed)
+        .or_else(|| path.and_then(|path| Path::new(path).file_name()).map(|name| name.to_string_lossy()))
+        .unwrap_or_default();
+    let data = match (path, bytes) {
+        (Some(path), None) => fileio::with_read_limit(MAX_FONT_FILE as usize, || fileio::read_file(path))?,
+        (None, Some(encoded)) => {
+            if encoded.len() as u64 > MAX_FONT_FILE.div_ceil(3) * 4 || base64_decoded_len(encoded) > MAX_FONT_FILE {
+                return Err(bad(C, "Choose a font file of at most 256 MiB."));
+            }
+            base64_decode(encoded).ok_or_else(|| bad(C, "dataBase64 is not valid base64."))?
+        }
+        _ => return Err(bad(C, "Give either the font file path or its bytes.")),
+    };
+    Ok(match preflight_font(&data) {
+        Ok(report) => {
+            let format = match report.format {
+                FontBinaryFormat::TrueType => "ttf",
+                FontBinaryFormat::OpenTypeCff => "otf",
+                FontBinaryFormat::Woff => "woff",
+                FontBinaryFormat::Woff2 => "woff2",
+            };
+            json!({"name": name, "valid": true, "format": format, "tables": report.tables, "glyphs": report.glyphs})
+        }
+        Err(problem) => json!({"name": name, "valid": false, "problem": problem.to_string()}),
+    })
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::*;
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Node};
+
+    #[test]
+    fn exported_font_formats_can_be_checked_without_opening_a_document() -> std::result::Result<(), String> {
+        let mut design = Document::new(600., 1000.);
+        design.artboards[0].name = "A".into();
+        let layer = design.layers[0].id;
+        let glyph = Node::path(design.alloc_id(), shapes::rectangle(Rect::new(10., 20., 100., 200.)), Appearance::default_art());
+        design.insert(Some(layer), 0, glyph).map_err(|error| error.to_string())?;
+        let mut writer = Session::new();
+        writer.add_document(design, None);
+        let mut reader = Session::new();
+        for format in ["ttf", "otf", "woff", "woff2"] {
+            let exported = writer.execute("document.exportFont", &json!({"format": format, "family": "Preflight Example"})).map_err(|e| e.to_string())?;
+            let checked = reader.execute("text.preflightFont", &json!({"dataBase64": exported["dataBase64"]})).map_err(|e| e.to_string())?;
+            assert_eq!(checked["valid"], true, "{format}: {checked}");
+            assert_eq!(checked["format"], format);
+        }
+        assert!(reader.active().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn differentiates_font_problems_from_invalid_arguments() -> std::result::Result<(), String> {
+        let mut reader = Session::new();
+        let report = reader
+            .execute("text.preflightFont", &json!({"dataBase64": vectorcraft_format::base64_encode(b"ttcf"), "name": "Collection.ttc"}))
+            .map_err(|error| error.to_string())?;
+        assert_eq!(report["valid"], false);
+        assert_eq!(report["name"], "Collection.ttc");
+        assert_eq!(report["problem"], "Choose a standalone font instead of a font collection.");
+        assert!(reader.execute("text.preflightFont", &json!({"path": "sample.ttf", "dataBase64": "YQ=="})).is_err());
+        assert!(reader.execute("text.preflightFont", &json!({"dataBase64": null})).is_err());
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn preflight_reads_only_files_allowed_by_automation() -> std::result::Result<(), String> {
+        use crate::file_access::{AutomationRoots, confine};
+
+        let scratch = vectorcraft_testkit::TempDir::new("check-authored-fonts");
+        let allowed = scratch.join("allowed");
+        std::fs::create_dir(&allowed).map_err(|error| error.to_string())?;
+        let inside = allowed.join("Collection.ttc");
+        let outside = scratch.join("Outside.ttc");
+        for path in [&inside, &outside] {
+            std::fs::write(path, b"ttcf").map_err(|error| error.to_string())?;
+        }
+        let roots = AutomationRoots::new(&[&allowed], &[])?;
+        let mut reader = Session::new();
+        confine(roots.as_ref(), || -> std::result::Result<(), String> {
+            let report = reader.execute("text.preflightFont", &json!({"path": inside})).map_err(|error| error.to_string())?;
+            assert_eq!(report["name"], "Collection.ttc");
+            assert_eq!(report["valid"], false);
+            assert!(reader.execute("text.preflightFont", &json!({"path": outside})).is_err());
+            Ok(())
+        })?;
+        assert_eq!(std::fs::read(&inside).map_err(|error| error.to_string())?, b"ttcf");
+        Ok(())
+    }
 }
 
 /// A font a document names that isn't available as named.

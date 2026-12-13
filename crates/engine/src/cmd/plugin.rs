@@ -1041,6 +1041,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Type"], "Dynamic Text Presets"),
     (&["Type"], "Threaded Text"),
     (&["Type"], "Create Font…"),
+    (&["Type"], "Preflight Font File…"),
     (&["Type"], "Find Font…"),
     (&["Type"], "Change Case"),
     (&["Type"], "Bullets and Numbering"),

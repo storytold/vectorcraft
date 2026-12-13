@@ -58,6 +58,7 @@ pub mod find_replace;
 pub mod flare_options;
 pub mod flatten;
 pub mod flattener_presets;
+pub(crate) mod font_preflight;
 pub(crate) mod form;
 pub(crate) mod free_distort;
 pub mod freehand;

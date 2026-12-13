@@ -130,6 +130,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} opens Create Font. Import outlines from TTF, OTF, WOFF or WOFF2 into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
+    (
+        "type.preflightFont",
+        "Preflight Font File…",
+        "",
+        "{path? | dataBase64?, name?} check a saved TTF, OTF, WOFF or WOFF2 font and show the detected format, table count and glyph count, or the first structural problem. Opens a file picker with no parameters. The report is read-only and does not need a drawing (engine: text.preflightFont).",
+    ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
     (
         "ui.missingFontsDialog",
