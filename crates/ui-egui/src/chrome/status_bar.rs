@@ -880,6 +880,11 @@ fn date_time_now() -> (String, u64) {
 /// it are translated.
 pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     let status = app.ui.status.as_str();
+    if let Some((base, error)) = &app.ui.status_reveal_error
+        && status.strip_prefix(base).and_then(|tail| tail.strip_prefix(" (")).and_then(|tail| tail.strip_suffix(')')) == Some(error.as_str())
+    {
+        return format!("{} ({})", crate::i18n::msg(base), crate::i18n::msg(error));
+    }
     if let Some((original, notice)) = &app.ui.status_plugin_event
         && original == status
     {

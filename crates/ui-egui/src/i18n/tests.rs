@@ -3114,6 +3114,12 @@ fn swedish_file_progress_and_errors_keep_user_names() {
     let shown = message(swedish, &status);
     assert_ne!(shown, status);
     assert!(shown.contains(specifier), "{shown}");
+
+    let plugin = "Cannot duplicate PathItem Demo";
+    let status = format!("Installed plug-in {plugin}");
+    let shown = message(swedish, &status);
+    assert_ne!(shown, status);
+    assert!(shown.contains(plugin), "{shown}");
 }
 
 #[test]

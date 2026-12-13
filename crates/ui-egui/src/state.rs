@@ -793,6 +793,9 @@ pub struct UiState {
     /// Not saved.
     #[serde(skip)]
     pub status_notes: Option<(String, Vec<String>)>,
+    /// An export status and the error from trying to open its location, translated separately.
+    #[serde(skip)]
+    pub status_reveal_error: Option<(String, String)>,
     /// What the startup scripts' round under way left out ([`crate::script_runs`]): the runs that
     /// could not start and the notes on the Startup Scripts folder, shown again when its last run
     /// ends. Not saved.
@@ -1626,6 +1629,7 @@ impl Default for UiState {
             last_find: None,
             find_action: None,
             status_notes: None,
+            status_reveal_error: None,
             startup_notes: Vec::new(),
             status_kept: None,
             status_plugin_event: None,

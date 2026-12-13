@@ -539,6 +539,7 @@ pub fn message(lang: Lang, s: &str) -> String {
                 | "Exporting {_1}"
                 | "Placing {_1}"
                 | "Packaging {_1}"
+                | "Installed plug-in {_1}"
         ) =>
         {
             Some(value.to_string())

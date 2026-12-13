@@ -867,6 +867,28 @@ fn german_script_status_preserves_authored_error_and_translates_native_error() {
     assert_eq!(app.session.script_authored_failure(), None);
 }
 
+#[test]
+fn an_export_status_keeps_the_folder_and_translates_the_reveal_error() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let dir = vectorcraft_testkit::TempDir::new("status-reveal-error");
+    let folder = dir.join("out is not available");
+    std::fs::create_dir(&folder).unwrap();
+    let folder = folder.to_string_lossy().replace('\\', "/");
+    app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+    app.run("shape.ellipse", json!({"x": 5, "y": 4, "width": 30, "height": 20})).unwrap();
+    app.run("file.exportForScreens", json!({"folder": folder, "formats": [{"format": "png", "scale": "1x", "suffix": ""}], "openLocation": true}))
+        .unwrap();
+    assert!(app.ui.status.contains("no file manager here"), "{}", app.ui.status);
+    let previous = crate::i18n::current();
+    let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    crate::i18n::set_current(swedish);
+    let shown = super::status_bar::status_message(&app);
+    crate::i18n::set_current(previous);
+    assert!(shown.contains(&folder) && shown.contains("ingen filhanterare här"), "{shown}");
+    app.status("Saved");
+    assert!(app.ui.status_reveal_error.is_none());
+}
+
 /// A plug-in run's notice shows in the status bar after the plug-in's name once its output is
 /// applied: the words around it are translated and the notice itself never is, even when it reads
 /// like one of the app's own messages. A run whose output is refused shows no notice, and the next
