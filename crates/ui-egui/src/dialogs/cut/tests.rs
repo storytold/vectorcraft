@@ -1167,7 +1167,7 @@ fn a_finished_panel_read_does_not_fill_rows_for_a_new_connection() {
     send.send(Ok(PanelDone::Read(vectorcraft_cut::panel::Report { conditions, model: None, media: None, unread: vec![] }))).unwrap();
     app.cut_dialog.as_mut().unwrap().panel =
         Some(PanelJob { action: PANEL_READ, target: ("gcc-jaguar-v-61".into(), old), control: Arc::default(), done, thread: None });
-    set_field(&mut app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_READ}))));
+    set_field(&app, PANEL, Some(FieldValue::Json(json!({"running": PANEL_READ}))));
     frame(&mut app);
     assert!(app.cut_dialog.as_ref().unwrap().panel.is_none(), "the old request has finished");
     assert!(fields(&app).number("panelForce").is_none(), "the previous cutter reported 120 g");
