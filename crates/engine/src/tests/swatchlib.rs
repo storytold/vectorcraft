@@ -309,7 +309,9 @@ fn refreshing_user_libraries_reuses_only_the_same_contents() {
     run(&mut s, "swatch.library.list", json!({}));
     assert!(Arc::ptr_eq(&first, &s.swatch_libraries.get(id).unwrap().1), "the unchanged palette is still parsed once");
 
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
     std::fs::write(&path, replacement).unwrap();
+    std::fs::File::options().write(true).open(&path).unwrap().set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
     run(&mut s, "swatch.library.list", json!({}));
     let (info, replaced) = s.swatch_libraries.get(id).unwrap();
     assert_eq!(info.name, "Cool");
@@ -319,6 +321,59 @@ fn refreshing_user_libraries_reuses_only_the_same_contents() {
     std::fs::remove_file(&path).unwrap();
     run(&mut s, "swatch.library.list", json!({}));
     assert!(s.swatch_libraries.get(id).is_none(), "a removed file is no longer listed");
+    std::fs::write(&path, original).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).unwrap().1.swatch("Red").is_some(), "a readded file is parsed again");
+
+    std::fs::write(&path, b"not a palette").unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_none(), "invalid bytes evict the cached library");
+    std::fs::write(&path, original).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_some());
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).is_none(), "an unreadable file is skipped");
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, replacement).unwrap();
+    run(&mut s, "swatch.library.list", json!({}));
+    assert!(s.swatch_libraries.get(id).unwrap().1.swatch("Sky").is_some(), "a repaired file is read again");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Graphic style libraries share the content cache and discard invalid replacements.
+#[test]
+fn refreshing_user_style_libraries_reuses_only_the_same_contents() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{StyleLibrary, style_libs};
+
+    let dir = temp_dir("user-style-library-refresh");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Looks.vcstyles");
+    let write = |name: &str| {
+        std::fs::write(&path, style_libs::write(&StyleLibrary { name: name.into(), ..StyleLibrary::default() })).unwrap();
+    };
+    write("Warm");
+    let mut libraries = cmd::swatchlib::Libraries::<StyleLibrary>::default();
+    libraries.set_user_dir(Some(dir.to_string_lossy().into_owned()));
+    let id = "user/Looks.vcstyles";
+    let (_, first) = libraries.get(id).unwrap();
+    libraries.rescan();
+    assert!(Arc::ptr_eq(&first, &libraries.get(id).unwrap().1));
+    write("Cool");
+    libraries.rescan();
+    let (info, replaced) = libraries.get(id).unwrap();
+    assert_eq!(info.name, "Cool");
+    assert!(!Arc::ptr_eq(&first, &replaced));
+    std::fs::write(&path, b"not a style library").unwrap();
+    libraries.rescan();
+    assert!(libraries.get(id).is_none());
+    write("Back");
+    libraries.rescan();
+    assert_eq!(libraries.get(id).unwrap().0.name, "Back");
+    libraries.set_user_dir(None);
+    assert!(libraries.get(id).is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
