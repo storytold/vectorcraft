@@ -9076,6 +9076,7 @@ dependencies = [
  "vectorcraft-format",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
+ "vectorcraft-quicklook",
  "vectorcraft-render",
  "vectorcraft-svg",
  "vectorcraft-testkit",

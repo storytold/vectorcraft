@@ -95,6 +95,7 @@ craft = { workspace = true, features = ["dialogs", "update", "automation-agents"
 chrono = { workspace = true, features = ["clock"] }
 # The USB, serial, network and file ports the Cut dialog's Send sends a job through.
 vectorcraft-cut = { workspace = true, features = ["device"] }
+vectorcraft-quicklook = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The status bar's Date and Time readout reads the page's clock with this crate in the web build. It
