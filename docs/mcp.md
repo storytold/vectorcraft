@@ -175,6 +175,18 @@ outlines must have matching point counts and types. Unpaired glyphs stay
 fixed. Use TTF, WOFF or WOFF2 for variable weights. Static OTF also supports
 ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
+Open **Color palettes** to move layers up or down and add up to 15 palettes
+to the colors from the layer rules. Select a palette and use the color controls to replace the
+original colors. Save your settings to keep the palettes with the drawing.
+Binary font export includes the original palette and all added palettes.
+Changing the palette for a proof selects the proof colors.
+
+Set `features.palettes` to a list of palette objects. Each object maps a
+six-digit color from the layer rules to three integers from 0 to 255.
+For example, `[{"FF0000":[0,128,255]}]` replaces red with blue in the
+first additional palette. Set `previewPalette` to 0 for the original
+palette or to the 1-based position of an additional palette.
+
 Set `previewWeight` from 400 to 900 and `previewAlternate` from 0 to 32 for the
 editor preview or PNG proof. The defaults are 400 and 0. Zero keeps the
 original glyph. Applications that use the exported font control these
