@@ -305,6 +305,7 @@ fn a_weight_that_sets_nothing_keeps_the_text_being_typed() {
         let st = app.session.active().unwrap();
         let NodeKind::Text(t) = &st.doc.node(id).unwrap().kind else { panic!("type") };
         assert_eq!(t.plain_text(), "Strokes", "{end:?} keeps the typed text");
+        assert!(!t.runs.is_empty(), "{end:?} keeps the text runs");
         assert!(t.runs.iter().all(|run| run.style.stroke_width == 1.0), "{end:?} sets no weight");
         assert!(st.interaction.as_ref().is_some_and(|it| it.label == "Typing"), "{end:?} leaves the typing open");
     }

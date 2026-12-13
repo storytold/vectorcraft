@@ -600,7 +600,7 @@ mod tests {
 
     /// Another gesture's value ends a Scope gesture's open undo scope first, so each gesture is its own undo step. The
     /// settled gesture's later values run nothing, and its Escape keeps its step. A Scope gesture that nothing settles
-    /// stays one step.
+    /// stays one step. A refused edit still ends the earlier scope, and removing that field clears its settled record.
     #[test]
     fn another_gesture_settles_an_open_scope() {
         for end in [commit(1, 3.0), escape()] {
@@ -623,6 +623,24 @@ mod tests {
         let base = steps(&a);
         feed(&mut a, EditPath::Scope, &[begin(1), update(1, 1.0), update(1, 2.0), commit(1, 3.0)]);
         assert_eq!(steps(&a), base + 1, "a scope nothing settles is one step");
+
+        // A refused value still ends the earlier scope, without adding a step or changing its art.
+        let mut a = app();
+        let base = steps(&a);
+        feed(&mut a, EditPath::Scope, &[begin(1), update(1, 1.0)]);
+        let before = a.session.active().unwrap().doc.clone();
+        let set = EditEvent::set(Mixed::Same(0.0), 2.0, Arc::from("Rotate"), None);
+        apply_event(&mut a, &set, &EditPath::Preview, &mut |a, _, _| {
+            assert!(a.run("object.rotate", json!({"angle": "invalid"})).is_err());
+        });
+        assert_eq!(a.session.active().unwrap().doc, before, "a refused rotation keeps the earlier art");
+        assert_eq!(steps(&a), base + 1, "only the earlier scope adds a step");
+        assert!(a.edit_scopes.is_empty(), "the refusal leaves no scope open");
+        assert!(a.settled_previews.contains(&GestureId::new(1)));
+        end_removed(&mut a, &[GestureId::new(1)]);
+        assert!(a.settled_previews.is_empty(), "removing the settled field clears its record");
+        a.run("edit.undo", json!({})).unwrap();
+        assert_eq!(steps(&a), base, "the earlier edit can still be undone");
     }
 
     /// A settled relative shear ignores later values and keeps its step on Commit or Cancel. An unsettled shear
