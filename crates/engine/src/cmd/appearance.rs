@@ -31,7 +31,7 @@ use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, FillLayer, Node, NodeKind, ParaStyle, StrokeLayer};
 use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 
-use super::edit::{outermost, roots_of, selected_roots};
+use super::edit::{outermost, selected_roots};
 use super::opacitymask::percent;
 use super::paint::paint_from;
 use super::{AppearanceAttrs, EyedropperAttrs, FillAttrs, StrokeAttrs};
@@ -179,7 +179,12 @@ pub(crate) struct ActiveItem {
     doc: u64,
     /// Immutable subjects shared by the panel, previews, scopes and history steps.
     objects: Arc<[NodeId]>,
+    owner: NodeId,
     index: usize,
+}
+
+pub(crate) fn selected_appearance_owner<'a>(st: &'a crate::DocState, node: &'a Node) -> &'a Node {
+    if st.selection.target == Some(node.id) { node } else { super::appearance_owner(&st.doc, node) }
 }
 
 impl Session {
@@ -207,25 +212,37 @@ impl Session {
         Some((json!({"ids": ids, "item": at, "aligned": aligned}), effects.as_slice()))
     }
 
-    /// The Appearance panel's active fill/stroke: a paint-order index into the first selected
-    /// object's stack, while the selection it was chosen for is unchanged.
+    /// The object whose Appearance stack is shown for a selected subject. A targeted layer or
+    /// object keeps its own stack. Selecting a compound's member shows the stack that draws it.
+    pub fn appearance_subject(&self, id: NodeId) -> Option<&Node> {
+        let st = self.active()?;
+        let node = st.doc.node(id)?;
+        Some(selected_appearance_owner(st, node))
+    }
+
+    pub(crate) fn first_appearance_subject(&self) -> Option<&Node> {
+        self.appearance_subject(*self.active()?.selection.subjects().first()?)
+    }
+
+    /// The Appearance panel's active fill or stroke in the first subject's stack.
     pub fn appearance_item(&self) -> Option<usize> {
         let a = self.active_appearance_item.as_ref()?;
         let st = self.active()?;
         if st.uid != a.doc || st.selection.subjects() != a.objects.as_ref() {
             return None;
         }
-        let n = st.doc.node(*a.objects.first()?)?;
-        (a.index < n.appearance.items.len()).then_some(a.index)
+        let n = self.first_appearance_subject()?;
+        (a.owner == n.id && a.index < n.appearance.items.len()).then_some(a.index)
     }
 
     /// Make item `index` of the first selected object's stack the active item again, as Undo does for the row a
     /// restored gradient mark was selected on. Nothing changes when the object has no such item.
     pub(crate) fn reactivate_appearance_item(&mut self, index: usize) {
         let Some(st) = self.active() else { return };
+        let Some(node) = self.first_appearance_subject() else { return };
         let objects: Arc<[NodeId]> = st.selection.subjects().into();
-        if objects.first().and_then(|id| st.doc.node(*id)).is_some_and(|n| index < n.appearance.items.len()) {
-            self.active_appearance_item = Some(ActiveItem { doc: st.uid, objects, index });
+        if index < node.appearance.items.len() {
+            self.active_appearance_item = Some(ActiveItem { doc: st.uid, objects, owner: node.id, index });
         }
     }
 
@@ -233,10 +250,7 @@ impl Session {
     pub(crate) fn restore_appearance_item(&mut self, item: Option<ActiveItem>) {
         self.active_appearance_item = item;
         if let Some(index) = self.appearance_item()
-            && let Some(row) = self
-                .active()
-                .and_then(|st| st.selection.subjects().first().and_then(|id| st.doc.node(*id)))
-                .and_then(|n| n.appearance.items.get(index))
+            && let Some(row) = self.first_appearance_subject().and_then(|n| n.appearance.items.get(index))
         {
             self.fill_active = row.is_fill();
         }
@@ -249,18 +263,16 @@ impl Session {
         // same guard to remapping and history, including when no row is currently active.
         let changed = self.active().is_some_and(|st| {
             !std::sync::Arc::ptr_eq(baseline, &st.doc)
-                && st.selection.subjects().first().is_some_and(|id| {
-                    ids.contains(id)
-                        && baseline
-                            .node_uncached(*id)
-                            .is_some_and(|before| st.doc.node(*id).is_some_and(|after| before.appearance != after.appearance))
+                && self.first_appearance_subject().is_some_and(|after| {
+                    ids.contains(&after.id)
+                        && baseline.node_uncached(after.id).is_some_and(|before| before.appearance != after.appearance)
                 })
         });
         // A wholly unchanged command still performs its existing panel-only reset.
         let panel_only = self.active().is_some_and(|st| std::sync::Arc::ptr_eq(baseline, &st.doc));
         if (changed || panel_only)
             && let Some(a) = &mut self.active_appearance_item
-            && a.objects.first().is_some_and(|o| ids.contains(o))
+            && ids.contains(&a.owner)
         {
             match f(a.index) {
                 Some(i) => a.index = i,
@@ -362,9 +374,8 @@ impl ItemTarget {
     /// leaves (as without an active item) and vice versa. Explicit items are kept (and checked).
     pub(crate) fn of_kind(self, s: &Session, fill: bool) -> Self {
         let ItemTarget::Item { index, explicit: false, .. } = self else { return self };
-        let fits =
-            s.active().and_then(|st| st.doc.node(*st.selection.subjects().first()?)?.appearance.items.get(index).map(|it| it.is_fill() == fill));
-        if fits == Some(true) { self } else { ItemTarget::Top }
+        let fits = s.first_appearance_subject().and_then(|n| n.appearance.items.get(index)).is_some_and(|it| it.is_fill() == fill);
+        if fits { self } else { ItemTarget::Top }
     }
 
     /// This target for each of `ids` (in their order): an aligned item (a row of the first
@@ -427,10 +438,8 @@ impl ItemTarget {
     /// need not paint first; the first target otherwise, or when that object is not among them.
     pub(crate) fn anchor(self, s: &Session, ids: &[NodeId]) -> usize {
         let ItemTarget::Item { explicit: false, .. } = self else { return 0 };
-        let Some(st) = s.active() else { return 0 };
-        let Some(first) = st.selection.subjects().first() else { return 0 };
-        let root = roots_of(&st.doc, vec![*first]).first().copied().unwrap_or(*first);
-        ids.iter().position(|id| *id == root).unwrap_or(0)
+        let Some(first) = s.first_appearance_subject() else { return 0 };
+        ids.iter().position(|id| *id == first.id).unwrap_or(0)
     }
 
     /// The item of `ap` a fill (`fill`) or stroke edit changes; `None` = the topmost one.
@@ -592,7 +601,14 @@ pub(crate) fn appearance_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> 
 /// The objects [`appearance_targets`] starts from: `ids`/`id`, else the [`subject_roots`].
 fn appearance_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     if p.get("ids").is_none() && p.get("id").is_none() {
-        subject_roots(s)
+        let roots = subject_roots(s)?;
+        let owners: Vec<_> = roots.iter().filter_map(|id| s.appearance_subject(*id).map(|node| node.id)).collect();
+        if owners == roots {
+            return Ok(roots);
+        }
+        let mut seen = HashSet::new();
+        let owners = owners.into_iter().filter(|id| seen.insert(*id)).collect();
+        Ok(outermost(&s.doc()?.doc, owners))
     } else {
         let d = &s.doc()?.doc;
         Ok(outermost(d, targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some()).collect()))
@@ -1014,11 +1030,12 @@ fn set_active_item(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let st = s.doc()?;
     let objects: Arc<[NodeId]> = st.selection.subjects().into();
-    let first = objects.first().and_then(|id| st.doc.node(*id)).ok_or_else(|| EngineError::Other("nothing selected".into()))?;
+    let first = s.first_appearance_subject().ok_or_else(|| EngineError::Other("nothing selected".into()))?;
     let fill = first.appearance.items.get(index).ok_or_else(|| bad(C, format!("no appearance item {index}")))?.is_fill();
+    let owner = first.id;
     let doc = st.uid;
     s.fill_active = fill;
-    s.active_appearance_item = Some(ActiveItem { doc, objects, index });
+    s.active_appearance_item = Some(ActiveItem { doc, objects, owner, index });
     clear_preview_item(s);
     Ok(json!({ "index": index }))
 }
@@ -1059,7 +1076,7 @@ fn add_item(s: &mut Session, p: &Value, fill: bool) -> Result<Value> {
     // The panel's active Fill row, when the new fill goes on the selection: the new fill takes that
     // row's paint, right above it in each target that has it (others take their top fill's paint).
     // Where the new item went in on the active item's object, when it is an image.
-    let active = s.active_appearance_item.as_ref().and_then(|a| a.objects.first().copied());
+    let active = s.active_appearance_item.as_ref().map(|a| a.owner);
     // The active row is a row of the active object's stack, which need not come first in `ids`
     // (they are in paint order): match the others against it.
     let anchor = active.and_then(|a| ids.iter().position(|id| *id == a));
@@ -1619,7 +1636,7 @@ fn remove_item(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(count_changed(d, &before, &ids) + usize::from(kept || painted || labels))
     })?;
     // The rows removed from the active row's object, which need not come first in `ids`.
-    let active = s.active_appearance_item.as_ref().and_then(|a| a.objects.first().copied());
+    let active = s.active_appearance_item.as_ref().map(|a| a.owner);
     let gone = active.and_then(|a| ids.iter().position(|id| *id == a)).and_then(|k| per.get(k)).unwrap_or(&idx);
     s.remap_appearance_item(&before, &ids, |a| (!gone.contains(&a)).then(|| a - gone.iter().filter(|i| **i < a).count()));
     ok()
@@ -1640,7 +1657,7 @@ fn duplicate_item(s: &mut Session, p: &Value) -> Result<Value> {
     // first selected one, not always the first target): copies placed at `to` land at a different
     // index on stacks of other lengths.
     let mut first_at = None;
-    let active = s.active_appearance_item.as_ref().and_then(|a| a.objects.first().copied());
+    let active = s.active_appearance_item.as_ref().map(|a| a.owner);
     let mut active_at = None;
     // Aligned rows of a mixed selection are copied right above themselves in each object. Aligned rows of objects whose
     // stacks are the same, and rows of a graph design's art, which is left out, go to `to` as in one stack.
@@ -1790,7 +1807,7 @@ fn move_item(s: &mut Session, p: &Value) -> Result<Value> {
     let from = index_param(p, "from", C)?;
     let contents = p.get("contents").map(|_| index_param(p, "contents", C)).transpose()?;
     let mut landed = to;
-    let active = s.active_appearance_item.as_ref().and_then(|a| a.objects.first().copied());
+    let active = s.active_appearance_item.as_ref().map(|a| a.owner);
     let mut active_landed = None;
     // When every object's stack comes out as it was, the document and its undo history stay as they
     // are.
@@ -1838,7 +1855,7 @@ fn move_items(s: &mut Session, p: &Value, ids: &[NodeId], to: usize) -> Result<V
     // the result, as the panel lists the first object's stack.
     let mut first_landed = None;
     // Where it landed on the active row's object: the active row is in its stack.
-    let active = s.active_appearance_item.as_ref().and_then(|a| a.objects.first().copied());
+    let active = s.active_appearance_item.as_ref().map(|a| a.owner);
     let mut active_landed = None;
     let before = s.doc()?.doc.clone();
     super::overprint::edit_counted(s, "Reorder Appearance", |d| {

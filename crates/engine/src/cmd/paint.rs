@@ -231,7 +231,7 @@ impl Session {
         if let Some(part) = st.selected_symbol_part() {
             return Some((Cow::Owned(part), None));
         }
-        let first = st.doc.node(*st.selection.subjects().first()?)?;
+        let first = self.first_appearance_subject()?;
         let item = self.appearance_item();
         // Only an active Appearance row is shown here: it is a row of the first selected object.
         if first.appearance.item_of_kind(item, !stroke).is_some() {
@@ -311,7 +311,7 @@ impl Session {
         // else the topmost one of the painted leaves of the selected objects (a group's
         // contents; for a targeted layer, its editable art, ItemTarget::targets). A row of a
         // graph design's art selected first stands for nothing (item_target_at).
-        let first = subjects.first().filter(editable).and_then(|id| st.doc.node(*id));
+        let first = subjects.first().filter(editable).and_then(|id| self.appearance_subject(*id));
         let active = item.filter(|i| first.and_then(|n| n.appearance.items.get(*i)).is_some_and(|it| it.is_fill() == !stroke));
         if let Some(index) = active {
             // The objects whose own stacks the command edits (appearance_targets: a selected
@@ -677,7 +677,12 @@ impl DocState {
             return (false, false);
         }
         // Looking the first object up builds the id cache when there is none.
-        let first = self.selection.objects.first().and_then(|id| self.doc.node(*id));
+        let first = self
+            .selection
+            .subjects()
+            .first()
+            .and_then(|id| self.doc.node(*id))
+            .map(|node| super::appearance::selected_appearance_owner(self, node));
         let (mut selected, mut fills, mut strokes) = (vec![], vec![], vec![]);
         // The faces and edges of the selected Live Paint groups (or of those inside selected groups): selected as well,
         // they count with their group's.
@@ -687,7 +692,7 @@ impl DocState {
         for n in self.doc.nodes_in_order(self.selection.objects.iter().copied()) {
             #[cfg(test)]
             tests::note_gathered();
-            selected.push(n);
+            selected.push(if item.is_some() { super::appearance::selected_appearance_owner(self, n) } else { n });
             if covered.contains(&n.id) {
                 continue;
             }

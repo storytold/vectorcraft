@@ -460,7 +460,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let summary = summary(app);
     let mix = summary.as_ref().and_then(|s| s.mixed(app));
     let new_art = app.session.new_art();
-    let label = object_row_label(app, summary.as_deref(), mix.is_some(), node.is_some());
+    let label = object_row_label(app, summary.as_deref(), mix.is_some(), node.as_deref());
     let rows = StackRows::new(node.as_deref(), &new_art, mix, &app.ui.appearance_panel.open);
     let order = rows.keys();
     let sel = current_sel(app, node.as_deref());
@@ -554,11 +554,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// The object row's name: the selection's kind ("Path", "Layer"…), or "No Selection"; a linked
 /// object names its graphic style ("Rectangle: Sunshine"), and so does new art with nothing
 /// selected.
-fn object_row_label(app: &VectorcraftApp, summary: Option<&Summary>, mixed: bool, has_node: bool) -> String {
-    let label = tl!(summary.map_or("No Selection", |s| s.label));
+fn object_row_label(app: &VectorcraftApp, summary: Option<&Summary>, mixed: bool, node: Option<&Node>) -> String {
+    let shown = match (summary, node) {
+        (Some(s), Some(owner)) if matches!(s.subjects.as_slice(), [id] if *id != owner.id) => owner.kind_label(),
+        (Some(s), _) => s.label,
+        _ => "No Selection",
+    };
+    let label = tl!(shown);
     let style = match app.session.selection_graphic_style() {
         Some((g, true)) if !mixed => Some(g.name.as_str()),
-        _ if !has_node => app.session.new_art_transparency().2,
+        _ if node.is_none() => app.session.new_art_transparency().2,
         _ => None,
     };
     match style {
@@ -738,10 +743,7 @@ fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &
 /// Whether a selected object, or the compound path holding it, has more than a basic appearance to reduce.
 fn any_subject_needs_reduction(app: &VectorcraftApp) -> bool {
     let Some(st) = app.session.active() else { return false };
-    st.selection.subjects().iter().any(|id| {
-        let compound = st.doc.parent_of(*id).and_then(|p| st.doc.node(p)).filter(|p| matches!(p.kind, vectorcraft_doc::NodeKind::Compound { .. }));
-        compound.or_else(|| st.doc.node(*id)).is_some_and(|n| !n.appearance.is_basic())
-    })
+    st.selection.subjects().iter().any(|id| app.session.appearance_subject(*id).is_some_and(|n| !n.appearance.is_basic()))
 }
 
 /// Applies what the rows' parts did: links, swatches, weights and inline editor edits.
@@ -1280,11 +1282,11 @@ impl ItemSource<RowKey> for StackRows {
     }
 }
 
-/// The object the panel lists: the targeted layer, group or object (`layer.target`), else the
-/// first selected one, as the `Arc` the document holds.
+/// The first subject's appearance owner, as the `Arc` the document holds.
 fn first_subject(app: &VectorcraftApp) -> Option<std::sync::Arc<Node>> {
     let st = app.session.active()?;
-    st.selection.subjects().first().and_then(|id| super::layers::node_arc(&st.doc, *id))
+    let owner = app.session.appearance_subject(*st.selection.subjects().first()?)?;
+    super::layers::node_arc(&st.doc, owner.id)
 }
 
 /// The selection as the Control bar and the object row name it: "No Selection", the kind ("Path",
@@ -1302,7 +1304,9 @@ pub(crate) fn object_label(app: &VectorcraftApp) -> &'static str {
 /// mode differ. `None` for one object, or several alike.
 fn mixed(app: &VectorcraftApp) -> Option<Mixed> {
     let st = app.session.active()?;
-    let nodes: Vec<&Node> = st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).collect();
+    let mut owners = std::collections::HashSet::new();
+    let nodes: Vec<&Node> =
+        st.selection.subjects().iter().filter_map(|id| app.session.appearance_subject(*id)).filter(|node| owners.insert(node.id)).collect();
     let (first, rest) = nodes.split_first()?;
     let transparency = rest.iter().any(|n| n.opacity != first.opacity || n.blend != first.blend);
     if rest.is_empty() || (!transparency && rest.iter().all(|n| n.appearance == first.appearance)) {
@@ -1377,7 +1381,7 @@ pub(crate) fn summary(app: &mut VectorcraftApp) -> Option<Arc<Summary>> {
 /// edits where it has them (the panel lists only the rows they share).
 pub(super) fn aligned(app: &VectorcraftApp, mut params: Value) -> Value {
     let differ = app.session.active().is_some_and(|st| {
-        let mut aps = st.selection.subjects().iter().filter_map(|id| st.doc.node(*id)).map(|n| &n.appearance);
+        let mut aps = st.selection.subjects().iter().filter_map(|id| app.session.appearance_subject(*id)).map(|n| &n.appearance);
         aps.next().is_some_and(|first| aps.any(|a| a != first))
     });
     if differ && let Some(m) = params.as_object_mut() {

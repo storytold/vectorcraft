@@ -990,7 +990,7 @@ pub(crate) fn stroke_mixed(app: &VectorcraftApp, ctx: &egui::Context) -> StrokeM
 /// `transparency.set` changes then) with its object's blend mode, else the first selected object's.
 pub(crate) fn current_transparency(app: &VectorcraftApp) -> Option<(f32, BlendMode)> {
     let n = first_node(app)?;
-    if let Some(it) = app.session.appearance_item().and_then(|i| n.appearance.items.get(i)) {
+    if let Some(it) = app.session.appearance_item().and_then(|i| app.session.appearance_subject(n.id)?.appearance.items.get(i)) {
         return Some((it.opacity(), it.blend()));
     }
     let picked = app.session.mesh_points_picked().and_then(|points| {

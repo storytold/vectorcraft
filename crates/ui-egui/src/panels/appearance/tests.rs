@@ -888,6 +888,47 @@ fn first_subject_is_the_node_the_document_holds() {
     assert!(first_subject(&app).is_none(), "nothing selected");
 }
 
+#[test]
+fn a_compound_members_active_row_edits_the_stack_that_draws_it() {
+    for command in ["object.compoundPath.make", "object.compoundShape.make"] {
+        let mut app = app_with_a_selected_rectangle();
+        let first = node(&app).id.0;
+        let member = app.run("shape.rectangle", json!({"x": 10, "y": 5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [first, member]})).unwrap();
+        let owner = app.run(command, json!({})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [owner]})).unwrap();
+        app.run("appearance.addStroke", json!({})).unwrap();
+        let row = node(&app).appearance.items.iter().rposition(|item| !item.is_fill()).unwrap();
+        app.run("stroke.set", json!({"item": row, "weight": 7})).unwrap();
+        let member_appearance = app.session.active().unwrap().doc.node(NodeId(member)).unwrap().appearance.clone();
+
+        app.run("select.set", json!({"ids": [member]})).unwrap();
+        assert_eq!(node(&app).id, NodeId(owner), "the panel shows the compound's rows");
+        app.run("appearance.setActiveItem", json!({"index": row})).unwrap();
+        assert_eq!(app.session.appearance_item(), Some(row));
+        assert_eq!(crate::panels::current_stroke(&app).unwrap().width, 7.0);
+        app.run("stroke.set", json!({"weight": 13})).unwrap();
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selection.objects, [NodeId(member)], "the member stays selected");
+        assert_eq!(st.doc.node(NodeId(member)).unwrap().appearance, member_appearance);
+        assert_eq!(node(&app).appearance.stroke_at(Some(row)).unwrap().width, 13.0);
+        assert_eq!(crate::panels::current_stroke(&app).unwrap().width, 13.0);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(node(&app).appearance.stroke_at(Some(row)).unwrap().width, 7.0);
+
+        app.run("appearance.addFill", json!({})).unwrap();
+        let fill = node(&app).appearance.items.iter().rposition(|item| item.is_fill()).unwrap();
+        app.run("appearance.setActiveItem", json!({"index": fill})).unwrap();
+        app.run("paint.setFill", json!({"color": "#cc3300"})).unwrap();
+        let paint = crate::panels::current_paints(&app).0;
+        assert_eq!(paint.color().map(|color| color.to_hex()), Some("#cc3300".into()));
+        assert_eq!(node(&app).appearance.fill_at(Some(fill)).unwrap().paint, paint);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.selection.objects, [NodeId(member)]);
+        assert_eq!(st.doc.node(NodeId(member)).unwrap().appearance, member_appearance);
+    }
+}
+
 /// The effects of the selected objects, by object.
 fn effects_of_selection(app: &VectorcraftApp) -> Vec<Vec<Effect>> {
     let st = app.session.active().unwrap();

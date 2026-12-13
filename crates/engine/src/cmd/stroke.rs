@@ -493,9 +493,12 @@ impl Session {
         }
         let Some(first) = st.selection.objects.first() else { return Some(self.new_art_stroke()) };
         let first = st.doc.node(*first)?;
-        // Only an active Appearance row is shown here: it is a row of the first selected object.
-        if let Some(i) = first.appearance.item_of_kind(self.appearance_item(), false) {
-            return first.appearance.stroke_at(Some(i)).cloned();
+        // An active row belongs to the subject that draws the selected object.
+        if let Some(index) = self.appearance_item() {
+            let owner = self.first_appearance_subject().unwrap_or(first);
+            if let Some(i) = owner.appearance.item_of_kind(Some(index), false) {
+                return owner.appearance.stroke_at(Some(i)).cloned();
+            }
         }
         // A Live Paint group without edges shows the next selected object's stroke; any other object
         // without a painted object shows none. A face or edge selected with its Live Paint group counts
