@@ -18319,8 +18319,14 @@ that end as one straight stretch, so the line keeps pointing where the stroke wa
 where the pointer did, or on the end of the path it continues, connects to or closes. The stretch is five times the
 tool's `fidelity` and from 8 to 16 px on screen (at most a quarter of a small stroke's size), and up to three times as
 long where the stroke is nearly straight before it. An end wobbles when a step within 8 to 16 px of it turns more than
-60° from the way the stretch goes, so a corner that close to an end goes too. These are VectorCraft's own values.
-`path.freehand` itself fits the points it is given.
+60° from the way the stretch goes, so a corner that close to an end goes too. Once the pointer has moved more than the
+stretch on from a wobble made at a pause, the wobble is taken out of the middle of the line the same way. Such a wobble
+is two or more sharp turns (over 60°), each within the stretch of the one before, at least one of them a turn back
+(over 135°). From the first turn back on, the turns fit inside bounds no wider across than the stretch. The line is
+drawn straight up to the first other sharp turn after the last turn back, or to the last turn back when none follows,
+and goes on from there as drawn. The straight part starts no earlier than the sharp turn before the wobble, so a corner
+drawn just before it stays. One sharp turn alone, a step of two right angles and a zigzag longer than the stretch stay
+as drawn. These are VectorCraft's own values. `path.freehand` itself fits the points it is given.
 
 `tool.options {tool}` opens what double-clicking the tool's button opens (its params doc lists every tool), in the
 desktop app. A missing or null `tool` is an error, and so is a `tool` that is not a string. The Flare tool's are its Flare Tool Options (dialog `flareOptions`): `diameter` and `pathLength` (pt),

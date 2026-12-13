@@ -4,7 +4,8 @@
 //! Pencil and Paintbrush preview the fitted path live (`path.freehand` re-applied on the snapshot)
 //! and commit on release; with Live curve fitting off, the Pencil's preview joins the stroke's
 //! points with straight segments and the release fits them; an end of the stroke that wobbles is
-//! drawn as one short straight stretch (`settle_ends`), so the wobble does not turn it; Alt on release (or ending near the start) closes the path, and starting
+//! drawn as one short straight stretch (`settle_ends`), so the wobble does not turn it, and a
+//! wobble made at a pause is taken out the same way once the pointer has moved on; Alt on release (or ending near the start) closes the path, and starting
 //! near an end of a selected open path continues it. Shift held at the press draws a straight
 //! Pencil line at 45° steps from the Constrain Angle instead, and Alt held at the press (with Alt
 //! key toggles to Smooth Tool off) draws a straight line at any angle. The Pencil ignores Smart
