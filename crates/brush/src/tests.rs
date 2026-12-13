@@ -379,6 +379,12 @@ fn scatter_is_deterministic_and_randomised() {
     let a1 = stroke_pieces(&Document::new(1.0, 1.0), &b, &p, &stroke(1.0));
     let a2 = stroke_pieces(&Document::new(1.0, 1.0), &b, &p, &stroke(1.0));
     assert_eq!(a1, a2);
+    let mut private = b.clone();
+    private.name = "mask brush".into();
+    let mut doc = Document::new(1.0, 1.0);
+    assert_ne!(stroke_pieces(&doc, &private, &p, &stroke(1.0)), a1);
+    keep_stroke_seed_names(&mut doc, &std::collections::BTreeMap::from([(b.name, private.name.clone())]));
+    assert_eq!(stroke_pieces(&doc, &private, &p, &stroke(1.0)), a1);
     let ys: Vec<f64> = a1.iter().map(|n| n.geometric_bounds().unwrap().center().y).collect();
     assert!(ys.iter().any(|y| y.abs() > 0.5), "scatter offsets copies: {ys:?}");
 }

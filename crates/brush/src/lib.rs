@@ -34,6 +34,7 @@ pub use serde_json;
 pub const DOC_KEY: &str = "brushes";
 /// Key of the current brush name (used by the Paintbrush tool) in `Document::unknown`.
 pub const CURRENT_KEY: &str = "currentBrush";
+const SEED_NAMES: &str = "brushSeedNames";
 
 /// A named brush.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1142,6 +1143,15 @@ pub fn store(doc: &mut Document, lib: &[Brush]) {
     }
 }
 
+/// Preserve the random stroke placements of brushes copied under private resource names.
+pub fn keep_stroke_seed_names(doc: &mut Document, names: &std::collections::BTreeMap<String, String>) {
+    let mut aliases: std::collections::BTreeMap<String, String> =
+        doc.unknown.get(SEED_NAMES).and_then(|value| serde_json::from_value(value.clone()).ok()).unwrap_or_default();
+    let added: Vec<_> = names.iter().map(|(original, private)| (private.clone(), aliases.get(original).unwrap_or(original).clone())).collect();
+    aliases.extend(added);
+    doc.unknown.insert(SEED_NAMES.into(), serde_json::to_value(aliases).unwrap_or_default());
+}
+
 /// Find a brush by name.
 pub fn find(doc: &Document, name: &str) -> Option<Brush> {
     library(doc).into_iter().find(|b| b.name == name)
@@ -1190,11 +1200,12 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
         }
     };
     let w = if stroke.width > 0.0 { stroke.width } else { 1.0 };
+    let seed_name = doc.unknown.get(SEED_NAMES).and_then(|names| names.get(&brush.name)).and_then(serde_json::Value::as_str).unwrap_or(&brush.name);
     let mut out = match &brush.kind {
         BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, &brush.name),
         BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, &brush.name),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke),
-        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, &brush.name),
+        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, seed_name),
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke),
     };
     let colorization = brush.kind.colorization();
@@ -1236,13 +1247,13 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     // One piece per copy, in the order the copies run along the path.
     if let BrushKind::Scatter(s) = &brush.kind {
         if s.hue_jitter > 0.0 {
-            colorize::jitter_hues(&mut out, s.hue_jitter, track::seed_of(bp, &brush.name));
+            colorize::jitter_hues(&mut out, s.hue_jitter, track::seed_of(bp, seed_name));
         }
         if s.saturation_jitter > 0.0 {
-            colorize::jitter_saturations(&mut out, s.saturation_jitter, track::seed_of(bp, &brush.name));
+            colorize::jitter_saturations(&mut out, s.saturation_jitter, track::seed_of(bp, seed_name));
         }
         if s.brightness_jitter > 0.0 {
-            colorize::jitter_brightnesses(&mut out, s.brightness_jitter, track::seed_of(bp, &brush.name));
+            colorize::jitter_brightnesses(&mut out, s.brightness_jitter, track::seed_of(bp, seed_name));
         }
     }
     leave_out_brushed(doc, &mut out, &mut Known::new());

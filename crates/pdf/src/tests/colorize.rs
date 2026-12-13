@@ -305,6 +305,63 @@ fn a_colorized_warped_image_is_written_once_for_all_its_pieces() {
 /// Printed separations keep a colorized image's pixels on every plate and separate its color:
 /// a spot-colorized image prints on its ink's plate only. An uncolorized image of the same pixels
 /// is separated as before.
+/// Private colorized-image keys cannot overwrite a different artwork resource.
+#[test]
+fn separation_private_image_keys_do_not_replace_artwork() {
+    let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
+    for (missing, dangling) in [(false, false), (true, false), (false, true)] {
+        let mut d = doc(ColorMode::Cmyk, Some(spot.clone()));
+        let original = d.images["pic"].clone();
+        let collision = "pic.colorized";
+        d.images.insert(collision.into(), original.clone());
+        let mut copy = None;
+        d.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                copy = Some(n.clone());
+            }
+        });
+        let mut copy = copy.unwrap();
+        copy.id = d.alloc_id();
+        d.insert(d.default_layer(), 1, copy.clone()).unwrap();
+        copy.id = d.alloc_id();
+        copy.extras_mut().colorize = None;
+        let NodeKind::Image(im) = &mut copy.kind else { panic!("image") };
+        im.key = collision.into();
+        d.insert(d.default_layer(), 2, copy).unwrap();
+        if missing {
+            d.images.remove("pic");
+        }
+        if dangling {
+            d.images.remove(collision);
+        }
+        let settings: PrintSettings = serde_json::from_value(serde_json::json!({"output": {"mode": "separations"}})).unwrap();
+        let job = plan(&d, &PrintOptions { settings, ..Default::default() }).unwrap();
+        let plate = job.plates.last().unwrap();
+        let mut keys = vec![];
+        plate.walk(|n| {
+            if n.extras().colorize.is_some()
+                && let NodeKind::Image(im) = &n.kind
+            {
+                keys.push(im.key.clone());
+            }
+        });
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0], keys[1], "repeated uses share preserved pixels");
+        if missing {
+            assert_eq!(keys[0], "pic");
+            assert!(!plate.images.contains_key(&keys[0]));
+        } else {
+            assert_ne!(keys[0], collision);
+            assert_eq!(plate.images[&keys[0]], original);
+        }
+        if dangling {
+            assert!(!plate.images.contains_key(collision), "a missing artwork image stays unresolved");
+        } else {
+            assert_eq!(plate.images[collision].coverage().unwrap().2, [0, 0], "ordinary artwork remains separated");
+        }
+    }
+}
+
 #[test]
 fn separations_print_the_image_on_its_ink_plate() {
     let spot = Paint::Solid { color: Color::cmyk(0.0, 1.0, 1.0, 0.0), swatch: Some("Ink".into()), tint: 1.0 };
