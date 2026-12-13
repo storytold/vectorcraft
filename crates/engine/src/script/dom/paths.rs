@@ -784,6 +784,8 @@ fn items_remove_all(h: &super::Host, a: &[Data]) -> Answer {
                 }
             }
         }
+        // The document's type is set in its own composite fonts, also when it is not in front.
+        let _lent = (!in_mask.is_empty()).then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
         let mut geometry = std::collections::HashSet::new();
         let mut masks = Vec::new();
         for n in nodes.into_iter().rev() {
