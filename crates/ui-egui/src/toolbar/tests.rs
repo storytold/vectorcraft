@@ -917,7 +917,7 @@ fn one_column_rail_shows_edit_toolbar_in_a_1000_point_window() {
 }
 
 #[test]
-fn review_8758_toolbar_search_accepts_a_tool_query_and_is_disabled_over_a_dialog() {
+fn review_8758_toolbar_search_accepts_a_tool_query_and_is_blocked_over_a_dialog() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
     let mut app = app_with(300, 300);
     // The two-column rail, whose footer has Search.
@@ -951,10 +951,11 @@ fn review_8758_toolbar_search_accepts_a_tool_query_and_is_disabled_over_a_dialog
     let runs = app.run_count;
     let recent = app.ui.recent_commands.clone();
     let search = review_8758_button(&app, &ctx, &nodes, "Search commands");
-    assert!(search.is_disabled(), "screen readers find Search disabled while a modal window is open");
+    // The button keeps its look behind the dialog; `tests::dialog_backdrop` checks that screen readers do not reach the
+    // toolbar there.
     click(&mut app, &ctx, 1.2, bounds(search).unwrap().center(), 1400.0);
-    assert!(!app.ui.palette_open, "the disabled footer cannot open Search over a dialog");
-    assert_eq!(app.run_count, runs, "the disabled footer does not invoke the palette command");
+    assert!(!app.ui.palette_open, "the blocked footer cannot open Search over a dialog");
+    assert_eq!(app.run_count, runs, "the blocked footer does not invoke the palette command");
     assert_eq!(craft::ui::runtime::focus::focused_rec(&ctx), focus, "the existing modal keeps focus");
     assert_eq!(app.ui.recent_commands, recent);
     assert_eq!(tool_dialog(&app), Some(dialog));

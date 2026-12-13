@@ -757,7 +757,7 @@ fn refresh(app: &VectorcraftApp, ctx: &egui::Context, id: DialogId, target: &Tar
     dialogs.with(|host| {
         if let Some(popover) = host.get_mut_by_id::<GradientStopPopover>(id) {
             (popover.at, popover.feed) = (at, Some(feed));
-            popover.panel = app.ui.color_panel;
+            popover.panel = crate::panels::color::Place::Popup.settings(&app.ui);
             // This panel edits the active stop/point, never the other paint behind the proxy.
             popover.panel.background = false;
         }
