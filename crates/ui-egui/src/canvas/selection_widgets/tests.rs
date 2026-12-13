@@ -438,3 +438,25 @@ fn cmd_held_with_direct_selection_shows_the_selection_tools_widgets() {
     let visible = shown(&app, lent);
     assert!(widgets(&layout(&mut app, visible), Widget::Mirror) > 0, "the Selection tool's, lent by Cmd");
 }
+
+#[test]
+fn escape_cancels_a_repeater_handle_preview_without_an_undo_step() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("object.repeater.make", json!({})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let steps = app.session.active().unwrap().history.undo.len();
+    let info = app.view_info();
+    let at = app.session.with_tool_context(info, |cx| repeater::RepeaterHandles::of(cx.doc, cx.selection).unwrap().spacing_at);
+    let mut held = None;
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Press(at), Mods::default());
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Move(at + DocVec::new(5.0, 0.0)), Mods::default());
+    assert_ne!(app.session.active().unwrap().doc, before, "the drag applied a preview");
+    // The press arena sends Cancel for Escape.
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Cancel, Mods::default());
+    assert!(held.is_none());
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+}

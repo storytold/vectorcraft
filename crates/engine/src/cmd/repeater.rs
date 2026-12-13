@@ -7,7 +7,7 @@
 //! changes its Grid layout as one undo step, and `object.repeater.info` reads the options for the
 //! panel. Release and Expand are the Repeat commands (`object.repeat.release`,
 //! `object.repeat.expand`): Release gives the shapes and the boundary back, Expand turns the
-//! Repeater into a clip group of plain copies.
+//! Repeater into a clip group when clipped, otherwise a group of whole copies.
 
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater",
             ["Object", "Repeat"],
             None,
-            "{ids?: the shapes and the boundary (default: the selection; two or more objects), boundary?: id (the path or compound path the copies fill; default: the one among them with the largest bounds), extentW?, extentH?: pt (the cell; default: the shapes' size), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the cell), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?: bool (a whole number of cells across and down the boundary), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole the copies centered inside it)} make a Repeater: copies of the shapes on a grid that fills the boundary → {id}",
+            "{ids?: the shapes and the boundary (default: the selection; two or more objects), boundary?: id (the path or compound path the copies fill; default: the one among them with the largest bounds), extentW?, extentH?: pt (the cell; default: the shapes' size, at least 1 pt wide and high), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the cell), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?: bool (a whole number of cells across and down the boundary), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole the copies centered inside it)} make a Repeater: copies of the shapes on a grid that fills the boundary → {id}",
             has_selection,
             make
         ),
@@ -124,7 +124,7 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let doc = &st.doc;
     let boundary = match p.get("boundary") {
-        None | Some(Value::Null) => {
+        None => {
             let area = |id: &NodeId| doc.node(*id).and_then(|n| n.geometric_bounds()).map_or(0.0, |b| b.area());
             // The largest; of equal ones, the bottom-most.
             roots.iter().copied().rev().max_by(|a, b| area(a).total_cmp(&area(b))).ok_or_else(|| bad(C, "nothing selected"))?
@@ -139,6 +139,9 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if !doc.node(boundary).is_some_and(boundary_kind) {
         return Err(bad(C, "the boundary must be a path or compound path"));
+    }
+    if !doc.node(boundary).and_then(|n| n.geometric_bounds()).is_some_and(|b| b.width() > 0.0 && b.height() > 0.0) {
+        return Err(bad(C, "the boundary must have positive width and height"));
     }
     let shapes: Vec<Arc<Node>> = roots.iter().filter(|id| **id != boundary).filter_map(|id| doc.node(*id).cloned().map(Arc::new)).collect();
     let mut grid = RepeaterGrid::for_source(vectorcraft_doc::live::nodes_bounds(&shapes).unwrap_or(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
@@ -247,7 +250,10 @@ fn info(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 fn tool(s: &mut Session, _: &Value) -> Result<Value> {
-    let prev = Some(s.tool_id()).filter(|t| *t != vectorcraft_tools::repeater::ID);
+    if s.tool_id() == vectorcraft_tools::repeater::ID {
+        return Ok(json!({}));
+    }
+    let prev = s.tool_id().to_owned();
     let view = s.last_view;
     s.select_tool(vectorcraft_tools::repeater::ID, view)?;
     s.set_tool_option("prev", &json!(prev));

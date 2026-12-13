@@ -75,11 +75,12 @@ pub struct RepeaterGrid {
     /// The grid's angle in degrees, clockwise.
     #[serde(default)]
     pub angle: f64,
-    /// Keep a whole number of cells across and down the boundary: the steps stretch or shrink so
-    /// the outer cells meet the boundary's edges.
+    /// Fit a whole number of center-to-center steps across and down the boundary's bounds,
+    /// leaving the cell extents unchanged. Before shifts, the outer centers sit half a fitted
+    /// step inside the edges.
     #[serde(default)]
     pub fixed_tile_count: bool,
-    /// Count fixed rows from the opposite edge after a reflection, preserving alternate-row parity.
+    /// Traverse rows in reverse after a reflection, preserving paint order and alternate-row parity.
     #[serde(default)]
     pub reverse_rows: bool,
     /// Draw the copies column by column instead of row by row.
@@ -95,7 +96,7 @@ pub struct RepeaterGrid {
 
 impl RepeaterGrid {
     /// The default grid for source shapes measuring `source`: one cell the size of the source,
-    /// with gaps a quarter of it. These are VectorCraft's own defaults.
+    /// at least 1 pt wide and high, with gaps a quarter of the cell. These are VectorCraft's own defaults.
     pub fn for_source(source: Rect) -> Self {
         let (w, h) = (source.width().max(1.0), source.height().max(1.0));
         Self {
@@ -195,8 +196,8 @@ fn odd(i: i64) -> bool {
 fn cells(grid: &RepeaterGrid, half: Vec2, mut keep: impl FnMut(&Cell) -> bool) -> Vec<Cell> {
     let step = grid.step();
     // With a fixed count the steps fit a whole number of cells across the bounds, and the first
-    // cell starts at the edge: each row and column keeps that count, and a shift moves its cells
-    // along it. Otherwise one cell sits on the center and the grid runs past both edges by the
+    // center sits half a fitted step inside the edge. Each row and column keeps that count, and
+    // a shift moves its cells along it. Otherwise one cell sits on the center and the grid runs past both edges by the
     // cell's half-extent, and by as many more steps as the shift along that axis moves a row or column.
     let axis = |half: f64, extent: f64, step: f64, shift: f64, reverse: bool| -> (f64, f64, i64, i64) {
         if grid.fixed_tile_count {
@@ -237,7 +238,12 @@ fn cells(grid: &RepeaterGrid, half: Vec2, mut keep: impl FnMut(&Cell) -> bool) -
     ranges.sort_unstable();
     ranges[1].0 = ranges[1].0.max(ranges[0].1.saturating_add(1));
     let mut rows = 0u64;
-    'all: for a in ranges.into_iter().flat_map(|(lo, hi)| lo..=hi) {
+    let reverse_outer = grid.reverse_rows && !grid.vertical_first;
+    let reverse_inner = grid.reverse_rows && grid.vertical_first;
+    if reverse_outer {
+        ranges.reverse();
+    }
+    'all: for a in ranges.into_iter().flat_map(|(lo, hi)| (lo..=hi).map(move |a| if reverse_outer { hi - (a - lo) } else { a })) {
         rows += 1;
         if rows > MAX_REPEATER_CANDIDATES {
             break;
@@ -250,12 +256,17 @@ fn cells(grid: &RepeaterGrid, half: Vec2, mut keep: impl FnMut(&Cell) -> bool) -
         // The other coordinate depends only on the inner index's parity. Visit each allowed
         // parity in order, skipping rejected cells without scanning the entire index range.
         let outer_at = o0 + a as f64 * os;
-        let mut next = [lo.saturating_add(i64::from(odd(lo))), lo.saturating_add(i64::from(!odd(lo)))];
+        let mut next = if reverse_inner {
+            [hi.saturating_sub(i64::from(odd(hi))), hi.saturating_sub(i64::from(!odd(hi)))]
+        } else {
+            [lo.saturating_add(i64::from(odd(lo))), lo.saturating_add(i64::from(!odd(lo)))]
+        };
         let allowed = [outer_at.abs() <= reach, (outer_at + od).abs() <= reach];
         loop {
-            let b = (0..2).filter(|&p| allowed[p] && next[p] <= hi).map(|p| next[p]).min();
+            let candidates = (0..2).filter(|&p| allowed[p] && next[p] >= lo && next[p] <= hi).map(|p| next[p]);
+            let b = if reverse_inner { candidates.max() } else { candidates.min() };
             let Some(b) = b else { break };
-            next[usize::from(odd(b))] = b.saturating_add(2);
+            next[usize::from(odd(b))] = if reverse_inner { b.saturating_sub(2) } else { b.saturating_add(2) };
             looked += 1;
             if looked > MAX_REPEATER_CANDIDATES || out.len() >= MAX_REPEATER_CELLS {
                 break 'all;
@@ -309,9 +320,9 @@ fn inside(path: &BezPath, rule: FillRule, p: Point) -> bool {
 /// fit [`RepeaterGrid::content`] percent of a cell, flips it across the grid's axes as
 /// [`RepeaterGrid::flips`] says and centers it on its cell; the shapes keep the angle they have,
 /// so turning a whole Repeater turns each copy once. Clipped, a cell is kept when its
-/// center, a corner or the middle of an edge is inside the boundary; otherwise only when its
-/// center is. At most [`MAX_REPEATER_CELLS`] are kept. Invalid options, an empty boundary or a
-/// source with no size give none.
+/// center, a corner or the middle of an edge is inside the boundary, or its box meets the bounds
+/// of a boundary segment; unclipped, only when its center is. At most [`MAX_REPEATER_CELLS`] are
+/// kept. Invalid options, an empty boundary or a source with no size give none.
 pub fn repeater_transforms(grid: &RepeaterGrid, source: Rect, boundary: &BezPath, rule: FillRule) -> Vec<Affine> {
     let size = source.size();
     if !grid.valid() || !(size.width.is_finite() && size.height.is_finite()) || (size.width <= 1e-9 && size.height <= 1e-9) {

@@ -409,3 +409,28 @@ fn open_object_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_options_opens_the_repeater_panel_only_without_params() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({})).unwrap();
+        let before = app.session.active().unwrap().doc.clone();
+        let steps = app.session.active().unwrap().history.undo.len();
+        invoke(&mut app, "object.repeat.options", json!({}));
+        assert!(crate::panel_docking::showing(&app.ui, "repeater"));
+        app.ui.open_panel = None;
+        invoke(&mut app, "object.repeat.options", json!({"hSpacing": 5}));
+        assert!(app.ui.open_panel.is_none(), "params reach the engine instead of opening the panel");
+        assert!(app.ui.status.contains("object.repeater.options"), "{}", app.ui.status);
+        assert_eq!(app.session.active().unwrap().doc, before);
+        assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+    }
+}

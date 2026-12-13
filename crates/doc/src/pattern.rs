@@ -684,7 +684,8 @@ pub fn reflect_about(c: Point, deg: f64) -> Affine {
     Affine::translate(c.to_vec2()) * Affine::new([c2, s2, s2, -c2, 0.0, 0.0]) * Affine::translate(-c.to_vec2())
 }
 
-/// Instance transforms of a repeat (source space → document), in paint order.
+/// Instance transforms of a repeat (source space → document), in paint order. Gives none for a
+/// Repeater, whose transforms come from [`RepeatSpec::transforms`].
 pub fn repeat_transforms(kind: &RepeatKind, source_bounds: Option<Rect>) -> Vec<Affine> {
     let b = source_bounds.unwrap_or(Rect::new(0.0, 0.0, 1.0, 1.0));
     match kind {
@@ -843,7 +844,14 @@ impl RepeatSpec {
     fn in_all(&self, count: &NestedCount) -> Cost {
         let nested = count.nodes(self.repeated());
         let kept = self.kept(nested).min(self.count());
-        Cost { instances: kept.saturating_mul(nested.instances.max(1)), copies: kept.saturating_mul(nested.copies).saturating_add(1) }
+        let mut cost = Cost { instances: kept.saturating_mul(nested.instances.max(1)), copies: kept.saturating_mul(nested.copies).saturating_add(1) };
+        if kept > 0
+            && matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped)
+            && let Some(boundary) = self.boundary()
+        {
+            cost = cost.plus(count.nodes(std::slice::from_ref(boundary))).plus(Cost { instances: 0, copies: 1 });
+        }
+        cost
     }
     /// One copy of the repeated art placed by `m` (ids 0).
     fn copy(&self, m: Affine) -> Node {
@@ -1418,6 +1426,60 @@ mod tests {
     }
 
     #[test]
+    fn an_outer_repeat_budgets_a_clipped_repeaters_boundary() {
+        let mut inner = repeater(true);
+        inner.source.pop();
+        inner.source.push(Arc::new(Node::new(
+            NodeId(2),
+            NodeKind::Compound { children: (0..2000).map(|_| sq(0.0, 0.0, 100.0)).collect(), rule: craft_geom::FillRule::NonZero },
+        )));
+        let count = NestedCount::new(None);
+        let boundary_cost = count.nodes(std::slice::from_ref(inner.boundary().unwrap())).copies;
+        let copy_cost = count.nodes(inner.repeated()).copies;
+        let expanded_cost = inner.instances(None) * copy_cost + boundary_cost + 2;
+        assert_eq!(inner.in_all(&count).copies, expanded_cost, "the boundary and clip group are copied once per Repeater");
+        let mut outer = RepeatSpec::grid(vec![Arc::new(Node::new(NodeId(3), NodeKind::Repeat(inner)))], 0.0, 0.0);
+        if let RepeatKind::Grid { rows, cols, .. } = &mut outer.kind {
+            (*rows, *cols) = (500, 500);
+        }
+        let kept = outer.instances(None);
+        assert!(kept > 0);
+        assert!(kept * expanded_cost <= MAX_REPEAT_COPIES, "the outer copies include the complex boundary");
+    }
+
+    #[test]
+    fn reflecting_overlapping_copies_preserves_their_paint_order() {
+        for fixed_tile_count in [false, true] {
+            for vertical_first in [false, true] {
+                let mut r = repeater(false);
+                if let RepeatKind::Repeater(g) = &mut r.kind {
+                    g.content = 250.0;
+                    g.space_x = -2.0;
+                    g.space_y = -2.0;
+                    g.fixed_tile_count = fixed_tile_count;
+                    g.vertical_first = vertical_first;
+                    g.shift_x = 25.0;
+                    g.shift_y = 35.0;
+                }
+                let mirror = Affine::scale_non_uniform(1.0, -1.0);
+                let mut expected = r.expand(None);
+                assert!(expected.len() > 1);
+                for copy in &mut expected {
+                    copy.transform(mirror, false);
+                }
+                r.transform(mirror, false);
+                let actual = r.expand(None);
+                assert_eq!(actual.len(), expected.len());
+                for (a, b) in actual.iter().zip(&expected) {
+                    let a = a.geometric_bounds().unwrap();
+                    let b = b.geometric_bounds().unwrap();
+                    assert!(a.center().distance(b.center()) < 1e-6, "paint order: {a:?}, {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_clipped_repeater_expands_to_its_boundary_clipping_the_copies() {
         let r = repeater(true);
         assert_eq!(r.repeated().len(), 1);
@@ -1530,7 +1592,7 @@ mod tests {
         let after = turned.expand(None);
         assert_eq!(before.len(), after.len());
         assert!(before.len() > 4);
-        // Reflections reverse traversal along one axis, so compare copies by position.
+        // Compare the placed geometry as well as the paint order checked by the overlapping-copy test.
         let mut remaining = after;
         for b in &before {
             let mut b = b.clone();

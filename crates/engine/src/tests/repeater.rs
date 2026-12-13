@@ -208,3 +208,81 @@ fn the_tool_makes_a_repeater_from_a_click_on_the_boundary() {
     let NodeKind::Repeat(spec) = &st.doc.node(*r).unwrap().kind else { panic!("a Repeat") };
     assert_eq!(spec.boundary().map(|b| b.id), Some(boundary));
 }
+
+#[test]
+fn make_refuses_boundaries_without_area_without_editing() {
+    use std::sync::Arc;
+
+    use craft_geom::{PathData, Rect, shapes as geometry};
+
+    let mut s = session();
+    let (boundary, _) = shapes(&mut s);
+    for path in [PathData::default(), geometry::rectangle(Rect::new(0.0, 0.0, 0.0, 50.0)), geometry::rectangle(Rect::new(0.0, 0.0, 50.0, 0.0))] {
+        let d = Arc::make_mut(&mut s.active_mut().unwrap().doc);
+        let NodeKind::Path { path: stored, .. } = &mut d.node_mut(boundary).unwrap().kind else { panic!("a path") };
+        *stored = path;
+        let before = s.doc().unwrap().doc.clone();
+        let selection = s.doc().unwrap().selection.clone();
+        let steps = undo_steps(&s);
+        assert!(s.execute("object.repeater.make", &json!({"boundary": boundary.0})).is_err());
+        assert_eq!(s.doc().unwrap().doc, before);
+        assert_eq!(s.doc().unwrap().selection, selection);
+        assert_eq!(undo_steps(&s), steps);
+    }
+}
+
+#[test]
+fn a_null_boundary_is_an_error_without_an_edit_or_undo_step() {
+    let mut s = session();
+    shapes(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let steps = undo_steps(&s);
+    let err = s.execute("object.repeater.make", &json!({"boundary": null})).unwrap_err().to_string();
+    assert!(err.contains("boundary") && err.contains("object id"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection, selection);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn choosing_the_repeater_tool_twice_keeps_the_tool_to_go_back_to() {
+    let mut s = session();
+    let view = ViewInfo::default();
+    s.select_tool("pen", view).unwrap();
+    s.execute("object.repeater.tool", &json!({})).unwrap();
+    s.execute("object.repeater.tool", &json!({})).unwrap();
+    let back = s.tool_key(vectorcraft_tools::ToolKey::Escape, vectorcraft_tools::Mods::default(), view).unwrap();
+    assert_eq!(back, [UiRequest::SwitchTool("pen".into())]);
+}
+
+#[test]
+fn options_validate_every_repeater_before_editing_any() {
+    let mut s = session();
+    shapes(&mut s);
+    let wide = id_of(&s.execute("object.repeater.make", &json!({"extentW": 30})).unwrap());
+    shapes(&mut s);
+    let narrow = id_of(&s.execute("object.repeater.make", &json!({"extentW": 10})).unwrap());
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    assert!(s.execute("object.repeater.options", &json!({"ids": [wide.0, narrow.0], "spaceX": -20})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}
+
+#[test]
+fn finite_options_whose_steps_overflow_are_refused() {
+    let mut s = session();
+    shapes(&mut s);
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    assert!(s.execute("object.repeater.make", &json!({"extentW": f64::MAX, "spaceX": f64::MAX})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+    s.execute("object.repeater.make", &json!({})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = undo_steps(&s);
+    assert!(s.execute("object.repeater.options", &json!({"extentH": f64::MAX, "spaceY": f64::MAX})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(undo_steps(&s), steps);
+}

@@ -9148,18 +9148,21 @@ grid that fills the boundary, a path or compound path. `boundary` names the boun
 largest bounds is the boundary. The Repeater keeps the shapes, then the boundary, as its source. The grid is centered on
 the boundary's bounds and turned by `angle` (degrees, clockwise); the copies keep the shapes' own angle, and the flips
 and the fit to a cell follow the grid's axes. Each cell is `extentW` by `extentH` points (default:
-the shapes' size), cells are `spaceX` and `spaceY` apart (default: a quarter of the cell), and the shapes are scaled to
-fill `content` percent of a cell (0 to 1000, default 100), keeping their proportions. `shiftX` moves every other row
-across and `shiftY` every other column down, in percent of a step (-1000 to 1000 inclusive, default 0).
-`fixedTileCount: true` fits a whole number of cells across and down the boundary's bounds, stretching or shrinking the
-steps so the outer cells meet its edges.
+the shapes' size, at least 1 pt wide and high), cells are `spaceX` and `spaceY` apart (default: a quarter of the cell),
+and the shapes are scaled to fill `content` percent of a cell (0 to 1000, default 100), keeping their proportions.
+`shiftX` moves every other row across and `shiftY` every other column down, in percent of a step (-1000 to 1000 inclusive,
+default 0).
+`fixedTileCount: true` fits a whole number of center-to-center steps across and down the boundary's bounds, stretching
+or shrinking the steps while leaving the cell extents unchanged. Before shifts, the outer cell centers sit half a
+fitted step inside the edges.
 `verticalFirst: true` draws the copies column by column. `flipRowsHorizontal`, `flipRowsVertical`,
 `flipColumnsHorizontal` and `flipColumnsVertical` flip every other row or column; rows and columns are counted from
 the cell at the boundary's center. With `fixedTileCount` on, each row and column keeps its count of cells and a shift
 moves its cells along it. With `clipped: true` (the default) the copies are clipped to the boundary, and a
-cell is drawn when its center, a corner or the middle of an edge is inside it. With `clipped: false` only the copies
-whose cell center is inside the boundary are drawn, whole. A Repeater draws at most 100,000 copies; the cells past
-that, in drawing order, are left out. These are VectorCraft's own rules and defaults.
+cell is drawn when its center, a corner or the middle of an edge is inside it, or its box meets the bounds of a boundary
+segment. With `clipped: false` only the copies whose cell center is inside the boundary are drawn, whole.
+A Repeater draws at most 100,000 copies; the cells past that, in drawing order, are left out. `object.repeater.make` rejects a boundary with no width or height, and a supplied
+`boundary: null` is invalid. These are VectorCraft's own rules and defaults.
 `object.repeater.options` sets the same options on the selected Repeaters (or `ids`) as one undo step and returns
 `{changed}`; a call that changes nothing records no undo step. Both commands reject a param of the wrong type, an
 `extentW` or `extentH` that is not above 0, a `spaceX` or `spaceY` that leaves no step between cells, and a `content`
@@ -9168,8 +9171,9 @@ selected Repeaters' options, boundary id, shape count and copy count. `object.re
 with the shapes selected, a click on a
 path or compound path makes it the boundary of a new Repeater and goes back to the tool before (Esc or Enter goes back
 without one). `object.repeat.release` gives the shapes and the boundary back, and `object.repeat.expand` and Object ›
-Expand turn a Repeater into a clip group of plain copies. `object.repeat.options` and the Radial, Grid and Mirror
-commands refuse a selected Repeater.
+Expand turn a Repeater into a clip group only with Clipped Content on; otherwise they give a group of whole copies.
+The selected Repeater's spacing and shift handles are hidden with Fixed Tile Count on.
+`object.repeat.options` and the Radial, Grid and Mirror commands refuse a selected Repeater.
 
 With `pattern.options {moveTileWithArt: true}` (Move Tile with Art), a move of all of the tile art in pattern editing
 mode moves the tile by the same offset: `object.move`, `object.nudge`, `object.transform` with a translation, and drags

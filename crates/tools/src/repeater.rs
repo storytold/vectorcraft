@@ -20,9 +20,6 @@ use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, Tool
 /// The Repeater tool's id.
 pub const ID: &str = "repeater";
 
-/// The radius of a handle (screen points).
-pub const HANDLE_RADIUS: f32 = 5.0;
-
 /// How near (screen points) a press must come to a handle to take it.
 pub const REACH: f64 = 8.0;
 
@@ -100,6 +97,7 @@ impl RepeaterHandles {
     pub fn options(&self, part: RepeaterPart, d: Vec2) -> Value {
         // The drag measured along the grid's own axes.
         let g = self.frame.inverse() * Point::new(d.x, d.y) - self.frame.inverse() * Point::ZERO;
+        let g = if finite(Point::new(g.x, g.y)) { g } else { Vec2::ZERO };
         let round = |v: f64| (v * 100.0).round() / 100.0;
         let step = self.grid.step();
         let id = json!([self.id.0]);
@@ -218,8 +216,8 @@ fn outline(n: &Node) -> Option<BezPath> {
 pub struct RepeaterTool {
     /// The tool to go back to.
     prev: Option<String>,
-    /// The boundary a click at the pointer would pick, and its outline.
-    hover: Option<(NodeId, BezPath)>,
+    /// The boundary a click at the pointer would pick.
+    hover: Option<NodeId>,
     /// Where the press went down.
     down: Option<Point>,
 }
@@ -253,7 +251,7 @@ impl Tool for RepeaterTool {
         let p = ev.pos;
         match ev.kind {
             PointerKind::Move => {
-                self.hover = Self::boundary_at(cx, p);
+                self.hover = Self::boundary_at(cx, p).map(|(id, _)| id);
                 vec![]
             }
             PointerKind::Down => {
@@ -292,10 +290,12 @@ impl Tool for RepeaterTool {
         matches!(key, ToolKey::Escape | ToolKey::Enter)
     }
 
-    fn overlays(&self, _cx: &ToolContext) -> Vec<Overlay> {
+    fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         self.hover
-            .iter()
-            .map(|(_, path)| Overlay::Path { path: path.clone(), color: crate::builder::HIGHLIGHT_RED, width: 2.0, dashed: false })
+            .filter(|id| !cx.selection.objects.is_empty() && !cx.selection.objects.contains(id) && cx.doc.is_editable(*id))
+            .and_then(|id| outline(cx.doc.node(id)?))
+            .map(|path| Overlay::Path { path, color: crate::builder::HIGHLIGHT_RED, width: 2.0, dashed: false })
+            .into_iter()
             .collect()
     }
 
@@ -431,6 +431,49 @@ mod tests {
     }
 
     #[test]
+    fn modifiers_and_bounding_box_handles_keep_their_own_presses() {
+        let (mut d, s, id) = with_repeater();
+        let p = paint();
+        let at = RepeaterHandles::of(&d, &s).unwrap().spacing_at;
+        assert!(RepeaterDrag::hit(&cx(&d, &s, &p), at, Mods::default()).is_some());
+        for mods in [Mods { cmd: true, ..Mods::default() }, Mods { ctrl: true, ..Mods::default() }, Mods { alt: true, ..Mods::default() }] {
+            assert!(RepeaterDrag::hit(&cx(&d, &s, &p), at, mods).is_none());
+        }
+        let NodeKind::Repeat(spec) = &mut d.node_mut(id).unwrap().kind else { panic!("a Repeat") };
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.space_y = 40.0;
+        let c = cx(&d, &s, &p);
+        let at = RepeaterHandles::of(&d, &s).unwrap().shift_x_at;
+        assert!(crate::select::bbox_handle_at(&c, at), "the shift control meets a bounding-box handle");
+        assert!(RepeaterDrag::hit(&c, at, Mods::default()).is_none());
+    }
+
+    #[test]
+    fn canceling_a_handle_drag_discards_the_preview() {
+        let (d, s, _) = with_repeater();
+        let p = paint();
+        let at = RepeaterHandles::of(&d, &s).unwrap().spacing_at;
+        let mut drag = RepeaterDrag::hit(&cx(&d, &s, &p), at, Mods::default()).unwrap();
+        assert!(!drag.drag(at + Vec2::new(5.0, 0.0)).is_empty());
+        assert_eq!(drag.cancel(), vec![Action::Cancel], "Escape must cancel the open preview transaction");
+    }
+
+    #[test]
+    fn non_finite_drag_deltas_keep_valid_options() {
+        let (d, s, _) = with_repeater();
+        let h = RepeaterHandles::of(&d, &s).unwrap();
+        for delta in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (part, _) in h.parts() {
+                assert_eq!(h.options(part, Vec2::new(delta, delta)), h.options(part, Vec2::ZERO));
+            }
+        }
+        let p = paint();
+        let mut drag = RepeaterDrag::hit(&cx(&d, &s, &p), h.spacing_at, Mods::default()).unwrap();
+        assert!(drag.drag(Point::new(f64::NAN, 0.0)).is_empty());
+        assert!(drag.finish().is_empty());
+    }
+
+    #[test]
     fn no_handles_with_a_fixed_tile_count_or_another_selection() {
         let (mut d, s, id) = with_repeater();
         assert!(RepeaterHandles::of(&d, &s).is_some());
@@ -471,6 +514,37 @@ mod tests {
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
         let out = t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y));
         assert!(matches!(out.as_slice(), [Action::Status(_)]), "{out:?}");
+    }
+
+    #[test]
+    fn a_hover_outline_tracks_the_current_editable_path_without_pointer_motion() {
+        let mut d = Document::new(500.0, 500.0);
+        let layer = d.layers[0].id;
+        let boundary = path(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let shape = path(&mut d, Rect::new(200.0, 0.0, 210.0, 10.0));
+        let (b, sh) = (boundary.id, shape.id);
+        d.insert(Some(layer), 0, boundary).unwrap();
+        d.insert(Some(layer), 1, shape).unwrap();
+        let mut selection = Selection::default();
+        selection.set([sh]);
+        let paint = paint();
+        let mut tool = RepeaterTool::default();
+        tool.pointer(&cx(&d, &selection, &paint), &PointerEvent::new(PointerKind::Move, 50.0, 50.0));
+        assert_eq!(tool.overlays(&cx(&d, &selection, &paint)).len(), 1);
+        d.node_mut(b).unwrap().visible = false;
+        assert!(tool.overlays(&cx(&d, &selection, &paint)).is_empty(), "hiding without moving the pointer clears the outline");
+        d.node_mut(b).unwrap().visible = true;
+        d.node_mut(b).unwrap().locked = true;
+        assert!(tool.overlays(&cx(&d, &selection, &paint)).is_empty());
+        d.node_mut(b).unwrap().locked = false;
+        d.node_mut(b).unwrap().transform(craft_geom::Affine::translate((20.0, 0.0)), false);
+        let overlays = tool.overlays(&cx(&d, &selection, &paint));
+        let [Overlay::Path { path, .. }] = overlays.as_slice() else { panic!("the current outline") };
+        assert_eq!(*path, outline(d.node(b).unwrap()).unwrap());
+        d.node_mut(b).unwrap().kind = NodeKind::Group { children: vec![], clip: false };
+        assert!(tool.overlays(&cx(&d, &selection, &paint)).is_empty());
+        d.remove(b).unwrap();
+        assert!(tool.overlays(&cx(&d, &selection, &paint)).is_empty());
     }
 
     #[test]

@@ -173,12 +173,12 @@ mod tests {
     use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
 
-    /// A panel over a 10 point square and a 100 point boundary made into a Repeater.
+    /// A panel over a non-square source and a 100 point boundary made into a Repeater.
     fn panel() -> Panel {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
         app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
-        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+        app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 20, "height": 10})).unwrap();
         app.run("select.all", json!({})).unwrap();
         app.run("object.repeater.make", json!({})).unwrap();
         Panel::new(app, show)
@@ -200,6 +200,25 @@ mod tests {
         panel.app().run("edit.undo", json!({})).unwrap();
         assert_eq!(option(&panel, "shiftX"), json!(0.0), "one step undoes the shift alone");
         assert_eq!(option(&panel, "spaceX"), json!(4.0));
+    }
+
+    #[test]
+    fn linked_extents_keep_a_non_square_sources_proportions_and_undo_together() {
+        let mut panel = panel();
+        panel.app().session.prefs.constrain_proportions = true;
+        let steps = panel.app().session.active().unwrap().history.undo.len();
+        panel.frame();
+        let w = option(&panel, "extentW").as_f64().unwrap();
+        let h = option(&panel, "extentH").as_f64().unwrap();
+        panel.type_into("Extent W", "40");
+        let new_w = option(&panel, "extentW").as_f64().unwrap();
+        let new_h = option(&panel, "extentH").as_f64().unwrap();
+        assert!(new_w > w && new_h > h);
+        assert!((new_h / new_w - h / w).abs() < 1e-9);
+        assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(option(&panel, "extentW"), json!(w));
+        assert_eq!(option(&panel, "extentH"), json!(h));
     }
 
     #[test]

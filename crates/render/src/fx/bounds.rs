@@ -858,8 +858,8 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     })
 }
 
-/// A radial or mirror repeat's copies or a spine-aligned blend's steps, measured after they are
-/// rotated or reflected. Geometry effects run on the placed shapes, so their reach on the source
+/// A radial, mirror or Repeater layout's copies or a spine-aligned blend's steps, measured after
+/// placement. Geometry effects run on the placed shapes, so their reach on the source
 /// need not cover what they paint.
 /// Without effects inside it, the renderer keeps the quick bounds without evaluating the copies or
 /// steps; `n`'s own effects run on the placed whole and are measured by the caller.
@@ -976,5 +976,35 @@ fn reshaped_art_effects_reach(symbols: &SymbolBoxes, n: &Node, r: &Node) -> f64 
     match (art, r.visual_bounds_with(symbols)) {
         (Some(c), Some(v)) => [v.x0 - c.x0, v.y0 - c.y0, c.x1 - v.x1, c.y1 - v.y1].into_iter().fold(0.0, f64::max),
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::shapes;
+    use serde_json::json;
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Effect, NodeId, RepeatKind, RepeatSpec};
+
+    #[test]
+    fn repeater_bounds_include_the_sources_effect_on_each_copy() {
+        let doc = Document::new(200.0, 200.0);
+        let mut source = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        source.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 20, "y": 0, "blur": 0}), visible: true });
+        let boundary = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = false;
+        let expanded = Node::group(NodeId(4), spec.expand(Some(&doc)).into_iter().map(Arc::new).collect());
+        let live = Node::new(NodeId(3), NodeKind::Repeat(spec));
+        let symbols = doc.symbol_boxes();
+        let plain = live.visual_bounds_with(&symbols).unwrap();
+        let expanded_bounds = cull_bounds(&symbols, &expanded).unwrap();
+        assert!(expanded_bounds.x1 > plain.x1, "the copies' shadows reach past their shapes");
+        let placed = placed_live_effect_bounds(&symbols, &live).expect("the copies' effects are measured");
+        assert!(placed.contains_rect(expanded_bounds), "{placed:?} holds the expanded art's {expanded_bounds:?}");
+        let culled = cull_bounds(&symbols, &live).unwrap();
+        assert!(culled.contains_rect(expanded_bounds), "{culled:?} holds the expanded art's {expanded_bounds:?}");
     }
 }
