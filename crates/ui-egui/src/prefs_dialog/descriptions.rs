@@ -242,6 +242,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "snapToLastLocation",
         "A selection dragged back to within the Snapping Tolerance of where the drag began goes back to exactly that place; a copy does not.",
     ),
+    ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
         "snappingTolerance",
         "How near on screen the pointer or a dragged point must come to art for Smart Guides to snap to it; the distance is the same at every zoom.",

@@ -4686,12 +4686,7 @@ fn meshes_text() -> &'static str {
             let pts = grid_points(r, rows, cols);
             let handles = smooth_handles(rows, cols, &pts);
             let width = cols as usize + 1;
-            let points = pts
-                .iter()
-                .zip(handles)
-                .enumerate()
-                .map(|(i, (p, h))| MeshPoint { p: *p, color: color(i / width), opacity: 1.0, handles: h })
-                .collect();
+            let points = pts.iter().zip(handles).enumerate().map(|(i, (p, h))| MeshPoint::new(*p, color(i / width), 1.0, h)).collect();
             GradientMesh { rows, cols, points }
         };
         let mut doc = Document::new(300.0, 200.0);
