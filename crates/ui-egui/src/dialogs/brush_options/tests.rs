@@ -1278,6 +1278,8 @@ fn a_compounds_member_opens_the_compounds_brush() {
         let members = [50.0, 100.0].map(|y| brushed_line(&mut app, y, "6 pt. Flat"));
         select(&mut app, &members);
         let compound = app.run(make, json!({})).unwrap()["id"].as_u64().unwrap();
+        let member_appearance = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(NodeId(members[0])).unwrap().appearance.clone();
+        let before = member_appearance(&app);
         app.run("brush.apply", json!({"name": "Arrow", "ids": [compound]})).unwrap();
         app.run("brush.setCurrent", json!({"name": "Dots"})).unwrap();
         select(&mut app, &members[..1]);
@@ -1287,7 +1289,7 @@ fn a_compounds_member_opens_the_compounds_brush() {
         set(&mut app, json!({"width": 150}));
         confirm(&mut app).unwrap();
         assert_eq!(own_options(&app, compound), json!({"width": 150.0}), "{make}");
-        assert_eq!(own_options(&app, members[0]), json!({}), "{make}");
+        assert_eq!(member_appearance(&app), before, "{make}: the selected member keeps its appearance");
     }
 }
 
