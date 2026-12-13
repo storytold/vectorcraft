@@ -1114,7 +1114,7 @@ impl Targets {
         if self.segments.is_empty() {
             return None;
         }
-        if let Some(q) = self.crossing_with(p, tol, rulers.map_or(&self.rulers, |r| &r.rulers)) {
+        if let Some(q) = self.crossing_with(p, tol, rulers.unwrap_or(self)) {
             return Some((q, self.label(q, "intersect").into_iter().collect()));
         }
         let q = self.on_segment(p, tol)?;
@@ -1132,7 +1132,7 @@ impl Targets {
         if self.segments.is_empty() {
             return None;
         }
-        if let Some(q) = self.crossing_with(p, tol, rulers.map_or(&self.rulers, |r| &r.rulers)) {
+        if let Some(q) = self.crossing_with(p, tol, rulers.unwrap_or(self)) {
             return Some((q, self.label(q, "intersect").into_iter().collect()));
         }
         let (seg, q) = self.nearest_segment(p, tol)?;
@@ -1177,11 +1177,11 @@ impl Targets {
     /// Where two target paths, a path and a ruler guide, or two ruler guides cross, the crossing
     /// nearest `p` within `tol` ("intersect", #1602).
     pub(super) fn crossing(&self, p: Point, tol: f64) -> Option<Point> {
-        self.crossing_with(p, tol, &self.rulers)
+        self.crossing_with(p, tol, self)
     }
 
-    /// [`Self::crossing`] with the ruler guides `rulers`.
-    fn crossing_with(&self, p: Point, tol: f64, rulers: &[Ruler]) -> Option<Point> {
+    /// [`Self::crossing`] with the axis-aligned and angled ruler guides from `rulers`.
+    fn crossing_with(&self, p: Point, tol: f64, rulers: &Targets) -> Option<Point> {
         // A ruler guide running past, as a short line through the reach of `p`.
         let ruler = |r: &Ruler| {
             let (pos, ..) = r.line_at(p, tol)?;
@@ -1195,7 +1195,20 @@ impl Targets {
             .iter()
             .filter(|(b, c)| b.inflate(tol, tol).contains(p) && c.nearest(p, 1e-6).distance_sq <= tol * tol)
             .map(|(_, c)| *c)
-            .chain(rulers.iter().filter_map(ruler))
+            .chain(rulers.rulers.iter().filter_map(ruler))
+            // Clip angled rulers to both the pointer's reach and their actual artboard span.
+            .chain(rulers.ruler_lines.iter().filter_map(|(g, span)| {
+                if g.offset(p).abs() > tol {
+                    return None;
+                }
+                let along = g.along(p);
+                let (mut lo, mut hi) = (along - tol, along + tol);
+                if let Some((a, b)) = span {
+                    lo = lo.max(*a);
+                    hi = hi.min(*b);
+                }
+                (lo <= hi).then(|| PathSeg::Line(Line::new(g.point_at(lo), g.point_at(hi))))
+            }))
             // shortcut: the first 32 lines in reach are paired, raise it if busier crossings matter
             .take(32)
             .collect();
@@ -1843,5 +1856,54 @@ fn scale_landed(bx: &OrientedBox, edges: Option<(Rect, bool)>, out: Affine) -> R
         }
         Some((g, false)) => (bx.to_doc() * out).transform_rect_bbox(g),
         None => (bx.to_doc() * out).transform_rect_bbox(r),
+    }
+}
+
+#[cfg(test)]
+mod angled_crossing_tests {
+    use super::*;
+    use vectorcraft_doc::Guide;
+
+    #[test]
+    fn angled_rulers_snap_to_crossings_within_their_span() {
+        let hit = Point::new(400.0, 200.0);
+        let p = Point::new(401.0, 200.5);
+        let mut g = Guide { angle: 45.0, ..Guide::new(false, 0.0) };
+        g.pos = g.normal().dot(hit.to_vec2());
+        let line = Line::new((300.0, 200.0), (500.0, 200.0));
+        let mut paths = Targets::default();
+        paths.segments.push((line.bounding_box(), PathSeg::Line(line)));
+        for span in [None, Some((g.along(hit) - 10.0, g.along(hit) + 10.0))] {
+            let mut rulers = Targets::default();
+            rulers.ruler_lines.push((g.clone(), span));
+            let (q, _) = paths.snap_onto_path(p, 2.0, Some(&rulers)).unwrap();
+            assert!(q.distance(hit) < 1e-8, "separate ruler targets: {q:?}");
+            let (q, _) = paths.snap_held_onto_path(p, Rect::new(390.0, 190.0, 410.0, 210.0), 2.0, Some(&rulers)).unwrap();
+            assert!(q.distance(hit) < 1e-8, "held point: {q:?}");
+            paths.ruler_lines = rulers.ruler_lines;
+            assert!(paths.snap_point(p, 2.0).0.distance(hit) < 1e-8);
+            // Anchors keep priority over a crossing.
+            paths.points.push((p, Kind::Anchor));
+            assert_eq!(paths.snap_point(p, 2.0).0, p);
+            paths.points.clear();
+        }
+        paths.ruler_lines = vec![(g.clone(), Some((g.along(hit) + 0.2, g.along(hit) + 10.0)))];
+        assert!(paths.crossing(p, 2.0).is_none(), "the crossing is outside the clipped span");
+        paths.ruler_lines = vec![(g.clone(), Some((1.0, 0.0)))];
+        assert!(paths.crossing(p, 2.0).is_none(), "a guide missing its artboard has no crossing");
+        paths.ruler_lines = vec![(g, None)];
+        let away = Point::new(450.0, 201.0);
+        assert_eq!(paths.snap_point(away, 2.0).0, Point::new(450.0, 200.0), "path projection away from the crossing");
+        paths.segments.clear();
+        paths.rulers.push(Ruler { vertical: true, pos: hit.x, span: None });
+        assert!(paths.crossing(p, 2.0).unwrap().distance(hit) < 1e-8, "an angled and an axis-aligned ruler");
+        paths.rulers.clear();
+        let mut other = Guide { angle: -45.0, ..Guide::new(false, 0.0) };
+        other.pos = other.normal().dot(hit.to_vec2());
+        paths.ruler_lines.push((other, None));
+        assert!(paths.crossing(p, 2.0).unwrap().distance(hit) < 1e-8, "two angled rulers");
+        assert!(paths.crossing(away, 2.0).is_none(), "no nearby crossing");
+        paths.forget_rulers();
+        assert!(paths.crossing(p, 2.0).is_none(), "hidden rulers stop contributing");
     }
 }

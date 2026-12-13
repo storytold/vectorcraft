@@ -2102,3 +2102,76 @@ fn a_typed_fraction_of_a_pixel_sizes_a_rectangle_with_snap_to_pixel_off_or_on() 
         }
     }
 }
+
+#[test]
+fn rotate_preview_cleanup_survives_rebasing_and_preserves_replacements() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    for replace in [false, true] {
+        let (app, _) = turned_square_and_guide();
+        let mut p = panel(app);
+        p.click_role("Rotate", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("30");
+        p.frame();
+        assert!(p.app().session.in_interaction());
+        p.frame();
+        assert!(p.app().session.in_interaction(), "an uninterrupted preview stays open");
+        p.app().run("perspective.grid.show", json!({})).unwrap();
+        if replace {
+            p.app().session.commit_interaction().unwrap();
+            p.app().session.begin_interaction("Replacement").unwrap();
+        }
+        p.frame();
+        assert_eq!(p.app().session.in_interaction(), replace, "only the owned interaction ends");
+        p.type_text(".5");
+        p.key(Key::Escape, Modifiers::NONE);
+        assert_eq!(p.app().session.in_interaction(), replace, "stale field cleanup preserves a replacement");
+    }
+}
+
+#[test]
+fn guide_position_fields_move_only_their_axis_aligned_targets() {
+    for draw in [show as fn(&mut VectorcraftApp, &mut Ui), crate::panels::properties::show] {
+        let mut app = new_app();
+        for (vertical, pos) in [(true, 100), (true, 130), (false, 80), (false, 60)] {
+            app.run("guide.add", json!({"vertical": vertical, "pos": pos})).unwrap();
+        }
+        app.run("guide.select", json!({"indexes": [3]})).unwrap();
+        app.run("object.rotate", json!({"angle": 30})).unwrap();
+        app.run("guide.select", json!({"indexes": [0, 1, 2, 3]})).unwrap();
+        let angled = app.session.active().unwrap().doc.ruler_guides()[3].clone();
+        let mut p = Panel::new(app, draw);
+        let depth = undo_depth(&p.app());
+        p.type_into("X", "120");
+        p.type_into("Y", "90");
+        let guides = p.app().session.active().unwrap().doc.ruler_guides();
+        assert_eq!(guides[3], angled, "the angled guide stays in place");
+        assert_eq!((guides[0].pos, guides[1].pos, guides[2].pos), (120.0, 150.0, 90.0));
+        assert_eq!(undo_depth(&p.app()), depth + 2, "one undo step per field");
+        p.type_into("X", "invalid");
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides(), guides, "invalid input moves no guide");
+        p.key(egui::Key::Escape, egui::Modifiers::NONE);
+        p.app().run("edit.undo", json!({})).unwrap();
+        p.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides()[0].pos, 100.0);
+        p.app().run("guide.select", json!({"indexes": [3]})).unwrap();
+        p.frame();
+        assert!(!p.enabled("X") && !p.enabled("Y"), "an angled guide alone has no position field");
+        p.app().run("guide.move", json!({"dx": 10})).unwrap();
+        let moved = p.app().session.active().unwrap().doc.ruler_guides()[3].clone();
+        assert!((moved.pos - angled.pos - angled.normal().x * 10.0).abs() < 1e-8, "general movement still moves angled guides");
+        // A move refused for the second target also restores the first target.
+        let mut app = new_app();
+        for pos in [vectorcraft_doc::MAX_COORD - 100.0, vectorcraft_doc::MAX_COORD - 10.0] {
+            app.run("guide.add", json!({"vertical": true, "pos": pos})).unwrap();
+        }
+        app.run("guide.select", json!({"indexes": [0, 1]})).unwrap();
+        let before = app.session.active().unwrap().doc.ruler_guides();
+        let mut p = Panel::new(app, draw);
+        let depth = undo_depth(&p.app());
+        p.type_into("X", &(vectorcraft_doc::MAX_COORD - 80.0).to_string());
+        assert_eq!(p.app().session.active().unwrap().doc.ruler_guides(), before, "a refused move changes no target");
+        assert_eq!(undo_depth(&p.app()), depth, "a refused move adds no undo step");
+    }
+}

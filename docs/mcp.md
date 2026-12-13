@@ -6418,8 +6418,9 @@ objects' box and those lines together. A guide that ends up vertical or horizont
 place: a turn of 180° keeps it, and a turn of 90° makes a horizontal guide vertical. A guide at any other angle
 stays a ruler guide at that angle (`angle` in `guide.list`) and still runs edge to edge: a canvas guide across the
 whole canvas, an artboard guide across its artboard. An angled guide is drawn, picked, dragged (square to its line),
-marquee-selected and saved as the other guides are, and with Snap to Point it pulls a point onto its line; Align, Distribute, slices and the
-Transform panel's X and Y fields use only vertical and horizontal guides. `object.align` refuses an angled guide
+marquee-selected and saved as the other guides are, and with Snap to Point it pulls a point onto its line.
+Align, Distribute, and slices use only vertical and horizontal guides. With only guides selected, the Transform and
+Properties panels' X and Y fields move only guides aligned with the edited axis. `object.align` refuses an angled guide
 when aligning to the key. `object.distribute` and `object.distributeSpacing` refuse an angled guide when distributing
 from the key with `spacing`. An angled artboard guide that a move
 takes off its artboard is not drawn and cannot be picked until it crosses the artboard again. With Snap to Point

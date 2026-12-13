@@ -1293,6 +1293,26 @@ mod tests {
         assert!(Arc::ptr_eq(&whole.layers[0], &kept.layers[0]));
     }
 
+    #[test]
+    fn artboard_guide_angles_survive_extreme_scaling() {
+        let mut d = Document::new(1e6, 1e6);
+        let board = d.artboards[0].id;
+        for (vertical, angle) in [(false, 89.95), (false, 0.05), (true, 0.0), (false, 0.0)] {
+            let id = d.add_ruler_guide(&Guide { angle, artboard: Some(board), ..Guide::new(vertical, 0.0) });
+            d.map_artboard_guides(board, Affine::scale(1e-6));
+            let small = d.ruler_guide(id).unwrap();
+            assert_eq!(small.vertical, vertical);
+            assert!((small.angle - angle).abs() < 1e-8, "{small:?}");
+            d.map_artboard_guides(board, Affine::scale(1e6));
+            assert!((d.ruler_guide(id).unwrap().angle - angle).abs() < 1e-8);
+        }
+        assert!(crate::guides::line_through(Point::new(f64::NAN, 0.0), Point::ZERO).is_none());
+        assert!(crate::guides::line_through(Point::ZERO, Point::ZERO).is_none());
+        assert!(crate::guides::line_through(Point::new(f64::MAX, 0.0), Point::new(-f64::MAX, 0.0)).is_none());
+        assert_eq!(crate::guides::line_through(Point::ZERO, Point::new(0.0, 1e-6)), Some((true, 0.0, 0.0)));
+        assert_eq!(crate::guides::line_through(Point::ZERO, Point::new(1e-6, 0.0)), Some((false, 0.0, 0.0)));
+    }
+
     /// A ruler guide turned to 30° stays a ruler guide at that angle through the turn's center: a
     /// canvas guide runs edge to edge and an artboard guide across its artboard. It moves square to
     /// its line, moves and scales with its artboard, and is saved with its angle. With

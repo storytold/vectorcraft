@@ -63,14 +63,14 @@ const ALIGN_NEW_OBJECTS: &str = "ui.transform.alignNewObjects";
 const REGISTRATION_POINT: &str = "ui.transform.registrationPoint";
 
 /// The object Rotate field's running edit: the document uid and revision its edit target was taken at (`key`), the uid
-/// and revision its latest preview left (`revision`), the field's widget id, and the revision of the interaction that
+/// and revision its latest preview left (`revision`), the field's widget id, and the stable identity of the interaction that
 /// preview runs in.
 #[derive(Clone, Copy, Debug)]
 struct RotateFieldTarget {
     key: (u64, u64),
     revision: (u64, u64),
     field: egui::Id,
-    interaction_revision: Option<u64>,
+    interaction_id: Option<u64>,
 }
 
 /// What the Transform panel's reference point and popover remember while the app runs.
@@ -519,7 +519,7 @@ pub(super) fn end_interrupted_rotate_preview(app: &mut VectorcraftApp, ui: &Ui) 
     }
     if let Some(st) = app.session.active()
         && st.uid == uid
-        && st.interaction.as_ref().is_some_and(|interaction| Some(interaction.revision) == target.interaction_revision)
+        && st.interaction.as_ref().is_some_and(|interaction| Some(interaction.id) == target.interaction_id)
     {
         end_preview(app, CancelReason::HostChanged);
     }
@@ -551,10 +551,10 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
                 && let Some(key) = target
             {
                 let revision = (st.uid, st.revision);
-                let interaction_revision = st.interaction.as_ref().map(|interaction| interaction.revision);
+                let interaction_id = st.interaction.as_ref().map(|interaction| interaction.id);
                 let panel = &mut app.ui.transform_panel;
-                panel.rotate_preview_left = (live == Live::Dragging && interaction_revision.is_some()).then_some(revision);
-                panel.rotate_edit_target = Some(RotateFieldTarget { key, revision, field: out.edit.response.id, interaction_revision });
+                panel.rotate_preview_left = (live == Live::Dragging && interaction_id.is_some()).then_some(revision);
+                panel.rotate_edit_target = Some(RotateFieldTarget { key, revision, field: out.edit.response.id, interaction_id });
             }
         }
     };
@@ -653,7 +653,7 @@ pub(crate) fn selected_guides(app: &VectorcraftApp) -> Option<(Option<f64>, Opti
 pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Option<f64>, Option<f64>)) {
     let lengths = general_lengths(app);
     let origin = app.ruler_origin();
-    for (label, pos, zero, by, vertical) in [("X", x, origin.x, "dx", true), ("Y", y, origin.y, "dy", false)] {
+    for (label, pos, zero, vertical) in [("X", x, origin.x, true), ("Y", y, origin.y, false)] {
         let edit = Field::new(tl!(label))
             .enabled(pos.is_some())
             .show(ui, |ui, _| NumberField::length(tl!(label), Bind::given(pos.map(|p| p - zero)), lengths).show(ui).edit)
@@ -662,10 +662,25 @@ pub(crate) fn guide_fields(app: &mut VectorcraftApp, ui: &mut Ui, (x, y): (Optio
         apply_edits(app, &edit, EditPath::Scope, |app, v, _| {
             // The guide's place now: every step of a gesture moves it from where the document has it.
             let now = selected_guides(app).and_then(|(x, y)| if vertical { x } else { y });
-            if let (Some(v), Some(now)) = (*v, now)
-                && let Err(e) = app.run("guide.move", json!({ by: v + zero - now }))
-            {
-                app.status(e);
+            if let (Some(v), Some(now)) = (*v, now) {
+                let targets: Vec<_> = app.session.active().map_or_else(Vec::new, |st| {
+                    st.doc
+                        .ruler_guides()
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, g)| g.vertical == vertical && g.slant().is_none() && g.id.is_some_and(|id| st.selection.guides.contains(&id)))
+                        .map(|(index, g)| (index, g.pos + v + zero - now))
+                        .collect()
+                });
+                // A field value moves its targets together, including when a later guide refuses the move.
+                let scope = app.session.begin_undo_scope();
+                let error = targets.into_iter().find_map(|(index, pos)| app.run("guide.move", json!({"index": index, "pos": pos})).err());
+                if let Some(scope) = scope {
+                    app.session.end_undo_scope(scope, error.is_some());
+                }
+                if let Some(error) = error {
+                    app.status(error);
+                }
             }
         });
     }

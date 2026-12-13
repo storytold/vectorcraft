@@ -135,12 +135,16 @@ pub(crate) fn normal(vertical: bool, angle: f64) -> Vec2 {
 
 /// The ruler guide line through `a` and `b`, as `(vertical, pos, angle)`: vertical when they
 /// share an x, horizontal when they share a y (each within a billionth of their distance), else
-/// at the angle between -90° and 90° the line runs at. Points that are not finite give None.
+/// at the angle between -90° and 90° the line runs at. Coincident or nonfinite points give None.
 pub(crate) fn line_through(a: Point, b: Point) -> Option<(bool, f64, f64)> {
     if !(a.is_finite() && b.is_finite()) {
         return None;
     }
-    let tol = 1e-9 * a.distance(b).max(1.0);
+    let distance = a.distance(b);
+    if distance == 0.0 || !distance.is_finite() {
+        return None;
+    }
+    let tol = 1e-9 * distance;
     if (a.x - b.x).abs() <= tol {
         return Some((true, (a.x + b.x) / 2.0, 0.0));
     }
