@@ -64,6 +64,7 @@ impl Session {
             let placed = cmd::objects_on_path::refresh(&before, doc);
             // Pixel-aligned members that placing moved go back on the pixel grid.
             cmd::keep_aligned_in(doc, &placed);
+            cmd::connector::refresh(&before, doc, &before_sel);
             dim_changed = cmd::dimension::refresh(&before, doc)?;
             Ok(v)
         }) {

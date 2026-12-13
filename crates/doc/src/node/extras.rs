@@ -53,6 +53,8 @@ pub struct NodeExtras {
     /// Dimension object: the live measurement it draws; its ordinary group children hold its
     /// exportable appearance (Object › Dimensions, the Dimension tool).
     pub dimension: Option<Box<crate::dimension::Dimension>>,
+    /// The path endpoints linked to ports on other objects, with the routing rule.
+    pub connector: Option<crate::connector::Connector>,
     /// Flare object: the settings its group was drawn with (the Flare tool); its ordinary group
     /// children hold its art.
     pub flare: Option<Box<crate::flare::FlareSpec>>,
@@ -149,6 +151,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     slice: None,
     perspective: None,
     dimension: None,
+    connector: None,
     flare: None,
     intertwine: None,
     intertwine_tiers: Vec::new(),

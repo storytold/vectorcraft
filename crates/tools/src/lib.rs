@@ -65,6 +65,7 @@ use vectorcraft_doc::{Document, NodeId, Selection, Unit};
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
 mod context;
+pub mod connector;
 mod cursor;
 mod input;
 mod readout;
@@ -406,6 +407,7 @@ pub fn create(id: &str) -> Box<dyn Tool> {
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
         "pen" => Box::new(pen::PenTool::default()),
         "dimension" => Box::new(dimension::DimensionTool::default()),
+        connector::ID => Box::new(connector::ConnectorTool::default()),
         "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" => Box::new(text::TypeTool::new(id)),
         "rectangle" | "roundedRectangle" | "ellipse" | "polygon" | "star" | "lineSegment" => Box::new(shape::ShapeTool::new(id)),
         circle::ID => Box::new(circle::CircleTool::default()),
