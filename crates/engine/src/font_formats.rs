@@ -274,11 +274,17 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
     let plist = |body: &str| format!(r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0">{body}</plist>"#);
     put("metainfo.plist", plist("<dict><key>formatVersion</key><integer>3</integer></dict>"));
     put("layercontents.plist", plist("<array><array><string>public.default</string><string>glyphs</string></array></array>"));
-    let (win_ascent, win_descent) = letters.iter().fold((ascent, -descent), |(above, below), (_, (path, _))| {
-        let bounds = path.control_box();
-        (above.max(bounds.y1.ceil() as i16), below.max(-bounds.y0.floor() as i16))
+    let (win_ascent, win_descent) = letters.iter().fold((f64::from(ascent), -f64::from(descent)), |(above, below), (_, (path, _))| {
+        let bounds = cubic_path(path).control_box();
+        (above.max(bounds.y1.ceil()), below.max(-bounds.y0.floor()))
     });
+    if win_ascent > f64::from(u16::MAX) || win_descent > f64::from(u16::MAX) {
+        return Err("Keep the glyphs within 65,535 units above or below the baseline for UFOZ export.".into());
+    }
     let mut vertical_info = String::new();
+    for (key, value) in [("openTypeOS2WinAscent", win_ascent), ("openTypeOS2WinDescent", win_descent)] {
+        let _ = write!(vertical_info, "<key>{key}</key><integer>{}</integer>", value as u16);
+    }
     if metrics.has_typographic_override() {
         vertical_info.push_str("<key>openTypeOS2Selection</key><array><integer>7</integer></array>");
     }
@@ -291,8 +297,6 @@ fn source(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<
         ("openTypeOS2TypoAscender", Some(ascent)),
         ("openTypeOS2TypoDescender", Some(descent)),
         ("openTypeOS2TypoLineGap", Some(metrics.line_gap)),
-        ("openTypeOS2WinAscent", Some(win_ascent)),
-        ("openTypeOS2WinDescent", Some(win_descent)),
     ] {
         if let Some(value) = value {
             let _ = write!(vertical_info, "<key>{key}</key><integer>{value}</integer>");
@@ -436,6 +440,20 @@ mod tests {
         assert!(svg.contains(r#"ascent="0" descent="250" cap-height="720" x-height="490""#));
         assert!(svg.contains(r#"glyph-name="space" horiz-adv-x="420""#));
         assert!(Features { font_metrics: FontMetrics { ascent: Some(-1), ..font_metrics }, ..Default::default() }.apply(&mut letters).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ufo_metrics_use_the_written_cubic_controls() -> Result<(), String> {
+        let mut path = BezPath::new();
+        path.move_to((0., 0.));
+        path.quad_to((250., 70_000.), (500., 0.));
+        path.close_path();
+        let letters = Letters::from([('A', (path, 600))]);
+        let ufo = export(&letters, "Metrics", "", "ufoz")?;
+        let files = crate::cmd::fileio::zip::Archive::open(&ufo, 20).map_err(|error| format!("{error:?}"))?;
+        let info = files.read("Metrics.ufo/fontinfo.plist", 8192).map_err(|error| format!("{error:?}"))?.ok_or("Missing font information.")?;
+        assert!(String::from_utf8_lossy(&info).contains("<key>openTypeOS2WinAscent</key><integer>46667</integer>"));
         Ok(())
     }
 

@@ -160,6 +160,7 @@ and `document.exportFont`. The object accepts `ascent` from 0 to 16,000,
 and optional `capHeight` and `xHeight` from 1 to 16,000. Set `ascent`,
 `descent`, `capHeight`, or `xHeight` to null to clear the override.
 Line gap defaults to zero. TTF, OTF, WOFF, WOFF2, and UFOZ store line gap.
+UFOZ supports glyph control points within 65,535 font units above or below the baseline.
 SVG stores ascender, descender, cap height, x-height, and space advance.
 Set line gap to zero before exporting SVG.
 
