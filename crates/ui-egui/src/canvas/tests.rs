@@ -9004,6 +9004,7 @@ fn a_move_stops_snapping_to_guides_hidden_during_it() {
 /// artboards, including when Undo or Redo restores them, and keeps a separate size for each drawing.
 #[test]
 fn the_canvas_measures_the_document_once_per_drawing_snapshot() {
+    let _steady_fonts = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     let measures = || crate::app::view::CONTENT_MEASURES.with(std::cell::Cell::get);
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
