@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use craft_geom::Vec2;
@@ -25,6 +26,20 @@ fn brushed(b: Option<Rect>, reach: f64) -> Option<Rect> {
 /// The node's solid colorize paint when the shown source is absent or accepts colorization.
 fn image_colorize_paint<'a>(n: &'a Node, source: Option<&vectorcraft_doc::ImageBlob>) -> Option<&'a Paint> {
     n.extras().colorize.as_deref().filter(|p| matches!(p, Paint::Solid { .. }) && source.is_none_or(vectorcraft_doc::ImageBlob::takes_colorize))
+}
+
+struct PreparedRaster<'a> {
+    shown: Cow<'a, vectorcraft_doc::ImageObject>,
+    colorize: Option<&'a Paint>,
+    has_image_mask: bool,
+    draw: RasterDraw,
+    distorted: Option<DistortedRaster>,
+}
+
+struct DistortedRaster {
+    expanded: Node,
+    source: Option<std::sync::Arc<Vec<u8>>>,
+    alpha: crate::images::WrittenAlpha,
 }
 
 /// Can the patch shade its own outline without folding across it? The differences of adjacent
@@ -67,6 +82,7 @@ std::thread_local! {
 impl Exporter<'_> {
     /// Opacity mask → luminosity soft mask. Outside the art the backdrop is black (clip) or white;
     /// invert is a white Difference rect on top (luminance is linear, so luma(1 − c) = 1 − luma(c)).
+    #[inline(never)]
     fn soft_mask(&mut self, s: &mut Surface, m: &vectorcraft_doc::OpacityMask, page: Rect) -> Option<krilla::mask::Mask> {
         let transform = s.group_transform();
         let mut sb = s.stream_builder();
@@ -428,44 +444,19 @@ impl Exporter<'_> {
         // Whether this container's children knock each other out (a knockout group is written as a group).
         let knockout = n.knocks_out(self.knockout);
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
-        let doc = self.doc;
-        let shown = match &n.kind {
-            NodeKind::Image(im) => Some(shown_raster(doc, n, im)),
-            _ => None,
+        let raster = if let NodeKind::Image(im) = &n.kind {
+            let raster = self.prepare_raster_node(n, im, mask, distorted);
+            if vectorcraft_doc::cancel::is_cancelled() {
+                return;
+            }
+            Some(raster)
+        } else {
+            None
         };
-        let expanded = distorted.then(|| {
-            vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-                vectorcraft_effects::expand_live_deep_preserving_image_blends_and_masks(Some(doc), n)
-            })
-        });
-        let source = shown.as_ref().and_then(|im| doc.image_blob(im));
-        let colorize = image_colorize_paint(n, source);
-        let piece = self
-            .piece_image
-            .as_ref()
-            .filter(|p| {
-                (self.image_left_out.is_none() || matches!(p.draw, RasterDraw::Composite(_)))
-                    && p.node == n.id
-                    && source.is_some_and(|b| std::sync::Arc::ptr_eq(&p.source, &b.bytes))
-            })
-            .map(|p| p.draw.clone());
-        let (alpha, written) = match (&n.kind, mask) {
-            (NodeKind::Image(im), Some(m)) if n.image_quad() == m.art.image_quad() => self.node_masked_image(n, im, m, expanded.as_ref()).unzip(),
-            _ => (None, None),
-        };
-        let separated = match (&piece, &shown, &expanded, colorize) {
-            (Some(RasterDraw::Separated(im)), _, _, None) => Some(im.clone()),
-            (None, Some(im), Some(g), None) => self.prepare_distorted_separated(n, im, g, alpha.is_some()),
-            (None, Some(im), None, None) => self.prepare_node_separated(n, im, alpha.is_some()),
-            _ => None,
-        };
-        if shown.is_some() && vectorcraft_doc::cancel::is_cancelled() {
-            return;
-        }
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         let (mut pushes, isolated_children) = transparency(s, n, page, container, knockout);
         if let Some(m) = mask
-            && alpha.is_none()
+            && !raster.as_ref().is_some_and(|im| im.has_image_mask)
         {
             let Some(mask) = self.soft_mask(s, m, page) else {
                 self.knockout = enclosing;
@@ -514,101 +505,148 @@ impl Exporter<'_> {
                 self.shape(s, n, &bp, *rule, page);
             }
             NodeKind::Text(t) => self.text(s, n, t, page),
-            NodeKind::Image(_) if expanded.is_none() => match (colorize, shown.as_deref()) {
-                (Some(p), Some(im)) => self.draw_colorized_node(s, n, im, p),
-                (None, Some(im)) => {
-                    let draw = separated
-                        .map(RasterDraw::Separated)
-                        .or_else(|| alpha.map(|img| RasterDraw::Composite(Some(img))))
-                        .or(piece)
-                        .unwrap_or(RasterDraw::Composite(None));
-                    self.draw_raster(s, im, draw, n.extras().pixelated);
+            NodeKind::Image(_) => {
+                if let Some(raster) = raster.as_deref() {
+                    self.draw_prepared_raster(s, n, page, raster);
                 }
-                _ => {}
-            },
+            }
             NodeKind::SymbolInstance { symbol, xf } => {
-                // Within the objects a frame may draw of symbol instances, as on screen: nested
-                // instances multiply.
-                // Placing through 9-slice guides needs room for the most objects it can make
-                // (`NineSliceMap::most_placed`), and the objects it makes count.
-                // A dynamic symbol's instance shows its own appearance changes, and the instance's
-                // fill stains its art, as on the canvas.
-                let doc = self.doc;
-                if let Some(sym) = self.symbols.symbol(symbol) {
-                    let changed;
-                    let art: &Node = if n.extras().symbol_overrides.is_empty() && vectorcraft_doc::symbol_overrides::stain(n).is_none() {
-                        &sym.art
-                    } else {
-                        changed = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
-                        &changed
-                    };
-                    let count = art.count() as u64;
-                    let map = doc.symbol_slice_map(symbol, *xf);
-                    let most = map.map_or(count, |m| m.most_placed(art, doc));
-                    let within = self.symbol_nodes.saturating_add(most) <= self.symbol_limit;
-                    let placed = within.then(|| {
-                        vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
-                            let art = match map {
-                                Some(m) => m.place(art, doc),
-                                None => {
-                                    let mut a = art.clone();
-                                    a.transform(*xf, false);
-                                    a
-                                }
-                            };
-                            // As `most_placed`, placed art counts its opacity-mask art.
-                            let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
-                            (art, count)
-                        })
-                    });
-                    match placed.flatten() {
-                        Some(art) => self.node(s, &art, page, true),
-                        // A knockout mask that leaves the art out no longer matches what it masks.
-                        None => self.mask_art_left_out |= self.in_knockout_mask,
-                    }
-                }
+                self.draw_symbol_node(s, n, page, symbol, *xf);
             }
             // A gradient mesh is a smooth patch shading where it can be written as one.
             NodeKind::Mesh(m) if self.mesh(s, m) => {}
-            // Live blends/envelopes/meshes (and distorted images) export their evaluated
-            // (expanded) form.
+            // Live objects export their evaluated form.
             NodeKind::Blend { .. }
             | NodeKind::Envelope { .. }
             | NodeKind::Mesh(_)
             | NodeKind::Repeat(_)
             | NodeKind::PlacedDocument(_)
-            | NodeKind::Intertwine { .. }
-            | NodeKind::Image(_) => {
-                let g = expanded.unwrap_or_else(|| {
-                    vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-                        vectorcraft_effects::expand_live_deep_preserving_image_blends_and_masks(Some(self.doc), n)
-                    })
-                });
-                // Scope the original raster decision to this image's pieces. In particular a
-                // non-Normal warp's Normal pieces must still draw the composite.
-                let outer = matches!(n.kind, NodeKind::Image(_)).then(|| {
-                    let piece = shown.as_ref().zip(source).map(|(im, blob)| PieceImage {
-                        node: n.id,
-                        source: blob.bytes.clone(),
-                        draw: separated.map_or(RasterDraw::Composite(alpha), RasterDraw::Separated),
-                        key: im.key.clone(),
-                        alpha: written.flatten(),
-                    });
-                    std::mem::replace(&mut self.piece_image, piece)
-                });
-                for c in g.children().into_iter().flatten() {
-                    self.node(s, c, page, false);
-                }
-                if let Some(outer) = outer {
-                    self.piece_image = outer;
-                }
-            }
+            | NodeKind::Intertwine { .. } => self.draw_expanded_live(s, n, page),
             // Ruler guides draw on screen only.
             NodeKind::RulerGuide { .. } => {}
         }
         self.knockout = enclosing;
         for _ in 0..pushes {
             s.pop();
+        }
+    }
+
+    // Keep symbol artwork and placement scratch off the ordinary node stack frame.
+    #[inline(never)]
+    fn draw_symbol_node(&mut self, s: &mut Surface, n: &Node, page: Rect, symbol: &str, xf: Affine) {
+        // Nested instances count toward the same object limit. A 9-slice placement reserves
+        // room for the most objects it can make, then charges the actual amount.
+        let doc = self.doc;
+        if let Some(sym) = self.symbols.symbol(symbol) {
+            let changed;
+            let art: &Node = if n.extras().symbol_overrides.is_empty() && vectorcraft_doc::symbol_overrides::stain(n).is_none() {
+                &sym.art
+            } else {
+                changed = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
+                &changed
+            };
+            let count = art.count() as u64;
+            let map = doc.symbol_slice_map(symbol, xf);
+            let most = map.map_or(count, |m| m.most_placed(art, doc));
+            let within = self.symbol_nodes.saturating_add(most) <= self.symbol_limit;
+            let placed = within.then(|| {
+                vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
+                    let art = match map {
+                        Some(m) => m.place(art, doc),
+                        None => {
+                            let mut a = art.clone();
+                            a.transform(xf, false);
+                            a
+                        }
+                    };
+                    let count = if map.is_some() { art.count_with_masks() } else { art.count() } as u64;
+                    (art, count)
+                })
+            });
+            match placed.flatten() {
+                Some(art) => self.node(s, &art, page, true),
+                // A knockout mask that leaves the art out no longer matches what it masks.
+                None => self.mask_art_left_out |= self.in_knockout_mask,
+            }
+        }
+    }
+
+    // Keep raster preparation outside the recursive node walk's stack frame.
+    #[inline(never)]
+    fn prepare_raster_node<'a>(
+        &mut self,
+        n: &'a Node,
+        im: &'a vectorcraft_doc::ImageObject,
+        mask: Option<&vectorcraft_doc::OpacityMask>,
+        distorted: bool,
+    ) -> Box<PreparedRaster<'a>> {
+        let doc = self.doc;
+        let shown = shown_raster(doc, n, im);
+        let expanded = distorted.then(|| self.expand_for_export(n));
+        let source = doc.image_blob(&shown);
+        let colorize = image_colorize_paint(n, source);
+        let piece = self
+            .piece_image
+            .as_ref()
+            .filter(|p| {
+                (self.image_left_out.is_none() || matches!(p.draw, RasterDraw::Composite(_)))
+                    && p.node == n.id
+                    && source.is_some_and(|b| std::sync::Arc::ptr_eq(&p.source, &b.bytes))
+            })
+            .map(|p| p.draw.clone());
+        let (alpha, written) =
+            mask.filter(|m| n.image_quad() == m.art.image_quad()).and_then(|m| self.node_masked_image(n, im, m, expanded.as_ref())).unzip();
+        let has_image_mask = alpha.is_some();
+        let separated = match (&piece, &expanded, colorize) {
+            (Some(RasterDraw::Separated(im)), _, None) => Some(im.clone()),
+            (None, Some(g), None) => self.prepare_distorted_separated(n, &shown, g, has_image_mask),
+            (None, None, None) => self.prepare_node_separated(n, &shown, has_image_mask),
+            _ => None,
+        };
+        let draw = separated
+            .map(RasterDraw::Separated)
+            .or_else(|| alpha.map(|img| RasterDraw::Composite(Some(img))))
+            .or(if distorted { None } else { piece })
+            .unwrap_or(RasterDraw::Composite(None));
+        let distorted = expanded.map(|expanded| DistortedRaster { expanded, source: source.map(|b| b.bytes.clone()), alpha: written.flatten() });
+        Box::new(PreparedRaster { shown, colorize, has_image_mask, draw, distorted })
+    }
+
+    #[inline(never)]
+    fn draw_prepared_raster(&mut self, s: &mut Surface, n: &Node, page: Rect, raster: &PreparedRaster<'_>) {
+        let PreparedRaster { shown, colorize, draw, distorted, .. } = raster;
+        if let Some(DistortedRaster { expanded, source, alpha }) = distorted {
+            // The pieces keep the original image's raster and blend decision.
+            let piece = source.as_ref().map(|source| PieceImage {
+                node: n.id,
+                source: source.clone(),
+                draw: draw.clone(),
+                key: shown.key.clone(),
+                alpha: alpha.clone(),
+            });
+            let outer = std::mem::replace(&mut self.piece_image, piece);
+            for c in expanded.children().into_iter().flatten() {
+                self.node(s, c, page, false);
+            }
+            self.piece_image = outer;
+        } else if let Some(p) = colorize {
+            self.draw_colorized_node(s, n, shown, p);
+        } else {
+            self.draw_raster(s, shown, draw.clone(), n.extras().pixelated);
+        }
+    }
+
+    fn expand_for_export(&self, n: &Node) -> Node {
+        vectorcraft_doc::symbol_overrides::with_source_inks(|| {
+            vectorcraft_effects::expand_live_deep_preserving_image_blends_and_masks(Some(self.doc), n)
+        })
+    }
+
+    #[inline(never)]
+    fn draw_expanded_live(&mut self, s: &mut Surface, n: &Node, page: Rect) {
+        let expanded = self.expand_for_export(n);
+        for c in expanded.children().into_iter().flatten() {
+            self.node(s, c, page, false);
         }
     }
 
