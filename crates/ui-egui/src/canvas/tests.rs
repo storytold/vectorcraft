@@ -598,7 +598,7 @@ fn press(at: Pos2, pressed: bool) -> egui::Event {
 
 /// Whether an opaque gray mesh triangle covers `point`, excluding degenerate triangles.
 pub(super) fn band_covers(mesh: &egui::Mesh, point: Pos2) -> bool {
-    mesh.indices.chunks_exact(3).any(|indices| {
+    mesh.indices.as_chunks::<3>().0.iter().any(|indices| {
         let vertices = [indices[0], indices[1], indices[2]].map(|index| mesh.vertices[index as usize]);
         if vertices.iter().any(|v| v.color != Color32::from_rgb(128, 128, 128)) {
             return false;
@@ -611,6 +611,27 @@ pub(super) fn band_covers(mesh: &egui::Mesh, point: Pos2) -> bool {
         }
         [cross(b - a, point - a), cross(c - b, point - b), cross(a - c, point - c)].iter().all(|side| side * area >= 0.0)
     })
+}
+
+/// Coverage requires a solid triangle with area, in either winding, and a point inside it.
+#[test]
+fn band_coverage_rejects_degenerate_and_transparent_triangles() {
+    let mut mesh = egui::Mesh::default();
+    for pos in [Pos2::new(0.0, 0.0), Pos2::new(10.0, 0.0), Pos2::new(0.0, 10.0)] {
+        mesh.colored_vertex(pos, Color32::from_rgb(128, 128, 128));
+    }
+    let inside = Pos2::new(2.0, 2.0);
+    assert!(!band_covers(&mesh, inside), "vertices without triangles cover nothing");
+    for indices in [[0, 1, 2], [2, 1, 0]] {
+        mesh.indices = indices.to_vec();
+        assert!(band_covers(&mesh, inside), "either winding covers the interior");
+        assert!(!band_covers(&mesh, Pos2::new(8.0, 8.0)), "inside the bounds but outside the triangle");
+    }
+    mesh.indices = vec![0, 0, 1];
+    assert!(!band_covers(&mesh, Pos2::new(2.0, 0.0)), "a degenerate triangle has no coverage");
+    mesh.indices = vec![0, 1, 2];
+    mesh.vertices[0].color = Color32::TRANSPARENT;
+    assert!(!band_covers(&mesh, inside), "an antialiased edge is not solid band coverage");
 }
 
 /// The gray band's bounds in the next canvas frame, checking that its triangles cover the drag's interior.
