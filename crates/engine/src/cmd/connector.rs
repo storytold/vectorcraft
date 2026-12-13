@@ -179,4 +179,82 @@ mod tests {
             assert_eq!(session.execute("connector.get", &query).unwrap(), before, "{route}");
         }
     }
+
+    fn two_boxes(session: &mut Session) -> (Value, Value) {
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let left = session.execute("shape.rectangle", &json!({"x": 80, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
+        let right = session.execute("shape.rectangle", &json!({"x": 340, "y": 240, "width": 60, "height": 60})).unwrap()["id"].clone();
+        (left, right)
+    }
+
+    #[test]
+    fn reversing_a_connector_reverses_both_live_bindings_and_undo_restores_them() {
+        let mut session = Session::new();
+        let (left, right) = two_boxes(&mut session);
+        let id = session
+            .execute(
+                "connector.create",
+                &json!({"start":{"object":left,"port":"bottom"},"end":{"object":right,"port":"top"},"arrow":true,"route":"elbow"}),
+            )
+            .unwrap()["id"]
+            .clone();
+        let query = json!({"id": id});
+        let before = session.execute("connector.get", &query).unwrap();
+        session.execute("select.set", &json!({"ids": [id]})).unwrap();
+        assert_eq!(session.execute("path.reverse", &json!({})).unwrap()["changed"], 1);
+        let reversed = session.execute("connector.get", &query).unwrap();
+        assert_eq!(reversed["start"], before["end"]);
+        assert_eq!(reversed["end"], before["start"]);
+        assert_eq!(reversed["points"], json!([before["points"][1], before["points"][0]]));
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute("connector.get", &query).unwrap(), before);
+    }
+
+    #[test]
+    fn a_detached_elbow_end_stays_selected_when_the_route_loses_a_corner() {
+        let mut session = Session::new();
+        let (left, right) = two_boxes(&mut session);
+        let id = session
+            .execute(
+                "connector.create",
+                &json!({"start":{"object":left,"port":"bottom"},"end":{"object":right,"port":"top"},"route":"elbow"}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let node = NodeId(id);
+        session.execute("select.anchors", &json!({"id": id, "mode": "set", "anchors": [[0, 3]]})).unwrap();
+        session.execute("object.move", &json!({"dx": 30, "dy": 15})).unwrap();
+        let query = json!({"id": id});
+        let detached = session.execute("connector.get", &query).unwrap();
+        assert!(detached["end"].is_null());
+        assert_eq!(detached["points"], json!([[110.0, 160.0], [400.0, 255.0]]));
+        assert_eq!(session.doc().unwrap().selection.anchors.get(&node).map(|items| items.iter().copied().collect::<Vec<_>>()), Some(vec![(0, 2)]));
+        session.execute("object.move", &json!({"dx": 8, "dy": 7})).unwrap();
+        assert_eq!(session.execute("connector.get", &query).unwrap()["points"], json!([[110.0, 160.0], [408.0, 262.0]]));
+    }
+
+    #[test]
+    fn a_connector_follows_a_symbol_port_while_the_symbol_is_being_edited() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
+        let shape = session.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 40, "height": 40})).unwrap()["id"].clone();
+        session.execute("symbol.new", &json!({"name": "Source", "ids": [shape]})).unwrap();
+        let instance = session.execute("symbol.place", &json!({"name": "Source", "x": 290, "y": 210})).unwrap()["id"].as_u64().unwrap();
+        let binding = Binding { object: NodeId(instance), port: Port::Right };
+        let id = session.execute("connector.create", &json!({"start": [100, 210], "end": binding})).unwrap()["id"].clone();
+        let query = json!({"id": id});
+        session.execute("symbol.edit", &json!({"id": instance})).unwrap();
+        let before = session.execute("connector.get", &query).unwrap()["points"][1].clone();
+        let doc = &session.doc().unwrap().doc;
+        let editing = doc.symbol_edit.as_ref().unwrap().layer;
+        let art = doc.node(editing).unwrap().children().unwrap()[0].id;
+        session.execute("object.scale", &json!({"ids": [art.0], "sx": 200, "sy": 100})).unwrap();
+        let doc = &session.doc().unwrap().doc;
+        assert!(doc.symbol_edit.is_some());
+        let (port, _) = binding.resolve(doc, &doc.symbol_boxes()).unwrap();
+        let expected = json!([port.x, port.y]);
+        assert_ne!(expected, before);
+        assert_eq!(session.execute("connector.get", &query).unwrap()["points"][1], expected);
+    }
 }
