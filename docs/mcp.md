@@ -10621,8 +10621,9 @@ Every switch is on by default, and the tool draws as it did before the options e
 The Curvature tool edits any selected path, whatever drew it, keeping its shape except where edited (#798). Each edit
 is one undo step and leaves the anchor it edited direct-selected (the tool's current point):
 `path.curvatureEdit {id, subpath?, op, …}` answers `{anchor}`. `op: "move"` with `anchor`, `x`, `y` moves a point and
-re-curves only its two segments: a smooth point takes the tool's handles (along the circle through it and its neighbours; the one handle into
-the curve at an end), and the neighbours' handles keep their directions (their lengths scale with the chord), so the segments beyond don't change.
+curves its adjacent segments. The Curvature tool also passes `reflow: true` when dragging an existing path point. This turns
+the handles of the neighboring smooth points, so the curve adapts past them while their positions stay fixed.
+The default command and edits to live shapes keep the neighboring handle directions and the segments beyond them.
 `op: "insert"` with `segment`, `t` adds a smooth point there without changing the shape (with `x`, `y` it is then
 moved there: the tool's click-and-drag on a segment). `op: "extend"` with `x`, `y` goes on from the `end` (default)
 or the `start` of an open subpath (the new end curves into the path unless `corner` is true), and `op: "close"` closes it from that end; `from` says how the old end bends into
@@ -13898,6 +13899,8 @@ clip?}` decides how a relinked or updated file takes an image's place (default `
 bounds; `clip` puts it in a clip group of the old bounds when it is larger).
 MCP clients must reopen the Placement Options dialog (`ui.placementOptionsDialog`) before confirming again after
 Undo, Redo, a canceled edit that put back an earlier state, or a revert in the document where it opened.
+`ui.dialog.confirm` refuses an `align` outside the integer range 0 to 8 and leaves the dialog open unless `preserve` is
+`bounds`, in which case OK omits that `align` from `links.placementOptions` and keeps the saved alignment.
 The UI commands `links.editOriginal` and
 `links.reveal` open the linked file in its app or show it in its folder (desktop). Edit Original runs only from the app's window,
 except for a placed document, which opens in a tab. With the preference `editOriginalSystemDefaults` (Preferences ›
