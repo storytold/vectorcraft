@@ -9393,9 +9393,11 @@ the objects stops with an error and leaves the art unchanged when the paths are 
 This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
 they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
 When the selected shapes exceed that budget together, as thousands of expanded blend steps stacked on one another do,
-Unite combines them in runs of up to 64 neighboring shapes and then combines the runs; an object that exceeds the budget
-on its own stops Unite with an error. The other Shape Modes, and the Pathfinders on closed shapes, stop with an error
-that ends "select fewer objects" and leave the art unchanged.
+Unite combines them in runs of up to 64 neighboring shapes and then combines the runs; Unite stops with an error when
+one object, or the combined runs, still exceed the budget. The other Shape Modes, and the Pathfinders on closed shapes,
+stop with an error that ends "select fewer objects" when the selected shapes together exceed the budget, and with an
+error that names the operation when a group selected with other objects is too complex to unite on its own; in both
+cases the art stays unchanged.
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```

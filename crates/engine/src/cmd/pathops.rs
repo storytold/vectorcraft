@@ -727,16 +727,17 @@ fn pf_options(s: &mut Session, p: &Value, id: &str) -> Result<PathfinderOptions>
 /// complex for one.
 const UNITE_RUN: usize = 64;
 
-/// What [`unite_in_runs`] refits each run's union and unites a group among other objects at (pt),
-/// a thousandth of the smallest Pathfinder Options › Precision.
+/// What [`unite_in_runs`] refits each run's union at (pt), and a group among other objects for
+/// Unite only; a thousandth of the smallest Pathfinder Options › Precision.
 const UNITE_RUN_PRECISION: f64 = 0.000_001;
 
 /// The union of `paths` (back to front), refit to `precision`. When their segments overlap too
 /// often for one sweep ([`po::PathOpsError::TooComplex`]), as thousands of blend steps stacked on
-/// one another do, the paths are united in runs of at most [`UNITE_RUN`] neighbors, and the runs'
-/// unions are united in the same way. The runs are refit to [`UNITE_RUN_PRECISION`], so a sliver
-/// or a thin bridge that only the final union joins to other art is kept; only the final union
-/// drops pieces thinner than `precision`. A path or run that is too complex on its own is an error.
+/// one another do, the paths are split into runs of at most [`UNITE_RUN`] neighbors (half of them
+/// when there are fewer than twice that). Each run is united the same way and refit to
+/// [`UNITE_RUN_PRECISION`], runs that come out empty are left out, and the runs' unions are united
+/// at `precision`. The error is returned when one path is too complex on its own, or when the runs'
+/// unions are still too complex together and no run came out empty.
 fn unite_in_runs(paths: &[(&PathData, FillRule)], precision: f64) -> std::result::Result<PathData, po::PathOpsError> {
     match po::try_unite_all_with(paths, precision) {
         Err(po::PathOpsError::TooComplex) if paths.len() > 1 => {}
@@ -844,16 +845,11 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 let top = *top;
                 no_area = no_area || parts.iter().any(|(_, p, r)| has_open_subpath_without_area(p, *r));
                 let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, p, r)| (p, *r)).collect();
-                // The group's union is refit to `UNITE_RUN_PRECISION`; the Shape Mode refits its
-                // result to the precision.
-                push(
-                    unite_in_runs(&refs, UNITE_RUN_PRECISION).map_err(|e| EngineError::Other(e.to_string()))?,
-                    FillRule::NonZero,
-                    style_of(top),
-                    name,
-                    None,
-                    false,
-                )?;
+                // Unite alone refits the group's union to `UNITE_RUN_PRECISION`; other Shape Modes
+                // use the selected precision for the group's union as well as their result.
+                let precision = if op == PathfinderOp::Unite { UNITE_RUN_PRECISION } else { options.precision };
+                let united = unite_in_runs(&refs, precision).map_err(|e| EngineError::Other(format!("{label}: {e}")))?;
+                push(united, FillRule::NonZero, style_of(top), name, None, false)?;
             } else {
                 for (l, clip) in &lv {
                     if let Some((p, r)) = node_path(l) {

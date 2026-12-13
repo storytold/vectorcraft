@@ -461,12 +461,27 @@ fn shape_modes_refuse_a_stack_too_complex_for_their_map() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
-/// One path too complex to unite on its own is an error that says so.
+/// Shape Modes other than Unite unite a group among other objects at the selected precision: a member
+/// thinner than it does not cut, and a thicker one does.
 #[test]
-fn unite_reports_one_path_too_complex_to_combine() {
+fn shape_modes_keep_the_precision_for_a_group_among_other_objects() {
     let mut s = session();
-    let id = rect(&mut s, 0.0, 0.0, 1.0, 1.0);
-    // 3,000 chords through one center: every pair of their bounds overlaps there.
+    let back = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let bar = rect(&mut s, -10.0, 49.75, 120.0, 0.5);
+    let notch = rect(&mut s, 90.0, 0.0, 20.0, 20.0);
+    s.execute("select.set", &json!({"ids": [bar.0, notch.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [back.0, g]})).unwrap();
+    let r = ids(&s.execute("object.pathfinder.minusFront", &json!({"precision": 1})).unwrap());
+    let (path, rule) = path_of(&s, r[0]);
+    assert_eq!(path.subpaths.len(), 1, "the bar thinner than the precision does not cut the back square in two");
+    assert!((craft_pathops::area(&path, rule) - (10_000.0 - 200.0)).abs() < 1.0, "the thicker member cuts a notch");
+}
+
+/// A path of 3,000 chords through one center: every pair of their bounds overlaps there, so the
+/// path is too complex to combine on its own.
+fn too_complex_star(s: &mut Session) -> NodeId {
+    let id = rect(s, 0.0, 0.0, 1.0, 1.0);
     let star: Vec<Point> = (0..3_000)
         .map(|i| {
             let a = i as f64 * std::f64::consts::PI * (1.0 + 1.0 / 3_000.0);
@@ -479,10 +494,92 @@ fn unite_reports_one_path_too_complex_to_combine() {
         Ok(())
     })
     .unwrap();
+    id
+}
+
+/// One path too complex to unite on its own is an error that says so.
+#[test]
+fn unite_reports_one_path_too_complex_to_combine() {
+    let mut s = session();
+    let id = too_complex_star(&mut s);
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
     assert!(e.contains("Unite: the shapes cross themselves and each other too often to combine"), "{e}");
     assert!(s.doc().unwrap().doc.node(id).is_some());
+}
+
+/// A group among other objects whose union is too complex stops a Shape Mode with an error that
+/// names the operation and the shapes too complex to combine, and leaves the art as it was.
+#[test]
+fn shape_modes_report_a_group_too_complex_to_unite() {
+    let mut s = session();
+    let back = rect(&mut s, 150.0, 150.0, 100.0, 100.0);
+    let star = too_complex_star(&mut s);
+    let member = rect(&mut s, 400.0, 400.0, 10.0, 10.0);
+    s.execute("select.set", &json!({"ids": [star.0, member.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [back.0, g]})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.minusFront", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Minus Front: the shapes cross themselves and each other too often to combine") && !e.contains("select fewer"), "{e}");
+    assert!(s.doc().unwrap().doc.node(back).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// Two objects that each fit one sweep but are too complex together stop Unite with an error, and the art stays.
+#[test]
+fn unite_reports_two_objects_too_complex_together() {
+    fn replace_path(s: &mut Session, id: NodeId, replacement: PathData) {
+        s.edit("strips", |d, _| {
+            let NodeKind::Path { path, .. } = &mut d.node_mut(id).unwrap().kind else { panic!("expected a path") };
+            *path = replacement;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 1.0, 1.0);
+    let b = rect(&mut s, 0.0, 0.0, 1.0, 1.0);
+    // The long edges of one object's strips do not overlap one another; each of the 2,400 long
+    // edges of the horizontal strips crosses each of the 2,400 of the vertical ones.
+    let horizontal = PathData::new(
+        (0..1_200)
+            .map(|i| {
+                let y = i as f64 * 1.5;
+                SubPath::polyline(&[Point::new(0.0, y), Point::new(2000.0, y), Point::new(2000.0, y + 0.5), Point::new(0.0, y + 0.5)], true)
+            })
+            .collect(),
+    );
+    let vertical = PathData::new(
+        (0..1_200)
+            .map(|i| {
+                let x = i as f64 * 1.5;
+                SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 0.5, 0.0), Point::new(x + 0.5, 2000.0), Point::new(x, 2000.0)], true)
+            })
+            .collect(),
+    );
+    replace_path(&mut s, a, horizontal);
+    replace_path(&mut s, b, vertical);
+    let (a_path, a_rule) = path_of(&s, a);
+    let (b_path, b_rule) = path_of(&s, b);
+    for operand in [(&a_path, a_rule), (&b_path, b_rule)] {
+        assert!(craft_pathops::try_unite_all_with(&[operand], craft_pathops::DEFAULT_PRECISION).is_ok(), "one sweep must accept each object");
+    }
+    assert!(
+        matches!(
+            craft_pathops::try_unite_all_with(&[(&a_path, a_rule), (&b_path, b_rule)], craft_pathops::DEFAULT_PRECISION),
+            Err(craft_pathops::PathOpsError::TooComplex)
+        ),
+        "one sweep must refuse both objects together"
+    );
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let undo = s.doc().unwrap().history.undo.len();
+    let e = s.execute("object.pathfinder.unite", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Unite: the shapes cross themselves and each other too often to combine"), "{e}");
+    assert!(s.doc().unwrap().doc.node(a).is_some());
+    assert!(s.doc().unwrap().doc.node(b).is_some());
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
 fn name_sources(s: &mut Session, a: NodeId, b: NodeId, names: [Option<&str>; 2]) {
