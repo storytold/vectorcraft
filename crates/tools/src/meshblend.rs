@@ -20,7 +20,6 @@
 
 use craft_geom::Point;
 use serde_json::json;
-use vectorcraft_color::Paint;
 use vectorcraft_doc::{NodeId, NodeKind};
 
 use crate::blendwidget::{self, BlendWidgetDrag};
@@ -315,7 +314,7 @@ pub struct MeshTool {
 
 impl MeshTool {
     /// Meshes (gradient meshes, and mesh and warp envelopes) to consider for point hits: selected
-    /// ones first, then any in the document.
+    /// ones first, then any in the document, in isolation mode any in the isolated object.
     fn meshes(cx: &ToolContext) -> Vec<NodeId> {
         let mut v: Vec<NodeId> = cx.selection.objects.iter().copied().filter(|id| cx.doc.node(*id).is_some_and(may_have_grid)).collect();
         let mut rest = vec![];
@@ -329,7 +328,7 @@ impl MeshTool {
                 v.push(id);
             }
         }
-        let editable = cx.doc.editable();
+        let editable = cx.editable_in_isolation();
         v.retain(|id| editable(*id));
         v
     }
@@ -340,7 +339,7 @@ impl MeshTool {
 
     /// An arrow key's nudge of the picked points.
     fn nudge(&self, cx: &ToolContext, key: ToolKey, mods: Mods) -> Option<Vec<Action>> {
-        self.edit.nudge(cx, key, mods, &|_| true)
+        self.edit.nudge(cx, key, mods, &cx.editable_in_isolation())
     }
 }
 
@@ -373,19 +372,14 @@ impl Tool for MeshTool {
                 }
                 self.edit.unfocus();
                 let Some((top, leaf)) = hit_top(cx, p) else { return vec![] };
-                let color = match (&cx.paint.fill, ev.mods.shift) {
-                    (Paint::Solid { color, .. }, false) => Some(crate::params::color_json(color)),
-                    _ => None,
-                };
                 // A click that hits an edge from just outside adds the lines at the edge.
                 let tol = cx.hit_options().tol;
                 for id in [leaf, top] {
                     match cx.doc.node(id).map(|n| &n.kind) {
                         Some(NodeKind::Mesh(_)) => {
                             let mut params = json!({"id": id.0, "x": p.x, "y": p.y, "tolerance": tol});
-                            if let Some(c) = &color {
-                                params["color"] = c.clone();
-                                params["keepModel"] = json!(true);
+                            if !ev.mods.shift {
+                                crate::params::add_point_paint(&mut params, cx.doc, &cx.paint.fill);
                             }
                             return vec![Action::Exec("object.mesh.addLine".into(), params)];
                         }
@@ -407,7 +401,8 @@ impl Tool for MeshTool {
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         let mut out = vec![];
-        for id in &cx.selection.objects {
+        let editable = cx.editable_in_isolation();
+        for id in cx.selection.objects.iter().filter(|id| editable(**id)) {
             if let Some(NodeKind::Mesh(m)) = cx.doc.node(*id).map(|n| &n.kind) {
                 out.push(Overlay::Path { path: m.lines().to_bezpath(), color: FEEDBACK, width: 1.0, dashed: false });
                 for q in &m.points {
@@ -415,7 +410,7 @@ impl Tool for MeshTool {
                 }
             }
         }
-        out.extend(self.edit.overlays(cx, &|_| true));
+        out.extend(self.edit.overlays(cx, &editable));
         out
     }
     fn cursor(&self, cx: &ToolContext, p: Point, mods: Mods) -> Cursor {
@@ -458,7 +453,42 @@ impl Tool for MeshTool {
 mod tests {
     use super::*;
     use crate::testutil::*;
-    use vectorcraft_doc::Selection;
+    use vectorcraft_doc::{Document, Node, Selection};
+
+    #[test]
+    fn retained_mesh_picks_follow_isolation_for_nudges_and_overlays() {
+        let mut d = Document::new(500.0, 500.0);
+        let layer = d.layers[0].id;
+        let id = d.alloc_id();
+        let grid = vectorcraft_doc::GradientMesh::from_surface(2, 2, &|u, v| Point::new(100.0 + 100.0 * u, 100.0 + 100.0 * v), &|_, _| {
+            vectorcraft_color::Color::WHITE
+        });
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Mesh(grid))).unwrap();
+        let other = d.alloc_id();
+        let mut other_node = d.node(id).unwrap().clone();
+        other_node.id = other;
+        d.insert(Some(d.layers[0].id), 1, other_node).unwrap();
+        let mut s = Selection::default();
+        s.set([id]);
+        let p = paint();
+        let mut t = MeshTool::default();
+        let c = cx(&d, &s, &p);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Up, 100.0, 100.0));
+        for scope in [None, Some(id), Some(other)] {
+            let mut c = cx(&d, &s, &p);
+            c.isolation = scope;
+            let allowed = scope != Some(other);
+            assert_eq!(t.claims_key(&c, ToolKey::Right), allowed);
+            assert_eq!(!t.key(&c, ToolKey::Right, Mods::default()).is_empty(), allowed);
+            assert_eq!(!t.overlays(&c).is_empty(), allowed);
+        }
+        d.remove(id).unwrap();
+        let c = cx(&d, &s, &p);
+        assert!(!t.claims_key(&c, ToolKey::Right));
+        assert!(t.key(&c, ToolKey::Right, Mods::default()).is_empty());
+        assert!(t.overlays(&c).is_empty());
+    }
 
     #[test]
     fn blend_tool_two_clicks_make_blend() {

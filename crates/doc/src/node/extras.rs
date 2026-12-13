@@ -9,6 +9,9 @@ use craft_geom::Point;
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeExtras {
+    /// Source inks of an expanded mesh piece that lost its swatch link. Export diagnostics
+    /// retain these through geometry changes; documents do not save them.
+    pub mesh_ink_sources: crate::PaintSources,
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
@@ -130,6 +133,7 @@ pub struct NodeExtras {
 
 /// No extras: what [`Node::extras`] gives for a node without any.
 pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
+    mesh_ink_sources: None,
     mask: None,
     trace: None,
     wrap: None,
