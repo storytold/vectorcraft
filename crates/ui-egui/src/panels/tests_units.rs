@@ -263,3 +263,56 @@ fn preferences_type_increments_follow_q_in_the_live_draft() {
     assert!((panel.app().session.prefs.type_size_increment - Unit::Q.to_pt(8.0)).abs() < 0.0001);
     assert_eq!(panel.app().session.prefs.baseline_shift_increment, baseline);
 }
+
+#[test]
+fn character_picas_respect_bare_points_and_explicit_units() {
+    for points in [true, false] {
+        let mut app = app_with_rect();
+        let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}))["id"].clone();
+        run(&mut app, "select.set", json!({"ids": [id]}));
+        run(&mut app, "text.setStyle", json!({"leading": 32}));
+        run(
+            &mut app,
+            "prefs.set",
+            json!({"values": {
+                "unitsType": "picas", "unitsAsianType": "picas", "numbersWithoutUnitsArePoints": points
+            }}),
+        );
+        let mut panel = Panel::new(app, character::show);
+        let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+        for field in ["Leading", "Font size", "Baseline shift"] {
+            for (input, expected) in [("12", if points { 12.0 } else { 144.0 }), ("2p0", 24.0), ("invalid", 24.0)] {
+                panel.type_into(field, input);
+                let app = panel.app();
+                let node = app.session.active().unwrap().doc.node(id).unwrap();
+                let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected text") };
+                let style = text.first_style();
+                let actual = match field {
+                    "Leading" => style.leading.unwrap(),
+                    "Font size" => style.size,
+                    _ => style.baseline_shift,
+                };
+                assert!((actual - expected).abs() < 0.0001, "{field}, points={points}, input={input}: {actual}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bar_font_size_respects_bare_points_in_picas() {
+    for points in [true, false] {
+        let mut app = app_with_rect();
+        let id = run(&mut app, "text.create", json!({"x": 10, "y": 150, "text": "Hi", "size": 24}))["id"].clone();
+        run(&mut app, "select.set", json!({"ids": [id]}));
+        run(&mut app, "prefs.set", json!({"values": {"unitsType": "picas", "numbersWithoutUnitsArePoints": points}}));
+        let mut panel = Panel::new(app, character::task_bar);
+        let id = vectorcraft_doc::NodeId(id.as_u64().unwrap());
+        for (input, expected) in [("12", if points { 12.0 } else { 144.0 }), ("2p0", 24.0), ("invalid", 24.0)] {
+            panel.type_into("Font Size", input);
+            let app = panel.app();
+            let node = app.session.active().unwrap().doc.node(id).unwrap();
+            let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected text") };
+            assert!((text.first_style().size - expected).abs() < 0.0001, "points={points}, input={input}");
+        }
+    }
+}

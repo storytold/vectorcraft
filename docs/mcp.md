@@ -12575,7 +12575,7 @@ leaves the document's units as they are; Reset Preferences followed by OK in the
 `unitsType` and `unitsAsianType`. All three default to Points. Type also offers `q` (Q). East Asian Type offers
 `q` and `ha` (Ha). Both units represent a quarter of a millimeter (0.709 pt). A workspace's Type override
 can also use `q`. Leading follows East Asian Type independently of the workspace. Numbers Without Units Are Points
-is not yet applied to Leading in picas.
+reads bare numbers in picas as points when enabled.
 A length typed with a unit
 reads `13q` or `13h` (also `13 Q`, `13Ha`) in any field or string param (`text.setStyle {size: "13 Q"}`): the value
 is stored in points.

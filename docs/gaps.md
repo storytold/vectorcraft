@@ -614,7 +614,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done:** quick Image Trace presets trace at once and leave the panel as it was; the Image Trace button (Control bar, Properties) opens the controls with Threshold and Advanced (Paths, Corners, Noise), as the public documentation describes (<https://helpx.adobe.com/illustrator/using/image-trace-results-optimization.html>). Other context-specific Properties gaps remain.
 - **Units for Japanese typography (#394):** Preferences › Units › Type includes Q and sets the font size field.
   East Asian Type sets Leading in the Character controls and includes Ha. Type sizes and leading are stored
-  in points. Both Q and Ha are a quarter of a millimetre.
+  in points. Both Q and Ha are a quarter of a millimeter.
   [Japanese typography guide, pp. 4 and 6](https://download.adobe.com/pub/adobe/jp/pdf/2604/Ai_Mojikumi_Guide.pdf#page=4).
 - **Audited (2026-10-30, #394):** every Preferences dialog option but four is read by shipped code,
   by its field or its key; Highlight Alternate Glyphs (the canvas's render options), Real-time Drawing and Editing
