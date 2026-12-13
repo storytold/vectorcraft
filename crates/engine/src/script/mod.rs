@@ -831,6 +831,10 @@ struct Host {
     /// A command ran a Copy or Cut ([`Session::copies`]), also inside a batch or an action, and
     /// the run kept it.
     copied: Cell<bool>,
+    /// The SVG of what the run's last kept Copy or Cut put on the clipboard would name a linked
+    /// image's file outside the read roots the run came in ([`Session::clipboard_svg_refused`]),
+    /// decided when the Copy or Cut ran.
+    copy_svg_refused: Cell<bool>,
     /// The run's number in its session, and the script's name, which its console lines carry.
     run: u64,
     name: Arc<str>,
@@ -1492,6 +1496,8 @@ fn vc_run(host: &Rc<Host>, args: Vec<Data>) -> std::result::Result<Data, HostErr
     let id = id.clone();
     let params = match args.get(1) {
         None | Some(Data::Undefined) => json!({}),
+        // The interpreter leaves out a property set to `undefined` at every depth (`read_plain` in
+        // vectorcraft-js), so the command takes its default; an explicit `null` stays null.
         Some(d @ Data::Object(_)) => to_json(d),
         Some(_) => return Err(HostError::Type(PARAMS_NOT_OBJECT.to_string())),
     };
@@ -1578,6 +1584,9 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     // A Copy or Cut counts for the run only once what it put on the clipboard is kept.
     if s.copies != copies {
         host.copied.set(true);
+        // The run's slices run in the scope `script.run` came in, so its read roots are in force
+        // here; the desktop app offers the clipboard to other apps after the run, outside them.
+        host.copy_svg_refused.set(s.clipboard_svg_refused());
     }
     drop(s);
     dom::after_command(host, before);
@@ -2512,6 +2521,7 @@ impl Session {
             log_bytes: Cell::new(0),
             written: RefCell::new(Written::default()),
             copied: Cell::new(false),
+            copy_svg_refused: Cell::new(false),
             run: self.script_runs,
             name: console::line_name(&name),
             console: RefCell::default(),
@@ -2848,10 +2858,19 @@ impl Session {
             // was recorded in the run.
             let recorded = !st.history.undo.is_empty();
             let changed = !st.same_content(&b.doc) && (recorded || !cmd::distortcmds::only_grid_view_changed(&st.doc, &b.doc));
+            // Only retained edits count: a row edit the script undid must not restore a row.
+            let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
             st.history = std::mem::take(&mut b.history);
             st.recovery.clone_from(&b.recovery);
             if changed {
                 st.push_undo(STEP_LABEL.to_string(), st.saved_from(&b.doc), Arc::new(b.selection.clone()), Some(gradient_marks));
+                if row_remaps > 0
+                    && let Some(e) = st.history.undo.last_mut()
+                {
+                    e.appearance_item = Some(c.active_appearance_item.clone());
+                    e.appearance_item_changed = true;
+                    e.appearance_item_remaps = row_remaps;
+                }
                 changed_names.push(st.title());
             }
             if changed || st.revision != b.revision {
@@ -2904,6 +2923,9 @@ impl Session {
             && let Some(o) = report.as_object_mut()
         {
             o.insert("copied".into(), json!(true));
+            if host.copy_svg_refused.get() {
+                o.insert("copySvgRefused".into(), json!(true));
+            }
         }
         // The jobs it prepared for a printer wait for the frontend now that its changes are kept.
         let prints = host.dom.take_prints();
@@ -3269,6 +3291,9 @@ thread_local! {
     pub(crate) static TEST_GROWTH_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the data a run may pass to and from commands in place of [`MAX_BRIDGE_BYTES`].
     pub(crate) static TEST_BRIDGE_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: the bytes the offset tables of the text frames' indexes may hold in a run, in place
+    /// of 64 MiB.
+    pub(crate) static TEST_INDEX_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: the swatch, symbol, style and brush objects a run may hold, in place of 100,000.
     pub(crate) static TEST_MAX_SLOTS: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: how many times the object model worked out where the points of each subpath of a

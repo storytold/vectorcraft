@@ -343,6 +343,46 @@ fn a_drag_lowers_the_scale_of_rasters_over_its_budget() {
     assert_eq!(filter_region_within(small, (1600, 1000), 4.0, DRAG_PIXEL_BUDGET), filter_region(small, (1600, 1000), 4.0));
 }
 
+#[test]
+fn a_wide_drop_shadow_uses_less_preview_raster_work_and_keeps_the_still_render() {
+    use crate::frame::OFFSCREEN_PIXELS;
+
+    let (width, height) = (1250, 898);
+    let view = Affine::translate((625.0, 449.0)) * Affine::scale(96.88888888888889) * Affine::translate((-297.0, -227.0));
+    let still = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    let drag = RenderOptions { interacting: true, dragging: true, ..still.clone() };
+    let threaded = || {
+        let mut renderer = Renderer::new();
+        renderer.threads = 3;
+        renderer
+    };
+    for (mode, coarse) in [(None, true), (Some("normal"), true), (Some("screen"), false)] {
+        let mut shadow = json!({"x": 7, "y": 7, "blur": 5});
+        if let Some(mode) = mode {
+            shadow["mode"] = json!(mode);
+        }
+        let mut doc = doc_with(
+            Rect::new(100.0, 80.0, 300.0, 230.0),
+            Color::rgb(228.0 / 255.0, 75.0 / 255.0, 52.0 / 255.0),
+            vec![("stylize.dropShadow", shadow)],
+        );
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let mut renderer = threaded();
+        let _ = renderer.render(&doc, width, height, view, &still);
+        doc.node_mut(id).unwrap().transform(Affine::translate((0.72, 0.48)), false);
+
+        OFFSCREEN_PIXELS.set(0);
+        let _ = renderer.render(&doc, width, height, view, &drag);
+        let raster_pixels = OFFSCREEN_PIXELS.get();
+        assert!(raster_pixels > 0, "mode {mode:?} drew a temporary raster");
+        assert_eq!((raster_pixels as f64) < DRAG_PIXEL_BUDGET * 0.6, coarse, "{mode:?}: {raster_pixels} offscreen pixels in the drag preview");
+
+        let released = renderer.render(&doc, width, height, view, &still);
+        let fresh = threaded().render(&doc, width, height, view, &still);
+        assert_eq!(released.pixels, fresh.pixels, "mode {mode:?}: releasing the drag returns to a fresh still render");
+    }
+}
+
 /// The margin a raster cropped to the view is made again with keeps it within the pixel budget,
 /// a pixel of rounding on each edge included, and within the side limit; it is at most half the
 /// view's longer side, and 0 when the view and its spread alone fill the budget.
@@ -725,6 +765,25 @@ fn a_transform_after_bas_relief_turns_its_light_with_the_art() {
     };
     assert!(diff(&left, &top) > 50, "the light's direction shows: {}", diff(&left, &top));
     assert!(diff(&turned, &left) <= 2, "turned top light draws as a left light: {}", diff(&turned, &left));
+}
+
+#[test]
+fn a_transform_after_angled_strokes_turns_the_painted_grain() {
+    let path = Rect::new(20.0, 20.0, 80.0, 80.0);
+    let fill = Color::rgb(0.58, 0.58, 0.58);
+    let grain = ("brushStrokes.angledStrokes", json!({"directionBalance": 0}));
+    let turn = ("distort.transform", json!({"rotate": 45}));
+    let turned = render(&doc_with(path, fill, vec![grain.clone(), turn.clone()]));
+    let after = render(&doc_with(path, fill, vec![turn, grain]));
+
+    // Sample only the center, where the rotated path covers both sample axes.
+    let variation = |image: &Rendered, dx, dy| {
+        (37..61).flat_map(|y| (37..61).map(move |x| lum(image.pixel(x, y)).abs_diff(lum(image.pixel(x + dx, y + dy))))).sum::<u32>()
+    };
+    let (x, y) = (variation(&turned, 2, 0), variation(&turned, 0, 2));
+    assert!(y > 2 * x, "the rotated strokes run horizontally: {x} vs {y}");
+    let (x, y) = (variation(&after, 2, 0), variation(&after, 0, 2));
+    assert!(y < 2 * x && x < 2 * y, "the strokes after the rotation stay diagonal: {x} vs {y}");
 }
 
 /// An object's or a group's Transform effect transforms the raster effects of what it holds with

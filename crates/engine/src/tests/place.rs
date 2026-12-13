@@ -1591,7 +1591,7 @@ fn bad_place_params_are_errors() {
 }
 
 #[test]
-fn place_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
+fn place_params_of_the_wrong_type_are_refused_and_one_left_out_keeps_the_default() {
     let mut s = session();
     let ok = png(2, 2, [0; 4], None);
     let with = |extra: Value| {
@@ -1626,12 +1626,16 @@ fn place_params_of_the_wrong_type_are_refused_and_null_keeps_the_default() {
         assert_eq!(s.tool_id(), "selection", "{cmd}: the tool stays");
         assert!(top_children(&s).is_empty(), "{cmd}: nothing placed");
     }
-    let placed = s.execute("file.place", &with(json!({"link": null, "replace": null, "template": null}))).unwrap();
+    for (cmd, p) in [("file.place", with(json!({"replace": null}))), ("file.place.info", with(json!({"thumbnail": null})))] {
+        assert!(s.execute(cmd, &p).is_err(), "{cmd}: a null is refused");
+        assert!(top_children(&s).is_empty(), "{cmd}: nothing placed");
+    }
+    let placed = s.execute("file.place", &with(json!({}))).unwrap();
     assert_eq!(placed["ids"].as_array().unwrap().len(), 1);
     assert_eq!(top_children(&s).len(), 1, "placed on the current layer, not a template layer");
-    let info = s.execute("file.place.info", &with(json!({"link": null, "thumbnail": null}))).unwrap();
+    let info = s.execute("file.place.info", &with(json!({}))).unwrap();
     assert!(info.get("thumbnailBase64").is_none(), "{info}");
-    let r = s.execute("file.place.queue", &queue(json!({"link": null, "template": null, "thumbnail": null}))).unwrap();
+    let r = s.execute("file.place.queue", &queue(json!({}))).unwrap();
     assert_eq!(r["count"], 1, "{r}");
 }
 

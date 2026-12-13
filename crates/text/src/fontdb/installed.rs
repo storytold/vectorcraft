@@ -123,7 +123,7 @@ impl FontDb {
     pub fn load_read_face(&self, face: Arc<FontFace>) -> Arc<FontFace> {
         let same =
             |f: &FontFace| f.family.eq_ignore_ascii_case(&face.family) && f.style.eq_ignore_ascii_case(&face.style) && f.version == face.version;
-        let mut faces = self.faces.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut faces = self.write_faces();
         if let Some(f) = faces.iter().find(|f| same(f)) {
             return f.clone();
         }
@@ -166,7 +166,7 @@ mod tests {
     fn inter_unloaded() -> FontDb {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
         let db = FontDb::with_font_dirs(vec![dir]);
-        db.faces.write().unwrap().retain(|f| f.family != "Inter");
+        db.write_faces().retain(|f| f.family != "Inter");
         db
     }
 
@@ -210,7 +210,7 @@ mod tests {
         let db = inter_unloaded();
         let path = db.face("Inter", "Regular").and_then(|f| f.path.clone()).expect("Inter Regular loads from its file");
         // Loaded again from the same file as if its metadata could not be read before the read.
-        db.faces.write().unwrap().retain(|f| f.path.as_ref() != Some(&path));
+        db.write_faces().retain(|f| f.path.as_ref() != Some(&path));
         assert!(db.add_font_from(std::fs::read(&path).unwrap(), Some(&path), None) > 0);
         let unstamped = db.face("Inter", "Regular").unwrap();
         assert_eq!((unstamped.path.as_ref(), unstamped.file_stamp), (Some(&path), None));

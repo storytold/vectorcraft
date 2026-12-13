@@ -107,6 +107,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "autoSizeAreaType",
         "New area type starts with Auto Size on, so a rectangular frame of horizontal type grows or shrinks in height to fit its text.",
     ),
+    (
+        "keepPointTypeInPlace",
+        "Alignment buttons and shortcuts leave the longest line of point type where it is; off, the lines move about the point the type was placed at.",
+    ),
     ("fontPreview", "Font lists and the Type › Font menu show a sample of each font beside its name."),
     (
         "fontSamplesOnWhite",
@@ -160,6 +164,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "moveLockedWithArtboard",
         "Locked and hidden artwork inside an artboard moves, scales and is copied with the artboard, as the other artwork does.",
+    ),
+    (
+        "reshapeKeepsHandleAngles",
+        "When you drag a curved segment, both of its handles keep their directions and only change length; a handle pushed through its anchor makes that anchor a corner. Shift-drag overrides this and bends perpendicular to the chord, which can change both handle directions.",
     ),
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),
@@ -234,6 +242,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "snapToLastLocation",
         "A selection dragged back to within the Snapping Tolerance of where the drag began goes back to exactly that place; a copy does not.",
     ),
+    ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
         "snappingTolerance",
         "How near on screen the pointer or a dragged point must come to art for Smart Guides to snap to it; the distance is the same at every zoom.",

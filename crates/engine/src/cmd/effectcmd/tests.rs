@@ -665,8 +665,8 @@ fn warp_options_non_warp_target_rejection_is_atomic() {
 }
 
 /// `effect.setParams` refuses a `visible` that is not true or false, when called and when a step
-/// plays, and the effect, the document and the undo history stay as they were. `null` leaves the
-/// visibility as it is.
+/// plays, and the effect, the document and the undo history stay as they were. `null` is refused
+/// too when called; a step recorded with it leaves the visibility as it is.
 #[test]
 fn set_params_refuses_a_visible_that_is_not_true_or_false() {
     let (mut s, id) = session_with_rect();
@@ -686,7 +686,11 @@ fn set_params_refuses_a_visible_that_is_not_true_or_false() {
             assert!(!state.is_dirty());
         }
     }
-    s.execute("effect.setParams", &json!({"index": 0, "item": null, "visible": null, "params": {"size": 9}})).unwrap();
+    let null = json!({"index": 0, "item": null, "visible": null, "params": {"size": 9}});
+    let err = s.execute("effect.setParams", &null).unwrap_err().to_string();
+    assert!(err.contains("`visible` must be true or false"), "{err}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    s.replay("effect.setParams", &null).unwrap();
     let n = node(&s, id);
     assert!(n.appearance.effects[0].visible);
     assert_eq!(n.appearance.effects[0].params["size"], 9);
@@ -1202,6 +1206,33 @@ fn a_group_fills_shadow_past_the_budget_leaves_the_group() {
     assert!(super::expanded_node(&mut d, n, &[], &[], &mut out, &mut budget).is_some());
     assert_eq!((budget.images, budget.left, d.images.len()), (0, 0, images + 1));
     assert_eq!(out, [(g, 0)]);
+}
+
+/// An object whose images keep its spot inks takes every image and its pixels from the raster
+/// budget: the process colors', each ink's and the opacity mask's, or only the ink's of art in one
+/// solid ink.
+#[test]
+fn the_images_of_spot_inks_count_toward_the_raster_budget() {
+    let (mut s, id) = session_with_rect();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#cc0066", "spot": true})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "blur.gaussian", "params": {"radius": 3}})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [id.0]})).unwrap();
+    for (tint, made) in [(40, 3), (100, 1)] {
+        s.execute("paint.setFill", &json!({"swatch": "Ink", "tint": tint, "ids": [id.0]})).unwrap();
+        let mut d = s.doc().unwrap().doc.as_ref().clone();
+        let n = d.node(id).cloned().unwrap();
+        let pixels = super::rasterfx::raster_pixels(&d, &n, false, true);
+
+        let mut budget = super::RasterBudget { images: 2, pixels: pixels * 10, left: 0 };
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: three images may be needed");
+        let mut budget = super::RasterBudget { images: 10, pixels: pixels * 3 - 1, left: 0 };
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).is_err(), "{tint}%: and their pixels");
+
+        let mut budget = super::RasterBudget { images: 10, pixels: pixels * 10, left: 0 };
+        let before = d.images.len();
+        assert!(super::raster_image(&mut d, &n, n.appearance.items.len(), &mut budget).unwrap().is_some());
+        assert_eq!((d.images.len() - before, budget.images, budget.pixels), (made, 10 - made as u32, pixels * (10 - made as u64)), "{tint}%");
+    }
 }
 
 /// A group whose Transform effect's copies each carry the drop shadow listed before it, with a

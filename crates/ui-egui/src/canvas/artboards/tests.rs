@@ -42,10 +42,25 @@ fn the_artboard_tool_names_its_active_artboard_once() {
 fn shift_clicking_a_name_toggles_selection_and_a_plain_click_activates() {
     let mut app = app_with(2);
     use_tool(&mut app, "artboard");
-    select_named_artboard(&mut app, 1, false);
+    select_named_artboard(&mut app, 1, Mods::default());
     assert_eq!(app.session.tool_options()["active"], json!(1));
-    select_named_artboard(&mut app, 0, true);
+    select_named_artboard(&mut app, 0, Mods::SHIFT);
     assert!(app.session.tool_options()["selected"].as_array().is_some_and(|a| a.contains(&json!(0))));
+}
+
+#[test]
+fn a_plain_name_click_enters_the_artboard_tool_on_the_named_board() {
+    let mut app = app_with(2);
+    app.run("artboard.setProps", json!({"index": 1, "locked": true})).unwrap();
+    select_named_artboard(&mut app, 1, Mods::default());
+    assert_eq!(app.session.tool_id(), "selection");
+    assert_eq!(app.view().unwrap().artboard, 1);
+    app.run("artboard.setProps", json!({"index": 1, "locked": false})).unwrap();
+    select_named_artboard(&mut app, 0, Mods::SHIFT);
+    assert_eq!(app.session.tool_id(), "selection");
+    select_named_artboard(&mut app, 1, Mods::default());
+    assert_eq!(app.session.tool_id(), "artboard");
+    assert_eq!(app.session.tool_options()["active"], json!(1));
 }
 
 #[test]

@@ -745,7 +745,7 @@ pub(super) fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     let st = s.doc_mut()?;
-    st.isolation = Some(id);
+    st.choose_isolation(Some(id));
     st.selection.set([id]);
     st.revision += 1;
     Ok(json!({ "id": id.0 }))

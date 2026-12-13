@@ -8,16 +8,16 @@ use craft_geom::PathData;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, LineCap, LineJoin, Node, NodeKind, SavedProfile, Scaling, StrokeAlign, StrokeLayer,
-    Unit, WidthProfile,
+    ArrowAlign, Arrowhead, CharStyle, CustomArrowhead, Dash, LineCap, LineJoin, Node, NodeKind, SavedProfile, Scaling, StrokeAlign,
+    StrokeGradientMode, StrokeLayer, Unit, WidthProfile,
 };
 use vectorcraft_tools::builder::is_live_paint;
 
-use super::appearance::{ItemTarget, edit_items, item_target};
+use super::appearance::{ItemTarget, edit_items, item_target, targets_contents};
 use super::paint::{live_paint_parts_skipped, painted};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, index_opt, ok, str_param};
+use super::{CommandSpec, Result, Session, always, appearance_owner, bad, bool_or, cmd, has_doc, index_opt, ok, str_param};
 use crate::DocState;
-use crate::inspect::{ALIGNS, CAPS, JOINS, StrokeMixed, node_stroke, scale_layer};
+use crate::inspect::{ALIGNS, CAPS, JOINS, StrokeMixed, node_stroke, scale_layer, text_strokes};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -26,7 +26,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             ["Window", "Stroke"],
             None,
-            "{weight?: pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?, align?: center|inside|outside, dash?: [d,g,…]|null (a 0 dash with a round or projecting cap draws dots or squares; a new pattern keeps the current offset and alignment), dashOffset? (exact dashes only), alignDashes?: bool (true: dashes fitted to corners and path ends, every run between them holding whole periods with a dash centred on each corner and end; false, the default for a new pattern: exact lengths), startArrow?, endArrow?: Arrow|NotchedArrow|ArrowOpen|LineArrow|Barbed|Concave|DoubleArrow|HalfArrowLeft|HalfArrowRight|Chevron|Feather|Swallowtail|Triangle|TriangleOpen|TriangleReverse|TriangleBar|Kite|Leaf|Drop|Circle|CircleOpen|HalfCircle|Oval|Target|Square|SquareOpen|Tag|TagOpen|Diamond|DiamondOpen|Hexagon|HexagonOpen|Star|Cross|Plus|Bar|DoubleBar|DotOnBar|Slash|DoubleSlash|Bracket|Fork|null|{custom: name} (a custom arrowhead of the arrowheads file, stroke.arrowheads.list)|{Custom: {name, path, stop?}} (a custom head with its art, as document.inspect reports one; stop: where the stroke ends under the head, in head units back from the tip, 0..64 (otherwise, or without one, halfway along the head); refused when the path fills no area, parts thinner than a millionth of a head unit counting as none, or has more than 4096 anchors, more than 4096 subpaths or a point more than 64 head units from the tip) (HalfArrowLeft/Right: one barb, left or right of the direction the head points), arrowAlign?: \"extend\" (tip past the end point, default)|\"tip\" (tip on the end point; the stroke is shortened), profile?: \"uniform\"|\"lens\"|\"taperStart\"|\"taperEnd\"|\"pinch\"|\"teardrop\"|\"wave\"|a saved profile's name (stroke.widthProfile.list), widthPoints?, gradientMode? (as document.inspect reports them in strokeOptions, so those read back unchanged; ignored here: a custom profile is set with the Width tool, gradientMode with paint.editGradient), item?: stroke item index|null (omitted: the Appearance panel's active item if it is a stroke, else the top stroke, created when missing), ids?|id?, objectOnly?: bool (requires ids or id; keeps new-art paint, the active proxy and remembered colors), defaultsOnly?: bool, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} Without a stroke item, type takes weight, cap, join, miterLimit, align (around its glyph outlines; the type stays live) and the dash options as its characters' stroke (every run; text.setRangeStyle `strokeOptions` styles a range), and images and symbol instances (also in groups) are left alone; a Live Paint group takes them on its edges only. With nothing selected (and no ids) they set up the next object drawn (appearance.newArt; weight always does). On a path directly in a graph series, the graph also stores a weight it changes on the topmost visible stroke (docs/mcp.md); on a graph label's stroke row, the graph stores the label's topmost visible fill and stroke rows for every label of its kind, and on its characters the stroke options they take; on a graph's axis line, tick mark or radar ring, the graph stores the paint, weight, opacity and blend mode of its topmost visible fill and stroke rows that the edit changes, and the weight it writes to the topmost visible stroke, for every line of its kind, and not its caps, joins, dashes, alignment or arrowheads. While the Live Paint Bucket is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given (refused with ids, id or item), only the stroke for new art changes (the bucket paints edges with its color and weight) → {objects: how many objects took the stroke options}",
+            "{weight?: pt, cap?: butt|round|square, join?: miter|round|bevel, miterLimit?, align?: center|inside|outside, dash?: [d,g,…]|null (a 0 dash with a round or projecting cap draws dots or squares; a new pattern keeps the current offset and alignment), dashOffset? (exact dashes only), alignDashes?: bool (true: dashes fitted to corners and path ends, every run between them holding whole periods with a dash centred on each corner and end; false, the default for a new pattern: exact lengths), startArrow?, endArrow?: Arrow|NotchedArrow|ArrowOpen|LineArrow|Barbed|Concave|DoubleArrow|HalfArrowLeft|HalfArrowRight|Chevron|Feather|Swallowtail|Triangle|TriangleOpen|TriangleReverse|TriangleBar|Kite|Leaf|Drop|Circle|CircleOpen|HalfCircle|Oval|Target|Square|SquareOpen|Tag|TagOpen|Diamond|DiamondOpen|Hexagon|HexagonOpen|Star|Cross|Plus|Bar|DoubleBar|DotOnBar|Slash|DoubleSlash|Bracket|Fork|null|{custom: name} (a custom arrowhead of the arrowheads file, stroke.arrowheads.list)|{Custom: {name, path, stop?}} (a custom head with its art, as document.inspect reports one; stop: where the stroke ends under the head, in head units back from the tip, 0..64 (otherwise, or without one, halfway along the head); refused when the path fills no area, parts thinner than a millionth of a head unit counting as none, or has more than 4096 anchors, more than 4096 subpaths or a point more than 64 head units from the tip) (HalfArrowLeft/Right: one barb, left or right of the direction the head points), arrowAlign?: \"extend\" (tip past the end point, default)|\"tip\" (tip on the end point; the stroke is shortened), profile?: \"uniform\"|\"lens\"|\"taperStart\"|\"taperEnd\"|\"pinch\"|\"teardrop\"|\"wave\"|a saved profile's name (stroke.widthProfile.list), widthPoints?, gradientMode? (as document.inspect reports them in strokeOptions, so those read back unchanged; ignored here: a custom profile is set with the Width tool, gradientMode with paint.editGradient), item?: stroke item index|null (omitted: the Appearance panel's active item if it is a stroke, else the top stroke, created when missing: a selected or given group's or layer's own (a layer targeted in the Layers panel stands for its art) when it has one and `target` is not \"contents\", else that of each object in it; for an object in a compound path or compound shape, the outermost compound's), ids?|id?, objectOnly?: bool (requires ids or id; keeps new-art paint, the active proxy and remembered colors), defaultsOnly?: bool, target?: \"object\"|\"contents\", aligned?: bool (index and item are rows of the first target's stack: each other target edits its equal one, as the Appearance panel does for a mixed selection; with the art of a graph design in a series given first, rows of the art's stack: docs/mcp.md)} Without a stroke item, type takes weight, cap, join, miterLimit, align (around its glyph outlines; the type stays live) and the dash options as its characters' stroke (every run; text.setRangeStyle `strokeOptions` styles a range), and images and symbol instances (also in groups) are left alone; a Live Paint group takes them on its edges only. With nothing selected (and no ids) they set up the next object drawn (appearance.newArt; weight always does). On a path directly in a graph series, the graph also stores a weight it changes on the topmost visible stroke (docs/mcp.md); on a graph label's stroke row, the graph stores the label's topmost visible fill and stroke rows for every label of its kind, and on its characters the stroke options they take; on a graph's axis line, tick mark or radar ring, the graph stores the paint, weight, opacity and blend mode of its topmost visible fill and stroke rows that the edit changes, and the weight it writes to the topmost visible stroke, for every line of its kind, and not its caps, joins, dashes, alignment or arrowheads. While the Live Paint Bucket is the active tool and no ids, id or item are given (a null ids or id counts as none), or `defaultsOnly: true` is given (refused with ids, id or item), only the stroke for new art changes (the bucket paints edges with its color and weight) → {objects: how many objects took the stroke options}",
             has_doc,
             stroke_set
         ),
@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Weight Up",
             [],
             Some("Cmd+Alt+."),
-            "{ids?|id?, defaultsOnly?: bool (as stroke.set)} raise each selected stroke's weight by one step of Units › Stroke (a quarter unit below one unit, then whole units; up to 1000 pt), each from its own weight: the selected objects' active or top stroke, type's stroked characters; objects without a stroke, and a Live Paint group's faces, are left alone. With nothing selected (and no ids), the weight of the next object drawn, and so while the Live Paint Bucket is the active tool and no ids or id are given (a null one counts as none), or `defaultsOnly: true` is given. On a path directly in a graph series, the graph also stores the new weight of the topmost visible stroke, and on a graph label the new weight of its characters' stroke or its stroke row for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {objects}",
+            "{ids?|id?, defaultsOnly?: bool (as stroke.set)} raise each selected stroke's weight by one step of Units › Stroke (a quarter unit below one unit, then whole units; up to 1000 pt), each from its own weight: the selected objects' active or top stroke (a group's or layer's own when it has one, as stroke.set), type's stroked characters; objects without a stroke, and a Live Paint group's faces, are left alone. With nothing selected (and no ids), the weight of the next object drawn, and so while the Live Paint Bucket is the active tool and no ids or id are given (a null one counts as none), or `defaultsOnly: true` is given. On a path directly in a graph series, the graph also stores the new weight of the topmost visible stroke, and on a graph label the new weight of its characters' stroke or its stroke row for every label of its kind, and on a graph's axis line, tick mark or radar ring its rows for every line of its kind (docs/mcp.md) → {objects}",
             has_doc,
             |s, p| stroke_step(s, p, true)
         ),
@@ -53,7 +53,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stroke Options",
             [],
             None,
-            "{arrowScale?: [start %, end %], swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (selected type paths without non-null ids or id edit their own stroke rows, as stroke.set; with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, a null ids or id counting as none; without item, a Live Paint group's edges take them and its faces are left alone)",
+            "{arrowScale?: [start %, end %], swapArrows?: bool, flipProfile?: \"along\"|\"across\", brush?: name|null, item?: stroke item index|null, aligned?: bool (as stroke.set), ids?|id?, defaultsOnly?: bool (as stroke.set; refused with brush), target?: \"object\"|\"contents\"} Stroke panel extras (selected type paths without non-null ids or id edit their own stroke rows, as stroke.set; with nothing selected, all but brush set up the next object drawn, and so while the Live Paint Bucket is the active tool, or with `defaultsOnly: true`, and no ids, id, item or brush are given, a null ids or id counting as none; without item, a group's or layer's own stroke takes them when it has one and `target` is not \"contents\", as stroke.set, except with brush, which goes to the objects in it; a Live Paint group's edges take them and its faces are left alone)",
             has_doc,
             stroke_advanced
         ),
@@ -230,21 +230,49 @@ fn no_targets(ids: &[vectorcraft_doc::NodeId], p: &Value) -> bool {
     ids.is_empty() && p.get("ids").is_none() && p.get("id").is_none()
 }
 
-/// The objects `stroke.set` edits with no `item`: a selected group or layer with a stroke row of
-/// its own edits that row, as the Stroke panel does with the group targeted (#6739); the other
-/// targets reach their painted leaves, as before (a Live Paint group's edges, not its faces).
+/// Is `n` a group or layer whose own stroke row the Stroke panel edits when it is selected (#6739)? A
+/// Live Paint group's stroke is its edges' strokes, also when it has a stroke row of its own.
+fn has_own_stroke(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
+        && !n.is_compound_shape()
+        && n.appearance.stroke().is_some()
+        && !is_live_paint(n)
+}
+
+/// The objects whose top strokes `stroke.set` edits for a selected `n` (a selected member of a
+/// compound gives its [`appearance_owner`] here), which the Stroke panel shows: `n` when it
+/// [`has_own_stroke`], else the objects the Stroke proxy shows ([`painted`]).
+fn edited_by_stroke_set<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+    if has_own_stroke(n) {
+        out.push(n);
+    } else {
+        painted(n, true, true, out);
+    }
+}
+
+/// The objects a Stroke panel command edits (`item`: its target among their rows), and whether it
+/// left out an object inside a Live Paint group ([`ItemTarget::targets_and_skipped`]). On the top
+/// stroke these are [`own_stroke_or_leaves`], or the painted leaves with `target: "contents"`. Each
+/// object is listed once, so a step or a swap changes an object given twice once.
+fn stroke_targets(s: &Session, p: &Value, item: ItemTarget) -> Result<(Vec<vectorcraft_doc::NodeId>, bool)> {
+    if item != ItemTarget::Top || targets_contents(p)? {
+        return item.targets_and_skipped(s, p, false);
+    }
+    let skipped = !live_paint_parts_skipped(&s.doc()?.doc, &super::targets(s, p)?, false).is_empty();
+    let mut ids = own_stroke_or_leaves(s, p)?;
+    let mut seen = std::collections::HashSet::new();
+    ids.retain(|id| seen.insert(*id));
+    Ok((ids, skipped))
+}
+
+/// The objects the Stroke panel's commands edit with no `item`: a selected group or layer with a stroke
+/// row of its own edits that row ([`has_own_stroke`]); the other targets reach their painted leaves (a
+/// Live Paint group's edges, not its faces).
 fn own_stroke_or_leaves(s: &Session, p: &Value) -> Result<Vec<vectorcraft_doc::NodeId>> {
     let picked = super::targets(s, p)?;
     let d = &s.doc()?.doc;
-    // A Live Paint group's stroke is its edges' strokes, also when it has a stroke row of its own.
-    let own = |id: &vectorcraft_doc::NodeId| {
-        d.node(*id).is_some_and(|n| {
-            matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. })
-                && !n.is_compound_shape()
-                && n.appearance.stroke().is_some()
-                && !is_live_paint(n)
-        })
-    };
+    // A group in a compound shape takes its options on the compound shape, which draws it.
+    let own = |id: &vectorcraft_doc::NodeId| d.node(*id).is_some_and(|n| has_own_stroke(n) && appearance_owner(d, n).id == n.id);
     let (mut out, rest): (Vec<_>, Vec<_>) = picked.into_iter().partition(own);
     let faces = live_paint_parts_skipped(d, &rest, false);
     // A leaf already listed is skipped; a set keeps this linear in the number of leaves.
@@ -268,21 +296,8 @@ fn stroke_set(s: &mut Session, p: &Value) -> Result<Value> {
     // Selected type paths take the stroke options on their own stroke, not their characters.
     let type_paths = if bucket { vec![] } else { super::typepath::targets(s, p)? };
     let item = item_target(s, p, C)?.of_kind(s, false);
-    let mut ids = if bucket || !type_paths.is_empty() {
-        vec![]
-    } else if item == ItemTarget::Top {
-        own_stroke_or_leaves(s, p)?
-    } else {
-        item.targets_for(s, p, false)?
-    };
     // A Live Paint group without edges was still selected or given: the options do not go to new art.
-    let live_paint = !bucket
-        && type_paths.is_empty()
-        && if item == ItemTarget::Top {
-            !live_paint_parts_skipped(&s.doc()?.doc, &super::targets(s, p)?, false).is_empty()
-        } else {
-            !super::appearance::contents_skipped(s, p, false)?.is_empty()
-        };
+    let (mut ids, live_paint) = if bucket || !type_paths.is_empty() { (vec![], false) } else { stroke_targets(s, p, item)? };
     let new_art = bucket || (no_targets(&ids, p) && !live_paint && type_paths.is_empty());
     let given = !ids.is_empty() || live_paint;
     // The art of a graph design in a series keeps the design's stroke.
@@ -458,7 +473,7 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
         })?;
         return Ok(json!({"objects": objects}));
     }
-    let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
+    let (ids, skipped) = if bucket { (vec![], false) } else { stroke_targets(s, p, item)? };
     if bucket || (no_targets(&ids, p) && !skipped) {
         let w = step_weight(s.paint.stroke_width, unit, up);
         s.paint.stroke_width = w;
@@ -491,26 +506,15 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
 }
 
 impl Session {
-    /// Which Stroke panel values differ, resolving selected type paths' active stroke row as
-    /// `stroke.set` does. Without a document, returns no mixed values.
-    pub fn stroke_mixed(&self) -> StrokeMixed {
-        let Some(st) = self.active() else { return StrokeMixed::default() };
-        let item = if st.selection.is_type_paths() {
-            super::typepath::item(self, &json!({}), &st.selection.objects, false, "stroke.set").ok().flatten()
-        } else {
-            None
-        };
-        st.stroke_mixed_at(item)
-    }
-
     /// Units > Stroke (Preferences): the unit stroke weights and dash lengths show in.
     pub fn stroke_unit(&self) -> Unit {
         self.unit(crate::units::Measure::Stroke)
     }
 
-    /// The stroke the Stroke panel, the Control bar and the Properties panel show, picked as the
-    /// Stroke proxy picks its paint: the Appearance panel's active item when it is a stroke, else
-    /// the first selected object's (a group's first painted object's, a Live Paint group's first
+    /// The stroke the Stroke panel, the Control bar and the Properties panel show, the one
+    /// `stroke.set` edits: the Appearance panel's active item when it is a stroke, else
+    /// the first selected object's (a group's own, or without one its first painted object's; for a
+    /// path of a compound path or compound shape, the compound's; a Live Paint group's first
     /// edge's, or the next selected object's when a Live Paint group has no edge) top stroke, type's
     /// first run's character stroke; with an object of a dynamic symbol instance selected
     /// ([`DocState::selected_symbol_part`]), that object's as the instance draws it; with nothing
@@ -541,9 +545,9 @@ impl Session {
         // with the group, wherever it is in the selection.
         let covered = st.selection_live_paint_covered(&st.selection.objects);
         for id in st.selection.objects.iter().filter(|id| !covered.contains(*id)) {
-            let Some(n) = st.doc.node(*id) else { continue };
+            let Some(n) = st.doc.node(*id).map(|n| appearance_owner(&st.doc, n)) else { continue };
             let mut nodes = vec![];
-            painted(n, true, true, &mut nodes);
+            edited_by_stroke_set(n, &mut nodes);
             if let Some(n) = nodes.first() {
                 return node_stroke(n);
             }
@@ -552,6 +556,29 @@ impl Session {
             }
         }
         None
+    }
+
+    /// Returns the stroke of the object whose paint the Stroke proxy shows ([`Session::proxy_source`]).
+    /// A group with a stroke of its own gives paints to its contents, unlike the Stroke panel's
+    /// options ([`Session::shown_stroke`]). Where the proxy shows the paint for new art, this returns
+    /// that stroke. Returns `None` without a document, for an object without a stroke, or
+    /// when the selection has no object that takes a stroke, such as an empty group or a Live Paint
+    /// group without edges.
+    pub(crate) fn proxy_stroke(&self) -> Option<StrokeLayer> {
+        match self.proxy_source(true) {
+            Some((n, Some(item))) => n.appearance.stroke_at(Some(item)).cloned(),
+            Some((n, None)) => node_stroke(&n),
+            None if self.active()?.selection.objects.is_empty() || self.tool_paints(true) => Some(self.new_art_stroke()),
+            None => None,
+        }
+    }
+
+    /// Returns how the gradient of the stroke behind the Stroke proxy lies on it, as set by
+    /// `paint.editGradient {strokeMode}`. Returns `None` without a document, for an object without a stroke, or
+    /// when the selection has no object that takes a stroke, such as an empty group or a Live Paint
+    /// group without edges.
+    pub fn proxy_stroke_mode(&self) -> Option<StrokeGradientMode> {
+        self.proxy_stroke().map(|st| st.gradient_mode)
     }
 
     /// Do all the strokes that `stroke.set` edits without `ids` or `item` draw with a brush
@@ -595,6 +622,35 @@ impl Session {
             .is_some_and(|strokes| strokes.iter().any(|s| s.profile.is_some()))
     }
 
+    /// Returns which values the strokes that `stroke.set` edits do not share and whether they can align.
+    /// An active stroke row follows the same targeting as the edit. It returns the default without a document.
+    pub fn stroke_mixed(&self) -> StrokeMixed {
+        let Some(st) = self.active() else { return StrokeMixed::default() };
+        if st.selection.is_type_paths() {
+            let item = super::typepath::item(self, &json!({}), &st.selection.objects, false, "stroke.set").ok().flatten();
+            return st.stroke_mixed_at(item);
+        }
+        let mixed = st.stroke_mixed();
+        let Ok(item) = item_target(self, &json!({}), "stroke.set") else { return mixed };
+        if item.of_kind(self, false) == ItemTarget::Top {
+            return mixed;
+        }
+        let Some(targets) = self.edited_stroke_targets() else { return mixed };
+        let mut strokes = vec![];
+        let mut can_align = true;
+        for (n, row) in targets {
+            can_align &= matches!(n.kind, NodeKind::Text(_)) || encloses(n);
+            if row.is_none()
+                && let NodeKind::Text(t) = &n.kind
+            {
+                strokes.extend(text_strokes(t));
+            } else {
+                strokes.extend(n.appearance.stroke_at(row).cloned());
+            }
+        }
+        compare_strokes(&strokes, can_align)
+    }
+
     /// The strokes that `stroke.set` edits without `ids` or `item`, one for each target, `None` for
     /// a target without a stroke row (see [`Session::brushed_strokes_profiled`]). Type without an
     /// active Appearance row is skipped with `skip_type`, and makes the result `None` without it.
@@ -617,17 +673,8 @@ impl Session {
                 })
                 .collect();
         }
-        let p = json!({});
-        let item = item_target(self, &p, C).ok()?.of_kind(self, false);
-        let ids = if item == ItemTarget::Top { own_stroke_or_leaves(self, &p).ok()? } else { item.targets(self, &p).ok()? };
-        let mut ids = super::appearance::drop_design_art_rows(self, ids, item, false, C).ok()?;
-        if item == ItemTarget::Top {
-            ids.retain(|id| !matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Image(_) | NodeKind::SymbolInstance { .. })));
-        }
         let mut strokes = vec![];
-        for (id, each) in ids.iter().zip(item.each_target(self, &ids)) {
-            let n = st.doc.node(*id)?;
-            let row = each?.resolve(&n.appearance, false, C).ok()?;
+        for (n, row) in self.edited_stroke_targets()? {
             if row.is_none() && matches!(n.kind, NodeKind::Text(_)) {
                 if skip_type {
                     continue;
@@ -637,6 +684,29 @@ impl Session {
             strokes.push(n.appearance.stroke_at(row).map(Cow::Borrowed));
         }
         Some(strokes)
+    }
+
+    /// Returns each target node and the row that `stroke.set` edits without `ids` or `item`.
+    fn edited_stroke_targets(&self) -> Option<Vec<(&Node, Option<usize>)>> {
+        const C: &str = "stroke.set";
+        let st = self.active()?;
+        if st.selected_symbol_part().is_some() {
+            return None;
+        }
+        let p = json!({});
+        let item = item_target(self, &p, C).ok()?.of_kind(self, false);
+        let ids = if item == ItemTarget::Top { own_stroke_or_leaves(self, &p).ok()? } else { item.targets(self, &p).ok()? };
+        let mut ids = super::appearance::drop_design_art_rows(self, ids, item, false, C).ok()?;
+        if item == ItemTarget::Top {
+            ids.retain(|id| !matches!(st.doc.node(*id).map(|n| &n.kind), Some(NodeKind::Image(_) | NodeKind::SymbolInstance { .. })));
+        }
+        let mut targets = vec![];
+        for (id, each) in ids.iter().zip(item.each_target(self, &ids)) {
+            let n = st.doc.node(*id)?;
+            let row = each?.resolve(&n.appearance, false, C).ok()?;
+            targets.push((n, row));
+        }
+        Some(targets)
     }
 }
 
@@ -651,9 +721,22 @@ impl DocState {
         self.stroke_mixed_at(None)
     }
 
-    /// Compare selected strokes, using `item` for type path strokes and their top strokes when
-    /// it is absent. Other selection kinds retain their ordinary stroke inspection.
+    /// Compare selected strokes, using `item` for type path strokes and their top strokes when absent.
     fn stroke_mixed_at(&self, item: Option<usize>) -> StrokeMixed {
+        self.stroke_mixed_of_at(edited_by_stroke_set, item)
+    }
+
+    /// Whether the weights of the strokes the Stroke proxy shows ([`painted`]) differ.
+    pub(crate) fn proxy_weight_mixed(&self) -> bool {
+        self.stroke_mixed_of(|n, out| painted(n, true, true, out)).weight
+    }
+
+    /// [`DocState::stroke_mixed`] of the objects `read` lists for each selected object.
+    fn stroke_mixed_of(&self, read: impl for<'a> Fn(&'a Node, &mut Vec<&'a Node>)) -> StrokeMixed {
+        self.stroke_mixed_of_at(read, None)
+    }
+
+    fn stroke_mixed_of_at(&self, read: impl for<'a> Fn(&'a Node, &mut Vec<&'a Node>), item: Option<usize>) -> StrokeMixed {
         let part = self.selected_symbol_part();
         let mut nodes = vec![];
         let type_paths = self.selection.is_type_paths();
@@ -663,13 +746,17 @@ impl DocState {
         if type_paths {
             nodes.extend(shapes.iter());
         } else if let Some(part) = &part {
-            painted(part, true, true, &mut nodes);
+            read(part, &mut nodes);
         } else {
             let selected: Vec<&Node> = self.selection.objects.iter().filter_map(|id| self.doc.node(*id)).collect();
             // The faces and edges of the selected Live Paint groups: selected as well, they count with their group's.
             let covered = self.selection_live_paint_covered(&self.selection.objects);
+            let mut seen = std::collections::HashSet::new();
             for n in selected.into_iter().filter(|n| !covered.contains(&n.id)) {
-                painted(n, true, true, &mut nodes);
+                let owner = appearance_owner(&self.doc, n);
+                if seen.insert(owner.id) {
+                    read(owner, &mut nodes);
+                }
             }
         }
         let mut strokes = vec![];
@@ -678,7 +765,7 @@ impl DocState {
             match &n.kind {
                 NodeKind::Text(t) => {
                     // The characters' stroke aligns to the glyph outlines, which are closed.
-                    strokes.extend(t.runs.iter().map(|r| r.style.stroke_layer()));
+                    strokes.extend(text_strokes(t));
                 }
                 _ => {
                     can_align &= encloses(n);
@@ -686,25 +773,43 @@ impl DocState {
                 }
             }
         }
-        let Some((first, rest)) = strokes.split_first() else { return StrokeMixed { can_align, ..Default::default() } };
-        let differs = |same: fn(&StrokeLayer, &StrokeLayer) -> bool| rest.iter().any(|s| !same(first, s));
-        StrokeMixed {
-            weight: differs(|a, b| a.width == b.width),
-            cap: differs(|a, b| a.cap == b.cap),
-            join: differs(|a, b| a.join == b.join),
-            miter_limit: differs(|a, b| a.miter_limit == b.miter_limit),
-            align: differs(|a, b| a.align == b.align),
-            dash: differs(|a, b| a.dash == b.dash),
-            can_align,
-        }
+        compare_strokes(&strokes, can_align)
     }
+}
+
+/// Which values `strokes` do not share, with `can_align` for whether Align Stroke applies to them.
+fn compare_strokes(strokes: &[StrokeLayer], can_align: bool) -> StrokeMixed {
+    let Some((first, rest)) = strokes.split_first() else { return StrokeMixed { can_align, ..Default::default() } };
+    let differs = |same: fn(&StrokeLayer, &StrokeLayer) -> bool| rest.iter().any(|s| !same(first, s));
+    StrokeMixed {
+        weight: differs(|a, b| a.width == b.width),
+        cap: differs(|a, b| a.cap == b.cap),
+        join: differs(|a, b| a.join == b.join),
+        miter_limit: differs(|a, b| a.miter_limit == b.miter_limit),
+        align: differs(|a, b| a.align == b.align),
+        dash: differs(|a, b| a.dash == b.dash),
+        can_align,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Counts nodes visited by stroke alignment checks on this thread.
+    pub(crate) static ENCLOSURE_NODES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Does `n` enclose an area a stroke can be aligned inside or outside of (no open path)?
 fn encloses(n: &Node) -> bool {
+    #[cfg(test)]
+    ENCLOSURE_NODES_READ.with(|c| c.set(c.get() + 1));
     match &n.kind {
         NodeKind::Path { path, .. } => path.is_closed(),
         NodeKind::Compound { children, .. } => children.iter().all(|c| encloses(c)),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if !n.is_compound_shape() => {
+            let mut nodes = vec![];
+            painted(n, true, true, &mut nodes);
+            nodes.into_iter().all(encloses)
+        }
         _ => true,
     }
 }
@@ -784,7 +889,12 @@ fn stroke_advanced(s: &mut Session, p: &Value) -> Result<Value> {
         })?;
         return ok();
     }
-    let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
+    // A brush goes to the strokes brush.apply gives it to: a group's contents, not its own stroke.
+    let (ids, skipped) = match &brush {
+        _ if bucket => (vec![], false),
+        Some(_) => item.targets_and_skipped(s, p, false)?,
+        None => stroke_targets(s, p, item)?,
+    };
     let new_art = bucket || (no_targets(&ids, p) && !skipped);
     // The art of a graph design in a series keeps the design's stroke.
     let ids = super::appearance::drop_design_art_rows(s, ids, item, false, C)?;

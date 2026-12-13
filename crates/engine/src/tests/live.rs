@@ -170,7 +170,8 @@ fn blend_options_refuse_a_number_given_as_text() {
         ("steps", json!({"steps": "4"})),
         ("value", json!({"spacing": "steps", "value": "4"})),
         ("distance", json!({"distance": "20"})),
-        ("distance", json!({"spacing": "distance", "value": null, "distance": "20"})),
+        ("distance", json!({"spacing": "distance", "distance": "20"})),
+        ("value", json!({"spacing": "steps", "value": null})),
     ];
     for (key, p) in &calls {
         refuses_non_number(&mut s, "object.blend.options", p, key);
@@ -186,21 +187,21 @@ fn blend_options_refuse_a_number_given_as_text() {
 
 /// Make and Blend Options refuse a `smooth` given as text or as another value that is not true or
 /// false, also beside Specified Steps: Make makes no blend, and the selected blend and the options new
-/// blends start with keep their spacing. Null is read as `smooth` left out, and true still gives
-/// Smooth Color.
+/// blends start with keep their spacing. So is a null, and true still gives Smooth Color.
 #[test]
 fn blend_make_and_options_refuse_a_smooth_given_as_text() {
     let mut s = session();
     let (a, b) = (rect(&mut s, 0.0, 0.0, 10.0, 10.0), rect(&mut s, 100.0, 0.0, 10.0, 10.0));
     sel(&mut s, &[a, b]);
     let n = undo_len(&s);
-    let calls = [json!({"smooth": "true"}), json!({"smooth": 1}), json!({"steps": 4, "smooth": "false"}), json!({"smooth": [true]})];
+    let calls =
+        [json!({"smooth": "true"}), json!({"smooth": 1}), json!({"steps": 4, "smooth": "false"}), json!({"smooth": [true]}), json!({"smooth": null})];
     for p in &calls {
         refuses_non_boolean(&mut s, "object.blend.make", p, "smooth");
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "not blended");
-    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3, "smooth": null})).unwrap());
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
     let n = undo_len(&s);
     for p in &calls {
         refuses_non_boolean(&mut s, "object.blend.options", p, "smooth");
@@ -776,8 +777,8 @@ fn envelope_options_and_edit_contents() {
 }
 
 /// Edit Contents refuses an `editing` given as text or as another value that is not true or false,
-/// and the envelope, the selection and the undo history stay as they were; a null `editing` toggles,
-/// as a missing one does.
+/// and the envelope, the selection and the undo history stay as they were; so does a null
+/// `editing`. A missing one toggles.
 #[test]
 fn envelope_edit_contents_refuses_editing_given_as_text() {
     let mut s = session();
@@ -785,11 +786,11 @@ fn envelope_edit_contents_refuses_editing_given_as_text() {
     sel(&mut s, &[a]);
     let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 50})).unwrap());
     let before = (node(&s, e), undo_len(&s), s.doc().unwrap().selection.objects.clone());
-    for p in [json!({"editing": "true"}), json!({"editing": 1}), json!({"editing": "false"}), json!({"editing": [true]})] {
+    for p in [json!({"editing": "true"}), json!({"editing": 1}), json!({"editing": "false"}), json!({"editing": [true]}), json!({"editing": null})] {
         refuses_non_boolean(&mut s, "object.envelope.editContents", &p, "editing");
         assert_eq!((node(&s, e), undo_len(&s), s.doc().unwrap().selection.objects.clone()), before, "{p}");
     }
-    let r = s.execute("object.envelope.editContents", &json!({"editing": null})).unwrap();
+    let r = s.execute("object.envelope.editContents", &json!({})).unwrap();
     assert_eq!((r["editing"].clone(), s.doc().unwrap().selection.objects.clone()), (json!(true), vec![a]));
 }
 
@@ -862,32 +863,38 @@ fn envelope_reset_with_mesh_refuses_a_number_given_as_text() {
 
 /// Make with Warp and Reset with Warp refuse a `horizontal` given as text or as another value that
 /// is not true or false, also beside an `orientation`, and Reset with Mesh refuses such a
-/// `maintainShape`: no envelope is made, and a warp envelope keeps its warp. Null is read as the key
-/// left out.
+/// `maintainShape`: no envelope is made, and a warp envelope keeps its warp. So is a null.
 #[test]
 fn envelope_make_and_reset_refuse_a_boolean_given_as_text() {
     let mut s = session();
     let a = text_rect(&mut s);
     sel(&mut s, &[a]);
     let n = undo_len(&s);
-    let warps = [json!({"horizontal": "false"}), json!({"style": "arch", "horizontal": 0}), json!({"orientation": "vertical", "horizontal": "true"})];
+    let warps = [
+        json!({"horizontal": "false"}),
+        json!({"style": "arch", "horizontal": 0}),
+        json!({"orientation": "vertical", "horizontal": "true"}),
+        json!({"style": "arc", "horizontal": null}),
+    ];
     for p in &warps {
         refuses_non_boolean(&mut s, "object.envelope.makeWithWarp", p, "horizontal");
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "not enveloped");
-    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 50, "horizontal": null})).unwrap());
+    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 50})).unwrap());
     let (before, n) = (node(&s, e), undo_len(&s));
     for p in &warps {
         refuses_non_boolean(&mut s, "object.envelope.resetWithWarp", p, "horizontal");
     }
-    for p in [json!({"maintainShape": "false"}), json!({"rows": 2, "cols": 2, "maintainShape": 0})] {
+    for p in
+        [json!({"maintainShape": "false"}), json!({"rows": 2, "cols": 2, "maintainShape": 0}), json!({"rows": 2, "cols": 2, "maintainShape": null})]
+    {
         refuses_non_boolean(&mut s, "object.envelope.resetWithMesh", &p, "maintainShape");
     }
     assert_eq!((node(&s, e), undo_len(&s)), (before, n), "nothing changed");
     s.execute("object.envelope.resetWithWarp", &json!({"horizontal": false})).unwrap();
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::Warp { horizontal: false, .. })));
-    s.execute("object.envelope.resetWithMesh", &json!({"rows": 2, "cols": 2, "maintainShape": null})).unwrap();
+    s.execute("object.envelope.resetWithMesh", &json!({"rows": 2, "cols": 2})).unwrap();
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::Mesh { rows: 2, cols: 2, .. })));
 }
 
@@ -915,8 +922,8 @@ fn envelope_options_refuse_a_number_given_as_text() {
 
 /// Envelope Options refuses Anti-Alias, the three Distort options or a warp's `horizontal` given as
 /// text or as another value that is not true or false, for a selected warp envelope, a selected mesh
-/// envelope and the options new envelopes get, and changes none of them; null keeps the current
-/// value, as a missing key does.
+/// envelope and the options new envelopes get, and changes none of them; so does a null. A missing
+/// key keeps the current value.
 #[test]
 fn envelope_options_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -932,6 +939,7 @@ fn envelope_options_refuse_a_boolean_given_as_text() {
         ("distortLinearGradients", json!({"distortLinearGradients": "true"})),
         ("distortPatternFills", json!({"distortPatternFills": [true]})),
         ("horizontal", json!({"horizontal": "false"})),
+        ("distortAppearance", json!({"distortAppearance": null})),
     ];
     for ids in [vec![warp], vec![mesh], vec![]] {
         sel(&mut s, &ids);
@@ -943,13 +951,14 @@ fn envelope_options_refuse_a_boolean_given_as_text() {
     }
     assert_eq!(s.envelope_defaults, None, "the options new envelopes get stayed");
     sel(&mut s, &[warp]);
-    s.execute("object.envelope.options", &json!({"antiAlias": false, "distortAppearance": null, "horizontal": null})).unwrap();
+    s.execute("object.envelope.options", &json!({"antiAlias": false})).unwrap();
     assert!(matches!(&node(&s, warp).kind, NodeKind::Envelope { options, .. } if !options.anti_alias && options.distort_appearance));
 }
 
 /// Make with Warp, Reset with Warp and Envelope Options refuse a warp `style` that is not text or
 /// names no warp, and an `orientation` other than horizontal or vertical: no envelope is made, a
-/// warp envelope keeps its warp, and no undo step is added. Null is read as the key left out.
+/// warp envelope keeps its warp, and no undo step is added. A null `style` is refused too; a null
+/// `orientation` is read as the key left out.
 #[test]
 fn envelope_warps_refuse_an_invalid_style_or_orientation() {
     let mut s = session();
@@ -960,16 +969,18 @@ fn envelope_warps_refuse_an_invalid_style_or_orientation() {
         (json!({"style": 5}), "`style` must be a string"),
         (json!({"style": ["arch"], "bend": 40}), "`style` must be a string"),
         (json!({"style": "foo"}), "unknown warp style `foo`"),
+        (json!({"orientation": null}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": 1}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": true, "horizontal": true}), "`orientation` must be one of horizontal, vertical"),
         (json!({"orientation": "diagonal"}), "`orientation` must be one of horizontal, vertical"),
+        (json!({"style": null}), "`style` must be a string"),
     ];
     for (p, want) in &calls {
         refuses_with(&mut s, "object.envelope.makeWithWarp", p, want);
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "not enveloped");
-    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": null, "orientation": null, "bend": 30})).unwrap());
+    let e = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"bend": 30})).unwrap());
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { kind, .. }
         if matches!(&**kind, EnvelopeKind::Warp { style, horizontal: true, .. } if style == "arc")));
     let (before, n) = (node(&s, e), undo_len(&s));
@@ -997,7 +1008,12 @@ fn envelope_options_refuse_a_preserve_shape_that_is_not_text() {
     let a = text_rect(&mut s);
     sel(&mut s, &[a]);
     let e = id_of(&s.execute("object.envelope.makeWithMesh", &json!({"rows": 2, "cols": 2})).unwrap());
-    let calls = [json!({"preserveShape": 1}), json!({"preserveShape": true, "antiAlias": false}), json!({"preserveShape": ["transparency"]})];
+    let calls = [
+        json!({"preserveShape": 1}),
+        json!({"preserveShape": true, "antiAlias": false}),
+        json!({"preserveShape": ["transparency"]}),
+        json!({"preserveShape": null, "antiAlias": false}),
+    ];
     for ids in [vec![e], vec![]] {
         sel(&mut s, &ids);
         let before = (node(&s, e), undo_len(&s));
@@ -1009,7 +1025,7 @@ fn envelope_options_refuse_a_preserve_shape_that_is_not_text() {
     assert_eq!(s.envelope_defaults, None, "the options new envelopes get stayed");
     sel(&mut s, &[e]);
     s.execute("object.envelope.options", &json!({"preserveShape": "transparency"})).unwrap();
-    s.execute("object.envelope.options", &json!({"preserveShape": null, "antiAlias": false})).unwrap();
+    s.execute("object.envelope.options", &json!({"antiAlias": false})).unwrap();
     assert!(matches!(&node(&s, e).kind, NodeKind::Envelope { options, .. }
         if options.preserve_shape == PreserveShape::Transparency && !options.anti_alias));
 }
@@ -1349,7 +1365,7 @@ fn mesh_commands_refuse_an_index_or_count_that_is_not_a_whole_number() {
 }
 
 /// Create Gradient Mesh refuses rows, columns or a highlight given as text, and an `at` that is not
-/// two numbers, and makes no mesh; `at: [50, 40]` with a null highlight makes one.
+/// two numbers, and makes no mesh; so does a null highlight. `at: [50, 40]` alone makes one.
 #[test]
 fn mesh_create_refuses_a_number_given_as_text() {
     let mut s = session();
@@ -1361,6 +1377,7 @@ fn mesh_create_refuses_a_number_given_as_text() {
         ("cols", json!({"cols": "2"})),
         ("columns", json!({"columns": "2"})),
         ("highlight", json!({"appearance": "center", "highlight": "50"})),
+        ("highlight", json!({"at": [50, 40], "highlight": null})),
     ] {
         refuses_non_number(&mut s, "object.mesh.create", &p, key);
     }
@@ -1370,7 +1387,7 @@ fn mesh_create_refuses_a_number_given_as_text() {
     }
     assert_eq!(undo_len(&s), n, "nothing changed");
     assert!(matches!(node(&s, a).kind, NodeKind::Path { .. }), "still a path");
-    s.execute("object.mesh.create", &json!({"at": [50, 40], "highlight": null})).unwrap();
+    s.execute("object.mesh.create", &json!({"at": [50, 40]})).unwrap();
     assert_eq!((mesh_of(&s, a).rows, mesh_of(&s, a).cols), (2, 2));
 }
 
@@ -1780,4 +1797,156 @@ fn cmyk_mesh_point_colour_keeps_k() {
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(fills.iter().all(|f| f.len() == 4 && f[0] < 1.5 / 255.0), "no cyan from a CMY black: {fills:?}");
     assert!(fills.iter().any(|f| f[3] > 0.8), "the black corner prints on K: {fills:?}");
+}
+
+/// A CMYK document with spot swatch `Gold` and a 1 × 1 mesh made from a 37% tint of it.
+fn gold_mesh() -> (Session, NodeId) {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 226.77, "height": 170.08, "colorMode": "cmyk"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Gold", "color": {"c": 0, "m": 20, "y": 80, "k": 10}, "spot": true})).unwrap();
+    let a = rect(&mut s, 28.35, 28.35, 170.08, 113.39);
+    s.execute("paint.setStroke", &json!({"ids": [a.0], "none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": [a.0], "swatch": "Gold", "tint": 37})).unwrap();
+    s.execute("object.mesh.create", &json!({"ids": [a.0], "rows": 1, "cols": 1})).unwrap();
+    (s, a)
+}
+
+/// The spot swatch `gold_mesh`'s mesh keeps, from its first point.
+fn mesh_link(s: &Session, a: NodeId) -> (Color, Option<String>, f32) {
+    let q = mesh_of(s, a).points[0].clone();
+    (q.color, q.swatch, q.tint)
+}
+
+/// Whether `document.exportPdf` writes a `Gold` plate (with no warnings).
+fn pdf_has_gold(s: &mut Session) -> bool {
+    let v = s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap();
+    assert_eq!(v["warnings"], json!([]));
+    let bytes = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    text.contains("/Separation/Gold") || text.contains("/Separation /Gold")
+}
+
+/// A mesh made from a tint of a spot swatch stays linked to it: an edit of the swatch recolors
+/// the points at their tint, and the PDF writes them on the swatch's own plate.
+#[test]
+fn a_mesh_of_a_spot_tint_follows_its_swatch_and_prints_on_its_plate() {
+    let (mut s, a) = gold_mesh();
+    let base = s.doc().unwrap().doc.global_color("Gold").unwrap();
+    assert_eq!(mesh_link(&s, a), (base.tinted(0.37), Some("Gold".into()), 0.37));
+    assert!(pdf_has_gold(&mut s));
+    let (inks, _) = pdf_fill_colours(&mut s);
+    let Color::Cmyk { m, y, k, .. } = base.tinted(0.37) else { panic!("{base:?}") };
+    assert!(inks.iter().any(|f| f.len() == 4 && (f[1] - m).abs() < 0.01 && (f[2] - y).abs() < 0.01 && (f[3] - k).abs() < 0.01), "{inks:?}");
+
+    let r = s.execute("swatch.edit", &json!({"name": "Gold", "color": {"c": 90, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(r["relinked"], 4, "each of the mesh's points");
+    let base = s.doc().unwrap().doc.global_color("Gold").unwrap();
+    assert_eq!(mesh_link(&s, a), (base.tinted(0.37), Some("Gold".into()), 0.37));
+    assert!(pdf_has_gold(&mut s));
+
+    // See-through points, and Expand, are written as flat pieces on the same plate.
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "opacity": 0.5})).unwrap();
+    assert_eq!(mesh_link(&s, a).1.as_deref(), Some("Gold"), "an opacity leaves the color");
+    assert!(pdf_has_gold(&mut s));
+    sel(&mut s, &[a]);
+    s.execute("object.mesh.expand", &json!({})).unwrap();
+    assert!(pdf_has_gold(&mut s));
+}
+
+/// The colors a spot mesh's separations read carry the swatch link, a deleted swatch unlinks
+/// them, and a pasted mesh brings its swatch along.
+#[test]
+fn a_spot_meshs_link_reaches_separations_paste_and_delete_swatch() {
+    let (mut s, a) = gold_mesh();
+    let mut links = vec![];
+    let mut n = node(&s, a);
+    vectorcraft_doc::inks::map_node_colors(&mut n, &mut |c, link| {
+        links.push(link.map(|(name, tint)| (name.to_string(), tint)));
+        *c
+    });
+    assert!(links.len() >= 4 && links.iter().all(|l| *l == Some(("Gold".into(), 0.37))), "{links:?}");
+
+    sel(&mut s, &[a]);
+    s.execute("edit.copy", &json!({})).unwrap();
+    s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+    s.execute("edit.paste", &json!({})).unwrap();
+    assert!(s.doc().unwrap().doc.swatch("Gold").is_some_and(|w| w.spot), "the swatch came along");
+    let pasted = s.doc().unwrap().selection.objects[0];
+    assert_eq!(mesh_link(&s, pasted).1.as_deref(), Some("Gold"));
+
+    let before = mesh_link(&s, pasted).0;
+    s.execute("swatch.delete", &json!({"names": ["Gold"]})).unwrap();
+    assert_eq!(mesh_link(&s, pasted), (before, None, 1.0));
+}
+
+/// Mesh points take a swatch's link from `paint.setFill` and from the `swatch` of
+/// `object.mesh.setPointColor` and `object.mesh.addLine`; a plain color drops it.
+#[test]
+fn mesh_points_take_and_drop_swatch_links() {
+    let (mut s, a) = gold_mesh();
+    let links = |s: &Session| mesh_of(s, a).points.iter().map(|q| q.swatch.clone().map(|n| (n, q.tint))).collect::<Vec<_>>();
+    let gold = |t: f32| Some(("Gold".to_string(), t));
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}})).unwrap();
+    assert_eq!(links(&s), [None, gold(0.37), gold(0.37), gold(0.37)]);
+    // A spot ink next to a process ink: both go in one DeviceN space.
+    let v = s.execute("document.exportPdf", &json!({"compression": {"compressText": false}})).unwrap();
+    assert_eq!(v["warnings"], json!([]));
+    let text = String::from_utf8_lossy(&vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap()).into_owned();
+    assert!(text.contains("/DeviceN [/Cyan /Gold]") || text.contains("/DeviceN[/Cyan/Gold]"), "no DeviceN space of Cyan and Gold");
+
+    s.execute("object.mesh.setPointColor", &json!({"id": a.0, "index": 0, "swatch": "Gold", "tint": 80})).unwrap();
+    assert_eq!(links(&s), [gold(0.8), gold(0.37), gold(0.37), gold(0.37)]);
+    for bad in [json!({"tint": 80}), json!({"swatch": "None such"}), json!({"swatch": 3}), json!({"swatch": "Gold", "tint": "80"})] {
+        let mut p = json!({"id": a.0, "index": 0});
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert!(s.execute("object.mesh.setPointColor", &p).is_err(), "{bad}");
+    }
+    let r = s.execute("object.mesh.addLine", &json!({"id": a.0, "x": 100, "y": 80, "swatch": "Gold", "tint": 10})).unwrap();
+    let i = r["index"].as_u64().unwrap() as usize;
+    assert_eq!(links(&s)[i], gold(0.1));
+    assert!(links(&s).iter().all(Option::is_some), "the new lines' points keep the ink: {:?}", links(&s));
+
+    // The point picked with the Mesh tool.
+    sel(&mut s, &[a]);
+    let v = ViewInfo::default();
+    s.select_tool("mesh", v).unwrap();
+    let q = mesh_of(&s, a).points[0].p;
+    for kind in [vectorcraft_tools::PointerKind::Down, vectorcraft_tools::PointerKind::Up] {
+        s.pointer(&vectorcraft_tools::PointerEvent::new(kind, q.x, q.y), v).unwrap();
+    }
+    s.execute("paint.setFill", &json!({"swatch": "Gold", "tint": 60})).unwrap();
+    assert_eq!(links(&s)[0], gold(0.6));
+    assert_eq!(s.proxy_paints().0, s.active().unwrap().doc.tint_paint("Gold", 0.6).unwrap());
+    s.execute("paint.setFill", &json!({"color": "#123456", "keepModel": true})).unwrap();
+    assert_eq!(s.proxy_paints().0, Paint::solid(Color::from_hex("#123456").unwrap()));
+}
+
+/// A null swatch fails before either coloring a point or adding lines; saved steps keep omission semantics.
+#[test]
+fn mesh_swatch_params_reject_null_before_editing() {
+    for (command, fields) in [("object.mesh.setPointColor", json!({"index": 0})), ("object.mesh.addLine", json!({"x": 100, "y": 80}))] {
+        let (mut s, id) = gold_mesh();
+        let mut params = fields;
+        params["id"] = json!(id.0);
+        params["color"] = json!("#123456");
+        params["keepModel"] = json!(true);
+        let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        for value in [Value::Null, json!(3), json!(true)] {
+            params["swatch"] = value;
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains("`swatch`"), "{command}: {error}");
+            assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before, "{command} {params}");
+        }
+        params.as_object_mut().unwrap().remove("swatch");
+        s.execute(command, &params).unwrap();
+        assert_ne!(s.doc().unwrap().doc, before.0, "omitting the swatch allows the color edit");
+        params["swatch"] = Value::Null;
+        params["color"] = json!("#abcdef");
+        s.replay(command, &params).unwrap();
+        assert!(mesh_of(&s, id).points.iter().any(|p| p.swatch.is_none() && p.color.to_hex() == "#abcdef"));
+        params["swatch"] = json!("Gold");
+        params["tint"] = json!(80);
+        s.execute(command, &params).unwrap();
+        assert!(mesh_of(&s, id).points.iter().any(|p| p.swatch.as_deref() == Some("Gold") && (p.tint - 0.8).abs() < 1e-6));
+    }
 }

@@ -532,7 +532,9 @@ impl Exporter<'_> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
-                let g = expanded.unwrap_or_else(|| vectorcraft_effects::expand_live_deep(Some(self.doc), n));
+                let g = expanded.unwrap_or_else(|| {
+                    vectorcraft_doc::symbol_overrides::with_source_inks(|| vectorcraft_effects::expand_live_deep(Some(self.doc), n))
+                });
                 // The pieces draw the image as it is shown, under its color mask's key.
                 let piece = match (&n.kind, &alpha) {
                     (NodeKind::Image(im), Some(img)) => Some((self.doc.shown_image(n, im).key.clone(), img.clone())),
@@ -556,14 +558,15 @@ impl Exporter<'_> {
     }
 
     /// Draw image `im` of node `n` colorized with `p` ([`Self::colorized_image`]), overprinting
-    /// when its color does ([`Node::colorize_overprints`]). A paper white color ([`Self::paper_white`])
+    /// when its color does ([`Node::colorize_overprints`]) and opaque when it is
+    /// ([`Node::colorize_opaque`]). A paper white color ([`Self::paper_white`])
     /// that overprints (Discard White Overprint off) puts no ink down, so it paints nothing.
     fn colorized(&mut self, s: &mut Surface, n: &Node, im: &vectorcraft_doc::ImageObject, p: &Paint) {
         let overprint = n.colorize_overprints() && self.overprint;
         if overprint && !self.doc.setup.discard_white_overprint && self.paper_white(p) {
             return;
         }
-        match self.colorized_image(im, p, !n.extras().pixelated, overprint) {
+        match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque()) {
             Some(colorized) => {
                 let pixelated = n.extras().pixelated;
                 self.overprinting(s, overprint, p, |ex, s| ex.image(s, im, Some(colorized), pixelated));
@@ -579,25 +582,30 @@ impl Exporter<'_> {
     /// 8.7.4.5.7): each patch blends its corner colours bilinearly, as the canvas draws it, and
     /// the viewer or RIP does so smoothly at its own resolution. Cutting the mesh into flat quads
     /// instead banded, left seams between them, and made files with many meshes very large.
-    /// Corner colours are written as [`Self::page_color`] writes any colour; RGB among other
+    /// Corner colours linked to spot swatches are written in their inks ([`Self::mesh_spots`]).
+    /// Others are written as [`Self::page_color`] writes any colour; RGB among other
     /// models goes through RGB, as the writer needs one colour space a shading (ink-based ones:
     /// CMYK and grey, merge). `false` when it isn't written so: the caller draws it expanded.
     /// That is a mesh with see-through points (their opacities would be a soft mask of another
     /// patch shading, which a common viewer, Poppler, draws with gaps and too opaque; the quads
     /// carry their own opacity), an invalid mesh, or one beyond the coordinates a file holds.
     fn mesh(&mut self, s: &mut Surface, m: &vectorcraft_doc::live::GradientMesh) -> bool {
-        if !m.is_valid() || !m.points.iter().all(|p| p.opacity >= 1.0) {
+        if !m.is_valid() {
+            return false;
+        }
+        if !m.points.iter().all(|p| p.opacity >= 1.0) {
             return false;
         }
         let Some(bounds) = m.bounds() else { return false };
         if !writable(s, Affine::IDENTITY, bounds) {
             return false;
         }
-        let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
-        let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
-        let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
-        let colors: Vec<krilla::color::Color> =
-            page.iter().map(|c| if mixed && rgb { color(&c.in_model(vectorcraft_color::cms::Model::Rgb)) } else { color(c) }).collect();
+        let colors: Vec<krilla::color::Color> = self.mesh_spots(m).unwrap_or_else(|| {
+            let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
+            let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
+            let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
+            page.iter().map(|c| if mixed && rgb { color(&c.in_model(vectorcraft_color::cms::Model::Rgb)) } else { color(c) }).collect()
+        });
         let pt = |p: craft_geom::Point| (p.x as f32, p.y as f32);
         let mut patches = Vec::with_capacity(m.rows as usize * m.cols as usize);
         for r in 0..m.rows as usize {
@@ -632,6 +640,17 @@ impl Exporter<'_> {
         true
     }
 
+    /// Report an expanded mesh's lost ink only when its piece is written.
+    fn warn_mesh_ink_loss(&mut self, n: &Node) {
+        if n.extras().mesh_ink_sources.as_ref().is_some_and(|sources| {
+            sources.iter().any(|(_, name)| {
+                name.as_deref().is_some_and(|name| name == vectorcraft_color::swatch::REGISTRATION || self.doc.swatch(name).is_some_and(|w| w.spot))
+            })
+        }) {
+            self.warn("expanded gradient meshes that mix a spot color with other colors are exported without the spot ink there");
+        }
+    }
+
     /// Paint the shape's fill and stroke rows. Callers handle object-level effects and compositing.
     pub(super) fn shape(&mut self, s: &mut Surface, n: &Node, bp: &BezPath, r: FillRule, page: Rect) {
         let Some(path) = to_path(s, bp) else { return };
@@ -645,6 +664,7 @@ impl Exporter<'_> {
                     self.warn_raster(&fl.effects, || "fills".into());
                     self.overprinting(s, fl.overprint, &fl.paint, |ex, s| {
                         if ex.area(s, &path, rule(r), &fl.paint, (fl.opacity, fl.blend), bounds, bounds, true) {
+                            ex.warn_mesh_ink_loss(n);
                             return;
                         }
                         let Some(paint) = ex.paint(s, &fl.paint, bounds) else { return };
@@ -655,6 +675,7 @@ impl Exporter<'_> {
                         s.set_stroke(None);
                         s.set_fill(Some(Fill { paint, opacity: norm(fl.opacity), rule: rule(r) }));
                         s.draw_path(&path);
+                        ex.warn_mesh_ink_loss(n);
                         if bl {
                             s.pop();
                         }

@@ -973,6 +973,11 @@ pub struct UiState {
     /// ([`crate::panels::color::deserialize_panel_state`]).
     #[serde(default, deserialize_with = "crate::panels::color::deserialize_panel_state")]
     pub color_panel: craft::color_ui::ui::ColorPanelState,
+    /// Hide Options and Show Recent Colors of the Color panel in pop-ups: the Fill and Stroke chips' Color Mixer and
+    /// the gradient stop's, which has no Recent Colors row (`ui.colorPanel {popup: true}`). A missing or unreadable value shows both
+    /// ([`crate::panels::color::deserialize_popup_view`]).
+    #[serde(default, deserialize_with = "crate::panels::color::deserialize_popup_view")]
+    pub color_popup: crate::panels::color::PopupView,
     /// The Color Wheel panel's session state. Not saved.
     #[serde(skip)]
     pub color_wheel_panel: crate::panels::color_wheel::WheelUi,
@@ -1026,6 +1031,9 @@ pub struct UiState {
     /// show first.
     #[serde(skip)]
     pub pending_fonts: Vec<u64>,
+    /// The graphics context whose Missing Fonts question has not been settled.
+    #[serde(skip)]
+    pub(crate) pending_font_answer: Option<u64>,
     /// The plug-ins the last launch was loading when it stopped (`{item, items}`, each
     /// `{id, file, name, label}`, `item` the first of `items`), while the user has not chosen what
     /// to do about them.
@@ -1657,6 +1665,7 @@ impl Default for UiState {
             align_to: Default::default(),
             align_spacing: 0.0,
             color_panel: Default::default(),
+            color_popup: Default::default(),
             color_wheel_panel: Default::default(),
             color_themes_panel: Default::default(),
             color_guide_panel: Default::default(),
@@ -1672,6 +1681,7 @@ impl Default for UiState {
             text_import: Value::Null,
             text_opens: vec![],
             pending_fonts: vec![],
+            pending_font_answer: None,
             stopped_plugin: None,
             proof_setup: None,
             dialog_search: None,

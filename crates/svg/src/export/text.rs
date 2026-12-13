@@ -355,12 +355,12 @@ impl Writer<'_> {
         let uniform = anchors.first().copied().filter(|a| a.is_some() && anchors.iter().all(|b| b == a)).flatten();
         // The <text> element's user space is text space.
         let space = (lay.bounds, Affine::IDENTITY);
-        let mut base_props = self.char_props(&drawn.first_style(), space);
-        // A `<tspan>` cannot undo the decoration of the `<text>` around it: with bullets, which
-        // have none, each run's `<tspan>` carries its own.
-        if !lay.markers.is_empty() {
-            base_props.retain(|(k, _)| *k != "text-decoration");
-        }
+        // The base paint belongs to a written segment, not an inline placeholder or empty run.
+        let Some(first) = lines.first().and_then(|line| line.segs.first()).and_then(|seg| drawn.runs.get(seg.run)) else { return };
+        let mut base_props = self.char_props(&first.style, space);
+        // A `<tspan>` cannot undo an ancestor's decoration. Keep it on each run, including
+        // when the base style comes from a decorated run after an empty run or inline graphic.
+        base_props.retain(|(k, _)| *k != "text-decoration");
         let base = TextBase { props: base_props, space, anchored: uniform.is_some() };
         let mut props = base.props.clone();
         if let Some((a, _)) = uniform {
@@ -475,6 +475,7 @@ impl Writer<'_> {
             if st.rotation != 0.0 {
                 attrs.push_str(&format!(" rotate=\"{}\"", self.num(-st.rotation)));
             }
+            self.note_sources(&st.fill, &st.fill_source_inks);
             let mut diff = run_diff(&base.props, self.char_props(st, base.space));
             diff.extend(direction_props(st));
             attrs.push_str(&self.attrs(&diff));
@@ -609,7 +610,10 @@ impl Writer<'_> {
         let fitted = (lay.fit_scale != 1.0).then(|| vectorcraft_text::scaled(t, lay.fit_scale));
         let drawn = fitted.as_ref().unwrap_or(t);
         let space = (lay.bounds, self.xf * t.xf);
-        let base = self.char_props(&drawn.first_style(), space);
+        let Some(first_run) = drawn.runs.iter().find(|r| !r.text.is_empty()) else { return };
+        let mut base = self.char_props(&first_run.style, space);
+        // As for straight text, decorations belong to individual runs, not their ancestor.
+        base.retain(|(k, _)| *k != "text-decoration");
         let mut props = base.clone();
         let (from, to) = t.kind.path_span().unwrap_or((start, 1.0));
         // Type on an open path may start before the path: a negative `startOffset`, and a reader
@@ -635,7 +639,8 @@ impl Writer<'_> {
         let mut s = format!("<text{id} xml:space=\"preserve\"{a}><textPath xlink:href=\"#{pid}\" startOffset=\"{offset}%\">");
         let plain = drawn.plain_text();
         let first = drawn.runs.iter().position(|r| !r.text.is_empty());
-        for (i, run) in drawn.runs.iter().enumerate() {
+        for (i, run) in drawn.runs.iter().enumerate().filter(|(_, r)| !r.text.is_empty()) {
+            self.note_sources(&run.style.fill, &run.style.fill_source_inks);
             let mut diff = run_diff(&base, self.char_props(&run.style, space));
             diff.extend(direction_props(&run.style));
             let mut a = self.attrs(&diff);
@@ -845,7 +850,8 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         // Justification…'s Desired word and letter spacing and glyph scaling move characters from
         // where a reader draws them, on every line (Block's word gap among them).
         let spaced = !fewer && !t.layout_justification(style).desired_is_default();
-        let reader = if aki || split_words || spaced || (!fewer && !style.mojikumi.is_none()) {
+        let mojikumi = !style.mojikumi.is_none() || style.mojikumi_roman_spacing() != (0, 0);
+        let reader = if aki || split_words || spaced || (!fewer && mojikumi) {
             Some(&*kerned.get_or_insert_with(|| reader_advances(t, lay, true)))
         } else {
             None
@@ -1000,6 +1006,8 @@ fn reader_advances(t: &TextObject, lay: &vectorcraft_text::TextLayout, kerning: 
     for p in std::iter::once(&mut set.para).chain(set.paras.iter_mut()) {
         if mojikumi {
             p.mojikumi = vectorcraft_doc::Mojikumi::None;
+            p.mojikumi_before_roman = None;
+            p.mojikumi_after_roman = None;
         }
         // A reader spaces words and letters as the font does.
         p.justification = vectorcraft_doc::JustificationOptions::default();

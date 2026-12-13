@@ -1648,8 +1648,10 @@ fn path_commands_refuse_a_param_of_the_wrong_type() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{cmd} {p}: {r:?}");
         assert!(state(&s) == before, "{cmd} {p} changed the document, the selection or the undo history");
     }
-    // Null takes the default: a 10 pt offset with mitered joins.
-    let r = ids(&s.execute("object.path.offsetPath", &json!({"offset": null, "joins": null, "miterLimit": null})).unwrap());
+    // A null is refused; left out, the default is a 10 pt offset with mitered joins.
+    assert!(s.execute("object.path.offsetPath", &json!({"joins": null})).is_err());
+    assert!(state(&s) == before, "a null changes nothing");
+    let r = ids(&s.execute("object.path.offsetPath", &json!({})).unwrap());
     assert!(close(bounds(&s, r[0]), Rect::new(90.0, 90.0, 160.0, 150.0), 1e-2), "{:?}", bounds(&s, r[0]));
     // A distance with a unit, and a join named in capitals.
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
@@ -1659,12 +1661,15 @@ fn path_commands_refuse_a_param_of_the_wrong_type() {
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
     let r = ids(&s.execute("object.path.offsetPath", &json!({"offset": "0.05x2 in", "joins": "Bevel"})).unwrap());
     assert!(close(bounds(&s, r[0]), Rect::new(92.8, 92.8, 157.2, 147.2), 1e-2), "{:?}", bounds(&s, r[0]));
-    // Null switches keep Clean Up's defaults, which remove the stray point.
-    let r = s.execute("object.path.cleanUp", &json!({"strayPoints": null, "unpaintedObjects": null, "emptyTextPaths": null})).unwrap();
+    // A null switch is refused; left out, Clean Up's defaults remove the stray point.
+    assert!(s.execute("object.path.cleanUp", &json!({"strayPoints": null})).is_err());
+    let r = s.execute("object.path.cleanUp", &json!({})).unwrap();
     assert_eq!(r["removed"], 1);
-    // Split Into Grid with null counts and a gutter with a unit: two by two, 0.5 in apart.
+    // Split Into Grid refuses a null count; with the counts left out and a gutter with a unit: two
+    // by two, 0.5 in apart.
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
-    let r = ids(&s.execute("object.path.splitIntoGrid", &json!({"rows": null, "columns": null, "gutter": "0.5 in", "addGuides": null})).unwrap());
+    assert!(s.execute("object.path.splitIntoGrid", &json!({"rows": null})).is_err());
+    let r = ids(&s.execute("object.path.splitIntoGrid", &json!({"gutter": "0.5 in"})).unwrap());
     assert_eq!(r.len(), 4);
     assert!(close(bounds(&s, r[0]), Rect::new(100.0, 100.0, 107.0, 102.0), 1e-9), "{:?}", bounds(&s, r[0]));
 }
