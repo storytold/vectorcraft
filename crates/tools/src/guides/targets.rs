@@ -1650,6 +1650,18 @@ impl Targets {
                 .filter(|(t, _)| (t - v).abs() <= tol)
                 .min_by(|p, q| (p.0 - v).abs().total_cmp(&(q.0 - v).abs()))
         };
+        // For a side or proportional corner, one parameter `s` gives scale `c + s·e` on each axis.
+        let (ax, _) = handle.axes();
+        let (e, c, s0) = match (handle.is_corner(), ax, proportional) {
+            (true, _, _) => ((sx.signum(), sy.signum()), (0.0, 0.0), sx.abs()),
+            (false, true, true) => ((1.0, sx.signum()), (0.0, 0.0), sx),
+            (false, true, false) => ((1.0, 0.0), (0.0, 1.0), sx),
+            (false, false, true) => ((sy.signum(), 1.0), (0.0, 0.0), sy),
+            (false, false, false) => ((0.0, 1.0), (1.0, 0.0), sy),
+        };
+        // The points that may land on a target: the handle, and the two ends of its side.
+        let i = handle as usize;
+        let ends = if handle.is_corner() { [None, None] } else { [Handle::ALL.get((i + 1) % 8), Handle::ALL.get((i + 7) % 8)] };
         let (mut nx, mut ny) = (sx, sy);
         let mut snap: Snap = (None, None, None, handle);
         if handle.is_corner() && !proportional {
@@ -1675,18 +1687,6 @@ impl Targets {
                 }
             }
         } else {
-            // One parameter `s`: the scale is `c + s·e` on each axis.
-            let (ax, _) = handle.axes();
-            let (e, c, s0) = match (handle.is_corner(), ax, proportional) {
-                (true, _, _) => ((sx.signum(), sy.signum()), (0.0, 0.0), sx.abs()),
-                (false, true, true) => ((1.0, sx.signum()), (0.0, 0.0), sx),
-                (false, true, false) => ((1.0, 0.0), (0.0, 1.0), sx),
-                (false, false, true) => ((sy.signum(), 1.0), (0.0, 0.0), sy),
-                (false, false, false) => ((0.0, 1.0), (1.0, 0.0), sy),
-            };
-            // The points that may land on a target: the handle, and the two ends of its side.
-            let i = handle as usize;
-            let ends = if handle.is_corner() { [None, None] } else { [Handle::ALL.get((i + 1) % 8), Handle::ALL.get((i + 7) % 8)] };
             // How far the handle travels per unit of `s`: a snap may not drag it far from the
             // pointer, as it would for a target the side runs almost along.
             let travel = (e.0 * d0.x).hypot(e.1 * d0.y);
@@ -1727,18 +1727,29 @@ impl Targets {
         let (hit_x, hit_y, on, snapped_handle) = snap;
         if let Some((step, reach, color)) = self.grid_resize_mark {
             let point = to_doc * at(nx, ny, snapped_handle);
-            let delta = point - to_doc * at(1.0, 1.0, snapped_handle);
-            // The one-parameter solver records its winning axis. The same scale can also align another moving axis.
+            // The one-parameter solver records one winning axis. Its other candidates can
+            // reach gridlines at the same scale, including a side's endpoints.
             let check_intersection = proportional && (hit_x.is_some() || hit_y.is_some());
-            let line = |hit: Hit, value, moved: f64| {
-                hit.map(|(line, _)| line).or_else(|| {
-                    (check_intersection && moved.abs() > step * 1e-8).then_some(value).and_then(|n| super::snap::aligned_grid_line(n, step))
+            let aligned = |hit: Hit, is_x: bool| {
+                if let Some((line, _)) = hit {
+                    return Some(if is_x { Point::new(line, point.y) } else { Point::new(point.x, line) });
+                }
+                if !check_intersection {
+                    return None;
+                }
+                std::iter::once(snapped_handle).chain(std::iter::once(handle)).chain(ends.into_iter().flatten().copied()).find_map(|h| {
+                    let p = to_doc * at(nx, ny, h);
+                    // Movement per unit of scale, rather than displacement from the original
+                    // point: snapping back to scale one still reaches an intersection.
+                    let dir = to_doc * at(e.0, e.1, h) - to_doc * at(0.0, 0.0, h);
+                    let (value, movement) = if is_x { (p.x, dir.x) } else { (p.y, dir.y) };
+                    (movement.abs() > 1e-9)
+                        .then_some(value)
+                        .and_then(|n| super::snap::aligned_grid_line(n, step))
+                        .map(|line| if is_x { Point::new(line, p.y) } else { Point::new(p.x, line) })
                 })
             };
-            let marks = [
-                line(hit_x, point.x, delta.x).map(|x| (Point::new(x, point.y), Vec2::new(0.0, reach))),
-                line(hit_y, point.y, delta.y).map(|y| (Point::new(point.x, y), Vec2::new(reach, 0.0))),
-            ];
+            let marks = [aligned(hit_x, true).map(|p| (p, Vec2::new(0.0, reach))), aligned(hit_y, false).map(|p| (p, Vec2::new(reach, 0.0)))];
             return (out, marks.into_iter().flatten().map(|(p, arm)| Overlay::GridSnapGuide { a: p - arm, b: p + arm, color }).collect());
         }
         if let Some((q, k)) = on {

@@ -35,6 +35,9 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     let options = super::selection::path_options(&app.session.prefs, app.session.tool_id());
     let in_gesture = tool_adapter::in_gesture(app, ui.ctx());
     let quiet = in_gesture || tool_adapter::view_tool_held(app);
+    let overlays = visible_grid_marks(overlays, app.session.prefs.alignment_guides);
+    let extra = visible_grid_marks(extra, app.session.prefs.alignment_guides);
+    let (overlays, extra) = (overlays.as_ref(), extra.as_ref());
     announce_grid_snap(ui, overlays, in_gesture);
     let lists = [extra, overlays];
     // Only the overlays that are controls get a child `Ui`: a list of 10,000 path marks makes none.
@@ -49,6 +52,15 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     ui.push_id("tool-tips", |ui| {
         HoverTips { common: Common::new(), lists, quiet }.show_at(ui, rect);
     });
+}
+
+/// Filter cached feedback with the current preference before painting or announcing it.
+fn visible_grid_marks(overlays: &[Overlay], alignment_guides: bool) -> std::borrow::Cow<'_, [Overlay]> {
+    if alignment_guides || !overlays.iter().any(|o| matches!(o, Overlay::GridSnapGuide { .. })) {
+        std::borrow::Cow::Borrowed(overlays)
+    } else {
+        std::borrow::Cow::Owned(overlays.iter().filter(|o| !matches!(o, Overlay::GridSnapGuide { .. })).cloned().collect())
+    }
 }
 
 /// Report changes in the snapped axes through the same status service as other canvas updates.

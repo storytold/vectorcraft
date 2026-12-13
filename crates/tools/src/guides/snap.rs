@@ -246,8 +246,8 @@ impl PointSnap {
     /// Snap a bounding-box resize ([`Targets::snap_scale`]) as [`Self::snap`] snaps a point. With
     /// Snap to Pixel on for scaling, the corner or side the handle moves lines up with whole
     /// pixels, and with Snap to Grid on it lines up with a gridline within the grid tolerance.
-    /// Grid snaps show a guide when alignment guides are on. Otherwise the handle snaps to the targets [`Self::scaling`]
-    /// gathered. With Smart Guides and Use Preview Bounds on, the edges of the selection's
+    /// Grid snaps show a guide when alignment guides are on. Without pixel or grid snapping,
+    /// the handle snaps to the targets [`Self::scaling`] gathered. With Smart Guides and Use Preview Bounds on, the edges of the selection's
     /// geometric bounds line up with the targets, which are the other art's geometric bounds, while
     /// the handle stays on the visual box (#6436). The margins between the two boxes keep their
     /// size unless Scale Strokes & Effects is on.

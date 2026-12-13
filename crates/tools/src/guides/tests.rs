@@ -1364,3 +1364,45 @@ fn snap_to_point_without_smart_guides_shows_no_guides() {
     assert_eq!(snap.hover(&cx(&d, &s, &p), at, &[], None), Point::new(200.0, 200.0));
     assert_eq!(labels(snap.guides()), ["anchor"]);
 }
+
+#[test]
+fn proportional_side_resize_marks_its_aligned_endpoints() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 10.0, subdivisions: 1 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    for (handle, width, height) in [
+        (Handle::Left, 100.0, 100.0),
+        (Handle::Right, 100.0, 100.0),
+        (Handle::Top, 100.0, 100.0),
+        (Handle::Bottom, 100.0, 100.0),
+        (Handle::Left, 100.0, 80.0),
+    ] {
+        let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, width, height), angle: 0.0 };
+        let origin = handle.opposite().pos(bounds.rect);
+        let drag = origin + (handle.pos(bounds.rect) - origin) * 0.79;
+        let requested = crate::bbox::scale_for_drag(bounds.rect, handle, drag, true, false);
+        let (scale, marks) = PointSnap::scaling(&c, Targets::default).snap_scale(&c, &bounds, handle, requested, true, false);
+        assert!((scale.as_coeffs()[0] - 0.8).abs() < 1e-8, "{handle:?}, {bounds:?}: {scale:?}");
+        assert_eq!(marks.len(), if height == 100.0 { 2 } else { 1 }, "{handle:?}: {marks:?}");
+    }
+    let near = ToolContext { force_snap_to_grid: false, ..c };
+    let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, 100.0, 100.0), angle: 0.0 };
+    let requested = crate::bbox::scale_for_drag(bounds.rect, Handle::Left, Point::new(25.0, 50.0), true, false);
+    let (_, marks) = PointSnap::scaling(&near, Targets::default).snap_scale(&near, &bounds, Handle::Left, requested, true, false);
+    assert!(marks.is_empty(), "outside proximity tolerance: {marks:?}");
+}
+
+#[test]
+fn proportional_resize_marks_an_intersection_even_when_the_scale_returns_to_one() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 20.0, subdivisions: 1 };
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { snap_to_grid: true, alignment_guides: true, ..cx(&doc, &selection, &paint) };
+    for (width, height, expected) in [(200.0, 200.0, 2), (200.0, 191.0, 1), (200.0, 0.0, 1), (0.0, 200.0, 1)] {
+        let bounds = OrientedBox { rect: Rect::new(0.0, 0.0, width, height), angle: 0.0 };
+        let (scale, marks) = PointSnap::scaling(&c, Targets::default).snap_scale(&c, &bounds, Handle::BottomRight, Affine::scale(0.98), true, false);
+        assert!((scale.as_coeffs()[0] - 1.0).abs() < 1e-8);
+        assert_eq!(marks.len(), expected, "{bounds:?}: {marks:?}");
+    }
+}
