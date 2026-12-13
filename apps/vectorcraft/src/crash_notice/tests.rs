@@ -45,6 +45,30 @@ fn entries_newer_than_the_last_launch_are_reported_once() {
 }
 
 #[test]
+fn an_unreadable_day_leaves_that_day_and_later_days_for_the_next_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = 100 * DAY;
+    let earlier = entry(now - 2 * DAY, "earlier");
+    let later = entry(now, "later");
+    write(dir.path(), now - 2 * DAY, &earlier);
+    let unreadable = dir.path().join("crash-99.log");
+    std::fs::create_dir(&unreadable).unwrap();
+    assert!(read_from(&unreadable, 0).is_none());
+    write(dir.path(), now, &later);
+
+    let previous = launch(dir.path(), now);
+    assert_eq!(read_mark(dir.path()), Some(at(98, earlier.len() as u64)));
+    assert_eq!(previous.text.as_deref(), Some(earlier.as_str()));
+
+    std::fs::remove_dir(&unreadable).unwrap();
+    let recovered = entry(now - DAY, "recovered");
+    write(dir.path(), now - DAY, &recovered);
+    let next = launch(dir.path(), now);
+    assert_eq!(next.text.unwrap(), recovered + &later);
+    assert_eq!(read_mark(dir.path()), Some(at(100, later.len() as u64)));
+}
+
+#[test]
 fn entries_found_but_not_marked_are_reported_again() {
     let dir = tempfile::tempdir().unwrap();
     let now = 100 * DAY;

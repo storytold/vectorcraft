@@ -107,7 +107,11 @@ fn entries(text: &str, cut_start: bool) -> Vec<String> {
 /// bytes. Returns `None` if the file cannot be read.
 fn read_from(path: &Path, from: u64) -> Option<(String, u64, bool)> {
     let mut file = File::open(path).ok()?;
-    let len = file.metadata().ok()?.len();
+    let metadata = file.metadata().ok()?;
+    if metadata.is_dir() {
+        return None;
+    }
+    let len = metadata.len();
     let from = if from > len { 0 } else { from };
     let start = from.max(len.saturating_sub(MAX_TAIL_BYTES));
     file.seek(SeekFrom::Start(start)).ok()?;
@@ -118,6 +122,7 @@ fn read_from(path: &Path, from: u64) -> Option<(String, u64, bool)> {
 
 /// The crash log entries in `dir` after `after`, oldest first, with the cursor after the newest;
 /// `None` when there are none. Files from days before `after` are not read.
+/// Reading stops at the first file that cannot be read, leaving it and later files for a later launch.
 fn collect(dir: &Path, after: Cursor) -> Option<(String, Cursor)> {
     let mut files: Vec<(u64, std::path::PathBuf)> = std::fs::read_dir(dir)
         .ok()?
@@ -132,7 +137,7 @@ fn collect(dir: &Path, after: Cursor) -> Option<(String, Cursor)> {
     let mut newest = after;
     for (day, path) in files.iter().skip(skip) {
         let from = if *day == after.day { after.offset } else { 0 };
-        let Some((text, len, cut_start)) = read_from(path, from) else { continue };
+        let Some((text, len, cut_start)) = read_from(path, from) else { break };
         found.extend(entries(&text, cut_start));
         newest = Cursor { day: *day, offset: len };
     }
