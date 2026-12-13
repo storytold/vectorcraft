@@ -1062,3 +1062,30 @@ fn a_color_drag_over_a_dialog_preview_records_its_own_step() {
         assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "marked: {marked}");
     }
 }
+
+/// A CMYK percent typed with two decimals keeps them: the fill takes 74.61% cyan and the field shows "74.61". A third
+/// decimal goes to the nearest hundredth.
+#[test]
+fn a_cmyk_percent_typed_with_decimals_keeps_two() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 10, "m": 20, "y": 30, "k": 0}})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::CmykSliders));
+    for (typed, kept, text) in [("74.61", 0.7461_f32, "74.61"), ("40.257", 0.4026, "40.26")] {
+        panel.click_role("Cyan", Role::SPIN_BUTTON);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(typed);
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        panel.frame();
+        let cyan = target_now(&panel.app()).color().expect("a solid fill").to_cmyk()[0];
+        assert!((cyan - kept).abs() < 2e-6, "{typed} keeps {kept}, got {cyan}");
+        let shown = panel.value_role("Cyan", Role::SPIN_BUTTON).unwrap_or_default();
+        let number: String = shown.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
+        assert_eq!(number, text, "{typed} shows as {text}: {shown}");
+    }
+}

@@ -57,6 +57,23 @@ fn preview_cuts_repeated_ids_once() {
 }
 
 #[test]
+fn dry_run_keeps_a_path_named_alongside_its_live_ancestor() {
+    let mut s = session();
+    let path = id_of(&s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 72, "height": 54})).unwrap());
+    let envelope = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 20})).unwrap());
+    let only_path = s.execute("cut.dryRun", &json!({"ids": [path]})).unwrap();
+    for ids in [[envelope, path], [path, envelope]] {
+        let job = s.execute("cut.dryRun", &json!({"ids": ids})).unwrap();
+        assert_eq!(job["pathCount"], 1);
+        assert_eq!(job["transcript"], only_path["transcript"]);
+        assert_eq!(job["bytes"], only_path["bytes"]);
+        let warnings = job["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{job}");
+        assert!(warnings[0].as_str().unwrap().contains("envelopes"), "{job}");
+    }
+}
+
+#[test]
 fn preview_warns_when_only_a_path_inside_a_clip_group_is_requested() {
     let mut s = session();
     let path = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
