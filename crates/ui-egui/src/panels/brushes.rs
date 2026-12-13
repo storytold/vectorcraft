@@ -40,7 +40,6 @@ use vectorcraft_engine::cmd::brushlib::{self, BrushLibrary};
 use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
 use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 
-use super::first_node;
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
 use super::memo::Memo;
 use crate::VectorcraftApp;
@@ -230,8 +229,10 @@ fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Docu
     Some(doc)
 }
 
+/// The brush the first selected object's top stroke draws with ([`vectorcraft_engine::cmd::drawn_brush`]).
 fn selected_brush(app: &VectorcraftApp) -> Option<String> {
-    first_node(app).and_then(|n| n.appearance.stroke().and_then(|s| s.brush.clone()))
+    let st = app.session.active()?;
+    vectorcraft_engine::cmd::drawn_brush(&st.doc, *st.selection.objects.first()?).map(str::to_string)
 }
 
 /// What the panel's last click was made with: the document, its selected objects and the current

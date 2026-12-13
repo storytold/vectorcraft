@@ -1269,6 +1269,28 @@ fn options_of_selected_object_keep_the_modes_they_show_when_a_value_changes() {
     assert_eq!(drawn_modes(&app, c, "6 pt. Flat")[0], Variation::Fixed);
 }
 
+/// With a member of a compound selected, Brush Options opens on the compound's brush and Options of
+/// Selected Object edits the compound's stroke.
+#[test]
+fn a_compounds_member_opens_the_compounds_brush() {
+    for make in ["object.compoundPath.make", "object.compoundShape.make"] {
+        let mut app = app();
+        let members = [50.0, 100.0].map(|y| brushed_line(&mut app, y, "6 pt. Flat"));
+        select(&mut app, &members);
+        let compound = app.run(make, json!({})).unwrap()["id"].as_u64().unwrap();
+        app.run("brush.apply", json!({"name": "Arrow", "ids": [compound]})).unwrap();
+        app.run("brush.setCurrent", json!({"name": "Dots"})).unwrap();
+        select(&mut app, &members[..1]);
+        assert_eq!(target(&app).as_deref(), Some("Arrow"), "{make}");
+        assert!(object_available(&app), "{make}");
+        app.run("ui.brushObjectOptions", json!({})).unwrap();
+        set(&mut app, json!({"width": 150}));
+        confirm(&mut app).unwrap();
+        assert_eq!(own_options(&app, compound), json!({"width": 150.0}), "{make}");
+        assert_eq!(own_options(&app, members[0]), json!({}), "{make}");
+    }
+}
+
 #[test]
 fn options_of_selected_object_show_what_a_path_can_set_for_each_type() {
     let mut app = app();

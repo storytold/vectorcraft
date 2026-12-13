@@ -289,6 +289,80 @@ fn contrast_below_a_member_hides_its_compound() {
     }
 }
 
+fn brush(s: &Session, id: NodeId) -> Option<String> {
+    s.doc().unwrap().doc.node(id).unwrap().appearance.stroke().and_then(|st| st.brush.clone())
+}
+
+/// The brush commands given a member, or run with members selected, change the compound's stroke once and
+/// leave the stroke a member keeps and never draws as it is.
+#[test]
+fn a_brush_given_to_a_member_goes_to_its_compound() {
+    for make in COMPOUNDS {
+        for given in [false, true] {
+            let (mut s, compound, [a, b], _) = compound_with_unused_paint(make);
+            std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(b).unwrap().appearance.stroke_mut().unwrap().brush = Some("Dots".into());
+            let own = |s: &Session| [a, b].map(|id| s.doc().unwrap().doc.node(id).unwrap().appearance.clone());
+            let before = own(&s);
+            let target = if given { json!([a.0, b.0]) } else { json!(null) };
+            let with = |mut p: Value| {
+                if given {
+                    p["ids"] = target.clone();
+                }
+                p
+            };
+            run(&mut s, "select.set", json!({"ids": if given { vec![] } else { vec![a.0, b.0] }}));
+            let steps = s.doc().unwrap().history.undo.len();
+            assert_eq!(run(&mut s, "brush.apply", with(json!({"name": "Charcoal"})))["ids"], json!([compound.0]), "{make}");
+            assert_eq!(brush(&s, compound).as_deref(), Some("Charcoal"), "{make}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{make}");
+            assert_eq!(crate::cmd::drawn_brush(&s.doc().unwrap().doc, b), Some("Charcoal"), "{make}: the member shows the compound's brush");
+            let r = run(&mut s, "brush.objectOptions", with(json!({"params": {"width": 150}})));
+            assert_eq!(r["changed"], json!([compound.0]), "{make}");
+            if !given {
+                assert_eq!(run(&mut s, "brush.remove", json!({}))["ids"], json!([compound.0]), "{make}");
+                assert_eq!(brush(&s, compound), None, "{make}");
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(brush(&s, compound).as_deref(), Some("Charcoal"), "{make}");
+            }
+            assert_eq!(own(&s), before, "{make}: the members keep their own strokes");
+        }
+    }
+}
+
+/// Expand Brush Strokes given a member of a compound shape replaces the shape with a group: the shape
+/// without its brushed stroke, still editable, and brush art around the area its members make.
+#[test]
+fn expanding_a_brushed_compound_shape_follows_its_area() {
+    let (mut s, shape, [a, b], _) = compound_with_unused_paint("object.compoundShape.make");
+    run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [a.0]}));
+    let r = run(&mut s, "object.expandBrush", json!({"ids": [b.0]}));
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(shape).is_none(), "the group replaces the shape");
+    let group = doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap();
+    let [kept, art] = group.children().unwrap().as_slice() else { panic!("the group holds the shape and one outline") };
+    assert!(kept.is_compound_shape() && kept.appearance.stroke().is_none());
+    assert_eq!(kept.appearance.fill_paint(), Paint::solid(Color::from_hex("#ff0000").unwrap()));
+    // The members span x 0 to 40 and 10 to 50: the brush goes around both, not along the edges inside.
+    let outline = art.path_data().unwrap();
+    let covers = |x: f64, y: f64| craft_geom::Shape::contains(&outline.to_bezpath(), craft_geom::Point::new(x, y));
+    assert!(covers(0.0, 20.0) && covers(50.0, 20.0), "brush art on the outer edges");
+    assert!(!covers(10.0, 20.0) && !covers(40.0, 20.0), "none on the members' edges inside the area");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(brush(&s, shape).as_deref(), Some("3 pt. Round"), "one undo step");
+    // A shape whose area is past the budget is refused and stays as it was.
+    let n = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS + 1;
+    let points: Vec<craft_geom::Point> =
+        (0..n).map(|k| craft_geom::Point::new(20.0, 20.0) + craft_geom::Vec2::from_angle(k as f64 * std::f64::consts::TAU / n as f64) * 20.0).collect();
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let NodeKind::Path { path, .. } = &mut d.node_mut(a).unwrap().kind else { panic!("a rectangle") };
+    *path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true)).into();
+    let (before, steps) = (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let e = s.execute("object.expandBrush", &json!({"ids": [shape.0]})).unwrap_err().to_string();
+    assert!(e.contains("too complex to expand"), "{e}");
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
 /// The outermost compound shape draws everything in it, so a path in a compound path or a group in the
 /// compound shape, and that group, take and show the compound shape's paints.
 #[test]

@@ -41,7 +41,7 @@ use craft::ui::text::NumberField;
 use egui::{Color32, Rect, Stroke, pos2, vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_brush::{Bristle, Brush, BrushKind, Calligraphic, Variation};
-use vectorcraft_doc::{AppearanceItem, Document, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, Document, NodeId};
 
 use super::{brush_art_options, form, host};
 use crate::VectorcraftApp;
@@ -271,8 +271,8 @@ pub fn available(app: &VectorcraftApp) -> bool {
 /// The brush Brush Options opens on without a name: the selected path's brush, else the current one.
 fn target(app: &VectorcraftApp) -> Option<String> {
     let st = app.session.active()?;
-    let selected = st.selection.subjects().first().and_then(|id| st.doc.node(*id)).and_then(|n| n.appearance.stroke()?.brush.clone());
-    selected.or_else(|| vectorcraft_brush::current(&st.doc))
+    let selected = st.selection.subjects().first().and_then(|id| vectorcraft_engine::cmd::drawn_brush(&st.doc, *id));
+    selected.map(str::to_string).or_else(|| vectorcraft_brush::current(&st.doc))
 }
 
 /// The brush that the first brushed stroke of path `id` paints with, in library `lib`.
@@ -284,10 +284,9 @@ fn stroke_brush<'a>(app: &VectorcraftApp, lib: &'a [Brush], id: NodeId) -> Optio
     })
 }
 
-/// Can Options of Selected Object open: does a selected path or compound path (or one in a
-/// selected group, but not a path inside a compound path, as `brush.objectOptions` takes them)
-/// paint with a brush, are all their brushes of one type, and can a path set options of its own
-/// for that type? These are the selections `brush.objectOptions` takes.
+/// Can Options of Selected Object open: does an object that `brush.objectOptions` takes for the
+/// selection ([`vectorcraft_engine::cmd::brush_targets`]) paint with a brush, are all their brushes
+/// of one type, and can a path set options of its own for that type?
 pub fn object_available(app: &VectorcraftApp) -> bool {
     let Some(st) = app.session.active() else { return false };
     let ids = st.selection.subjects();
@@ -296,24 +295,16 @@ pub fn object_available(app: &VectorcraftApp) -> bool {
     }
     let lib = vectorcraft_brush::library(&st.doc);
     let doc = &st.doc;
-    // The brush of every brushed stroke of the paths the command sets.
+    // The brush of every brushed stroke of the objects the command sets.
     let mut brushes: Vec<&Brush> = vec![];
-    for id in ids {
-        let Some(n) = doc.node(*id) else { continue };
-        n.walk(&mut |c| {
-            let own = matches!(c.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
-            let in_compound = doc.parent_of(c.id).and_then(|p| doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-            if !own || in_compound {
-                return;
+    for n in vectorcraft_engine::cmd::brush_targets(doc, ids).into_iter().filter_map(|id| doc.node(id)) {
+        for i in &n.appearance.items {
+            if let AppearanceItem::Stroke(s) = i
+                && let Some(b) = s.brush.as_deref().and_then(|name| lib.iter().find(|b| b.name == name))
+            {
+                brushes.push(b);
             }
-            for i in &c.appearance.items {
-                if let AppearanceItem::Stroke(s) = i
-                    && let Some(b) = s.brush.as_deref().and_then(|name| lib.iter().find(|b| b.name == name))
-                {
-                    brushes.push(b);
-                }
-            }
-        });
+        }
     }
     let Some(first) = brushes.first() else { return false };
     !first.kind.stroke_option_keys().is_empty() && brushes.iter().all(|b| b.kind.type_id() == first.kind.type_id())

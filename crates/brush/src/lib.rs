@@ -1435,7 +1435,13 @@ pub fn reach_within(n: &Node) -> f64 {
 /// Expand a brushed path: a group of [the path with its fills and unbrushed strokes (if any
 /// paint remains), the brush art…]. Ids are 0 (the caller re-ids). `None` if not brushed.
 pub fn expand(doc: &Document, n: &Node) -> Option<Node> {
-    let pieces = node_pieces(doc, n)?;
+    expand_along(doc, n, n)
+}
+
+/// [`expand`] of `n` with its brush art made along `drawn`, the path or compound path `n` draws as, with `n`'s
+/// strokes: for a compound shape, the area its members make.
+pub fn expand_along(doc: &Document, n: &Node, drawn: &Node) -> Option<Node> {
+    let pieces = node_pieces(doc, drawn)?;
     let mut children: Vec<Arc<Node>> = vec![];
     let mut base = n.clone();
     base.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()));

@@ -1,26 +1,38 @@
 use super::{
     AppearanceItem, Arc, BTreeSet, Bristle, Brush, BrushKind, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, Result, Session, Value,
-    anchor, bad, brush, check_numbers, find_command, ids_json, json, name_param, names_param, ok, roots, selection_art, set_unknown, str_param,
-    switch_or,
+    anchor, appearance_owner, bad, brush, check_numbers, find_command, ids_json, json, name_param, names_param, ok, owns_members_appearance, roots,
+    selection_art, set_unknown, str_param, switch_or,
 };
 
 // ---------- brushes ----------
 
-/// Brushable nodes (paths and compound paths) under `ids`, in walk order, each listed once where it is first reached.
-pub(crate) fn brush_targets(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+/// The objects under `ids` that take a brush (paths, compound paths and compound shapes), in walk order, each
+/// listed once where it is first reached. An object in a compound path or compound shape, at any depth, stands
+/// for that compound ([`appearance_owner`]), as in the paint and stroke commands.
+pub fn brush_targets(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    fn collect(n: &Node, seen: &mut std::collections::HashSet<NodeId>, out: &mut Vec<NodeId>) {
+        if owns_members_appearance(n) || matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. }) {
+            if seen.insert(n.id) {
+                out.push(n.id);
+            }
+            return;
+        }
+        for c in n.children().into_iter().flatten() {
+            collect(c, seen, out);
+        }
+    }
     let mut out = vec![];
     let mut seen = std::collections::HashSet::new();
-    for id in ids {
-        let Some(n) = d.node(*id) else { continue };
-        n.walk(&mut |c| {
-            let own = matches!(c.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
-            let in_compound = d.parent_of(c.id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-            if own && !in_compound && seen.insert(c.id) {
-                out.push(c.id);
-            }
-        });
+    for n in ids.iter().filter_map(|id| d.node(*id)) {
+        collect(appearance_owner(d, n), &mut seen, &mut out);
     }
     out
+}
+
+/// The brush of the top stroke that object `id` of `d` draws with: for an object in a compound path or compound
+/// shape, the compound's ([`appearance_owner`]). This is the stroke `brush.apply` changes.
+pub fn drawn_brush(d: &Document, id: NodeId) -> Option<&str> {
+    appearance_owner(d, d.node(id)?).appearance.stroke()?.brush.as_deref()
 }
 
 pub(super) fn brush_list(s: &mut Session, _: &Value) -> Result<Value> {
@@ -108,8 +120,9 @@ pub(super) fn brush_remove(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 pub(super) fn brush_set_current(s: &mut Session, p: &Value) -> Result<Value> {
-    match str_param(p, "name") {
-        Some(n) => {
+    match p.get("name").filter(|v| !v.is_null()) {
+        Some(v) => {
+            let n = v.as_str().ok_or_else(|| bad("brush.setCurrent", "`name` must be a string"))?;
             if brush::find(&s.doc()?.doc, n).is_none() {
                 return Err(bad("brush.setCurrent", format!("no brush named `{n}`")));
             }
@@ -906,7 +919,16 @@ pub(super) fn expand_brush(s: &mut Session, p: &Value) -> Result<Value> {
         let mut out = vec![];
         for id in &ids {
             let Some(n) = d.node(*id).cloned() else { continue };
-            let Some(g) = brush::expand(d, &n) else { continue };
+            let expanded = if n.is_compound_shape() {
+                // Its brush art follows the outline of the area its members make.
+                let hook = |c: &Node| vectorcraft_render::effects::outline_object(Some(d), c);
+                let area = vectorcraft_render::effects::compound_shape_art(Some(d), &n, Some(&hook))
+                    .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
+                brush::expand_along(d, &n, &area)
+            } else {
+                brush::expand(d, &n)
+            };
+            let Some(g) = expanded else { continue };
             let g = d.reid(&g);
             let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
             let gid = g.id;
@@ -946,22 +968,6 @@ mod tests {
     use super::*;
     use craft_geom::PathData;
     use vectorcraft_doc::Appearance;
-
-    /// The collector with a linear search of its output, kept to compare results with.
-    fn listed_targets(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
-        let mut out = vec![];
-        for id in ids {
-            let Some(n) = d.node(*id) else { continue };
-            n.walk(&mut |c| {
-                let own = matches!(c.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. });
-                let in_compound = d.parent_of(c.id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-                if own && !in_compound && !out.contains(&c.id) {
-                    out.push(c.id);
-                }
-            });
-        }
-        out
-    }
 
     fn path(d: &mut Document) -> Node {
         Node::path(d.alloc_id(), PathData::default(), Appearance::default())
@@ -1007,14 +1013,24 @@ mod tests {
         let cp2 = compound(&mut d, vec![cp3]);
         let cp2 = add(&mut d, cp2);
 
-        let ids = [cp1_id, a, group, p1_id, a, guide, clip, m1_id, cp2, cp3_id, NodeId(u64::MAX)];
+        // A compound shape holding a group of a path.
+        let m4 = path(&mut d);
+        let m4_id = m4.id;
+        let inner = Node::group(d.alloc_id(), vec![Arc::new(m4)]);
+        let mut shape = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+        shape.extras_mut().compound_shape = true;
+        let shape = add(&mut d, shape);
+
+        let ids = [cp1_id, a, group, p1_id, a, guide, clip, m1_id, cp2, cp3_id, m4_id, shape, NodeId(u64::MAX)];
         let got = brush_targets(&d, &ids);
-        assert_eq!(got, [cp1_id, a, p1_id, cp2], "repeats keep their first place; guides, clipping paths and compound members are left out");
-        assert_eq!(got, listed_targets(&d, &ids));
+        assert_eq!(got, [cp1_id, a, p1_id, cp2, shape], "repeats keep their first place; guides and clipping paths are left out");
         assert!(brush_targets(&d, &[]).is_empty());
+        for (id, compound) in [(m1_id, cp1_id), (cp3_id, cp2), (m4_id, shape)] {
+            assert_eq!(brush_targets(&d, &[id]), [compound], "an object in a compound stands for the outermost one");
+        }
 
         // Many paths in groups, each group listed with some of its members.
-        let mut ids = vec![];
+        let (mut ids, mut want) = (vec![], vec![]);
         for _ in 0..50 {
             let members: Vec<Node> = (0..20).map(|_| path(&mut d)).collect();
             let member_ids: Vec<NodeId> = members.iter().map(|m| m.id).collect();
@@ -1023,9 +1039,9 @@ mod tests {
             ids.push(member_ids[7]);
             ids.push(g);
             ids.push(member_ids[3]);
+            want.push(member_ids[7]);
+            want.extend(member_ids.iter().copied().filter(|id| *id != member_ids[7]));
         }
-        let got = brush_targets(&d, &ids);
-        assert_eq!(got.len(), 50 * 20);
-        assert_eq!(got, listed_targets(&d, &ids));
+        assert_eq!(brush_targets(&d, &ids), want, "the member given first, then the rest of its group");
     }
 }

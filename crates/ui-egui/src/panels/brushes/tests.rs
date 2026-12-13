@@ -411,6 +411,27 @@ fn selecting_other_art_ends_the_brush_multi_selection() {
     assert_eq!((brushes.0.as_deref(), brushes.1), (Some(three[0].as_str()), None));
 }
 
+/// With a path of a compound path selected, a click on a brush gives it to the compound path, the panel
+/// shows that brush, and Remove Brush Stroke takes it off again.
+#[test]
+fn a_selected_compound_member_shows_and_takes_the_compounds_brush() {
+    let mut t = Trial::new();
+    let (a, b) = (rect(&t, 10.0), rect(&t, 30.0));
+    t.run("select.set", json!({"ids": [a.0, b.0]}));
+    let compound = NodeId(t.run("object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
+    t.run("select.set", json!({"ids": [a.0]}));
+    t.fixture.settle();
+    let name = brushes(&t.app()).0[1].0.clone();
+    assert!(!t.enabled(&t.target("Remove Brush Stroke")), "nothing to remove yet");
+    t.click(&name, Modifiers::NONE);
+    t.fixture.settle();
+    assert_eq!(brush_of(&t.app(), compound).as_deref(), Some(name.as_str()));
+    assert_eq!(selected_brush(&t.app()).as_deref(), Some(name.as_str()));
+    assert!(t.enabled(&t.target("Remove Brush Stroke")));
+    t.click("Remove Brush Stroke", Modifiers::NONE);
+    assert_eq!(brush_of(&t.app(), compound), None);
+}
+
 /// After other art is selected, a Shift-click selects the range from that art's brush, not from
 /// the brush clicked before.
 #[test]
