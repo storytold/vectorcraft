@@ -1899,6 +1899,21 @@ fn expand_appearance_is_an_object_menu_item_only() {
     assert_eq!(paths, [vec!["Object".to_string()]]);
 }
 
+/// Object › Blend › Make… opens Blend Options first, so its menu item and its command (the Command palette and
+/// Keyboard Shortcuts row) end with "…" and it is not offered as an action step. Blend Options… stays: it edits a
+/// selected blend's options and, with nothing selected, the options new blends start with, which Make does not.
+#[test]
+fn blend_make_is_labeled_as_opening_a_dialog_and_blend_options_stays() {
+    let object = menu_nodes("Object");
+    let blend = submenu_nodes(&object, "Blend").expect("Object › Blend");
+    let rows = command_rows(blend);
+    let make = rows.iter().find(|(_, id, _)| *id == "object.blend.make").expect("Make in Object › Blend");
+    assert_eq!(make.0, "Make…");
+    assert_eq!(vectorcraft_engine::find_command("object.blend.make").map(|c| c.label), Some(make.0), "the command label matches the menu item");
+    assert!(!crate::menus::insertable("Object", make.0, make.1, make.2), "an item that asks for values first is not an action step");
+    assert_eq!(ids_labelled(blend, "Blend Options…"), ["object.blend.options"]);
+}
+
 /// Object › Distribute follows Object › Align and lists the Align panel's Distribute Objects and
 /// Distribute Spacing buttons, each item running the button's command: dimmed with nothing
 /// selected, spacing three objects evenly, and with a key object sending the Distribute Spacing value.
