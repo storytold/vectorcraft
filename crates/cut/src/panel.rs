@@ -58,7 +58,8 @@ fn named(query: Query) -> &'static str {
 /// Opens a port with `open`, asks the cutter for its model name, its panel settings and the loaded
 /// media's size, and closes the port. A model name or media size whose reply cannot be parsed is
 /// left out and listed in [`Report::unread`]; a missing or incomplete reply, a connection error or
-/// panel settings that cannot be parsed are an error.
+/// panel settings that cannot be parsed are an error. A cancel received during a device read
+/// stops the request when that read returns.
 pub fn read<P: Port>(open: impl FnOnce() -> io::Result<P>, control: &Control) -> Result<Report, PanelError> {
     if control.canceled() {
         return Err(PanelError::Canceled);
@@ -115,7 +116,11 @@ fn ask<P: Port>(port: &mut P, query: Query, control: &Control) -> Result<Vec<u8>
         if control.canceled() {
             return Err(PanelError::Canceled);
         }
-        let n = port.read(reply.get_mut(len..).unwrap_or_default()).map_err(PanelError::Read)?;
+        let read = port.read(reply.get_mut(len..).unwrap_or_default());
+        if control.canceled() {
+            return Err(PanelError::Canceled);
+        }
+        let n = read.map_err(PanelError::Read)?;
         if n == 0 {
             break;
         }

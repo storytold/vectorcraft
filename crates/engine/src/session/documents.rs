@@ -52,6 +52,7 @@ impl Session {
             prefs: Prefs::default(),
             unit_overrides: crate::units::UnitOverrides::default(),
             caps_lock: false,
+            caps_lock_set: false,
             artboard_deletion_guard: None,
             paint: PaintDefaults::default(),
             fill_active: true,
