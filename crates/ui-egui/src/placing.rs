@@ -277,13 +277,11 @@ pub struct Placing {
     pub(crate) reading: std::sync::Arc<Reading>,
 }
 
-/// Unit tests: how many reads run now and the most that ran at once, and a signal each time a read
-/// starts or ends.
+/// Unit tests: how many reads run now and the most that ran at once.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Reading {
     counts: std::sync::Mutex<[usize; 2]>,
-    changed: std::sync::Condvar,
 }
 
 #[cfg(test)]
@@ -296,12 +294,10 @@ impl Reading {
         let mut counts = self.counts();
         counts[0] += 1;
         counts[1] = counts[1].max(counts[0]);
-        self.changed.notify_all();
     }
 
     fn ended(&self) {
         self.counts()[0] -= 1;
-        self.changed.notify_all();
     }
 
     /// The most reads that ran at once.
@@ -309,17 +305,18 @@ impl Reading {
         self.counts()[1]
     }
 
-    /// Waits until a read has run and none runs now.
-    pub(crate) fn wait_ended(&self) {
-        let mut counts = self.counts();
-        while !(counts[1] >= 1 && counts[0] == 0) {
-            counts = self.changed.wait(counts).unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
+    /// Waits until a read has run and none runs now. Fails if the lane stops before that happens.
+    pub(crate) fn wait_ended(&self, lane: &Lane) {
+        let ended = lane.wait_for(|| {
+            let counts = self.counts();
+            (counts[1] >= 1 && counts[0] == 0).then_some(())
+        });
+        assert!(ended.is_some(), "the Place worker stopped before a read completed");
     }
 }
 
-/// Unit tests: waits until the first file read for Place has been read, and leaves the result for
-/// [`poll`].
+/// Unit tests: waits for the first file read for Place and leaves its result for [`poll`].
+/// A stopped lane leaves a closed result channel.
 #[cfg(test)]
 pub(crate) fn wait(app: &mut VectorcraftApp) {
     let Some(p) = app.placing.pending.first_mut() else { return };
@@ -328,7 +325,10 @@ pub(crate) fn wait(app: &mut VectorcraftApp) {
     }
     let (tx, done) = channel();
     // A read that stopped without a result leaves the new channel closed too.
-    if let Ok(r) = p.done.recv() {
+    if let Some(Ok(r)) = app.placing.lane.wait_for(|| match p.done.try_recv() {
+        Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        result => Some(result),
+    }) {
         let _ = tx.send(r);
     }
     p.done = done;
@@ -487,7 +487,7 @@ fn spawn_labeled(
     let reading = app.placing.reading.clone();
     let token = CancelToken::new();
     let raised = token.clone();
-    let job: Box<dyn FnOnce() + Send> = Box::new(move || {
+    let job = Box::new(move |lane: &Lane| {
         #[cfg(test)]
         reading.started();
         let r = scope
@@ -497,6 +497,7 @@ fn spawn_labeled(
         reading.ended();
         // The app may have quit meanwhile: nothing to hand it to.
         let _ = tx.send(r);
+        lane.notify();
     });
     let jobs = app.jobs();
     app.placing.lane.push(&*jobs, "vectorcraft-place", job);
