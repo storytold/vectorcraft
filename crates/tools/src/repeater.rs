@@ -220,6 +220,7 @@ pub struct RepeaterTool {
     hover: Option<NodeId>,
     /// Where the press went down.
     down: Option<Point>,
+    dragged: bool,
 }
 
 impl RepeaterTool {
@@ -251,17 +252,19 @@ impl Tool for RepeaterTool {
         let p = ev.pos;
         match ev.kind {
             PointerKind::Move => {
+                self.dragged |= self.down.is_some_and(|start| start.distance(p) >= cx.tol(3.0));
                 self.hover = Self::boundary_at(cx, p).map(|(id, _)| id);
                 vec![]
             }
             PointerKind::Down => {
                 self.down = Some(p);
+                self.dragged = false;
                 vec![]
             }
             PointerKind::Up => {
                 let Some(start) = self.down.take() else { return vec![] };
                 // Only a click picks: a drag that left the press does nothing.
-                if start.distance(p) >= cx.tol(3.0) {
+                if self.dragged || start.distance(p) >= cx.tol(3.0) {
                     return vec![];
                 }
                 let Some((boundary, _)) = Self::boundary_at(cx, p) else {
@@ -509,6 +512,11 @@ mod tests {
             out,
             vec![Action::Exec("object.repeater.make".into(), json!({ "ids": [sh.0, b.0], "boundary": b.0 })), Action::SwitchTool("pen".into())]
         );
+        // Crossing the drag threshold permanently disqualifies this press, even after returning.
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x + 20.0, at.y));
+        t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Up, at.x, at.y)).is_empty());
         // A click on the selected shape itself, or on nothing, makes nothing.
         let at = Point::new(205.0, 5.0);
         t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));

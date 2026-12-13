@@ -595,11 +595,11 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// `symbols`, the outsets in the art of the symbols its instances show count too
 /// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
-/// does.
+/// does. Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
     let mut o = 0.0f64;
     for n in nodes {
-        n.walk(&mut |c| {
+        n.walk_art(&mut |c| {
             o = o.max(c.appearance.outset());
             if let NodeKind::Text(t) = &c.kind {
                 o = o.max(t.char_stroke_outset());

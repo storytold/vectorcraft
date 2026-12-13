@@ -460,3 +460,23 @@ fn escape_cancels_a_repeater_handle_preview_without_an_undo_step() {
     assert_eq!(app.session.active().unwrap().doc, before);
     assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
 }
+
+#[test]
+fn repeater_review_repeater_widgets_survive_overlapping_box_handles() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x":0,"y":0,"width":5,"height":5})).unwrap();
+    app.run("shape.rectangle", json!({"x":20,"y":0,"width":1,"height":1})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("object.repeater.make", json!({"extentW":1,"extentH":1,"spaceX":39,"spaceY":39})).unwrap();
+    let info = app.view_info();
+    let at = app.session.with_tool_context(info, |cx| repeater::RepeaterHandles::of(cx.doc, cx.selection).unwrap().spacing_at);
+    let mut held = None;
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Press(at), Mods::default());
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Move(craft_geom::Point::new(3.0, 3.0)), Mods::default());
+    let shown = shown(&app, "selection");
+    let rebuilt = layout(&mut app, shown);
+    end_hidden(&mut app, &mut held, &rebuilt);
+    assert!(held.is_some());
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Release(craft_geom::Point::new(3.0, 3.0)), Mods::default());
+    assert_eq!(app.session.execute("object.repeater.info", &json!({})).unwrap()["repeaters"][0]["spaceX"], json!(0.0));
+}

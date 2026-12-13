@@ -199,6 +199,7 @@ impl VectorcraftApp {
                 trace_presets: None,
                 trace_target: None,
                 attributes_info: None,
+                repeater_info: None,
                 svg_info: None,
                 css_shown: None,
                 svg_code: None,

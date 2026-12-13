@@ -34,10 +34,28 @@ const FLIPS: [(&str, &str, &str); 4] = [
     ("flipColumnsVertical", "Flip Alternate Columns Vertically", "flip-vertical-2"),
 ];
 
+#[cfg(test)]
+thread_local! { static SELECTED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// The first selected Repeater's options as `object.repeater.info` reports them.
 fn selected(app: &mut VectorcraftApp) -> Option<Value> {
-    let info = app.session.execute("object.repeater.info", &json!({})).ok()?;
-    info["repeaters"].as_array()?.first().cloned()
+    let st = app.session.active()?;
+    let key = (st.uid, st.revision, st.selection.clone());
+    let preview = app.session.in_interaction();
+    if !preview
+        && let Some((cached, value)) = &app.canvas.repeater_info
+        && *cached == key
+    {
+        return value.clone();
+    }
+    app.canvas.repeater_info = None;
+    #[cfg(test)]
+    SELECTED_READS.with(|n| n.set(n.get() + 1));
+    let value = app.session.execute("object.repeater.info", &json!({})).ok()?["repeaters"].as_array()?.first().cloned();
+    if !preview {
+        app.canvas.repeater_info = Some((key, value.clone()));
+    }
+    value
 }
 
 /// Whether a Repeater is selected.
@@ -133,7 +151,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         });
     });
-    for patch in edits {
+    for mut patch in edits {
+        patch["ids"] = json!([r["id"]]);
         command(app, "object.repeater.options", patch);
     }
     if let Some(on) = link {
@@ -187,6 +206,61 @@ mod tests {
     fn option(panel: &Panel, key: &str) -> Value {
         let mut app = panel.app();
         selected(&mut app).unwrap()[key].clone()
+    }
+
+    #[test]
+    fn repeater_review_linked_edit_targets_only_the_displayed_repeater() {
+        let mut panel = panel();
+        let first = selected(&mut panel.app()).unwrap()["id"].as_u64().unwrap();
+        panel.app().run("edit.duplicate", json!({"dx":200})).unwrap();
+        let second = selected(&mut panel.app()).unwrap()["id"].as_u64().unwrap();
+        panel.app().run("object.repeater.options", json!({"extentW":10,"extentH":20})).unwrap();
+        panel.app().run("select.all", json!({})).unwrap();
+        let displayed = selected(&mut panel.app()).unwrap()["id"].as_u64().unwrap();
+        let other = if displayed == first { second } else { first };
+        panel.app().session.prefs.constrain_proportions = true;
+        let before = panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other)).unwrap().clone();
+        panel.frame();
+        panel.type_into("Extent W", "30");
+        assert_eq!(panel.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(other)).unwrap(), &before);
+        assert_eq!(option(&panel, "extentW"), json!(30.0));
+    }
+
+    #[test]
+    fn repeater_review_repeat_options_keeps_a_visible_panel_open() {
+        let panel = panel();
+        let mut app = panel.app();
+        crate::panel_docking::reveal_panel(&mut app, ID).unwrap();
+        assert!(crate::panel_docking::visible(&app, ID));
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        assert!(crate::panel_docking::visible(&app, ID));
+        crate::menus::invoke(&mut app, "object.repeat.options", json!({}));
+        assert!(crate::panel_docking::visible(&app, ID));
+    }
+
+    #[test]
+    fn repeater_review_info_cache_tracks_selection_revision_and_previews() {
+        let panel = panel();
+        let mut app = panel.app();
+        let before = selected(&mut app).unwrap();
+        assert!(app.canvas.repeater_info.is_some());
+        let reads = SELECTED_READS.with(|n| n.get());
+        assert_eq!(selected(&mut app), Some(before.clone()));
+        SELECTED_READS.with(|n| assert_eq!(n.get(), reads));
+        let id = vectorcraft_doc::NodeId(before["id"].as_u64().unwrap());
+        app.session.active_mut().unwrap().selection.target = Some(id);
+        assert_eq!(selected(&mut app), Some(before.clone()));
+        SELECTED_READS.with(|n| assert!(n.get() > reads, "selection metadata invalidates the cache"));
+        app.session.begin_interaction("spacing").unwrap();
+        app.session.preview("object.repeater.options", &json!({"spaceX":200,"spaceY":200})).unwrap();
+        assert_ne!(selected(&mut app).unwrap()["copies"], before["copies"]);
+        assert!(app.canvas.repeater_info.is_none());
+        app.session.cancel_interaction().unwrap();
+        assert_eq!(selected(&mut app), Some(before));
+        app.run("select.none", json!({})).unwrap();
+        assert!(selected(&mut app).is_none());
+        app.run("file.new", json!({"width":100,"height":100})).unwrap();
+        assert!(selected(&mut app).is_none());
     }
 
     #[test]

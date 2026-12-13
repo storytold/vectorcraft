@@ -758,8 +758,7 @@ fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: b
             let a = live_content_reach(symbols, n);
             craft_geom::union_opt(Some(b.inflate(a, a)), placed_live_effect_bounds(symbols, n))
         }
-        // A radial or mirror repeat rotates or reflects each copy before applying the source's
-        // geometry effects.
+        // Repeat instances are placed before their source's geometry effects run.
         NodeKind::Repeat(_) => {
             let b = n.visual_bounds_with(symbols)?;
             let a = live_content_reach(symbols, n);
@@ -874,7 +873,7 @@ fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         _ => return None,
     }
     let mut has_effects = false;
-    n.walk(&mut |c| {
+    n.walk_art(&mut |c| {
         has_effects |= !std::ptr::eq(c, n)
             && (has_fx(c)
                 || has_object_fx(c)
@@ -910,7 +909,7 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
         return 0.0;
     }
     let mut reach = 0.0f64;
-    n.walk(&mut |c| {
+    n.walk_art(&mut |c| {
         let own = match painted_cull_bounds(symbols, c) {
             Some(b) => match (b, c.visual_bounds_with(symbols)) {
                 (Some(b), Some(v)) => [v.x0 - b.x0, v.y0 - b.y0, b.x1 - v.x1, b.y1 - v.y1].into_iter().fold(0.0, f64::max),
@@ -986,6 +985,19 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Document, Effect, NodeId, RepeatKind, RepeatSpec};
+
+    #[test]
+    fn repeater_review_boundary_effects_do_not_expand_painted_art() {
+        let doc = Document::new(200.0, 200.0);
+        let source = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut boundary = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        boundary.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x":200,"y":0,"blur":0}), visible: true });
+        let spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+        let symbols = doc.symbol_boxes();
+        let live = Node::new(NodeId(3), NodeKind::Repeat(spec));
+        assert!(placed_live_effect_bounds(&symbols, &live).is_none());
+        assert_eq!(live_content_reach(&symbols, &live), 0.0);
+    }
 
     #[test]
     fn repeater_bounds_include_the_sources_effect_on_each_copy() {

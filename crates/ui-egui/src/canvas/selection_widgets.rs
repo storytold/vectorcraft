@@ -3,8 +3,8 @@
 //! and shift handles.
 //!
 //! Each widget is a set of parts in the canvas's press arena, so a press on one stays with the control and one
-//! elsewhere reaches the tool. A part exists only where the Selection tool would let the widget take the press: a
-//! bounding-box handle or a shown centre point keeps its own drag (the parts cut those discs out of their shapes),
+//! elsewhere reaches the tool. Bounding-box handles and shown center points keep their own drags: widget parts
+//! exclude those discs from new presses. Repeater parts remain registered when a preview moves them into a disc,
 //! and a press with Cmd, Ctrl or Alt held belongs to the tool's own gestures. The control paints, declares and
 //! reports presses; [`show`] runs the modules' drag values with the presses and sends their actions to the session,
 //! where one `Begin`..`Commit` is one undo step.
@@ -213,7 +213,8 @@ impl Layout {
                     continue;
                 }
                 self.grid.push(GridMark { at: c, bar: None });
-                if let Some(cursor) = repeater::cursor(cx, p) {
+                {
+                    let cursor = vectorcraft_tools::Cursor::Move;
                     let disc = HitShape::circle(c, repeater::REACH as f32);
                     self.item(Widget::Repeater, HitShape::excluding(disc, boxes.to_vec()), tool_cursor(cursor), 1);
                 }

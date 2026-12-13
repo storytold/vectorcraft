@@ -610,6 +610,11 @@ impl Document {
         let id = node.id;
         self.check_ruler_guide_place(&node, parent)?;
         let dimension = !self.dimensions && holds_dimension(&node);
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
         let ch = self.children_mut(parent)?;
         let i = Node::insert_index(ch, index, &node);
         ch.insert(i, Arc::new(node));
@@ -626,6 +631,11 @@ impl Document {
     /// Remove the node at `path`, the index path [`Document::index_path`] gave for `id`, and return it.
     fn remove_at(&mut self, id: NodeId, path: &[usize]) -> Result<Arc<Node>, DocError> {
         let (&idx, up) = path.split_last().ok_or(DocError::NoNode(id))?;
+        if let Some(Node { kind: NodeKind::Repeat(r), .. }) = self.node_at(up)
+            && r.boundary().is_some_and(|b| b.id == id)
+        {
+            return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+        }
         let ch = self.children_at(up).ok_or(DocError::NoNode(id))?;
         if idx >= ch.len() {
             return Err(DocError::NoNode(id));
@@ -646,6 +656,11 @@ impl Document {
             self.check_ruler_guide_place(n, parent)?;
         }
         let n = self.remove_at(id, &path)?;
+        let index = if parent.and_then(|p| self.node(p)).is_some_and(|n| matches!(&n.kind, NodeKind::Repeat(r) if r.boundary().is_some())) {
+            index.min(self.children(parent).map_or(0, |c| c.len().saturating_sub(1)))
+        } else {
+            index
+        };
         let ch = self.children_mut(parent)?;
         let i = Node::insert_index(ch, index, &n);
         ch.insert(i, n);
@@ -797,6 +812,13 @@ impl Document {
         let inner = nested.and_then(|(_, kids)| kids.first()).map(|(_, k)| *k);
         if let Some(id) = twice.or(inner).and_then(|k| ids.get(k)) {
             return Err(DocError::NoNode(*id));
+        }
+        for id in ids {
+            if let Some(Node { kind: NodeKind::Repeat(r), .. }) = self.parent_of(*id).and_then(|p| self.node(p))
+                && r.boundary().is_some_and(|b| b.id == *id)
+            {
+                return Err(DocError::Invalid("release the Repeater before removing its boundary".into()));
+            }
         }
         Ok(places)
     }

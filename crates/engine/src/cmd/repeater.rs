@@ -146,6 +146,17 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
     let shapes: Vec<Arc<Node>> = roots.iter().filter(|id| **id != boundary).filter_map(|id| doc.node(*id).cloned().map(Arc::new)).collect();
     let mut grid = RepeaterGrid::for_source(vectorcraft_doc::live::nodes_bounds(&shapes).unwrap_or(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
     apply(p, &mut grid, C)?;
+    let boundary_node = doc.node(boundary).ok_or_else(|| bad(C, "missing boundary"))?;
+    let proposed = RepeatSpec {
+        kind: RepeatKind::Repeater(grid.clone()),
+        source: shapes.iter().cloned().chain(std::iter::once(Arc::new(boundary_node.clone()))).collect(),
+    };
+    if proposed.repeater_frame().is_none() {
+        return Err(bad(C, "the boundary must enclose a filled area in a finite grid frame"));
+    }
+    if !proposed.repeater_fit_valid() {
+        return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
+    }
     let id = s.edit("Make Repeater", |d, sel| {
         let id = d.alloc_id();
         d.wrap(&roots, |nodes| {
@@ -163,7 +174,9 @@ fn make(s: &mut Session, p: &Value) -> Result<Value> {
 /// error.
 fn repeaters(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
     match super::ids_param(p, "ids", cmd)? {
-        Some(ids) => {
+        Some(mut ids) => {
+            let mut seen = std::collections::HashSet::new();
+            ids.retain(|id| seen.insert(*id));
             if let Some(id) = ids.iter().find(|id| !is_repeater(s, **id)) {
                 return Err(bad(cmd, format!("{} is not a Repeater", id.0)));
             }
@@ -192,6 +205,13 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(old) = grid_of(s, *r) else { continue };
         let mut g = old.clone();
         apply(p, &mut g, C)?;
+        if let Some(NodeKind::Repeat(spec)) = s.active().and_then(|st| st.doc.node(*r)).map(|n| &n.kind) {
+            let mut proposed = spec.clone();
+            proposed.kind = RepeatKind::Repeater(g.clone());
+            if !proposed.repeater_fit_valid() {
+                return Err(bad(C, "the options must produce finite copy transforms within the layout work limit"));
+            }
+        }
         if g != old {
             changes.push((*r, g));
         }
