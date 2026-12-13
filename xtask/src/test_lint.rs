@@ -106,11 +106,19 @@
 //! * `stamp-race`: in test code, a function that assigns `held_from_thread` a right-hand side
 //!   other than the literal `false` (the next save compares its file on a thread), or a function
 //!   of the file it calls, that writes, renames, copies or creates a file in a statement of its
-//!   own and sets no file time (`set_modified`, `set_times`). The save starts the comparison only
-//!   when the file's stamp changed, and Windows can give a file rewritten soon after a save the
-//!   same times and length.
-//!   Writes inside closure bodies are excluded. Changed-lines mode also checks every line of the
-//!   assignment through its terminating `;` and the calls that lead to the rewrite.
+//!   own and sets no file time (`set_modified`, `set_times`) on that file or on the file a rename
+//!   puts it in place of. It compares path arguments without a leading `&` and without trailing
+//!   calls to `as_path`, `as_ref`, `to_path_buf`, `clone` or `to_owned`. It resolves simple
+//!   local path aliases using the bindings in scope at each use. The save starts the
+//!   comparison only when the file's stamp changed, and Windows can give a file rewritten soon
+//!   after a save the same times and length.
+//!   The rule counts writes, time setters and helper calls in closures the function calls itself
+//!   or passes to `thread::scope`, `spawn`, `for_each`, `try_for_each` or `unwrap_or_else`.
+//!   An immediate or bound async closure call counts when its future is awaited directly or
+//!   passed directly to `block_on`. Changed-lines mode checks every line of the assignment
+//!   through its terminating `;` and the calls that lead to the rewrite.
+//!   It also checks closure execution sites, including async polling sites and the closures
+//!   around them. It checks every line of the function that rewrites the file.
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -319,7 +327,8 @@ pub struct Hit {
     pub last: usize,
     /// Lines outside `first..=last` that also count as changes to the hit. These include the
     /// enclosing `cfg` attributes for `never-run`, the loop or spawn statement for `sleep`,
-    /// and the assignment and call sites for `stamp-race`. Allow comments apply at the hit itself.
+    /// and the assignment, the call sites and the rewriting function for `stamp-race`. Allow
+    /// comments apply at the hit itself.
     pub gates: Vec<usize>,
     /// A `never-run` hit on a test that builds on macOS or Windows, which CI does not test on: it is
     /// listed without failing the check.
@@ -7960,12 +7969,20 @@ struct Imports {
 /// (it assigns `held_from_thread` a right-hand side other than the literal `false`), or a function
 /// of the file it calls, that writes, renames, copies or creates a file in a statement of its
 /// own (`std::fs::write(…)`, `let f = File::create(…)`) and sets no file time (`set_modified`,
-/// `set_times`). The comparison requires a changed stamp. On Windows a file rewritten shortly after it was saved can keep
-/// the same times and length, which prevents the comparison from starting. The rule excludes
-/// writes inside closure bodies. Each hit includes changed-line gates from the assignment through
-/// the end of its value, any terminating `;`, and the intervening call sites.
+/// `set_times`) on that file. A rename's source and destination both count as that file, and so does
+/// the destination a written file is renamed to. The rule compares arguments as [`resolved_path`].
+/// A time setter whose file the rule cannot name covers every rewrite in its function.
+/// The comparison requires a changed stamp. On Windows a file rewritten shortly after it was
+/// saved can keep the same times and length, which prevents the comparison from starting.
+/// Writes, time setters and helper calls count in closures the function runs. Immediate or bound
+/// async closure calls count when the future is awaited directly or passed directly to `block_on`.
+/// Each hit includes changed-line gates for the assignment through its terminating `;`, the
+/// intervening calls and closure execution sites. These sites include async polls and the closures
+/// around them. The gates cover every line of the rewriting function, including a deleted setter.
 fn stamp_race_hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
+    // The source with comments blanked and literals kept, to compare the paths that calls name.
+    let text = std::str::from_utf8(file.src).map_or_else(|_| m.clone(), |src| mask_parts(src, true, false));
     let fns: Vec<(&[u8], usize, usize)> = words(m, b"fn", 0, m.len())
         .into_iter()
         .filter(|&at| in_regions(&file.regions, at))
@@ -7980,10 +7997,17 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
     while let Some(i) = pending.pop_first() {
         let (_, open, close) = fns[i];
         let called = calls[i].get_or_insert_with(|| {
+            // A call from a callback runs when the code under test calls the callback. A call from a
+            // closure the function runs also counts the places that run the closure.
+            let closures = closure_bodies(m, open, close);
             fns.iter()
                 .enumerate()
                 .filter_map(|(j, &(name, ..))| {
-                    let lines: BTreeSet<_> = local_fn_calls(m, name, open, close).map(|at| file.lines.of(at)).collect();
+                    let lines: BTreeSet<_> = local_fn_calls(m, name, open, close)
+                        .filter_map(|at| run_sites(&closures, at).map(|sites| sites.into_iter().chain([at])))
+                        .flatten()
+                        .map(|at| file.lines.of(at))
+                        .collect();
                     (!lines.is_empty()).then_some((j, lines))
                 })
                 .collect::<Vec<_>>()
@@ -7998,13 +8022,28 @@ fn stamp_race_hits(file: &File) -> Vec<Hit> {
             }
         }
     }
-    let sets_time =
-        |open: usize, close: usize| [b"set_modified".as_slice(), b"set_times".as_slice()].iter().any(|w| !words(m, w, open, close).is_empty());
     let mut rewrites = BTreeMap::<usize, BTreeSet<usize>>::new();
     for ((_, open, close), gates) in fns.into_iter().zip(gates) {
-        if !gates.is_empty() && !sets_time(open, close) {
-            for at in file_rewrites(m, open, close) {
-                rewrites.entry(at).or_default().extend(gates.iter().copied());
+        if gates.is_empty() {
+            continue;
+        }
+        let setters = time_setters(m, &text, open, close);
+        if setters.contains(&None) {
+            continue;
+        }
+        let found = file_rewrites(m, &text, open, close);
+        let body = file.lines.of(open)..=file.lines.of(close);
+        for rewrite in &found {
+            let mut files = rewrite.paths.clone();
+            if !rewrite.rename {
+                // A written file renamed over another one: a time set on the destination covers it.
+                let destinations: Vec<String> =
+                    found.iter().filter(|r| r.rename && r.paths.len() == 2 && files.contains(&r.paths[0])).map(|r| r.paths[1].clone()).collect();
+                files.extend(destinations);
+            }
+            let timed = if files.is_empty() { !setters.is_empty() } else { setters.iter().flatten().any(|s| files.contains(s)) };
+            if !timed {
+                rewrites.entry(rewrite.at).or_default().extend(gates.iter().copied().chain(body.clone()));
             }
         }
     }
@@ -8048,15 +8087,168 @@ fn local_fn_calls<'a>(m: &'a [u8], name: &[u8], open: usize, close: usize) -> im
     })
 }
 
+/// A call that writes, renames, copies or creates a file, with the paths it names as [`resolved_path`]:
+/// the file a write or create replaces, the destination of a copy, and the source and destination
+/// of a rename. `paths` is empty when the call's arguments cannot be read.
+struct Rewrite {
+    at: usize,
+    rename: bool,
+    paths: Vec<String>,
+}
+
 /// The calls in `m[open..close]` that write, rename, copy or create a file at the start of a
 /// statement: `fs::write`, `fs::rename`, `fs::copy` or `File::create`, with or without `std::`,
-/// alone or as the value of a `let`. Calls inside closure bodies are excluded.
-fn file_rewrites(m: &[u8], open: usize, close: usize) -> Vec<usize> {
-    let closures: Vec<_> = (open..close)
+/// alone or as the value of a `let`. Calls inside closures given to other code are excluded
+/// ([`closure_bodies`]); in a closure the function runs, a call at the start of the closure's body
+/// counts. [`call_paths`] resolves the paths from `text`, which keeps literals.
+fn file_rewrites(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<Rewrite> {
+    let closures = closure_bodies(m, open, close);
+    let calls: [(&[u8], &str); 4] = [(b"write", "fs::"), (b"rename", "fs::"), (b"copy", "fs::"), (b"create", "File::")];
+    calls
+        .into_iter()
+        .flat_map(|(word, path)| words(m, word, open, close).into_iter().map(move |at| (at, word, path)))
+        .filter(|&(at, word, path)| {
+            if m.get(skip_ws(m, at + word.len())) != Some(&b'(') || run_sites(&closures, at).is_none() {
+                return false;
+            }
+            // An expression body without braces starts its own statement.
+            let start =
+                closures.iter().filter(|(body, _)| body.contains(&at)).map(|(body, _)| *body.start()).fold(statement_start(m, open, at), usize::max);
+            let lead = norm(&m[start..at]);
+            let lead = match lead.strip_prefix("let") {
+                Some(rest) => rest.split_once('=').map_or("", |(_, value)| value),
+                None => lead.as_str(),
+            };
+            let lead = lead.strip_prefix("std::").unwrap_or(lead);
+            lead == path || (path == "File::" && lead == "fs::File::")
+        })
+        .map(|(at, word, _)| {
+            let args = call_paths(m, text, open, at + word.len());
+            let paths = match word {
+                b"copy" => args.into_iter().skip(1).take(1).collect(),
+                b"rename" => args.into_iter().take(2).collect(),
+                _ => args.into_iter().take(1).collect(),
+            };
+            Rewrite { at, rename: word == b"rename", paths }
+        })
+        .collect()
+}
+
+/// Where the statement holding `at` starts in `m[open..]`: after the last `;`, `{` or `}` before it.
+fn statement_start(m: &[u8], open: usize, at: usize) -> usize {
+    m[open..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(open, |i| open + i + 1)
+}
+
+/// The [`resolved_path`] of each argument to the call whose name ends at `end` in the function
+/// starting at `open`, or an empty list when the arguments cannot be read.
+fn call_paths(m: &[u8], text: &[u8], open: usize, end: usize) -> Vec<String> {
+    let paren = skip_ws(m, end);
+    if m.get(paren) != Some(&b'(') {
+        return vec![];
+    }
+    let Some(close) = matching(m, paren) else { return vec![] };
+    split_args(m, paren + 1, close).into_iter().map(|(from, to)| resolved_path(m, text, open, from, to)).collect()
+}
+
+/// The [`path_text`] of an argument after following plain local `let` bindings in scope.
+/// Each initializer resolves names at its own binding.
+fn resolved_path(m: &[u8], text: &[u8], open: usize, from: usize, to: usize) -> String {
+    let body = &m[open..];
+    let mut at = from - open;
+    let mut path = path_text(&text[from..to]);
+    while !path.is_empty() && path.bytes().all(is_ident) {
+        let Some(binding) = shadow_binding(body, &path, at).filter(|&b| body[b..].starts_with(b"let")) else { break };
+        let name = skip_ws(body, binding + 3);
+        let eq = skip_ws(body, name + path.len());
+        if body.get(name..name + path.len()) != Some(path.as_bytes()) || !is_assignment(body, eq) {
+            break;
+        }
+        let end = statement_end(body, eq + 1);
+        if end >= at {
+            break;
+        }
+        path = path_text(&text[open + eq + 1..open + end]);
+        at = binding;
+    }
+    path
+}
+
+/// The text of a path argument without leading `&`, whitespace outside string literals, or
+/// trailing calls to `as_path`, `as_ref`, `to_path_buf`, `clone` or `to_owned`.
+fn path_text(arg: &[u8]) -> String {
+    let mut out = Vec::with_capacity(arg.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for &c in arg {
+        if quoted || !c.is_ascii_whitespace() {
+            out.push(c);
+        }
+        if c == b'"' && !escaped {
+            quoted = !quoted;
+        }
+        escaped = quoted && !escaped && c == b'\\';
+    }
+    let text = String::from_utf8_lossy(&out);
+    let mut path = text.trim_start_matches('&');
+    let conversions = [".as_path()", ".as_ref()", ".to_path_buf()", ".clone()", ".to_owned()"];
+    while let Some(base) = conversions.into_iter().find_map(|suffix| path.strip_suffix(suffix)) {
+        path = base;
+    }
+    path.to_owned()
+}
+
+/// Callees that run a closure passed to them before they return, or on a thread that the test
+/// starts. Lazy adapters such as `Iterator::map` are left out: they run nothing until consumed.
+const RUNS_CLOSURE: &[&[u8]] = &[b"scope", b"spawn", b"for_each", b"try_for_each", b"unwrap_or_else"];
+
+/// Where the closures around `at` and around each execution site run, or `None` when a closure
+/// around `at` does not run. [`closure_bodies`] supplies the reachable execution sites.
+fn run_sites(closures: &[(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)], at: usize) -> Option<Vec<usize>> {
+    let mut sites = BTreeSet::new();
+    let mut pending = vec![at];
+    while let Some(at) = pending.pop() {
+        for (body, runs) in closures {
+            if body.contains(&at) {
+                for &site in runs.as_ref()? {
+                    if sites.insert(site) {
+                        pending.push(site);
+                    }
+                }
+            }
+        }
+    }
+    Some(sites.into_iter().collect())
+}
+
+/// The bodies of the closures in `m[open..close]`, each with its reachable execution sites from
+/// [`runs_closure`]. The function repeatedly removes sites inside closures with no remaining
+/// execution sites. A closure with no remaining sites has `None`.
+fn closure_bodies(m: &[u8], open: usize, close: usize) -> Vec<(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)> {
+    let mut closures = written_closures(m, open, close);
+    loop {
+        let next: Vec<_> = closures
+            .iter()
+            .map(|(body, runs)| {
+                let sites = runs.as_ref().map(|sites| {
+                    sites.iter().copied().filter(|at| closures.iter().all(|(body, runs)| runs.is_some() || !body.contains(at))).collect::<Vec<_>>()
+                });
+                (body.clone(), sites.filter(|sites| !sites.is_empty()))
+            })
+            .collect();
+        if next == closures {
+            return closures;
+        }
+        closures = next;
+    }
+}
+
+/// The bodies of written closures and the candidate execution sites from [`runs_closure`].
+fn written_closures(m: &[u8], open: usize, close: usize) -> Vec<(std::ops::RangeInclusive<usize>, Option<Vec<usize>>)> {
+    (open..close)
         .filter(|&pipe| m[pipe] == b'|')
         .filter_map(|pipe| {
             let head = m[open..pipe].trim_ascii_end();
-            let head = strip_closure_keywords(std::str::from_utf8(head).ok()?).0.as_bytes();
+            let (head, asynchronous) = strip_closure_keywords(std::str::from_utf8(head).ok()?);
+            let head = head.as_bytes();
             if !matches!(head.last(), Some(b'(' | b'[' | b'{' | b',' | b';' | b':' | b'='))
                 && !head.ends_with(b"=>")
                 && !NOT_PATH.iter().any(|word| head.strip_suffix(*word).is_some_and(|prefix| !prefix.last().copied().is_some_and(is_ident)))
@@ -8066,28 +8258,127 @@ fn file_rewrites(m: &[u8], open: usize, close: usize) -> Vec<usize> {
             let params = closure_params_end(m, pipe, close)?;
             let body = closure_body_start(m, params, close);
             let end = if m.get(body) == Some(&b'{') { matching(m, body)? } else { closure_body_end(m, pipe, close)? };
-            Some(body..=end)
+            Some((body..=end, runs_closure(m, open, close, open + head.len(), end, asynchronous)))
         })
-        .collect();
-    let calls: [(&[u8], &str); 4] = [(b"write", "fs::"), (b"rename", "fs::"), (b"copy", "fs::"), (b"create", "File::")];
-    calls
-        .into_iter()
-        .flat_map(|(word, path)| words(m, word, open, close).into_iter().map(move |at| (at, word.len(), path)))
-        .filter(|&(at, len, path)| {
-            if m.get(skip_ws(m, at + len)) != Some(&b'(') || closures.iter().any(|body| body.contains(&at)) {
-                return false;
-            }
-            let start = m[open..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(open, |i| open + i + 1);
-            let lead = norm(&m[start..at]);
-            let lead = match lead.strip_prefix("let") {
-                Some(rest) => rest.split_once('=').map_or("", |(_, value)| value),
-                None => lead.as_str(),
-            };
-            let lead = lead.strip_prefix("std::").unwrap_or(lead);
-            lead == path || (path == "File::" && lead == "fs::File::")
-        })
-        .map(|(at, ..)| at)
         .collect()
+}
+
+/// Where the function `m[open..close]` runs the closure whose head (the text before its
+/// parameters, without `move` or `async`) ends at `head_end` and whose body ends at `end`: the
+/// immediate call, the callee in [`RUNS_CLOSURE`] it is passed to or the calls of the `let`
+/// binding that names it. Async calls also include the direct polling site.
+fn runs_closure(m: &[u8], open: usize, close: usize, head_end: usize, end: usize, asynchronous: bool) -> Option<Vec<usize>> {
+    let head = m[open..head_end].trim_ascii_end();
+    if head.ends_with(b"(") {
+        let paren = open + head.len() - 1;
+        let before = m[open..paren].trim_ascii_end();
+        let callee_len = before.iter().rev().take_while(|&&c| is_ident(c)).count();
+        let callee = &before[before.len() - callee_len..];
+        if callee.is_empty() || NOT_PATH.contains(&callee) {
+            // `(|| …)()`: the parenthesized closure is called where it is written.
+            let group_end = matching(m, paren).filter(|&c| c == skip_ws(m, end + 1))?;
+            let call = skip_ws(m, group_end + 1);
+            if m.get(call) != Some(&b'(') {
+                return None;
+            }
+            let call_end = matching(m, call)? + 1;
+            return closure_invocation_sites(m, open, call, paren, call_end, asynchronous);
+        }
+        return RUNS_CLOSURE.contains(&callee).then(|| vec![open + before.len() - callee_len]);
+    }
+    if head.ends_with(b"=") && is_assignment(m, open + head.len() - 1) {
+        let at = open + head.len() - 1;
+        let stmt = statement_start(m, open, at);
+        let binding = norm_words(&m[stmt..at]);
+        let name = binding.strip_prefix("let ")?;
+        let name = name.strip_prefix("mut ").unwrap_or(name);
+        let name = name.split(':').next().unwrap_or("").trim();
+        if name.is_empty() || !name.bytes().all(is_ident) {
+            return None;
+        }
+        let bound = skip_ws(m, stmt);
+        let mentions = closure_mentions(m, name, bound, end + 1, close);
+        let mut calls: Vec<_> = mentions
+            .iter()
+            .copied()
+            .filter_map(|at| {
+                let (start, _, end) = callback_call(m, at, name)?;
+                closure_invocation_sites(m, bound, at, start, end, asynchronous)
+            })
+            .flatten()
+            .collect();
+        // `scope.spawn(put)`: the binding passed alone to a callee that runs it.
+        calls.extend(mentions.into_iter().filter_map(|at| {
+            let paren = m[..at].trim_ascii_end().len().checked_sub(1).filter(|&p| m[p] == b'(')?;
+            let before = m[..paren].trim_ascii_end();
+            let callee_len = before.iter().rev().take_while(|&&c| is_ident(c)).count();
+            let alone = matching(m, paren) == Some(skip_ws(m, at + name.len()));
+            (alone && RUNS_CLOSURE.contains(&&before[before.len() - callee_len..])).then_some(before.len() - callee_len)
+        }));
+        return (!calls.is_empty()).then_some(calls);
+    }
+    None
+}
+
+/// The call site and, for an async call, its direct polling site. An unpolled async call has no
+/// execution sites.
+fn closure_invocation_sites(m: &[u8], from: usize, at: usize, start: usize, end: usize, asynchronous: bool) -> Option<Vec<usize>> {
+    if asynchronous {
+        let poll = polled_expression(m, from, start, end).first()?.at;
+        Some(vec![at, poll])
+    } else {
+        Some(vec![at])
+    }
+}
+
+/// The files reached by `set_modified` and `set_times` calls in `m[open..close]` that can run.
+/// [`resolved_path`] uses the receiver's opening call or the first argument of a bare setter.
+/// `None` represents a setter whose file the rule cannot name. The scan skips `FileTimes` builders.
+fn time_setters(m: &[u8], text: &[u8], open: usize, close: usize) -> Vec<Option<String>> {
+    let closures = closure_bodies(m, open, close);
+    [b"set_modified".as_slice(), b"set_times".as_slice()]
+        .into_iter()
+        .flat_map(|w| words(m, w, open, close).into_iter().map(move |at| (at, w.len())))
+        .filter(|&(at, len)| m.get(skip_ws(m, at + len)) == Some(&b'(') && run_sites(&closures, at).is_some())
+        .filter_map(|(at, len)| {
+            let start = statement_start(m, open, at);
+            let lead = norm(&m[start..at]).replace('?', "");
+            let Some(receiver_end) = lead.len().checked_sub(1).filter(|&dot| lead.as_bytes()[dot] == b'.') else {
+                // A bare call names its file first; a path call (`filetime::set_file_times`) is unknown.
+                return Some(if lead.ends_with("::") { None } else { call_paths(m, text, open, at + len).into_iter().next() });
+            };
+            let receiver = &lead[receiver_start(lead.as_bytes(), receiver_end)..receiver_end];
+            if receiver.contains("FileTimes") {
+                return None;
+            }
+            // The receiver ends at the `.` before the setter.
+            let dot = m[..at].trim_ascii_end().len() - 1;
+            if let Some(path) = opened_path(m, text, open, start, dot) {
+                return Some(Some(path));
+            }
+            if receiver.is_empty() || !receiver.bytes().all(is_ident) {
+                return Some(None);
+            }
+            // `let f = File::options().write(true).open(&p)?;` … `f.set_modified(t)?`
+            // The binding in scope at the setter: one whose block has ended no longer names the file.
+            let bound = words(m, receiver.as_bytes(), open, start).into_iter().rev().find(|&b| {
+                let binding = norm_words(&m[statement_start(m, open, b)..b]);
+                matches!(binding.as_str(), "let" | "let mut")
+                    && matches!(m.get(skip_ws(m, b + receiver.len())), Some(b'=' | b':'))
+                    && block_close(m, b) > at
+            });
+            Some(bound.and_then(|b| opened_path(m, text, open, b, statement_end(m, b))))
+        })
+        .collect()
+}
+
+/// The [`resolved_path`] of the first argument to the last `.open(…)` or `File::create(…)`
+/// in `m[from..to]` in the function starting at `open`.
+fn opened_path(m: &[u8], text: &[u8], open: usize, from: usize, to: usize) -> Option<String> {
+    let opens = words(m, b"open", from, to).into_iter().filter(|&at| m[..at].trim_ascii_end().ends_with(b".")).map(|at| at + b"open".len());
+    let creates = words(m, b"create", from, to).into_iter().filter(|&at| norm(&m[from..at]).ends_with("File::")).map(|at| at + b"create".len());
+    let end = opens.chain(creates).max()?;
+    call_paths(m, text, open, end).into_iter().next()
 }
 
 fn sleep_hits(file: &File) -> Vec<Hit> {
@@ -18392,7 +18683,7 @@ mod tests {
         let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &source, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
         assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3, 4]);
         for hit in hits {
-            assert_eq!(hit.gates, [8, 10, 14]);
+            assert_eq!(hit.gates, [1, 2, 3, 4, 5, 8, 10, 14]);
             for line in [8, 10, 14] {
                 assert!(touches(&hit, Some(&[line].into_iter().collect())));
             }
@@ -18406,7 +18697,7 @@ mod tests {
         let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &source, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
         assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3, 4]);
         for hit in hits {
-            assert_eq!(hit.gates, [8, 9, 10, 11]);
+            assert_eq!(hit.gates, [1, 2, 3, 4, 5, 8, 9, 10, 11]);
             for line in [9, 10, 11] {
                 assert!(touches(&hit, Some(&[line].into_iter().collect())));
             }
@@ -18433,8 +18724,148 @@ mod tests {
         let hits: Vec<_> = lint_file("crates/x/src/tests.rs", &claim, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
         assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3, 4]);
         for hit in hits {
-            assert_eq!(hit.gates, [8, 10, 11]);
+            assert_eq!(hit.gates, [1, 2, 3, 4, 5, 8, 10, 11]);
         }
+    }
+
+    #[test]
+    fn stamp_race_reports_writes_in_closures_the_test_runs() {
+        let test = |body: &str| format!("#[test]\nfn t() {{\n{body}\n    app.saves.held_from_thread = true;\n    assert!(save(&mut app));\n}}\n");
+        let invoked = test("    (|| std::fs::write(&p, b).unwrap())();");
+        assert_eq!(only("stamp-race", &invoked), [(3, "stamp-race")], "a closure called where it is written");
+        let scoped = test("    std::thread::scope(|s| {\n        s.spawn(|| std::fs::write(&p, b).unwrap());\n    });");
+        assert_eq!(only("stamp-race", &scoped), [(4, "stamp-race")], "a scoped thread");
+        let bound = test("    let put = |b: &[u8]| {\n        std::fs::write(&p, b).unwrap();\n    };\n    put(b);");
+        assert_eq!(only("stamp-race", &bound), [(4, "stamp-race")], "a closure bound and then called");
+        let adapter = test("    paths.iter().for_each(|q| std::fs::write(q, b).unwrap());");
+        assert_eq!(only("stamp-race", &adapter), [(3, "stamp-race")], "an iterator adapter");
+        let handed = bound.replace("    put(b);\n", "    app.services.put = Box::new(put);\n");
+        assert_eq!(only("stamp-race", &handed), [], "a bound closure handed to the app is a callback");
+        let given = test("    app.services.write = Some(Box::new(|q: &str, b: &[u8]| std::fs::write(q, b)));");
+        assert_eq!(only("stamp-race", &given), [], "a closure given to the code under test");
+        let lazy = test("    let _ = paths.iter().map(|q| std::fs::write(q, b));");
+        assert_eq!(only("stamp-race", &lazy), [], "a lazy adapter that nothing consumes");
+        let shadowed = handed.replace("Box::new(put);\n", "Box::new(put);\n    {\n        let put = |_: &[u8]| ();\n        put(b);\n    }\n");
+        assert_eq!(only("stamp-race", &shadowed), [], "a call of a later binding of the same name");
+        let unused = bound.replace("    put(b);\n", "    let _unused = || put(b);\n");
+        assert_eq!(only("stamp-race", &unused), [], "a call inside a closure that never runs");
+        let spawned = test("    let put = || std::fs::write(&p, b).unwrap();\n    std::thread::scope(|s| {\n        s.spawn(put);\n    });");
+        assert_eq!(only("stamp-race", &spawned), [(3, "stamp-race")], "a bound closure passed to a scoped thread");
+        let pending = bound.replace("= |b", "= async |b").replace("    put(b);", "    let _pending = put(b);");
+        assert_eq!(only("stamp-race", &pending), [], "an async closure call whose future is never polled");
+        let immediate = test("    let _pending = (async || { std::fs::write(&p, b).unwrap(); })();");
+        assert_eq!(only("stamp-race", &immediate), [], "an immediate async call also needs polling");
+        let awaited = immediate.replace("fn t()", "async fn t()").replace("})();", "})().await;");
+        assert_eq!(only("stamp-race", &awaited), [(3, "stamp-race")], "a direct await runs the immediate async call");
+
+        let unused_setter = bound.replace("    put(b);", "    put(b);\n    let _unused = || set_modified(&p, later);");
+        assert_eq!(only("stamp-race", &unused_setter), [(4, "stamp-race")], "an unused closure does not set the file time");
+        let callback_setter = bound.replace("    put(b);", "    put(b);\n    app.on_save(|| { set_modified(&p, later); });");
+        assert_eq!(only("stamp-race", &callback_setter), [(4, "stamp-race")], "a callback does not exempt the rewrite");
+        let called_setter = unused_setter.replace("|| set_modified(&p, later);", "|| set_modified(&p, later);\n    _unused();");
+        assert_eq!(only("stamp-race", &called_setter), [], "a called closure sets the file time");
+    }
+
+    #[test]
+    fn stamp_race_counts_the_place_that_runs_a_closure_as_a_change() {
+        let path = "crates/x/src/tests.rs";
+        let source = "fn write_fixture(p: &str, b: &[u8]) {\n    std::fs::write(p, b).unwrap();\n}\n#[test]\nfn t() {\n    std::thread::scope(|_| {\n        write_fixture(a, x);\n    });\n    app.saves.held_from_thread = true;\n    assert!(save(&mut app));\n}\n";
+        let hits: Vec<_> = lint_file(path, source, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [2]);
+        assert_eq!(hits[0].gates, [1, 2, 3, 6, 7, 9]);
+        assert!(touches(&hits[0], Some(&[6].into_iter().collect())), "a change from a callback to `thread::scope` runs the helper");
+        let nested = source.replace(
+            "    std::thread::scope(|_| {\n        write_fixture(a, x);\n    });",
+            "    let put = || { write_fixture(a, x); };\n    let inner = || { put(); };\n    let outer = || { inner(); };\n    outer();",
+        );
+        let changed = [9].into_iter().collect();
+        let lines: Vec<_> = lint_file(path, &nested, &ctx())
+            .into_iter()
+            .filter(|hit| hit.rule == Rule::StampRace && touches(hit, Some(&changed)))
+            .map(|hit| hit.line)
+            .collect();
+        assert_eq!(lines, [2], "a change to the outermost call runs the helper through the nested calls");
+        let scoped_call = "    std::thread::scope(|_| {\n        write_fixture(a, x);\n    });";
+        for (execution, poll_line) in [
+            ("    let put = async || { write_fixture(a, x); };\n    block_on(\n        put(),\n    );", 7),
+            ("    block_on(\n        (async || { write_fixture(a, x); })(),\n    );", 6),
+            ("    let put = async || { write_fixture(a, x); };\n    put()\n        .await;", 8),
+        ] {
+            let polled = source.replace("fn t()", "async fn t()").replace(scoped_call, execution);
+            let changed = [poll_line].into_iter().collect();
+            let lines: Vec<_> = lint_file(path, &polled, &ctx())
+                .into_iter()
+                .filter(|hit| hit.rule == Rule::StampRace && touches(hit, Some(&changed)))
+                .map(|hit| hit.line)
+                .collect();
+            assert_eq!(lines, [2], "{execution}");
+        }
+    }
+
+    #[test]
+    fn stamp_race_needs_the_time_on_the_rewritten_file() {
+        let two = "fn put_back(path: &str, other: &str, bytes: &[u8]) {\n    std::fs::write(path, bytes).unwrap();\n    std::fs::write(other, bytes).unwrap();\n    std::fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();\n}\n#[test]\nfn t() {\n    put_back(a, b, x);\n    app.saves.held_from_thread = true;\n    assert!(save(&mut app));\n}\n";
+        assert_eq!(only("stamp-race", two), [(3, "stamp-race")], "the second file keeps its time");
+        let bound = two.replace(
+            "    std::fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();",
+            "    let f = std::fs::File::options().write(true).open(&other)?;\n    f.set_modified(later)?;",
+        );
+        assert_eq!(only("stamp-race", &bound), [(2, "stamp-race")], "the time goes on the file the variable opened");
+        let rename = "    std::fs::rename(&next, path).unwrap();\n";
+        let renamed = PUT_BACK_UNSET
+            .replace(rename, &format!("{rename}    std::fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();\n"));
+        assert_eq!(only("stamp-race", &renamed), [], "a time on the destination covers the file renamed over it");
+        let helper = PUT_BACK_UNSET.replace(rename, &format!("{rename}    set_modified(path, later);\n"));
+        assert_eq!(only("stamp-race", &helper), [], "a helper named for the setter takes the file first");
+        let builder =
+            PUT_BACK_UNSET.replace("    std::fs::rename", "    let times = std::fs::FileTimes::new().set_modified(later);\n    std::fs::rename");
+        assert_eq!(only("stamp-race", &builder), [(3, "stamp-race"), (5, "stamp-race")], "a FileTimes builder sets no file");
+        let literals = "#[test]\nfn t() {\n    std::fs::write(\"drawing.vc\", b).unwrap();\n    std::fs::File::options().write(true).open(\"backup.vc\").unwrap().set_modified(later).unwrap();\n    app.saves.held_from_thread = true;\n    assert!(save(&mut app));\n}\n";
+        assert_eq!(only("stamp-race", literals), [(3, "stamp-race")], "a time on another file named by a literal");
+        assert_eq!(only("stamp-race", &literals.replace("backup.vc", "drawing.vc")), [], "a time on the same literal path");
+        assert_eq!(only("stamp-race", &literals.replace("backup.vc", "draw ing.vc")), [(3, "stamp-race")], "spaces inside a literal count");
+        let handle = "#[test]\nfn t() {\n    std::fs::write(&p, b).unwrap();\n    let f = std::fs::File::options().write(true).open(&p).unwrap();\n    {\n        let f = std::fs::File::options().read(true).open(&backup).unwrap();\n        let _ = f.metadata();\n    }\n    f.set_modified(later).unwrap();\n    app.saves.held_from_thread = true;\n    assert!(save(&mut app));\n}\n";
+        assert_eq!(only("stamp-race", handle), [], "the handle in scope at the setter names the file");
+        let converted = handle.replace("write(&p, b)", "write(p.as_path(), b)");
+        assert_eq!(only("stamp-race", &converted), [], "a path conversion and a borrow name the same file");
+        let rewrite_alias = handle.replace(
+            "    std::fs::write(&p, b).unwrap();",
+            "    let target = &p;\n    { let target = &backup; }\n    std::fs::write(target, b).unwrap();\n    let target = &backup;",
+        );
+        assert_eq!(only("stamp-race", &rewrite_alias), [], "only the binding in scope at the rewrite supplies its path");
+        let wrong_alias = rewrite_alias.replace("    { let target = &backup; }", "    let target = &backup;");
+        assert_eq!(only("stamp-race", &wrong_alias), [(5, "stamp-race")], "an in-scope shadow binds a different path");
+        let setter_alias = handle.replace(
+            "    let f = std::fs::File::options().write(true).open(&p).unwrap();",
+            "    let target = p.clone();\n    let borrowed = target.as_path();\n    let f = std::fs::File::options().write(true).open(borrowed).unwrap();\n    let target = &backup;",
+        );
+        assert_eq!(only("stamp-race", &setter_alias), [], "the opened path resolves through both bindings at their uses");
+    }
+
+    #[test]
+    fn stamp_race_counts_deleting_the_time_setter_as_a_change() {
+        let path = "crates/x/src/tests.rs";
+        let rename = "    std::fs::rename(&next, path).unwrap();\n";
+        let source = PUT_BACK_UNSET.replace(rename, &format!("{rename}    let _ = path.len();\n"));
+        let setter = "    std::fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();\n";
+        let base = source.replace("    let _ = path.len();\n", &format!("    let _ = path.len();\n{setter}"));
+        assert_eq!(only("stamp-race", &base), []);
+        let diff = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -6 +5,0 @@\n-{setter}");
+        let changed = parse_diff(&diff, &|_, _| false);
+        assert_eq!(changed[path], Some([5, 6].into_iter().collect()));
+        let hits: Vec<_> = lint_file(path, &source, &ctx()).into_iter().filter(|hit| hit.rule == Rule::StampRace).collect();
+        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3, 4]);
+        for hit in hits {
+            assert!(touches(&hit, changed[path].as_ref()), "removing the setter changes the rewrite on line {}", hit.line);
+        }
+    }
+
+    #[test]
+    fn stamp_race_skips_helpers_called_from_a_callback() {
+        let source = "fn write_fixture(p: &str, b: &[u8]) -> std::io::Result<()> {\n    std::fs::write(p, b)\n}\n#[test]\nfn t() {\n    app.services.write = Some(Box::new(|p: &str, b: &[u8]| write_fixture(p, b)));\n    app.saves.held_from_thread = true;\n    assert!(save(&mut app));\n}\n";
+        assert_eq!(only("stamp-race", source), [], "the code under test calls the writer");
+        let direct = source.replace("    app.saves.held_from_thread", "    write_fixture(a, x).unwrap();\n    app.saves.held_from_thread");
+        assert_eq!(only("stamp-race", &direct), [(2, "stamp-race")], "the test calls the writer itself");
     }
 
     #[test]
