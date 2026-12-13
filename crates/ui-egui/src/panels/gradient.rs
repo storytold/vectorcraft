@@ -586,7 +586,7 @@ where
 }
 
 /// The Type row: Linear, Radial, Conic, Diamond and Freeform for the paint behind the active
-/// proxy (one of them lit when the paint is a uniform gradient). The Gradient panel's and the
+/// proxy (one of them lit when editing existing gradients). The Gradient panel's and the
 /// Properties panel's.
 pub(crate) fn type_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     let kind = if fill_draft(app, ui.ctx()).is_some() { None } else { current(app).map(|g| g.gradient.kind) };
@@ -684,7 +684,11 @@ fn fill_draft(app: &VectorcraftApp, ctx: &egui::Context) -> Option<FillDraft> {
         return None;
     }
     if super::active_mixed(app, ctx) {
-        return Some(FillDraft::Mixed);
+        // Different existing gradients still expose their stops and freeform points for editing.
+        // Only a selection containing other paint types needs a replacement ramp.
+        let gradients = current(app).is_some()
+            && session.gradient_edit_paints(false).is_ok_and(|paints| paints.all_paints_match(|paint| matches!(paint, Paint::Gradient(_))));
+        return (!gradients).then_some(FillDraft::Mixed);
     }
     session.gradient_from_fill_color(&active_paint(app)).map(FillDraft::Solid)
 }
@@ -1636,9 +1640,19 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
         .show(ui);
     let events = &out.edit.events;
     if !is_grad {
-        // Commit the displayed draft before editing its stops.
-        if events.committed().is_some() {
-            apply_fill_draft(app, ui.ctx());
+        // Apply the displayed ramp with its edited stops in one undo step.
+        if let Some(edited) = events.committed() {
+            let stops = app_stops(&g.gradient, &g.gradient.stops, edited);
+            if let Some(draft) = fill_draft(app, ui.ctx()) {
+                let mut ramp = draft.ramp(app);
+                if ramp.gradient.stops != stops {
+                    ramp.swatch = None;
+                }
+                ramp.gradient.stops = stops;
+                app.run("paint.setFill", super::swatch_paint_params(&Paint::Gradient(Box::new(ramp)))).ok();
+            } else {
+                set_stops(app, &stops, None, Live::Released);
+            }
         }
         return;
     }

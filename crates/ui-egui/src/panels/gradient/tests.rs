@@ -119,6 +119,8 @@ fn app(fill: Value) -> VectorcraftApp {
     app
 }
 
+// These regressions drive the full panel across gesture frames to check commits, cancellation,
+// and undo together. Full fixture setup and multiple selection cases can take over 0.1 seconds.
 #[test]
 fn gradient_controls_use_the_solid_fill_as_the_first_stop() {
     let fill = Color::rgb8(32, 150, 95);
@@ -144,8 +146,29 @@ fn editing_the_gradient_slider_applies_the_displayed_fill_draft() {
     rig.drag(last, last - (last - first) * 0.25);
     let ramp = current(&rig.app()).expect("editing the draft slider makes a gradient");
     assert_eq!(ramp.gradient.stops[0].color, fill);
+    assert!(ramp.gradient.stops[1].offset < 0.9, "the draft keeps the slider edit");
     rig.app().run("edit.undo", json!({})).unwrap();
     assert_eq!(active_paint(&rig.app()), Paint::solid(fill));
+}
+
+#[test]
+fn editing_the_default_slider_keeps_the_edit_for_an_empty_fill_or_solid_stroke() {
+    for stroke in [false, true] {
+        let mut app = app(json!({ "none": true }));
+        if stroke {
+            app.run("paint.setStroke", json!({ "color": "#20965f" })).unwrap();
+            app.session.fill_active = false;
+        }
+        let before = active_paint(&app);
+        let mut rig = Rig::new(app);
+        let first = rig.at("Color stop 1 of 2");
+        let last = rig.at("Color stop 2 of 2");
+        rig.drag(last, last - (last - first) * 0.25);
+        let ramp = current(&rig.app()).expect("the active paint becomes a gradient");
+        assert!(ramp.gradient.stops[1].offset < 0.9, "the default slider keeps the edit");
+        rig.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(active_paint(&rig.app()), before);
+    }
 }
 
 #[test]
@@ -191,6 +214,17 @@ fn mixed_gradient_app(gradient_first: bool) -> (VectorcraftApp, [u64; 2]) {
     app.run("paint.setFill", json!({ "color": "#20965f" })).unwrap();
     // Distinguish the remembered ramp from the first object's ramp.
     app.session.last_gradient.gradient.stops[0].color = Color::rgb8(230, 173, 2);
+    app.run("swatch.new", json!({ "name": "Ramp ink", "color": { "c": 80, "m": 30, "y": 0, "k": 10 }, "spot": true })).unwrap();
+    let stop = &mut app.session.last_gradient.gradient.stops[1];
+    stop.set_color(Color::cmyk(0.8, 0.3, 0.0, 0.1).tinted(0.45), Some(("Ramp ink".into(), 0.45)));
+    stop.opacity = 0.6;
+    stop.midpoint = 0.35;
+    let remembered = app.session.last_gradient.clone();
+    let mut preset = crate::panels::swatch_paint_params(&Paint::Gradient(Box::new(remembered.clone())));
+    preset["name"] = json!("Remembered ramp");
+    app.run("swatch.new", preset).unwrap();
+    app.session.last_gradient = remembered;
+    app.session.last_gradient.swatch = Some("Remembered ramp".into());
     let ids = if gradient_first { [first, second] } else { [second, first] };
     app.run("select.set", json!({ "ids": ids })).unwrap();
     (app, ids)
@@ -200,9 +234,15 @@ fn mixed_gradient_app(gradient_first: bool) -> (VectorcraftApp, [u64; 2]) {
 fn mixed_gradient_controls_apply_the_last_ramp_in_either_selection_order() {
     for gradient_first in [false, true] {
         for control in ["Gradient Fill", "Linear Gradient", "Radial Gradient", "slider", "Angle", "Aspect Ratio"] {
-            let (app, ids) = mixed_gradient_app(gradient_first);
+            let (mut app, ids) = mixed_gradient_app(gradient_first);
+            let before = ids.map(|id| {
+                app.run("select.set", json!({ "ids": [id] })).unwrap();
+                active_paint(&app)
+            });
+            app.run("select.set", json!({ "ids": ids })).unwrap();
             let expected = app.session.last_gradient.gradient.stops.clone();
             let mut rig = Rig::new(app);
+            let undo = rig.app().session.doc().unwrap().history.undo.len();
             match control {
                 "slider" => {
                     let first = rig.at("Color stop 1 of 2");
@@ -213,14 +253,84 @@ fn mixed_gradient_controls_apply_the_last_ramp_in_either_selection_order() {
                 "Aspect Ratio" => rig.type_into(control, "75"),
                 _ => rig.click(control),
             }
+            assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo + 1, "{control} applies in one undo step");
             for id in ids {
                 rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
                 let ramp = current(&rig.app()).expect("each mixed fill becomes a gradient");
+                let mut expected = expected.clone();
+                if control == "slider" {
+                    assert!(ramp.gradient.stops[1].offset < 0.9, "the slider edit survives applying the draft");
+                    assert!(ramp.gradient.stops[1].offset > 0.6, "the moved stop stays inside the ramp");
+                    expected[1].offset = ramp.gradient.stops[1].offset;
+                }
                 assert_eq!(ramp.gradient.stops, expected, "{control}, gradient first: {gradient_first}");
+                assert_eq!(ramp.swatch.as_deref(), (control != "slider").then_some("Remembered ramp"));
                 assert_eq!(ramp.gradient.kind, if control == "Linear Gradient" { GradientKind::Linear } else { GradientKind::Radial });
+            }
+            rig.app().run("edit.undo", json!({})).unwrap();
+            for (id, paint) in ids.into_iter().zip(before) {
+                rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
+                assert_eq!(active_paint(&rig.app()), paint, "one undo restores both original fills");
             }
         }
     }
+}
+
+#[test]
+fn returning_a_draft_stop_to_its_start_keeps_the_gradient_swatch() {
+    let (app, _) = mixed_gradient_app(true);
+    let expected = app.session.last_gradient.clone();
+    let mut rig = Rig::new(app);
+    let first = rig.at("Color stop 1 of 2");
+    let last = rig.at("Color stop 2 of 2");
+    rig.fixture.drag_hold_at(last, (first - last) * 0.25);
+    rig.fixture.release_at(last).settle();
+    let ramp = current(&rig.app()).expect("a committed draft becomes a gradient");
+    assert_eq!(ramp.gradient.stops, expected.gradient.stops);
+    assert_eq!(ramp.swatch, expected.swatch, "unchanged stops keep the gradient swatch");
+}
+
+#[test]
+fn canceling_a_draft_slider_drag_preserves_the_original_fills() {
+    for gradient_first in [false, true] {
+        let (mut app, ids) = mixed_gradient_app(gradient_first);
+        let before = ids.map(|id| {
+            app.run("select.set", json!({ "ids": [id] })).unwrap();
+            active_paint(&app)
+        });
+        app.run("select.set", json!({ "ids": ids })).unwrap();
+        let mut rig = Rig::new(app);
+        let undo = rig.app().session.doc().unwrap().history.undo.len();
+        let first = rig.at("Color stop 1 of 2");
+        let last = rig.at("Color stop 2 of 2");
+        let delta = (first - last) * 0.25;
+        rig.fixture.drag_hold_at(last, delta);
+        rig.fixture.key(Key::Escape, Modifiers::NONE).release_at(last + delta).settle();
+        assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+        for (id, paint) in ids.into_iter().zip(before) {
+            rig.app().run("select.set", json!({ "ids": [id] })).unwrap();
+            assert_eq!(active_paint(&rig.app()), paint);
+        }
+    }
+}
+
+#[test]
+fn a_failed_draft_slider_commit_keeps_the_original_fills() {
+    let (mut app, ids) = mixed_gradient_app(true);
+    app.session.last_gradient.gradient.stops[1].plates = Some([f32::NAN, 0.0, 0.0, 0.0]);
+    let remembered = app.session.last_gradient.swatch.clone();
+    let before = active_paint(&app);
+    let undo = app.session.doc().unwrap().history.undo.len();
+    let mut rig = Rig::new(app);
+    let first = rig.at("Color stop 1 of 2");
+    let last = rig.at("Color stop 2 of 2");
+    rig.drag(last, last - (last - first) * 0.25);
+    assert_eq!(active_paint(&rig.app()), before);
+    assert_eq!(rig.app().session.doc().unwrap().history.undo.len(), undo);
+    assert!(rig.app().ui.status.contains("plates"), "invalid ink metadata reports the failed commit");
+    assert_eq!(rig.app().session.last_gradient.swatch, remembered, "failure keeps the remembered gradient association");
+    rig.app().run("select.set", json!({ "ids": [ids[1]] })).unwrap();
+    assert_eq!(active_paint(&rig.app()), Paint::solid(Color::rgb8(32, 150, 95)));
 }
 
 #[test]
