@@ -82,6 +82,14 @@ pub(super) struct OmissionFacts {
     /// A symbol root group with an omitted child and one kept child is treated as collapsing,
     /// regardless of its state.
     root_collapses: bool,
+    mask_order: MaskOrder,
+}
+
+#[derive(Clone, Copy)]
+enum MaskOrder {
+    Unchanged,
+    MoveFirst(usize),
+    Unsupported,
 }
 
 impl OmissionFacts {
@@ -103,7 +111,26 @@ impl OmissionFacts {
             }
         }
         let root_collapses = first.is_some() && kept_count == 1 && matches!(n.kind, NodeKind::Group { .. });
-        Self { first, root_collapses }
+        let mask_order = if let Some(index) = n.clipping_path_index().filter(|&i| i != 0)
+            && let Some(children) = n.children()
+        {
+            let mask = &children[index];
+            // Clip writing can emit painted siblings or several clipping paths. Only a simple,
+            // unpainted mask has a reliable one-child permutation on readback.
+            let simple = matches!(&mask.kind, NodeKind::Path { path, guide: false, live: None, .. }
+                if path.subpaths.len() == 1 && !path.subpaths[0].anchors.is_empty())
+                && mask.extras().mask.is_none()
+                && mask.appearance.effects.is_empty()
+                && mask.appearance.items.iter().all(|i| i.paint().is_none() && i.effects().is_empty());
+            if simple && !children.iter().enumerate().any(|(i, c)| i != index && c.is_clipping_path()) {
+                MaskOrder::MoveFirst(index)
+            } else {
+                MaskOrder::Unsupported
+            }
+        } else {
+            MaskOrder::Unchanged
+        };
+        Self { first, root_collapses, mask_order }
     }
 }
 
@@ -112,28 +139,35 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
     fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
         n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
     }
-    #[cfg(test)]
-    OVERRIDE_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
-    let json = serde_json::to_vec(overrides).ok()?;
-    if json.len() > MAX_OVERRIDES_BYTES {
-        return None;
-    }
-    for o in overrides {
+    let mut changes = std::borrow::Cow::Borrowed(overrides);
+    for (oi, o) in overrides.iter().enumerate() {
         if omissions.entry(std::ptr::from_ref(art)).or_insert_with(|| OmissionFacts::of(art)).root_collapses {
             return None;
         }
         let mut n = art;
-        for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
+        for (depth, &i) in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH).enumerate() {
             let Some(kids) = group_kids(n) else { break };
             let Some(c) = kids.get(i as usize) else { break };
             let facts = omissions.entry(std::ptr::from_ref(n)).or_insert_with(|| OmissionFacts::of(n));
             if facts.first.is_some_and(|f| f <= i as usize) {
                 return None;
             }
+            let mapped = match facts.mask_order {
+                MaskOrder::Unchanged => i,
+                MaskOrder::MoveFirst(mask) => u32::try_from(vectorcraft_doc::child_index_after_move(i as usize, mask, 0)).ok()?,
+                MaskOrder::Unsupported => return None,
+            };
+            if mapped != i {
+                changes.to_mut()[oi].path[depth] = mapped;
+            }
+            // Traverse the source tree with the original index, including for omission checks.
             n = c;
         }
     }
-    Some(json)
+    #[cfg(test)]
+    OVERRIDE_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
+    let json = serde_json::to_vec(changes.as_ref()).ok()?;
+    (json.len() <= MAX_OVERRIDES_BYTES).then_some(json)
 }
 
 impl Writer<'_> {

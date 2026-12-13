@@ -253,3 +253,24 @@ fn only_pieces_that_show_through_take_knockout_masks() {
     });
     assert!(knockouts(&colorized) > 0);
 }
+
+/// A warp piece can keep its clipping triangle above its image.
+#[test]
+fn warp_pieces_with_the_triangle_on_top_keep_their_alpha_and_share_the_image() {
+    let same = |p: Point| p;
+    let mut d = warped(&same, false);
+    d.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    let mut on_top = 0;
+    d.walk(|n| {
+        if n.extras().warp_piece {
+            assert_eq!(n.clipping_path_index(), Some(1));
+            on_top += 1;
+        }
+    });
+    assert_eq!(on_top, 32);
+    let svg = export_full(&d, &ExportOptions::default(), None).svg;
+    let (most, least) = alpha_range(&svg);
+    assert!(most.2 <= 134, "{most:?}");
+    assert!(least.2 >= 104, "{least:?}");
+    assert_eq!(svg.matches("data:image/png;base64,").count(), 1);
+}

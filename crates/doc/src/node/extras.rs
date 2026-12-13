@@ -119,6 +119,11 @@ pub struct NodeExtras {
     /// apart and put its members back where it was. Groups with settings of their own, or without
     /// this mark (such as imported ones), stay as plain groups after Release.
     pub clip_wrapper: bool,
+    /// Marked as the clipping path of the clip group or clipping layer that holds it, for an object
+    /// whose kind has no mark of its own: a compound path, type, or a group of the pieces a clipping
+    /// path's effects draw (a path keeps it in its kind). Read and set with
+    /// [`Node::is_clipping_path`] and [`Node::set_clipping_path`]. Files don't write it.
+    pub clipping: bool,
     /// As an image after Perspective Distort or Free Distort, where its pixel rectangle's corners
     /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
@@ -132,11 +137,6 @@ pub struct NodeExtras {
     /// Generated art object: the generator plug-in and parameters its group's children were drawn
     /// with (`plugin.generate`); its ordinary group children hold its art ([`crate::generated`]).
     pub generated: Option<Box<crate::generated::GeneratedArt>>,
-    /// Marked as the clipping path of the clip group or clipping layer that holds it, for an object
-    /// whose kind has no mark of its own: a compound path, type, or a group of the pieces a clipping
-    /// path's effects draw (a path keeps it in its kind). Read and set with
-    /// [`Node::is_clipping_path`] and [`Node::set_clipping_path`]. Files don't write it.
-    pub clipping: bool,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -176,10 +176,10 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     clip_pieces: false,
     clip_intersect: false,
     clip_wrapper: false,
+    clipping: false,
     image_quad: None,
     embedded_profile: false,
     generated: None,
-    clipping: false,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

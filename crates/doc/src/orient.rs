@@ -149,8 +149,8 @@ impl Node {
                     union_opt(union_opt(acc, c.bounds_in(symbols, a, visual)), own.flatten())
                 })
             }
-            NodeKind::Group { children, clip: true } => {
-                let clip = children.first()?;
+            NodeKind::Group { clip: true, .. } => {
+                let clip = self.clipping_path()?;
                 let stroked = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_));
                 clip.bounds_in(symbols, a, visual && stroked)
             }
