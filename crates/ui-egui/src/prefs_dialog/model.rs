@@ -293,7 +293,13 @@ impl Live<'_> {
             }
             PrefKind::Length { min, max, measure } => {
                 // In the window's own Units choice, so a change there shows right away.
-                let shown = crate::canvas::rulers::unit_kind(vectorcraft_doc::Unit::named(self.text_of(measure.pref_key())).unwrap_or_default());
+                let name = self.text_of(measure.pref_key());
+                let unit = if measure == vectorcraft_engine::units::Measure::Type {
+                    vectorcraft_doc::Unit::named_east_asian(name).filter(|unit| *unit != vectorcraft_doc::Unit::Ha)
+                } else {
+                    vectorcraft_doc::Unit::named(name)
+                };
+                let shown = crate::canvas::rulers::unit_kind(unit.unwrap_or_default());
                 let lengths = LengthUnits::new(UnitKind::Points, shown, PIXELS_PER_INCH);
                 let lengths = crate::fields::bare_points(lengths, self.app.session.prefs.numbers_without_units_are_points);
                 RowKind::length(self.num_of(key).unwrap_or(min), min..=max, lengths)

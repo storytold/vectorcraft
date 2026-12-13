@@ -238,3 +238,28 @@ fn a_typed_millimeter_width_gives_the_nearest_size_a_pixel_aligned_rectangle_tak
         assert!(reads(p.value("Width"), Unit::Millimeters, pt), "aligned {aligned}: {:?}", p.value("Width"));
     }
 }
+
+#[test]
+fn preferences_type_increments_follow_q_in_the_live_draft() {
+    let mut app = app_with_rect();
+    crate::prefs_dialog::open(&mut app, Some("Type"));
+    let size = app.session.prefs.type_size_increment;
+    let baseline = app.session.prefs.baseline_shift_increment;
+    let mut panel = Panel::new(app, crate::prefs_dialog::show);
+    assert!(reads(panel.value("Size/Leading"), Unit::Points, size));
+    crate::prefs_dialog::set_field(&mut panel.app(), "unitsType", json!("q")).unwrap();
+    panel.frame();
+    assert!(reads(panel.value("Size/Leading"), Unit::Q, size));
+    assert!(reads(panel.value("Baseline Shift"), Unit::Q, baseline));
+    crate::prefs_dialog::set_field(&mut panel.app(), "unitsType", json!("ha")).unwrap();
+    panel.frame();
+    assert!(reads(panel.value("Size/Leading"), Unit::Points, size));
+    assert!(crate::prefs_dialog::confirm(&mut panel.app()).is_err());
+    assert_eq!(panel.app().session.prefs.units_type, "points");
+    assert_eq!(panel.app().session.prefs.type_size_increment, size);
+    crate::prefs_dialog::set_field(&mut panel.app(), "unitsType", json!("q")).unwrap();
+    panel.frame();
+    panel.type_into("Size/Leading", "8");
+    assert!((panel.app().session.prefs.type_size_increment - Unit::Q.to_pt(8.0)).abs() < 0.0001);
+    assert_eq!(panel.app().session.prefs.baseline_shift_increment, baseline);
+}
