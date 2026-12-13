@@ -149,7 +149,7 @@ impl GuideSnap {
             return v.round();
         }
         if cx.snap_to_grid {
-            return craft_geom::snap::snap_to_grid(v, cx.grid_step(), 0.0);
+            return cx.snap_grid_axis(v);
         }
         let Some((t, tol)) = &self.targets else { return v };
         let (at, snapped) = t.snap_guide(vertical, v, cx.tol(*tol));

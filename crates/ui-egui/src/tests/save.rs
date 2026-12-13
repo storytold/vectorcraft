@@ -595,11 +595,18 @@ fn acknowledging_import_loss_does_not_overwrite_the_source_with_another_drawing(
 }
 
 /// Puts `bytes` at `path` as a new file, as a cloud-sync folder puts a file back after uploading
-/// it: the file gets a new inode and new change and modification times.
+/// it: the file gets a new inode and new change and modification times. Windows stamps files from a
+/// clock that steps about every 15.6 ms by default, so a file created and written within one step
+/// of the save that wrote the file it replaces gets the same creation and last-write times. The new
+/// file is given a modification time one second after the old one's, so its stamp always differs.
 fn put_back(path: &str, bytes: &[u8]) {
+    let before = craft::platform::watch::FileStamp::at(std::path::Path::new(path));
+    let later = std::fs::metadata(path).unwrap().modified().unwrap() + std::time::Duration::from_secs(1);
     let next = format!("{path}.sync");
     std::fs::write(&next, bytes).unwrap();
+    std::fs::File::options().write(true).open(&next).unwrap().set_modified(later).unwrap();
     std::fs::rename(&next, path).unwrap();
+    assert_ne!(craft::platform::watch::FileStamp::at(std::path::Path::new(path)), before, "the file put back has another stamp");
 }
 
 /// Once its baseline digest is recorded, Save writes without asking while the file holds the
@@ -916,6 +923,86 @@ fn only_a_comparisons_thread_counts_as_its_wake() {
     assert_eq!(io::save::wake_from(&app, "craft-file-watch"), start, "a watcher thread's wake is not a comparison's");
     assert_eq!(io::save::wake_from(&app, "test"), start, "another thread's wake is not a comparison's");
     assert_eq!(io::save::wake_from(&app, io::save::COMPARE_THREAD), start + 1, "a comparison's thread wake counts");
+}
+
+/// The message of the panic `failed` caught, or an empty string when it did not panic with text.
+fn panic_text(failed: std::thread::Result<()>) -> String {
+    let Err(payload) = failed else { return String::new() };
+    payload.downcast_ref::<String>().cloned().or_else(|| payload.downcast_ref::<&str>().map(|m| (*m).to_string())).unwrap_or_default()
+}
+
+fn held_save_failure(app: &mut VectorcraftApp) -> String {
+    panic_text(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = app.run("file.save", json!({}));
+        io::save::wait_for_checks(app);
+    })))
+}
+
+/// A wait for a comparison's wake that no comparison owes fails at once instead of waiting.
+#[test]
+fn a_wait_for_a_wake_no_comparison_owes_fails_at_once() {
+    let app = app();
+    let start = io::save::wake_from(&app, "test");
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| io::save::wait_for_compare_wakes(&app, start + 1)));
+    let text = panic_text(failed);
+    assert!(text.contains("no thread is left to give the rest"), "the wait fails at once: {text:?}");
+}
+
+/// A test that says a save compares its file on a thread, while the file keeps the stamp the app
+/// recorded, fails at the save: the save answers at once, so no comparison's wake would come.
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_when_the_file_kept_its_stamp() {
+    let d = dir("thread-without-change");
+    let path = d.join("a.vectorcraft").to_string_lossy().to_string();
+    let mut app = app();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("file.saveAs", json!({"path": path})).unwrap();
+    crate::background::wait_all(&mut app);
+    let baseline = io::save::wait_for_contents(&app);
+    rect(&mut app);
+    app.saves.hold_answers = true;
+    app.saves.held_from_thread = true;
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(baseline, Some(()), "the saved file's baseline is recorded");
+    assert!(text.contains("held_from_thread is set"), "the save fails at once: {text:?}");
+}
+
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_when_the_length_changed() {
+    let (d, path, mut app) = opened_then_put_back("compare-length-changed", true);
+    let mut other = std::fs::read(&path).unwrap();
+    other.push(0);
+    put_back(&path, &other);
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(text.contains("held_from_thread is set"), "the different length answers without a worker: {text:?}");
+}
+
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_without_a_baseline_digest() {
+    let (d, path, mut app) = opened_then_put_back("compare-no-digest", true);
+    assert_eq!(io::save::record_stamp_only(&mut app, std::path::Path::new(&path)), Some(()));
+    assert_eq!(io::save::wait_for_contents(&app), None, "the watcher now has only the file stamp");
+    put_back(&path, &std::fs::read(&path).unwrap());
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(text.contains("held_from_thread is set"), "the missing digest leaves no worker: {text:?}");
+}
+
+#[test]
+fn a_save_said_to_compare_on_a_thread_fails_after_an_inline_comparison() {
+    let (d, path, mut app) = opened_then_put_back("compare-inline", true);
+    io::save::use_inline_watch(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    app.saves.known_now(uid, std::path::Path::new(&path));
+    assert_eq!(io::save::wait_for_contents(&app), Some(()), "the watcher recorded a digest");
+    let mut other = std::fs::read(&path).unwrap();
+    *other.last_mut().unwrap() ^= 0xff;
+    put_back(&path, &other);
+    let text = held_save_failure(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(text.contains("held_from_thread is set"), "a synchronous changed answer has no worker wake: {text:?}");
 }
 
 /// A comparison that answers after the document took another file does not ask about the old one.

@@ -167,7 +167,7 @@ stage ([ROADMAP.md](../ROADMAP.md)).
 | 7 | [G12 Preferences and panels that don't act yet](#g12-preferences-and-panels-that-dont-act-yet) | 13–20 | yes | [ui-parity.md](ui-parity.md) |
 | 8 | [G2 Photoshop-style raster effects and the Effect Gallery](#g2-photoshop-style-raster-effects-and-the-effect-gallery) | 0 | no | [effects-parity.md](effects-parity.md) |
 | 9 | [G13 Illustrator 2026 (30.x) additions](#g13-illustrator-2026-30x-additions) | 13–23 | no | [target-app-parity.md](target-app-parity.md) |
-| 10 | [G14 Pen hardware beyond Windows pressure](#g14-pen-hardware-beyond-windows-pressure) | 4–10 | Wayland pressure | [hardware-parity.md](hardware-parity.md) |
+| 10 | [G14 Pen hardware beyond Windows pressure](#g14-pen-hardware-beyond-windows-pressure) | 4–10 | no | [hardware-parity.md](hardware-parity.md) |
 | 11 | [G5 Brushes, symbols and libraries](#g5-brushes-symbols-and-libraries) | 2–12 | no | [target-app-parity.md](target-app-parity.md) |
 | 12 | [G3 3D and Materials](#g3-3d-and-materials) | 25–45 | no | [effects-parity.md](effects-parity.md) |
 | 13 | [G7 Views and windows](#g7-views-and-windows) | 15–25 | no | [ui-parity.md](ui-parity.md) |
@@ -181,8 +181,8 @@ stage ([ROADMAP.md](../ROADMAP.md)).
 **Alpha blockers:** none. Every core workflow passes the [alpha gate](roadmap.md#alpha-gate); G9 is the only
 partial one, and it blocks beta, not alpha.
 
-**To beta:** G1, G9, G10, G11, G12, the corpus and QA part of G8, the type-core part of G4, native Wayland pen pressure
-from G14 and the budget run of G15: **~170–270 h** one agent, ~50–80 h wall clock with 4–6 agents.
+**To beta:** G1, G9, G10, G11, G12, the corpus and QA part of G8, the type-core part of G4
+and the budget run of G15: **~170–270 h** one agent, ~50–80 h wall clock with 4–6 agents.
 
 ## G1 Interaction fidelity
 
@@ -245,12 +245,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Improved:** Curvature uses circular point markers without direction handles or duplicate markers
   (#1236, in part); real egui frames cover creation, existing paths, Anchor Size and Hide Edges.
-  The request to change interpolation of existing paths remains open.
+  Dragging on an ordinary path also reflows the neighboring smooth points (#9762).
 - **Improved:** the Curvature tool's curve: each stretch of three points follows the circle through
   them (handles along its tangent, `chord / (3 cos²(α/2))` long) and the ends of an open path mirror
   their neighbour's tangent, so a J or a U curves evenly, a turn tighter than 30° comes to a point,
   and uneven spacing doesn't loop (#1236, in part). The rubber band, dragged, inserted and converted
-  points use the same rule. Re-curving a dragged point's neighbours on an existing path remains open.
+  points use the same rule. Authored neighboring handles transition smoothly on ordinary path drags. Live shapes retain neighboring tangents.
 - **Improved:** Eyedropper has an original pipette cursor at its sampling tip; Use Precise
   Cursors keeps the crosshair. Bitmap/DPI and preference checks cover the distinction (#1269).
   OS cursor display and Caps Lock remain unverified.
@@ -340,6 +340,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Done (2026-11-04):** a large font library no longer keeps the window from opening (#5483). The menu bar's Type › Font, drawn in the first frame, waited for the scan of every installed font; when that took longer than the 20 s first-frame watchdog (thousands of fonts on a slow disk, or with each file checked by antivirus) the app took the graphics adapter for hung and started again without it until none was left. The menu now lists the fonts already loaded until the scan ends, then all of them (`the_menu_family_list_now_does_not_wait_for_the_scan`; checked on Linux with 3,923 extra font files, each open delayed 8 ms: the window opened in 1.5 s, where it never did before). Estimate unchanged.
 - **Done (2026-10-29):** the Linux Flatpak on GNOME no longer reconnects to the compositor and logs a warning every 250 ms when arboard has neither data-control nor X11 (267k warnings in 18 h filled the 16 MB log in 3 h): a clipboard that can't be opened is retried with a wait growing to a minute and logged once. Copy and Paste of text with other apps work there through the core Wayland protocol.
 - **Unconfirmed (2026-11-13):** pictures and SVG on the clipboard of the Flatpak on GNOME. Copy there offers the PNG as `image/png`, the SVG as `image/svg+xml` (with Include SVG Code on) and the text, all from one Copy; Paste takes SVG, then text, then the PNG (blank text, or text that only names a picture, gives way to the PNG), and the Paste menu item is enabled by the types offered. A read takes 64 MiB at most (`clipboard::wayland` tests; not yet run in the Flatpak on a GNOME session).
+- **Done (2026-12-12):** a launch after a panic says so. The panic hook appends each panic with its backtrace to `logs/crash-<day>.log`; the next launch finds the entries no earlier launch reported (where they end is kept in `logs/crash-reported.txt`), says in the status bar that an earlier session recorded an internal error, and Help › Copy Troubleshooting Info copies those entries and this session's after the platform and graphics summary (`crash_notice` tests). A native crash that ends the process without a panic (SEH, signals, minidumps) is still not recorded.
 - **Missing:** the app not starting or staying in the background on some Windows 11 machines (#858, #964 fixed
   2026-10-10, #620, #818), macOS paste from other apps (#954), a
   web-free crash/hang reporter, a field record.
@@ -592,7 +593,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Done (2026-11-14, #7645):** Edit › Keyboard Shortcuts lists Switch Selection Tools (`tool.switchSelectionTools`) with no default key. Selection goes to Direct Selection; Direct Selection and other tools go to Selection through the existing explicit tool-choice path. The choice remains after key release; V/A defaults and Touch mode are unchanged. Estimate unchanged.
 - **Done (2026-11-14):** Symbols panel context menu: right-click on a symbol in thumbnail or list view displays a context menu with Place Symbol Instance, Edit Symbol, Duplicate Symbol, Delete Symbol, Break Link to Symbol (enabled when canvas selection includes instances of the symbol), and Select All Instances, selecting the symbol if unselected. Estimate unchanged.
-- **Done (2026-10-29, #4522):** the Pathfinder panel menu's Make, Release and Expand Compound Shape, which were dimmed placeholders, and the panel's Expand button act on live compound shapes ([Create compound shapes with Pathfinder](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-compound-shapes-with-pathfinder.html)): Alt-clicking a Shape Mode makes one in that mode, a Shape Mode sets the mode of the members selected, and the compound shape draws, exports and saves as the area its members' modes make (`object.compoundShape.*`, `crates/engine/src/tests/compound_shape.rs`). Left: blends, envelopes and warps as members, clicks that hit the area rather than the members. Estimate unchanged.
+- **Done (2026-10-29, #4522):** the Pathfinder panel menu's Make, Release and Expand Compound Shape, which were dimmed placeholders, and the panel's Expand button act on live compound shapes ([Create compound shapes with Pathfinder](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/create-compound-shapes-with-pathfinder.html)): Alt-clicking a Shape Mode makes one in that mode, a Shape Mode sets the mode of the members selected, and the compound shape draws, exports and saves as the area its members' modes make (`object.compoundShape.*`, `crates/engine/src/tests/compound_shape.rs`). Left: blends, envelopes and warps as members. Estimate unchanged.
+- **Done (2026-12-12):** in Preview a click hits a compound shape only where its area is drawn: the selection tools pass through the parts of members that a Subtract, Intersect or Exclude mode leaves out, Direct Selection picks the member under the click inside the area, and Select Behind and the locked-object list skip members outside it (`crates/engine/src/tests/compound_shape.rs`). With Object Selection by Path Only, a member's path inside the area is still hit where the area has no edge. Outline view and an isolated compound shape still hit each member by its own path. Estimate unchanged.
 - **Done (2026-10-25, #3426):** Pathfinder panel › Pathfinder Options… ([Pathfinder panel overview](https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/pathfinder-panel-overview.html)): Precision (0.001–10 pt; results are refit to within it and pieces thinner than it are dropped), Remove Redundant Points and Divide and Outline Will Remove Unpainted Artwork (pieces of objects with no fill), kept in the preferences (`object.pathfinder.options`, group `pathfinder`) and used by every Shape Mode and Pathfinder button and Repeat; the page gives no defaults, so ours (0.01 pt, both off) keep the earlier results byte for byte. Trap is left as it was. Estimate unchanged.
 - **Done (2026-10-25):** Artboards panel › Delete Empty Artboards ([Delete artboards](https://helpx.adobe.com/illustrator/desktop/create-manage-artboards/add-edit-artboards/delete-artboards.html), [artboard context menu](https://helpx.adobe.com/illustrator/desktop/create-manage-artboards/organize-manage-artboards/use-artboard-context-menu.html)): `artboard.deleteEmpty` deletes every unlocked artboard with no artwork, with its guides, in one undo step, and keeps artboard 1 when every artboard is empty and none is locked; an artboard is empty when no object (hidden, locked and template art included; guides not) has visual bounds that meet or touch it, a group counting by its members and a clip group or clipping layer by its members inside the clip (our reading of "no artwork"; the pages give no finer rule). The Artboard tool's canvas context menu lists it too. Estimate unchanged.
 - **Done (2026-10-25):** the Transform panel menu's Transform Object Only, Transform Pattern Only and Transform Both
@@ -751,11 +753,12 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   pen. On Linux under X11 and XWayland and on macOS, the Paintbrush records a pen's tilt, bearing and barrel
   rotation, and Calligraphic and Scatter brushes vary with them (#764; not yet tried on a Mac with a tablet).
   On Windows with Windows Ink, the pen's tilt and barrel rotation where the pen reports them (#372; not yet
-  tried with a pen).
-- **Missing:** pen pressure on native Wayland (#491, #764) — winit 0.30 reports none there; tilt, bearing and
-  barrel rotation on native Wayland and the web, and for Pattern and Bristle brushes (6D Art Pen, #372);
-  the eraser end on native Wayland.
-- **Estimate:** 4–10 h, partly waiting on winit 0.31; needs pen hardware to verify.
+  tried with a pen). On native Wayland, the pen's pressure, tilt, bearing, barrel rotation, airbrush wheel and
+  eraser end, and its moves and presses, read from the compositor's tablet v2 protocol when a pen is attached
+  as the app starts and the compositor offers the protocol (#491, #764; not yet tried with a pen).
+  Native floating panels become reachable after the first pen motion or button event over the main window.
+- **Missing:** tilt, bearing and barrel rotation on the web.
+- **Estimate:** 4–10 h; needs pen hardware to verify.
 
 ## G5 Brushes, symbols and libraries
 
@@ -1037,8 +1040,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 ## G19 Accessibility
 
-- **Missing:** AccessKit is on by default, so egui widgets reach screen readers, but custom panels, the canvas and its objects aren't described and nothing has been tested with VoiceOver, Narrator or Orca; keyboard-only canvas operation; high
-  contrast. Illustrator's own accessibility is limited, so this is mostly beyond parity.
+- **Partial coverage.** AccessKit is on by default for egui widgets. The canvas describes selected artwork and announces selection changes. A headless test checks the AccessKit tree of each built-in panel body across three documents with a selected rectangle, selected point type or pattern editing active. In those states, the controls shown have names, and each field, slider and stepper reports its value. The test does not cover other panel states, such as Links rows for placed images. It also does not cover library or plug-in panels. Manual checks with VoiceOver, Narrator or Orca remain open, along with keyboard-only canvas operation and high contrast.
+  Illustrator's own accessibility is limited, so this is mostly beyond parity.
 - **Done:** PDF export writes `/ViewerPreferences << /DisplayDocTitle true >>` when File Info has a Document Title (or an explicit export title is supplied), so viewers and accessibility checkers use that title instead of the file name (#3646). It writes the document language chosen in Document Setup as the catalog's `/Lang` (its BCP 47 tag, `en-US` by default) and the XMP packet's `dc:language`, so screen readers and checkers know the language (#3644). Tagged PDF (structure tree, `/MarkInfo`) is still missing (#3643).
 - **Estimate:** 15–25 h.
 

@@ -70,8 +70,8 @@ mod input;
 mod readout;
 
 pub use context::{
-    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, nudge_step,
-    ordinary_isolation,
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
+    nudge_step, ordinary_isolation,
 };
 pub use cursor::Cursor;
 pub(crate) use input::PressCmd;
@@ -707,6 +707,7 @@ pub(crate) mod testutil {
             smart_guides: true,
             guides: true,
             snap_to_grid: false,
+            force_snap_to_grid: true,
             show_bbox: true,
             snap_to_pixel: false,
             pixel_snap: crate::PixelSnap::default(),
