@@ -271,7 +271,12 @@ fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Docu
     bp.curve_to((x0 + (x1 - x0) * 0.35, h * 0.1), (x0 + (x1 - x0) * 0.65, h * 0.9), (x1, h * 0.5));
     // Expand directly with the original resources. A temporary library entry could shadow
     // a brush name in the source artwork, including one that is intentionally unresolved.
-    let pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &bp, st);
+    let mut pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &bp, st);
+    // The renderer forces generated roots to draw. Ordinary group children must be visible here,
+    // while each root's descendants keep their own visibility.
+    for piece in &mut pieces {
+        piece.visible = true;
+    }
     let art = Node::group(vectorcraft_doc::NodeId(0), pieces.into_iter().map(Arc::new).collect());
     let art = doc.reid(&art);
     doc.insert(Some(layer), 0, art).ok()?;

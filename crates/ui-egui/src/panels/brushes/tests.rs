@@ -1051,3 +1051,39 @@ fn brush_preview_keys_follow_resolved_document_profiles() {
     doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
     assert_ne!(preview_key(&doc, &def, vec![]).0, profiled);
 }
+
+/// Generated roots draw regardless of visibility, while their hidden descendants stay hidden.
+#[test]
+fn brush_preview_forces_generated_roots_and_preserves_hidden_descendants() {
+    use vectorcraft_brush::{BrushKind, Colorization, Scatter};
+
+    let doc = Document::new(100.0, 100.0);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 50.0));
+    let mut leaf = Node::path(
+        NodeId(0),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 70.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    let definition = |art| {
+        json!(Brush { name: "Sample".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) })
+    };
+    let visible = definition(leaf.clone());
+    let painted = pixels(&doc, &visible).0;
+    assert!(painted > 0);
+    let sample = sample_definition(&doc, &visible, rect, rect.center(), 1.0);
+    assert!(sample.is_some());
+    leaf.visible = false;
+    let hidden_root = definition(leaf.clone());
+    assert_eq!(pixels(&doc, &hidden_root).0, painted, "hidden generated roots still paint");
+    assert_eq!(sample_definition(&doc, &hidden_root, rect, rect.center(), 1.0), sample);
+    let mut group = Node::group(NodeId(0), vec![Arc::new(leaf.clone())]);
+    group.visible = false;
+    let hidden_child = definition(group.clone());
+    assert_eq!(pixels(&doc, &hidden_child).0, 0, "forcing the root must not reveal its hidden child");
+    assert!(sample_definition(&doc, &hidden_child, rect, rect.center(), 1.0).is_none());
+    leaf.visible = true;
+    *group.children_mut().unwrap() = vec![Arc::new(leaf)];
+    let hidden_group = definition(group);
+    assert_eq!(pixels(&doc, &hidden_group).0, painted, "hidden group roots still paint their visible children");
+    assert_eq!(sample_definition(&doc, &hidden_group, rect, rect.center(), 1.0), sample);
+}
