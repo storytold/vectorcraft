@@ -7,8 +7,8 @@ use craft::behavior::{CancelReason, CanvasView, Cursor, PointerKind as Device, P
 use craft::keymap::{Chord, Key};
 use craft::ui::canvas::ToolPath;
 use craft::ui::canvas::{
-    Autoscroll, CanvasTool, Momentary, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey, ToolPass,
-    ToolPointer,
+    Autoscroll, CanvasTool, Momentary, MomentaryCommands, MomentaryShift, ToolAction, ToolClaims, ToolContext, ToolHost, ToolHostResponse, ToolKey,
+    ToolPass, ToolPointer, pan,
 };
 use craft_geom::Point;
 use serde_json::json;
@@ -868,6 +868,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
         apply_requests(app, r);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     }
+    pan_with_space(app, ui, pass, &mut response);
     let mut view = response.view.or(pass.view).or_else(|| pass.space.map(|s| s.view));
     let mut scrolled = false;
     if let (Some(v), Some(step)) = (view.as_mut(), response.scroll)
@@ -914,6 +915,37 @@ fn drop_lost_press(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
     let view = app.view_info();
     let r = app.session.drop_tool_press(view).map(|()| vec![]);
     apply_requests(app, r);
+}
+
+/// Plain Space moves the view with the hovered pointer. Pressed buttons still belong to the tool host.
+fn pan_with_space(app: &VectorcraftApp, ui: &Ui, pass: &ToolPass, response: &mut ToolHostResponse) {
+    let id = pass.id.with("space-pan-anchor");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let hand = app.canvas.momentary.as_ref().and_then(Momentary::held) == Some(MomentaryCommands::Hand);
+    let canvas_keys = ui.memory(|m| m.focused()).is_none_or(|focus| focus == pass.id);
+    let position = if hand && canvas_keys && matches!(pass.press.phase, PressPhase::Hover) && !busy_tool(app) && !app.session.tool_wants_text() {
+        ui.input(|i| {
+            i.pointer
+                .hover_pos()
+                .filter(|_| i.focused && i.key_down(egui::Key::Space) && i.modifiers == egui::Modifiers::NONE && !i.pointer.any_down())
+        })
+    } else {
+        None
+    };
+    let previous = ui.data_mut(|data| {
+        let previous = data.remove_temp::<(u64, egui::Pos2)>(id);
+        if let Some(at) = position {
+            data.insert_temp(id, (frame, at));
+        }
+        previous
+    });
+    if let (Some((last_frame, from)), Some(to), Some(mut view)) = (previous, position, response.view.or(pass.space.map(|space| space.view)))
+        && frame.saturating_sub(last_frame) <= 1
+        && from != to
+    {
+        pan(&mut view, to - from);
+        response.view = Some(view);
+    }
 }
 
 fn host_run_session(tool: &mut SessionTool<'_>, ui: &Ui, pass: &ToolPass) -> ToolHostResponse {
