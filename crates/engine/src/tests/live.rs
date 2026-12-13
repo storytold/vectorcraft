@@ -1338,6 +1338,236 @@ fn create_gradient_mesh_checks_fill_under_an_inside_aligned_dot() {
     }
 }
 
+/// Saved null points retain omission semantics; malformed points still fail atomically.
+#[test]
+fn mesh_create_replays_a_null_point() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    for at in [json!(null), json!([1]), json!(["x", 1])] {
+        let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        assert!(s.execute("object.mesh.create", &json!({"ids": [a.0], "at": at})).is_err());
+        assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+    }
+    for at in [json!([1]), json!(["x", 1])] {
+        let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        assert!(s.replay("object.mesh.create", &json!({"ids": [a.0], "at": at})).is_err());
+        assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+    }
+    s.replay("object.mesh.create", &json!({"ids": [a.0], "at": null})).unwrap();
+    assert!(matches!(node(&s, a).kind, NodeKind::Mesh(_)));
+}
+
+/// Results reflect Global Edit's committed conversions, including peers outside the click.
+#[test]
+fn mesh_create_reports_global_edit_conversions() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    s.execute("select.globalEdit", &json!({})).unwrap();
+    sel(&mut s, &[a, b]);
+    let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    assert!(s.execute("object.mesh.create", &json!({"at": [500, 500]})).is_err());
+    assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+    let r = s.execute("object.mesh.create", &json!({"at": [50, 50]})).unwrap();
+    assert!(matches!(node(&s, b).kind, NodeKind::Mesh(_)));
+    assert_eq!(r["ids"], json!([a.0, b.0]));
+    assert!(r.get("skipped").is_none(), "{r}");
+    assert!(r.get("warning").is_none(), "{r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before.0);
+    let c = id_of(&s.execute("shape.star", &json!({"cx": 450, "cy": 300, "radius1": 40, "radius2": 20, "points": 5})).unwrap());
+    let r = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0, c.0], "at": [50, 50]})).unwrap();
+    assert_eq!(r["ids"], json!([a.0, b.0]));
+    assert_eq!(r["skipped"].as_array().unwrap().len(), 1);
+    assert_eq!(r["skipped"][0]["id"], json!(c.0));
+    assert!(r["warning"].as_str().unwrap().contains("point is outside"));
+    assert!(matches!(node(&s, c).kind, NodeKind::Path { .. }));
+}
+
+/// Internal contours, retraces across the closing seam, and tangent curves paint no clipped dot.
+fn check_mesh_dot_fill_boundaries(curves: bool) {
+    use vectorcraft_doc::{LineCap, StrokeAlign};
+    let cases = [
+        ("internal contour", "M0 0H100V100H0V0L25 25H75V75H25V25L0 0Z", Point::new(25.0, 50.0), StrokeAlign::Outside, true),
+        ("boundary", "M0 0H100V100H0Z", Point::new(0.0, 50.0), StrokeAlign::Outside, false),
+        ("seam", "M160 40L130 40L100 40L100 100L0 100L0 0L100 0L100 40Z", Point::new(130.0, 41.0), StrokeAlign::Inside, true),
+        ("thin seam", "M160 40L130 40.001L100 40L100 100L0 100L0 0L100 0L100 40Z", Point::new(130.0, 41.0), StrokeAlign::Inside, false),
+        ("tangent", "M47 57C49 51 51 54 53 66L100 100L0 100Z", Point::new(50.0, 50.0), StrokeAlign::Inside, true),
+        ("crossing", "M47 56.999C49 50.999 51 53.999 53 65.999L100 100L0 100Z", Point::new(50.0, 50.0), StrokeAlign::Inside, false),
+        ("clear", "M47 58C49 52 51 55 53 67L100 100L0 100Z", Point::new(50.0, 50.0), StrokeAlign::Inside, true),
+        ("quad tangent", "M47 58Q50 50 53 58L100 100L0 100Z", Point::new(50.0, 50.0), StrokeAlign::Inside, true),
+        ("quad crossing", "M47 57.999Q50 49.999 53 57.999L100 100L0 100Z", Point::new(50.0, 50.0), StrokeAlign::Inside, false),
+    ];
+    for (name, outline, at, align, invisible) in cases {
+        let mut s = session();
+        let id = id_of(&s.execute("path.create", &json!({"d": outline})).unwrap());
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+        s.edit("Set dot", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.cap = LineCap::Square;
+            stroke.align = align;
+            stroke.width = 4.0;
+            let NodeKind::Path { path, rule, .. } = &mut n.kind else { panic!("expected path") };
+            *rule = craft_geom::FillRule::NonZero;
+            path.subpaths.push(craft_geom::SubPath::polyline(&[at], true));
+            Ok(())
+        })
+        .unwrap();
+        if matches!(name, "tangent" | "crossing" | "clear" | "quad tangent" | "quad crossing") != curves {
+            continue;
+        }
+        sel(&mut s, &[id]);
+        let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        let result = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1}));
+        assert_eq!(result.is_ok(), invisible, "{name}: {result:?}");
+        if !invisible {
+            assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+        }
+    }
+}
+
+#[test]
+fn mesh_create_dot_retrace_across_seam() {
+    check_mesh_dot_fill_boundaries(false);
+}
+
+#[test]
+fn mesh_create_dot_tangent_curve() {
+    check_mesh_dot_fill_boundaries(true);
+}
+
+/// A round dot reaches a diagonal wedge even when its nearest point is a corner.
+#[test]
+fn mesh_create_dot_at_diagonal_corner() {
+    use vectorcraft_doc::{LineCap, StrokeAlign};
+
+    for outline in [
+        "M2 2L20 18L18 20Z",
+        "M2 2L18 20L20 18Z",
+        "M2 2Q11 9 20 18L18 20Q9 11 2 2Z",
+        "M2 2C8 7 14 13 20 18L18 20C13 14 7 8 2 2Z",
+        "M-2 -2L-20 -18L-18 -20Z",
+    ] {
+        for rule in [craft_geom::FillRule::NonZero, craft_geom::FillRule::EvenOdd] {
+            for cap in [LineCap::Round, LineCap::Square] {
+                for visible in [true, false] {
+                    let mut s = session();
+                    let id = id_of(&s.execute("path.create", &json!({"d": outline})).unwrap());
+                    s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+                    s.edit("Set corner dot", |d, _| {
+                        let n = d.node_mut(id).unwrap();
+                        let stroke = n.appearance.stroke_mut().unwrap();
+                        stroke.cap = cap;
+                        stroke.align = StrokeAlign::Inside;
+                        stroke.width = 4.0;
+                        let NodeKind::Path { path, rule: fill_rule, .. } = &mut n.kind else { panic!("expected path") };
+                        *fill_rule = rule;
+                        let sign = if outline.starts_with("M-") { -1.0 } else { 1.0 };
+                        let at = if visible { Point::ORIGIN } else { Point::new(-3.0 * sign, -3.0 * sign) };
+                        path.subpaths.push(craft_geom::SubPath::polyline(&[at], true));
+                        Ok(())
+                    })
+                    .unwrap();
+                    sel(&mut s, &[id]);
+                    let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+                    let result = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1}));
+                    assert_eq!(result.is_err(), visible, "{outline}, {rule:?}, {cap:?}: {result:?}");
+                    if visible {
+                        assert!(result.unwrap_err().to_string().contains("a path of several subpaths can't become a gradient mesh"));
+                        assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+                    } else {
+                        assert!(matches!(node(&s, id).kind, NodeKind::Mesh(_)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Overlapping contours can change fill farther along an edge inside the same dot.
+#[test]
+fn mesh_create_dot_beyond_contour_crossing() {
+    use vectorcraft_doc::{LineCap, StrokeAlign};
+
+    for outline in [
+        "M-100 -100H2V100H-100V-100H100V2H-100V-100Z",
+        "M-100 -100H2Q2 0 2 100H-100V-100H100V2Q0 2 -100 2V-100Z",
+        "M-100 -100H2C2 -30 2 30 2 100H-100V-100H100V2C30 2 -30 2 -100 2V-100Z",
+    ] {
+        for rule in [craft_geom::FillRule::NonZero, craft_geom::FillRule::EvenOdd] {
+            for cap in [LineCap::Round, LineCap::Square] {
+                for visible in [true, false] {
+                    let mut s = session();
+                    let id = id_of(&s.execute("path.create", &json!({"d": outline})).unwrap());
+                    s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+                    s.edit("Set crossing dot", |d, _| {
+                        let n = d.node_mut(id).unwrap();
+                        let stroke = n.appearance.stroke_mut().unwrap();
+                        stroke.cap = cap;
+                        stroke.align = StrokeAlign::Outside;
+                        stroke.width = 4.0;
+                        let NodeKind::Path { path, rule: fill_rule, .. } = &mut n.kind else { panic!("expected path") };
+                        *fill_rule = rule;
+                        let at = if visible { Point::ORIGIN } else { Point::new(-20.0, 20.0) };
+                        path.subpaths.push(craft_geom::SubPath::polyline(&[at], true));
+                        Ok(())
+                    })
+                    .unwrap();
+                    sel(&mut s, &[id]);
+                    let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+                    let result = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1}));
+                    assert_eq!(result.is_err(), visible, "{outline}, {rule:?}, {cap:?}: {result:?}");
+                    if visible {
+                        assert!(result.unwrap_err().to_string().contains("a path of several subpaths can't become a gradient mesh"));
+                        assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+                    } else {
+                        assert!(matches!(node(&s, id).kind, NodeKind::Mesh(_)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A representable sliver under a clipped dot must not be discarded during mesh conversion.
+#[test]
+fn mesh_create_preserves_a_thin_clipped_dot() {
+    use vectorcraft_doc::{LineCap, StrokeAlign};
+
+    for cap in [LineCap::Round, LineCap::Square] {
+        for fill_rule in [craft_geom::FillRule::NonZero, craft_geom::FillRule::EvenOdd] {
+            let mut s = session();
+            let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+            s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+            s.edit("Set thin strip and dot", |d, _| {
+                let n = d.node_mut(id).unwrap();
+                let stroke = n.appearance.stroke_mut().unwrap();
+                stroke.cap = cap;
+                stroke.align = StrokeAlign::Inside;
+                stroke.width = 1.0;
+                let NodeKind::Path { path, rule, .. } = &mut n.kind else { panic!("expected path") };
+                *rule = fill_rule;
+                path.subpaths = vec![
+                    craft_geom::SubPath::polyline(
+                        &[Point::new(1e-10, 1e-10), Point::new(2e-10, 2e-10), Point::new(2e-10, 2e-10 + 1e-20), Point::new(1e-10, 1e-10 + 1e-20)],
+                        true,
+                    ),
+                    craft_geom::SubPath::polyline(&[Point::ORIGIN], true),
+                ];
+                Ok(())
+            })
+            .unwrap();
+            sel(&mut s, &[id]);
+            let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+            let error = s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap_err().to_string();
+            assert!(error.contains("a path of several subpaths can't become a gradient mesh"), "{cap:?}, {fill_rule:?}: {error}");
+            assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+        }
+    }
+}
+
 /// Create Gradient Mesh takes a gradient fill's colours over the box the gradient is drawn in, which
 /// a lone anchor that draws nothing does not widen.
 #[test]

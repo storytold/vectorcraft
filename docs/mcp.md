@@ -2926,6 +2926,7 @@ message, as in `` `steps` must be a number, not "8" ``, and change nothing: `ste
 `object.envelope.makeWithMesh`, `resetWithMesh` and `object.mesh.create`; `fidelity` in `object.envelope.options`;
 `highlight` in `object.mesh.create`; and `opacity` in `object.mesh.setPointColor`. An explicit null is refused; omit the key to keep its default.
 `object.mesh.create` refuses an `at` that is not two numbers, `null` included, with `` `at` must be [x, y] ``.
+Saved steps retain the older behavior: an `at` of `null` means omitted.
 `object.mesh.create` leaves a path or compound path with more than one drawable subpath as it is
 ([help page](https://web.archive.org/web/20220302121432/https://helpx.adobe.com/illustrator/using/meshes.html), Create
 mesh objects). A compound path with a single drawable outline can still convert. A closed subpath with one anchor counts
@@ -2933,7 +2934,9 @@ when a round or projecting stroke cap draws a visible dot. A dashed stroke draws
 one there. An invalid or too-fine dash pattern draws the stroke solid. A solid stroke with a width profile draws no dot
 there. If the path's last nonempty subpath is closed, an inside-aligned dot counts only if it overlaps the fill area. An
 outside-aligned dot counts only if it extends past the fill area. A gradient fill's colors are taken over the box of the
-path's segments, without its lone anchors. On success, `ids` lists the converted objects. `skipped` lists the objects
+path's segments, without its lone anchors. On success, `ids` lists the converted objects.
+Global Edit can also convert a matching peer outside `at`; a converted peer among the requested objects
+is included in `ids` and excluded from `skipped` and `warning`. `skipped` lists the objects
 left as they are: paths and compound paths with multiple drawable subpaths, paths with no outline a mesh can follow,
 distorted, linked or unreadable images and, with `at`, objects the point is outside. Each entry has an `id` and a
 `reason`. For paths and compound paths, `reason` contains
