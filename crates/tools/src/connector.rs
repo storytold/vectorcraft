@@ -144,3 +144,29 @@ impl Tool for ConnectorTool {
         Cursor::Crosshair
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{cx, doc_with_live_rect, paint};
+    use vectorcraft_doc::Selection;
+
+    #[test]
+    fn unpainted_rectangle_center_can_start_a_bound_connector() {
+        let (doc, object) = doc_with_live_rect();
+        let selection = Selection::default();
+        let paint = paint();
+        for outline in [false, true] {
+            let cx = ToolContext { outline, ..cx(&doc, &selection, &paint) };
+            let mut tool = ConnectorTool::default();
+            tool.pointer(&cx, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
+            let done = tool.pointer(&cx, &PointerEvent::new(PointerKind::Up, 240.0, 240.0));
+            assert_eq!(done, vec![Action::Exec("connector.create".into(), json!({
+                "start": Binding { object, port: Port::Center },
+                "end": [240.0, 240.0],
+                "route": Route::Straight,
+                "arrow": false,
+            }))], "the hollow center binds in both views");
+        }
+    }
+}

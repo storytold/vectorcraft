@@ -118,3 +118,58 @@ pub struct Connector {
     pub start: Option<Binding>,
     pub end: Option<Binding>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Appearance, Node};
+
+    fn insert_live(doc: &mut Document, shape: LiveShape) -> NodeId {
+        let id = doc.alloc_id();
+        let mut node = Node::path(id, shape.to_path(), Appearance::default_art());
+        let NodeKind::Path { live, .. } = &mut node.kind else { unreachable!() };
+        *live = Some(Box::new(shape));
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap()
+    }
+
+    #[test]
+    fn triangle_bottom_port_is_on_the_base_and_center_stays_at_the_drawn_center() {
+        let mut doc = Document::new(300.0, 300.0);
+        let object = insert_live(&mut doc, LiveShape::Polygon {
+            radius: 40.0,
+            sides: 3,
+            xf: Affine::translate((100.0, 100.0)),
+            radii: vec![],
+            kinds: vec![],
+            radii_relative: false,
+        });
+        let symbols = doc.symbol_boxes();
+        let (point, direction) = Binding { object, port: Port::Bottom }.resolve(&doc, &symbols).unwrap();
+        assert!(point.distance(Point::new(100.0, 120.0)) < 1e-9, "triangle base is at y=120: {point:?}");
+        assert_eq!(direction, Vec2::new(0.0, 1.0));
+        assert_eq!(Binding { object, port: Port::Center }.resolve(&doc, &symbols), Some((Point::new(100.0, 100.0), Vec2::ZERO)));
+    }
+
+    #[test]
+    fn star_bottom_port_follows_its_local_bounds_when_rotated() {
+        let mut doc = Document::new(300.0, 300.0);
+        let xf = Affine::translate((120.0, 120.0)) * Affine::rotate(0.7);
+        let object = insert_live(&mut doc, LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf, radii: vec![], kinds: vec![], radii_relative: false });
+        let (point, _) = Binding { object, port: Port::Bottom }.resolve(&doc, &doc.symbol_boxes()).unwrap();
+        let local_bottom = 40.0 * 36.0_f64.to_radians().cos();
+        assert!(point.distance(xf * Point::new(0.0, local_bottom)) < 1e-9, "port follows the star's local bottom: {point:?}");
+    }
+
+    #[test]
+    fn plain_path_side_port_turns_with_its_box() {
+        let mut doc = Document::new(300.0, 300.0);
+        let object = doc.alloc_id();
+        let mut node = Node::path(object, craft_geom::shapes::rectangle(Rect::new(40.0, 60.0, 160.0, 100.0)), Appearance::default_art());
+        let turn = Affine::rotate_about(0.6, Point::new(100.0, 80.0));
+        node.transform(turn, false);
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let (point, direction) = Binding { object, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).unwrap();
+        assert!(point.distance(turn * Point::new(160.0, 80.0)) < 1e-9, "the side port turns around the object's center: {point:?}");
+        assert!((direction - Vec2::new(0.6_f64.cos(), 0.6_f64.sin())).hypot() < 1e-9, "the direction follows the local right side");
+    }
+}
