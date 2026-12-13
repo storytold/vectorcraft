@@ -643,6 +643,10 @@ fn is_zero(v: &f64) -> bool {
 /// Most copies of a job.
 pub const MAX_COPIES: u32 = 999;
 
+/// The sides a custom paper ([`Media::Custom`]) can have, in points: the page sides of ISO 32000-1
+/// (Annex C.2), 3 to 14,400, since each sheet prints as a PDF page of the paper's size.
+pub const PAPER_SIDES: std::ops::RangeInclusive<f64> = crate::export::MIN_PAGE_SIDE..=crate::export::MAX_PAGE_SIDE;
+
 /// The highest [`PrintAdvanced::bitmap_resolution`] (ppi).
 pub const MAX_BITMAP_RESOLUTION: f64 = 9600.0;
 
@@ -652,8 +656,8 @@ impl PrintSettings {
     pub fn check(&self) -> Result<(), PdfError> {
         within("copies", self.copies as f64, 1.0, MAX_COPIES as f64, "")?;
         if self.media == Media::Custom {
-            within("width", self.width, 72.0, 14_400.0, " pt")?;
-            within("height", self.height, 72.0, 14_400.0, " pt")?;
+            within("width", self.width, *PAPER_SIDES.start(), *PAPER_SIDES.end(), " pt")?;
+            within("height", self.height, *PAPER_SIDES.start(), *PAPER_SIDES.end(), " pt")?;
         }
         within("placement.x", self.placement.x, -14_400.0, 14_400.0, " pt")?;
         within("placement.y", self.placement.y, -14_400.0, 14_400.0, " pt")?;

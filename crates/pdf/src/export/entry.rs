@@ -214,7 +214,7 @@ pub(crate) const MAX_PAGE_SIDE: f64 = 14_400.0;
 
 /// The smallest side of a page in units of its default user space that ISO 32000-1 (Annex C.2)
 /// gives: 3.
-const MIN_PAGE_SIDE: f64 = 3.0;
+pub(crate) const MIN_PAGE_SIDE: f64 = 3.0;
 
 /// The largest real number the writer puts in a PDF 1.3 or 1.4 file: past it, krilla fails the
 /// file with `Limit(TooLargeFloat)`.

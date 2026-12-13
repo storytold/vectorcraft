@@ -301,8 +301,8 @@ fn a_document_never_set_up_opens_print_on_the_paper_kept_last() {
     confirm(&mut app);
     assert_eq!(app.session.prefs.last_print_paper, kept, "the same paper is kept");
 
-    // A kept paper that no longer reads (narrower than 72 pt) leaves the defaults.
-    app.session.prefs.last_print_paper.insert("width".into(), json!(5.0));
+    // A kept paper that no longer reads (narrower than 3 pt) leaves the defaults.
+    app.session.prefs.last_print_paper.insert("width".into(), json!(2.0));
     app.run("file.new", json!({"width": 120, "height": 90})).unwrap();
     app.run("file.print", json!({})).unwrap();
     pump(&mut app);
@@ -757,12 +757,14 @@ fn a_ppd_lists_its_paper_dimensions_by_name() {
         *PaperDimension CR80: \"153 243\"\r\n\
         *PaperDimension CR80: \"100 100\"\r\n\
         *PaperDimension Stamp/Stamp: \"20 20\"\r\n\
+        *PaperDimension Dot/Dot: \"2 2\"\r\n\
         *PaperDimension Bad: \"612\"\r\n\
         *PaperDimension Roll/Banner Roll: \"612 14400\"\r\n";
     let papers = crate::print::ppd_papers(ppd);
     let got: Vec<(&str, &str, f64, f64)> = papers.iter().map(|p| (p.key.as_str(), p.label.as_str(), p.width, p.height)).collect();
-    // The repeated CR80, a size below 72 pt and a line without a height are left out.
-    assert_eq!(got, [("Letter", "US Letter", 612.0, 792.0), ("CR80", "CR80 Card", 153.0, 243.0), ("Roll", "Banner Roll", 612.0, 14400.0)]);
+    // The repeated CR80, a size below 3 pt and a line without a height are left out; a 20 pt stamp is kept.
+    let want = [("Letter", "US Letter", 612.0, 792.0), ("CR80", "CR80 Card", 153.0, 243.0), ("Stamp", "Stamp", 20.0, 20.0)];
+    assert_eq!(got, [&want[..], &[("Roll", "Banner Roll", 612.0, 14400.0)]].concat());
 }
 
 #[test]
@@ -770,7 +772,7 @@ fn windows_paper_sizes_are_read_in_hundredths_of_an_inch() {
     let out = "1\tLetter\t850\t1100\r\n\
         256\tCard\t213\t338\r\n\
         256\tBanner\t850\t2000\r\n\
-        256\t\t213\t338\r\nbroken line\r\n9\tTiny\t10\t10\r\n";
+        256\t\t213\t338\r\nbroken line\r\n9\tTiny\t4\t4\r\n";
     let papers = crate::print::windows_papers(out);
     let got: Vec<(&str, &str, f64, f64)> = papers.iter().map(|p| (p.key.as_str(), p.label.as_str(), p.width, p.height)).collect();
     assert_eq!(got.len(), 4, "{got:?}");
@@ -789,7 +791,7 @@ fn a_queue_without_a_ppd_lists_the_paper_sizes_lpoptions_reports() {
         InputSlot/Source: *Auto Tray1\n";
     let papers = crate::print::lpoptions_papers(out);
     let got: Vec<(&str, i64, i64)> = papers.iter().map(|p| (p.key.as_str(), p.width.round() as i64, p.height.round() as i64)).collect();
-    // The custom size, the keyword of unknown size, the repeated Letter and a size below 72 pt are left out.
+    // The custom size, the keyword of unknown size, the repeated Letter and a size below 3 pt are left out.
     assert_eq!(
         got,
         [

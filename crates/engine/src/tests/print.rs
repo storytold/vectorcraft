@@ -441,3 +441,20 @@ fn a_spot_ink_converted_to_process_is_saved_and_listed_without_a_plate() {
     assert_eq!(pv["documentInks"][4]["convertToProcess"], json!(true));
     assert_eq!(pv["documentInks"][0].get("convertToProcess"), None, "written only when on");
 }
+
+#[test]
+fn a_custom_paper_smaller_than_an_inch_prints_down_to_the_pdf_page_minimum() {
+    // A 50 × 30 pt label (#11966): the paper is the label, as small as a PDF page side can be (3 pt).
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 50, "height": 30})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 50, "height": 30})).unwrap();
+    let (bytes, _) = print(&mut s, json!({"settings": {"media": "custom", "width": 50, "height": 30, "autoRotate": false}}));
+    let page = &vectorcraft_pdf::info(&bytes, None).unwrap().pages[0];
+    let media = page.boxes.iter().find(|(b, _)| *b == vectorcraft_pdf::CropTo::Media).unwrap().1;
+    assert_eq!((media.width(), media.height()), (50.0, 30.0));
+    s.execute("print.preview", &json!({"settings": {"media": "custom", "width": 3, "height": 3}})).unwrap();
+    for (w, h) in [(2.9, 30.0), (50.0, 2.9), (14_400.1, 30.0)] {
+        let e = s.execute("print.preview", &json!({"settings": {"media": "custom", "width": w, "height": h}})).unwrap_err().to_string();
+        assert!(e.contains("must be 3–14400 pt"), "{w} × {h}: {e}");
+    }
+}

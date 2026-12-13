@@ -12,7 +12,7 @@ pub const MAX_PPD_BYTES: usize = 4 << 20;
 /// The most page sizes kept from one file.
 const MAX_PAGE_SIZES: usize = 4096;
 /// The paper sizes kept (pt): those a custom print paper can be.
-const PAPER: std::ops::RangeInclusive<f64> = 72.0..=14_400.0;
+const PAPER: std::ops::RangeInclusive<f64> = vectorcraft_pdf::PAPER_SIDES;
 
 /// What a PPD file says about its printer.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -235,7 +235,7 @@ fn resolution(s: &str) -> Option<(u32, u32)> {
 mod tests {
     use super::{MAX_PPD_BYTES, parse_ppd};
 
-    const SAMPLE: &str = "*PPD-Adobe: \"4.3\"\r\n*% A comment: *PageSize Fake/Fake: \"\"\r\n*ModelName: \"Model\"\r\n*NickName: \"Test Printer v1\"\r\n*LanguageLevel: \"2\"\r\n*DefaultResolution: 600x1200dpi\r\n*OpenUI *PageSize/Media Size: PickOne\r\n*DefaultPageSize: A4\r\n*PageSize Letter/US Letter: \"<</PageSize[612 792]/ImageableArea[18 36 594 756]>>setpagedevice\"\r\n*End\r\n*PageSize A4/A4 210 x 297 mm: \"<</PageSize[595 842]>>\r\nsetpagedevice\"\r\n*End\r\n*PageSize Tiny: \"<</PageSize[10 10]>>setpagedevice\"\r\n*PageSize Custom/Custom: \"\"\r\n*PageSize Card/Card: \"<</PageSize [288 432]>>setpagedevice\"\r\n*CloseUI: *PageSize\r\n*ImageableArea Letter/US Letter: \"18 36 594 756\"\r\n*ImageableArea A4: \"12 12 700 830\"\r\n*PaperDimension Letter/US Letter: \"612 792\"\r\n*PaperDimension A4/A4: \"595 842\"\r\n";
+    const SAMPLE: &str = "*PPD-Adobe: \"4.3\"\r\n*% A comment: *PageSize Fake/Fake: \"\"\r\n*ModelName: \"Model\"\r\n*NickName: \"Test Printer v1\"\r\n*LanguageLevel: \"2\"\r\n*DefaultResolution: 600x1200dpi\r\n*OpenUI *PageSize/Media Size: PickOne\r\n*DefaultPageSize: A4\r\n*PageSize Letter/US Letter: \"<</PageSize[612 792]/ImageableArea[18 36 594 756]>>setpagedevice\"\r\n*End\r\n*PageSize A4/A4 210 x 297 mm: \"<</PageSize[595 842]>>\r\nsetpagedevice\"\r\n*End\r\n*PageSize Tiny: \"<</PageSize[2 2]>>setpagedevice\"\r\n*PageSize Label/Label 1 x 0.5 in: \"<</PageSize[72 36]>>setpagedevice\"\r\n*PageSize Custom/Custom: \"\"\r\n*PageSize Card/Card: \"<</PageSize [288 432]>>setpagedevice\"\r\n*CloseUI: *PageSize\r\n*ImageableArea Letter/US Letter: \"18 36 594 756\"\r\n*ImageableArea A4: \"12 12 700 830\"\r\n*PaperDimension Letter/US Letter: \"612 792\"\r\n*PaperDimension A4/A4: \"595 842\"\r\n";
 
     #[test]
     fn a_ppd_gives_its_page_sizes_level_and_resolution() {
@@ -244,8 +244,9 @@ mod tests {
         assert_eq!(ppd.language_level, Some(2));
         assert_eq!(ppd.default_resolution, Some((600, 1200)));
         let names: Vec<&str> = ppd.page_sizes.iter().map(|p| p.name.as_str()).collect();
-        // Tiny is smaller than a print paper can be, Custom has no size and the comment is no option.
-        assert_eq!(names, ["Letter", "A4", "Card"]);
+        // Tiny is smaller than a print paper can be (3 pt a side), Custom has no size and the
+        // comment is no option; a label half an inch tall is kept.
+        assert_eq!(names, ["Letter", "A4", "Label", "Card"]);
         let letter = ppd.page_size("letter").unwrap();
         assert_eq!((letter.label.as_str(), letter.width, letter.height), ("US Letter", 612.0, 792.0));
         assert_eq!(letter.imageable, Some([18.0, 36.0, 594.0, 756.0]));
