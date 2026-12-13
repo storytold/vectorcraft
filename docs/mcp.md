@@ -1656,8 +1656,10 @@ a script does the same with those commands.
 ```
 
 SVG Options: `export` to SVG takes them in `options`, flat or as `{"svg": {…}}`: `styling` (`presentation`,
-`style`, `entities`, `css`), `outlineText`, `images` (`embed`, or `link`: embedded images are written next to the
-SVG, or returned as `linked`), `objectIds` (`layerNames`, `minimal`, `unique`), `decimals` (1–7), `minify`,
+`style`, `entities`, `css`), `outlineText`, `images` (`embed` or `link`, which preserves source files for warped
+pieces that use their original pixels and writes embedded or generated image data next to the SVG or returns it as
+`linked`),
+`objectIds` (`layerNames`, `minimal`, `unique`), `decimals` (1–7), `minify`,
 `responsive`, `units` (`document`, `px`, `pt`, `mm`, `cm` or `in`: overrides the document unit for `width` and
 `height`; `document` follows the document unit, where a document in points writes bare numbers unless it was opened
 from an SVG whose root `width` is in `pt` (native saves keep this; with Preserve Editing, a point-sized root
