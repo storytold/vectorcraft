@@ -1225,9 +1225,10 @@ fn a_panel_request_is_refused_before_anything_is_opened() {
     set(&mut app, "connection", json!("network"));
     set(&mut app, "address", json!("127.0.0.1:1"));
     assert_eq!(refused(&mut app, PANEL_WRITE), "no panel setting to write");
-    set(&mut app, "panelForce", json!(400));
+    // Inject out-of-range form state to exercise the request validation beyond the widget's range check.
+    set_field(&app, "panelForce", Some(FieldValue::Number(400.0)));
     assert!(refused(&mut app, PANEL_WRITE).contains("400 g"));
-    set(&mut app, "panelForce", json!(12.5));
+    set_field(&app, "panelForce", Some(FieldValue::Number(12.5)));
     assert!(refused(&mut app, PANEL_WRITE).contains("whole number"));
     // As while a control or MCP request is answered.
     set(&mut app, "panelForce", json!(100));
