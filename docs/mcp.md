@@ -174,6 +174,22 @@ values across all axis positions. Export these fonts as TTF, WOFF
 or WOFF2. The `features` object accepts `widthAxis`, `slantAxis`,
 `previewWidth` and `previewSlant`.
 
+### Font metadata
+
+Open **Font metadata** in **Create Font** to set the version, designer,
+manufacturer, description, copyright, trademark, and license text or URL.
+The drawing saves these fields with its font settings. Binary fonts store
+the supplied fields as OpenType names. UFOZ writes them to `fontinfo.plist`
+and SVG includes them in the font's metadata element.
+
+The `features.metadata` object accepts `version`, `designer`,
+`designerUrl`, `manufacturer`, `vendorUrl`, `description`, `copyright`,
+`trademark`, `license`, and `licenseUrl`. Omit a field or leave it empty
+to use the default. The default version is 1.000. Use an integer from
+0 to 32,767 followed by a period and up to three decimal digits. Each text
+field can use up to 2,048 UTF-8 bytes.
+Use absolute HTTP or HTTPS URLs for website fields.
+
 ### OpenType features
 
 Open **OpenType features** in **Create Font** or pass a `features` object to

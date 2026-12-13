@@ -1,4 +1,5 @@
 use crate::font_design::Letters;
+use crate::font_metadata::FontMetadata;
 use std::collections::BTreeMap;
 use unicode_script::{Script as WritingSystem, UnicodeScript};
 use write_fonts::{FontBuilder, tables::name::Name};
@@ -12,6 +13,8 @@ pub struct Features {
     pub weight_masters: String,
     pub preview_weight: u16,
     pub preview_alternate: u8,
+    #[serde(skip_serializing_if = "FontMetadata::is_empty", deserialize_with = "FontMetadata::deserialize_object")]
+    pub metadata: FontMetadata,
     #[serde(skip_serializing_if = "Style::is_regular")]
     pub style: Style,
     #[serde(skip_serializing_if = "is_default_slant")]
@@ -92,6 +95,7 @@ impl Default for Features {
             weight_masters: String::new(),
             preview_weight: 400,
             preview_alternate: 0,
+            metadata: FontMetadata::default(),
             style: Style::Regular,
             italic_angle: 0,
             weight_instances: BTreeMap::new(),
@@ -106,6 +110,7 @@ impl Default for Features {
 
 #[derive(Default)]
 pub(crate) struct Plan {
+    pub metadata: FontMetadata,
     pub ligatures: BTreeMap<Vec<char>, char>,
     pub alternates: BTreeMap<char, Vec<char>>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
@@ -170,6 +175,8 @@ impl Features {
             Ok(c)
         };
         let mut plan = Plan::default();
+        self.metadata.validate()?;
+        plan.metadata.clone_from(&self.metadata);
         for (seq, dst) in rules(&self.ligatures)? {
             use unicode_normalization::UnicodeNormalization;
             let chars: Vec<_> = seq.chars().collect();

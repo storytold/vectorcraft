@@ -8644,6 +8644,7 @@ dependencies = [
  "unicode-bidi",
  "unicode-normalization",
  "unicode-script",
+ "url",
  "vectorcraft-affinity",
  "vectorcraft-apischema",
  "vectorcraft-brush",

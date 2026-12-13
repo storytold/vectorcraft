@@ -27,6 +27,7 @@ craft-geom = { workspace = true }
 write-fonts = "0.48.1"
 brotli = { version = "9.1", default-features = false, features = ["std"] }
 ttf-parser = "0.25.1"
+url = "2.5.8"
 harfrust = { workspace = true }
 unicode-bidi = "0.3.18"
 unicode-script = "0.5"
