@@ -1049,3 +1049,155 @@ fn brush_actions_follow_targeted_layers_selected_objects() {
         }
     }
 }
+
+/// Preview resource resolution must match a document stroke, including recursive-brush filtering.
+#[test]
+fn brush_preview_retains_brushes_used_by_symbols() {
+    use vectorcraft_brush::{BrushKind, Colorization, Scatter};
+    use vectorcraft_doc::{AppearanceItem, NodeKind, StrokeLayer, Symbol};
+
+    let mut doc = Document::new(100.0, 100.0);
+    let mut art = Node::path(
+        NodeId(0),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 4.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    art.appearance
+        .items
+        .push(AppearanceItem::Stroke(StrokeLayer { brush: Some("preview".into()), ..StrokeLayer::new(Paint::solid(Color::BLACK), 1.0) }));
+    doc.symbols.push(Symbol { dynamic: false, name: "Brushed".into(), art: Arc::new(art) });
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Brushed".into(), xf: craft_geom::Affine::IDENTITY });
+    let brush =
+        Brush { name: "Sample".into(), kind: BrushKind::Scatter(Scatter { art: instance, colorization: Colorization::None, ..Default::default() }) };
+    let mut dependency = vectorcraft_brush::defaults()[0].clone();
+    dependency.name = "preview".into();
+    vectorcraft_brush::store(&mut doc, &[dependency.clone(), brush.clone()]);
+    let mut def = serde_json::to_value(&brush).unwrap();
+    for name in ["Sample", "preview"] {
+        def["name"] = json!(name);
+        let (painted, _) = pixels(&doc, &def);
+        assert_eq!(painted, 0, "a symbol containing a resolved brushed stroke must be omitted");
+    }
+    let preview = preview_doc(&doc, &def, 80.0, 40.0).unwrap();
+    assert_eq!(serde_json::to_value(vectorcraft_brush::find(&preview, "preview").unwrap()).unwrap(), json!(dependency));
+    // An unresolved brush draws a plain stroke, so this symbol remains visible.
+    vectorcraft_brush::store(&mut doc, &[]);
+    assert!(pixels(&doc, &def).0 > 0);
+    assert!(preview_doc(&doc, &json!({"type": "scatter"}), 80.0, 40.0).is_none());
+    assert!(preview_doc(&doc, &json!({"name": "Sample", "type": "invalid"}), 80.0, 40.0).is_none());
+}
+
+#[test]
+fn brush_preview_sampling_leaves_blank_and_invalid_locations_unpicked() {
+    let doc = Document::new(100.0, 100.0);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 50.0));
+    let def = json!({"name": "Sample", "type": "calligraphic", "size": 3.0});
+    assert!(sample_definition(&doc, &def, rect, rect.center(), 1.0).is_some());
+    assert!(sample_definition(&doc, &def, rect, rect.left_top(), 1.0).is_none());
+    assert!(sample_definition(&doc, &def, rect, Pos2::new(-1.0, 25.0), 1.0).is_none());
+    assert!(sample_definition(&doc, &def, Rect::NOTHING, Pos2::ZERO, 1.0).is_none());
+    assert!(sample_definition(&doc, &json!({}), rect, rect.center(), 1.0).is_none());
+}
+
+/// Sampling keeps working RGB numbers, converts other paint models, and removes coverage alpha.
+/// The paint-model, document-mode and opacity cases require 18 preview renders.
+#[test]
+fn brush_preview_samples_working_colors_in_rgb_and_cmyk_documents() {
+    use vectorcraft_brush::{ArtBrush, BrushKind, Colorization};
+    use vectorcraft_color::cms::{self, Intent};
+    use vectorcraft_doc::ColorMode;
+
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 50.0));
+    for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+        let mut doc = Document::new_with_mode(100.0, 100.0, mode);
+        doc.color_profiles.rgb = Some(cms::DISPLAY_P3.into());
+        doc.color_profiles.cmyk = Some(cms::FOGRA51_CMYK.into());
+        let cms = cms::for_document(doc.color_profiles.rgb.as_deref(), doc.color_profiles.cmyk.as_deref());
+        for color in [Color::rgb(0.0, 1.0, 0.0), Color::cmyk(0.2, 0.7, 0.1, 0.1), Color::gray(0.4)] {
+            let expected = cms.convert(&color, cms::Model::Rgb, Intent::RelativeColorimetric);
+            let Color::Rgb { r, g, b } = expected else { panic!("RGB conversion") };
+            for opacity in [1.0, 0.5] {
+                let mut art = Node::path(
+                    NodeId(0),
+                    craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 70.0, 20.0)),
+                    Appearance::basic(Paint::solid(color), Paint::None, 0.0),
+                );
+                art.opacity = opacity;
+                let brush =
+                    Brush { name: "Sample".into(), kind: BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() }) };
+                let def = serde_json::to_value(brush).unwrap();
+                if mode == ColorMode::Rgb {
+                    let request = ThumbRequest::for_cell(rect.width().max(rect.height()), 1.0);
+                    let ThumbRender::Ready(image) = (BrushPictures { doc: &doc, def: &def }).render(&BrushThumb::of(0, rect), &request) else {
+                        panic!("painted preview")
+                    };
+                    let actual = image.pixels[image.size[1] / 2 * image.size[0] + image.size[0] / 2].to_srgba_unmultiplied();
+                    for (got, want) in actual[..3].iter().zip(cms.display_rgb(&color)) {
+                        assert!((f32::from(*got) / 255.0 - want).abs() < 0.015, "preview {color:?}: {actual:?}");
+                    }
+                }
+                let sampled = sample_definition(&doc, &def, rect, rect.center(), 1.0).expect("painted center");
+                let Color::Rgb { r: sr, g: sg, b: sb } = sampled else { panic!("RGB sample") };
+                for (got, want) in [sr, sg, sb].into_iter().zip([r, g, b]) {
+                    assert!((got - want).abs() < 0.015, "{mode:?}, {color:?}, opacity {opacity}: got {sampled:?}, expected {expected:?}");
+                }
+            }
+        }
+    }
+}
+
+/// Profile edits invalidate previews; unrelated data and unavailable profiles keep the same resolved colors.
+/// This test includes the initial setup of the built-in color profiles.
+#[test]
+fn brush_preview_keys_follow_resolved_document_profiles() {
+    use vectorcraft_color::cms;
+
+    let mut doc = Document::new(100.0, 100.0);
+    let def = serde_json::to_value(&vectorcraft_brush::defaults()[0]).unwrap();
+    let original = preview_key(&doc, &def, vec![]).0;
+    doc.unknown.insert("unrelated".into(), json!(true));
+    assert_eq!(preview_key(&doc, &def, vec![]).0, original);
+    doc.color_profiles.rgb = Some("Unavailable preview RGB profile".into());
+    assert_eq!(preview_key(&doc, &def, vec![]).0, original, "an unavailable profile falls back to working RGB");
+    doc.color_profiles.rgb = Some(cms::DISPLAY_P3.into());
+    let profiled = preview_key(&doc, &def, vec![]).0;
+    assert_ne!(profiled, original);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    assert_ne!(preview_key(&doc, &def, vec![]).0, profiled);
+}
+
+/// Generated roots draw regardless of visibility, while their hidden descendants stay hidden.
+#[test]
+fn brush_preview_forces_generated_roots_and_preserves_hidden_descendants() {
+    use vectorcraft_brush::{BrushKind, Colorization, Scatter};
+
+    let doc = Document::new(100.0, 100.0);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(240.0, 50.0));
+    let mut leaf = Node::path(
+        NodeId(0),
+        craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 70.0, 20.0)),
+        Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0),
+    );
+    let definition = |art| {
+        json!(Brush { name: "Sample".into(), kind: BrushKind::Scatter(Scatter { art, colorization: Colorization::None, ..Default::default() }) })
+    };
+    let visible = definition(leaf.clone());
+    let painted = pixels(&doc, &visible).0;
+    assert!(painted > 0);
+    let sample = sample_definition(&doc, &visible, rect, rect.center(), 1.0);
+    assert!(sample.is_some());
+    leaf.visible = false;
+    let hidden_root = definition(leaf.clone());
+    assert_eq!(pixels(&doc, &hidden_root).0, painted, "hidden generated roots still paint");
+    assert_eq!(sample_definition(&doc, &hidden_root, rect, rect.center(), 1.0), sample);
+    let mut group = Node::group(NodeId(0), vec![Arc::new(leaf.clone())]);
+    group.visible = false;
+    let hidden_child = definition(group.clone());
+    assert_eq!(pixels(&doc, &hidden_child).0, 0, "forcing the root must not reveal its hidden child");
+    assert!(sample_definition(&doc, &hidden_child, rect, rect.center(), 1.0).is_none());
+    leaf.visible = true;
+    *group.children_mut().unwrap() = vec![Arc::new(leaf)];
+    let hidden_group = definition(group);
+    assert_eq!(pixels(&doc, &hidden_group).0, painted, "hidden group roots still paint their visible children");
+    assert_eq!(sample_definition(&doc, &hidden_group, rect, rect.center(), 1.0), sample);
+}
