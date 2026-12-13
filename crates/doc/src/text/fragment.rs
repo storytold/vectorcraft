@@ -71,8 +71,11 @@ impl TypeFragment {
         let (along, between) = if vertical { (scale.points, across) } else { (across, scale.points) };
         for para in &mut self.paras {
             let level = para.list.map_or(0.0, |l| l.level_indent());
-            // Scale the effective indent without canceling small values when along is one.
-            para.left_indent = near(para.left_indent * along + level * (along - 1.0));
+            // Round the effective distance before removing the retained list contribution.
+            // An across-line-only scale must leave the stored indent exactly as it was.
+            if along != 1.0 {
+                para.left_indent = near((para.left_indent + level) * along) - level;
+            }
             let interval = near(para.tab_interval() * along);
             para.default_tab_interval = (interval != super::DEFAULT_TAB_INTERVAL).then_some(interval);
             for v in [&mut para.right_indent, &mut para.first_line_indent, &mut para.hyphenation.zone] {

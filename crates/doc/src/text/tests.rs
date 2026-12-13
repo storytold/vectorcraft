@@ -1012,3 +1012,25 @@ fn paragraph_tab_interval_validates_saved_values() {
     let old: ParaStyle = serde_json::from_str("{}").unwrap();
     assert_eq!(old.tab_interval(), DEFAULT_TAB_INTERVAL);
 }
+
+/// Small nested-list distances survive conversion without being rounded to zero.
+#[test]
+fn fragment_scaling_keeps_tiny_effective_list_indent() {
+    for vertical in [false, true] {
+        for scale in [1e-10, 3e-8, 1.3, 2.0] {
+            let mut t = TextObject::point(Point::ZERO, "a", CharStyle::default());
+            t.vertical = vertical;
+            t.xf = Affine::scale(scale);
+            let mut list = ParaList::bulleted(Bullet::Dot);
+            list.level = 2;
+            t.para.list = Some(list);
+            t.para.left_indent = 18.0;
+            let f = TypeFragment { runs: t.runs.clone(), paras: vec![t.para.clone()], ..Default::default() };
+            let shown = t.fragment_to_document(f.clone());
+            let expected = t.para.laid_out_left_indent() * scale;
+            assert!((shown.paras[0].laid_out_left_indent() / expected - 1.0).abs() < 1e-6);
+            let restored = t.fragment_from_document(shown);
+            assert!((restored.paras[0].left_indent / f.paras[0].left_indent - 1.0).abs() < 1e-6);
+        }
+    }
+}

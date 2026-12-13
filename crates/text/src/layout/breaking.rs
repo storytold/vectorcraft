@@ -298,6 +298,24 @@ impl Pen<'_> {
     }
 }
 
+/// Next implicit stop strictly after `base`, when a larger finite position is representable.
+fn implicit_tab_stop(base: f64, interval: f64) -> f64 {
+    let index = (base / interval).floor();
+    let mut at = (index + 1.0) * interval;
+    if at <= base {
+        // A fractional grid can divide to just below the integer of the current stop.
+        at = (index + 2.0) * interval;
+    }
+    if at.is_finite() && at > base {
+        at
+    } else {
+        // Quotients can overflow for tiny grids, and the next multiple can overflow for
+        // large ones. Move by the smallest representable distance instead of emitting infinity.
+        let next = base.next_up();
+        if next.is_finite() { next } else { base }
+    }
+}
+
 /// Advance of a tab at pen position `x`: up to the next stop after it (explicit stops first, then
 /// every `interval` points), and the leader of that stop (default stops have none). Right, centre and decimal
 /// stops align the text drawn after the tab (`rest`, in drawing order, up to the next tab) on the
@@ -338,7 +356,7 @@ pub(super) fn tab_advance<'t, 'g>(
     let (at, leader) = explicit.unwrap_or_else(|| {
         let last = tabs.iter().map(|t| t.position).fold(0.0, f64::max).max(0.0);
         let base = rel.max(last);
-        (((base / interval).floor() + 1.0) * interval, "")
+        (implicit_tab_stop(base, interval), "")
     });
     ((at - rel).max(0.0), leader)
 }
@@ -573,7 +591,12 @@ pub(super) fn break_line<'k>(
     let nth_stop = |n: usize| -> f64 {
         match n.checked_sub(1) {
             None => 0.0,
-            Some(k) => explicit.get(k).copied().unwrap_or_else(|| ((last_explicit / interval).floor() + (n - explicit.len()) as f64) * interval),
+            Some(k) => explicit.get(k).copied().unwrap_or_else(|| {
+                let stop = implicit_tab_stop(last_explicit, interval) + (n - explicit.len() - 1) as f64 * interval;
+                // This is only a lower bound for line breaking. When the grid exceeds the
+                // numeric range, keep a conservative finite bound and measure the actual tabs.
+                if stop.is_finite() { stop } else { last_explicit }
+            }),
         }
     };
     let mut last_break: Option<(usize, bool)> = None;

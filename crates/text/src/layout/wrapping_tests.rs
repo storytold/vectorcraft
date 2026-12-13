@@ -108,9 +108,11 @@ fn indic_hyphenation_reaches_both_composers_without_splitting_marks() {
         let params = Params { justify_last: false, ragged: true, tolerance: 1.0, uniform_from: 0, hyphen_limit: 0 };
         let lines = compose(&glyphs, &|_| 4.5, &|_| 0.0, &|_| 0.0, &cands, &[], &params).expect("every-line composition");
         assert!(lines.iter().any(|(_, hyphen)| *hyphen), "{tag}");
+        assert!(!lines.is_empty());
         assert!(lines.iter().all(|(end, _)| end % 2 == 0), "{tag}: {lines:?}");
         let limited = Params { hyphen_limit: 1, ..params };
         if let Some(lines) = compose(&glyphs, &|_| 4.5, &|_| 0.0, &|_| 0.0, &cands, &[], &limited) {
+            assert!(lines.len() > 1);
             assert!(lines.windows(2).all(|pair| !pair[0].1 || !pair[1].1), "{tag}: {lines:?}");
         }
     }
@@ -1742,7 +1744,8 @@ fn korean_words_take_no_hyphen() {
             None,
         );
         assert_eq!(line, (2, false));
-        assert!(candidates(text, &glyphs, Some(&opts), Kinsoku::Hard).iter().all(|b| b.hyphen == 0.0));
+        let breaks = candidates(text, &glyphs, Some(&opts), Kinsoku::Hard);
+        assert!(breaks.is_empty(), "a Korean word has no internal break candidates");
     });
     // Nor between the Latin letters of a word that also holds Hangul.
     let text = "가나foobar";
@@ -2117,4 +2120,63 @@ fn justification_adds_no_gap_inside_a_warichu_block_drawn_right_to_left() {
         assert!(flow::is_letter_gap(1, &[], (&after, &begun), 0, &glyphs, false), "{first}{second}");
         assert_eq!(flow::is_cjk_gap(1, &[], (&after, &begun), 0, &glyphs), first == '漢', "{first}{second}");
     }
+}
+
+/// Accepted tiny grids and stops near the numeric limit keep layout positions finite.
+#[test]
+fn implicit_tabs_keep_extreme_intervals_finite() {
+    for (interval, x) in [(1e-308, 12.0), (f64::MIN_POSITIVE, 36.0), (1e308, 1.5e308), (36.0, 12.0)] {
+        let (advance, leader) = tab_advance(&[], interval, 0.0, x, std::iter::empty());
+        assert!(advance.is_finite() && advance > 0.0, "{interval}: {advance}");
+        assert!((x + advance).is_finite() && x + advance > x);
+        assert!(leader.is_empty());
+    }
+}
+
+/// Repeated fractional default stops always move forward, including past explicit stops.
+#[test]
+fn implicit_tabs_advance_after_fractional_stops() {
+    use vectorcraft_doc::{TabAlign, TabStop};
+    for interval in [46.8, 36.0, 0.1] {
+        let mut x = 0.0;
+        for _ in 0..30 {
+            let advance = tab_advance(&[], interval, 0.0, x, std::iter::empty()).0;
+            assert!(advance > interval * 0.99, "{interval} at {x}: {advance}");
+            x += advance;
+        }
+        let tabs = [TabStop { position: x, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+        assert!(tab_advance(&tabs, interval, 0.0, x, std::iter::empty()).0 > 0.0);
+    }
+}
+
+/// Extreme implicit grids after explicit stops must not make a fitting line overflow.
+#[test]
+fn implicit_tabs_keep_line_break_bounds_finite() {
+    use vectorcraft_doc::{TabAlign, TabStop};
+    for (text, position, interval, width) in [("a\tb\tc", 12.0, 1e-308, 40.0), ("a\tb\tc\td", 1e308, 1e308, 1.6e308)] {
+        let glyphs = full_width(text);
+        let tabs = [TabStop { position, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
+        let fits = |_: usize, _: bool| true;
+        let line = break_line(
+            text,
+            &glyphs,
+            0,
+            width,
+            &tabs,
+            interval,
+            0.0,
+            None,
+            Burasagari::None,
+            Kinsoku::None,
+            KinsokuShoriType::PushOutOnly,
+            false,
+            false,
+            &[],
+            Some(&fits),
+        );
+        assert_eq!(line, (glyphs.len(), false));
+    }
+    // At the largest finite position there is no later finite stop to emit.
+    let (advance, _) = tab_advance(&[], 36.0, 0.0, f64::MAX, std::iter::empty());
+    assert_eq!(advance, 0.0);
 }
