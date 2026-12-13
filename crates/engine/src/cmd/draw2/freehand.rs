@@ -953,7 +953,7 @@ pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
         let from = if only_selection { &st.selection } else { &all };
         // A fitted stroke can curve outside the points' bounds, so the area also takes in the shape.
         let area = region.control_bounds().map_or_else(|| poly_bounds(&pts, reach), |b| b.union(poly_bounds(&pts, reach)));
-        for id in target_paths(&st.doc, from, area) {
+        for id in target_paths(st, from, area) {
             let Some(n) = st.doc.node(id) else { continue };
             if !blob_match(n, &paint) {
                 continue;

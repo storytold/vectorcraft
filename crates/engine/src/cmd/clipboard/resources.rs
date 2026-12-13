@@ -168,6 +168,7 @@ fn node_refs(n: &Node, f: Visit) {
             NodeKind::Image(im) => f(Ref::Name(Res::Image, &im.key)),
             NodeKind::PlacedDocument(pl) => f(Ref::Name(Res::Image, &pl.key)),
             NodeKind::SymbolInstance { symbol, .. } => f(Ref::Name(Res::Symbol, symbol)),
+            NodeKind::Mesh(m) => m.points.iter().for_each(|p| paint_refs(&p.paint(), f)),
             _ => {}
         }
     });
@@ -835,6 +836,13 @@ impl Relink {
             NodeKind::Image(im) => self.name(Res::Image, &mut im.key),
             NodeKind::PlacedDocument(pl) => self.name(Res::Image, &mut pl.key),
             NodeKind::SymbolInstance { symbol, .. } => self.name(Res::Symbol, symbol),
+            NodeKind::Mesh(m) => {
+                for q in m.points.iter_mut().filter(|q| q.swatch.is_some()) {
+                    let mut p = q.paint();
+                    self.paint(&mut p);
+                    q.set_paint(&p);
+                }
+            }
             _ => {}
         }
         for c in n.children_mut().into_iter().flatten() {
