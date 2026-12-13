@@ -33,6 +33,19 @@ fn first_points(paths: &[craft_plotter::Path]) -> Vec<(f64, f64)> {
 }
 
 #[test]
+fn overlapping_roots_collect_each_path_at_its_first_visit() {
+    let left = Arc::new(square(1, 0.0, 0.0, 10.0));
+    let right = Arc::new(square(2, 20.0, 0.0, 10.0));
+    let group = Node::group(NodeId(3), vec![Arc::clone(&left), Arc::clone(&right)]);
+
+    let group_first = collect(&[&group, &right], 0.1).unwrap();
+    assert_eq!(group_first.paths, collect(&[&left, &right], 0.1).unwrap().paths);
+
+    let path_first = collect(&[&right, &group], 0.1).unwrap();
+    assert_eq!(path_first.paths, collect(&[&right, &left], 0.1).unwrap().paths);
+}
+
+#[test]
 fn paths_inside_groups_and_compound_paths_are_collected_and_other_kinds_are_named() {
     let compound = node(
         3,
