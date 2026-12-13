@@ -11,9 +11,10 @@ use vectorcraft_tools::builder::{edges, faces, is_live_paint};
 use super::appearance::{ItemTarget, edit_items, edit_items_then, item_target, row_targets};
 use super::gradient::{item_paint_bounds, place_paint, place_run_paint, run_paint_mut, run_stroke_weight, unplaced};
 use super::{
-    Affine, CommandSpec, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, color_value, has_doc, leaf_targets, ok,
-    paint_targets, str_param, switch_or,
+    Affine, CommandSpec, Result, Session, always, appearance_owner, bad, bool_or, check_numbers, check_switches, cmd, color_value, has_doc,
+    leaf_targets, ok, owns_members_appearance, paint_targets, str_param, switch_or,
 };
+use crate::inspect::text_strokes;
 use crate::{DocState, EngineError};
 
 /// The Live Paint Bucket's tool id. While it is active, a fill or stroke color chosen for no
@@ -176,7 +177,7 @@ pub fn proxy_specs() -> Vec<CommandSpec> {
             "Fill and Stroke",
             [],
             None,
-            "{} → {fill, stroke: the paints the Fill/Stroke proxies show (the Appearance panel's active item for the proxy of its kind, else the first selected object's, a group's first painted object's, a Live Paint group's first face's fill and first edge's stroke, type: its first run's; else the defaults for new art; when that object is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso and no fill item is active, the fill is its first picked point's color), fillActive, fillMixed, strokeMixed: the selected objects' (or a selected group's contents') fills (strokes) differ, a Live Paint group counting with its faces' fills and its edges' strokes, shown as a \"?\" proxy (a gradient mesh with points picked counts with their colors), fillOpacity, strokeOpacity: 0..100, the opacity of the fill item that paint.setFill {opacity} sets (the stroke item that paint.setStroke {opacity} sets), from the first selected object (or painted object in a selected group; a selected path of a compound path stands for its compound, and a Live Paint group for its faces' fills and its edges' strokes) that has one (a gradient mesh's first picked point's), or null with nothing selected (the defaults for new art), for an object selected in a symbol instance, while the Live Paint Bucket is the active tool (for fillOpacity, also the Shape Builder), while the Type tool has characters selected, and when only type characters or objects without that item are selected}",
+            "{} → {fill, stroke: the paints the Fill/Stroke proxies show (the Appearance panel's active item for the proxy of its kind, else the first selected object's, a group's first painted object's, a Live Paint group's first face's fill and first edge's stroke, for an object in a compound path or compound shape the outermost compound's, type: its first run's; else the defaults for new art; when that object is a gradient mesh with points picked by the Mesh tool, Direct Selection or the Lasso and no fill item is active, the fill is its first picked point's color), fillActive, fillMixed, strokeMixed: the selected objects' (or a selected group's contents') fills (strokes) differ, a Live Paint group counting with its faces' fills and its edges' strokes, shown as a \"?\" proxy (a gradient mesh with points picked counts with their colors), fillOpacity, strokeOpacity: 0..100, the opacity of the fill item that paint.setFill {opacity} sets (the stroke item that paint.setStroke {opacity} sets), from the first selected object (or painted object in a selected group; a selected path of a compound path stands for its compound, and a Live Paint group for its faces' fills and its edges' strokes) that has one (a gradient mesh's first picked point's), or null with nothing selected (the defaults for new art), for an object selected in a symbol instance, while the Live Paint Bucket is the active tool (for fillOpacity, also the Shape Builder), while the Type tool has characters selected, and when only type characters or objects without that item are selected}",
             always,
             proxies
         ),
@@ -243,7 +244,7 @@ impl Session {
         // (ItemTarget::targets), not for a locked or hidden object in it.
         let covered = st.selection_live_paint_covered(&st.selection.objects);
         for id in st.selection.objects.iter().filter(|id| !covered.contains(*id)) {
-            let Some(n) = st.doc.node(*id) else { continue };
+            let Some(n) = st.doc.node(*id).map(|n| appearance_owner(&st.doc, n)) else { continue };
             let mut nodes = vec![];
             painted(n, true, stroke, &mut nodes);
             if let Some(n) = nodes.first() {
@@ -378,9 +379,16 @@ fn same_in_proxy(a: &Paint, b: &Paint) -> bool {
     }
 }
 
-/// The objects whose paints the proxies show for a selected `n`, the ones the paint commands
-/// change ([`leaf_targets`]): groups and layers stand for their contents (and so do blends and
-/// other containers inside them), a compound path for its parts. A Live Paint group stands for its
+/// Does `n` stand for its contents in the proxies? Groups and layers do, and so do blends and other
+/// containers inside them (`top` false). A compound path or compound shape does not: it is one
+/// object, which paints its members with its own appearance.
+pub(super) fn expands(n: &Node, top: bool) -> bool {
+    !owns_members_appearance(n) && (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) || (!top && n.is_container()))
+}
+
+/// The objects whose paints the proxies show for a selected `n` (a selected member of a compound path
+/// or compound shape gives its [`appearance_owner`] here), the ones the paint commands change
+/// ([`leaf_targets`]): `n`, or its contents when it [`expands`]. A Live Paint group stands for its
 /// faces in the fill proxy (`stroke` false) and for its edges in the stroke proxy, the parts a fill
 /// or a stroke given to it changes ([`live_paint_parts_skipped`]).
 pub(crate) fn painted<'a>(n: &'a Node, top: bool, stroke: bool, out: &mut Vec<&'a Node>) {
@@ -392,12 +400,7 @@ pub(crate) fn painted<'a>(n: &'a Node, top: bool, stroke: bool, out: &mut Vec<&'
         out.extend(if stroke { edges(n) } else { faces(n) }.into_iter().map(|part| &**part));
         return;
     }
-    let expand = match n.kind {
-        NodeKind::Group { .. } | NodeKind::Layer { .. } => true,
-        NodeKind::Compound { .. } => false,
-        _ => !top && n.is_container(),
-    };
-    if expand {
+    if expands(n, top) {
         n.children().into_iter().flatten().for_each(|c| painted(c, false, stroke, out));
     } else {
         out.push(n);
@@ -449,7 +452,7 @@ impl Iterator for Reads<'_> {
                     }
                 },
                 None => match self.doc.node(*self.ids.next()?) {
-                    Some(n) => (n, true),
+                    Some(n) => (appearance_owner(self.doc, n), true),
                     None => return Some(()),
                 },
             };
@@ -458,12 +461,7 @@ impl Iterator for Reads<'_> {
                 return Some(());
             }
             // A Live Paint group is a group too, so it expands without looking for its parts.
-            let expand = match n.kind {
-                NodeKind::Group { .. } | NodeKind::Layer { .. } => true,
-                NodeKind::Compound { .. } => false,
-                _ => !top && n.is_container(),
-            };
-            if let Some(contents) = n.children().filter(|_| expand) {
+            if let Some(contents) = n.children().filter(|_| expands(n, top)) {
                 self.left.push(contents.iter());
             }
             if let NodeKind::Text(t) = &n.kind {
@@ -476,7 +474,7 @@ impl Iterator for Reads<'_> {
 
 /// What the proxies read from selected objects: the first fill, stroke and stroke weight met, and
 /// whether another one differs ([`DocState::proxy_mixed`] without an active Appearance item or
-/// picked mesh points, and [`super::stroke::StrokeMixed::weight`]), and whether an object lies in a
+/// picked mesh points, and [`DocState::proxy_weight_mixed`]), and whether an object lies in a
 /// Live Paint group or may hold a gradient mesh. The objects added to a selection are read with
 /// [`SelectionPaints::add`], and the objects taken out of it with [`SelectionPaints::remove`].
 #[derive(Clone, Debug, Default)]
@@ -608,9 +606,11 @@ impl SelectionPaints {
                 ok &= tally.remove(&value, same_in_proxy);
             }
         };
-        // As in `proxy_mixed_with`: every node with one of the ids, in tree order.
+        // As in `proxy_mixed_with`: every node with one of the ids, in tree order. Each selected member
+        // of a compound counts the compound's paints once, so one that leaves takes out only its own.
         let (mut fills, mut strokes) = (vec![], vec![]);
         for n in doc.nodes_in_order(ids.iter().copied()) {
+            let n = appearance_owner(doc, n);
             painted(n, true, false, &mut fills);
             painted(n, true, true, &mut strokes);
         }
@@ -622,7 +622,7 @@ impl SelectionPaints {
         for n in strokes {
             meet(&mut self.stroke, proxy_paint(n, true, None));
         }
-        // As in `stroke_mixed`: the node each id names.
+        // As in `proxy_weight_mixed`: the node each id names.
         let step = |count: &mut usize, yes: bool| {
             if yes {
                 *count = if add { *count + 1 } else { count.saturating_sub(1) };
@@ -634,10 +634,10 @@ impl SelectionPaints {
             step(&mut self.in_live_paint, in_live_paint(doc, *id));
             step(&mut self.may_hold_mesh, matches!(n.kind, NodeKind::Mesh(_)) || n.is_container());
             let mut nodes = vec![];
-            painted(n, true, true, &mut nodes);
+            painted(appearance_owner(doc, n), true, true, &mut nodes);
             for n in nodes {
                 let widths: Vec<f64> = match &n.kind {
-                    NodeKind::Text(t) => t.runs.iter().map(|r| r.style.stroke_layer().width).collect(),
+                    NodeKind::Text(t) => text_strokes(t).map(|s| s.width).collect(),
                     _ => n.appearance.stroke().map(|s| s.width).into_iter().collect(),
                 };
                 #[cfg(test)]
@@ -691,6 +691,7 @@ impl DocState {
             if covered.contains(&n.id) {
                 continue;
             }
+            let n = appearance_owner(&self.doc, n);
             painted(n, true, false, &mut fills);
             painted(n, true, true, &mut strokes);
         }
@@ -1423,12 +1424,14 @@ pub(crate) fn with_defaults_only(mut q: Value, only: bool) -> Value {
     q
 }
 
-/// The Live Paint groups in `roots` (or inside them), given or selected whole, with the ids of
-/// their faces and of their edges, found where [`leaf_targets`] finds the objects a paint command
-/// changes: a given or selected object other than a group or layer (a blend, say) and a compound
-/// shape are painted as one object, and a Live Paint group kept among another one's hidden sources
-/// is not one of them. The art of graph designs drawn in graph series is left out.
-fn live_paint_groups(d: &Document, roots: &[NodeId]) -> Vec<(NodeId, Vec<NodeId>, Vec<NodeId>)> {
+/// Returns the Live Paint groups given or selected whole in `roots` or inside them, with the ids of
+/// their faces and edges, found where [`leaf_targets`] finds the objects a paint command changes.
+/// Roots map through [`appearance_owner`], so a Live Paint group in a compound path or compound shape
+/// is left out; with `contents`, for an edit of the contents of the roots themselves
+/// ([`super::contents_targets`]), they do not. A given or selected object other than a group or layer
+/// (a blend, say) is painted as one object, and a Live Paint group among another one's hidden sources
+/// is left out too, as is the art of graph designs drawn in graph series.
+fn live_paint_groups(d: &Document, roots: &[NodeId], contents: bool) -> Vec<(NodeId, Vec<NodeId>, Vec<NodeId>)> {
     fn find<'a>(n: &'a Node, top: bool, out: &mut Vec<&'a Node>) {
         let group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         if is_live_paint(n) {
@@ -1439,20 +1442,10 @@ fn live_paint_groups(d: &Document, roots: &[NodeId]) -> Vec<(NodeId, Vec<NodeId>
     }
     let mut found = vec![];
     for n in roots.iter().filter_map(|r| d.node(*r)) {
-        find(n, true, &mut found);
+        find(if contents { n } else { appearance_owner(d, n) }, true, &mut found);
     }
     let mut seen = std::collections::HashSet::new();
     found.retain(|g| seen.insert(g.id));
-    // A given or selected compound shape or compound path (or one inside a given or selected object) paints its members,
-    // also when one of them is given as well. A Live Paint group given inside one that is not given stays a Live Paint group.
-    let owns = |id: &NodeId| d.node(*id).is_some_and(|n| n.is_compound_shape() || matches!(n.kind, NodeKind::Compound { .. }));
-    let given: std::collections::HashSet<NodeId> = roots.iter().copied().collect();
-    found.retain(|g| {
-        !d.ancestry(g.id).is_some_and(|up| {
-            let outer = up.iter().position(|a| given.contains(a)).unwrap_or(up.len());
-            up.iter().skip(outer).any(|a| *a != g.id && owns(a))
-        })
-    });
     let kept: std::collections::HashSet<NodeId> = super::appearance::drop_design_art(d, found.iter().map(|g| g.id).collect()).into_iter().collect();
     let ids = |parts: Vec<&std::sync::Arc<Node>>| parts.into_iter().map(|part| part.id).collect();
     found.into_iter().filter(|g| kept.contains(&g.id)).map(|g| (g.id, ids(faces(g)), ids(edges(g)))).collect()
@@ -1475,9 +1468,19 @@ fn inside_live_paint(d: &Document, groups: &[(NodeId, Vec<NodeId>, Vec<NodeId>)]
 /// stroke given to the whole group leaves as they are: a fill paints the group's faces only, and a
 /// stroke its edges only. Their edges (faces) and hidden source paths are left out.
 pub(crate) fn live_paint_parts_skipped(d: &Document, roots: &[NodeId], fill: bool) -> std::collections::HashSet<NodeId> {
-    let groups = live_paint_groups(d, roots);
-    let mut out = inside_live_paint(d, &groups);
-    for (_, faces, edges) in &groups {
+    parts_skipped_in(d, &live_paint_groups(d, roots, false), fill)
+}
+
+/// [`live_paint_parts_skipped`] of an edit of the contents of `roots` themselves.
+pub(crate) fn live_paint_contents_skipped(d: &Document, roots: &[NodeId], fill: bool) -> std::collections::HashSet<NodeId> {
+    parts_skipped_in(d, &live_paint_groups(d, roots, true), fill)
+}
+
+/// The objects inside Live Paint groups `groups` that a fill (`fill`) or stroke given to them leaves
+/// as they are.
+fn parts_skipped_in(d: &Document, groups: &[(NodeId, Vec<NodeId>, Vec<NodeId>)], fill: bool) -> std::collections::HashSet<NodeId> {
+    let mut out = inside_live_paint(d, groups);
+    for (_, faces, edges) in groups {
         for id in if fill { faces } else { edges } {
             out.remove(id);
         }
@@ -1489,9 +1492,9 @@ pub(crate) fn live_paint_parts_skipped(d: &Document, roots: &[NodeId], fill: boo
 pub(crate) type LivePaintParts = (std::collections::HashSet<NodeId>, std::collections::HashSet<NodeId>, std::collections::HashSet<NodeId>);
 
 /// The faces, the edges and the hidden source paths of the Live Paint groups in `roots` (or inside them),
-/// found as [`live_paint_parts_skipped`] finds them.
+/// found as [`live_paint_contents_skipped`] finds them.
 pub(crate) fn live_paint_split(d: &Document, roots: &[NodeId]) -> LivePaintParts {
-    let groups = live_paint_groups(d, roots);
+    let groups = live_paint_groups(d, roots, true);
     let mut hidden = inside_live_paint(d, &groups);
     let (mut faces, mut edges) = (std::collections::HashSet::new(), std::collections::HashSet::new());
     for (_, f, e) in &groups {
@@ -1504,14 +1507,13 @@ pub(crate) fn live_paint_split(d: &Document, roots: &[NodeId]) -> LivePaintParts
 
 /// The faces and edges in `selected` whose Live Paint group is selected too, itself or inside another selected
 /// object: they count with their group, wherever they are in `selected`. The groups are looked for only when an
-/// object in `selected` is inside a Live Paint group.
+/// object in `selected` is inside a Live Paint group. In a compound they all stand for the compound
+/// ([`appearance_owner`]), so none counts with its group.
 pub(crate) fn live_paint_covered(d: &Document, selected: &[NodeId]) -> std::collections::HashSet<NodeId> {
     if !selected.iter().any(|id| in_live_paint(d, *id)) {
         return std::collections::HashSet::new();
     }
-    let (mut parts, edges, _) = live_paint_split(d, selected);
-    parts.extend(edges);
-    parts
+    live_paint_groups(d, selected, false).into_iter().flat_map(|(_, faces, edges)| faces.into_iter().chain(edges)).collect()
 }
 
 /// Is `id` inside a Live Paint group (one of the groups around it is one)?
@@ -1867,7 +1869,7 @@ fn swap(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = paint_targets(s, p)?;
     let given = !targets.is_empty();
     // A whole Live Paint group: its faces take the stroke its edges share and its edges the fill its faces share.
-    let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?);
+    let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?, false);
     let inside = inside_live_paint(&s.doc()?.doc, &groups);
     let ids = super::appearance::drop_design_art(&s.doc()?.doc, targets.into_iter().filter(|id| !inside.contains(id)).collect());
     // Only design art was given or selected: nothing changes, the defaults included.
@@ -1943,7 +1945,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
     let targets = paint_targets(s, p)?;
     let given = !targets.is_empty();
     // A whole Live Paint group: its faces lose their fill and its edges take a black 0.5 pt stroke.
-    let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?);
+    let groups = live_paint_groups(&s.doc()?.doc, &super::targets(s, p)?, false);
     let inside = inside_live_paint(&s.doc()?.doc, &groups);
     let ids = super::appearance::drop_design_art(&s.doc()?.doc, targets.into_iter().filter(|id| !inside.contains(id)).collect());
     // Only design art was given or selected: nothing changes, the defaults included.
@@ -2069,7 +2071,6 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         ItemTarget::Item { .. } => super::appearance::reference_of(s, p, item, cmd)?,
         ItemTarget::Top => None,
     };
-    // Read before the check below too: `targets` reads no `target` for the topmost fill or stroke.
     let contents = super::appearance::targets_contents(p)?;
     let ids = super::appearance::drop_design_art(&s.doc()?.doc, ids);
     // Only design art was given or selected: nothing changes, the defaults and remembered colors included.
@@ -2103,13 +2104,17 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         ItemTarget::Top => {
             let mut roots = vec![];
             for id in &ids {
-                let n = s.doc()?.doc.node(*id);
-                let group =
-                    !contents && n.is_some_and(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape());
+                if contents {
+                    roots.extend(super::contents_targets(s, &[*id])?);
+                    continue;
+                }
+                let d = &s.doc()?.doc;
+                let Some(n) = d.node(*id).map(|n| appearance_owner(d, n)) else { continue };
+                let group = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape();
                 if group {
-                    roots.push(*id);
+                    roots.push(n.id);
                 } else {
-                    roots.extend(leaf_targets(s, &[*id])?);
+                    roots.extend(leaf_targets(s, &[n.id])?);
                 }
             }
             let d = &s.doc()?.doc;
@@ -2121,13 +2126,17 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
             }
             // A Live Paint group's fill is its faces' fills and its stroke its edges' strokes, also with `target: "contents"`;
             // like any group, it recolors rows of its own as well.
-            let parts_skipped = live_paint_parts_skipped(d, &ids, !stroke);
+            let parts_skipped = if contents { live_paint_contents_skipped(d, &ids, !stroke) } else { live_paint_parts_skipped(d, &ids, !stroke) };
             let roots: Vec<NodeId> = roots.into_iter().filter(|id| !parts_skipped.contains(id)).collect();
             if roots.is_empty() {
                 return Ok(json!({ "changed": 0 }));
             }
             let mut art: std::collections::HashSet<NodeId> = super::appearance::design_art_in(d, &roots).into_iter().collect();
             art.extend(parts_skipped.iter().copied());
+            // A compound paints its members with its own appearance, so their paints stay as they are.
+            for n in roots.iter().filter_map(|id| d.node(*id)).filter(|n| owns_members_appearance(n)) {
+                art.extend(n.children().into_iter().flatten().map(|child| child.id));
+            }
             // The fill or stroke the proxy shows of each group among the roots, before the edit (a Live Paint group shows
             // its faces' or edges').
             let own = |d: &Document, id: NodeId| {
@@ -2150,7 +2159,8 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
                     shown_at = Some((*id, None));
                     break;
                 }
-                let leaves = leaf_targets(s, &[*id])?.into_iter().filter(|leaf| !parts_skipped.contains(leaf)).collect();
+                let leaves = if contents { super::contents_targets(s, &[*id])? } else { leaf_targets(s, &[*id])? };
+                let leaves = leaves.into_iter().filter(|leaf| !parts_skipped.contains(leaf)).collect();
                 if let Some(leaf) = super::appearance::drop_design_art(d, leaves).first() {
                     shown_at = Some((*leaf, None));
                     break;
