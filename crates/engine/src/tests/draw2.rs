@@ -2074,6 +2074,111 @@ fn a_smooth_eraser_cut_does_not_bow_out_at_an_uneven_bend() {
 }
 
 #[test]
+fn a_smooth_eraser_cut_keeps_the_holes_of_the_sampled_one() {
+    let level = (0..=80).map(|i| (60.0 + 2.0 * f64::from(i), 100.0));
+    let turn = (1..=16).map(|i| {
+        let angle = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(i) / 16.0;
+        (220.0 + 4.8 * angle.cos(), 104.8 + 4.8 * angle.sin())
+    });
+    let back = (1..=80).map(|i| {
+        let x = 220.0 - 2.0 * f64::from(i);
+        (x, if (110.0..=160.0).contains(&x) { 110.3 } else { 109.6 })
+    });
+    let points: Vec<_> = level.chain(turn).chain(back).collect();
+    let cut = |request: &serde_json::Value| {
+        let mut s = session();
+        rect(&mut s, 20.0, 40.0, 260.0, 200.0);
+        line(&mut s, 135.0, 80.0, 135.0, 135.0);
+        s.execute("select.none", &json!({})).unwrap();
+        s.execute("path.eraseRegion", request).unwrap();
+        paths(&s)
+    };
+    let mut request = json!({"points": points, "size": 10});
+    let sampled = cut(&request);
+    let closed: Vec<_> = sampled.iter().filter(|(_, p)| p.is_closed()).collect();
+    assert!(closed.iter().map(|(_, p)| p.subpaths.len()).sum::<usize>() > 2, "the sampled cut leaves a sliver inside its hole");
+    assert!(sampled.iter().filter(|(_, p)| !p.is_closed()).count() > 1, "the sampled cut splits the crossing line");
+    request["fidelity"] = json!(1);
+    assert_eq!(cut(&request), sampled, "fitting must preserve the sliver and the crossing line's cut");
+}
+
+/// A small loop leaves a pinhole inside the sampled sweep, under the tip's path. Pinholes do not count as outlines,
+/// so the loop is fitted and erases a disc without a speck left in the middle.
+#[test]
+fn a_smooth_eraser_loop_leaves_no_speck_in_its_pinhole() {
+    let points: Vec<_> = (0..=96)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * f64::from(i) / 96.0;
+            (120.0 + 5.3 * angle.cos(), 120.0 + 5.3 * angle.sin())
+        })
+        .collect();
+    let cut = |request: &serde_json::Value| {
+        let mut s = session();
+        rect(&mut s, 60.0, 60.0, 120.0, 120.0);
+        s.execute("path.eraseRegion", request).unwrap();
+        paths(&s)
+    };
+    let mut request = json!({"points": points, "size": 10});
+    let sampled = cut(&request);
+    assert!(sampled.len() > 1, "the sampled loop leaves a speck in its pinhole: {} pieces", sampled.len());
+    request["fidelity"] = json!(1);
+    let fitted = cut(&request);
+    assert_eq!(fitted.len(), 1, "the fitted loop leaves the rectangle alone");
+    assert_eq!(fitted[0].1.subpaths.len(), 2, "the rectangle keeps its edge and one round hole");
+    let anchors = |pieces: &[(NodeId, PathData)]| pieces.iter().map(|(_, p)| p.anchor_count()).sum::<usize>();
+    assert!(anchors(&fitted) < anchors(&sampled), "the fitted hole has fewer anchors");
+}
+
+#[test]
+fn an_eraser_fit_that_takes_too_many_checks_keeps_the_samples() {
+    let points: Vec<_> = (0..300)
+        .map(|i| {
+            let y = 210.0 * f64::from(i) / 299.0;
+            (140.0 + 24.0 * (y / 33.0).sin(), 35.0 + y)
+        })
+        .collect();
+    let cut = |request: &serde_json::Value| {
+        let mut s = session();
+        rect(&mut s, 45.0, 55.0, 195.0, 165.0);
+        s.execute("path.eraseRegion", request).unwrap();
+        paths(&s)
+    };
+    let mut request = json!({"points": points, "size": 10});
+    let sampled = cut(&request);
+    request["fidelity"] = json!(0.03125);
+    let fitted = cut(&request);
+    let anchors = |pieces: &[(NodeId, PathData)]| pieces.iter().map(|(_, p)| p.anchor_count()).sum::<usize>();
+    assert!(anchors(&fitted) < anchors(&sampled) / 4, "the sweep fits within the check budget at ordinary fidelity");
+    request["fidelity"] = json!(0.002);
+    assert_eq!(cut(&request), sampled, "more than 65,536 checks keeps the sampled cut");
+}
+
+#[test]
+fn a_coarse_eraser_fidelity_stays_within_a_narrow_tip() {
+    let points: Vec<_> = (0..=240)
+        .map(|i| {
+            let x = 0.5 * f64::from(i);
+            (60.0 + x, 100.0 + 2.5 * (std::f64::consts::TAU * x / 20.0).sin())
+        })
+        .collect();
+    let cut = |request: &serde_json::Value| {
+        let mut s = session();
+        rect(&mut s, 20.0, 40.0, 220.0, 120.0);
+        s.execute("path.eraseRegion", request).unwrap();
+        paths(&s).remove(0).1
+    };
+    let mut request = json!({"points": points, "size": 2});
+    let sampled = cut(&request);
+    request["fidelity"] = json!(5);
+    let fitted = cut(&request);
+    assert!(fitted.anchor_count() < sampled.anchor_count() / 2, "the narrow tip's cut is fitted");
+    let hole = fitted.subpaths.iter().min_by(|a, b| a.area().abs().total_cmp(&b.area().abs())).unwrap();
+    let edge = (0..hole.segment_count()).flat_map(|i| (0..8).map(move |k| kurbo::ParamCurve::eval(&hole.segment(i), f64::from(k) / 8.0)));
+    let off = edge.map(|p| (from_drag(&points, p) - 1.0).abs()).fold(0.0, f64::max);
+    assert!(off < 0.8, "the cut's edge is {off} pt from the 2 pt tip's");
+}
+
+#[test]
 fn eraser_removes_small_shape_entirely() {
     let mut s = session();
     rect(&mut s, 100.0, 100.0, 4.0, 4.0);

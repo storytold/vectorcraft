@@ -419,10 +419,18 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     let fitted = fidelity
         .filter(|_| vary.iter().all(|(mode, variation)| *mode == Variation::Fixed || *variation == 0.0))
         // A drag fitted much farther off than a narrow tip is wide would erase beside the drag.
-        .and_then(|tol| fit_eraser_spine(&pts, tol.min(short / 4.0)))
-        .map(|spine| po::outline_stroke(&spine.transformed(squash), size, Cap::Round, Join::Round, 4.0).transformed(stretch))
-        // The fitted cutter is taken when it has fewer anchors and the same number of outlines, including holes.
-        .filter(|cutter| cutter.subpaths.len() == sampled_region.subpaths.len() && cutter.anchor_count() < sampled_region.anchor_count() / 2);
+        .map(|tol| tol.min(short / 4.0))
+        .and_then(|tol| fit_eraser_spine(&pts, tol).map(|spine| (spine, tol)))
+        .and_then(|(spine, tol)| {
+            let mut cutter = po::outline_stroke(&spine.transformed(squash), size, Cap::Round, Join::Round, 4.0).transformed(stretch);
+            // A tight turn can leave a pinhole in the outline; the tip passed over it, so it is erased too.
+            let larger = |sp: &SubPath| sp.area().abs() > tol * tol;
+            cutter.subpaths.retain(larger);
+            // The fitted cutter is taken when it has fewer anchors and as many outlines larger than a pinhole, including
+            // holes, as the sampled one.
+            let sampled_outlines = sampled_region.subpaths.iter().filter(|sp| larger(sp)).count();
+            Some(cutter).filter(|c| c.subpaths.len() == sampled_outlines && c.anchor_count() < sampled_region.anchor_count() / 2)
+        });
     // A fitted path can curve outside its samples' bounds.
     if let Some(bounds) = fitted.as_ref().and_then(PathData::control_bounds) {
         target_area = target_area.union(bounds);
