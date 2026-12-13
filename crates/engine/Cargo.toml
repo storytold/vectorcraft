@@ -73,6 +73,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 log = { workspace = true }
+# Content fingerprints for user libraries on every target.
+sha2 = { version = "0.10", default-features = false }
 # Whether two file names differ only in their Unicode normalization form, in a folder that ignores
 # it (`script::dom::raster_capture`). Already in Cargo.lock, so this adds no new crate.
 unicode-normalization = "0.1.26"
@@ -103,7 +105,6 @@ craft-font-catalog = { workspace = true }
 # user's key store keeps: Keychain on macOS, Credential Manager on Windows, the Secret Service on
 # Linux. All MIT OR Apache-2.0.
 hmac = "0.12.1"
-sha2 = { version = "0.10", default-features = false }
 getrandom = "0.4"
 keyring-core = "1.1"
 

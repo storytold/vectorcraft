@@ -74,6 +74,7 @@ mod panelcmds;
 pub mod params;
 mod path;
 pub use path::can_join_selection;
+pub(crate) use path::forget_lost_points;
 pub(crate) mod pathops;
 mod patterncmds;
 pub mod patternlib;
