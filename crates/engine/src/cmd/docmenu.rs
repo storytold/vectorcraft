@@ -175,7 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Guides",
             ["View", "Guides"],
             Some("Cmd+Alt+5"),
-            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; index and ids need guides unlocked; one undo step, the released paths selected → {count}",
+            "{index?: a ruler guide's index, ids?: [guide path id…]} turn guides into paths: index releases that ruler guide and ids release those guide paths (and the guide paths inside them); otherwise the selected guide paths and ruler guides are released, and with no guide selected every guide path is released; a ruler guide becomes a straight path with no fill or stroke, across its artboard or, for a canvas guide, across the bounds of all the artboards; an angled artboard guide that misses its artboard or touches only one of its corners stays a ruler guide, counted in skipped, and an error says so when nothing else is released; index and ids need guides unlocked; one undo step, the released paths selected → {count, skipped}",
             has_doc,
             release_guides
         ),
@@ -731,9 +731,14 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
     // Find each ruler guide's line and its parent: the guide's layer, else where new art goes.
     let st = s.doc()?;
     let mut lines = Vec::with_capacity(rulers.len());
+    let mut skipped = 0;
     for &i in &rulers {
         let Some(g) = st.doc.ruler_guide(i) else { continue };
-        let Some((a, b)) = st.doc.guide_line(&g) else { continue };
+        // An angled artboard guide that touches only a corner of its artboard has no line to make a path of.
+        let Some((a, b)) = st.doc.guide_segment(&g) else {
+            skipped += 1;
+            continue;
+        };
         let parent = match g.layer.filter(|l| st.doc.node(*l).is_some_and(Node::is_layer)) {
             Some(l) => Some(l),
             None => st.target_parent()?,
@@ -742,7 +747,9 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let n = paths.len() + lines.len();
     if n == 0 {
-        return Err(EngineError::Other("Release Guides: no guides".into()));
+        let message =
+            if skipped == 0 { "Release Guides: no guides" } else { "Release Guides: the selected guides have no line on their artboards to release" };
+        return Err(EngineError::Other(message.into()));
     }
     s.edit("Release Guides", |d, sel| {
         for id in &paths {
@@ -761,7 +768,7 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set(paths.iter().copied().chain(made));
         Ok(())
     })?;
-    Ok(json!({ "count": n }))
+    Ok(json!({ "count": n, "skipped": skipped }))
 }
 
 fn lock_guides(s: &mut Session, p: &Value) -> Result<Value> {

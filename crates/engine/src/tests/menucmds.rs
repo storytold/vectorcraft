@@ -4743,6 +4743,42 @@ fn release_guides_turns_ruler_guides_into_paths() {
     assert_eq!(guides(&s).len(), 1);
 }
 
+/// Release Guides leaves an angled artboard guide that touches only a corner of its artboard as a ruler guide: it has
+/// no line of any length to make a path of, also where rounding leaves the ends of its line a hair apart (an artboard
+/// off the origin). Released with a guide that does have one, only that one becomes a path.
+#[test]
+fn release_guides_keeps_a_guide_that_touches_only_a_corner() {
+    let no_line = "Release Guides: the selected guides have no line on their artboards to release";
+    for (x0, angle) in [(0.0, 45.0), (1.0, 15.0)] {
+        let mut s = session();
+        assert!(matches!(s.execute("view.guides.release", &json!({})), Err(EngineError::Other(m)) if m == "Release Guides: no guides"));
+        s.edit("Move", |d, _| {
+            d.artboards[0].rect = Rect::new(x0, 0.0, x0 + 800.0, 600.0);
+            Ok(())
+        })
+        .unwrap();
+        let board = s.doc().unwrap().doc.artboards[0].clone();
+        let corner = vectorcraft_doc::Guide { angle, artboard: Some(board.id), ..vectorcraft_doc::Guide::new(false, 0.0) };
+        let corner = vectorcraft_doc::Guide { pos: corner.normal().dot(craft_geom::Vec2::new(board.rect.x0, board.rect.y0)), ..corner };
+        s.edit("Add", |d, _| Ok(d.add_ruler_guide(&corner))).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+        let n = undo_len(&s);
+        for p in [json!({}), json!({"index": 0})] {
+            let err = s.execute("view.guides.release", &p).unwrap_err();
+            assert!(matches!(&err, EngineError::Other(m) if m == no_line), "{angle}°, {p}: {err}");
+        }
+        assert_eq!((guides(&s).len(), undo_len(&s), selected_guides(&s)), (1, n, vec![0]), "{angle}°");
+        s.execute("guide.add", &json!({"vertical": false, "pos": 50, "artboard": 0})).unwrap();
+        s.execute("guide.select", &json!({"indexes": [0, 1]})).unwrap();
+        assert_eq!(s.execute("view.guides.release", &json!({})).unwrap(), json!({"count": 1, "skipped": 1}), "{angle}°");
+        let [line] = selected(&s)[..] else { panic!("{angle}°: one path selected") };
+        assert_eq!(line_ends(&s, line), (vec![(board.rect.x0, 50.0), (board.rect.x1, 50.0)], false), "{angle}°");
+        let d = &s.doc().unwrap().doc;
+        let [kept] = &d.ruler_guides()[..] else { panic!("{angle}°: one ruler guide: {:?}", d.ruler_guides()) };
+        assert_eq!((kept.slant(), kept.artboard), (Some(angle), Some(board.id)), "the corner guide stays");
+    }
+}
+
 /// The direction of a two-anchor line, in degrees from the page's x axis (y down), from 0 to 180.
 fn line_angle(ends: &[(f64, f64)]) -> f64 {
     let [(x0, y0), (x1, y1)] = ends[..] else { panic!("not a line of two anchors") };
