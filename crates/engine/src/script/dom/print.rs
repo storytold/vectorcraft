@@ -978,7 +978,7 @@ fn print_params(job: &mut Job) -> Map<String, Value> {
 /// Everything is checked before the job is composed, and its size after.
 fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
     let state = &h.dom.printing;
-    let (printer, for_printer) = {
+    let (printer, for_printer, spooler_copies) = {
         let printers = state.printers.borrow();
         let Some(printers) = printers.as_ref() else { return Err(HostError::Error(NO_PRINTER.into())) };
         let printer = match job.printer.take().filter(|n| !n.is_empty()) {
@@ -986,7 +986,7 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
             Some(name) => return Err(HostError::Error(format!("PrintOptions.printerName names no installed printer: {name}"))),
             None => printers.default_name().map(str::to_string).ok_or_else(|| HostError::Error(NO_DEFAULT_PRINTER.into()))?,
         };
-        (printer, printers.for_printer)
+        (printer, printers.for_printer, printers.spooler_copies)
     };
     if state.waiting.get() {
         return Err(HostError::Error(PRINT_WAITING.into()));
@@ -1006,6 +1006,9 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
     if for_printer {
         p.insert("forPrinter".into(), json!(true));
     }
+    if spooler_copies {
+        p.insert("spoolerCopies".into(), json!(true));
+    }
     // `file.print` counts the pages of the art as it prints and composes the job only when they fit.
     p.insert("maxPages".into(), json!(MAX_SHEETS.saturating_sub(sheets)));
     let printed = on_doc(h, doc.uid, false, |h| unfenced(h, PRINT, || command_kept(h, PRINT, &Value::Object(p))))?;
@@ -1024,8 +1027,10 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
             console_warning(h, w);
         }
     }
+    let copies = printed.get("copies").and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).unwrap_or(1);
+    let collate = printed.get("collate").and_then(Value::as_bool).unwrap_or(true);
     let title = with_doc(h, doc, |_, st| st.title());
-    state.jobs.borrow_mut().push(PreparedPrint { printer, title, pdf, sheets: pages });
+    state.jobs.borrow_mut().push(PreparedPrint { printer, title, pdf, copies, collate, sheets: pages });
     Ok(Data::Undefined)
 }
 

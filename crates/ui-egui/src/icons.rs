@@ -296,6 +296,37 @@ mod tests {
         after.trim_start().strip_prefix("&str")?.split_once("= \"")?.1.split('"').next()
     }
 
+    /// Source before the test module, with either checkout line ending.
+    fn before_test_module(text: &str) -> &str {
+        let mut lines = text.split_inclusive('\n').peekable();
+        let mut offset = 0;
+        while let Some(line) = lines.next() {
+            if line.trim() == "#[cfg(test)]" && lines.peek().is_some_and(|next| next.trim_start().starts_with("mod ")) {
+                return &text[..offset];
+            }
+            offset += line.len();
+        }
+        text
+    }
+
+    #[test]
+    fn icon_source_scan_excludes_test_modules_with_either_line_ending() {
+        for newline in ["\n", "\r\n"] {
+            let production = format!("const ICON: &str = \"missing-production-icon\";{newline}");
+            let text = format!("{production}#[cfg(test)]{newline}mod tests {{{newline}    let silicon = \"installer.dmg\";{newline}}}");
+            let code = before_test_module(&text);
+            assert_eq!(code, production, "test fixtures must not be scanned");
+            assert_eq!(const_icon(code.trim(), code), Some("missing-production-icon"), "unknown production icons must still be checked");
+            assert_eq!(before_test_module(&production), production, "source without a test module is kept");
+            let other_cfg = text.replace("#[cfg(test)]", "#[cfg(unix)]");
+            assert_eq!(before_test_module(&other_cfg), other_cfg, "non-test modules are kept");
+            for tail in ["#[cfg(test)]", "#[cfg(test)]\nfn helper() {}"] {
+                let source = format!("{production}{tail}");
+                assert_eq!(before_test_module(&source), source, "an attribute without a module is kept");
+            }
+        }
+    }
+
     /// An id that no set has draws nothing and raises no error at build time. Every icon id this crate's code
     /// writes as a literal or a `const`, and every icon panel's and dock tab's icon, resolves in the catalog or the
     /// app's set. Other ids built in match arms and tuple tables are not scanned.
@@ -321,7 +352,7 @@ mod tests {
                 }
                 let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 // Code up to the test module: a test harness's `icon("..")` names a panel, not an icon.
-                let code = text.find("#[cfg(test)]\nmod ").map_or(text.as_str(), |at| &text[..at]);
+                let code = before_test_module(&text);
                 for (number, line) in code.lines().enumerate().filter(|(_, l)| !l.trim_start().starts_with("//")) {
                     let literal = |form: &&str| {
                         line.match_indices(*form).filter_map(|(at, form)| line[at + form.len()..].split('"').next()).collect::<Vec<_>>()

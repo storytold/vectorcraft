@@ -3,6 +3,17 @@ use super::history::{History, HistoryEntry};
 use super::interaction::{Interaction, LastTransform, UndoGroup};
 use super::{Arc, Document, NodeId, NodeKind, Paint, Selection, Value, cmd, file_access};
 
+/// Rollback tracks edits separately from explicit choices, retaining their order and chosen root.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IsolationChanges {
+    edits: u64,
+    choices: u64,
+    /// The last explicit scope, including an exit.
+    choice: Option<NodeId>,
+    /// The explicit choice in force when an edit most recently ended isolation.
+    edit_choice: u64,
+}
+
 /// A document's window as the desktop app shows it ([`crate::Session::window_views`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowView {
@@ -83,6 +94,8 @@ pub struct DocState {
     pub variables_sort: cmd::VariableSort,
     /// Isolation mode container.
     pub isolation: Option<NodeId>,
+    /// Edit-driven exits and explicit choices used to restore canceled isolation changes.
+    pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// Select › Start Global Edit: the objects edited together until Stop Global Edit or Escape
     /// ([`cmd::globaledit`]). Editing state: not saved, not undoable.
     pub global_edit: Option<cmd::globaledit::GlobalEdit>,
@@ -159,6 +172,13 @@ pub struct DocState {
     /// The format Save writes ([`cmd::fileio::SAVE_FORMATS`]): the one the document was opened
     /// from or last saved as.
     pub format: &'static str,
+    /// Sizing chosen when opening an SVG, reused by Save and File → Revert.
+    /// Documents not opened from SVG keep Legacy sizing.
+    pub svg_open_sizing: vectorcraft_svg::ImportSizing,
+    /// The SVG opened from its native editing data.
+    pub svg_open_restored: bool,
+    /// Restored SVG output used physical dimensions, independently of the native ruler units.
+    pub svg_open_physical: bool,
     /// That format's options as last saved (SVG options for SVG, the Save PDF settings for PDF;
     /// empty for native files): Save reuses them and `file.formatOptions` reads them back.
     pub save_options: serde_json::Map<String, Value>,
@@ -585,6 +605,7 @@ impl DocState {
             variables_highlight: None,
             variables_sort: Default::default(),
             isolation: None,
+            isolation_changes: Default::default(),
             global_edit: None,
             similar_outlines: Default::default(),
             global_edit_support: Default::default(),
@@ -609,6 +630,9 @@ impl DocState {
             show_missing_links: false,
             missing_link_markers: None,
             format: "vectorcraft",
+            svg_open_sizing: vectorcraft_svg::ImportSizing::Legacy,
+            svg_open_restored: false,
+            svg_open_physical: false,
             save_options: Default::default(),
             save_artboards: vec![],
             converted: false,
@@ -835,12 +859,25 @@ impl DocState {
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
     pub(crate) fn keep_interaction(&mut self, it: Interaction) {
         if !Arc::ptr_eq(&it.doc, &self.doc) {
+            let rows = |d: &Document, id| d.node_uncached(id).map(|n| n.appearance.items.len());
+            let changed = it.appearance_rows_changed || it.selection.subjects().first().is_some_and(|id| rows(&it.doc, *id) != rows(&self.doc, *id));
             let selection = match self.history.undo.last() {
                 Some(l) if l.selection == it.selection => l.selection.clone(),
                 _ => it.selection,
             };
             let effect = std::mem::replace(&mut self.effect_step, it.effect);
+            let baseline = Arc::as_ptr(&it.doc);
             self.push_undo(it.label, it.doc, selection, Some(it.gradient_marks));
+            if let Some(e) = self.history.undo.last_mut()
+                && Arc::as_ptr(&e.doc) == baseline
+                && e.appearance_item.is_none()
+            {
+                e.appearance_item = Some(it.appearance_item_baseline);
+            }
+            if let Some(e) = self.history.undo.last_mut() {
+                e.appearance_item_changed |= changed;
+                e.appearance_item_remaps = e.appearance_item_remaps.saturating_add(u64::from(changed));
+            }
             self.effect_step = effect;
             if let Some(paints) = it.color_mode_paints
                 && let Some(e) = self.history.undo.last_mut()
@@ -924,7 +961,37 @@ impl DocState {
             self.layer_rows = it.layer_rows;
             self.variables_highlight = it.variables_highlight;
             self.isolation = it.isolation;
+            self.isolation_changes = it.isolation_changes;
             self.revision += 1;
+        }
+    }
+    /// Whether a tool that looks for art under its gesture may change an object: it is editable
+    /// ([`Document::editable`]), and in isolation mode it is the isolated object or inside it.
+    pub(crate) fn editable_in_isolation(&self) -> impl Fn(NodeId) -> bool + '_ {
+        let editable = self.doc.editable();
+        move |id| editable(id) && vectorcraft_tools::in_isolation(&self.doc, self.isolation, id)
+    }
+    /// Choose a scope explicitly, even when it is already current. Canceling earlier edits must
+    /// preserve this choice, including an explicit exit after an edit already ended isolation.
+    pub(crate) fn choose_isolation(&mut self, isolation: Option<NodeId>) {
+        self.isolation_changes.choices = self.isolation_changes.choices.wrapping_add(1);
+        self.isolation_changes.choice = isolation;
+        self.isolation = isolation;
+    }
+    /// End ordinary isolation as part of an edit, preserving a mask, pattern or symbol editing
+    /// layer. Replacing a preview must undo this state change even when the old root still exists.
+    pub(crate) fn end_edit_isolation(&mut self) {
+        let next = self
+            .doc
+            .mask_edit
+            .map(|m| m.layer)
+            .or_else(|| self.doc.pattern_edit.as_ref().map(|e| e.layer))
+            .or_else(|| self.doc.symbol_edit.as_ref().map(|e| e.layer))
+            .filter(|id| self.doc.node(*id).is_some());
+        if self.isolation != next {
+            self.isolation_changes.edit_choice = self.isolation_changes.choices;
+            self.isolation_changes.edits = self.isolation_changes.edits.wrapping_add(1);
+            self.isolation = next;
         }
     }
     /// End isolation mode when the isolated object is no longer in the document (an edit deleted,
@@ -934,24 +1001,50 @@ impl DocState {
     /// layer.
     pub(crate) fn leave_isolation_if_gone(&mut self) {
         if self.isolation.is_some_and(|i| self.doc.node(i).is_none()) {
-            let d = &self.doc;
-            let layer = d.mask_edit.map(|e| e.layer).or(d.pattern_edit.as_ref().map(|e| e.layer)).or(d.symbol_edit.as_ref().map(|e| e.layer));
-            self.isolation = layer.filter(|l| d.node(*l).is_some());
+            self.end_edit_isolation();
             self.revision += 1;
         }
     }
     /// After the document went back from `undone` to a state from when `before` was isolated (a
     /// canceled undo group or undo scope, an interaction's next preview): `before` is isolated
-    /// again when the edits taken back had removed it.
-    pub(crate) fn restore_isolation(&mut self, before: Option<NodeId>, undone: &Document) {
-        if let Some(b) = before
-            && self.isolation != before
-            && undone.node(b).is_none()
-            && self.doc.node(b).is_some()
-        {
-            self.isolation = before;
+    /// again when the edits taken back had removed it or ended isolation, unless an explicit
+    /// choice has since superseded that scope.
+    pub(crate) fn restore_isolation(&mut self, before: Option<NodeId>, undone: &Document, isolation_changes: crate::doc_state::IsolationChanges) {
+        let valid = |id: NodeId| self.doc.node(id).is_some();
+        let changed = self.isolation_changes;
+        let edited = changed.edits != isolation_changes.edits || before.is_some_and(|b| undone.node(b).is_none());
+        let prior = before.filter(|id| valid(*id));
+        let mut next = self.isolation;
+        if changed.choices == isolation_changes.choices && edited {
+            next = prior;
+        } else if changed.choices != isolation_changes.choices && changed.choices == changed.edit_choice && edited {
+            // A choice before the edit is restored with its object; a later choice wins instead.
+            next = changed.choice.filter(|id| valid(*id));
+            if changed.choice.is_some() && next.is_none() {
+                next = prior;
+            }
+        }
+        if next.is_some_and(|id| !valid(id)) {
+            next = prior;
+        }
+        let layer = self
+            .doc
+            .mask_edit
+            .map(|e| e.layer)
+            .or_else(|| self.doc.pattern_edit.as_ref().map(|e| e.layer))
+            .or_else(|| self.doc.symbol_edit.as_ref().map(|e| e.layer));
+        if let Some(layer) = layer {
+            let inside = |id| vectorcraft_tools::in_isolation(&self.doc, Some(layer), id);
+            if next.is_none_or(|id| !inside(id)) {
+                next = prior.filter(|id| inside(*id)).or(Some(layer));
+            }
+        }
+        if self.isolation != next {
+            self.isolation = next;
             self.revision += 1;
         }
+        self.isolation_changes.edits = isolation_changes.edits;
+        self.isolation_changes.edit_choice = isolation_changes.edit_choice;
     }
     /// Clear the Variables panel highlight when the document defines no variable of that name
     /// (deleted, or taken out by Undo or Redo), so a variable defined later under that name is

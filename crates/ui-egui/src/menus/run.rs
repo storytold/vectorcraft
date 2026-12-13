@@ -422,6 +422,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "type.highlightFontSize" => crate::panels::character::highlight(app, crate::panels::character::Field::FontSize),
         "type.highlightKerning" => crate::panels::character::highlight(app, crate::panels::character::Field::Kerning),
         "type.highlightTracking" => crate::panels::character::highlight(app, crate::panels::character::Field::Tracking),
+        "window.focusSelectionProperties" => crate::panels::properties::focus_selection(app),
         "type.underline" => crate::panels::character::toggle_underline(app),
         "type.superscript" => crate::panels::character::toggle_position(app, "superscript"),
         "type.subscript" => crate::panels::character::toggle_position(app, "subscript"),
@@ -1170,6 +1171,7 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
         "ui.savePdfDialog" => crate::dialogs::open_save_pdf(app, p),
         crate::dialogs::save_pdf::SAVE_SUMMARY => crate::dialogs::save_pdf::save_summary(app, p),
 
+        "file.exportAs" if p.get("format").is_some_and(|v| !v.is_string()) => Err("`format` must be a string".into()),
         "file.exportAs" if s("path").is_none() => {
             crate::dialogs::open_export_as(app, s("format").as_deref(), p);
             Ok(Value::Null)

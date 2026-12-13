@@ -1756,15 +1756,15 @@ fn pdf_open_options_reject_other_detected_formats() {
 }
 
 #[test]
-fn script_document_open_treats_null_pdf_options_as_omitted() {
-    let base = folder("nullpdfdefaults");
+fn script_document_open_treats_undefined_pdf_options_as_omitted() {
+    let base = folder("undefinedpdfdefaults");
     let mut s = session(&base);
     let dir = data_folder(&mut s, &base);
     s.execute("file.new", &json!({})).unwrap();
     for extension in ["svg", "vectorcraft"] {
         let file = dir.join(format!("drawing.{extension}"));
         s.execute("file.saveAs", &json!({"path": file.to_string_lossy()})).unwrap();
-        for options in ["page: null", "cropTo: null", "page: null, cropTo: null"] {
+        for options in ["page: undefined", "cropTo: undefined", "page: undefined, cropTo: undefined"] {
             let count = s.documents().len();
             logged(&mut s, &base, &format!("Folder.userData; vc.run('document.open', {{path: {}, {options}}});", quoted(&file)));
             assert_eq!(s.documents().len(), count + 1, "{extension}: {options}");

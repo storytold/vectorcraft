@@ -46,6 +46,13 @@ pub fn operation_label(op: &str) -> Option<&'static str> {
     SHAPE_MODES.into_iter().chain(PATHFINDERS).find(|(_, _, id)| *id == op).map(|(_, label, _)| label)
 }
 
+/// [`operation_label`] in the UI language: the `@id` row of the operation's command, else the row of
+/// its English name. Outline is also the name of a view mode, which some languages call by another
+/// word.
+pub(crate) fn operation_name(op: &str) -> Option<&'static str> {
+    operation_label(op).map(|label| crate::i18n::t_id(&format!("object.pathfinder.{op}"), label))
+}
+
 fn run_op(app: &mut VectorcraftApp, op: &str) {
     // The command path reports a failed operation in the status bar.
     let _ = app.run(&format!("object.pathfinder.{op}"), json!({}));
@@ -97,9 +104,9 @@ impl Glyph for ShapeModeGlyph {
     }
 }
 
-/// The tooltip of an operation button: its name, and what it needs while it is off.
-fn tip(label: &str, minimum: usize) -> TooltipSpec {
-    TooltipSpec::new(tl!(label).to_string()).disabled_text(tl!(selection_hint(minimum)).to_string())
+/// The tooltip of an operation button: `name`, as shown, and what operation `op` needs while it is off.
+fn tip(name: &str, op: &str) -> TooltipSpec {
+    TooltipSpec::new(name.to_string()).disabled_text(tl!(selection_hint(minimum_operands(op))).to_string())
 }
 
 fn selection_hint(minimum: usize) -> &'static str {
@@ -145,16 +152,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 // keep the buttons on). Otherwise the button paints the set icon, dimmed while it is off.
                 let spec = if mixed { IconSpec::glyph(&glyph) } else { IconSpec::svg(IconId::new(icon)) };
                 let value = if mixed { Mixed::Mixed } else { Mixed::Same(shared == Some(mode)) };
-                let minimum = minimum_operands(op);
+                let name = operation_name(op).unwrap_or(label);
                 let tooltip = if op == "unite" && count == 1 && app.ui.shape_modes_compound {
                     TooltipSpec::new(tl!("Hold Alt to unite a single path").to_string())
                 } else {
-                    tip(label, minimum)
+                    tip(name, op)
                 };
-                let out = ToggleButton::new(tl!(label).to_string(), Bind::given(value))
+                let out = ToggleButton::new(name.to_string(), Bind::given(value))
                     .icon(spec)
                     .icon_only()
-                    .enabled(count >= minimum)
+                    .enabled(count >= minimum_operands(op))
                     .tooltip(tooltip)
                     .show(ui);
                 if !out.events.is_empty() {
@@ -171,7 +178,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Row::new().gap(Gap::Item).show(ui, |ui, _| {
             for (icon, label, op) in PATHFINDERS {
                 IconButton::command(IconSpec::svg(IconId::new(icon)), CommandRef::new(format!("object.pathfinder.{op}")))
-                    .tooltip(tip(label, minimum_operands(op)))
+                    .tooltip(tip(operation_name(op).unwrap_or(label), op))
                     .show(ui);
             }
         });
@@ -596,6 +603,29 @@ mod tests {
         p.click("Minus Front");
         select_two_squares(&mut p.app(), 210.0);
         assert_eq!(repeat_row(&p), Some(CommandState::new().enabled(true).title("Repeat Minus Front")));
+    }
+
+    /// Swedish calls View › Outline by another word than the Pathfinder operation. The panel's button, the Repeat
+    /// row, the undo step and the Effect menu use the operation's word, and the View menu keeps its own. It runs in
+    /// a process of its own ([`crate::testing::in_own_process`]): the interface language is the whole process's.
+    #[test]
+    fn outline_the_operation_and_outline_the_view_have_their_own_names() {
+        if !crate::testing::in_own_process("panels::pathfinder::tests::outline_the_operation_and_outline_the_view_have_their_own_names") {
+            return;
+        }
+        use crate::i18n::LangExt as _;
+        let sv = crate::i18n::Lang::from_code("sv").expect("sv registered");
+        crate::i18n::set_current(sv);
+        let view = crate::menus::display_label(&two_squares(), "view.outline", "Outline");
+        let name = crate::i18n::effect_menu_label(sv, "pathfinder.outline").expect("a built-in effect");
+        assert_ne!(name, view, "the Effect menu");
+        let mut p = Panel::new(two_squares(), show);
+        assert!(!p.shows(&view), "no button has the view's name");
+        p.click(&name);
+        assert_eq!(p.app().last_pathfinder.as_deref(), Some("outline"));
+        let shown = |p: &Panel, id: &str| crate::menus::display_label(&p.app(), id, "");
+        assert!(shown(&p, "pathfinder.repeat").ends_with(&name), "{}", shown(&p, "pathfinder.repeat"));
+        assert_eq!(shown(&p, "edit.undo"), crate::i18n::fmt(tl!("Undo {name}"), &[("name", &name)]));
     }
 
     /// One selected path cannot supply the operands for Minus Front; the command reports the failure.

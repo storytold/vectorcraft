@@ -8,17 +8,18 @@
 //!
 //! Fields: `name`, `type` (`process` or `spot`), `global`, `mode` (`gray`, `rgb`, `hsb`, `lab`,
 //! `cmyk` or `web`), `color` (`"#rrggbb"` or a colour object such as
-//! `{"model": "cmyk", "c": 0.1, "m": 0.2, "y": 0.3, "k": 0}`) and `hex` (a hex colour that replaces
-//! `color` in the next pass); a gradient swatch has `name` only. The Preview box is the dialog's.
+//! `{"model": "cmyk", "c": 0.1, "m": 0.2, "y": 0.3, "k": 0}`) and `hex` (a display sRGB hex colour, as the
+//! Hex Color field takes it, that replaces `color` in the next pass); a gradient swatch has `name` only. The Preview
+//! box is the dialog's.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use craft::cms::convert::CmykConverter;
 use craft::color_ui::gradient::{ColorStop, GradientStops, OpacityStop};
 use craft::color_ui::ui::{ChannelRow, ChannelRule, ChannelUnit, ColorPanelMode, ColorWarning, ColorWarningChip, Gamut};
 use craft::color_ui::{CmykModel, GrayModel, not_web_safe, web_safe};
 use craft::draw::ui::GradientSwatch;
-use craft::theme::{ColorModel, HsbModel, LabModel, ModelValues, RgbModel, Rgba, Srgba, kept_or_converted};
+use craft::theme::{Channel, ColorModel, DefaultOn, HsbModel, LabModel, MAX_CHANNELS, ModelValues, Rgba, Srgba, kept_or_converted};
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
 use craft::ui::dialog::DialogId;
@@ -28,12 +29,13 @@ use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, FieldValue,
 use craft::ui::runtime::env::Label;
 use craft::ui::text::HexField;
 use serde_json::{Value, json};
-use vectorcraft_color::cms::Model;
+use vectorcraft_color::cms::{self, Model};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 
+use super::color_context::ColorContext;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use crate::VectorcraftApp;
-use crate::panels::color::{color_of_values, gamut, model_values};
+use crate::panels::color::{WorkingRgb, color_of_values, gamut, model_values, working_rgb};
 
 /// The dialog kind of Swatch Options.
 pub const KIND: &str = "swatchOptions";
@@ -42,17 +44,22 @@ pub const KIND: &str = "swatchOptions";
 pub(super) const NO_WINDOW: &str = "no window";
 const PREVIEW_LABEL: &str = "Swatch Options";
 
-/// The open Swatch Options dialog: the held dialog, the swatch it edits and the parameters its preview last ran with.
+/// The open Swatch Options dialog: its owner, the swatch it edits and its last preview attempt.
 #[derive(Clone, Debug)]
 pub(crate) struct Open {
     /// The held dialog.
     pub(crate) id: DialogId,
     opening: Arc<()>,
     document: (u64, u64),
+    color_context: ColorContext,
     preview_reset: u64,
+    /// The interaction baseline the cached parameters last previewed against, including failed previews.
+    preview_base: Weak<vectorcraft_doc::Document>,
+    /// Rebasing only the selection keeps the document allocation but advances this revision.
+    preview_revision: u64,
     /// The name of the swatch being edited.
     swatch: String,
-    /// The `swatch.edit` parameters of the running preview; `None` while no preview runs.
+    /// The cached `swatch.edit` parameters for the last preview attempt.
     last: Option<Value>,
 }
 
@@ -98,15 +105,43 @@ fn model_kind(mode: ColorPanelMode) -> Model {
     }
 }
 
-/// The channels and tracks the sliders of `mode` show.
+/// The channels and tracks the sliders of `mode` show. RGB, HSB and Web Safe RGB edit components in the
+/// dialog's RGB space, and their tracks show the colors those components give.
 fn channel_model(mode: ColorPanelMode) -> Box<dyn ColorModel> {
     match mode {
         ColorPanelMode::GrayscaleSlider => Box::new(GrayModel),
-        ColorPanelMode::HsbSliders => Box::new(HsbModel),
+        ColorPanelMode::HsbSliders => Box::new(WorkingHsb),
         ColorPanelMode::LabSliders => Box::new(LabModel),
         // PLAN: the CMYK tracks run through the built-in coated converter; color-w9 gives no model over the app's CMS.
         ColorPanelMode::CmykSliders => Box::new(CmykModel::new(CmykConverter::coated().clone())),
-        _ => Box::new(RgbModel),
+        _ => Box::new(WorkingRgb),
+    }
+}
+
+/// HSB of the components in the dialog's RGB space: hue, saturation and brightness of its RGB numbers,
+/// with tracks in the display colors those numbers give.
+struct WorkingHsb;
+
+impl ColorModel for WorkingHsb {
+    fn id(&self) -> &'static str {
+        HsbModel.id()
+    }
+    fn name(&self) -> &'static str {
+        HsbModel.name()
+    }
+    fn channels(&self) -> &[Channel] {
+        static HSB: HsbModel = HsbModel;
+        HSB.channels()
+    }
+    fn from_srgb(&self, c: Srgba) -> ModelValues {
+        HsbModel.from_srgb(working(&shown_as([c.r, c.g, c.b])))
+    }
+    fn to_srgb(&self, v: &[f32; MAX_CHANNELS]) -> Srgba {
+        let s = HsbModel.to_srgb(v);
+        srgba(&Color::rgb(s.r, s.g, s.b))
+    }
+    fn default_on(&self) -> DefaultOn {
+        HsbModel.default_on()
     }
 }
 
@@ -137,13 +172,39 @@ fn to8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-/// `c` on the nearest web-safe colour.
+/// `c`'s components in the dialog's RGB space, as the framework's color type: the numbers the RGB, HSB and Web
+/// Safe RGB controls show and edit.
+fn working(c: &Color) -> Srgba {
+    let [r, g, b] = working_rgb(c);
+    Srgba::rgb(r, g, b)
+}
+
+/// `c` on the nearest web-safe color: each component in the dialog's RGB space on the nearest multiple of
+/// 0x33, as the Color panel and `swatch.edit` with `mode: "web"` snap it.
 fn web_color(c: &Color) -> Color {
-    let [r, g, b] = web_safe(c.to_rgb());
+    let [r, g, b] = web_safe(working_rgb(c));
     Color::rgb(r, g, b)
 }
 
-/// The colour that `values`, edited in `mode`, give.
+/// The display color of the web color a click on the Out of Web Color warning gives `c`; `None` when `c`'s
+/// components in the dialog's RGB space are web-safe already.
+fn web_warning(c: &Color) -> Option<Srgba> {
+    not_web_safe(working_rgb(c)).map(|[r, g, b]| srgba(&Color::rgb(r, g, b)))
+}
+
+/// The Hex Color field's value: the display sRGB `c` shows as, as the Color panel's hex field shows it.
+fn hex_of(c: &Color) -> Rgba {
+    let [r, g, b] = c.to_rgb();
+    Rgba([to8(r), to8(g), to8(b), 255])
+}
+
+/// The RGB color that shows as the display sRGB `srgb` in the dialog's RGB space: what a hex value in the Hex
+/// Color field stands for, as a hex pick in the Color panel does.
+fn shown_as(srgb: [f32; 3]) -> Color {
+    crate::screen_color::sampled(&cms::active(), srgb)
+}
+
+/// The color that `values`, edited in `mode`, give. HSB describes components in the dialog's RGB space.
 fn colour_from(mode: ColorPanelMode, values: ModelValues) -> Color {
     let c = if values.model == HsbModel.id() {
         let s = HsbModel.to_srgb(&values.values);
@@ -164,9 +225,10 @@ fn kept_hsb(fields: &DialogFields) -> Option<ModelValues> {
     Some(ModelValues::new(HsbModel.id(), &v))
 }
 
-/// The values the sliders of `mode` show for `color`.
+/// The values the sliders of `mode` show for `color`: HSB shows its RGB components in the dialog's RGB space as
+/// hue, saturation and brightness.
 fn shown_values(mode: ColorPanelMode, color: &Color, fields: &DialogFields) -> ModelValues {
-    if mode == ColorPanelMode::HsbSliders { kept_or_converted(&HsbModel, srgba(color), kept_hsb(fields).as_ref()) } else { model_values(color) }
+    if mode == ColorPanelMode::HsbSliders { kept_or_converted(&HsbModel, working(color), kept_hsb(fields).as_ref()) } else { model_values(color) }
 }
 
 /// The label of a row, without the colon the form adds.
@@ -202,10 +264,11 @@ pub(super) fn with_dialog<R>(app: &VectorcraftApp, id: DialogId, f: impl FnOnce(
 }
 
 /// The rows of Swatch Options and New Swatch for a colour: name, type, Global, mode and the colour with its
-/// warnings. `gamut` is the printable test the warnings use; it holds while the dialog is open, since the modal
-/// stack keeps the colour settings and the document from changing.
+/// warnings. Keep the opening document's profiles with its printable gamut test so a draw after switching
+/// documents still converts the draft and draws its tracks through the owning document's RGB space.
 pub(super) fn colour_rows(gamut: Gamut<'static>) -> Vec<Param> {
     let gamut = Arc::new(gamut);
+    let profiles = cms::active();
     let types = vec![("process".to_owned(), tl!("Process Color").to_owned().into()), ("spot".to_owned(), tl!("Spot Color").to_owned().into())];
     let modes = MODES.iter().map(|(_, id, label)| ((*id).to_owned(), Label::from(tl!(label).to_owned()))).collect();
     vec![
@@ -214,8 +277,10 @@ pub(super) fn colour_rows(gamut: Gamut<'static>) -> Vec<Param> {
         // Spot colours are always global.
         Param::new("global", tl!("Global").to_owned(), ParamKind::bool(false)).enabled_when("type", "process").disabled_value(true),
         Param::new("mode", field_label(tl!("Color Mode:")), ParamKind::choice(modes, Some("rgb".to_owned()))),
-        Param::custom("color", tl!("Color").to_owned(), move |ui, fields, context| edit_colour(ui, fields, &gamut, context))
-            .companions(["hex", "hsb"]),
+        Param::custom("color", tl!("Color").to_owned(), move |ui, fields, context| {
+            cms::with_active(profiles.clone(), || edit_colour(ui, fields, &gamut, context))
+        })
+        .companions(["hex", "hsb"]),
     ]
 }
 
@@ -295,6 +360,7 @@ fn stops_of(g: &GradientPaint) -> GradientStops {
 fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Vec<Param>) -> Result<Value, String> {
     let active = app.session.active().ok_or("no drawing")?;
     let document = (active.uid, active.reverts);
+    let color_context = ColorContext::new(&active.doc);
     let ctx = app.ui_ctx.clone().ok_or(NO_WINDOW)?;
     let dialog = hosted(&ctx, KIND, tl!("Swatch Options"), fields, rows, true, preview_canvas(app));
     if owns_preview(app) {
@@ -310,6 +376,7 @@ fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Ve
         if active.reverts != open.document.1 {
             return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
         }
+        open.color_context.validate(&active.doc)?;
         let edited = open.swatch.clone();
         // The edit replaces the preview, so the preview is dropped first.
         if owns_preview(app) {
@@ -333,7 +400,17 @@ fn launch(app: &mut VectorcraftApp, swatch: &str, fields: DialogFields, rows: Ve
         }
     };
     let id = open_held_with(app, dialog, ok, HeldOptions { parent: None, cancel: Some(Box::new(cancel)) }).ok_or(NO_WINDOW)?;
-    app.ui.swatch_options = Some(Open { id, opening, document, preview_reset: app.session.tool_resets(), swatch: swatch.to_owned(), last: None });
+    app.ui.swatch_options = Some(Open {
+        id,
+        opening,
+        document,
+        color_context,
+        preview_reset: app.session.tool_resets(),
+        preview_base: Weak::new(),
+        preview_revision: 0,
+        swatch: swatch.to_owned(),
+        last: None,
+    });
     Ok(Value::Null)
 }
 
@@ -345,8 +422,7 @@ fn edit_params(swatch: &str, fields: &DialogFields) -> Value {
     p
 }
 
-/// Shows the edit on the canvas while the Preview box is on and drops it when it goes off. It runs each pass; the
-/// parameters it last previewed with are remembered, so a pass that changes nothing runs nothing.
+/// Whether the active interaction belongs to this dialog.
 fn owns_preview(app: &VectorcraftApp) -> bool {
     app.ui.swatch_options.as_ref().is_some_and(|open| {
         open.last.is_some()
@@ -357,19 +433,32 @@ fn owns_preview(app: &VectorcraftApp) -> bool {
     })
 }
 
+/// Keeps the canvas preview in sync with the draft and drops it when Preview is off.
+/// Reuses the last attempt only while its parameters and interaction baseline are unchanged.
 pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     let Some(open) = app.ui.swatch_options.as_ref().filter(|open| app.session.active().is_some_and(|st| (st.uid, st.reverts) == open.document))
     else {
         return;
     };
+    if app.session.active().is_some_and(|st| open.color_context.validate(&st.doc).is_err()) {
+        if owns_preview(app) {
+            let _ = app.session.cancel_interaction();
+        }
+        return;
+    }
+    let same_base = app
+        .session
+        .active()
+        .and_then(|st| st.interaction.as_ref())
+        .is_some_and(|it| Weak::ptr_eq(&open.preview_base, &Arc::downgrade(&it.doc)) && open.preview_revision == it.revision);
     let (id, swatch, last) = (open.id, open.swatch.clone(), open.last.clone());
     let owns_preview = owns_preview(app);
     correct(app, id);
     let Some((previewing, fields)) = with_dialog(app, id, |d| (d.is_previewing(), d.fields().clone())) else { return };
     let want = previewing.then(|| edit_params(&swatch, &fields));
     if let Some(params) = &want {
-        // A refused OK drops the interaction under an unchanged dialog: the preview starts again.
-        if want == last && owns_preview {
+        // A canceled interaction must restart even when the draft is unchanged.
+        if want == last && owns_preview && same_base {
             return;
         }
         if !owns_preview && app.session.in_interaction() {
@@ -385,6 +474,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
         if begun && let Err(e) = app.session.preview("swatch.edit", params) {
             app.status(e.to_string());
         }
+        // Commands outside this preview keep their own undo step and survive a later cancellation.
+        if begun && let Some(interaction) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
+            interaction.dialog = true;
+        }
     } else if owns_preview {
         // The Preview box went off: the document shows its own colour again. Nothing to report if none was open.
         let _ = app.session.cancel_interaction();
@@ -392,6 +485,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     if let Some(open) = app.ui.swatch_options.as_mut() {
         open.last = want;
         open.preview_reset = app.session.tool_resets();
+        open.preview_base = app.session.active().and_then(|st| st.interaction.as_ref()).map_or_else(Weak::new, |it| Arc::downgrade(&it.doc));
+        open.preview_revision = app.session.active().and_then(|st| st.interaction.as_ref()).map_or(0, |it| it.revision);
     }
 }
 
@@ -466,17 +561,22 @@ pub(super) fn correct(app: &mut VectorcraftApp, id: DialogId) {
 /// Web), a chip of the colour and under it the mode's warnings. The colour follows the mode: a colour in another
 /// model is converted when the mode changes.
 fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'static>, context: &mut CustomContext) -> egui::Response {
-    // A hex colour set from outside the row (automation) replaces the colour once.
+    // A hex colour set from outside the row (automation) replaces the colour once, as one typed in the Hex Color field.
     if let Some(hex) = fields.text("hex").map(str::to_owned) {
         fields.remove("hex");
         if let Some(c) = Color::from_hex(&hex) {
-            set_color(fields, c);
+            set_color(fields, shown_as(c.to_rgb_uncalibrated()));
         }
     }
     let mode = mode_of(fields);
     let mut color = color_of(fields);
     if color.model() != model_kind(mode) {
         color = color.in_model(model_kind(mode));
+        set_color(fields, color);
+    }
+    // Web Safe RGB edits web colours only: a colour that comes in from another mode or from automation is snapped.
+    if mode == ColorPanelMode::WebColorSliders && web_color(&color) != color {
+        color = web_color(&color);
         set_color(fields, color);
     }
     let model = channel_model(mode);
@@ -488,8 +588,8 @@ fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'stat
     if shows_gamut && let Some(nearest) = gamut.nearest(near) {
         warnings.push((Warning::Gamut, ColorWarning::new(tl!("Out of Gamut Warning").to_owned(), nearest)));
     }
-    if shows_web && let Some([r, g, b]) = not_web_safe(color.to_rgb()) {
-        warnings.push((Warning::Web, ColorWarning::web_colors(tl!("Out of Web Color Warning").to_owned(), Srgba::rgb(r, g, b))));
+    if shows_web && let Some(nearest) = web_warning(&color) {
+        warnings.push((Warning::Web, ColorWarning::web_colors(tl!("Out of Web Color Warning").to_owned(), nearest)));
     }
     let mut edit: Option<(Color, Option<ModelValues>)> = None;
     let mut actions = Vec::new();
@@ -521,13 +621,12 @@ fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'stat
                 }
             }
             if matches!(mode, ColorPanelMode::RgbSliders | ColorPanelMode::HsbSliders | ColorPanelMode::WebColorSliders) {
-                let [r, g, b] = color.to_rgb();
-                let hex = Rgba([to8(r), to8(g), to8(b), 255]);
+                let hex = hex_of(&color);
                 let name = tl!("Hex Color").to_owned();
                 let field = Field::new(name.clone()).side(HexField::hash_label());
                 let typed = field.show(ui, |ui, _| HexField::hex(name.clone(), Bind::given(hex)).show(ui)).inner;
                 if let Some(Rgba([r8, g8, b8, _])) = typed.and_then(|out| out.events.value().copied()) {
-                    let c = Color::rgb8(r8, g8, b8);
+                    let c = shown_as([r8, g8, b8].map(|v| f32::from(v) / 255.0));
                     edit = Some((if web { web_color(&c) } else { c }, None));
                 }
             }
@@ -556,6 +655,7 @@ fn edit_colour(ui: &mut egui::Ui, fields: &mut DialogFields, gamut: &Gamut<'stat
 
 #[cfg(test)]
 mod tests {
+    use craft::theme::RgbModel;
     use craft::ui::dialog::dialog_id;
     use vectorcraft_engine::Session;
 
@@ -582,6 +682,312 @@ mod tests {
     fn swatch(app: &VectorcraftApp, name: &str) -> (Option<Color>, bool, bool) {
         let sw = app.session.active().unwrap().doc.swatch(name).unwrap();
         (sw.paint.color(), sw.spot, sw.global)
+    }
+
+    /// The hex of `c`'s own components, without colour management.
+    fn stored_hex(c: &Color) -> String {
+        let [r, g, b] = c.to_rgb_uncalibrated().map(to8);
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+
+    /// `c` in 8-bit channels.
+    fn rgb8_of(c: Srgba) -> [u8; 3] {
+        [c.r, c.g, c.b].map(to8)
+    }
+
+    /// Colour management with Display P3 as the working RGB space.
+    fn display_p3() -> Arc<cms::Cms> {
+        Arc::new(cms::Cms::new(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap())
+    }
+
+    /// A web colour in Display P3 (#99cc33 there shows as about #89cc00 in sRGB), and one near it.
+    fn lime_and_near() -> (Color, Color) {
+        (Color::rgb8(0x99, 0xcc, 0x33), Color::rgb8(0x9e, 0xc4, 0x3a))
+    }
+
+    /// With Display P3 as the working RGB space, Web Safe RGB snaps the colour's working RGB components, as the Color
+    /// panel and `swatch.edit` with `mode: "web"` do.
+    #[test]
+    fn web_safe_rgb_snaps_working_rgb_components_in_a_wide_working_space() {
+        cms::with_active(display_p3(), || {
+            let (lime, near) = lime_and_near();
+            assert_ne!(lime.to_rgba8(1.0)[..3], [0x99, 0xcc, 0x33], "Display P3 numbers show as other sRGB numbers");
+            assert_eq!(stored_hex(&web_color(&lime)), "#99cc33", "a web colour stays as it is");
+            assert_eq!(stored_hex(&web_color(&near)), "#99cc33");
+            let slid = colour_from(ColorPanelMode::WebColorSliders, ModelValues::new(RgbModel.id(), &[160.0, 200.0, 40.0]));
+            assert_eq!(stored_hex(&slid), "#99cc33", "a slider value between the web levels takes the nearest");
+        });
+    }
+
+    /// With Display P3 as the working RGB space, the Out of Web Color warning reads the colour's working RGB
+    /// components, and its chip shows the colour a click gives.
+    #[test]
+    fn the_web_warning_reads_working_rgb_components_in_a_wide_working_space() {
+        cms::with_active(display_p3(), || {
+            let (lime, near) = lime_and_near();
+            assert_eq!(web_warning(&lime), None, "no warning for a web colour");
+            let chip = web_warning(&near).unwrap();
+            assert_eq!(rgb8_of(chip), lime.to_rgba8(1.0)[..3], "the warning's chip shows the colour its click gives");
+        });
+    }
+
+    /// With Display P3 as the working RGB space, the Hex Color field shows the display sRGB of the colour, and a hex
+    /// value gives the colour that shows as it, as the Color panel's hex field does.
+    #[test]
+    fn the_hex_field_shows_and_takes_display_srgb_in_a_wide_working_space() {
+        cms::with_active(display_p3(), || {
+            let (lime, _) = lime_and_near();
+            let [r, g, b, _] = lime.to_rgba8(1.0);
+            assert_eq!(hex_of(&lime), Rgba([r, g, b, 255]));
+            assert_ne!(hex_of(&lime), Rgba([0x99, 0xcc, 0x33, 255]), "not the working numbers");
+            let typed = shown_as([0x33, 0x66, 0x99].map(|v: u8| f32::from(v) / 255.0));
+            assert_eq!(typed.to_rgba8(1.0)[..3], [0x33, 0x66, 0x99]);
+            assert_ne!(stored_hex(&typed), "#336699", "Display P3 stores other numbers");
+        });
+    }
+
+    /// With Display P3 as the working RGB space, HSB shows the colour's working RGB components, and an HSB edit
+    /// gives them back.
+    #[test]
+    fn hsb_shows_working_rgb_components_in_a_wide_working_space() {
+        cms::with_active(display_p3(), || {
+            let (lime, _) = lime_and_near();
+            let hsb = shown_values(ColorPanelMode::HsbSliders, &lime, &DialogFields::default());
+            for (v, want) in hsb.values.iter().zip([80.0, 75.0, 80.0]) {
+                assert!((v - want).abs() < 0.1, "HSB shows {:?}", &hsb.values[..3]);
+            }
+            assert_eq!(stored_hex(&colour_from(ColorPanelMode::HsbSliders, hsb)), "#99cc33", "HSB keeps the components");
+            // The HSB tracks show the colours the values give, and the model reads a display colour inside sRGB back.
+            assert_eq!(rgb8_of(WorkingHsb.to_srgb(&hsb.values)), lime.to_rgba8(1.0)[..3]);
+            let muted = ModelValues::new(HsbModel.id(), &[210.0, 30.0, 60.0]);
+            let read = WorkingHsb.from_srgb(WorkingHsb.to_srgb(&muted.values));
+            for (v, want) in read.values.iter().zip([210.0, 30.0, 60.0]) {
+                assert!((v - want).abs() < 0.5, "HSB reads {:?}", &read.values[..3]);
+            }
+        });
+    }
+
+    /// In Swatch Options, a hex value set by automation gives the colour that shows as it, and Web Safe RGB snaps a
+    /// colour that is not a web colour in the working RGB space, as OK would. It changes Color Settings, so it runs in
+    /// its own process.
+    #[test]
+    fn hex_and_web_safe_rgb_reach_the_dialog_colour_in_a_wide_working_space() {
+        if !crate::testing::in_own_process("dialogs::swatch_options::tests::hex_and_web_safe_rgb_reach_the_dialog_colour_in_a_wide_working_space") {
+            return;
+        }
+        cms::set_active(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..Default::default() }).unwrap();
+        let (ctx, mut app) = setup();
+        let (_, near) = lime_and_near();
+        app.run("swatch.new", json!({"name": "Lime", "color": crate::panels::color_json(&near)})).unwrap();
+        open(&mut app, "Lime").unwrap();
+        let draft = |app: &VectorcraftApp| with_dialog(app, dialog_id(KIND), |d| color_of(d.fields())).unwrap();
+        set(&app, &ctx, &[("hex", json!("#336699")), ("preview", json!(false))]);
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+        assert_eq!(draft(&app).to_rgba8(1.0)[..3], [0x33, 0x66, 0x99], "the hex is the colour shown");
+        set(&app, &ctx, &[("color", json!(near)), ("mode", json!("web"))]);
+        crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+        assert_eq!(stored_hex(&draft(&app)), "#99cc33");
+        app.dialogs().unwrap().with(|h| h.confirm_by_id(&ctx, dialog_id(KIND)));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Lime").0.map(|c| stored_hex(&c)).as_deref(), Some("#99cc33"));
+    }
+
+    /// The colour a click on the web warning gives is the working-space web colour, whatever mode it is edited in.
+    #[test]
+    fn the_web_correction_uses_working_rgb_components_in_a_wide_working_space() {
+        cms::with_active(display_p3(), || {
+            let (_ctx, mut app) = setup();
+            let (_, off) = lime_and_near();
+            for (mode, kept) in [(ColorPanelMode::HsbSliders, ColorPanelMode::HsbSliders), (ColorPanelMode::LabSliders, ColorPanelMode::RgbSliders)] {
+                let from = if mode == ColorPanelMode::LabSliders { off.in_model(Model::Lab) } else { off };
+                let (web, now) = corrected(&mut app, Warning::Web, mode, &from).unwrap().unwrap();
+                assert_eq!((stored_hex(&web), now), ("#99cc33".to_owned(), kept), "{mode:?}");
+            }
+        });
+    }
+
+    /// Both swatch dialogs consume hex in their opening RGB space, even when another drawing is active.
+    /// Invalid input preserves the draft, and confirmation stays guarded until the owner is active again.
+    /// Full dialog frames run in an isolated process because document activation installs global profiles.
+    #[test]
+    fn swatch_hex_keeps_the_owning_document_profiles() {
+        if !crate::testing::in_own_process("dialogs::swatch_options::tests::swatch_hex_keeps_the_owning_document_profiles") {
+            return;
+        }
+        for (owner, other) in [(cms::SRGB, cms::DISPLAY_P3), (cms::DISPLAY_P3, cms::SRGB)] {
+            for new in [false, true] {
+                let (ctx, mut app) = setup();
+                app.run("edit.assignProfile", json!({"rgb": owner})).unwrap();
+                app.run("swatch.new", json!({"name": "Source", "color": "#123456"})).unwrap();
+                app.run("paint.setFill", json!({"color": "#123456"})).unwrap();
+                if new {
+                    super::super::new_swatch::open(&mut app, false, false, None).unwrap();
+                } else {
+                    open(&mut app, "Source").unwrap();
+                }
+                let id = dialog_id(if new { super::super::new_swatch::KIND } else { KIND });
+                let host = app.dialogs().unwrap();
+                host.with(|h| h.set_json_field(&ctx, id, "name", json!("Picked"))).unwrap();
+                if !new {
+                    host.with(|h| h.set_json_field(&ctx, id, "preview", json!(false))).unwrap();
+                }
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                app.run("edit.assignProfile", json!({"rgb": other})).unwrap();
+                host.with(|h| h.set_json_field(&ctx, id, "hex", json!("#336699"))).unwrap();
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+                let draft = with_dialog(&app, id, |d| color_of(d.fields())).unwrap();
+                let profiles = cms::for_document(Some(owner), None);
+                cms::with_active(profiles, || {
+                    assert_eq!(draft.to_rgba8(1.0)[..3], [0x33, 0x66, 0x99], "{owner}, new={new}");
+                });
+                assert_eq!(cms::active().settings().rgb, other, "drawing the row restores the active profiles");
+                host.with(|h| h.set_json_field(&ctx, id, "hex", json!("invalid"))).unwrap();
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+                assert_eq!(with_dialog(&app, id, |d| color_of(d.fields())), Some(draft), "invalid hex keeps the draft");
+                host.with(|h| h.confirm_by_id(&ctx, id));
+                crate::dialogs::host::pump(&mut app, &ctx);
+                assert!(app.session.active().unwrap().doc.swatch("Picked").is_none());
+                assert!(with_dialog(&app, id, |_| ()).is_some(), "refused OK keeps the dialog");
+                app.run("document.activate", json!({"index": 0})).unwrap();
+                host.with(|h| h.confirm_by_id(&ctx, id));
+                crate::dialogs::host::pump(&mut app, &ctx);
+                let saved = swatch(&app, "Picked").0.unwrap();
+                assert_eq!(saved.to_rgba8(1.0)[..3], [0x33, 0x66, 0x99], "saved in {owner}, new={new}");
+            }
+        }
+    }
+
+    /// Profile changes cannot commit or preview numeric colors interpreted under the opening context.
+    /// Full frames and profile assignment require an isolated process and take longer than a unit test.
+    #[test]
+    fn changed_color_context_refuses_swatch_edits() {
+        if crate::testing::in_own_process("dialogs::swatch_options::tests::changed_color_context_refuses_swatch_edits") {
+            changed_context(false);
+        }
+    }
+
+    /// New Swatch must also reject a stale draft and accept a reopened one. Its full dialog frames
+    /// change global profiles, so this lifecycle runs in an isolated process.
+    #[test]
+    fn changed_color_context_refuses_new_swatches() {
+        if crate::testing::in_own_process("dialogs::swatch_options::tests::changed_color_context_refuses_new_swatches") {
+            changed_context(true);
+        }
+    }
+
+    fn changed_context(new: bool) {
+        for assignment in [json!({"rgb": cms::DISPLAY_P3}), json!({"cmyk": cms::DEVICE_CMYK})] {
+            for running_preview in [false, true].into_iter().filter(|running| !new || !running) {
+                let (ctx, mut app) = setup();
+                app.run("swatch.new", json!({"name": "Source", "color": "#123456"})).unwrap();
+                app.run("paint.setFill", json!({"color": "#123456"})).unwrap();
+                if new {
+                    super::super::new_swatch::open(&mut app, false, false, None).unwrap();
+                } else {
+                    open(&mut app, "Source").unwrap();
+                }
+                let id = dialog_id(if new { super::super::new_swatch::KIND } else { KIND });
+                let host = app.dialogs().unwrap();
+                let opening_name = with_dialog(&app, id, |d| d.fields().text("name").unwrap().to_owned()).unwrap();
+                if !new {
+                    host.with(|h| h.set_json_field(&ctx, id, "preview", json!(running_preview))).unwrap();
+                    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+                    assert_eq!(app.session.in_interaction(), running_preview);
+                }
+                app.run("edit.assignProfile", assignment.clone()).unwrap();
+                let before = app.session.active().unwrap().doc.clone();
+                if !new {
+                    host.with(|h| h.set_json_field(&ctx, id, "name", json!("Picked"))).unwrap();
+                }
+                host.with(|h| h.set_json_field(&ctx, id, "hex", json!("#336699"))).unwrap();
+                if !new {
+                    host.with(|h| h.set_json_field(&ctx, id, "preview", json!(true))).unwrap();
+                }
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+                assert_eq!(app.session.active().unwrap().doc, before, "a stale draft cannot preview");
+                assert!(!app.session.in_interaction(), "no stale preview interaction");
+                if new {
+                    assert_eq!(
+                        with_dialog(&app, id, |d| d.fields().text("name").unwrap().to_owned()).unwrap(),
+                        opening_name,
+                        "a stale draft cannot update its automatic name"
+                    );
+                    host.with(|h| h.set_json_field(&ctx, id, "name", json!("Picked"))).unwrap();
+                }
+                host.with(|h| h.confirm_by_id(&ctx, id));
+                crate::dialogs::host::pump(&mut app, &ctx);
+                assert_eq!(app.session.active().unwrap().doc, before, "refused OK changes nothing");
+                assert!(with_dialog(&app, id, |_| ()).is_some(), "the refused dialog remains open");
+                host.with(|h| h.cancel_by_id(&ctx, id));
+                crate::dialogs::host::pump(&mut app, &ctx);
+                if new {
+                    super::super::new_swatch::open(&mut app, false, false, None).unwrap();
+                } else {
+                    open(&mut app, "Source").unwrap();
+                    host.with(|h| h.set_json_field(&ctx, id, "preview", json!(false))).unwrap();
+                }
+                host.with(|h| h.set_json_field(&ctx, id, "name", json!("Picked"))).unwrap();
+                host.with(|h| h.set_json_field(&ctx, id, "hex", json!("#336699"))).unwrap();
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+                host.with(|h| h.confirm_by_id(&ctx, id));
+                crate::dialogs::host::pump(&mut app, &ctx);
+                crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+                assert!(with_dialog(&app, id, |_| ()).is_none(), "reopening accepts the current context");
+                assert_eq!(swatch(&app, "Picked").0.unwrap().to_rgba8(1.0)[..3], [0x33, 0x66, 0x99]);
+            }
+        }
+    }
+
+    /// Document and selection edits restart the same draft and survive cancellation; restoring a
+    /// missing target lets the same failed draft preview again.
+    #[test]
+    fn swatch_preview_preserves_outside_edits_and_retries_after_failure() {
+        let (ctx, mut app) = setup();
+        app.run("swatch.new", json!({"name": "Source", "color": "#123456"})).unwrap();
+        let original = swatch(&app, "Source").0;
+        let edited = Color::rgb8(0x33, 0x66, 0x99);
+        open(&mut app, "Source").unwrap();
+        set(&app, &ctx, &[("color", json!(edited))]);
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Source").0, Some(edited));
+        let revision = app.session.active().unwrap().revision;
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(app.session.active().unwrap().revision, revision, "an unchanged shown preview is reused");
+        let id = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        let rectangle = vectorcraft_doc::NodeId(id);
+        assert_eq!(swatch(&app, "Source").0, original, "outside edits run below the preview");
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Source").0, Some(edited), "the same draft previews again after an outside edit");
+        for command in ["select.none", "select.all"] {
+            let baseline = app.session.active().unwrap().interaction.as_ref().unwrap().doc.clone();
+            app.run(command, json!({})).unwrap();
+            assert!(
+                Arc::ptr_eq(&baseline, &app.session.active().unwrap().interaction.as_ref().unwrap().doc),
+                "selection keeps the document baseline"
+            );
+            assert_eq!(swatch(&app, "Source").0, original, "selection changes remove the shown preview");
+            crate::dialogs::host::pump(&mut app, &ctx);
+            assert_eq!(swatch(&app, "Source").0, Some(edited), "the unchanged draft previews again after {command}");
+            let revision = app.session.active().unwrap().revision;
+            crate::dialogs::host::pump(&mut app, &ctx);
+            assert_eq!(app.session.active().unwrap().revision, revision, "the restored preview is reused");
+        }
+        app.run("swatch.delete", json!({"name": "Source"})).unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let failed = app.session.active().unwrap().doc.clone();
+        assert!(failed.swatch("Source").is_none(), "the missing target makes the preview fail");
+        let revision = app.session.active().unwrap().revision;
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(app.session.active().unwrap().doc, failed, "a refused preview changes nothing");
+        assert_eq!(app.session.active().unwrap().revision, revision, "an unchanged failed preview is reused");
+        let recreated = Color::rgb8(0xab, 0xcd, 0xef);
+        app.run("swatch.new", json!({"name": "Source", "color": recreated})).unwrap();
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Source").0, Some(edited), "restoring the target allows the unchanged draft to preview");
+        app.dialogs().unwrap().with(|h| h.cancel_by_id(&ctx, dialog_id(KIND)));
+        crate::dialogs::host::pump(&mut app, &ctx);
+        assert_eq!(swatch(&app, "Source").0, Some(recreated), "the outside replacement survives cancellation");
+        assert!(app.session.active().unwrap().doc.node(rectangle).is_some(), "the outside artwork survives cancellation");
     }
 
     #[test]

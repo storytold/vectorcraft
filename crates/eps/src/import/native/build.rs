@@ -1,6 +1,6 @@
 use super::compare::{
-    MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageView, compare, comparison_samples, difference,
-    pixels_compared,
+    MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
+    comparison_samples, pixels_compared,
 };
 use super::plan::{made_only, make_slots, plan, readable_all};
 use super::slots::{
@@ -17,8 +17,10 @@ use vectorcraft_doc::{PlacedDocument, Symbol};
 pub(super) enum Page {
     /// An EPS's page is its art's bounding box.
     Art,
-    /// A `.ai` is read on its (first and only) artboard.
+    /// A `.ai` is read on its saved artboards.
     Artboard,
+    /// An explicit PDF Crop Box allows native artboards that match the pages they preview.
+    CropBox,
     /// A `.ai` in the legacy format (PostScript, not an EPS): its page is its art's bounding box, as
     /// an EPS's is, and its artboard is the one its header gives.
     Program,
@@ -318,6 +320,25 @@ pub(super) fn build_from(
     build_weighing(structure, data, visible, page, outlined, trust, unit, &mut None, &mut ReadText::default())
 }
 
+/// Report page sizes in points and their ratio when both dimensions are proportional.
+/// `points_per_unit` converts the coordinates used for comparison back to points.
+fn page_size_mismatch(rect: Rect, page_rect: Rect, points_per_unit: f64) -> String {
+    let n = |v: f64| Unit::Points.number(v);
+    let (w, h, pw, ph) = (
+        n(rect.width() * points_per_unit),
+        n(rect.height() * points_per_unit),
+        n(page_rect.width() * points_per_unit),
+        n(page_rect.height() * points_per_unit),
+    );
+    let k = page_rect.width() / rect.width();
+    let factor = n(k.max(1.0 / k));
+    if k.is_finite() && k > 0.0 && (rect.height() * k - page_rect.height()).abs() <= 0.5 && factor != "1" {
+        let scale = if k >= 1.0 { format!("1:{factor}") } else { format!("{factor}:1") };
+        return format!("its editing data is for a {w} × {h} pt page, the file's {pw} × {ph} pt page at {scale}");
+    }
+    format!("its editing data is for a {w} × {h} pt page, not the file's {pw} × {ph} pt page")
+}
+
 /// [`build_from`]. When the layers with their live envelopes don't draw as the page, and don't with
 /// the drawn art of every live envelope put back either, `free` is set to the envelopes of type
 /// (by their place among them, as read) that opened live and that the page doesn't hold against
@@ -372,7 +393,7 @@ pub(super) fn build_weighing(
     // A page cropped to the art (see below) is in those units as well, when the art's box is and
     // the artboard isn't the page in points.
     let art = bbox.map(|[a, b, c, d]| to_doc.transform_rect_bbox(Rect::new(a, b, c, d)));
-    let scaled = page_scale(board, art, visible.filter(|_| matches!(page, Page::Artboard)), unit, canvas_scale);
+    let scaled = page_scale(board, art, visible.filter(|_| !page.of_art()), unit, canvas_scale);
     let unit = scaled.unwrap_or(unit);
     let small = visible.filter(|_| scaled.is_some()).map(|v| {
         let mut v = v.clone();
@@ -387,7 +408,7 @@ pub(super) fn build_weighing(
     if let Some(visible) = visible {
         let art_box = match page {
             Page::Art | Page::Program => bbox.map(|[a, b, c, d]| Rect::new(a, b, c, d)).ok_or("its editing data doesn't say where its art is")?,
-            Page::Artboard => artboard.ok_or("its editing data doesn't say where its artboard is")?,
+            Page::Artboard | Page::CropBox => artboard.ok_or("its editing data doesn't say where its artboard is")?,
         };
         let page_rect = visible.artboards.first().map(|a| a.rect).ok_or("it has no page")?;
         // The layers' art in the document's terms: a Large Canvas editing copy is written at 1/N
@@ -412,18 +433,7 @@ pub(super) fn build_weighing(
         }
         rect = compared_page_rect(&doc, visible, rect, page_rect, trust.then_some(page), unit, &mut warnings);
         if !fits(&rect) {
-            // Both sizes in points as the fields show them, and the editing data's page to the
-            // file's as a scale (1:10 is a tenth of its size) when its sides are in proportion and
-            // the scale doesn't round to 1:1.
-            let n = |v: f64| Unit::Points.number(v);
-            let (w, h, pw, ph) = (n(rect.width()), n(rect.height()), n(page_rect.width()), n(page_rect.height()));
-            let k = page_rect.width() / rect.width();
-            let factor = n(k.max(1.0 / k));
-            if k.is_finite() && k > 0.0 && (rect.height() * k - page_rect.height()).abs() <= 0.5 && factor != "1" {
-                let scale = if k >= 1.0 { format!("1:{factor}") } else { format!("{factor}:1") };
-                return Err(format!("its editing data is for a {w} × {h} pt page, the file's {pw} × {ph} pt page at {scale}"));
-            }
-            return Err(format!("its editing data is for a {w} × {h} pt page, not the file's {pw} × {ph} pt page"));
+            return Err(page_size_mismatch(rect, page_rect, scaled.unwrap_or(1.0)));
         }
         // The page's area in the layers' document, and the page's type moved there.
         let shift = Affine::translate(Vec2::new(rect.x0 - page_rect.x0, rect.y0 - page_rect.y0));
@@ -442,6 +452,9 @@ pub(super) fn build_weighing(
         // the type on each goes where the layers have that artboard.
         let pages: Vec<Rect> = visible.artboards.iter().map(|a| a.rect).collect();
         let boards = page_boards(&doc, visible, first, &pages);
+        if matches!(page, Page::CropBox) && pages.len() > 1 && boards.is_none() {
+            return Err("its editing data's artboards do not match the PDF crop boxes".into());
+        }
         // The first page's type goes to the first artboard only when that artboard is the page's
         // (every artboard has a page); otherwise it goes to `rect`, the art's box or the editing
         // data's artboard.
@@ -2068,8 +2081,9 @@ fn shown_artboard(doc: &Document, visible: &Document, page: Page, page_rect: Rec
         return *only;
     }
     let mut best: Option<(usize, f64)> = None;
+    let mut comparison = None;
     for (i, a) in sized.iter().filter_map(|&i| Some((i, doc.artboards.get(i)?))) {
-        let d = difference(visible, page_rect, doc, a.rect).any;
+        let d = comparison.get_or_insert_with(|| PageComparison::new(visible, page_rect, doc)).difference(a.rect);
         if best.is_none_or(|(_, b)| d < b) {
             best = Some((i, d));
         }
@@ -2130,8 +2144,9 @@ fn page_boards(doc: &Document, visible: &Document, first: usize, pages: &[Rect])
                 let weigh: Vec<usize> = many.iter().copied().take(MAX_BOARDS_WEIGHED.saturating_sub(weighed)).collect();
                 weighed += weigh.len();
                 let mut best: Option<(usize, f64)> = None;
+                let mut comparison = None;
                 for (j, a) in weigh.iter().filter_map(|&j| Some((j, boards.get(j)?))) {
-                    let d = difference(visible, *page, doc, a.rect).any;
+                    let d = comparison.get_or_insert_with(|| PageComparison::new(visible, *page, doc)).difference(a.rect);
                     if best.is_none_or(|(_, b)| d < b) {
                         best = Some((j, d));
                     }
@@ -2538,6 +2553,7 @@ mod candidate_tests {
         // third page has no weighing left and takes artboard 18.
         let shown = page_boards(&doc, &page, 0, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
         assert_eq!(shown, Some(vec![0.0, 150.0, wide]));
+        assert_eq!(super::super::compare::take_reference_page_draws(), 1);
     }
 
     /// The first page of a PDF of some artboards shows an artboard that leaves one for each later
@@ -2570,6 +2586,7 @@ mod candidate_tests {
         let fits = |r: &Rect| (r.width() - 100.0).abs() <= 0.5 && (r.height() - 100.0).abs() <= 0.5;
         let first = shown_artboard(&doc, &page, Page::Artboard, pages[0], fits);
         assert_eq!(first, 0);
+        assert_eq!(super::super::compare::take_reference_page_draws(), 1);
         let shown = page_boards(&doc, &page, first, &pages).map(|b| b.iter().map(|a| a.rect.x0).collect::<Vec<_>>());
         assert_eq!(shown, Some(vec![0.0, 150.0]));
     }

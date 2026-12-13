@@ -178,6 +178,13 @@ pub fn ordinary_isolation(doc: &Document, isolation: Option<NodeId>) -> Option<N
     })
 }
 
+/// Whether `id` is the object isolated by `isolation` (the document's isolated node) or inside it.
+/// Always true outside isolation mode. The editing layers of pattern, opacity mask and symbol
+/// editing count as isolated objects here.
+pub fn in_isolation(doc: &Document, isolation: Option<NodeId>, id: NodeId) -> bool {
+    isolation.is_none_or(|iso| doc.ancestry(id).is_some_and(|a| a.contains(&iso)))
+}
+
 /// The side (screen points) of the theme's standard handle, `size.handle.md`, that
 /// [`ToolContext::theme_handle_side`] holds when no window has read the theme (headless).
 pub const DEFAULT_THEME_HANDLE_SIDE: f64 = 8.0;
@@ -206,6 +213,9 @@ pub struct ToolContext<'a> {
     /// every change of the document or the selection: what a tool keeps between pointer events
     /// for the document as it is (the snap targets of hovering) is keyed on it.
     pub revision: (u64, u64),
+    /// The document is still the snapshot of an unapplied typing preview. The Type tool's
+    /// pending runs are current text, rather than an edit from outside the tool.
+    pub deferred_text_preview: bool,
     pub selection: &'a Selection,
     /// Screen pixels per document point.
     pub zoom: f64,
@@ -218,6 +228,8 @@ pub struct ToolContext<'a> {
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
     pub snap_to_grid: bool,
+    /// Always land on a gridline when Snap to Grid is on, regardless of its distance.
+    pub force_snap_to_grid: bool,
     /// Bounding box shown (View → Show/Hide Bounding Box).
     pub show_bbox: bool,
     /// View → Snap to Pixel. Which edits it snaps is [`Self::pixel_snap`]'s choice
@@ -480,6 +492,30 @@ impl ToolContext<'_> {
     pub fn grid_step(&self) -> f64 {
         self.doc.grid.spacing / self.doc.grid.subdivisions.max(1) as f64
     }
+    /// The distance a gridline pulls in document units. The forced mode reaches every point in a grid cell.
+    pub(crate) fn grid_tolerance(&self) -> f64 {
+        if self.force_snap_to_grid { self.grid_step() } else { self.tol(2.0) }
+    }
+    /// A grid adjustment along one axis.
+    pub(crate) fn grid_adjustment(&self, delta: f64) -> f64 {
+        if self.force_snap_to_grid || delta.abs() <= self.grid_tolerance() { delta } else { 0.0 }
+    }
+    /// Choose a reachable gridline by its axis distance, then travel along unit direction `u`.
+    pub(crate) fn grid_adjustment_along(&self, pull: Vec2, u: Vec2) -> f64 {
+        [(pull.x, u.x), (pull.y, u.y)]
+            .into_iter()
+            .filter(|(p, c)| c.abs() > 1e-9 && (self.force_snap_to_grid || p.abs() <= self.grid_tolerance()))
+            .map(|(p, c)| p / c)
+            .min_by(|a, b| a.abs().total_cmp(&b.abs()))
+            .unwrap_or(0.0)
+    }
+    pub(crate) fn snap_grid_axis(&self, value: f64) -> f64 {
+        let snapped = craft_geom::snap::snap_to_grid(value, self.grid_step(), 0.0);
+        if self.force_snap_to_grid || (snapped - value).abs() <= self.grid_tolerance() { snapped } else { value }
+    }
+    pub(crate) fn snap_grid_point(&self, point: Point) -> Point {
+        Point::new(self.snap_grid_axis(point.x), self.snap_grid_axis(point.y))
+    }
     /// The selection tolerance in document units ([`Self::selection_tolerance`]).
     pub fn pick_tol(&self) -> f64 {
         self.tol(self.selection_tolerance)
@@ -491,6 +527,12 @@ impl ToolContext<'_> {
         // Anchors are drawn 5 px wide at the default Size 3, a pixel more or less per step.
         let half = (5.0 + f64::from(self.anchor_size.clamp(1, 7)) - 3.0) / 2.0;
         self.tol(self.selection_tolerance.max(half + 2.0))
+    }
+    /// Whether a tool that looks for art under its gesture may change an object: it is editable
+    /// ([`Document::editable`]), and in isolation mode it is the isolated object or inside it.
+    pub fn editable_in_isolation(&self) -> impl Fn(NodeId) -> bool + '_ {
+        let editable = self.doc.editable();
+        move |id| editable(id) && in_isolation(self.doc, self.isolation, id)
     }
     pub fn hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
         vectorcraft_doc::hit::HitOptions {

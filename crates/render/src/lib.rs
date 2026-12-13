@@ -52,6 +52,18 @@ pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
 pub use vello_cpu;
 
+/// Identity of resolved rendering spaces, conversion options and registered profile contents, for
+/// picture caches in this process. Equal resolved profiles and options share a key across allocations.
+pub fn color_settings_key(cms: &vectorcraft_color::cms::Cms) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let s = cms.settings();
+    let profiles = cms.resolved_profile_ids();
+    let generation = vectorcraft_color::cms::profiles_generation();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&s.rgb, &s.cmyk, s.intent, s.bpc, profiles, generation).hash(&mut h);
+    h.finish()
+}
+
 /// Art made to measure an object ([`Renderer::measured`]): the object, its art, and the key of
 /// what the art read from outside the object (`None`: nothing).
 type MeasuredArt = (Arc<Node>, Arc<Node>, Option<u64>);
@@ -169,10 +181,10 @@ pub struct Renderer {
     /// Evaluated blends/envelopes and tessellated meshes.
     live: live::LiveCache,
     /// Blurred, tinted drop shadow / outer glow rasters per object and effect (see `fx`).
-    shadows: PtrMap<(usize, usize, Ink), fx::ShadowEntry>,
+    shadows: PtrMap<crate::frame::RasterKey, fx::ShadowEntry>,
     /// Objects' content run through Photoshop-style effects, per object and content slot (see
     /// `fx`): kept only while drawn.
-    pixel_fx: PtrMap<(usize, usize, Ink), fx::PixelEntry>,
+    pixel_fx: PtrMap<crate::frame::RasterKey, fx::PixelEntry>,
     /// During paired CMY and K passes of a frame that allows fractional reuse (`image_mips` on,
     /// `precise`, `skip_templates` and `exact_pans` off), sampling decisions keyed by node address
     /// and content slot. Otherwise `None`. If one plane reuses a raster at a fractional offset and
@@ -183,7 +195,7 @@ pub struct Renderer {
     ink_retry: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
-    type_edges: FrameCache<(usize, Ink), TypeEdgeEntry>,
+    type_edges: FrameCache<(usize, Ink, bool), TypeEdgeEntry>,
     /// What the contents of those rasters read from the document, and the color settings, as last
     /// found for a frame (`stamp`) and document (address) (see [`Self::doc_inputs`]).
     doc_inputs: Option<((u64, usize), Arc<fx::DocInputs>)>,
@@ -302,6 +314,10 @@ pub struct Renderer {
     /// The art the last frame drew with Overprint Preview or Separations Preview: the next frame
     /// draws it again for the objects that have not changed ([`proof::prepare`]).
     proof_art: Option<proof::Prepared>,
+    /// Plate lookups for the current canvas, retained through other documents' redraws.
+    proof_plates: Option<Arc<proof::PlateLut>>,
+    /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
+    placed_proof_art: HashMap<String, placed_document::PlacedProof>,
     /// Width of [`Self::hairline`] in the pixels being drawn: 1, or the supersampling factor while
     /// a supersampled render draws its larger frame, so outlines stay one output pixel wide. Type
     /// outlines and dotted guides scale by it too.

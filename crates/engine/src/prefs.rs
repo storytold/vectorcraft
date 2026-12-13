@@ -108,10 +108,10 @@ pub struct Prefs {
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
-    /// General › Alt Key Selects the Menu Bar (on by default; Windows and Linux): a lone Alt press
-    /// gives the window's menu bar the keyboard and Alt with a letter opens its menu. Off, F10 and
-    /// clicks still reach the menus, and a shortcut bound to Alt with a letter still runs. A
-    /// preferences file without the key reads as on.
+    /// General › Alt Key Selects the Menu Bar (off by default; Windows and Linux). On, a lone Alt press
+    /// gives the window's menu bar the keyboard, except while the canvas has it, and Alt with a
+    /// letter opens its menu. Off, F10 and clicks still reach the menus, and a shortcut bound to Alt
+    /// with a letter still runs. A preferences file without the key reads as off.
     pub alt_selects_menu_bar: bool,
     /// A horizontal drag on a numeric field or its label steps its value (#400).
     pub scrub_numeric_fields: bool,
@@ -149,6 +149,12 @@ pub struct Prefs {
     pub ctrl_click_selects_behind: bool,
     pub zoom_to_selection: bool,
     pub move_locked_with_artboard: bool,
+    /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
+    /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
+    /// segment dragged with Direct Selection, the Anchor Point tool or the Pen with Alt). On, both handles keep their
+    /// directions and only change length; a handle pushed through its anchor makes that anchor a
+    /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
+    pub reshape_keeps_handle_angles: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -165,6 +171,10 @@ pub struct Prefs {
     pub type_selection_by_path_only: bool,
     pub font_names_in_english: bool,
     pub auto_size_area_type: bool,
+    /// Keep Point Type in Place When Changing Alignment (VectorCraft's own, off by default): the
+    /// alignment buttons and shortcuts and the Paragraph panel's Reset Panel move point type so its
+    /// longest line stays where it is (`text.setStyle`'s `keepPosition`); off, it stays on its anchor.
+    pub keep_point_type_in_place: bool,
     pub font_preview: bool,
     /// Type › Show samples on white: the font menus draw each family's sample in dark type on a
     /// white area in every brightness (off by default).
@@ -218,6 +228,7 @@ pub struct Prefs {
     pub spacing_guides: bool,
     pub distance_guides: bool,
     pub snap_to_last_location: bool,
+    pub force_snap_to_grid: bool,
     pub snapping_tolerance: f64,
     pub snap_tangent: bool,
     pub snap_perpendicular: bool,
@@ -320,6 +331,8 @@ pub struct Prefs {
     /// machine lacks is drawn in the file's own glyphs (on by default); off, it is set in the
     /// fallback font with the missing-font warning (#4568).
     pub pdf_import_embedded_fonts: bool,
+    /// File Handling › Use standard sizing when opening SVG files.
+    pub svg_import_standard_sizing: bool,
     /// File Handling › Display Bitmaps as Anti-aliased Images in Pixel Preview: smooths images
     /// (except images marked pixelated, such as envelope images made with Anti-Alias off) while Pixel Preview draws its own pixel raster (the view zoomed above one screen pixel per
     /// document pixel and the region within the largest texture side); otherwise
@@ -582,6 +595,18 @@ impl Prefs {
         out
     }
 
+    /// Supplies missing file import preferences while keeping explicit command params.
+    pub fn with_open_import_choices(&self, p: &serde_json::Value) -> serde_json::Value {
+        let mut out = self.with_pdf_font_choice(p);
+        if self.svg_import_standard_sizing && out.get("svgSizing").is_none_or(serde_json::Value::is_null) {
+            if !out.is_object() {
+                out = serde_json::json!({});
+            }
+            out["svgSizing"] = serde_json::json!("standard");
+        }
+        out
+    }
+
     /// The Hold Shortcut Delay in seconds, inside its range. A restored settings file is not
     /// checked against the range, so a value outside it is brought inside, and one that is not a
     /// number gives the default.
@@ -623,7 +648,7 @@ impl Default for Prefs {
             scale_strokes: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
-            alt_selects_menu_bar: true,
+            alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
             trackpad_rotate_view: true,
             hold_tool_keys: true,
@@ -640,6 +665,7 @@ impl Default for Prefs {
             ctrl_click_selects_behind: true,
             zoom_to_selection: true,
             move_locked_with_artboard: false,
+            reshape_keeps_handle_angles: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -655,6 +681,7 @@ impl Default for Prefs {
             type_selection_by_path_only: false,
             font_names_in_english: true,
             auto_size_area_type: false,
+            keep_point_type_in_place: false,
             font_preview: true,
             font_samples_on_white: false,
             font_preview_size: s("medium"),
@@ -692,6 +719,7 @@ impl Default for Prefs {
             spacing_guides: true,
             distance_guides: true,
             snap_to_last_location: false,
+            force_snap_to_grid: true,
             snapping_tolerance: 4.0,
             snap_tangent: true,
             snap_perpendicular: true,
@@ -738,6 +766,7 @@ impl Default for Prefs {
             recent_files_count: 20,
             low_res_proxy_eps: false,
             pdf_import_embedded_fonts: true,
+            svg_import_standard_sizing: false,
             anti_aliased_bitmaps: false,
             smooth_bitmaps: true,
             update_links: s("askWhenModified"),

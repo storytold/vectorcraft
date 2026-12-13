@@ -1,5 +1,5 @@
 //! Separations Preview panel: process plates C/M/Y/K plus spot plates with eye toggles (one visible
-//! plate renders as grayscale ink coverage; Alt-click an eye to show only that plate, and Alt-click
+//! plate renders in grayscale or in its ink color; Alt-click an eye to show only that plate, and Alt-click
 //! the eye of the plate shown alone to show every plate), and the
 //! colour-management controls behind Edit → Color Settings… / Assign Profile… and View → Proof
 //! Setup (working spaces, color management policies, intent, black-point compensation, proof
@@ -139,6 +139,9 @@ fn plates_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         Notice::new(Tone::Neutral, tl!("No document open.")).show(ui);
         return;
     };
+    if let Some(gray) = check(ui, tl!("Show Single Plates in Black"), !v.color_single_plate, on) {
+        act(app, "view.separationsPreview", json!({"colorSinglePlate": !gray}));
+    }
     let plates = proof::plates(&doc);
     let visible = |n: &str| v.separations.as_ref().is_none_or(|s| s.iter().any(|x| x == n));
     let mut rows = vec![PlateRow { shown: tl!("CMYK").to_string(), chip: None, visible: plates.iter().all(|p| visible(&p.name)) }];
@@ -594,6 +597,44 @@ mod tests {
         let (czech, english) = (panel.shows_value(shown), panel.shows_value(intent.label()));
         crate::i18n::set_current(crate::i18n::Lang::EN);
         assert!(czech && !english, "the menu shows {shown:?}");
+    }
+
+    /// In a narrow panel the CMYK working space is cut short in its menu, and a rest on the menu shows the
+    /// profile's whole name.
+    #[test]
+    fn a_cut_cmyk_working_space_shows_its_whole_name_on_hover() {
+        use craft::ui::contract::Role;
+        // The working spaces are process-wide.
+        if !crate::testing::in_own_process("panels::separations::tests::a_cut_cmyk_working_space_shows_its_whole_name_on_hover") {
+            return;
+        }
+        let name = cms::working_settings().cmyk;
+        assert_eq!(name, cms::GENERIC_CMYK);
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({})).unwrap();
+        let mut panel = Panel::new(app, settings_rows);
+        panel.room(egui::vec2(240.0, 600.0));
+        panel.frame();
+        let at = panel.rect_role("CMYK:", Role::COMBO_BOX);
+        assert!(at.width() < 240.0, "the CMYK menu fits the panel: {at:?}");
+        assert!(panel.elided(&name), "the narrow menu cuts the profile name");
+        let before = panel.painted(&name).len();
+        panel.frame_with(vec![egui::Event::PointerMoved(at.center())]);
+        assert_eq!(panel.painted(&name).len(), before, "the tooltip waits for a rest");
+        panel.advance(craft::ui::contract::tooltip::DELAY);
+        panel.frame();
+        panel.frame();
+        let shown = panel.painted_runs(&name);
+        assert_eq!(shown.len(), before + 1, "a rest on the cut CMYK menu shows {name:?} whole: {shown:?}");
+        assert!(
+            shown.iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect) && !at.contains_rect(*rect)),
+            "the whole name is visible outside the menu: {shown:?} {at:?}"
+        );
+        panel.frame_with(vec![egui::Event::PointerMoved(egui::pos2(239.0, 599.0))]);
+        panel.advance(craft::ui::contract::tooltip::DELAY);
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.painted(&name).len(), before, "leaving the menu dismisses the tooltip");
     }
 
     /// The Color Settings menus share one label column: RGB, CMYK, Intent and the two policies start at one x whatever
