@@ -601,18 +601,22 @@ pub(crate) fn appearance_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> 
 /// The objects [`appearance_targets`] starts from: `ids`/`id`, else the [`subject_roots`].
 fn appearance_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     if p.get("ids").is_none() && p.get("id").is_none() {
-        let roots = subject_roots(s)?;
-        let owners: Vec<_> = roots.iter().filter_map(|id| s.appearance_subject(*id).map(|node| node.id)).collect();
-        if owners == roots {
-            return Ok(roots);
-        }
-        let mut seen = HashSet::new();
-        let owners = owners.into_iter().filter(|id| seen.insert(*id)).collect();
-        Ok(outermost(&s.doc()?.doc, owners))
+        appearance_owners(s, &subject_roots(s)?)
     } else {
         let d = &s.doc()?.doc;
         Ok(outermost(d, targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some()).collect()))
     }
+}
+
+/// The stacks drawn for these subjects, keeping only one copy of each compound and dropping its contained subjects.
+fn appearance_owners(s: &Session, subjects: &[NodeId]) -> Result<Vec<NodeId>> {
+    let owners: Vec<_> = subjects.iter().filter_map(|id| s.appearance_subject(*id).map(|node| node.id)).collect();
+    if owners.as_slice() == subjects {
+        return Ok(owners);
+    }
+    let mut seen = HashSet::new();
+    let owners = owners.into_iter().filter(|id| seen.insert(*id)).collect();
+    Ok(outermost(&s.doc()?.doc, owners))
 }
 
 /// The parts of the Live Paint groups whose contents `p` targets (`target: "contents"`) that a fill
@@ -1442,7 +1446,7 @@ fn reduce_basic(s: &mut Session, p: &Value) -> Result<Value> {
     // The Appearance panel's active row (a row of the first selected object's stack, and in each
     // other target the row equal to it there), when the command acts on that selection. The targets
     // are in paint order, so the first selected object can be any of them.
-    let first = s.doc()?.selection.subjects().first().and_then(|f| ids.iter().position(|id| id == f));
+    let first = s.first_appearance_subject().and_then(|owner| ids.iter().position(|id| *id == owner.id));
     let active = match (s.appearance_item(), first) {
         (Some(index), Some(k)) if p.get("ids").is_none() && p.get("id").is_none() && !targets_contents(p)? => {
             let mut from = ids.clone();
@@ -2332,7 +2336,7 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
     // A fill a pick of some attributes created at the bottom of the stack the active row belongs to moves that row up one.
     if !whole
         && !append
-        && let Some(first) = s.active().and_then(|st| st.selection.subjects().first().copied())
+        && let Some(first) = s.first_appearance_subject().map(|owner| owner.id)
         && targets.contains(&first)
     {
         let rows = |d: &Document| {
@@ -2372,11 +2376,12 @@ fn focal_rows(s: &Session, p: &Value, roots: &[NodeId]) -> Result<HashMap<NodeId
         return Ok(HashMap::new());
     }
     let d = &s.doc()?.doc;
+    let roots = appearance_owners(s, roots)?;
     let in_series = |id: NodeId| d.parent_of(id).and_then(|g| d.node(g)).is_some_and(|g| super::graph::is_series_group(d, g));
-    let labels = super::graph::graph_labels_among(d, roots);
+    let labels = super::graph::graph_labels_among(d, &roots);
     let active_fill = item.of_kind(s, true) != ItemTarget::Top;
     let mut out = HashMap::new();
-    for (id, at) in roots.iter().zip(item.per_target(s, roots)) {
+    for (id, at) in roots.iter().zip(item.per_target(s, &roots)) {
         if in_series(*id) || super::graph::is_graph_line(d, *id) || labels.contains(id) {
             continue;
         }

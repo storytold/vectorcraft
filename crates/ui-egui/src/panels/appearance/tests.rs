@@ -926,6 +926,21 @@ fn a_compound_members_active_row_edits_the_stack_that_draws_it() {
         let st = app.session.active().unwrap();
         assert_eq!(st.selection.objects, [NodeId(member)]);
         assert_eq!(st.doc.node(NodeId(member)).unwrap().appearance, member_appearance);
+
+        let lower = node(&app).appearance.items.iter().position(|item| item.is_fill()).unwrap();
+        assert_ne!(lower, fill, "the compound has two independently editable fills");
+        let source = app.run("shape.rectangle", json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        app.run("paint.setFill", json!({"ids": [source], "color": "#0084ff"})).unwrap();
+        app.run("select.set", json!({"ids": [member]})).unwrap();
+        app.run("appearance.setActiveItem", json!({"index": lower})).unwrap();
+        app.run("appearance.copyFrom", json!({"source": source, "apply": {"appearance": {"fill": {"overprint": false}}}})).unwrap();
+        let shown = node(&app);
+        assert_eq!(shown.appearance.fill_at(Some(lower)).unwrap().paint.color().map(|c| c.to_hex()), Some("#0084ff".into()));
+        assert_eq!(shown.appearance.fill_at(Some(fill)).unwrap().paint, paint);
+        app.run("appearance.reduceToBasic", json!({})).unwrap();
+        let basic = node(&app);
+        assert_eq!(basic.appearance.items.iter().filter(|item| item.is_fill()).count(), 1);
+        assert_eq!(basic.appearance.fill_paint().color().map(|c| c.to_hex()), Some("#0084ff".into()));
     }
 }
 
