@@ -1015,7 +1015,7 @@ fn transparent_image(d: &Document, n: &Node, keys: &BTreeSet<String>, colorize: 
             (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))
                 || n.appearance.items.iter().any(|i| pattern_fill_holds_transparent_image(d, i, keys, colorize, on, levels))
         }
-        NodeKind::Mesh(_) => on,
+        NodeKind::Mesh(mesh) => on || mesh.points.iter().any(|p| p.opacity < 1.0),
         _ => n.children().is_some_and(|ch| ch.iter().any(|c| transparent_image(d, c, keys, colorize, on, levels))),
     }
 }

@@ -1193,6 +1193,7 @@ impl Node {
         self.opacity < 1.0
             || self.blend != BlendMode::Normal
             || self.extras().mask.as_ref().is_some_and(|m| !m.disabled)
+            || matches!(&self.kind, NodeKind::Mesh(m) if m.points.iter().any(|p| p.opacity < 1.0))
             || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && !self.colorize_opaque() && colorize(self))
             || effects(&self.appearance.effects)
             || self

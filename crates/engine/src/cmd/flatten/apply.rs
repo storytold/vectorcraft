@@ -779,19 +779,29 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
         }
     };
     let Some(g) = group else { return };
-    if g.shows_transparency() {
+    if g.shows_transparency() || scratch.as_ref().is_some_and(|sc| shows_transparent_tiles(&sc.doc, &g, &sc.o)) {
         *n = g;
     }
 }
 
-/// `n` at full opacity with Normal blending throughout (objects, fills and strokes).
+/// `n` at full opacity with Normal blending throughout, including gradient stops and mesh points.
 pub(super) fn opaque(n: &mut Node) {
     n.opacity = 1.0;
     n.blend = BlendMode::Normal;
+    if let NodeKind::Mesh(mesh) = &mut n.kind {
+        for p in &mut mesh.points {
+            p.opacity = 1.0;
+        }
+    }
     for i in &mut n.appearance.items {
         match i {
             AppearanceItem::Fill(f) => (f.opacity, f.blend) = (1.0, BlendMode::Normal),
             AppearanceItem::Stroke(s) => (s.opacity, s.blend) = (1.0, BlendMode::Normal),
+        }
+        if let Paint::Gradient(g) = i.paint_mut() {
+            for stop in &mut g.gradient.stops {
+                stop.opacity = 1.0;
+            }
         }
     }
     if let Some(ch) = n.children_mut() {

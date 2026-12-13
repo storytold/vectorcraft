@@ -1851,15 +1851,22 @@ fn transparency_inside_a_placed_document_flattens_in_files_without_transparency(
 fn a_faint_gradient_inside_a_placed_document_stays_in_its_image() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Folder::new("placed-flatten-faint");
-    let src = dir.file("faint.vectorcraft");
-    let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
-    strips_source(&src, &[], &[Paint::Gradient(Box::new(gradient))], 0.25);
-    let mut s = session();
-    let id = place(&mut s, &src);
-    let before = picture(&s);
-    let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0], "preset": "high", "lineArtPpi": 144, "gradientPpi": 144})).unwrap();
-    assert_eq!(r["rasterized"], 1, "{r}");
-    assert!(changed(&before, &picture(&s)) < 0.005);
+    for stops in [false, true] {
+        let src = dir.file(&format!("faint-{stops}.vectorcraft"));
+        let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        if stops {
+            for stop in &mut gradient.gradient.stops {
+                stop.opacity = 0.25;
+            }
+        }
+        strips_source(&src, &[], &[Paint::Gradient(Box::new(gradient))], if stops { 1.0 } else { 0.25 });
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let before = picture(&s);
+        let r = s.execute("object.flattenTransparency", &json!({"ids": [id.0], "preset": "high", "lineArtPpi": 144, "gradientPpi": 144})).unwrap();
+        assert_eq!(r["rasterized"], 1, "{r}");
+        assert!(changed(&before, &picture(&s)) < 0.005, "stop opacity {stops}");
+    }
 }
 
 /// A placed document whose transparency is in the art of one of its symbols.
@@ -3337,19 +3344,22 @@ fn flattening_regression_placed_detection_keeps_host_pattern_checks() {
 #[test]
 fn flattening_regression_mesh_tiles_count_visible_transparency() {
     let dir = Folder::new("flatten-mesh-tiles");
-    for (opacity, inherited, visible, missing, transparent) in [
-        (0.5, false, true, false, true),
-        (1.0, true, true, false, true),
-        (1.0, false, true, false, false),
-        (0.5, false, false, false, false),
-        (0.5, false, true, true, false),
+    for (opacity, point_opacity, inherited, visible, missing, transparent) in [
+        (1.0, 0.25, false, true, false, true),
+        (0.5, 1.0, false, true, false, true),
+        (1.0, 1.0, true, true, false, true),
+        (1.0, 1.0, false, true, false, false),
+        (0.5, 1.0, false, false, false, false),
+        (0.5, 1.0, false, true, true, false),
+        (1.0, 0.25, false, false, false, false),
+        (1.0, 0.25, false, true, true, false),
     ] {
-        let src = dir.file(&format!("mesh-{opacity}-{inherited}-{visible}-{missing}.vectorcraft"));
+        let src = dir.file(&format!("mesh-{opacity}-{point_opacity}-{inherited}-{visible}-{missing}.vectorcraft"));
         let mut d = Document::new(100.0, 50.0);
         let rect = Rect::new(0.0, 0.0, 100.0, 50.0);
         let points = vectorcraft_doc::live::grid_points(rect, 1, 1)
             .into_iter()
-            .map(|p| vectorcraft_doc::MeshPoint { p, color: Color::BLACK, opacity: 1.0, handles: Default::default() })
+            .map(|p| vectorcraft_doc::MeshPoint::new(p, Color::BLACK, point_opacity, Default::default()))
             .collect();
         let mut mesh = Node::new(d.alloc_id(), NodeKind::Mesh(vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points }));
         mesh.opacity = opacity;
@@ -3373,7 +3383,7 @@ fn flattening_regression_mesh_tiles_count_visible_transparency() {
         assert_eq!(
             cmd::flatten::placed_art_shows_transparency(&s.doc().unwrap().doc, &Default::default()),
             transparent,
-            "opacity {opacity}, inherited {inherited}, visible {visible}, missing {missing}"
+            "opacity {opacity}, points {point_opacity}, inherited {inherited}, visible {visible}, missing {missing}"
         );
     }
 }
@@ -3581,6 +3591,94 @@ fn flattening_regression_print_skips_templates_and_bitmap_warning_preparation() 
                 }
                 let warned = result["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().starts_with("transparency is flattened"));
                 assert_eq!(warned, !template && !bitmap, "nested {nested}, template {template}, bitmap {bitmap}: {}", result["warnings"]);
+            }
+        }
+    }
+}
+
+#[test]
+fn flattening_regression_mesh_point_coverage_keeps_faint_art() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-mesh-point-coverage");
+    for (visible, opacity) in [(true, 0.5), (true, 1.0), (false, 1.0)] {
+        let src = dir.file(&format!("mesh-{visible}-{opacity}.vectorcraft"));
+        let mut d = Document::new(100.0, 50.0);
+        let points = vectorcraft_doc::live::grid_points(Rect::new(0.0, 0.0, 100.0, 50.0), 1, 1)
+            .into_iter()
+            .map(|p| vectorcraft_doc::MeshPoint::new(p, Color::rgb8(200, 30, 30), 0.25, Default::default()))
+            .collect();
+        let mut mesh = Node::new(d.alloc_id(), NodeKind::Mesh(vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points }));
+        mesh.opacity = opacity;
+        mesh.visible = visible;
+        d.insert(Some(d.layers[0].id), 0, mesh).unwrap();
+        write(&src, &vectorcraft_format::save_file(&d));
+        for preserve_alpha in [false, true] {
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let region = Rect::new(0.0, 0.0, 400.0, 300.0);
+            let before = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, !preserve_alpha);
+            assert_eq!(cmd::flatten::placed_art_shows_transparency(&s.doc().unwrap().doc, &Default::default()), visible);
+            let out = s
+                .execute(
+                    "object.flattenTransparency",
+                    &json!({"ids": [id.0], "preset": "high", "lineArtPpi": 72, "gradientPpi": 72, "preserveAlpha": preserve_alpha}),
+                )
+                .unwrap();
+            assert_eq!(out["rasterized"].as_u64().unwrap() > 0, visible, "{out}");
+            let after = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, !preserve_alpha);
+            let (want, got) = (before.pixel(200, 150), after.pixel(200, 150));
+            for (a, b) in want.into_iter().zip(got) {
+                assert!(a.abs_diff(b) <= 2, "visible {visible}, preserveAlpha {preserve_alpha}: {want:?} != {got:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn flattening_regression_placed_retained_tiles_keep_faint_coverage() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("flatten-placed-retained-coverage");
+    for (opacity, missing) in [(0.25, false), (1.0, false), (0.25, true)] {
+        let src = dir.file(&format!("tile-{opacity}-{missing}.vectorcraft"));
+        let mut d = Document::new(100.0, 50.0);
+        let rect = Rect::new(0.0, 0.0, 100.0, 50.0);
+        let mut tile = Node::path(d.alloc_id(), shapes::rectangle(rect), look(RED));
+        tile.opacity = opacity;
+        if opacity < 1.0 {
+            tile.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 1}), visible: true });
+        }
+        if !missing {
+            let mut pattern = vectorcraft_doc::PatternDef::new("Retained", vec![Arc::new(tile)]);
+            pattern.tile = rect;
+            d.patterns.push(pattern);
+        }
+        let art = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(rect),
+            Appearance::basic(Paint::Pattern { pattern: "Retained".into(), xf: craft_geom::Affine::scale_non_uniform(1.5, 1.0) }, Paint::None, 0.0),
+        );
+        d.insert(Some(d.layers[0].id), 0, art).unwrap();
+        write(&src, &vectorcraft_format::save_file(&d));
+        for (preserve_alpha, symbol) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut s = session();
+            let mut id = place(&mut s, &src);
+            if symbol {
+                s.select(|_, sel| sel.set([id])).unwrap();
+                id = NodeId(s.execute("symbol.new", &json!({"name": "Retained placement"})).unwrap()["id"].as_u64().unwrap());
+            }
+            let region = Rect::new(0.0, 0.0, 400.0, 300.0);
+            let before = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, !preserve_alpha);
+            let out = s
+                .execute("object.flattenTransparency", &json!({"ids": [id.0], "preset": "high", "lineArtPpi": 72, "preserveAlpha": preserve_alpha}))
+                .unwrap();
+            assert_eq!(out["rasterized"].as_u64().unwrap() > 0, opacity < 1.0 && !missing, "{out}");
+            let after = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, !preserve_alpha);
+            let (want, got) = (before.pixel(200, 150), after.pixel(200, 150));
+            for (a, b) in want.into_iter().zip(got) {
+                assert!(
+                    a.abs_diff(b) <= 2,
+                    "opacity {opacity}, missing {missing}, symbol {symbol}, preserveAlpha {preserve_alpha}: {want:?} != {got:?}"
+                );
             }
         }
     }
