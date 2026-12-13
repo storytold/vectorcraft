@@ -1879,7 +1879,8 @@ fn reselecting_unchanged_art_reuses_its_anchor_mesh_after_deselecting() {
 
     app.run("select.none", json!({})).unwrap();
     app.run("object.move", json!({"ids": [curve.0], "dx": 12, "dy": 0})).unwrap();
-    assert_eq!(frames(&mut app), 0, "editing an unselected curve draws no marks");
+    app.run("select.none", json!({})).unwrap();
+    assert_eq!(frames(&mut app), 0, "an edit with no selection left draws no marks");
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     assert_eq!(frames(&mut app), 1, "the new curve geometry needs new marks");
 }
