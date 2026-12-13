@@ -278,11 +278,18 @@ pub fn set_corners(path: &mut PathData, live: &mut Option<Box<LiveShape>>, corne
         kind: Option<CornerKind>,
     ) {
         let corners_on_base = path_corners(base);
+        let dormant_scale = dormant_radius_scale(base);
         for k in corners {
             if let (Some(r), Some(slot)) = (radius, radii.get_mut(*k)) {
                 *slot = if relative {
-                    let max = corners_on_base.iter().find(|c| c.index == *k).map(|c| c.max_radius()).unwrap_or(0.0);
-                    if max > 1e-12 { (r / max).clamp(0.0, 1.0) } else { 0.0 }
+                    let max =
+                        corners_on_base.binary_search_by_key(k, |c| c.index).ok().map(|i| corners_on_base[i].max_radius()).unwrap_or(dormant_scale);
+                    if max > 1e-12 {
+                        let fraction = (r / max).max(0.0);
+                        if corners_on_base.binary_search_by_key(k, |c| c.index).is_ok() { fraction.min(1.0) } else { fraction }
+                    } else {
+                        0.0
+                    }
                 } else {
                     r.max(0.0)
                 };
@@ -416,7 +423,7 @@ pub fn edit_corner_anchors(
 }
 
 /// Whether `live` is a rectangle whose transform shears it or scales it unevenly.
-fn uneven_rectangle(live: &LiveShape) -> bool {
+pub(crate) fn uneven_rectangle(live: &LiveShape) -> bool {
     let LiveShape::Rectangle { xf, .. } = live else { return false };
     let [a, b, c, d, _, _] = xf.as_coeffs();
     let scale = (a * a + b * b).max(c * c + d * d).max(1e-12);
@@ -565,6 +572,35 @@ pub fn remove_corner_anchors(
     Some(())
 }
 
+/// Preserve endpoint ordinals within corners that retain their drawn endpoint count.
+/// A corner that splits or collapses selects all of its replacement endpoints.
+pub fn remap_drawn_refs(before: &[Vec<usize>], after: &[Vec<usize>], picked: &BTreeSet<AnchorRef>) -> BTreeSet<AnchorRef> {
+    fn index(layout: &[Vec<usize>]) -> std::collections::BTreeMap<usize, Vec<AnchorRef>> {
+        let mut index = std::collections::BTreeMap::<usize, Vec<AnchorRef>>::new();
+        for (si, row) in layout.iter().enumerate() {
+            for (ai, source) in row.iter().enumerate() {
+                index.entry(*source).or_default().push((si, ai));
+            }
+        }
+        index
+    }
+    let old = index(before);
+    let new = index(after);
+    let mut result = BTreeSet::new();
+    for reference in picked {
+        let Some(source) = before.get(reference.0).and_then(|row| row.get(reference.1)) else { continue };
+        let Some((old, new)) = old.get(source).zip(new.get(source)) else { continue };
+        if old.len() == new.len() {
+            if let Some(reference) = old.binary_search(reference).ok().and_then(|i| new.get(i)) {
+                result.insert(*reference);
+            }
+        } else {
+            result.extend(new.iter().copied());
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -576,6 +612,16 @@ mod tests {
 
     fn anchors(v: &[usize]) -> BTreeSet<AnchorRef> {
         v.iter().map(|ai| (0, *ai)).collect()
+    }
+
+    #[test]
+    fn remapping_preserves_one_endpoint_when_a_different_cut_collapses() {
+        let before = vec![vec![0, 1, 1, 2, 2, 3]];
+        let after = vec![vec![0, 1, 2, 2, 3]];
+        let picks = BTreeSet::from([(0, 4)]);
+        assert_eq!(remap_drawn_refs(&before, &after, &picks), BTreeSet::from([(0, 3)]));
+        let collapsing = BTreeSet::from([(0, 2)]);
+        assert_eq!(remap_drawn_refs(&before, &after, &collapsing), BTreeSet::from([(0, 1)]));
     }
 
     #[test]

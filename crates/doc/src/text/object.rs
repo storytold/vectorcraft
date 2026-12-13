@@ -464,6 +464,19 @@ impl TextObject {
     /// Reshape area type's frame by `a` in text-local space. This keeps Auto Height independent
     /// of the object's transform, which need not be invertible for a local frame resize.
     pub fn transform_area_local(&mut self, a: Affine) -> bool {
+        if a.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0]
+            && let Some(crate::LiveShape::Rectangle { xf, .. }) = self.frame_corners.as_deref_mut()
+            && let TextKind::Area { frame } = &mut self.kind
+        {
+            let mut next = frame.clone();
+            next.transform(a);
+            if !next.anchors().all(|(_, _, p)| p.p.is_finite() && p.h_in.is_finite() && p.h_out.is_finite()) {
+                return false;
+            }
+            *xf = a * *xf;
+            *frame = next;
+            return true;
+        }
         if let TextKind::Area { frame } = &self.kind
             && let Some(live) = &self.frame_corners
         {
@@ -679,6 +692,9 @@ impl TextObject {
             && self.xf.determinant().is_finite()
             && self.xf.determinant().abs() >= 1e-12
         {
+            if crate::corners::uneven_rectangle(live) {
+                return false;
+            }
             let before = frame.clone();
             let before_in_document = before.transformed(self.xf);
             if before_in_document == *path {
@@ -731,6 +747,7 @@ impl TextObject {
                         edited_handles.push(((bsi, bai), out, if out { drawn.h_out } else { drawn.h_in }));
                     }
                 }
+                let before_closure = base.clone();
                 let mut changed = false;
                 for (si, (old_sp, new_sp)) in before.subpaths.iter().zip(&after.subpaths).enumerate() {
                     if old_sp.closed != new_sp.closed
@@ -783,6 +800,9 @@ impl TextObject {
                     }
                 }
                 if changed {
+                    if lc.radii_relative() {
+                        crate::rebase_relative_radii(&before_closure, &base, &mut radii);
+                    }
                     let mut next = crate::LiveShape::Path { base, radii: std::mem::take(&mut radii), kinds, radii_relative: lc.radii_relative() };
                     if !preserve_live_handles(&mut next, &edited_handles) {
                         return false;
@@ -872,9 +892,13 @@ impl TextObject {
     pub fn close_area_frame(&mut self) {
         let TextKind::Area { frame } = &mut self.kind else { return };
         if let Some(live) = self.frame_corners.as_deref_mut() {
-            if let crate::LiveShape::Path { base, .. } = live {
+            if let crate::LiveShape::Path { base, radii, radii_relative, .. } = live {
+                let before = base.clone();
                 for sp in &mut base.subpaths {
                     sp.closed = true;
+                }
+                if *radii_relative {
+                    crate::rebase_relative_radii(&before, base, radii);
                 }
             }
             *frame = live.to_path();
@@ -930,7 +954,8 @@ impl TextObject {
                     .zip([b.x, b.y])
                     .all(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() <= 64.0 * f64::EPSILON * a.abs().max(b.abs()).max(1.0))
             };
-            frame.subpaths.len() == generated.subpaths.len()
+            crate::LiveCorners::new(frame, Some(live)).is_some()
+                && frame.subpaths.len() == generated.subpaths.len()
                 && frame.subpaths.iter().zip(&generated.subpaths).all(|(a, b)| {
                     a.closed == b.closed
                         && a.anchors.len() == b.anchors.len()

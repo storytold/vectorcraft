@@ -494,7 +494,7 @@ impl CornerDrag {
         });
         let frame_set = widgets.paths.get(widget.0).and_then(|path| {
             let is_area = cx.doc.node(path.id).is_some_and(crate::select::is_area_type);
-            (!ev.mods.shift && !ev.mods.alt && is_area && (widgets.every || unpicked)).then_some(path.id)
+            (!ev.mods.alt && is_area && (widgets.every || (!ev.mods.shift && unpicked))).then_some(path.id)
         });
         let click = (any_path && !cx.doc.node(widgets.paths.get(widget.0)?.id).is_some_and(crate::select::is_area_type))
             .then(|| {
@@ -546,9 +546,7 @@ impl CornerDrag {
             frame_initial.insert(path.id, refs);
             frame_layouts.insert(path.id, lc.sources().to_vec());
             if widgets.paths.iter().any(|shown| shown.id == path.id) {
-                let mut sources: BTreeSet<_> =
-                    frame_initial[&path.id].iter().filter_map(|(si, ai)| lc.sources().get(*si)?.get(*ai).copied()).collect();
-                sources.extend(path.edited());
+                let sources: BTreeSet<_> = frame_initial[&path.id].iter().filter_map(|(si, ai)| lc.sources().get(*si)?.get(*ai).copied()).collect();
                 frame_sources.insert(path.id, sources);
             }
         }
@@ -622,7 +620,15 @@ impl CornerDrag {
                 }
             }
             let full = |k: &usize| shown.iter().any(|w| w.corner.index == *k && radius >= self.max_radius(n, &w.corner) - 1e-9);
-            let (path, sources) = cut_corners(&o.base, &radii, &o.kinds);
+            let mut kinds = o.kinds.clone();
+            if let Some(kind) = self.kind {
+                for widget in &shown {
+                    if let Some(slot) = kinds.get_mut(widget.corner.index) {
+                        *slot = kind;
+                    }
+                }
+            }
+            let (path, sources) = cut_corners(&o.base, &radii, &kinds);
             for (sp, from) in path.transformed(o.xf).subpaths.iter().zip(&sources) {
                 // A corner's cut is the segment between its two anchors (the last one, for a
                 // closed subpath's first corner).
@@ -711,21 +717,14 @@ impl CornerDrag {
                             .map(|(_, refs)| refs.clone())
                             .or_else(|| self.frame_initial.get(&path.id).cloned())
                     }
-                } else if self.frame_layouts.get(&path.id).is_some_and(|layout| layout == lc.sources()) {
-                    let initial = self.frame_initial.get(&path.id).cloned().unwrap_or_default();
-                    let original_sources: BTreeSet<_> = initial.iter().filter_map(|(si, ai)| lc.sources().get(*si)?.get(*ai).copied()).collect();
-                    let mut refs = initial;
-                    for (si, row) in lc.sources().iter().enumerate() {
-                        for (ai, source) in row.iter().enumerate() {
-                            if !original_sources.contains(source) && self.frame_sources.get(&path.id).is_some_and(|sources| sources.contains(source))
-                            {
-                                refs.insert((si, ai));
-                            }
-                        }
-                    }
-                    Some(refs)
                 } else {
-                    None
+                    self.frame_layouts.get(&path.id).map(|layout| {
+                        vectorcraft_doc::corners::remap_drawn_refs(
+                            layout,
+                            lc.sources(),
+                            &self.frame_initial.get(&path.id).cloned().unwrap_or_default(),
+                        )
+                    })
                 }
                 .unwrap_or_else(|| {
                     let sources = self.frame_sources.get(&path.id);
@@ -743,6 +742,11 @@ impl CornerDrag {
                 Some((path.id, refs.into_iter().collect()))
             })
             .collect()
+    }
+
+    /// Picks before the preview, including whole frames whose widgets are hidden.
+    pub(crate) fn initial_frame_anchors(&self) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+        self.frame_initial.iter().map(|(id, refs)| (*id, refs.iter().copied().collect())).collect()
     }
 
     /// Frame picks for every selected area frame, including frames without visible widgets.

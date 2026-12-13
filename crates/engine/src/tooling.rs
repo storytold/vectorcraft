@@ -1605,7 +1605,7 @@ impl Session {
         };
         let picks: Vec<_> = self
             .tool
-            .frame_corner_picks(doc, selection, revision)
+            .base_frame_corner_picks(doc, selection, revision)
             .into_iter()
             .filter_map(|(id, refs)| {
                 let node = doc.node(id)?;
@@ -1637,17 +1637,10 @@ impl Session {
             .into_iter()
             .filter_map(|pick| {
                 let lc = vectorcraft_doc::LiveCorners::of(st.doc.node(pick.id)?)?;
-                let refs = if lc.sources() == pick.sources {
-                    pick.refs
-                } else {
-                    let sources: std::collections::BTreeSet<_> =
-                        pick.refs.iter().filter_map(|(si, ai)| pick.sources.get(*si)?.get(*ai).copied()).collect();
-                    lc.sources()
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(si, refs)| refs.iter().enumerate().filter(|(_, source)| sources.contains(source)).map(move |(ai, _)| (si, ai)))
-                        .collect()
-                };
+                let refs = vectorcraft_doc::corners::remap_drawn_refs(&pick.sources, lc.sources(), &pick.refs.iter().copied().collect())
+                    .into_iter()
+                    .collect();
+
                 Some((pick.id, refs))
             })
             .collect();

@@ -1269,3 +1269,48 @@ fn baking_area_text_scale_preserves_a_stretched_live_rectangle_contour() {
             .all(|((_, _, a), (_, _, b))| { a.p.distance(b.p) < 1e-7 && a.h_in.distance(b.h_in) < 1e-7 && a.h_out.distance(b.h_out) < 1e-7 })
     );
 }
+
+#[test]
+fn translating_stretched_frame_keeps_its_cut_geometry() {
+    let live = crate::LiveShape::Rectangle {
+        w: 160.0,
+        h: 100.0,
+        radii: [18.0; 4],
+        kinds: [craft_geom::shapes::CornerKind::Round; 4],
+        radii_relative: false,
+        xf: Affine::scale_non_uniform(2.0, 1.0),
+    };
+    let mut text = TextObject::point(Point::ZERO, "Frame", CharStyle::default());
+    text.kind = TextKind::Area { frame: live.to_path() };
+    text.frame_corners = Some(Box::new(live));
+    let offset = Affine::translate((40.0, 25.0));
+    let expected = text.area_frame().unwrap().transformed(offset);
+    assert!(text.transform_area(offset));
+    let actual = text.area_frame().unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(expected.anchor_count(), actual.anchor_count());
+    for ((_, _, a), (_, _, b)) in expected.anchors().zip(actual.anchors()) {
+        assert!(a.p.distance(b.p) < 1e-7 && a.h_in.distance(b.h_in) < 1e-7 && a.h_out.distance(b.h_out) < 1e-7);
+    }
+}
+
+#[test]
+fn closing_a_frame_rebases_only_newly_cuttable_relative_corners() {
+    let mut base = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 100.0));
+    base.subpaths[0].closed = false;
+    let mut live = crate::LiveShape::Path { base, radii: vec![10.0, 0.0, 15.0, 0.0], kinds: vec![], radii_relative: false };
+    crate::corners::convert_radii_relative(&mut live, true);
+    let old_fraction = match &live {
+        crate::LiveShape::Path { radii, .. } => radii[2],
+        _ => panic!("expected path"),
+    };
+    let mut text = TextObject::point(Point::ZERO, "Frame", CharStyle::default());
+    text.kind = TextKind::Area { frame: live.to_path() };
+    text.frame_corners = Some(Box::new(live));
+    text.close_area_frame();
+    let live = text.frame_corners.as_deref().unwrap();
+    let crate::LiveShape::Path { base, radii, .. } = live else { panic!("expected path") };
+    let resolved = crate::resolve_stored_radii(base, radii, true);
+    assert!((resolved[0] - 10.0).abs() < 1e-7);
+    assert_eq!(radii[2], old_fraction);
+}

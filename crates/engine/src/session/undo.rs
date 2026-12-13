@@ -280,8 +280,11 @@ impl Session {
     /// that the scope's first edit recorded goes too. The open undo groups drop the cut entries.
     pub fn end_undo_scope(&mut self, mut scope: UndoScope, cancel: bool) {
         let picks = scope.frame_picks.take().filter(|_| cancel);
+        let before = self.document_mut(scope.uid).map(|st| st.history_restores);
+        let uid = scope.uid;
         self.end_undo_scope_inner(scope, cancel);
-        if let Some(picks) = picks {
+        let rolled_back = self.document_mut(uid).is_some_and(|st| Some(st.history_restores) != before);
+        if let Some(picks) = picks.filter(|_| rolled_back) {
             self.restore_cancelled_frame_corner_snapshot(picks);
         }
     }

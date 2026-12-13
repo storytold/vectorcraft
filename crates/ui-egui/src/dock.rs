@@ -559,6 +559,7 @@ impl ObjectStyle {
             first_para_continues: t.first_para_continues,
             first_para_lead: t.first_para_lead,
             area: t.area.clone(),
+            frame_corners: t.frame_corners.clone(),
             path_effect: t.path_effect,
             path_align: t.path_align,
             path_spacing: t.path_spacing,

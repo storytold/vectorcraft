@@ -345,6 +345,16 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    if let Some(radius) = radius {
+        for id in &ids {
+            if let Some(NodeKind::Text(t)) = st.doc.node(*id).map(|node| &node.kind)
+                && matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })
+                && !(radius.max(0.0) / t.xf.determinant().abs().sqrt()).is_finite()
+            {
+                return Err(bad("object.setLiveShape", "radius must be finite in frame units"));
+            }
+        }
+    }
     let has_values = |id: &NodeId| {
         if let Some(n) = st.doc.node(*id).filter(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Area { .. })))
         {

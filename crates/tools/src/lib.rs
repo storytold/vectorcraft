@@ -156,6 +156,10 @@ pub trait Tool: Send {
     fn frame_corner_picks(&self, _doc: &Document, _selection: &Selection, _revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
         vec![]
     }
+    /// Picks before the active gesture's preview, for outside-command rollback snapshots.
+    fn base_frame_corner_picks(&self, doc: &Document, selection: &Selection, revision: (u64, u64)) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+        self.frame_corner_picks(doc, selection, revision)
+    }
     /// Restore validated frame picks after a corner-property edit made outside a tool gesture.
     fn set_frame_corner_picks(&mut self, _cx: &ToolContext, _picks: Vec<(NodeId, Vec<(usize, usize)>)>) {}
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a

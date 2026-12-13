@@ -253,7 +253,19 @@ impl Walk<'_> {
         if self.text_chunks[side].is_some() {
             return;
         }
-        fn add(n: &Node, chunks: &mut HashSet<usize>) {
+        type OwnershipIndex = HashSet<usize>;
+        type CachedIndex = (std::sync::Weak<Node>, Arc<OwnershipIndex>);
+        thread_local! {
+            static OWNERSHIP: std::cell::RefCell<std::collections::BTreeMap<usize, CachedIndex>> = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+        }
+        fn index(n: &Arc<Node>, cache: &mut std::collections::BTreeMap<usize, CachedIndex>) -> Arc<OwnershipIndex> {
+            let key = Arc::as_ptr(n) as usize;
+            if let Some((owner, chunks)) = cache.get(&key)
+                && owner.upgrade().is_some_and(|owner| Arc::ptr_eq(&owner, n))
+            {
+                return chunks.clone();
+            }
+            let mut chunks = HashSet::new();
             let mut path_chunks = |path: &PathData| {
                 chunks.extend(path.subpaths.iter().flat_map(|sp| sp.anchors.chunk_allocations().map(|(id, _)| id)));
             };
@@ -272,18 +284,26 @@ impl Walk<'_> {
                 }
                 _ => {}
             }
-            for c in n.children().into_iter().flatten() {
-                add(c, chunks);
+            for child in n.children().into_iter().flatten() {
+                chunks.extend(index(child, cache).iter().copied());
             }
             if let Some(mask) = &n.extras().mask {
-                add(&mask.art, chunks);
+                chunks.extend(index(&mask.art, cache).iter().copied());
             }
+            let chunks = Arc::new(chunks);
+            if cache.len() < 1024 {
+                cache.insert(key, (Arc::downgrade(n), chunks.clone()));
+            }
+            chunks
         }
         let other = self.docs[1 - side];
         let mut chunks = HashSet::new();
-        for root in other.layers.iter().chain(other.symbols.iter().map(|s| &s.art)).chain(other.patterns.iter().flat_map(|p| &p.art)) {
-            add(root, &mut chunks);
-        }
+        OWNERSHIP.with_borrow_mut(|cache| {
+            cache.retain(|_, (owner, _)| owner.strong_count() > 0);
+            for root in other.layers.iter().chain(other.symbols.iter().map(|s| &s.art)).chain(other.patterns.iter().flat_map(|p| &p.art)) {
+                chunks.extend(index(root, cache).iter().copied());
+            }
+        });
         self.text_chunks[side] = Some(chunks);
     }
 

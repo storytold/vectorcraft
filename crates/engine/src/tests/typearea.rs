@@ -1777,3 +1777,28 @@ fn unrelated_or_refused_corner_commands_do_not_end_a_frame_drag() {
         assert_eq!(tool_frame_sources(&s, id), [2].into());
     }
 }
+
+#[test]
+fn repeated_dormant_relative_radius_keeps_the_same_stored_value() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("path.insertAnchor", &json!({"id": id.0, "segment": 0, "t": 0.5})).unwrap();
+    let params = json!({"id": id.0, "corners": [1], "radius": 2, "relativeRadii": true});
+    s.execute("object.setLiveShape", &params).unwrap();
+    let first = text(&s, id).frame_corners.unwrap();
+    s.execute("object.setLiveShape", &params).unwrap();
+    assert_eq!(text(&s, id).frame_corners.as_deref(), Some(first.as_ref()));
+}
+
+#[test]
+fn moving_an_opposite_vertex_keeps_a_single_rounded_endpoint_selected() {
+    let mut s = session();
+    let id = area(&mut s, 40.0, 40.0, 160.0, 100.0, STORY);
+    s.execute("object.setLiveShape", &json!({"id": id.0, "corners": [1], "radius": 20})).unwrap();
+    sel(&mut s, &[id]);
+    s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 2]]})).unwrap();
+    let frame = text(&s, id).area_frame().unwrap();
+    let other = frame.subpaths[0].anchors[4].p;
+    s.execute("path.moveAnchor", &json!({"id": id.0, "anchor": 4, "x": other.x + 2.0, "y": other.y + 2.0})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.anchors[&id], std::collections::BTreeSet::from([(0, 2)]));
+}

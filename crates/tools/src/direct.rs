@@ -524,8 +524,6 @@ impl DirectSelectionTool {
                         .iter()
                         .enumerate()
                         .flat_map(|(si, refs)| {
-                            let mapping = mapping;
-                            let sources = sources;
                             refs.iter().enumerate().filter_map(move |(ai, source)| {
                                 let original = mapping.and_then(|mapping| mapping.get(si)?.get(ai).copied()).unwrap_or(*source);
                                 sources.contains(&original).then_some((si, ai))
@@ -540,6 +538,10 @@ impl DirectSelectionTool {
         }
     }
 
+    fn update_anchor_hover(&mut self, cx: &ToolContext, p: Point) {
+        self.hover = if self.group || !cx.highlight_anchors { None } else { hovered_anchor(cx, p) };
+    }
+
     fn remember_frame_layouts(&mut self, cx: &ToolContext) {
         self.frame_layouts = cx
             .selection
@@ -552,16 +554,8 @@ impl DirectSelectionTool {
             .collect();
     }
 
-    fn remember_area_handle_mapping(
-        &mut self,
-        cx: &ToolContext,
-        id: NodeId,
-        anchor: (usize, usize),
-        out: bool,
-        pos: Point,
-        independent: bool,
-        symmetric: bool,
-    ) {
+    fn remember_area_handle_mapping(&mut self, cx: &ToolContext, id: NodeId, anchor: (usize, usize), out: bool, pos: Point, modifiers: (bool, bool)) {
+        let (independent, symmetric) = modifiers;
         let original = cx.interaction_doc.unwrap_or(cx.doc);
         let Some(NodeKind::Text(text)) = original.node(id).map(|node| &node.kind) else { return };
         let mut text = text.as_ref().clone();
@@ -956,10 +950,13 @@ fn handle_anchors_frames_if(
         }
         let Some(pd) = cx.doc.node(id).and_then(Node::anchor_path) else { continue };
         let shown = cx.selection.partial(id);
-        let frame = frames.iter().find(|(frame_id, _)| *frame_id == id).map(|(_, refs)| refs);
+        let frame: Option<BTreeSet<_>> = frames.iter().find(|(frame_id, _)| *frame_id == id).map(|(_, refs)| refs.iter().copied().collect());
+        let limit = if cx.handles_multiple { usize::MAX } else { 2usize.saturating_sub(v.len()) };
         v.extend(
             pd.anchors()
-                .filter(|(si, ai, _)| frame.map_or_else(|| shown.is_none_or(|set| set.contains(&(*si, *ai))), |refs| refs.contains(&(*si, *ai))))
+                .filter(|(si, ai, _)| {
+                    frame.as_ref().map_or_else(|| shown.is_none_or(|set| set.contains(&(*si, *ai))), |refs| refs.contains(&(*si, *ai)))
+                })
                 .map(|(si, ai, a)| {
                     let mut a = *a;
                     if let Some(sp) = pd.subpaths.get(si) {
@@ -972,8 +969,12 @@ fn handle_anchors_frames_if(
                         }
                     }
                     (id, si, ai, a)
-                }),
+                })
+                .take(limit),
         );
+        if !cx.handles_multiple && v.len() > 1 {
+            return vec![];
+        }
     }
     if !cx.handles_multiple && v.len() > 1 {
         v.clear();
@@ -1065,6 +1066,19 @@ fn hit_handle_over_frames(
     frames: &[(NodeId, Vec<AnchorRef>)],
     owners: impl FnOnce() -> Vec<NodeId>,
 ) -> Option<(NodeId, usize, usize, bool)> {
+    // A geometric miss must not initialize the active tool's scoped owner walk.
+    let near = cx.selection.objects.iter().any(|id| {
+        cx.doc.node(*id).and_then(Node::anchor_path).is_some_and(|path| {
+            path.anchors().any(|(_, _, a)| {
+                [(a.has_in(), a.h_in), (a.has_out(), a.h_out)]
+                    .into_iter()
+                    .any(|(has, handle)| has && handle.distance(p) <= tol && handle.distance(p) < a.p.distance(p))
+            })
+        })
+    });
+    if !near {
+        return None;
+    }
     let owners = std::cell::LazyCell::new(owners);
     let mut best: Option<((NodeId, usize, usize, bool), f64)> = None;
     for (id, si, ai, a) in handle_anchors_frames_if(cx, frames, |id| !cx.doc.node(id).is_some_and(is_area_type) || owners.contains(&id)) {
@@ -1416,31 +1430,18 @@ impl Tool for DirectSelectionTool {
                     {
                         continue;
                     }
-                    let mapped = if handle_layout.as_ref().is_some_and(|(active, before)| *active == id && before != live.sources()) {
-                        if let Some(mapping) = self.pending_frame_source_mapping.get(&id) {
-                            mapping
-                                .iter()
-                                .enumerate()
-                                .flat_map(|(si, sources)| {
-                                    let selected = &selected;
-                                    sources.iter().enumerate().filter_map(move |(ai, source)| selected.contains(source).then_some((si, ai)))
-                                })
-                                .collect()
-                        } else {
-                            live.sources()
-                                .iter()
-                                .enumerate()
-                                .flat_map(|(si, refs)| {
-                                    refs.iter().enumerate().filter(|(_, source)| selected.contains(source)).map(move |(ai, _)| (si, ai))
-                                })
-                                .collect()
-                        }
+                    let mapping = self.pending_frame_source_mapping.get(&id).map(Vec::as_slice).unwrap_or(live.sources());
+                    let mapped = if !handle_layout.as_ref().is_some_and(|(active, _)| *active == id)
+                        && let Some((before, picked)) = self.frame_layouts.get(&id).zip(self.frame.get(&id))
+                    {
+                        vectorcraft_doc::corners::remap_drawn_refs(before, mapping, picked)
                     } else {
-                        live.sources()
+                        mapping
                             .iter()
                             .enumerate()
-                            .flat_map(|(si, refs)| {
-                                refs.iter().enumerate().filter(|(_, source)| selected.contains(source)).map(move |(ai, _)| (si, ai))
+                            .flat_map(|(si, row)| {
+                                let selected = &selected;
+                                row.iter().enumerate().filter_map(move |(ai, source)| selected.contains(source).then_some((si, ai)))
                             })
                             .collect()
                     };
@@ -1474,7 +1475,7 @@ impl Tool for DirectSelectionTool {
             (PointerKind::DoubleClick, _) if self.group => release_guide_at(cx, p, ev.mods).into_iter().collect(),
             (PointerKind::DoubleClick, _) if !self.group => self.double_click(cx, ev, p),
             (PointerKind::Move, State::Idle) => {
-                self.hover = if self.group || !cx.highlight_anchors { None } else { hovered_anchor(cx, p) };
+                self.update_anchor_hover(cx, p);
                 vec![]
             }
             (PointerKind::Down, _) => {
@@ -1632,7 +1633,7 @@ impl Tool for DirectSelectionTool {
                     params["symmetric"] = json!(true);
                 }
                 if cx.doc.node(id).is_some_and(is_area_type) {
-                    self.remember_area_handle_mapping(cx, id, (si, ai), out, q, ev.mods.alt, self.mirrors(ev));
+                    self.remember_area_handle_mapping(cx, id, (si, ai), out, q, (ev.mods.alt, self.mirrors(ev)));
                 }
                 vec![Action::Preview(cmd.into(), params)]
             }
@@ -1717,6 +1718,18 @@ impl Tool for DirectSelectionTool {
         }
         let corner_preview = self.corner_preview(doc);
         self.frame.iter().map(|(id, refs)| (*id, self.preview_frame_picks(doc, *id, refs, &corner_preview))).collect()
+    }
+
+    fn base_frame_corner_picks(
+        &self,
+        _doc: &vectorcraft_doc::Document,
+        selection: &Selection,
+        revision: (u64, u64),
+    ) -> Vec<(NodeId, Vec<(usize, usize)>)> {
+        if !self.frame_picks_valid(selection, revision) {
+            return vec![];
+        }
+        self.corner_frame_before.as_ref().unwrap_or(&self.frame).iter().map(|(id, refs)| (*id, refs.iter().copied().collect())).collect()
     }
 
     fn set_frame_corner_picks(&mut self, cx: &ToolContext, picks: Vec<(NodeId, Vec<(usize, usize)>)>) {
@@ -2552,11 +2565,19 @@ impl DirectSelectionTool {
     fn release_corner(&mut self, cx: &ToolContext, corner: CornerDrag) -> Vec<Action> {
         self.state = State::Idle;
         let before = self.corner_frame_before.take().unwrap_or_default();
+        if !corner.adjusting()
+            && corner
+                .frame_layouts()
+                .iter()
+                .any(|(id, layout)| cx.doc.node(*id).and_then(vectorcraft_doc::LiveCorners::of).is_none_or(|live| live.sources() != layout))
+        {
+            return vec![];
+        }
         let mut out = vec![];
         if corner.adjusting() {
             self.pending_frame_sources = corner.frame_sources();
             self.frame_layouts = corner.frame_layouts();
-            let (frames, _) = replace_participating_frame_picks(before, corner.participating_frame_anchors(cx.doc));
+            let (frames, _) = replace_participating_frame_picks(before, corner.initial_frame_anchors());
             // Notify compares the committed layout with the saved one. Before Commit a deferred
             // preview still shows the original contour, so it cannot decide whether to remap.
             self.frame = frames;

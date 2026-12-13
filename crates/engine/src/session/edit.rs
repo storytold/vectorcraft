@@ -577,7 +577,12 @@ impl Session {
         // The drag's anchors and segments are numbered in the paths it began on. When the command
         // changed one of those paths in more than a move, the numbers can name other points, and
         // the drag ends without a step.
-        if renumbered(&it.selection, &frame_ids, &it.doc, &st.doc) {
+        let retained_position_moved = it.preview.as_ref().is_some_and(|(command, params)| {
+            matches!(command.as_str(), "path.convertAnchor" | "path.setHandle")
+                && params.get("at").is_some()
+                && frame_ids.iter().any(|id| it.doc.node(*id) != st.doc.node(*id))
+        });
+        if retained_position_moved || renumbered(&it.selection, &frame_ids, &it.doc, &st.doc) {
             self.tool.interaction_abandoned();
             self.clear_deferred_overlay_cache();
             return;

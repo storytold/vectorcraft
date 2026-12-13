@@ -3190,7 +3190,7 @@ fn area_handle_preview_and_release_use_original_frame_source_identity() {
     tool.pending_frame_sources = BTreeMap::from([(id, [source].into())]);
     tool.pending_handle_layout = Some((id, old_layout));
     let target = Point::new(280.0, 40.0);
-    tool.remember_area_handle_mapping(&before, id, (0, 2), false, target, false, true);
+    tool.remember_area_handle_mapping(&before, id, (0, 2), false, target, (false, true));
     tool.state = State::Handle { id, si: 0, ai: 2, out: false, drag: None };
 
     // Match the edit used by path.setHandle and keep the command's final source map.

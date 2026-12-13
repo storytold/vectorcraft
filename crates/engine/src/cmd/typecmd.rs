@@ -1284,54 +1284,56 @@ fn area_size(t: &TextObject) -> Option<(f64, f64, craft_geom::Rect)> {
 
 /// Size area type's frame to `w` × `h` points (None: keep that side) from its top-left corner,
 /// and lay its text out again. False when the frame doesn't change.
-fn size_area(t: &mut TextObject, w: Option<f64>, h: Option<f64>) -> bool {
-    let Some((cw, ch, b)) = area_size(t) else { return false };
+fn size_area(t: &mut TextObject, w: Option<f64>, h: Option<f64>) -> Result<bool> {
+    let Some((cw, ch, b)) = area_size(t) else { return Err(bad("text.areaOptions", "the requested frame dimensions cannot be represented")) };
     let factor = |to: Option<f64>, cur: f64| match to {
         Some(to) if cur > 1e-9 && (to - cur).abs() > 1e-9 => to / cur,
         _ => 1.0,
     };
     let (sx, sy) = (factor(w, cw), factor(h, ch));
     if sx == 1.0 && sy == 1.0 {
-        return false;
+        return Ok(false);
     }
     let o = Affine::translate(b.origin().to_vec2());
     let xf = t.xf;
     let resize = |sx, sy, offset: Vec2| xf * Affine::translate(offset) * o * Affine::scale_non_uniform(sx, sy) * o.inverse() * xf.inverse();
-    if t.frame_corners.as_deref().is_some_and(|shape| matches!(shape, vectorcraft_doc::LiveShape::Path { .. })) {
+    if t.frame_corners.is_some() {
         let original = t.clone();
         let (mut sx, mut sy) = (sx, sy);
         let mut offset = Vec2::ZERO;
         for _ in 0..16 {
             let mut probe = original.clone();
             if !probe.transform_area(resize(sx, sy, offset)) {
-                return false;
+                return Err(bad("text.areaOptions", "the requested frame dimensions cannot be represented"));
             }
-            let Some((actual_w, actual_h, actual)) = area_size(&probe) else { return false };
+            let Some((actual_w, actual_h, actual)) = area_size(&probe) else {
+                return Err(bad("text.areaOptions", "the requested frame dimensions cannot be represented"));
+            };
             let width_target = w.unwrap_or(cw);
             let height_target = h.unwrap_or(ch);
             let width_fits = (actual_w - width_target).abs() <= 1e-7;
             let height_fits = (actual_h - height_target).abs() <= 1e-7;
             let origin_fits = actual.origin().distance(b.origin()) <= 1e-7;
             if width_fits && height_fits && origin_fits {
-                return reshape_area_with(t, |t| t.transform_area(resize(sx, sy, offset)));
+                return Ok(reshape_area_with(t, |t| t.transform_area(resize(sx, sy, offset))));
             }
             offset += b.origin().to_vec2() - actual.origin().to_vec2();
             if !width_fits {
                 if actual_w <= 1e-9 || !actual_w.is_finite() {
-                    return false;
+                    return Err(bad("text.areaOptions", "the requested frame dimensions cannot be represented"));
                 }
                 sx *= width_target / actual_w;
             }
             if !height_fits {
                 if actual_h <= 1e-9 || !actual_h.is_finite() {
-                    return false;
+                    return Err(bad("text.areaOptions", "the requested frame dimensions cannot be represented"));
                 }
                 sy *= height_target / actual_h;
             }
         }
-        return false;
+        return Err(bad("text.areaOptions", "the requested frame dimensions cannot be represented"));
     }
-    reshape_area_with(t, |t| t.transform_area(resize(sx, sy, Vec2::ZERO)))
+    Ok(reshape_area_with(t, |t| t.transform_area(resize(sx, sy, Vec2::ZERO))))
 }
 
 /// A fit `p` asks for: the Area Type Options fit, and whether Dynamic Text's Block
@@ -1499,27 +1501,28 @@ fn area_options(s: &mut Session, p: &Value) -> Result<Value> {
         // Auto Size sets the height (Illustrator's dialog turns the Height field off).
         let h = if opts.fit == AreaFit::AutoHeight { None } else { h };
         // A resized frame has laid its text out again; otherwise the new options do here.
-        if !size_area(t, w, h) {
+        if !size_area(t, w, h)? {
             refresh_bounds(t);
         }
+        Ok::<(), EngineError>(())
     };
     // Options that change nothing (the vertical alignment already set, `fitMinPercent` on frames
     // without Shrink Text) add no undo step and keep redo, frame sizes and Auto Size included.
-    let unchanged = planned.iter().all(|(id, opts)| match d.node(*id).map(|n| &n.kind) {
-        Some(NodeKind::Text(t)) => {
+    let mut unchanged = true;
+    for (id, opts) in &planned {
+        if let Some(NodeKind::Text(t)) = d.node(*id).map(|n| &n.kind) {
             let mut after = t.clone();
-            apply(&mut after, opts);
-            after == *t
+            apply(&mut after, opts)?;
+            unchanged &= after == *t;
         }
-        _ => true,
-    });
+    }
     if unchanged {
         return options(s);
     }
     s.edit("Area Type Options", |d, _| {
         for (id, opts) in &planned {
             if let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) {
-                apply(t, opts);
+                apply(t, opts)?;
             }
         }
         Ok(())

@@ -222,8 +222,15 @@ pub(super) fn remap_corner_anchors(sel: &mut Selection, id: NodeId, before: &[Ve
     let drawn =
         |k: usize| after.iter().enumerate().flat_map(move |(si, v)| v.iter().enumerate().filter(move |(_, s)| **s == k).map(move |(ai, _)| (si, ai)));
     if let Some(set) = sel.anchors.get_mut(&id) {
-        let corners: BTreeSet<usize> = set.iter().filter_map(|r| source(*r)).collect();
-        *set = corners.into_iter().flat_map(drawn).collect();
+        let selected: BTreeSet<_> = set.iter().filter_map(|r| source(*r)).collect();
+        *set = after
+            .iter()
+            .enumerate()
+            .flat_map(|(si, refs)| {
+                let selected = &selected;
+                refs.iter().enumerate().filter_map(move |(ai, source)| selected.contains(source).then_some((si, ai)))
+            })
+            .collect();
     }
     if let Some((key, r)) = sel.key_anchor
         && key == id
@@ -231,6 +238,20 @@ pub(super) fn remap_corner_anchors(sel: &mut Selection, id: NodeId, before: &[Ve
         sel.key_anchor = source(r).and_then(|k| drawn(k).next()).map(|r| (id, r));
     }
     sel.segments.remove(&id);
+}
+
+// Anchor/handle commands keep exact drawn picks for an unchanged layout. A recut
+// follows whole source corners, preserving the established path-command selection rule.
+fn selected_frame_refs(before: &[Vec<usize>], after: &[Vec<usize>], selected: &BTreeSet<AnchorRef>) -> BTreeSet<AnchorRef> {
+    let sources: BTreeSet<_> = selected.iter().filter_map(|(si, ai)| before.get(*si)?.get(*ai).copied()).collect();
+    after
+        .iter()
+        .enumerate()
+        .flat_map(|(si, refs)| {
+            let sources = &sources;
+            refs.iter().enumerate().filter_map(move |(ai, source)| sources.contains(source).then_some((si, ai)))
+        })
+        .collect()
 }
 
 /// Snap pixel-aligned path `id`, or the pixel-aligned compound path that holds it, to the pixel
@@ -722,7 +743,7 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
         let node = st.doc.node(id)?;
         let live = vectorcraft_doc::LiveCorners::of(node)?;
         let refs = st.selection.partial(id)?;
-        Some(refs.iter().filter_map(|(si, ai)| live.sources().get(*si)?.get(*ai).copied()).collect::<BTreeSet<_>>())
+        Some((live.sources().to_vec(), refs.clone()))
     });
     s.edit("Reshape", |d, sel| {
         let mut mapped_sources = None;
@@ -733,6 +754,14 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
             && t.set_area_handle_with_mapping((si, ai), (out, pos), at, independent, symmetric, &mut mapped_sources)
         {
             t.close_area_frame_with_mapping(&mut mapped_sources);
+            let preserves_handle = t.area_frame().is_some_and(|path| {
+                path.anchors().any(|(_, _, anchor)| {
+                    (if out { anchor.h_out } else { anchor.h_in }).distance(pos) <= 1e-7 && at.is_none_or(|at| anchor.p.distance(at) <= 1e-7)
+                })
+            });
+            if !preserves_handle {
+                return Err(bad("path.setHandle", "closing the frame cannot preserve the requested handle"));
+            }
             super::typecmd::refresh_bounds(t);
             let within = t
                 .area_frame()
@@ -741,21 +770,14 @@ fn set_handle(s: &mut Session, p: &Value) -> Result<Value> {
             if !within {
                 return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
             }
-            if let Some(sources) = &selected_sources {
+            if let Some((before, selected)) = &selected_sources {
                 let refs = vectorcraft_doc::LiveCorners::of(n)
                     .map(|live| {
-                        live.sources()
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(si, anchors)| {
-                                let mapped = mapped_sources.as_ref();
-                                let selected = sources;
-                                anchors.iter().enumerate().filter_map(move |(ai, source)| {
-                                    let original = mapped.and_then(|mapping| mapping.get(si)?.get(ai).copied()).unwrap_or(*source);
-                                    selected.contains(&original).then_some((si, ai))
-                                })
-                            })
-                            .collect::<BTreeSet<_>>()
+                        if before == live.sources() {
+                            selected.clone()
+                        } else {
+                            selected_frame_refs(before, mapped_sources.as_deref().unwrap_or(live.sources()), selected)
+                        }
                     })
                     .unwrap_or_default();
                 if refs.is_empty() {
@@ -902,9 +924,16 @@ fn link_handle(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out
     if s.script_running() {
         return Err(EngineError::Busy);
     }
+    let at = match p.get("at").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => Some(finite_numbers(v).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, "`at` must be [x, y]"))?),
+    };
     let unchanged = s.doc()?.doc.node(id).and_then(Node::anchor_path).is_some_and(|pd| {
         pd.subpaths.get(si).is_some_and(|sp| {
             sp.anchors.get(ai).is_some_and(|a| {
+                if at.is_some_and(|to| to != a.p) {
+                    return false;
+                }
                 let mut linked = *a;
                 linked.link_handle(out, pos, sp.has_segment(ai, !out));
                 linked == *a || ((if out { a.has_in() } else { a.has_out() }) && linked_already(a, out, pos))
@@ -919,6 +948,9 @@ fn link_handle(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usize, out
             let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
             let pull_out = sp.has_segment(ai, !out);
             let a = sp.anchors.get_mut(ai).ok_or_else(|| EngineError::Other("no such anchor".into()))?;
+            if let Some(at) = at {
+                a.translate(at - a.p);
+            }
             a.link_handle(out, pos, pull_out);
             Ok(())
         })
@@ -1015,7 +1047,7 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
         let st = s.doc()?;
         st.selection.partial(id).and_then(|refs| {
             let live = vectorcraft_doc::LiveCorners::of(st.doc.node(id)?)?;
-            Some(refs.iter().filter_map(|(si, ai)| live.sources().get(*si)?.get(*ai).copied()).collect::<BTreeSet<_>>())
+            Some((live.sources().to_vec(), refs.clone()))
         })
     };
     s.edit("Move", |d, sel| {
@@ -1040,17 +1072,9 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 if !within {
                     return Err(EngineError::Other(format!("An area text frame must stay within the canvas. (object {id})")));
                 }
-                if let Some(sources) = &selected_sources {
+                if let Some((before, selected)) = &selected_sources {
                     let refs = vectorcraft_doc::LiveCorners::of(n)
-                        .map(|live| {
-                            live.sources()
-                                .iter()
-                                .enumerate()
-                                .flat_map(|(si, anchors)| {
-                                    anchors.iter().enumerate().filter_map(move |(ai, source)| sources.contains(source).then_some((si, ai)))
-                                })
-                                .collect::<BTreeSet<_>>()
-                        })
+                        .map(|live| if before == live.sources() { selected.clone() } else { selected_frame_refs(before, live.sources(), selected) })
                         .unwrap_or_default();
                     if refs.is_empty() {
                         sel.anchors.remove(&id);

@@ -393,35 +393,6 @@ pub(super) fn dist_to_polyline(pts: &[Point], q: Point) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn area_frame_edit_allows_an_untouched_one_anchor_subpath() {
-        let mut doc = Document::new(500.0, 500.0);
-        let mut frame = craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 220.0, 120.0));
-        frame.subpaths.push(SubPath::new(vec![craft_geom::Anchor::corner(Point::new(300.0, 300.0))], true));
-        let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "Frame", Default::default());
-        text.kind = vectorcraft_doc::TextKind::Area { frame };
-        let id = doc.alloc_id();
-        let layer = doc.layers[0].id;
-        doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
-        let mut selection = Selection::default();
-
-        with_anchor_path(&mut doc, &mut selection, id, |path| {
-            path.subpaths[0].anchors[0].h_out.x += 1.0;
-            Ok(())
-        })
-        .unwrap();
-
-        let path = doc.node(id).unwrap().anchor_path().unwrap();
-        assert_eq!(path.subpaths.len(), 2);
-        assert_eq!(path.subpaths[1].anchors.len(), 1);
-        assert!(path.subpaths[1].closed);
-    }
-}
-
 pub(super) fn poly_bounds(pts: &[Point], pad: f64) -> Rect {
     let r = pts.iter().fold(Rect::from_points(pts[0], pts[0]), |r, p| r.union_pt(*p));
     r.inflate(pad, pad)
@@ -616,4 +587,33 @@ pub(super) fn stroke_paint(s: &Session) -> Paint {
 
 pub(super) fn path_kind(path: PathData) -> NodeKind {
     NodeKind::Path { path, rule: FillRule::NonZero, live: None, clipping: false, guide: false }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn area_frame_edit_allows_an_untouched_one_anchor_subpath() {
+        let mut doc = Document::new(500.0, 500.0);
+        let mut frame = craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 220.0, 120.0));
+        frame.subpaths.push(SubPath::new(vec![craft_geom::Anchor::corner(Point::new(300.0, 300.0))], true));
+        let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "Frame", Default::default());
+        text.kind = vectorcraft_doc::TextKind::Area { frame };
+        let id = doc.alloc_id();
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+        let mut selection = Selection::default();
+
+        with_anchor_path(&mut doc, &mut selection, id, |path| {
+            path.subpaths[0].anchors[0].h_out.x += 1.0;
+            Ok(())
+        })
+        .unwrap();
+
+        let path = doc.node(id).unwrap().anchor_path().unwrap();
+        assert_eq!(path.subpaths.len(), 2);
+        assert_eq!(path.subpaths[1].anchors.len(), 1);
+        assert!(path.subpaths[1].closed);
+    }
 }

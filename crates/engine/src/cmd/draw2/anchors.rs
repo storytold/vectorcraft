@@ -234,6 +234,10 @@ pub(super) fn remove_anchors(s: &mut Session, _: &Value) -> Result<Value> {
 /// `removed` is in ascending order without repeats, as a selection holds it, and each subpath reads
 /// only its own pairs.
 pub(in crate::cmd) fn following_anchors(shape: &[(usize, bool)], removed: &[(usize, usize)]) -> BTreeSet<(usize, usize)> {
+    following_anchors_retaining(shape, removed, false)
+}
+
+fn following_anchors_retaining(shape: &[(usize, bool)], removed: &[(usize, usize)], untouched: bool) -> BTreeSet<(usize, usize)> {
     let mut next = BTreeSet::new();
     let mut kept = 0;
     let mut rest = removed;
@@ -241,7 +245,7 @@ pub(in crate::cmd) fn following_anchors(shape: &[(usize, bool)], removed: &[(usi
         let (mine, after) = rest.split_at(rest.iter().take_while(|&&(s, _)| s == si).count());
         rest = after;
         let gone = &mine[..mine.partition_point(|&(_, a)| a < n)];
-        if n - gone.len() < 2 {
+        if n - gone.len() < 2 && !(untouched && gone.is_empty()) {
             continue;
         }
         if let Some(&(_, last)) = gone.last() {
@@ -354,7 +358,7 @@ fn remove_live_corner_anchors(d: &mut Document, id: NodeId, anchors: &[(usize, u
             po::remove_anchors(sp, gone);
         }
     })?;
-    let next = following_anchors(&shape, &outline);
+    let next = following_anchors_retaining(&shape, &outline, true);
     Some(match vectorcraft_doc::LiveCorners::new(path, live.as_deref()) {
         Some(lc) => lc.drawn_anchors(&next),
         None => next,
@@ -451,6 +455,13 @@ mod tests {
             kept += 1;
         }
         next
+    }
+
+    #[test]
+    fn live_removal_successor_keeps_untouched_singleton_indices() {
+        let shape = [(1, true), (4, true)];
+        assert_eq!(following_anchors_retaining(&shape, &[(1, 0)], true), BTreeSet::from([(1, 0)]));
+        assert_eq!(following_anchors(&shape, &[(1, 0)]), BTreeSet::from([(0, 0)]));
     }
 
     #[test]
