@@ -1325,7 +1325,7 @@ fn angle_guides_include_the_stationary_original_only_while_copying() {
     selection.objects.push(id);
     let paint = paint();
     let context = cx(&doc, &selection, &paint);
-    let edges = RotationEdges::begin(&context).unwrap();
+    let mut edges = RotationEdges::begin(&context).unwrap();
     let turn = Affine::rotate_about(std::f64::consts::FRAC_PI_2, Point::new(280.0, 240.0));
     assert!(edges.overlays(&context, turn, false).is_none());
     assert!(edges.overlays(&context, turn, true).is_some());
@@ -1333,6 +1333,44 @@ fn angle_guides_include_the_stationary_original_only_while_copying() {
     let disabled = ToolContext { alignment_guides: false, ..context };
     assert!(edges.overlays(&disabled, turn, true).is_none());
     assert!(RotationEdges::begin(&disabled).is_none());
+}
+
+#[test]
+fn rotation_angle_guides_match_edges_revealed_by_zooming_out() {
+    let (mut doc, _) = doc_with_rect();
+    let mut moving = BezPath::new();
+    moving.move_to((100.0, 100.0));
+    moving.line_to((180.0, 140.0));
+    let fixed_a = Point::new(650.0, 180.0);
+    let fixed_b = Point::new(750.0, 230.0);
+    let mut fixed = BezPath::new();
+    fixed.move_to(fixed_a);
+    fixed.line_to(fixed_b);
+    let moving_id = angle_guide_path(&mut doc, &moving, false);
+    angle_guide_path(&mut doc, &fixed, false);
+    let mut outside = BezPath::new();
+    outside.move_to((2000.0, 2000.0));
+    for index in 1..=targets::BUDGET {
+        outside.line_to((2000.0 + index as f64, 2000.0 + (index % 2) as f64));
+    }
+    let layer = doc.layers[0].id;
+    let top = doc.layers[0].children().unwrap().len();
+    let outside_id = doc.alloc_id();
+    let outside = Node::path(outside_id, craft_geom::PathData::from_bezpath(&outside), vectorcraft_doc::Appearance::default_art());
+    doc.insert(Some(layer), top, outside).unwrap();
+    let mut selection = Selection::default();
+    selection.objects.push(moving_id);
+    let paint = paint();
+    let screen = ScreenFrame { origin: Point::ORIGIN, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (500.0, 500.0) };
+    let start = ToolContext { screen: Some(screen), ..cx(&doc, &selection, &paint) };
+    let mut edges = RotationEdges::begin(&start).unwrap();
+    assert!(edges.overlays(&start, Affine::IDENTITY, false).is_none());
+    let zoomed = ScreenFrame { right: screen.right * 2.0, down: screen.down * 2.0, ..screen };
+    let mut shown = doc.clone();
+    angle_guide_path(&mut shown, &moving, false);
+    let end = ToolContext { doc: &shown, interaction_doc: Some(&doc), screen: Some(zoomed), zoom: start.zoom / 2.0, ..start };
+    let lines = edges.overlays(&end, Affine::IDENTITY, false).unwrap();
+    assert!(matches!(lines[1], Overlay::Line { a, b, .. } if a == fixed_a && b == fixed_b));
 }
 
 #[test]
@@ -1355,7 +1393,7 @@ fn angle_guides_find_straight_segments_after_curves() {
         *data = craft_geom::PathData::from_bezpath(&path);
     }
     let context = cx(&doc, &selection, &paint);
-    let edges = RotationEdges::begin(&context).unwrap();
+    let mut edges = RotationEdges::begin(&context).unwrap();
     assert!(edges.overlays(&context, Affine::IDENTITY, true).is_some());
     assert!(edges.overlays(&context, Affine::IDENTITY, false).is_none());
 }
@@ -1533,11 +1571,28 @@ fn angle_guides_effect_masks_follow_isolation_scope() {
     for isolation in [None, Some(group), Some(layer)] {
         for outline in [false, true] {
             let context = ToolContext { isolation, outline, ..cx(&doc, &selection, &paint) };
-            for targets in [Targets::for_angle_guides(&context, &[]), Targets::for_move_by_anchor(&context, &[])] {
-                let (_, lines) = targets.parallel_edge(&context, a, b).unwrap();
-                assert_effect_mask_angle(lines, outline || isolation.is_none());
-            }
+            let (_, lines) = Targets::for_angle_guides(&context, &[]).parallel_edge(&context, a, b).unwrap();
+            assert_effect_mask_angle(lines, outline || isolation.is_none());
         }
+    }
+}
+
+#[test]
+fn path_snapping_keeps_segments_without_collecting_angle_guides() {
+    let (mut doc, _) = doc_with_rect();
+    let mut path = BezPath::new();
+    path.move_to((300.0, 300.0));
+    path.line_to((500.0, 400.0));
+    angle_guide_path(&mut doc, &path, false);
+    let selection = Selection::default();
+    let paint = paint();
+    let context = cx(&doc, &selection, &paint);
+    let moved = Targets::for_move_by_anchor(&context, &[]);
+    let dragged = Targets::for_anchor_drag(&doc, &selection);
+    for targets in [moved, dragged] {
+        assert!(targets.angle_segments.is_empty());
+        let (snapped, _) = targets.snap_onto_path(Point::new(400.0, 351.0), 4.0, None).unwrap();
+        assert!(snapped.distance(Point::new(400.4, 350.2)) < 1e-6, "{snapped:?}");
     }
 }
 

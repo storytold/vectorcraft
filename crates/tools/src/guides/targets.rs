@@ -77,6 +77,8 @@ enum Gather {
     Bounds,
     /// Its segments, which a dragged anchor lands on.
     Segments,
+    /// Its straight edges, clipped to the artwork visible through ancestor masks.
+    AngleEdges,
     /// Its segments, and its anchors as lines too: a drawn point lines up with them.
     Drawing,
 }
@@ -373,9 +375,11 @@ impl Targets {
         t.index()
     }
 
-    /// Visible artwork edges for a transform, with the moving art left out.
+    /// Edges from the fixed artwork currently in view. A rotation can refresh the targets when the
+    /// view changes while the tool preview moves or copies objects in the shown document.
     pub(crate) fn for_angle_guides(cx: &ToolContext, exclude: &[NodeId]) -> Self {
-        Self::collect_inner(cx.doc, exclude, None, super::snap::visible(cx), Gather::Segments, cx.hit_options()).styled(cx)
+        let fixed = cx.interaction_doc.unwrap_or(cx.doc);
+        Self::collect_inner(fixed, exclude, None, super::snap::visible(cx), Gather::AngleEdges, cx.hit_options()).styled(cx)
     }
 
     /// Mark the tested straight line and its nearest artwork edge with the same direction.
@@ -745,20 +749,23 @@ impl Targets {
                     }
                     budget = budget.saturating_sub(1);
                 }
-                if gather != Gather::Bounds {
-                    let clips = vectorcraft_doc::hit::AncestorClips::new(doc, n.id, hit_options);
+                if gather != Gather::Bounds && segment_budget != 0 {
+                    let clips = matches!(gather, Gather::AngleEdges | Gather::Drawing)
+                        .then(|| vectorcraft_doc::hit::AncestorClips::new(doc, n.id, hit_options));
                     for sp in &path.subpaths {
                         let start = t.segments.len();
                         t.push_segments(sp, |_| false, &mut segment_budget);
-                        t.angle_segments.extend(
-                            t.segments[start..]
-                                .iter()
-                                .flat_map(|(_, segment)| match segment {
-                                    PathSeg::Line(line) => clips.clip_line(*line),
-                                    _ => Vec::new(),
-                                })
-                                .map(|line| (line, n.is_guide())),
-                        );
+                        if let Some(clips) = &clips {
+                            t.angle_segments.extend(
+                                t.segments[start..]
+                                    .iter()
+                                    .flat_map(|(_, segment)| match segment {
+                                        PathSeg::Line(line) => clips.clip_line(*line),
+                                        _ => Vec::new(),
+                                    })
+                                    .map(|line| (line, n.is_guide())),
+                            );
+                        }
                     }
                 }
             }

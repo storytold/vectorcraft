@@ -39,9 +39,11 @@ pub const MAGENTA: [u8; 3] = [0xff, 0x3d, 0xfc];
 /// Angle matching against the fixed artwork for one selection rotation.
 pub(crate) struct RotationEdges {
     original: Vec<(Point, Point)>,
-    targets: Targets,
-    /// Both snapshots predate the gesture, so toggling Alt never captures moving copies.
-    copy_targets: Targets,
+    selected: NodeId,
+    visible: Option<Rect>,
+    targets: Option<Targets>,
+    /// The original remains a target when Alt rotates a copy.
+    copy_targets: Option<Targets>,
 }
 
 impl RotationEdges {
@@ -67,11 +69,24 @@ impl RotationEdges {
         if original.is_empty() {
             return None;
         }
-        Some(Self { original, targets: Targets::for_angle_guides(cx, &[id]), copy_targets: Targets::for_angle_guides(cx, &[]) })
+        Some(Self { original, selected: id, visible: None, targets: None, copy_targets: None })
     }
 
-    pub(crate) fn overlays(&self, cx: &ToolContext, transform: Affine, copy: bool) -> Option<[Overlay; 2]> {
-        let targets = if copy { &self.copy_targets } else { &self.targets };
+    pub(crate) fn overlays(&mut self, cx: &ToolContext, transform: Affine, copy: bool) -> Option<[Overlay; 2]> {
+        if !cx.smart_guides || !cx.alignment_guides {
+            return None;
+        }
+        let visible = snap::visible(cx);
+        if self.visible != visible {
+            self.visible = visible;
+            self.targets = None;
+            self.copy_targets = None;
+        }
+        let targets = if copy {
+            self.copy_targets.get_or_insert_with(|| Targets::for_angle_guides(cx, &[]))
+        } else {
+            self.targets.get_or_insert_with(|| Targets::for_angle_guides(cx, &[self.selected]))
+        };
         self.original
             .iter()
             .filter_map(|&(a, b)| targets.parallel_edge(cx, transform * a, transform * b))
