@@ -1,1 +1,1 @@
-PDF import keeps the process and spot samples of supported two-ink DeviceN images as separate plates.
+PDF import keeps the process and spot samples of supported two-ink DeviceN images as separate plates. Renaming an embedded plate keeps the original plate name available when you place the source TIFF again.

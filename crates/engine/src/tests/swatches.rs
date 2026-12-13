@@ -1116,6 +1116,32 @@ fn grouped_swatches_edit_and_convert_modes() {
 }
 
 #[test]
+fn placing_an_original_tiff_again_keeps_its_original_ink() {
+    use vectorcraft_doc::ImageBlob;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+
+    let separated = Separated::new(1, 1, vec![InkPlate { name: "Ink".into(), cmyk: [0.0, 1.0, 0.0, 0.0], data: vec![128] }]).unwrap();
+    let blob = ImageBlob::separated_tiff(&separated, None, &[]).unwrap();
+    let params = json!({"name": "plate.tiff", "dataBase64": vectorcraft_format::base64_encode(&blob.bytes), "link": false});
+    let mut s = session();
+    let place = |s: &mut Session| NodeId(run(s, "file.place", params.clone())["ids"][0].as_u64().unwrap());
+    let first = place(&mut s);
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": "#ff00ff", "spot": true}));
+    run(&mut s, "swatch.edit", json!({"name": "Ink", "newName": "Print Ink"}));
+    let second = place(&mut s);
+
+    let d = doc(&s);
+    let keys = [first, second].map(|id| {
+        let NodeKind::Image(image) = &d.node(id).unwrap().kind else { panic!("expected a TIFF image") };
+        image.key.as_str()
+    });
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(keys[0], d.images[keys[0]].content_key());
+    assert_eq!(keys[1], blob.content_key());
+    assert_eq!(keys.map(|key| d.images[key].spot_plates()[0].0.clone()), ["Print Ink", "Ink"]);
+}
+
+#[test]
 fn swatch_list_reports_kinds_and_groups() {
     let mut s = session();
     let all = run(&mut s, "swatch.list", json!({}));

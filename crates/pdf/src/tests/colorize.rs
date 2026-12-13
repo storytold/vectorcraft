@@ -1184,6 +1184,27 @@ fn a_duotone_with_unfiltered_samples_keeps_its_plates() {
     }
 }
 
+#[test]
+fn duplicate_duotone_spaces_with_different_pdf_spacing_keep_the_same_spot() {
+    let base = first_extra(1);
+    let projection = type4("{ dup 3 -1 roll 0 4 1 roll }", 2);
+    let image = |space| {
+        format!(
+            "<< /Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace {space} /BitsPerComponent 8 /Filter /ASCIIHexDecode /Length 9 >>\nstream\nFF0000FF>\nendstream"
+        )
+    };
+    let first = image(format!("[/DeviceN [/Black /SpotRed] /DeviceCMYK {} 0 R]", base + 2));
+    let second = image(format!("[/DeviceN [/Black  /SpotRed] /DeviceCMYK {} 0 R]", base + 2));
+    let resources = format!("/XObject << /Im1 {base} 0 R /Im2 {} 0 R >>", base + 1);
+    let content = "q 80 0 0 10 10 20 cm /Im1 Do Q q 80 0 0 10 10 60 cm /Im2 Do Q";
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 100.0, content) };
+    let report = import_with_report(&pdf_with(&[page], &[&first, &second, &projection], None), &ImportOptions::default()).unwrap();
+    let images = image_blobs(&report.document);
+    assert_eq!(images.len(), 2);
+    assert!(images.iter().all(|(image, _)| image.is_separated()), "{:?}", report.warnings);
+    assert_eq!(report.document.swatches_iter().filter(|swatch| swatch.spot && swatch.name == "SpotRed").count(), 1);
+}
+
 /// The same duotone drawn plainly and inside an isolated transparency group: the plain drawing
 /// keeps its plates, the grouped one opens in RGB with a warning.
 #[test]

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientStop, Paint, Swatch, SwatchGroup, tint_percent};
 use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::swatches::{LinkFn, PaintFn, color_name, map_node_paints, map_node_solid_paints, node_colors};
-use vectorcraft_doc::{Document, NodeId, Selection};
+use vectorcraft_doc::{Document, ImageBlob, NodeId, Selection};
 
 use super::paint::paint_from;
 use super::{
@@ -50,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Swatch Options",
             ["Window", "Swatches"],
             None,
-            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour; gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). Renaming an embedded image plate requires a name unused by process or other image plates, and a raster that is not shared with a linked image. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
+            "{name, newName?, color? (e.g. {l, a, b} for a Lab colour; #rrggbbaa and #rgba are refused), keepModel?: bool (as paint.setFill; the swatch's own color and a color given with mode keep their model), mode?: \"gray\"|\"rgb\"|\"hsb\"|\"lab\"|\"cmyk\"|\"web\" (convert the colour), global?, spot? (spot colours are always global), paint?: paint.setFill params ({color}, {gradient} or {swatch}) or {pattern: name} replacing the swatch's colour; gradient or pattern with one of the same kind (stored as swatch.new stores it: a gradient keeps its aspect with or without start/end and holds no swatch link; a pattern is untransformed)} edit a swatch in any colour group, as one undo step. Fills, strokes, text, gradient stops and tint swatches linked to a global swatch take its new colour (at their own tint) and name; turning Global off unlinks them (they keep their colour). Renaming an embedded image plate requires a name unused by process or other image plates, and a raster that is not shared with a linked image. Placing the source TIFF again uses its original plate names. A fold line role the swatch carries (addon.packaging.roles) stays with it under its new name, and moves to a new swatch name when Global is turned off. Colour, mode and spot apply to solid colours only; a tint swatch only takes a new name (edit its base) → {name, relinked: paints changed}",
             has_doc,
             swatch_edit
         ),
@@ -956,7 +956,8 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let spot = bool_or(p, "spot", sw.spot);
     let global = spot || bool_or(p, "global", sw.global);
     let to = name_param(p, "newName").filter(|n| *n != name).map_or_else(|| name.clone(), |n| d.free_swatch_name(&n));
-    let mut raster_inks = BTreeMap::new();
+    let mut renamed_keys = BTreeMap::new();
+    let mut renamed_blobs = BTreeMap::new();
     if to != name {
         let taken_plate = d.images.values().any(|blob| blob.spot_plates().iter().any(|(plate, _)| *plate == to));
         let mut keys = HashSet::new();
@@ -992,7 +993,13 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let renamed =
                     blob.with_spot_plate_names(&names).ok_or_else(|| bad(C, format!("image plate `{name}` cannot be renamed to `{to}`")))?;
-                raster_inks.insert(key, renamed);
+                let content_key = renamed.content_key();
+                let conflicts = |other: &ImageBlob| !other.is_proxy() && other.bytes != renamed.bytes;
+                if d.images.get(&content_key).is_some_and(conflicts) || renamed_blobs.get(&content_key).is_some_and(conflicts) {
+                    return Err(bad(C, format!("image plate `{name}` cannot be stored after renaming it to `{to}`")));
+                }
+                renamed_keys.insert(key, content_key.clone());
+                renamed_blobs.insert(content_key, renamed);
             }
         }
     }
@@ -1012,7 +1019,26 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let relinked = map_swatch_links(d, &mut |c, l, t| relink.apply(c, l, t));
-        d.images.extend(raster_inks);
+        if !renamed_keys.is_empty() {
+            d.images.extend(renamed_blobs);
+            super::links::editing_brush_art(d, |d| {
+                d.update_images(
+                    |image| image.link.is_none() && renamed_keys.contains_key(&image.key),
+                    |image| image.key.clone_from(&renamed_keys[&image.key]),
+                );
+            });
+            let mut shared_with_placed = HashSet::new();
+            d.visit_placed(|_, placed| {
+                if renamed_keys.contains_key(&placed.key) {
+                    shared_with_placed.insert(placed.key.clone());
+                }
+            });
+            for key in renamed_keys.into_keys() {
+                if !shared_with_placed.contains(&key) {
+                    d.images.remove(&key);
+                }
+            }
+        }
         // A fold line role carried by the swatch follows its new name, as the strokes do.
         super::addons::role_swatch_edited(d, &name, &to, global);
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;

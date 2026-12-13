@@ -2134,11 +2134,12 @@ space with a DeviceCMYK alternate and an unfiltered calculator function that cop
 omit entries such as Decode, Interpolate or Intent; at most 4,194,304 pixels; a drawing without transparency, blending, overprint,
 or an isolated or knockout group; and an unencrypted file of up to 1,024 cross-reference entries and 8 MB with a classic
 cross-reference table and no incremental updates, output intents, `DefaultCMYK` or `DefaultGray` spaces or transfer functions,
-and one definition of the spot ink. Editable placement copies the image's spot swatch and renames its plate when a
+and one definition of the spot ink. Definitions with the same two colorants, alternate space, and tint reference can
+differ in spacing. Editable placement copies the image's spot swatch and renames its plate when a
 different swatch already uses the name. Renaming the swatch of an embedded separated image also renames its plate.
 The new name cannot be a process plate or another image plate. The image cannot share its pixels with a linked image.
-Any other DeviceN image that mixes a spot ink with other
-colorants opens in RGB with a warning.
+Placing the original TIFF file again uses the plate names from that file. When the importer identifies a mixed DeviceN
+image whose plates it cannot retain, it opens the image in RGB and reports a warning.
 Masked gray and RGB JPEGs keep their compressed image data when their color space and decode settings allow it.
 DeviceGray and DeviceRGB JPEGs retain embedded profiles with or without a mask. By default, export keeps valid profiles
 supported by the PDF compatibility setting. Don't Include Profiles removes the profile and its JPEG segments; PDF/X-1a omits the profile
