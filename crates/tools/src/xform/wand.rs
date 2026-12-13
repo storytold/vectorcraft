@@ -211,6 +211,9 @@ impl Tool for LassoTool {
     fn options(&self) -> Value {
         self.mesh.options()
     }
+    fn mesh_point_selection(&self) -> Option<&crate::meshedit::MeshPointSelection> {
+        Some(self.mesh.selection())
+    }
 
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &Value) {

@@ -1,6 +1,9 @@
 //! Artboard tool (Shift+O).
 //!
-//! Click an object to create an artboard fitted to its visible bounds; drag still moves the
+//! Click an object to create an artboard fitted to its visible bounds, unless an artboard already
+//! has those bounds (then a press without modifiers is on that artboard, at any zoom, even under a
+//! later artboard that overlaps it or just outside its edge: a click selects it and a drag moves
+//! it, unless it is locked); drag still moves the
 //! containing artboard or draws one on the pasteboard. The second click of a double-click on an
 //! object does not fit another artboard, and that double-click does not open Artboard Options.
 //! Double-click an empty part of an artboard to open Artboard Options. Click an empty
@@ -34,7 +37,7 @@
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{ArtboardSide, OrientedBox};
+use vectorcraft_doc::{ArtboardSide, NodeId, OrientedBox};
 
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, move_delta, scale_for_drag, slide_along};
@@ -89,6 +92,8 @@ pub struct ArtboardTool {
     drag: Option<Drag>,
     /// The pressed object can be fitted on release; a drag, modifier or cancellation takes over.
     click_art: Option<(Point, Rect)>,
+    /// Artwork whose bounds selected the pressed board, even when normal ownership differs.
+    matched_art: Option<NodeId>,
     preview: Option<Rect>,
     /// Smart Guide targets, gathered when a move or resize starts.
     targets: Option<Targets>,
@@ -112,6 +117,7 @@ impl Default for ArtboardTool {
             scale_art: false,
             drag: None,
             click_art: None,
+            matched_art: None,
             preview: None,
             targets: None,
             copy_targets: None,
@@ -197,11 +203,43 @@ impl ArtboardTool {
 
     /// Gather Smart Guide targets before the first preview. A move or resize excludes art carried
     /// by the artboards in `moving`. An Alt-drag copy keeps the originals as targets.
-    fn begin_snapping(&mut self, cx: &ToolContext, index: usize, moving: &[usize], art_moves: bool) {
+    fn begin_snapping(&mut self, cx: &ToolContext, index: usize, moving: &[usize], art_moves: bool, is_move: bool) {
         self.guides.clear();
         self.targets = cx.smart_guides.then(|| {
-            let art: Vec<_> =
+            let mut art: Vec<_> =
                 if art_moves { moving.iter().flat_map(|&i| cx.doc.art_moving_with(i, cx.move_locked_with_artboard)).collect() } else { vec![] };
+            if art_moves && is_move {
+                art.extend(self.matched_art.filter(|id| {
+                    cx.doc
+                        .ancestry(*id)
+                        .is_some_and(|a| a.iter().all(|id| cx.doc.node(*id).is_some_and(|n| n.rides_with_artboard(cx.move_locked_with_artboard))))
+                        && (cx.move_locked_with_artboard || !cx.doc.locked_artboards_except(index).holds_id(*id))
+                }));
+            }
+            // Managed marks follow their recorded owner, even when another board contains or
+            // matches them. Keep stationary marks as targets and exclude marks carried outside
+            // the owner's bounds, using the owner's lock protection. Resizes instead scale
+            // geometrically collected art, regardless of marks ownership.
+            if art_moves && is_move {
+                let owners = cx.doc.screen_print_marks_owners();
+                art.retain(|id| {
+                    let owner = cx.doc.ancestry(*id).and_then(|a| a.into_iter().find_map(|id| owners.get(&id)));
+                    !owner.is_some_and(|owner| cx.doc.artboards.iter().any(|a| a.id == *owner))
+                });
+                for (id, owner) in owners {
+                    let owner = cx.doc.artboards.iter().position(|a| a.id == owner);
+                    let Some(owner) = owner else { continue };
+                    if moving.contains(&owner)
+                        && cx
+                            .doc
+                            .ancestry(id)
+                            .is_some_and(|a| a.iter().all(|id| cx.doc.node(*id).is_some_and(|n| n.rides_with_artboard(cx.move_locked_with_artboard))))
+                        && (cx.move_locked_with_artboard || !cx.doc.locked_artboards_except(owner).holds_id(id))
+                    {
+                        art.push(id);
+                    }
+                }
+            }
             Targets::for_artboard(cx.doc, index, &art).styled(cx)
         });
         // Nothing to skip: no artboard has this index.
@@ -284,6 +322,7 @@ impl ArtboardTool {
     fn end_drag(&mut self) {
         self.drag = None;
         self.click_art = None;
+        self.matched_art = None;
         self.preview = None;
         self.targets = None;
         self.copy_targets = None;
@@ -303,11 +342,55 @@ fn create_artboard(r: Rect) -> Vec<Action> {
     vec![Action::Exec("artboard.new".into(), rect_params(r)), Action::Notify("created".into())]
 }
 
-/// The visible bounds of the topmost object under `p`, when they are large enough to be an artboard.
-fn fittable_bounds(cx: &ToolContext, p: Point) -> Option<Rect> {
-    vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options())
-        .and_then(|h| cx.doc.bounds_of(&[h.top_object(cx.isolation)], true))
-        .filter(|r| r.width() >= MIN_SIDE && r.height() >= MIN_SIDE && [r.x0, r.y0, r.x1, r.y1].iter().all(|n| n.is_finite()))
+/// How near (screen pixels) each edge of an object's bounds must be to an artboard's for a click
+/// on the object to count as a click on that artboard.
+const SAME_AS_ARTBOARD_PX: f64 = 1.0;
+
+/// The object under the pointer and its finite visible bounds within the isolation scope.
+/// Read-only discovery includes locked art for targeting
+/// existing boards; fitting uses editable art only.
+fn object_art(cx: &ToolContext, p: Point, read_only: bool) -> Option<(NodeId, Rect)> {
+    let hit = if read_only {
+        vectorcraft_doc::hit::hit_test_visible(cx.doc, p, cx.hit_options())
+    } else {
+        vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options())
+    };
+    let hit = hit?;
+    if cx.isolation.is_some_and(|scope| hit.leaf != scope && !hit.ancestry.contains(&scope)) {
+        return None;
+    }
+    let id = hit.top_object(cx.isolation);
+    cx.doc.bounds_of(&[id], true).filter(|r| [r.x0, r.y0, r.x1, r.y1].iter().all(|n| n.is_finite())).map(|r| (id, r))
+}
+
+/// What a plain press on art under `p` stands for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ArtPress {
+    /// Released as a click, it fits a new artboard to these bounds.
+    Fit(Rect),
+    /// An artboard already has the art's bounds (each edge within [`SAME_AS_ARTBOARD_PX`]), as an
+    /// opened PDF page's art does: the press is on that artboard (the topmost such one), which a
+    /// click selects and a drag moves (unless it is locked), instead of a second artboard on top
+    /// of it. Handles and add buttons still take the press first.
+    Board(usize, NodeId),
+}
+
+/// Target an existing board using visible art, including locked art. If none matches, retain
+/// editable-only discovery for fitting or targeting art beneath a locked object.
+fn art_press(cx: &ToolContext, p: Point) -> Option<ArtPress> {
+    let same = cx.tol(SAME_AS_ARTBOARD_PX);
+    let board_for = |r: Rect| {
+        let matches = |a: Rect| [(a.x0, r.x0), (a.y0, r.y0), (a.x1, r.x1), (a.y1, r.y1)].iter().all(|(u, v)| (u - v).abs() <= same);
+        cx.doc.artboards.iter().rposition(|a| matches(a.rect))
+    };
+    if let Some((id, r)) = object_art(cx, p, true)
+        && let Some(i) = board_for(r)
+    {
+        return Some(ArtPress::Board(i, id));
+    }
+    object_art(cx, p, false).and_then(|(id, r)| {
+        board_for(r).map(|i| ArtPress::Board(i, id)).or_else(|| (r.width() >= MIN_SIDE && r.height() >= MIN_SIDE).then_some(ArtPress::Fit(r)))
+    })
 }
 
 /// `r` grown about `anchor` until both sides are at least [`MIN_SIDE`], by one factor, so a
@@ -364,6 +447,27 @@ impl ArtboardTool {
             .collect()
     }
 
+    /// A press at `p` with `m` on art ([`art_press`]), without modifiers: keeps the click that fits
+    /// a new artboard to the art on release, or returns the artboard that already has its bounds.
+    /// Fitting matches Fit to Selected Art, and does not stretch zero-sized art to the artboard
+    /// command's minimum side or pass non-finite bounds to it ([`object_art`]).
+    fn press_on_art(&mut self, cx: &ToolContext, p: Point, m: Mods) -> Option<usize> {
+        if m != Mods::default() {
+            return None;
+        }
+        match art_press(cx, p)? {
+            ArtPress::Fit(r) => {
+                self.click_art = Some((p, r));
+                None
+            }
+            ArtPress::Board(i, id) => {
+                // Managed members travel through their whole group with its recorded owner.
+                self.matched_art = cx.doc.screen_print_marks_owner(id).is_none().then_some(id);
+                Some(i)
+            }
+        }
+    }
+
     /// The add button under `p`, if any.
     fn edge_button_at(&self, cx: &ToolContext, p: Point) -> Option<ArtboardSide> {
         self.edge_buttons(cx).into_iter().find(|(_, at)| at.distance(p) <= cx.tol(EDGE_BUTTON_RADIUS)).map(|(side, _)| side)
@@ -407,6 +511,7 @@ impl Tool for ArtboardTool {
         match (ev.kind, self.drag) {
             (PointerKind::Down, _) => {
                 self.click_art = None;
+                self.matched_art = None;
                 // An add button: an empty artboard of the same size on that side, or with Alt a
                 // copy of the artboard and its art there; the new one becomes active. An Alt-click
                 // on a locked artboard's button does nothing: the tool doesn't copy a locked artboard.
@@ -428,11 +533,7 @@ impl Tool for ArtboardTool {
                     self.drag = Some(Drag::Resize { index: self.active, handle, rect: r, grab: handle.pos(r) - p, began: false });
                     return vec![];
                 }
-                if m == Mods::default() {
-                    // Match Fit to Selected Art, and do not stretch zero-sized art to the
-                    // artboard command's minimum side or pass non-finite bounds to it.
-                    self.click_art = fittable_bounds(cx, p).map(|r| (p, r));
-                }
+                let art_board = self.press_on_art(cx, p, m);
                 if m.shift {
                     // Shift-drag inside an artboard draws a new one there, and a Shift-click
                     // toggles the artboard on release. Shift-drag outside every artboard is a
@@ -446,7 +547,7 @@ impl Tool for ArtboardTool {
                     }
                     return vec![];
                 }
-                if let Some(i) = cx.doc.artboard_at(p)
+                if let Some(i) = art_board.or_else(|| cx.doc.artboard_at(p))
                     && let Some(a) = cx.doc.artboards.get(i)
                 {
                     if !self.selected(cx).contains(&i) {
@@ -474,7 +575,7 @@ impl Tool for ArtboardTool {
                         return out;
                     }
                     out.push(Action::Begin(label(m.alt).into()));
-                    self.begin_snapping(cx, index, &moving, self.move_art);
+                    self.begin_snapping(cx, index, &moving, self.move_art, true);
                 } else if m.alt != copy {
                     // Alt pressed or released mid-drag: start over as a copy or a move.
                     out.push(Action::Cancel);
@@ -488,6 +589,12 @@ impl Tool for ArtboardTool {
                 let d = if m.shift { self.snap_move_along(cx, rect, d, m.alt) } else { self.snap_move(cx, rect, d, m.alt) };
                 self.preview = Some(rect + d);
                 let mut v = json!({ "index": index, "dx": d.x, "dy": d.y, "moveArt": self.move_art, "copy": m.alt });
+                if !m.alt
+                    && self.move_art
+                    && let Some(id) = self.matched_art
+                {
+                    v["matchedArt"] = json!(id.0);
+                }
                 if many {
                     v["indices"] = json!(moving);
                 }
@@ -498,7 +605,7 @@ impl Tool for ArtboardTool {
                 let mut out = vec![];
                 if !began {
                     out.push(Action::Begin("Resize Artboard".into()));
-                    self.begin_snapping(cx, index, &[index], self.scale_art);
+                    self.begin_snapping(cx, index, &[index], self.scale_art, false);
                 }
                 self.drag = Some(Drag::Resize { index, handle, rect, grab, began: true });
                 let proportional = m.shift || self.scale_art;
@@ -596,10 +703,10 @@ impl Tool for ArtboardTool {
             }
             (PointerKind::DoubleClick, _) => {
                 self.end_drag();
-                // Fitting already happened on the first click. On an object this gesture does not
-                // open Artboard Options; a handle, a modifier, or empty artboard space still does.
+                // The first click fitted a board or targeted an existing one. Use the same
+                // decision here so art too thin to fit still opens Artboard Options.
                 let on_handle = self.active_rect(cx).and_then(|r| hit_handle(r, p, cx.tol(5.0))).is_some();
-                if m == Mods::default() && !on_handle && fittable_bounds(cx, p).is_some() {
+                if m == Mods::default() && !on_handle && art_press(cx, p).is_some() {
                     return vec![];
                 }
                 match cx.doc.artboards.get(self.active) {
@@ -780,9 +887,14 @@ impl Tool for ArtboardTool {
         if m.shift {
             return Cursor::Crosshair;
         }
-        // The artboard a press would move (the topmost under the pointer, as `artboard_at` finds
-        // it): a locked one shows the arrow.
-        match cx.doc.artboard_at(p).and_then(|i| cx.doc.artboards.get(i)) {
+        // The artboard a press would move (the one that has the bounds of the art under the
+        // pointer, else the topmost under the pointer, as `artboard_at` finds it): a locked one
+        // shows the arrow.
+        let art_board = match (m == Mods::default()).then(|| art_press(cx, p)).flatten() {
+            Some(ArtPress::Board(i, _)) => Some(i),
+            _ => None,
+        };
+        match art_board.or_else(|| cx.doc.artboard_at(p)).and_then(|i| cx.doc.artboards.get(i)) {
             Some(a) if a.locked => Cursor::Arrow,
             Some(_) => Cursor::Move,
             None => Cursor::Crosshair,
