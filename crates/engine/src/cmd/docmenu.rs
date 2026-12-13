@@ -211,7 +211,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Guides",
             [],
             None,
-            "{} → [{index, id (its node, which `layer.setProps` hides or locks on its own), vertical, pos, selected, artboard?: index (an artboard guide's), layer?: id (the layer it is on), hidden, locked (its own visibility and lock), shown, editable (it and its layer shown and unlocked)}…] the ruler guides",
+            "{} → [{index, id (its node, which `layer.setProps` hides or locks on its own), vertical, pos, angle?: deg (an angled guide's, counter-clockwise from horizontal; its pos is its line's distance from the page origin, measured square to the line), selected, artboard?: index (an artboard guide's), layer?: id (the layer it is on), hidden, locked (its own visibility and lock), shown, editable (it and its layer shown and unlocked)}…] the ruler guides",
             has_doc,
             guide_list
         ),
@@ -238,7 +238,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Guide",
             [],
             None,
-            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides (vertical ones by dx, horizontal ones by dy); copy leaves them and selects the moved copies",
+            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides (vertical ones by dx, horizontal ones by dy, angled ones by the part of the move square to their line); copy leaves them and selects the moved copies",
             guides_unlocked,
             guide_move
         ),
@@ -824,6 +824,9 @@ fn guide_list(s: &mut Session, _: &Value) -> Result<Value> {
     let row = |(i, g): (usize, &Guide)| {
         let selected = g.id.is_some_and(|id| st.selection.guides.contains(&id));
         let mut r = json!({ "index": i, "vertical": g.vertical, "pos": g.pos, "selected": selected });
+        if let Some(angle) = g.slant() {
+            r["angle"] = json!(angle);
+        }
         if let Some(id) = g.id {
             r["id"] = json!(id.0);
         }
