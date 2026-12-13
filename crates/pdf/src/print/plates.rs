@@ -425,13 +425,15 @@ struct MaskArt<'a> {
 
 struct MaskBrushes {
     definitions: Vec<vectorcraft_brush::Brush>,
+    stored_slots: Vec<usize>,
     indices: BTreeMap<String, usize>,
     masked: Vec<usize>,
 }
 
 impl MaskBrushes {
     fn new(doc: &Document) -> Self {
-        let definitions = doc.unknown.get(vectorcraft_brush::DOC_KEY).map(vectorcraft_brush::parse_library).unwrap_or_default();
+        let (definitions, stored_slots) =
+            doc.unknown.get(vectorcraft_brush::DOC_KEY).map(vectorcraft_brush::parse_library_with_slots).unwrap_or_default();
         let mut indices = BTreeMap::new();
         let mut masked = vec![];
         for (index, brush) in definitions.iter().enumerate() {
@@ -444,7 +446,7 @@ impl MaskBrushes {
                 masked.push(index);
             }
         }
-        Self { definitions, indices, masked }
+        Self { definitions, stored_slots, indices, masked }
     }
 }
 
@@ -618,16 +620,17 @@ impl<'a> MaskArt<'a> {
                 private_brushes.push(brush);
             }
         }
-        if !updated_brushes.is_empty() || !private_brushes.is_empty() {
-            let stored_brushes: Vec<_> = self
-                .brush_resources
-                .definitions
-                .iter()
-                .enumerate()
-                .map(|(index, brush)| updated_brushes.remove(&index).unwrap_or_else(|| brush.clone()))
-                .chain(private_brushes)
-                .collect();
-            vectorcraft_brush::store(d, &stored_brushes);
+        if (!updated_brushes.is_empty() || !private_brushes.is_empty())
+            && let Some(entries) = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(|value| value.as_array_mut())
+        {
+            use vectorcraft_brush::serde_json::to_value;
+            for (index, brush) in updated_brushes {
+                if let (Some(entry), Ok(value)) = (entries.get_mut(self.brush_resources.stored_slots[index]), to_value(&brush)) {
+                    *entry = value;
+                }
+            }
+            entries.extend(private_brushes.into_iter().filter_map(|brush| to_value(brush).ok()));
+            vectorcraft_brush::stored_art::StoredArt::persist_ids(d);
             vectorcraft_brush::keep_stroke_seed_names(d, &self.brushes);
         }
         d.images.extend(self.images);
@@ -710,6 +713,25 @@ mod mask_tests {
     use super::*;
     use crate::{ImportOptions, ImportReport, import_with_report};
     use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+
+    #[test]
+    fn preparing_a_brush_mask_keeps_unrecognized_library_entries() {
+        use vectorcraft_brush::{Brush, BrushKind, DOC_KEY, Scatter};
+        use vectorcraft_doc::{NodeId, OpacityMask};
+
+        let mut d = Document::new(10.0, 10.0);
+        let mut art = Node::group(NodeId(1), vec![]);
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(2), vec![]), true)));
+        let brush = Brush { name: "Mask".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+        let other = serde_json::json!({"type": "future", "name": "Unrecognized", "data": [1, 2, 3]});
+        d.unknown.insert(DOC_KEY.into(), serde_json::json!([other, brush]));
+
+        let settings = PrintSettings::default();
+        let plate = Separator::new(&d, &settings, false).plate("Black");
+        assert_eq!(plate.unknown[DOC_KEY][0], other);
+        assert_eq!(vectorcraft_brush::library(&plate)[0].name, "Mask");
+    }
+
     /// The imported images' blobs, in paint order.
     fn image_blobs(d: &Document) -> Vec<(ImageBlob, bool)> {
         let mut out = vec![];

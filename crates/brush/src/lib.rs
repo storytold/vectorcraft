@@ -1099,9 +1099,20 @@ pub fn library(doc: &Document) -> Vec<Brush> {
 /// ranges; see [`Brush::from_json`]). A name that repeats is kept by its first brush, and each
 /// later brush of that name is numbered ([`number_repeated_names`]).
 pub fn parse_library(v: &serde_json::Value) -> Vec<Brush> {
-    let mut lib: Vec<Brush> = v.as_array().map(|a| a.iter().filter_map(|b| Brush::from_json(b.clone()).ok()).collect()).unwrap_or_default();
+    let mut lib: Vec<_> = parse_library_entries(v).map(|(brush, _)| brush).collect();
     number_repeated_names(&mut lib);
     lib
+}
+
+/// The parsed brushes and their original array positions.
+pub fn parse_library_with_slots(v: &serde_json::Value) -> (Vec<Brush>, Vec<usize>) {
+    let (mut lib, slots): (Vec<_>, _) = parse_library_entries(v).unzip();
+    number_repeated_names(&mut lib);
+    (lib, slots)
+}
+
+fn parse_library_entries(v: &serde_json::Value) -> impl Iterator<Item = (Brush, usize)> + '_ {
+    v.as_array().into_iter().flatten().enumerate().filter_map(|(slot, raw)| Brush::from_json(raw.clone()).ok().map(|brush| (brush, slot)))
 }
 
 /// Renames the second and later brushes of each repeated name in `lib` to the first "Name 2",
