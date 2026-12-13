@@ -1,0 +1,226 @@
+use crate::cmd::{bad, fileio};
+use crate::font_export::{Features, GlyphMetrics, KEY};
+use craft_geom::{Affine, BezPath, PathData, Rect, Shape};
+use serde_json::{Value, json};
+use skrifa::{
+    FontRef, GlyphId, MetadataProvider,
+    instance::{LocationRef, Size},
+    outline::{DrawSettings, OutlinePen},
+};
+use std::collections::BTreeMap;
+use vectorcraft_doc::{Appearance, Document, Node};
+
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const CMD: &str = "document.importFontOutlines";
+
+#[derive(Default)]
+struct Outline {
+    path: BezPath,
+    truncated: bool,
+}
+
+impl Outline {
+    fn accept(&mut self) -> bool {
+        self.truncated |= self.path.elements().len() >= 32_000;
+        !self.truncated
+    }
+}
+
+impl OutlinePen for Outline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        if self.accept() {
+            self.path.move_to((f64::from(x), f64::from(y)));
+        }
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        if self.accept() {
+            self.path.line_to((f64::from(x), f64::from(y)));
+        }
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        if self.accept() {
+            self.path.quad_to((f64::from(x1), f64::from(y1)), (f64::from(x), f64::from(y)));
+        }
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        if self.accept() {
+            self.path.curve_to((f64::from(x1), f64::from(y1)), (f64::from(x2), f64::from(y2)), (f64::from(x), f64::from(y)));
+        }
+    }
+
+    fn close(&mut self) {
+        if self.accept() {
+            self.path.close_path();
+        }
+    }
+}
+
+fn import(bytes: &[u8], characters: &str) -> Result<Document, String> {
+    if !matches!(bytes.get(..4), Some(b"OTTO" | b"\0\x01\0\0" | b"true")) {
+        return Err("Choose a standalone TTF or OTF file.".into());
+    }
+    let face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
+    let font = FontRef::new(bytes).map_err(|_| "Choose a readable TTF or OTF file.")?;
+    let outlines = font.outline_glyphs();
+    let family: String = face
+        .names()
+        .into_iter()
+        .find(|record| record.name_id == ttf_parser::name_id::FAMILY && record.is_unicode())
+        .and_then(|record| record.to_string())
+        .unwrap_or_default()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == ' ' || *ch == '-')
+        .take(48)
+        .collect();
+    let family = if family.trim().is_empty() { "Imported Font" } else { family.trim() };
+    let mut glyphs = Vec::new();
+    let mut metrics = BTreeMap::new();
+    let mut upper = f64::from(face.ascender()).max(0.);
+    let mut lower = f64::from(face.descender()).min(0.);
+    let mut elements = 0;
+    for ch in characters.chars() {
+        vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
+        if ch.is_whitespace() || ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}') || metrics.contains_key(&ch) {
+            return Err(format!("Enter distinct characters with visible outlines.\nU+{:04X}", u32::from(ch)));
+        }
+        let id = face.glyph_index(ch).ok_or_else(|| format!("The font does not map this character.\n{ch}"))?;
+        let mut outline = Outline::default();
+        outlines
+            .get(GlyphId::new(u32::from(id.0)))
+            .ok_or_else(|| format!("The font has no outline for this character.\n{ch}"))?
+            .draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut outline)
+            .map_err(|_| format!("The font outline could not be read.\n{ch}"))?;
+        elements += outline.path.elements().len();
+        if outline.truncated || elements > 150_000 {
+            return Err("Import fewer or simpler glyphs.".into());
+        }
+        let mut path = BezPath::new();
+        for contour in outline.path.subpaths() {
+            if !contour.bounding_box().is_zero_area() {
+                path.extend(contour.iter().copied());
+            }
+        }
+        let bounds = path.bounding_box();
+        if !bounds.is_finite() || bounds.is_zero_area() || !crate::font_design::has_fill(&path)? {
+            return Err(format!("The font has no outline for this character.\n{ch}"));
+        }
+        upper = upper.max(bounds.y1);
+        lower = lower.min(bounds.y0);
+        let table = face.tables().hmtx.ok_or("The font has no horizontal metrics.")?;
+        let advance = table.advance(id).ok_or("The font has no horizontal advance.")?;
+        let bearing = table.side_bearing(id).ok_or("The font has no horizontal side bearing.")?;
+        metrics.insert(ch, (advance, f64::from(bearing)));
+        glyphs.push((ch, path, bounds));
+    }
+    let scale = 1000. / f64::from(face.units_per_em());
+    let center_bounds = glyphs
+        .iter()
+        .map(|(_, _, bounds)| bounds.center().y * scale)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), center| (low.min(center), high.max(center)));
+    let min_baseline = (center_bounds.1 + 0.001).ceil().max(0.);
+    let max_baseline = (1000. + center_bounds.0 - 0.001).floor().min(1000.);
+    if min_baseline > max_baseline {
+        return Err("Import a smaller character set with a common baseline.".into());
+    }
+    let baseline = (f64::from(face.ascender()) * scale).round().clamp(min_baseline, max_baseline) as u16;
+    let row_height = ((upper - lower) * scale).max(1000.) + 40.;
+    let mut doc = Document::new(600., 1000.);
+    let mut board = doc.artboards.pop().ok_or("The drawing has no artboard.")?;
+    let layer = doc.layers.first().ok_or("The drawing has no layer.")?.id;
+    let mut x = 0.;
+    let mut y = 0.;
+    let mut features = Features::default();
+    for (index, (ch, mut path, bounds)) in glyphs.into_iter().enumerate() {
+        let (advance, left) = metrics[&ch];
+        let advance = (f64::from(advance) * scale).round();
+        let left = (left * scale).round();
+        let width = (bounds.width() * scale + 40.).max(80.);
+        if advance > 16000. || !(-16000. ..=16000.).contains(&left) || width > 16000. {
+            return Err(format!("The imported glyph exceeds the editor's coordinate limit.\n{ch}"));
+        }
+        if index % 16 == 0 && index > 0 {
+            x = 0.;
+            y += row_height;
+        }
+        board.id = (index + 1) as u32;
+        board.name = format!("U+{:04X}", u32::from(ch));
+        board.rect = Rect::new(x, y, x + width, y + 1000.);
+        doc.artboards.push(board.clone());
+        path.apply_affine(Affine::new([scale, 0., 0., -scale, x + 20. - bounds.x0 * scale, y + f64::from(baseline)]));
+        let fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        let appearance = Appearance::basic(fill, vectorcraft_color::Paint::None, 0.);
+        let node = Node::path(doc.alloc_id(), PathData::from_bezpath(&path), appearance);
+        doc.insert(Some(layer), index, node).map_err(|e| e.to_string())?;
+        features.glyph_metrics.insert(ch, GlyphMetrics { advance: advance as u16, left_bearing: left as i16 });
+        x += width + 40.;
+    }
+    doc.unknown.insert(KEY.into(), json!({"family": family, "baseline": baseline, "features": features}));
+    Ok(doc)
+}
+
+pub(crate) fn command(session: &mut crate::Session, params: &Value) -> crate::Result<Value> {
+    let fields = params.as_object().ok_or_else(|| bad(CMD, "Specify font import options."))?;
+    if fields.keys().any(|key| !matches!(key.as_str(), "path" | "name" | "dataBase64" | "characters")) {
+        return Err(bad(CMD, "Unknown font import option."));
+    }
+    let characters = params
+        .get("characters")
+        .and_then(Value::as_str)
+        .filter(|s| s.chars().next().is_some() && s.chars().take(257).count() <= 256)
+        .ok_or_else(|| bad(CMD, "Enter 1 to 256 characters to import."))?;
+    let bytes = match (params.get("path"), params.get("name"), params.get("dataBase64")) {
+        (Some(path), None, None) => {
+            let path = path.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "Choose a font file."))?;
+            fileio::with_read_limit(MAX_BYTES, || fileio::read_file(path))?
+        }
+        (None, Some(name), Some(data)) if name.as_str().is_some_and(|s| !s.trim().is_empty()) => {
+            let encoded =
+                data.as_str().filter(|s| s.len() <= MAX_BYTES.div_ceil(3) * 4).ok_or_else(|| bad(CMD, "Choose a font file of at most 32 MiB."))?;
+            vectorcraft_format::base64_decode(encoded).filter(|b| b.len() <= MAX_BYTES).ok_or_else(|| bad(CMD, "Invalid font file data."))?
+        }
+        _ => return Err(bad(CMD, "Supply a path or a file name and its bytes.")),
+    };
+    let doc = import(&bytes, characters).map_err(|e| bad(CMD, e))?;
+    let count = doc.artboards.len();
+    let index = session.add_document(doc, None);
+    let limitations = "The drawing contains selected outlines and horizontal metrics. Import omits layout rules, color layers and variable axes.";
+    if let Some(state) = session.active_mut() {
+        state.mark_unsaved();
+        if let Some(source) = params.get("path").and_then(Value::as_str) {
+            state.imported_from = Some(source.to_owned());
+            state.import_losses = vec![limitations.into()];
+        }
+    }
+    Ok(json!({"index": index, "glyphs": count, "warning": limitations}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font_export::{Letters, collect, export};
+
+    #[test]
+    fn ttf_and_otf_outlines_become_editable_with_their_metrics() -> Result<(), String> {
+        let block = Rect::new(-30., -60., 340., 680.).to_path(0.1);
+        let source = Letters::from([('A', (block.clone(), 520)), ('B', (block, 610))]);
+        for format in ["ttf", "otf"] {
+            let bytes = export(&source, "Import Proof", "", format)?;
+            let doc = import(&bytes, "BA")?;
+            assert_eq!(doc.artboards.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["U+0042", "U+0041"]);
+            let mut letters = collect(&doc, "", 800)?;
+            let features: Features = serde_json::from_value(doc.unknown[KEY]["features"].clone()).map_err(|e| e.to_string())?;
+            features.apply(&mut letters)?;
+            assert_eq!(letters[&'A'].1, 520);
+            let exported = export(&letters, "Imported Proof", "", format)?;
+            let face = ttf_parser::Face::parse(&exported, 0).map_err(|e| e.to_string())?;
+            let b = face.glyph_index('B').ok_or("Missing B")?;
+            assert_eq!((face.glyph_hor_advance(b), face.glyph_hor_side_bearing(b)), (Some(610), Some(-30)));
+            assert!(import(&bytes, "AA").is_err());
+            assert!(import(&bytes, "Z").is_err());
+        }
+        Ok(())
+    }
+}

@@ -88,8 +88,32 @@ fn quadratic(path: &BezPath) -> Result<BezPath, String> {
     Ok(out)
 }
 
-fn outline(path: &BezPath) -> Result<SimpleGlyph, String> {
+pub(crate) fn outline(path: &BezPath) -> Result<SimpleGlyph, String> {
     checked_glyph(SimpleGlyph::from_bezpath(&quadratic(path)?).map_err(|e| format!("Invalid outline: {e:?}"))?)
+}
+
+pub(crate) fn place_bearing(mut glyph: SimpleGlyph, bearing: Option<&i16>) -> Result<SimpleGlyph, String> {
+    if let Some(&bearing) = bearing {
+        let delta = bearing_translation(&glyph, bearing);
+        let right = i32::from(glyph.bbox.x_max) + delta;
+        if !(-16000..=16000).contains(&right) {
+            return Err("Keep outlines within 16,000 units of the origin.".into());
+        }
+        for contour in &mut glyph.contours {
+            let mut points = Vec::from(std::mem::take(contour));
+            for point in &mut points {
+                point.x = (i32::from(point.x) + delta) as i16;
+            }
+            *contour = points.into();
+        }
+        glyph.bbox.x_min = bearing;
+        glyph.bbox.x_max = right as i16;
+    }
+    Ok(glyph)
+}
+
+pub(crate) fn bearing_translation(glyph: &SimpleGlyph, bearing: i16) -> i32 {
+    i32::from(bearing) - i32::from(glyph.bbox.x_min)
 }
 
 pub(crate) fn masters(a: &BezPath, b: &BezPath) -> Result<(SimpleGlyph, SimpleGlyph), String> {
@@ -313,12 +337,14 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
     let mut right = 600 - bounds.x_max;
     for (&ch, (path, width)) in letters.iter() {
         let bbox = if cff {
-            crate::font_formats::cubic_bounds(path).map_err(|e| format!("{e}\n{ch}"))?
+            let path = crate::font_formats::cff_outline(path, letters.plan.bearings.get(&ch).copied())?;
+            crate::font_formats::cubic_bounds(&path).map_err(|e| format!("{e}\n{ch}"))?
         } else {
             let g = match letters.plan.masters.get(&ch) {
                 Some(master) => masters(path, &letters[master].0).map(|(regular, _)| regular),
                 None => outline(path),
             }
+            .and_then(|glyph| place_bearing(glyph, letters.plan.bearings.get(&ch)))
             .map_err(|e| format!("{e}\n{ch}"))?;
             points = points.max(g.contours.iter().map(|c| c.len()).sum::<usize>());
             contours = contours.max(g.contours.len());
@@ -328,7 +354,8 @@ fn sfnt(letters: &Letters, family: &str, pairs: &str, flavor: Flavor) -> Result<
         bounds = bounds.union(bbox);
         right = right.min((*width as i16).saturating_sub(bbox.x_max));
         ids.insert(ch, metrics.len() as u16);
-        metrics.push(LongMetric::new(*width, bbox.x_min));
+        let bearing = letters.plan.bearings.get(&ch).copied().unwrap_or(bbox.x_min);
+        metrics.push(LongMetric::new(*width, bearing));
     }
     let count = metrics.len() as u16;
     let (glyf, loca, format) = builder.build();

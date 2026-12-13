@@ -12,6 +12,15 @@ pub struct Features {
     pub weight_masters: String,
     pub preview_weight: u16,
     pub preview_alternate: u8,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub glyph_metrics: BTreeMap<char, GlyphMetrics>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct GlyphMetrics {
+    pub advance: u16,
+    pub left_bearing: i16,
 }
 
 impl Default for Features {
@@ -23,6 +32,7 @@ impl Default for Features {
             weight_masters: String::new(),
             preview_weight: 400,
             preview_alternate: 0,
+            glyph_metrics: BTreeMap::new(),
         }
     }
 }
@@ -33,6 +43,7 @@ pub(crate) struct Plan {
     pub alternates: BTreeMap<char, Vec<char>>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
     pub masters: BTreeMap<char, char>,
+    pub bearings: BTreeMap<char, i16>,
 }
 
 use write_fonts::{
@@ -78,9 +89,7 @@ impl Features {
             return Err("Use a preview weight from 400 to 900 and an alternate index from 0 to 32.".into());
         }
         let glyph = |s: &str| -> Result<char, String> {
-            let mut it = s.chars();
-            let c = it.next().filter(|c| letters.contains_key(c) && it.next().is_none()).ok_or_else(|| format!("Use one mapped character.\n{s}"))?;
-            Ok(c)
+            one_char(s).filter(|c| letters.contains_key(c)).ok_or_else(|| format!("Use one mapped character.\n{s}"))
         };
         let mut plan = Plan::default();
         for (seq, dst) in rules(&self.ligatures)? {
@@ -142,9 +151,64 @@ impl Features {
                 return Err("Map each regular glyph to one different heavy glyph.".into());
             }
         }
+        self.apply_metrics(letters)?;
+        plan.bearings.extend(self.glyph_metrics.iter().map(|(&ch, metric)| (ch, metric.left_bearing)));
         letters.plan = plan;
         Ok(())
     }
+
+    fn apply_metrics(&self, letters: &mut Letters) -> Result<(), String> {
+        for (&character, metric) in &self.glyph_metrics {
+            if !letters.contains_key(&character) || metric.advance > 16000 || !(-16000..=16000).contains(&metric.left_bearing) {
+                return Err(format!("Use a mapped glyph and metrics within 16,000 font units.\n{character}"));
+            }
+        }
+        for (&character, metric) in &self.glyph_metrics {
+            if let Some((_, advance)) = letters.glyphs.get_mut(&character) {
+                *advance = metric.advance;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn metric_masters(&self) -> Result<BTreeMap<char, char>, String> {
+        let mut masters = BTreeMap::new();
+        for (base, heavy) in rules(&self.weight_masters)? {
+            if let (Some(base), Some(heavy)) = (one_char(base), one_char(heavy)) {
+                masters.insert(base, heavy);
+            }
+        }
+        Ok(masters)
+    }
+
+    pub fn default_bearing(&self, letters: &Letters, ch: char) -> Result<i16, String> {
+        let (path, _) = letters.get(&ch).ok_or("Enter one mapped character.")?;
+        let masters = self.metric_masters()?;
+        let outline = if let Some((heavy, _)) = masters.get(&ch).and_then(|master| letters.get(master)) {
+            crate::font_design::masters(path, heavy)?.0
+        } else {
+            crate::font_design::outline(path)?
+        };
+        Ok(outline.bbox.x_min)
+    }
+
+    pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
+        self.apply_metrics(letters)?;
+        let sampled: std::collections::BTreeSet<_> = sample.chars().collect();
+        for ch in sampled {
+            let Some(metric) = self.glyph_metrics.get(&ch) else { continue };
+            let bearing = self.default_bearing(letters, ch)?;
+            let offset = f64::from(metric.left_bearing) - f64::from(bearing);
+            letters.glyphs.get_mut(&ch).ok_or("Enter one mapped character.")?.0.apply_affine(craft_geom::Affine::translate((offset, 0.)));
+        }
+        Ok(())
+    }
+}
+
+fn one_char(text: &str) -> Option<char> {
+    let mut chars = text.chars();
+    let ch = chars.next()?;
+    chars.next().is_none().then_some(ch)
 }
 
 fn weight_deltas(letters: &Letters, base: char, master: char) -> Result<Vec<GlyphDelta>, String> {
@@ -156,6 +220,8 @@ fn weight_deltas(letters: &Letters, base: char, master: char) -> Result<Vec<Glyp
         return Err(format!("Match the winding of corresponding weight contours.\n{base}={master}"));
     }
     let (a, b) = crate::font_design::masters(a, b)?;
+    let a = crate::font_design::place_bearing(a, letters.plan.bearings.get(&base))?;
+    let b = crate::font_design::place_bearing(b, letters.plan.bearings.get(&master))?;
     if a.contours.len() != b.contours.len() {
         return Err(invalid());
     }
