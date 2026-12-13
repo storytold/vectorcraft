@@ -913,6 +913,8 @@ impl VectorcraftApp {
         if shown.screen_mode != given {
             self.ui.follow_screen_mode(shown.screen_mode);
         }
+        // The shell's current visibility is available only after its pass, including Tab hiding.
+        panels::properties::cancel_hidden_focus(self);
         panels::learn::locate::tidy(self, &ctx);
         crate::doc_windows::show(self, ui);
         export_progress::show(self, ui);

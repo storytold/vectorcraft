@@ -1473,6 +1473,31 @@ fn a_location_scrub_committed_by_clear_history_shows_the_same_stop_in_the_ramp_a
     );
 }
 
+/// When Clear History commits a Location scrub and Reverse Gradient runs in the next panel pass, that pass settles the
+/// selection against the reversed stops, and the ramp and fields show the moved stop in the reversed list.
+#[test]
+fn a_location_scrub_committed_by_clear_history_then_reversed_shows_the_moved_stop() {
+    let mut rig = rig_with_stop(&four_stops(), 1);
+    apply_location(&mut rig.app(), &location_gesture(40.0, &[50.0]), true);
+    let reverse = rig.target("Reverse Gradient");
+    rig.fixture.press(&reverse);
+    rig.app().run("edit.clearHistory", json!({})).unwrap();
+    // The pass that reverses the gradient is the frame's last, as when egui has no pass left to run it again.
+    rig.fixture.ctx().options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    rig.fixture.release(&reverse);
+    assert_eq!(rig.fixture.passes(), 1, "the release frame runs one pass");
+    let (stops, selected) = stops_and_selection(&rig.app());
+    let expected = vec![(0.0, "#000000".to_owned()), (40.0, "#404040".to_owned()), (50.0, "#808080".to_owned()), (100.0, "#ffffff".to_owned())];
+    assert_eq!((stops, selected), (expected, Some(2)), "the moved #808080 stop is selected at 50 percent in the reversed list");
+    assert_eq!(rig.number("Location"), Some(50.0), "the fields show the moved stop, not the #404040 stop at its old index");
+    let marked = |name: &str| rig.fixture.tree().selected_of(rig.target(name).node) == Some(true);
+    assert_eq!(
+        (marked("Color stop 2 of 4"), marked("Color stop 3 of 4")),
+        (false, true),
+        "the ramp marks the moved stop in the reversed list in the same pass"
+    );
+}
+
 /// Restoring a Location preview keeps the original stop selected when the moved stop matched a neighbor.
 #[test]
 fn a_rolled_back_location_scrub_keeps_the_original_stop_selected() {

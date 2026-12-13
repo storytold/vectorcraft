@@ -17,22 +17,27 @@ pub(crate) struct OpenScope {
     scope: UndoScope,
     /// The scope's document ([`vectorcraft_engine::DocState::uid`]).
     uid: Option<u64>,
-    /// The journal's length when the scope began.
-    start: usize,
     /// The journal's length and [`vectorcraft_engine::Journal::rewrites`] after the gesture's last
     /// run, or when the scope began.
     journaled: (usize, u64),
     /// The document and its selection as the gesture's last run, or the scope's start, left them.
     seen: Option<(Arc<Document>, Selection)>,
     /// The commands other callers ran in the scope that changed its document or selection, in order.
-    others: Vec<JournalEntry>,
-    /// Whether a change landed in the scope that a cancel cannot run again. That is the case for:
+    others: Vec<OtherEdit>,
+    /// Whether a change landed in the scope that cannot run again. That is the case for:
     /// - a change that journaled nothing;
     /// - journal entries changed, removed or already let go;
     /// - a command run while another document was active;
     /// - several commands between two of the gesture's runs that changed the document;
     /// - a command that [`replayable_entry`] does not list.
     unplayable: bool,
+}
+
+/// A command and the document effects it must reproduce when replayed without the gesture.
+struct OtherEdit {
+    entry: JournalEntry,
+    before: Arc<Document>,
+    after: Arc<Document>,
 }
 
 /// The journal's length and [`vectorcraft_engine::Journal::rewrites`].
@@ -46,9 +51,11 @@ fn doc_state(app: &VectorcraftApp, uid: Option<u64>) -> Option<(Arc<Document>, S
     Some((st.doc.clone(), st.selection.clone()))
 }
 
-/// Whether a cancel may run journal entry `command` again: a paint or stroke command, whose
-/// effects besides the document are the paint state that [`cancel_scope`] puts back after the
-/// replays. A scope with any other command run in it keeps every edit.
+/// Whether ending a scope may run journal entry `command` again: a paint or stroke command, whose
+/// effects besides the document are the paint state that
+/// [`vectorcraft_engine::Session::replay_paint_scope`] puts back after the replays.
+/// The document writes must also match their original effects. A scope with any other
+/// command run in it keeps every edit.
 fn replayable_entry((command, _): &JournalEntry) -> bool {
     matches!(
         command.as_str(),
@@ -67,7 +74,7 @@ fn replayable_entry((command, _): &JournalEntry) -> bool {
 /// Notes in the scope of gesture `id` the command another caller ran since the gesture's last run
 /// when it changed the scope's document or selection, and any change that cannot run again
 /// ([`OpenScope::unplayable`]). A command that left the document and its selection as they were
-/// keeps its effect through a cancel and is not run again; when it is not one [`replayable_entry`]
+/// keeps its effect when the scope ends and is not run again; when it is not one [`replayable_entry`]
 /// lists and an earlier command is to run again, the scope keeps every edit.
 fn note_other_edits(app: &mut VectorcraftApp, id: &GestureId) {
     let Some((uid, (len, rewrites))) = app.edit_scopes.get(id).map(|open| (open.uid, open.journaled)) else { return };
@@ -86,8 +93,8 @@ fn note_other_edits(app: &mut VectorcraftApp, id: &GestureId) {
     let unlisted = entries.iter().any(|entry| !replayable_entry(entry));
     if rewritten || (unlisted && (changed || !open.others.is_empty())) || (changed && (ran != 1 || elsewhere)) {
         open.unplayable = true;
-    } else if changed {
-        open.others.extend(entries);
+    } else if changed && let (Some((before, _)), Some((after, _))) = (&open.seen, &now) {
+        open.others.push(OtherEdit { entry: entries[0].clone(), before: before.clone(), after: after.clone() });
     }
     open.journaled = (now_len, now_rewrites);
     open.seen = now;
@@ -248,7 +255,7 @@ pub(crate) fn apply_event<V: Clone>(
                 let uid = app.session.active().map(|st| st.uid);
                 let journaled = journal_mark(app);
                 let seen = doc_state(app, uid);
-                app.edit_scopes.insert(*id, OpenScope { scope, uid, start: journaled.0, journaled, seen, others: vec![], unplayable: false });
+                app.edit_scopes.insert(*id, OpenScope { scope, uid, journaled, seen, others: vec![], unplayable: false });
             }
         }
         EditEvent::Update { id, value, .. } => {
@@ -267,9 +274,19 @@ pub(crate) fn apply_event<V: Clone>(
         }
         EditEvent::Commit { id, after, .. } => {
             app.open_preview.take_if(|open| open.id == *id);
-            apply(app, after, Live::Released);
-            if scoped && let Some(open) = app.edit_scopes.remove(id) {
-                app.session.end_undo_scope(open.scope, false);
+            let open = if scoped {
+                note_other_edits(app, id);
+                app.edit_scopes.remove(id)
+            } else {
+                None
+            };
+            match open {
+                Some(open) if !open.others.is_empty() => commit_scope(app, open, after, apply),
+                Some(open) => {
+                    apply(app, after, Live::Released);
+                    app.session.end_undo_scope(open.scope, false);
+                }
+                None => apply(app, after, Live::Released),
             }
         }
         EditEvent::Cancel { id, reason, .. } => {
@@ -292,39 +309,89 @@ pub(crate) fn apply_event<V: Clone>(
 /// The commands other callers ran in the scope then run again, in order, each as its own undo
 /// step. The step stays, with every edit in it, when the document moved under the gesture
 /// (`reason`), when another change landed in the scope that cannot run again
-/// ([`OpenScope::unplayable`]), or when another document is active. Replays leave the session's
-/// paint defaults, active proxy, and remembered colors as they were immediately before the cancel.
+/// ([`OpenScope::unplayable`]), when replay would need another document to be active, or when it
+/// cannot reproduce the original effects, or rollback would cut another document's journal entries.
+/// Replays leave the session's paint defaults, active proxy, and remembered colors as they were
+/// immediately before the cancel.
 fn cancel_scope(app: &mut VectorcraftApp, open: OpenScope, reason: CancelReason) {
-    let elsewhere = app.session.active().map(|st| st.uid) != open.uid;
-    if reason.document_moved() || open.unplayable || (elsewhere && !open.others.is_empty()) {
+    if reason.document_moved() {
         app.session.end_undo_scope(open.scope, false);
-        return;
+    } else if let Some(open) = take_back_scope(app, open) {
+        app.session.end_undo_scope(open.scope, false);
     }
-    // The session state that [`replayable_entry`]'s commands change besides the document, as the
-    // other callers left it: the replays leave it as it is now.
-    let retained = (!open.others.is_empty()).then(|| {
-        let s = &app.session;
-        (s.paint.clone(), s.fill_active, s.last_solid, s.last_gradient.clone(), s.recent_colors.clone())
-    });
-    app.session.end_undo_scope(open.scope, true);
-    // Entries the cancel left in the journal (commands in other documents) ran outside the scope's
-    // step and stay as they are.
-    let mut kept = app.session.journal.since(open.start).to_vec().into_iter().peekable();
-    let mut failed = None;
-    for (command, params) in open.others {
-        if kept.next_if(|entry| entry.0 == command && entry.1 == params).is_some() {
-            continue;
+}
+
+/// Ends the scope `open` of a gesture that committed with value `after` while other callers ran
+/// commands in it ([`OpenScope::others`]): the scope's undo step is taken back, those commands run
+/// again, in order, each as its own undo step, and `after` is then applied as the gesture's one
+/// step. When those commands cannot run again ([`OpenScope::unplayable`], or another document is
+/// active, rollback would cut another document's journal entries, or replay fails or changes its
+/// effects), `after` is applied and the scope's step keeps every edit.
+fn commit_scope<V>(app: &mut VectorcraftApp, open: OpenScope, after: &V, apply: &mut impl FnMut(&mut VectorcraftApp, &V, Live)) {
+    match take_back_scope(app, open) {
+        None => {
+            let scope = app.session.begin_undo_scope();
+            apply(app, after, Live::Released);
+            if let Some(scope) = scope {
+                app.session.end_undo_scope(scope, false);
+            }
         }
-        if let Err(e) = app.replay(&command, params) {
-            failed.get_or_insert(e);
+        Some(open) => {
+            apply(app, after, Live::Released);
+            app.session.end_undo_scope(open.scope, false);
         }
     }
-    if let Some((paint, fill_active, last_solid, last_gradient, recent_colors)) = retained {
-        let s = &mut app.session;
-        (s.paint, s.fill_active, s.last_solid, s.last_gradient, s.recent_colors) = (paint, fill_active, last_solid, last_gradient, recent_colors);
+}
+
+/// Takes back the undo step of scope `open` and runs the commands other callers ran in it again,
+/// in order, each as its own undo step. Replays leave the session's paint defaults, active proxy,
+/// and remembered colors as they were immediately before. Returns `open`, still open, when a
+/// change landed in the scope that cannot run again ([`OpenScope::unplayable`]), or when other
+/// callers ran commands in it and another document is active, rollback would cut another document's
+/// journal entries or leaves entries behind, or replay fails or changes its effects.
+fn take_back_scope(app: &mut VectorcraftApp, open: OpenScope) -> Option<OpenScope> {
+    let elsewhere = app.session.active().map(|st| st.uid) != open.uid;
+    if open.unplayable || (elsewhere && !open.others.is_empty()) {
+        return Some(open);
     }
-    if let Some(e) = failed {
-        app.status(e);
+    let entries: Vec<_> = open.others.iter().map(|other| other.entry.clone()).collect();
+    if !app.session.replay_paint_scope(open.scope.clone(), &entries, |i, before, after| {
+        let other = &open.others[i];
+        same_effect(&other.before, &other.after, before, after)
+    }) {
+        return Some(open);
+    }
+    app.sync_views();
+    None
+}
+
+/// Compare the writes, rather than just command names: every field changed by either run must
+/// end with the same value. Fields neither run changed may differ because the gesture is absent.
+/// Container shape changes are compared as a whole, conservatively keeping the combined step.
+fn same_effect(original_before: &Document, original_after: &Document, before: &Document, after: &Document) -> bool {
+    fn writes(a: &serde_json::Value, b: &serde_json::Value, c: &serde_json::Value, d: &serde_json::Value) -> bool {
+        use serde_json::Value;
+        if (a == b && c == d) || b == d {
+            return true;
+        }
+        match (a, b, c, d) {
+            (Value::Object(a), Value::Object(b), Value::Object(c), Value::Object(d))
+                if a.keys().eq(b.keys()) && a.keys().eq(c.keys()) && a.keys().eq(d.keys()) =>
+            {
+                a.iter().all(|(k, a)| writes(a, &b[k], &c[k], &d[k]))
+            }
+            (Value::Array(a), Value::Array(b), Value::Array(c), Value::Array(d))
+                if a.len() == b.len() && a.len() == c.len() && a.len() == d.len() =>
+            {
+                a.iter().zip(b).zip(c).zip(d).all(|(((a, b), c), d)| writes(a, b, c, d))
+            }
+            _ => false,
+        }
+    }
+    let values = [original_before, original_after, before, after].map(serde_json::to_value);
+    match values {
+        [Ok(a), Ok(b), Ok(c), Ok(d)] => writes(&a, &b, &c, &d),
+        _ => false,
     }
 }
 
@@ -726,6 +793,108 @@ mod tests {
         assert_eq!(a.session.fill_active, fill_active, "the later proxy focus stays");
         assert_eq!(a.run("paint.recent", json!({})).unwrap(), recent, "the last paints and recent color order stay");
         assert_eq!(stroke_and_fill(&a, uid, id), (stroke, filled), "the stroke goes back and the fill stays");
+    }
+
+    /// A committed scope gesture keeps a paint command another caller ran meanwhile as that
+    /// command's own undo step, before the gesture's step, whether the command ran between two of
+    /// the gesture's runs or after the last one.
+    #[test]
+    fn a_committed_scope_keeps_an_edit_made_by_another_command_meanwhile_as_its_own_step() {
+        let red = json!({"color": "#ff0000"});
+        for late in [false, true] {
+            let (mut a, uid, id) = rectangle_app();
+            let (stroke, fill) = stroke_and_fill(&a, uid, id);
+            let base = steps(&a);
+            feed_stroke(&mut a, &[begin(1), update(1, 4.0)]);
+            if late {
+                feed_stroke(&mut a, &[update(1, 5.0)]);
+            }
+            a.run("paint.setFill", red.clone()).unwrap();
+            let filled = stroke_and_fill(&a, uid, id).1;
+            assert_ne!(filled, fill);
+            if !late {
+                feed_stroke(&mut a, &[update(1, 5.0)]);
+            }
+            feed_stroke(&mut a, &[commit(1, 6.0)]);
+            let committed = stroke_and_fill(&a, uid, id);
+            assert_ne!(committed.0, stroke, "the gesture's stroke stays (late: {late})");
+            assert_eq!(committed.1, filled, "the fill stays (late: {late})");
+            assert_eq!(steps(&a), base + 2, "the fill and the gesture are two steps (late: {late})");
+            a.run("edit.undo", json!({})).unwrap();
+            assert_eq!(stroke_and_fill(&a, uid, id), (stroke.clone(), filled.clone()), "Undo takes back the gesture alone (late: {late})");
+            a.run("edit.undo", json!({})).unwrap();
+            assert_eq!(stroke_and_fill(&a, uid, id), (stroke, fill), "a second Undo takes back the fill (late: {late})");
+        }
+
+        // A change that cannot run again keeps one step with every edit in it.
+        let (mut a, uid, id) = rectangle_app();
+        let original = stroke_and_fill(&a, uid, id);
+        let base = steps(&a);
+        let center =
+            |a: &VectorcraftApp| a.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().center();
+        let start = center(&a);
+        feed_stroke(&mut a, &[begin(1), update(1, 4.0)]);
+        a.run("paint.setFill", red).unwrap();
+        a.run("object.move", json!({"dx": 7, "dy": 0})).unwrap();
+        feed_stroke(&mut a, &[commit(1, 6.0)]);
+        assert_eq!(center(&a).x, start.x + 7.0, "the move stays");
+        assert_eq!(steps(&a), base + 1, "the step keeps every edit");
+        a.run("edit.undo", json!({})).unwrap();
+        assert_eq!(stroke_and_fill(&a, uid, id), original, "one Undo takes back the stroke and the fill");
+        assert_eq!(center(&a), start, "and the move");
+    }
+
+    /// A replay may succeed with different effects or fail after earlier commands already replayed.
+    /// Both outcomes keep the original document, history, journal and paint state on Commit and Escape.
+    fn check_dependent_scope_edit(command: &str) {
+        for committed in [false, true] {
+            let (mut a, uid, id) = rectangle_app();
+            let other = a.run("shape.rectangle", json!({"x": 50, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+            a.run("select.set", json!({"ids": [id]})).unwrap();
+            a.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+            a.run("appearance.removeItem", json!({"index": 1})).unwrap();
+            let original = a.session.active().unwrap().doc.clone();
+            let base = steps(&a);
+            let profile = |app: &mut VectorcraftApp, _: &f64, _: Live| {
+                app.run("stroke.set", json!({"profile": "lens"})).unwrap();
+            };
+            for event in [begin(1), update(1, 1.0)] {
+                apply_event(&mut a, &event, &EditPath::Scope, &mut { profile });
+            }
+            // This independent fill must be rolled back too if the next replay fails.
+            a.run("paint.setFill", json!({"id": other, "color": "#0000ff"})).unwrap();
+            apply_event(&mut a, &update(1, 1.0), &EditPath::Scope, &mut { profile });
+            let params = if command == "stroke.set" { json!({"id": id, "item": 1, "weight": 8}) } else { json!({}) };
+            a.run(command, params).unwrap();
+            let expected = a.session.active().unwrap().doc.clone();
+            let journal = a.session.journal.clone();
+            let paint = a.session.paint.clone();
+            let remembered = (a.session.fill_active, a.session.last_solid, a.session.last_gradient.clone(), a.session.recent_colors.clone());
+            let event = if committed { commit(1, 1.0) } else { escape() };
+            apply_event(&mut a, &event, &EditPath::Scope, &mut { profile });
+            assert_eq!(a.session.active().unwrap().doc, expected, "{command}, committed: {committed}");
+            assert!(a.session.journal.iter().take(journal.iter().len()).eq(journal.iter()), "the original journal entries survive unchanged");
+            assert_eq!(a.session.journal.len(), journal.len() + usize::from(committed), "only Commit adds its final profile command");
+            assert_eq!(a.session.paint, paint, "the original defaults survive");
+            assert_eq!((a.session.fill_active, a.session.last_solid, a.session.last_gradient.clone(), a.session.recent_colors.clone()), remembered);
+            assert_eq!(steps(&a), base + 1, "dependent edits keep the combined step");
+            a.run("edit.undo", json!({})).unwrap();
+            assert_eq!(a.session.active().unwrap().doc, original, "Undo restores the original artwork in {uid}");
+            a.run("edit.redo", json!({})).unwrap();
+            assert_eq!(a.session.active().unwrap().doc, expected, "Redo restores every original edit");
+        }
+    }
+
+    #[test]
+    fn scope_replay_preserves_dependent_edits() {
+        for command in ["paint.swap", "stroke.weightUp"] {
+            check_dependent_scope_edit(command);
+        }
+    }
+
+    #[test]
+    fn scope_replay_recovers_partial_failure() {
+        check_dependent_scope_edit("stroke.set");
     }
 
     /// A canceled scope gesture keeps its step with every edit in it when another caller ran a
