@@ -1504,7 +1504,8 @@ impl Tool for SelectionTool {
                     (a, self.guides) = t.snap_scale(cx, &bx, handle, a, m.shift, m.alt);
                 }
                 let nr = a.transform_rect_bbox(bx.rect);
-                self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(nr.width(), nr.height())));
+                let (w, h) = bx.shown_size(nr);
+                self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(w, h)));
                 // With Use Preview Bounds the box is the visual box, whose margins around the art
                 // (strokes, geometry effects) scale with it or stay. `object.setBounds` then gives the
                 // visual box the dragged size and keeps its opposite handle (with Alt, its center)

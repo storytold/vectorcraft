@@ -103,10 +103,11 @@ fn rotation_field_shows_the_angle_the_box_keeps() {
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
     app.run("object.rotate", json!({"angle": 45, "absolute": true})).unwrap();
     let mut p = panel(app);
-    // The angle stays, and W/H are the rectangle's own sides.
+    // The angle stays, and W/H are the size the rectangle takes on the page, wider than either of its sides.
     let bx = p.app().selection_box().unwrap();
     assert!((degrees(&p, "Rotate").unwrap() - bx.angle).abs() < 0.05);
-    assert_eq!((p.value("Width"), p.value("Height")), (Some(pt(bx.rect.width())), Some(pt(bx.rect.height()))));
+    let page = 150.0 / 2f64.sqrt();
+    assert_eq!((p.value("Width"), p.value("Height")), (Some(pt(page)), Some(pt(page))));
     p.app().run("object.resetBoundingBox", json!({})).unwrap();
     p.frame();
     assert_eq!(degrees(&p, "Rotate"), Some(0.0));
@@ -1166,6 +1167,36 @@ fn use_registration_point_for_symbol_follows_a_transformed_instance() {
             assert_ne!(p.app().session.active().unwrap().revision, before, "{case}: {flip} flipped");
             assert!(near(registration(&p.app(), id), q), "{case}: {flip} about {q:?}, now {:?}", registration(&p.app(), id));
         }
+    }
+}
+
+/// Use Registration Point for Symbol: a W typed for an instance, square to the page or turned by 30°, keeps its
+/// registration point in place and gives the width on the page, also with Use Preview Bounds measuring a stroke that
+/// does not scale.
+#[test]
+fn a_typed_size_keeps_the_registration_point_in_place() {
+    let registration = |app: &VectorcraftApp, id: u64| match &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind {
+        NodeKind::SymbolInstance { xf, .. } => *xf * craft_geom::Point::new(-vectorcraft_doc::SYMBOL_HALF, -vectorcraft_doc::SYMBOL_HALF),
+        k => panic!("not an instance: {k:?}"),
+    };
+    for (turn, preview) in [(0.0, true), (30.0, false), (30.0, true)] {
+        let case = format!("{turn}°, preview bounds {preview}");
+        let mut app = new_app();
+        app.run("shape.rectangle", json!({"x": 100, "y": 50, "width": 80, "height": 40})).unwrap();
+        app.run("stroke.set", json!({"weight": 10})).unwrap();
+        let id = app.run("symbol.new", json!({"name": "Corner", "registration": 0})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        app.run("object.rotate", json!({"angle": turn})).unwrap();
+        app.run("prefs.set", json!({"key": "useRegistrationPointForSymbol", "value": true})).unwrap();
+        set_pref(&mut app, "usePreviewBounds", preview);
+        let q = registration(&app, id);
+        let mut p = panel(app);
+        let before = p.app().session.active().unwrap().revision;
+        p.type_into("Width", "150");
+        assert_ne!(p.app().session.active().unwrap().revision, before, "{case}: sized");
+        let now = registration(&p.app(), id);
+        assert!((now - q).hypot() < 1e-6, "{case}: kept {q:?}, now {now:?}");
+        assert_eq!(p.value("Width"), Some(pt(150.0)), "{case}: the width on the page");
     }
 }
 

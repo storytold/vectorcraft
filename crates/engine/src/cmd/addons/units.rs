@@ -10,8 +10,7 @@
 mod tests;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{OrientedBox, Unit, arithmetic_signs, finite_in_every_unit};
-use vectorcraft_render::effects;
+use vectorcraft_doc::{Unit, arithmetic_signs, finite_in_every_unit};
 
 use super::super::{CommandSpec, always, bad, cmd, has_selection};
 use crate::{Result, Session};
@@ -42,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Selection Size in Units",
             [],
             None,
-            "{} the selection's width and height as the Transform panel shows them (its bounding box, rotated with rotated objects; with Use Preview Bounds, the visual bounds; with anchor points selected (Direct Selection), the box around those points), each as addon.units.convert gives it → {width: {points, units}, height: {points, units}}",
+            "{} the selection's width and height as the Transform panel shows them (its bounds square to the page, also when it is rotated; with Use Preview Bounds, the visual bounds; with anchor points selected (Direct Selection), the box around those points), each as addon.units.convert gives it → {width: {points, units}, height: {points, units}}",
             has_selection,
             selection_size
         ),
@@ -113,12 +112,6 @@ fn clipped(s: &str) -> String {
 }
 
 fn selection_size(s: &mut Session, _: &Value) -> Result<Value> {
-    let st = s.doc()?;
-    let measure = s.bounds_measure();
-    let b = match effects::preview::anchor_bounds_with(&st.selection, &st.doc, measure) {
-        Some(r) => Some(OrientedBox::aligned(r)),
-        None => s.transform_box(&st.selection.objects),
-    };
-    let b = b.ok_or_else(|| bad(SELECTION_SIZE, "nothing selected"))?;
-    Ok(json!({ "width": in_every_unit(b.rect.width()), "height": in_every_unit(b.rect.height()) }))
+    let b = s.selection_page_bounds().ok_or_else(|| bad(SELECTION_SIZE, "nothing selected"))?;
+    Ok(json!({ "width": in_every_unit(b.width()), "height": in_every_unit(b.height()) }))
 }

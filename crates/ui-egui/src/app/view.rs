@@ -450,7 +450,7 @@ impl VectorcraftApp {
 impl VectorcraftApp {
     /// The selection's bounding box, rotated with rotated objects ([`Session::transform_box`]); with
     /// anchors selected with Direct Selection, the box around them square to the page, which
-    /// `object.setBounds` then edits (#1824). The canvas and the transform fields read it every
+    /// `object.setBounds` then edits (#1824). The canvas and the Rotate field read it every
     /// frame: it is measured once per revision.
     pub fn selection_box(&mut self) -> Option<vectorcraft_doc::OrientedBox> {
         let st = self.session.active()?;
@@ -467,6 +467,29 @@ impl VectorcraftApp {
         };
         self.canvas.selection_box = Some((key, b));
         b
+    }
+
+    /// The selection's box square to the page, measured as [`Self::selection_box`] measures it
+    /// ([`vectorcraft_engine::Session::selection_page_bounds`]): the box whose size the X, Y, W and H fields and the
+    /// Info panel show, and whose reference points the fields measure from unless a symbol's registration point stands
+    /// in ([`crate::panels::transform::panel_reference`]). Objects turned together are measured once more per revision;
+    /// any other selection's bounding box is square to the page already.
+    pub fn selection_page_box(&mut self) -> Option<vectorcraft_doc::OrientedBox> {
+        let b = self.selection_box()?;
+        if b.angle == 0.0 {
+            return Some(b);
+        }
+        let st = self.session.active()?;
+        let key = (st.uid, st.revision, self.session.bounds_measure());
+        let r = match self.canvas.selection_page_bounds {
+            Some((k, r)) if k == key => r,
+            _ => {
+                let r = self.session.selection_page_bounds();
+                self.canvas.selection_page_bounds = Some((key, r));
+                r
+            }
+        };
+        r.map(vectorcraft_doc::OrientedBox::aligned)
     }
 
     /// The selection's visual bounds (strokes included, effects left out), square to the page:

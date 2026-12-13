@@ -421,7 +421,8 @@ impl ShapeTool {
                 let (a, guides) = snap.snap_scale(cx, bx, *handle, a, m.shift, m.alt);
                 self.guides = guides;
                 let nr = a.transform_rect_bbox(bx.rect);
-                self.measure = cx.transform_tools_guides.then(|| (ev.pos, cx.size_label(nr.width(), nr.height())));
+                let (w, h) = bx.shown_size(nr);
+                self.measure = cx.transform_tools_guides.then(|| (ev.pos, cx.size_label(w, h)));
                 let [sx, _, _, sy, _, _] = a.as_coeffs();
                 let (cmd, mut params) = if !ev.backquote && cx.preview_bounds && sx > 0.0 && sy > 0.0 {
                     let reference = if m.alt { 4 } else { handle.opposite().reference() };

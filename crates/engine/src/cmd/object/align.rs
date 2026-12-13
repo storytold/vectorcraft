@@ -6,7 +6,7 @@ use super::{
 use vectorcraft_doc::{NodeKind, TextKind};
 
 impl Session {
-    /// The bounds of `ids` the Transform panel and the bounding box measure: with Use Preview
+    /// The bounds of `ids` square to the page, as the Transform panel measures them: with Use Preview
     /// Bounds on, visual bounds as drawn (strokes and geometry effects included, see
     /// [`effects::preview`]), else geometric bounds; with Measure Type by Glyph Bounds on, point
     /// type by the ink of its glyphs ([`Session::bounds_measure`]).
@@ -17,6 +17,14 @@ impl Session {
     /// box, see [`Document::oriented_bounds`]).
     pub fn transform_box(&self, ids: &[NodeId]) -> Option<OrientedBox> {
         effects::preview::oriented_bounds_with(&self.doc().ok()?.doc, ids, self.bounds_measure())
+    }
+    /// The box of the selection square to the page, whose size the Transform, Properties, Control bar and Info
+    /// fields show, and whose reference points they measure from (unless a symbol's registration point stands in): the box around the anchors selected with Direct Selection
+    /// when there are some, else [`Session::transform_bounds`] of the selected objects. `None` with
+    /// nothing selected.
+    pub fn selection_page_bounds(&self) -> Option<Rect> {
+        let st = self.active()?;
+        effects::preview::anchor_bounds_with(&st.selection, &st.doc, self.bounds_measure()).or_else(|| self.transform_bounds(&st.selection.objects))
     }
     /// How the bounding box, the Transform panel and `object.setBounds` measure objects: Use
     /// Preview Bounds, and point type by its glyphs with Measure Type by Glyph Bounds

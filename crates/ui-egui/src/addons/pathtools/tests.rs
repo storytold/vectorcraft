@@ -339,8 +339,8 @@ fn the_parametric_shape_panel_edits_the_selected_shape_or_the_tools_next_one() {
     assert!(id.is_none() && super::shape::plain_selected(&app));
 }
 
-/// The panel's W and H keep the point of the selection's box that the Transform panel and the
-/// Control bar share in place, as their own W and H do, on upright and turned shapes.
+/// The panel's W and H keep in place the reference point the Transform panel and the Control bar
+/// share, on the bounding box rotated with the shape, on upright and turned shapes.
 #[test]
 fn the_parametric_shape_panels_size_fields_keep_the_shared_reference_point() {
     for (refi, rotation) in [(0usize, 0.0), (8, 0.0), (2, 30.0), (0, 180.0)] {

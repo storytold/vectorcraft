@@ -45,6 +45,12 @@ impl OrientedBox {
     pub fn reference_point(&self, index: usize) -> Point {
         self.to_doc() * craft_geom::reference_point(self.rect, index)
     }
+    /// The width and height to show beside the pointer for `r`, a rectangle of the turned frame: along the
+    /// frame's own axes, except that a frame turned a quarter, which is square to the page, gives them
+    /// as they lie on the page.
+    pub fn shown_size(&self, r: Rect) -> (f64, f64) {
+        if (self.angle.abs() - 90.0).abs() <= EPS_DEG { (r.height(), r.width()) } else { (r.width(), r.height()) }
+    }
     /// The corners on the page: top-left, top-right, bottom-right, bottom-left of the box itself.
     pub fn corners(&self) -> [Point; 4] {
         let r = self.rect;
@@ -215,6 +221,26 @@ mod tests {
         assert!(close(transformed_angle(170.0, rot(20.0)), -170.0));
         assert_eq!(transformed_angle(30.0, Affine::translate((5.0, 7.0))), 30.0);
         assert_eq!(transformed_angle(45.0, rot(-45.0)), 0.0);
+    }
+
+    /// The size beside the pointer swaps the box's sides at a quarter turn either way, and keeps them otherwise.
+    #[test]
+    fn the_shown_size_swaps_the_sides_at_a_quarter_turn() {
+        let r = Rect::new(0.0, 0.0, 100.0, 40.0);
+        let (near, past) = (90.0 + EPS_DEG / 2.0, 90.0 + EPS_DEG * 2.0);
+        for (angle, size) in [
+            (90.0, (40.0, 100.0)),
+            (-90.0, (40.0, 100.0)),
+            (near, (40.0, 100.0)),
+            (-near, (40.0, 100.0)),
+            (past, (100.0, 40.0)),
+            (-past, (100.0, 40.0)),
+            (0.0, (100.0, 40.0)),
+            (30.0, (100.0, 40.0)),
+            (180.0, (100.0, 40.0)),
+        ] {
+            assert_eq!(OrientedBox { angle, rect: Rect::ZERO }.shown_size(r), size, "{angle}°");
+        }
     }
 
     #[test]

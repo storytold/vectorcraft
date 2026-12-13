@@ -6239,9 +6239,9 @@ references: [View artwork](https://helpx.adobe.com/illustrator/using/viewing-art
 ## Info panel
 
 `info.readout` takes no params and returns what Window › Info shows for the selection and the tool in use:
-`{tool, width?, height?, readout?}`. `tool` is the active tool's id. `width` and `height` are the sides of the
-selection's bounding box in points (of the box around the anchors selected with Direct Selection when there are
-some), measured as the `usePreviewBounds` preference says, and are left out with nothing selected. `readout` is left
+`{tool, width?, height?, readout?}`. `tool` is the active tool's id. `width` and `height` are the selection's size
+on the page in points, square to the page also when its bounding box is rotated (of the box around the anchors
+selected with Direct Selection when there are some), measured as the `usePreviewBounds` preference says, and are left out with nothing selected. `readout` is left
 out unless the tool has something of its own to show:
 
 - `{kind: "drag", dx, dy, distance, angle}` while the Selection, Direct Selection or Group Selection tool moves the
@@ -11094,6 +11094,19 @@ records the `basis` used, so a recorded action replays in the same frame; a save
 journal entry recorded before it) plays along the page's axes, as it did when it was recorded. `object.transformAgain` repeats the transform's page matrix, also after Reset Bounding Box. The Scale
 and Reflect dialogs, the Transform and Properties panels' flips, the Scale tool and the Reflect tool's default axis
 and Shift steps follow the box the same way; a Reflect axis drawn with the tool is the line drawn on the page.
+
+The X, Y, W and H fields of the Transform panel, Properties and the Control bar and the Info panel's W and H measure the
+selection square to the page, also after a rotation: a 100 × 50 pt rectangle turned 90° shows W 50 and H 100, and
+turned 45° shows 106.066 × 106.066. The bounding box and its handles stay turned. The size shown beside the pointer
+while a handle scales the selection gives the box's own sides, swapped when the box is turned a quarter turn. A W or H typed there goes to `object.setBounds` with `basis: "page"`, which sets the size the
+selection takes on the page and keeps the reference point of the box square to the page in place. `basis?:
+"box"|"page"` defaults to `"box"`, the bounding box rotated with rotated objects; any other value is an error and
+changes nothing. With `"page"`, a size given for only one side scales along the page's axes, which slants art turned by
+an angle that is not a multiple of 90° unless `proportional` is on; in proportion, the side given gets its size and the
+other follows. `object.setBounds` also takes `origin: [x, y]`, a page point that stays in place instead of the
+reference point: with Use Registration Point for Symbol, a W or H typed for a symbol instance sends its registration
+point. Omitted or `null`, the reference point stays. `origin` with `x` or `y`, with anchor points selected and only
+they move (no `copy`, objects transformed), or other than two finite numbers is an error.
 With the Reflect tool, a plain click (a `pointer_gesture` `down` and `up` without Alt) sets the first point of an axis, and a second
 click reflects the selection across the line through both points as one `object.transform` and one undo step. An
 Alt-click opens the Reflect dialog and sets no axis, so the plain click after it sets a first point. With
@@ -15901,8 +15914,9 @@ Every object keeps the angle of its own axes (counter-clockwise degrees; `docume
 turn it with the object while its path geometry is still baked, so after a rotation the bounding box and its handles
 stay square to it, as in the reference app. `object.distort` turns it as the warp turns the object at its center
 (see Free Distort on a turned bounding box). `object.rotate {angle, absolute: true}` turns the selection to an angle
-(the Transform and Properties panels' Rotate field), and `object.setBounds` measures width, height and the reference
-point along the turned box (x, y stay page coordinates). Objects turned together share the box. A new group starts
+(the Transform and Properties panels' Rotate field), and `object.setBounds` with its default `basis: "box"` measures
+width, height and the reference point along the turned box (x, y stay page coordinates); the panels' X, Y, W and H
+send `basis: "page"` and measure the box square to the page. Objects turned together share the box. A new group starts
 square to the page. `object.rotateBoundingBox {angle}` turns the selection's box by `angle` without moving the art
 (`absolute: true` turns it to `angle`; the menu's Rotate Bounding Box… asks for the angle). Selected objects with
 different angles get one shared angle, and the objects inside them keep their angle relative to them. A path of a
@@ -18166,11 +18180,12 @@ outside 0 to 100,000 pt opens at the nearer end.
 
 The link between W and H in the Transform panel, the Properties panel and the Control bar is the
 `constrainProportions` preference (`prefs.get` / `prefs.set`). With it on, those fields send `proportional: true`
-to `object.setBounds`, which scales the other dimension by the same factor; agents pass `proportional` themselves.
+to `object.setBounds` with `basis: "page"`, which scales the other dimension by the same factor; agents pass
+`proportional` and `basis` themselves.
 
 ```json
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"constrainProportions","value":true}}}
-{"name":"run_command","arguments":{"command":"object.setBounds","params":{"width":200,"proportional":true}}}
+{"name":"run_command","arguments":{"command":"object.setBounds","params":{"width":200,"proportional":true,"basis":"page"}}}
 ```
 
 ## Transform panel menu
@@ -20124,8 +20139,8 @@ Commands:
 - `addon.pathtools.shape.set {id, …}` changes a parametric shape's numbers (the same keys; a new `kind` takes its own
   defaults for the values not given) and redraws it in place. With `reference` (0 to 8 on the 9-point grid of the
   bounding box as `object.setBounds` measures it, rotated with rotated objects) and no `center`, that point of the box
-  keeps its place, as with the Transform panel's W and H; with `center`, the shape's center moves to it; otherwise the shape's center stays. Snapping to the pixel
-  grid and an attachment to a path apply after that, as they do for the Transform panel's W and H, and can move the
+  keeps its place, as with `object.setBounds`; with `center`, the shape's center moves to it; otherwise the shape's center stays. Snapping to the pixel
+  grid and an attachment to a path apply after that, as they do for `object.setBounds`, and can move the
   point. A `reference` outside 0 to 8 is an error. A new center, size or rotation moves, scales or turns the object as
   a transform does: a linked opacity mask and placed gradients go with it, pattern tiles go with it when `patterns` (or
   General › Transform Pattern Tiles) is on, and strokes and effects scale when `strokes` (or Scale Strokes & Effects)
@@ -21491,8 +21506,8 @@ px, ft & in, m, yd, ft, Q, Ha) in that order, with the unit's key, its label, th
 text with it, rounded as the number fields round them (3 decimals in pt, px, picas, Q and Ha, 4 in the others). Pixels
 are points.
 
-`addon.units.selectionSize {}` gives the selection's width and height as the Transform panel shows them: the bounding
-box (rotated with rotated objects), the visual bounds with Use Preview Bounds, or the box around the selected anchor
+`addon.units.selectionSize {}` gives the selection's width and height as the Transform panel shows them: its bounds
+square to the page, also when it is rotated, the visual bounds with Use Preview Bounds, or the box around the selected anchor
 points with Direct Selection. It fails with nothing selected. Result: `{width, height}`, each as
 `addon.units.convert` gives a length.
 

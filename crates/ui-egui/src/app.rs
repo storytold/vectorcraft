@@ -159,6 +159,7 @@ impl VectorcraftApp {
                 zoom_tool: None,
                 rotate_view_tool: None,
                 selection_box: None,
+                selection_page_bounds: None,
                 selection_bounds: None,
                 selection_descriptions: Default::default(),
                 selection_document_uid: None,

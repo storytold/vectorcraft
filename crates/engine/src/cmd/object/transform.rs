@@ -8,7 +8,7 @@ use vectorcraft_doc::AngledGuides;
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
 /// omitted or null `origin` gives the transform's default point.
-fn check_origin(p: &Value, cmd: &str) -> Result<()> {
+pub(crate) fn check_origin(p: &Value, cmd: &str) -> Result<()> {
     match p.get("origin") {
         None | Some(Value::Null) => Ok(()),
         Some(v) => match point_param(p, "origin") {

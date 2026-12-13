@@ -496,7 +496,7 @@ fn set_keeps_the_reference_point_of_the_bounding_box_in_place() {
             s.execute("object.rotate", &json!({"angle": turn, "origin": [200, 150]})).unwrap();
             assert!(s.transform_box(&[id]).unwrap().angle != 0.0, "the box turns with the object");
         }
-        // Each of the 9 points of the box the Transform panel shows stays where it was while the
+        // Each of the 9 points of the bounding box, rotated with the object, stays where it was while the
         // width and then the height change, as `object.setBounds` keeps it.
         for refi in 0..9 {
             for key in ["width", "height"] {

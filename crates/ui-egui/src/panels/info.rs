@@ -205,9 +205,9 @@ fn shared_type(app: &VectorcraftApp) -> Option<(String, f64, f64)> {
 /// What the panel shows for the document, the tool in use and the selection.
 pub(crate) fn lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> InfoLines {
     let options = !app.ui.info_hide_options;
-    // W and H are the sides of the bounding box the Transform panel shows, measured as Use Preview
+    // W and H are the size the Transform panel shows, square to the page and measured as Use Preview
     // Bounds says.
-    let size = app.selection_box().map(|b| (b.rect.width(), b.rect.height(), b.center()));
+    let size = app.selection_page_box().map(|b| (b.rect.width(), b.rect.height(), b.center()));
     let readout = app.session.tool_readout();
     let rows = Rows::of(&Shown {
         units: app.session.general_unit(),

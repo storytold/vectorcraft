@@ -233,8 +233,8 @@ impl FreeTransformTool {
                 if let Some(t) = &self.targets {
                     (a, self.guides) = t.snap_scale(cx, &bx, h, a, shift, m.alt);
                 }
-                let nr = a.transform_rect_bbox(bx.rect);
-                self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(nr.width(), nr.height())));
+                let (w, h) = bx.shown_size(a.transform_rect_bbox(bx.rect));
+                self.measure = cx.transform_tools_guides.then(|| (p, cx.size_label(w, h)));
                 bx.conjugate(a)
             }
             Op::Shear(h) => {

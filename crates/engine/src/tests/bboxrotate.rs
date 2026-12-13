@@ -411,8 +411,143 @@ fn distort_angles_undo_redo_and_reopen_together() {
     assert!(near(nb.angle, 30.0) && near(nb.rect.width(), 150.0) && near(nb.rect.height(), 100.0), "{nb:?}");
 }
 
+/// The selection's bounds square to the page.
+fn page_bounds(s: &Session) -> Rect {
+    s.selection_page_bounds().unwrap()
+}
+
+/// `basis: "page"` gives turned objects the size on the page: the reference point of the bounds square
+/// to the page stays, and the side that is not given keeps its length.
 #[test]
-fn transform_panel_sizes_follow_the_turned_box() {
+fn set_bounds_with_the_page_basis_sizes_the_bounds_on_the_page() {
+    for (turn, use_preview) in [(45.0, false), (90.0, false), (30.0, true)] {
+        let mut s = session();
+        let a = turned_rect(&mut s);
+        s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": use_preview})).unwrap();
+        s.execute("object.rotate", &json!({"angle": turn, "absolute": true})).unwrap();
+        let (b, n) = (page_bounds(&s), undo_len(&s));
+        s.execute("object.setBounds", &json!({"width": b.width() * 1.5, "reference": 0, "basis": "page"})).unwrap();
+        assert_eq!(undo_len(&s), n + 1, "{turn}°");
+        let c = page_bounds(&s);
+        assert!(near(c.width(), b.width() * 1.5) && near(c.height(), b.height()), "{turn}°: {b:?} to {c:?}");
+        assert!(near(c.x0, b.x0) && near(c.y0, b.y0), "{turn}°: the top-left corner stays, {b:?} to {c:?}");
+        // In proportion, the art keeps its shape and its box the angle: the height given is exact, and the width
+        // follows (with Use Preview Bounds, the strokes' margins, which do not scale, keep their width).
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("object.setBounds", &json!({"height": b.height() * 2.0, "reference": 8, "proportional": true, "basis": "page"})).unwrap();
+        let c = page_bounds(&s);
+        assert!(near(c.height(), b.height() * 2.0), "{turn}°: {b:?} to {c:?}");
+        assert!(use_preview || near(c.width(), b.width() * 2.0), "{turn}°: {b:?} to {c:?}");
+        assert!(near(c.x1, b.x1) && near(c.y1, b.y1), "{turn}°: the bottom-right corner stays, {b:?} to {c:?}");
+        assert!(near(angle(&s, a), turn), "{turn}°: the box turned to {}", angle(&s, a));
+        // The values the bounds have change nothing.
+        s.execute("edit.undo", &json!({})).unwrap();
+        let (before, n) = (anchors(&s, a), undo_len(&s));
+        s.execute("object.setBounds", &json!({"width": b.width(), "height": b.height(), "basis": "page"})).unwrap();
+        assert_eq!((anchors(&s, a), undo_len(&s)), (before, n), "{turn}°");
+    }
+}
+
+/// In proportion along the page's axes, a negative width turns art at 45° over instead of collapsing it. Without Use
+/// Preview Bounds the bounds on the page take the size given; with it, as with the bounding box's basis, the stroke
+/// margins that stay are added to that size.
+#[test]
+fn the_page_basis_in_proportion_turns_art_over_for_a_negative_size() {
+    for use_preview in [false, true] {
+        let mut s = session();
+        turned_rect(&mut s);
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": use_preview})).unwrap();
+        let b = page_bounds(&s);
+        s.execute("object.setBounds", &json!({"width": -b.width() * 1.5, "reference": 4, "proportional": true, "strokes": false, "basis": "page"}))
+            .unwrap();
+        let c = page_bounds(&s);
+        let sized =
+            if use_preview { c.width() >= b.width() * 1.5 - 1e-6 && c.width() < b.width() * 1.5 + 20.0 } else { near(c.width(), b.width() * 1.5) };
+        assert!(sized, "preview {use_preview}: {b:?} to {c:?}");
+        assert!(near(c.center().x, b.center().x) && near(c.center().y, b.center().y), "preview {use_preview}: {b:?} to {c:?}");
+    }
+}
+
+/// A preview of the page basis commits the transform it showed, and a wrong `basis` changes nothing.
+#[test]
+fn the_page_basis_previews_as_it_applies_and_a_wrong_basis_is_refused() {
+    let mut s = session();
+    let a = turned_rect(&mut s);
+    let p = json!({"width": 300, "reference": 0, "basis": "page"});
+    s.execute("object.setBounds", &p).unwrap();
+    let applied = anchors(&s, a);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.begin_interaction("Transform").unwrap();
+    s.preview("object.setBounds", &p).unwrap();
+    s.commit_interaction().unwrap();
+    let previewed = anchors(&s, a);
+    assert!(!applied.is_empty() && applied.len() == previewed.len(), "{applied:?}, {previewed:?}");
+    assert!(applied.iter().zip(&previewed).all(|(p, q)| p.distance(*q) < 1e-6), "{applied:?}, {previewed:?}");
+    let n = undo_len(&s);
+    for basis in [json!("art"), json!(1)] {
+        let e = s.execute("object.setBounds", &json!({"width": 50, "basis": basis})).unwrap_err();
+        assert!(e.to_string().contains("`basis` must be one of box, page"), "{e}");
+    }
+    assert_eq!((anchors(&s, a), undo_len(&s)), (previewed, n));
+}
+
+/// In proportion along the page's axes, a turned rectangle whose Offset Path effect scales with it (Use Preview
+/// Bounds, Scale Strokes & Effects) gets the height given as drawn and keeps its angle and its corner.
+#[test]
+fn the_page_basis_in_proportion_fits_art_drawn_with_an_effect_that_scales() {
+    let mut s = session();
+    let a = turned_rect(&mut s);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "path.offsetPath", "params": {"offset": 10}, "item": null})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    let b = page_bounds(&s);
+    s.execute("object.setBounds", &json!({"height": b.height() * 2.0, "reference": 0, "proportional": true, "strokes": true, "basis": "page"}))
+        .unwrap();
+    let c = page_bounds(&s);
+    assert!(near(c.height(), b.height() * 2.0) && near(c.width(), b.width() * 2.0), "{b:?} to {c:?}");
+    assert!(near(c.x0, b.x0) && near(c.y0, b.y0), "the top-left corner stays, {b:?} to {c:?}");
+    assert!(near(angle(&s, a), 45.0), "the box turned to {}", angle(&s, a));
+}
+
+/// `origin` keeps a page point in place while the selection is sized, in place of the reference point; it is an
+/// error with `x` or `y`, with anchor points selected, and when it is not two numbers, and nothing changes then.
+#[test]
+fn set_bounds_keeps_the_origin_in_place() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+    sel(&mut s, &[a]);
+    s.execute("object.setBounds", &json!({"width": 200, "reference": 0, "origin": [150, 125]})).unwrap();
+    let b = page_bounds(&s);
+    assert!(near(b.x0, 50.0) && near(b.x1, 250.0) && near(b.y0, 100.0) && near(b.height(), 50.0), "{b:?}");
+    let (before, n) = (anchors(&s, a), undo_len(&s));
+    let refused = [
+        json!({"width": 50, "origin": [0, 0], "x": 10}),
+        json!({"width": 50, "origin": [0, 0], "y": 10}),
+        json!({"width": 50, "origin": [0]}),
+        json!({"width": 50, "origin": [0, 0, 0]}),
+        json!({"width": 50, "origin": "center"}),
+    ];
+    for p in refused {
+        assert!(s.execute("object.setBounds", &p).is_err(), "{p}");
+    }
+    assert_eq!((anchors(&s, a), undo_len(&s)), (before.clone(), n));
+    // A null origin keeps the reference point, as an omitted one does.
+    s.execute("object.setBounds", &json!({"width": 100, "reference": 0, "origin": null})).unwrap();
+    let c = page_bounds(&s);
+    assert!(near(c.x0, b.x0) && near(c.width(), 100.0), "{b:?} to {c:?}");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+    let n = undo_len(&s);
+    let e = s.execute("object.setBounds", &json!({"width": 50, "origin": [0, 0]})).unwrap_err();
+    assert!(e.to_string().contains("anchor points"), "{e}");
+    assert_eq!((anchors(&s, a), undo_len(&s)), (before, n));
+}
+
+/// `object.setBounds` with its default basis measures along the turned box.
+#[test]
+fn set_bounds_by_default_follows_the_turned_box() {
     let mut s = session();
     let a = turned_rect(&mut s);
     let n = undo_len(&s);
