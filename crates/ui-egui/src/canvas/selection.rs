@@ -1379,8 +1379,16 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSp
     } else if kind != BodyKind::Pane && app.hover_doc.is_none() {
         app.canvas.hover_outline.clear();
     }
-    let key = marks_key(app, st, tool, tool_points);
     let view = view_key(app, st, tool, tool_points);
+    if st.selection.is_empty() && st.selection.key.is_none() && st.selection.key_anchor.is_none() {
+        // A temporary deselection paints no marks. Keep the last selection's marks only
+        // while the same drawing and display settings still hold them.
+        if app.canvas.selection_marks.as_ref().is_some_and(|kept| kept.view != view || kept.doc.as_ptr() != Arc::as_ptr(&st.doc)) {
+            app.canvas.selection_marks = None;
+        }
+        return;
+    }
+    let key = marks_key(app, st, tool, tool_points);
     let marks = match app.canvas.selection_marks.take() {
         Some(kept) if kept.key == key => kept,
         Some(kept) if kept.view == view && kept.selection == st.selection => {
