@@ -70,8 +70,12 @@ pub(crate) fn editing_data(name: &str, bytes: &[u8]) -> Option<Document> {
         return None;
     }
     let opts = fileio::LoadOptions::default();
-    let read = fileio::page_document(bytes, 0, &opts);
-    match fileio::page_or_editing_data(name, bytes, &opts, 0, read) {
+    let opened = vectorcraft_pdf::open_pdf(bytes, None).ok();
+    let read = match &opened {
+        Some(opened) => fileio::opened_page_document(bytes, opened, 0, &opts),
+        None => fileio::page_document(bytes, 0, &opts),
+    };
+    match fileio::page_or_editing_data(name, bytes, opened.as_ref(), &opts, 0, read) {
         Ok((doc, _, true)) => Some(doc),
         _ => None,
     }
@@ -140,15 +144,16 @@ pub(crate) fn document_art(
     page_box: PageBox,
     cmd: &str,
 ) -> Result<DocumentArt> {
-    opened_document_art(name, (bytes, None), path, page, bounding, page_box, cmd)
+    opened_document_art(name, (bytes, None, false), path, page, bounding, page_box, cmd)
 }
 
 /// [`document_art`] of `bytes` and, for a PDF already read, `opened`: the PDF `bytes` as
 /// [`vectorcraft_pdf::open_pdf`] read it without a password, so its page is read without reading
-/// the file again.
+/// the file again. `linked_pages` means the linked-pages command already checked the file's editing
+/// attachment once, before reading its pages.
 fn opened_document_art(
     name: &str,
-    (bytes, opened): (&[u8], Option<&vectorcraft_pdf::Opened>),
+    (bytes, opened, linked_pages): (&[u8], Option<&vectorcraft_pdf::Opened>, bool),
     path: Option<&str>,
     page: u32,
     bounding: bool,
@@ -165,7 +170,7 @@ fn opened_document_art(
     }
     if pdf {
         let o = fileio::LoadOptions { crop: crop_to(page_box), ..Default::default() };
-        return super::pdf_art(name, (bytes, opened), path, page as usize, o, bounding, cmd);
+        return super::pdf_art(name, (bytes, opened, !linked_pages), path, page as usize, o, bounding, cmd);
     }
     // A VectorCraft document, or an EPS or PostScript file: the document our EPS files carry, else
     // what its PostScript draws.
@@ -193,6 +198,10 @@ fn opened_document_art(
     let board = (page as usize).checked_sub(1).and_then(|i| l.doc.artboards.get(i)).map(|a| a.rect);
     let artboards = if n == 1 { "artboard" } else { "artboards" };
     let board = board.ok_or_else(|| bad(cmd, format!("page {page}: `{file}` has {n} {artboards}")))?;
+    // Native and restored page artwork stores the fill outside the layers we extract.
+    if let Some(filled) = l.doc.with_artboard_fills([page as usize - 1]) {
+        l.doc = filled;
+    }
     let layers = std::mem::take(&mut l.doc.layers);
     let symbols = l.doc.symbol_boxes();
     let nodes = super::on_artboard(&symbols, &layers, board);
@@ -375,7 +384,7 @@ fn read_source(
         }
         return Ok(s);
     }
-    let a = opened_document_art(name, (bytes, opened), path, page, bounding, page_box, cmd)?;
+    let a = opened_document_art(name, (bytes, opened, shared.is_some()), path, page, bounding, page_box, cmd)?;
     let bytes = shared.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec()));
     let mut blob = ImageBlob { mime: mime(name, &bytes).into(), bytes, proxy: None, file_font: Default::default() };
     let shown = PlacedDocument {
