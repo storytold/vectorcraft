@@ -789,6 +789,8 @@ fn region_sample_reuses_planes_without_changing_outputs() {
             let bundled = crate::renderer::frame_draws() - before;
             let before = crate::renderer::frame_draws();
             let display = r.render_region_with(&d, region, 1.0, &opts);
+            let display_draws = crate::renderer::frame_draws() - before;
+            assert_eq!(bundled, display_draws, "sampling must add no scene draws");
             assert_eq!(sample.display.pixels, display.pixels);
             if mode == ColorMode::Cmyk && !opts.outline && opts.mask_view.is_none() {
                 assert_eq!(sample.inks.unwrap(), r.render_region_inks(&d, region, 1.0, &opts));

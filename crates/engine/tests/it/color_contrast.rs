@@ -322,3 +322,46 @@ fn cmyk_suggested_fixes_respect_black_coverage_uniformity() {
     assert!(corrected_cases.contains(&124), "the K=124 fixture must offer a correction: {corrected_cases:?}");
     assert!(impossible_cases > 0, "retain fixtures with no possible correction: {corrected_cases:?}");
 }
+
+/// A zero-opacity container hides blends before mixed-ink qualification, while visible blends
+/// still reject a nonuniform ink backdrop. Explicit opacity replaces container opacity.
+#[test]
+fn cmyk_invisible_containers_hide_mixed_ink_blends() {
+    for isolate in [false, true] {
+        for nested in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+            s.prefs.black_on_screen = "rich".into();
+            for (x, c) in [(0, 0), (100, 100)] {
+                s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 100, "height": 200})).unwrap();
+                s.execute("paint.setFill", &json!({"color": {"c": c, "m": 0, "y": 0, "k": 100}})).unwrap();
+                s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+            }
+            let front = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].clone();
+            s.execute("paint.setFill", &json!({"color": {"c": 0, "m": 100, "y": 0, "k": 0}})).unwrap();
+            s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+            s.execute("transparency.set", &json!({"blend": "multiply"})).unwrap();
+            if nested {
+                s.execute("object.group", &json!({})).unwrap();
+            }
+            let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+            s.execute("transparency.set", &json!({"opacity": 0, "isolate": isolate})).unwrap();
+            s.execute("select.set", &json!({"ids": [front]})).unwrap();
+            s.fill_active = true;
+            let invisible = s.execute("color.contrast", &json!({})).unwrap();
+            assert!((invisible["ratio"].as_f64().unwrap() - 1.0).abs() < 1e-6, "{invisible}");
+            assert_eq!(invisible["normalText"]["aa"], false);
+            // An explicit background remains a valid measurement regardless of sampled inks.
+            assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok());
+            if !isolate {
+                let err = s.execute("color.contrast", &json!({"opacity": 100})).unwrap_err().to_string();
+                assert!(err.contains("not one color"), "{err}");
+            }
+            s.execute("select.set", &json!({"ids": [group]})).unwrap();
+            s.execute("transparency.set", &json!({"opacity": 100, "isolate": false})).unwrap();
+            s.execute("select.set", &json!({"ids": [front]})).unwrap();
+            let err = s.execute("color.contrast", &json!({})).unwrap_err().to_string();
+            assert!(err.contains("not one color"), "visible blend: {err}");
+        }
+    }
+}

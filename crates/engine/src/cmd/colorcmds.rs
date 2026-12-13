@@ -1321,8 +1321,8 @@ impl Backdrop {
     /// second conversion of the foreground just to check coverage.
     fn replay(&self, shown: Planes, rounded: bool) -> ContrastReplay {
         let eight = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
-        let mut first = None::<[f32; 3]>;
-        let (mut pure_black, mut mixed) = (false, false);
+        let mut span = None::<([f32; 3], [f32; 3])>;
+        let mut pure_black = false;
         let display = weighted_display(self.cells.iter().map(|cell| {
             let planes = if rounded {
                 self.rounded_cell(shown, cell)
@@ -1334,14 +1334,15 @@ impl Backdrop {
             if self.check_black_coverage {
                 let [c, m, y, k] = planes_cmyk(planes[0], planes[1][0]);
                 pure_black |= c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0;
-                if let Some(first) = first {
-                    mixed |= display.iter().zip(first).any(|(a, b)| (a - b).abs() > 1.0 / 255.0);
-                } else {
-                    first = Some(display);
+                let (lo, hi) = span.get_or_insert((display, display));
+                for i in 0..3 {
+                    lo[i] = lo[i].min(display[i]);
+                    hi[i] = hi[i].max(display[i]);
                 }
             }
             (if rounded { display.map(eight) } else { display }, cell.count)
         }));
+        let mixed = span.is_some_and(|(lo, hi)| lo.into_iter().zip(hi).any(|(a, b)| b - a > 1.0 / 255.0));
         ContrastReplay { display, mixed_black: pure_black && mixed }
     }
 
@@ -1581,7 +1582,9 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
     let mut alphas = vec![(1.0f32, 1.0f32); cells.len()];
     // Whether a level so far read art that is not one color.
     let mut mixed = false;
-    let mut invisible = false;
+    // Container opacity removes the selected contribution before any inner blend is checked.
+    // A zero-opacity row can leave lower paint, so it still needs the scoped read below.
+    let mut invisible = inks && steps.iter().any(|step| step.within != Part::Rows && step.opacity <= 0.0);
     for (k, step) in steps.iter().enumerate() {
         if step.blend == BlendMode::Normal && step.opacity >= 1.0 && alphas.iter().all(|(alpha, alone)| *alpha >= 1.0 && *alone >= 1.0) {
             continue;
@@ -1621,7 +1624,7 @@ fn contrast_reading(s: &Session, p: &Value, need_color: bool) -> Result<(Option<
         // art of several colors does not stand for, also when that art reaches it through the levels
         // inside it.
         mixed |= !one || !inner_one;
-        if mixed && step.blend != BlendMode::Normal && step.opacity > 0.0 {
+        if mixed && !invisible && step.blend != BlendMode::Normal && step.opacity > 0.0 {
             return Err(bad(C, "the art behind the selection is not one color where it is read, and the color blends with it: give `against`"));
         }
         for (((cell, (alpha, alone)), backdrop), inner) in cells.iter_mut().zip(&mut alphas).zip(backdrops).zip(inner) {
@@ -2258,8 +2261,7 @@ fn color_below(s: &Session, rich_black: bool, hide: Option<&Part>, full: &[&Part
         return Ok(Sample { display, pixels: vec![(planes, alpha); px.len().max(1)], alpha, uniform: true });
     }
     // Display and inks must be uniform to within one byte. Coverage remains per pixel for replay.
-    let one = |px: &[[u8; 4]]| px.first().is_none_or(|first| px.iter().all(|p| p.iter().zip(first).all(|(a, b)| a.abs_diff(*b) <= 1)));
-    let uniform = one(px) && ink_px.is_none_or(one);
+    let uniform = sample_channels_uniform(px) && ink_px.is_none_or(sample_channels_uniform);
     // The pixels are premultiplied: the average is their sum over their alpha's.
     let sum = |px: &[[u8; 4]]| {
         let mut sum = [0.0f64; 4];
@@ -2296,6 +2298,19 @@ fn color_below(s: &Session, rich_black: bool, hide: Option<&Part>, full: &[&Part
         })
         .collect();
     Ok(Sample { display, pixels, alpha: alpha as f32, uniform })
+}
+
+/// Whether every channel spans at most one byte across the sampled pixels.
+fn sample_channels_uniform(px: &[[u8; 4]]) -> bool {
+    let Some(first) = px.first() else { return true };
+    let (mut lo, mut hi) = (*first, *first);
+    for pixel in px {
+        for i in 0..4 {
+            lo[i] = lo[i].min(pixel[i]);
+            hi[i] = hi[i].max(pixel[i]);
+        }
+    }
+    lo.into_iter().zip(hi).all(|(lo, hi)| hi - lo <= 1)
 }
 
 /// The art [`color_below`] reads: its average display color and alpha, each pixel as the color
@@ -2352,6 +2367,59 @@ fn own_symbol(doc: &mut Document, inst: NodeId) -> Option<usize> {
 #[cfg(test)]
 mod contrast_cache_tests {
     use super::*;
+
+    /// Coverage qualification uses the full channel range, independent of cell order.
+    #[test]
+    fn cmyk_black_coverage_checks_the_full_sample_span() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"colorMode": "cmyk"})).unwrap();
+        s.prefs.black_on_screen = "rich".into();
+        let (_, mut backdrop) = contrast_measure(&s, &json!({"color": "#ffffff", "against": "#ffffff"})).unwrap();
+        backdrop.check_black_coverage = true;
+        let black = ink_planes([0.0, 0.0, 0.0, 1.0], 1.0);
+        let peak = backdrop.display(black).into_iter().fold(0.0f32, f32::max);
+        assert!(peak > 0.0);
+        for span in [0.75, 1.5] {
+            for order in [[1, 0, 2], [0, 1, 2], [2, 1, 0]] {
+                backdrop.cells = order
+                    .into_iter()
+                    .map(|i| {
+                        let mut under = black;
+                        under[2] = [i as f32 * span / (2.0 * 255.0 * peak); 3];
+                        ContrastCell {
+                            count: 1,
+                            under,
+                            passes: vec![Pass { blend: BlendMode::Normal, opacity: 0.0, backdrop: (under, 1.0), isolate: true, inner: 0.0 }],
+                        }
+                    })
+                    .collect();
+                assert_eq!(backdrop.replay(black, false).mixed_black, span > 1.0, "span={span}, order={order:?}");
+                if span > 1.0 {
+                    assert_eq!(backdrop.rated(black), 0.0);
+                }
+            }
+        }
+        backdrop.check_black_coverage = false;
+        assert!(!backdrop.replay(black, false).mixed_black);
+        backdrop.check_black_coverage = true;
+        for cell in &mut backdrop.cells {
+            cell.passes[0].backdrop.0[0][0] = 0.5;
+        }
+        assert!(!backdrop.replay(black, false).mixed_black, "colored inks do not expose pure-black coverage");
+    }
+
+    /// Ink and display uniformity use the full byte range, not the first sample as a midpoint.
+    #[test]
+    fn sampled_channels_check_the_full_sample_span() {
+        for order in [[1, 0, 2], [0, 1, 2], [2, 1, 0]] {
+            let pixels = order.map(|v| [v, 0, 0, 255]);
+            assert!(!sample_channels_uniform(&pixels));
+            assert!(sample_channels_uniform(&pixels[..1]));
+        }
+        assert!(sample_channels_uniform(&[[1, 2, 3, 255], [2, 1, 3, 254]]));
+        assert!(sample_channels_uniform(&[]));
+        assert!(!sample_channels_uniform(&[[0, 0, 0, 0], [0, 0, 0, 2]]));
+    }
 
     /// Coalescing preserves weights and keeps distinct coverage and pass inputs separate.
     #[test]

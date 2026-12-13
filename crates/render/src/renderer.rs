@@ -272,10 +272,9 @@ impl Renderer {
                         *inks = small;
                     }
                     if let Some(coverage) = &mut extra.coverage {
-                        let rgba = coverage.iter().flat_map(|v| [*v; 4]).collect::<Vec<_>>();
-                        let mut small = vec![0; w as usize * h as usize * 4];
-                        downsample(&rgba, big.width as usize, k as usize, &mut small);
-                        *coverage = small.into_iter().step_by(4).collect();
+                        let mut small = vec![0; w as usize * h as usize];
+                        downsample_coverage(coverage, big.width as usize, k as usize, &mut small);
+                        *coverage = small;
                     }
                 }
                 let mut pixels = P::blank(w as usize * h as usize);
@@ -1093,5 +1092,48 @@ pub(crate) fn over_background(pixels: &mut [u8], [r, g, b, a]: [u8; 4]) {
         for (v, bg) in p.iter_mut().zip(under) {
             *v = (u32::from(*v) + (bg * rest + 127) / 255).min(255) as u8;
         }
+    }
+}
+
+/// Average a one-byte coverage plane with the same rounding as the display pixels.
+fn downsample_coverage(src: &[u8], w: usize, k: usize, out: &mut [u8]) {
+    let ow = w / k.max(1);
+    let n = (k * k).max(1) as u32;
+    for (o, value) in out.iter_mut().enumerate() {
+        let (ox, oy) = (o % ow.max(1), o / ow.max(1));
+        let mut sum = 0u32;
+        for y in oy * k..(oy + 1) * k {
+            let row = y * w + ox * k;
+            for byte in src.get(row..row + k).unwrap_or_default() {
+                sum += u32::from(*byte);
+            }
+        }
+        *value = ((sum + n / 2) / n).min(255) as u8;
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+
+    /// Single-channel downsampling retains display rounding at edges and partial coverage.
+    #[test]
+    fn coverage_downsampling_matches_display_blocks() {
+        for k in [1, 2, 3, 4] {
+            let w = 3 * k;
+            for source in [vec![0; w * 2 * k], vec![255; w * 2 * k], (0..w * 2 * k).map(|i| ((i * 37) % 256) as u8).collect()] {
+                let rgba = source.iter().flat_map(|v| [*v; 4]).collect::<Vec<_>>();
+                let mut reference = vec![0; 6 * 4];
+                downsample(&rgba, w, k, &mut reference);
+                let mut coverage = vec![0; 6];
+                downsample_coverage(&source, w, k, &mut coverage);
+                assert_eq!(coverage, reference.into_iter().step_by(4).collect::<Vec<_>>());
+            }
+        }
+        let mut empty = [];
+        downsample_coverage(&[], 0, 0, &mut empty);
+        let mut missing = [255];
+        downsample_coverage(&[], 1, 1, &mut missing);
+        assert_eq!(missing, [0]);
     }
 }

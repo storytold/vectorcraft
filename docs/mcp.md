@@ -1505,6 +1505,8 @@ the document: each blend mode and opacity applies to the C, M and Y inks and to 
 inks through each level and convert to display colors before averaging. The returned hex rounds that average
 in working RGB; the ratio uses the display average before that rounding. Giving back the hex can answer another
 ratio, since it loses the individual pixels and is separated into inks again.
+A zero-opacity object, group, or layer in a CMYK document leaves a 1:1 ratio even when an inner blend
+would otherwise fail the uniformity check. A zero-opacity appearance row still includes surviving lower paint.
 Headless MCP answers it too. The answer also has `for` (the category `for` names: `normalText`, the default,
 `largeText` or `graphics`) and `fix: {aa, aaa}` (no `aaa` for graphics): for each level of that category, the closest
 color that meets it when drawn the same way, in the model of the measured color, as the Color Wheel stores a pick. The
