@@ -1285,6 +1285,42 @@ fn listed_pattern_styles_keep_the_tile_and_its_placement_in_a_library() {
     assert_eq!(tile.art, has_dots.art);
 }
 
+#[test]
+fn a_pattern_style_library_reports_all_styles_lost_on_mixed_artboard_frames() {
+    let paint = |tile: &str| format!("({tile}) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n");
+    let styles = [
+        fill_style("Unavailable", &paint("Missing Tile")),
+        fill_style("Pattern A", &paint("Dots")),
+        fill_style("Pattern B", &paint("Dots")),
+        fill_style("Solid", "0 0 0 0 1 0 0 Xa\n"),
+    ];
+    let setup = format!("{DOTS}{}", styles_and_list(&styles, &["Unavailable", "Pattern A", "Pattern B", "Solid"]));
+    let result = graphic_styles(stream(&setup).as_bytes(), false, &[], None, false, &mut Names::default());
+    assert_eq!(result.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Solid"]);
+    let warning = result.warning.expect("unavailable styles need a warning");
+    assert!(crate::is_graphic_style_tile_loss(&warning));
+    for detail in ["Unavailable", "Missing Tile", "Pattern A", "Pattern B", "different orientations or scales"] {
+        assert!(warning.contains(detail), "missing {detail:?} in {warning:?}");
+    }
+}
+
+#[test]
+fn a_recovered_style_requires_its_pattern_raster_to_finish() {
+    let raster = raster7("", "[ 1 0 0 1 2 2 ]", (1, 1), "XI", "%FF0000\n");
+    let styles = format!("{}%AI9_BeginArtStyleList\n(Tiled)\n%AI9_EndArtStyleList\n", tiled_style("Dots", "0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0]"));
+    let read = |raster: &str| {
+        let tile = DOTS.replace("\nE\n%AI3_EndPattern", &format!("\n{raster}E\n%AI3_EndPattern"));
+        graphic_styles(stream(&format!("{tile}{styles}")).as_bytes(), false, &[], None, true, &mut Names::default())
+    };
+    let complete = read(&raster);
+    assert_eq!(complete.styles.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Tiled"]);
+    assert!(!complete.images.is_empty() && complete.warning.is_none(), "the valid raster is kept");
+    let broken = read(&raster.replace("%AI5_EndRaster\n", ""));
+    assert!(broken.styles.is_empty(), "the incomplete artwork cannot supply the listed style");
+    let warning = broken.warning.expect("the missing style should name the tile");
+    assert!(crate::is_graphic_style_tile_loss(&warning) && warning.contains("Tiled") && warning.contains("Dots"), "{warning}");
+}
+
 /// An art style `Stacked` whose stack holds `filters` (basic filters, top first).
 fn stacked_style(filters: &[String]) -> String {
     format!(

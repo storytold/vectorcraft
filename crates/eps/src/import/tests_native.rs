@@ -1740,12 +1740,17 @@ fn an_ai_graphic_style_library_without_layers_keeps_its_styles() {
 }
 
 /// A style that paints with a pattern whose tile uses Ink at half tint.
-fn fallback_pattern_with_spot(page: Document, other: &str) -> Document {
+fn fallback_pattern_with_spot(page: Document, other: &str, stroke: bool) -> Document {
     let tile = "%AI3_BeginPattern: (Ink Tile)\n(Ink Tile) 0 0 4 4\n%_0 0 1 0 (Ink) 0.5 0 Xx\n\
                 %_1 1 m\n%_3 1 L\n%_3 3 L\n%_1 3 L\n%_f\nE\n%AI3_EndPattern\n";
     let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Tile Fill) /Name ,\n/SimpleStyle :\n0 O\n\
                   (Ink Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n\
                   %AI9_BeginArtStyleList\n(Tile Fill)\n%AI9_EndArtStyleList\n";
+    let styles = if stroke {
+        styles.replace("0 1 Xd", "0 R\n0 0 1 0 (Ink) 0.75 0 XX\n2 w\n1 1 Xd")
+    } else {
+        styles.to_string()
+    };
     let (d, warnings, read) = crate::layered_ai(&private(&native(&format!("{tile}{styles}{other}"))), page, vec![], false, true, 1.0);
     assert!(!read, "the style comes in with the PDF part: {warnings:?}");
     d
@@ -1766,7 +1771,7 @@ fn assert_fallback_tile_ink(d: &Document, expected_name: &str) {
 
 #[test]
 fn a_fallback_graphic_style_pattern_keeps_its_spot_ink() {
-    let d = fallback_pattern_with_spot(pdf_part(10.0, 86.0), "");
+    let d = fallback_pattern_with_spot(pdf_part(10.0, 86.0), "", false);
     assert_fallback_tile_ink(&d, "Ink");
 }
 
@@ -1777,9 +1782,12 @@ fn a_fallback_graphic_style_pattern_preserves_a_conflicting_page_ink() {
     let mut page = pdf_part(10.0, 86.0);
     let page_ink = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
     page.swatches.push(Swatch { name: "Ink".into(), paint: page_ink.clone(), global: true, spot: true });
-    let d = fallback_pattern_with_spot(page, "");
+    let d = fallback_pattern_with_spot(page, "", true);
     assert_eq!(d.swatch("Ink").unwrap().paint, page_ink);
     assert_fallback_tile_ink(&d, "Ink 2");
+    let ink = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+    let stroke = d.graphic_style("Tile Fill").unwrap().appearance.stroke_paint();
+    assert_eq!(stroke, Paint::Solid { color: ink.tinted(0.25), swatch: Some("Ink 2".into()), tint: 0.25 });
 }
 
 #[test]
@@ -1792,7 +1800,7 @@ fn a_fallback_graphic_style_pattern_shares_its_renamed_ink_with_symbols() {
     let art = "0 0 1 0 (Ink) 0.5 0 Xx\n0 0 m\n4 0 L\n4 4 L\n0 4 L\nf\n";
     let symbol = symbol_def("Ink Symbol", art, 1);
     let symbols = format!("%AI5_Begin_NonPrinting\n{symbol}%AI5_End_NonPrinting--\n%AI24_BeginSymbolList\n(Ink Symbol)\n%AI24_EndSymbolList\n");
-    let d = fallback_pattern_with_spot(page, &symbols);
+    let d = fallback_pattern_with_spot(page, &symbols, false);
     assert_fallback_tile_ink(&d, "Ink 2");
     let symbol = d.symbols.iter().find(|s| s.name == "Ink Symbol").expect("the symbol is present");
     let mut shared_ink = false;
@@ -2085,6 +2093,33 @@ fn an_ai_symbol_librarys_symbols_bring_their_images_and_style_links() {
     }
     let named: Vec<&str> = linked.iter().filter_map(|id| d.graphic_styles.iter().find(|g| g.id == *id)).map(|g| g.name.as_str()).collect();
     assert_eq!(named, ["Thick"], "{linked:?}");
+}
+
+#[test]
+fn a_symbol_and_its_linked_style_use_the_same_trim_scale_on_a_larger_pdf_crop() {
+    let board = "%_/Document :\n%_/Dictionary :\n%_/Array :\n\
+        %_/Dictionary :\n%_0 100 /RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_100 0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_; ,\n\
+        %_; (ArtboardArray) ,\n%_; /NotRecorded ,\n%_;\n";
+    let path = "-2 -2 m\n-2 2 L\n2 2 L\n2 -2 L\n-2 -2 L\n";
+    let hidden: String = path.lines().map(|l| format!("%_{l}\n")).collect();
+    let styled = format!("0 Ae\nu\n0 0 0 0 0 0 1 XA\n0 J 0 j 3 w 10 M []0 d\n{path}S\nU\n{hidden}%_S\n1 (Thick) XW\n");
+    let symbols = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Line", &styled, 5));
+    let data = style_library(&format!("{board}{symbols}"));
+    let layers = crate::AiLayers::decode(&private(&data))
+        .with_pdf_crop_box()
+        .with_pdf_trim(Some(craft_geom::Affine::IDENTITY), Some(vec![(1000.0, 1000.0)]));
+    let (d, warnings, read) = crate::layered_ai_from(layers, Document::new(1200.0, 1100.0), vec![], false, true, 10.0, Default::default());
+    assert!(!read, "the selected PDF crop is kept: {warnings:?}");
+    let style = d.graphic_style("Thick").unwrap();
+    assert_eq!(style.appearance.stroke_width(), 30.0);
+    let symbol = d.symbols.iter().find(|s| s.name == "Line").unwrap();
+    let mut linked_widths = Vec::new();
+    vectorcraft_doc::swatches::walk_with_masks(&symbol.art, &mut |node| {
+        if node.extras().graphic_style == Some(style.id) {
+            linked_widths.push(node.appearance.stroke_width());
+        }
+    });
+    assert_eq!(linked_widths, [style.appearance.stroke_width()], "the symbol retains the same stroke as its linked style");
 }
 
 /// The instances of a symbol library's symbols that would draw more than
