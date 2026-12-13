@@ -65,6 +65,19 @@ fn brush_list_has_the_default_library() {
     assert_eq!(def["angle"], json!(45.0));
 }
 
+/// A current brush name that is not a string is refused and keeps the current brush; null clears it.
+#[test]
+fn set_current_brush_refuses_a_name_that_is_not_a_string() {
+    let mut s = session();
+    let current = |s: &mut Session| s.execute("brush.list", &json!({})).unwrap()["current"].clone();
+    s.execute("brush.setCurrent", &json!({"name": "Charcoal"})).unwrap();
+    let e = s.execute("brush.setCurrent", &json!({"name": 5})).unwrap_err().to_string();
+    assert!(e.contains("`name` must be a string"), "{e}");
+    assert_eq!(current(&mut s), "Charcoal");
+    s.execute("brush.setCurrent", &json!({"name": null})).unwrap();
+    assert!(current(&mut s).is_null());
+}
+
 #[test]
 fn apply_and_remove_brush_with_undo() {
     let mut s = session();

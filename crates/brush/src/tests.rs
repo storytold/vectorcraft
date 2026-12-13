@@ -3323,3 +3323,126 @@ fn a_null_calligraphic_modes_setting_stays_when_another_value_changes() {
     let plain = calli(0.0, 100.0, 3.0).stroke_options_that_differ(&map(json!({"modes": null}))).unwrap();
     assert!(plain.is_empty(), "{plain:?}");
 }
+
+#[test]
+fn expanding_composites_each_stroke_row_once_and_keeps_piece_transparency() {
+    use vectorcraft_color::BlendMode;
+    let mut d = Document::new(200.0, 200.0);
+    let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    art.opacity = 0.8;
+    art.blend = BlendMode::Screen;
+    let b = Brush { name: "Overlap".into(), kind: BrushKind::Scatter(Scatter { art, spacing: (25.0, 25.0), ..Default::default() }) };
+    store(&mut d, std::slice::from_ref(&b));
+    for (opacity, blend) in [(0.5, BlendMode::Normal), (1.0, BlendMode::Multiply), (0.5, BlendMode::Multiply), (1.0, BlendMode::Normal)] {
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        let st = ap.stroke_mut().unwrap();
+        st.brush = Some(b.name.clone());
+        st.opacity = opacity;
+        st.blend = blend;
+        let expected = stroke_pieces(&d, &b, &line(0.0, 0.0, 80.0, 0.0), st);
+        assert!(expected.len() > 1, "overlapping scatter copies exercise row compositing");
+        let n = Node::path(NodeId(1), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 80.0, 0.0)), ap);
+        let g = expand(&d, &n).unwrap();
+        let children = g.children().unwrap();
+        if opacity < 1.0 || blend != BlendMode::Normal {
+            assert_eq!(children.len(), 1, "a row composites all pieces together");
+            let row = &children[0];
+            assert_eq!((row.opacity, row.blend), (opacity, blend));
+            assert!(row.isolate, "a live stroke row starts from transparency before its pieces blend");
+            assert_eq!(row.children().unwrap().iter().map(AsRef::as_ref).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+        } else {
+            assert_eq!(children.iter().map(AsRef::as_ref).collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+        }
+        let mut silent = n.clone();
+        silent.appearance.stroke_mut().unwrap().visible = false;
+        assert!(expand(&d, &silent).unwrap().children().unwrap().is_empty());
+        silent.appearance.stroke_mut().unwrap().brush = Some("Missing".into());
+        assert!(expand(&d, &silent).is_none());
+    }
+}
+
+#[test]
+fn expanding_keeps_unresolved_strokes_in_the_editable_base() {
+    let d = Document::new(100.0, 100.0);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    ap.stroke_mut().unwrap().brush = Some("Missing".into());
+    let missing = ap.stroke().unwrap().clone();
+    let mut known = missing.clone();
+    known.brush = Some("3 pt. Round".into());
+    ap.items.push(vectorcraft_doc::AppearanceItem::Stroke(known));
+    let n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), ap);
+    let expanded = expand(&d, &n).unwrap();
+    assert_eq!(expanded.children().unwrap()[0].appearance.stroke(), Some(&missing));
+}
+
+#[test]
+fn expanding_keeps_hidden_paint_on_an_ordinary_path() {
+    let d = Document::new(100.0, 100.0);
+    for remaining in ["fill", "stroke", "none"] {
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        match remaining {
+            "fill" => {
+                let fill = ap.fill_mut().unwrap();
+                fill.paint = Paint::solid(Color::BLACK);
+                fill.visible = false;
+            }
+            "stroke" => {
+                let mut stroke = ap.stroke().unwrap().clone();
+                stroke.brush = None;
+                stroke.visible = false;
+                ap.items.push(vectorcraft_doc::AppearanceItem::Stroke(stroke));
+            }
+            _ => {}
+        }
+        let n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), ap);
+        let g = expand(&d, &n).unwrap();
+        let children = g.children().unwrap();
+        if remaining == "none" {
+            assert_eq!(children.len(), 1);
+        } else {
+            let [base, art] = children.as_slice() else { panic!("hidden paint stays editable: {remaining}") };
+            assert!(base.path_data().is_some() && art.path_data().is_some());
+            assert!(base.appearance.items.iter().any(|item| match item {
+                vectorcraft_doc::AppearanceItem::Fill(f) => !f.visible && !f.paint.is_none(),
+                vectorcraft_doc::AppearanceItem::Stroke(st) => !st.visible && st.brush.is_none(),
+            }));
+        }
+    }
+}
+
+#[test]
+fn expanding_applies_object_transparency_once_to_the_whole_replacement() {
+    use vectorcraft_color::BlendMode;
+    use vectorcraft_doc::{Knockout, OpacityMask};
+    let d = Document::new(100.0, 100.0);
+    for hidden in [false, true] {
+        for transparent in [false, true] {
+            let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0);
+            ap.fill_mut().unwrap().visible = !hidden;
+            ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), ap);
+            if transparent {
+                n.opacity = 0.5;
+                n.blend = BlendMode::Multiply;
+                n.isolate = true;
+                n.knockout = Knockout::On;
+                n.knockout_shape = true;
+                let mask = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 10.0)), Appearance::default_art());
+                n.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            }
+            let mut g = expand(&d, &n).unwrap();
+            assert_eq!((g.opacity, g.blend, g.isolate, g.knockout, g.knockout_shape), (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape));
+            assert_eq!(g.extras().mask, n.extras().mask);
+            let base = Arc::make_mut(&mut g.children_mut().unwrap()[0]);
+            assert_eq!(base.appearance.fill().unwrap().visible, !hidden);
+            assert!(base.has_default_transparency(), "the editable base must not composite object transparency twice");
+            base.appearance.fill_mut().unwrap().visible = true;
+            assert_eq!(base.opacity * n.opacity, n.opacity, "showing a retained fill preserves its effective object opacity");
+            let mut missing = n.clone();
+            missing.appearance.stroke_mut().unwrap().brush = Some("Missing".into());
+            assert!(expand(&d, &missing).is_none(), "an unresolved brush does not create a replacement");
+            assert_eq!(n.appearance.fill().unwrap().visible, !hidden, "expansion leaves the source intact");
+        }
+    }
+}

@@ -25,6 +25,11 @@ pub struct Interaction {
     /// baseline advances it to the document's next revision.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// The preview is queued for release rather than already applied.
+    pub(crate) preview_queued: bool,
+    /// Successful direct commands already applied, retained for replay on commit.
+    /// A replacement preview discards them along with the document they changed.
+    pub(crate) preview_commands: Vec<(String, Value)>,
     /// The active tool began it (a drag): a command from outside the tool runs as a step of its
     /// own under it ([`crate::Session::outside_interaction`]). A dialog or a panel that begins an
     /// interaction runs its commands inside it.
@@ -41,7 +46,7 @@ pub struct Interaction {
     pub(crate) tool_joined: bool,
     /// A replaced or canceled preview restores these new-art paints from before the interaction.
     pub(crate) paint: vectorcraft_tools::PaintDefaults,
-    /// A preview of the interaction gave `defaultsOnly: true`: every later preview and a cancel put
+    /// A preview or direct command gave `defaultsOnly: true`: every later preview and a cancel put
     /// `paint` back, whichever preview is the latest.
     pub(crate) used_defaults_only: bool,
     /// A Flood Fill Artboards preview ran: a cancel puts `paint` back and does not take the
@@ -96,6 +101,20 @@ pub struct Interaction {
 }
 
 impl Interaction {
+    /// Tentative new-art paints restored when this preview is canceled or its scope is rolled back.
+    pub(crate) fn canceled_paint(&self, tool_paints: bool, new_art_basic: bool) -> Option<vectorcraft_tools::PaintDefaults> {
+        (tool_paints
+            || self.tool_paints
+            || self.used_defaults_only
+            || self.preserve_paint_on_cancel
+            || self.preview.iter().chain(&self.preview_commands).any(|(id, p)| id == "command.batch" || crate::cmd::asks_defaults_only(p))
+            || self.color_mode_paints.is_some()
+            || self.inherited_preview_paint.is_some()
+            || self.inherited_preview_paint_used
+            || (!new_art_basic && (self.preview.is_some() || !self.preview_commands.is_empty()) && self.selection.is_empty()))
+        .then(|| self.paint.clone())
+    }
+
     /// The active tool began it (a drag).
     pub fn by_tool(&self) -> bool {
         self.tool
