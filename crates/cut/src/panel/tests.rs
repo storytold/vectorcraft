@@ -232,3 +232,27 @@ fn cancellation_during_discard_closes_without_querying() {
     assert!(matches!(read(|| Ok(&mut mock), &control), Err(PanelError::Canceled)));
     assert_eq!(mock.events, [Event::Discarded, Event::Closed]);
 }
+
+#[test]
+fn unterminated_replies_are_rejected_before_parsing_numeric_prefixes() {
+    for prefix in [b"0,0,40000,24".as_slice(), &[b'1'; gcc::MAX_REPLY_LEN]] {
+        let mut mock = Mock::answering(&[&[MODEL], &[CONDITIONS], &[prefix]]);
+        let result = read(|| Ok(&mut mock), &Control::default());
+        assert!(matches!(result, Err(PanelError::Read(ref e)) if e.kind() == io::ErrorKind::InvalidData), "{result:?}");
+        assert_eq!(mock.events.last(), Some(&Event::Closed));
+    }
+}
+
+#[test]
+fn media_split_before_its_last_digits_and_a_reply_at_the_limit_are_complete() {
+    let mut mock = Mock::answering(&[&[MODEL], &[CONDITIONS], &[b"0,0,40000,24", b"400\r", b"\n"]]);
+    let report = read(|| Ok(&mut mock), &Control::default()).unwrap();
+    assert_eq!(report.media, Some(Media { length_mm: 1000.0, width_mm: 610.0 }));
+    const LIMIT: [u8; gcc::MAX_REPLY_LEN] = {
+        let mut bytes = [b'1'; gcc::MAX_REPLY_LEN];
+        bytes[gcc::MAX_REPLY_LEN - 1] = b'\n';
+        bytes
+    };
+    let mut mock = Mock::answering(&[&[&LIMIT]]);
+    assert_eq!(ask(&mut &mut mock, Query::Media, &Control::default()).unwrap(), LIMIT);
+}

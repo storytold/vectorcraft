@@ -1,9 +1,9 @@
 //! Reading and writing a GCC cutter's panel settings over a [`Port`]: the queries and commands of
 //! [`crate::gcc`], sent one at a time.
 //!
-//! A query is sent once what arrived before it has been dropped, and its reply is read until a LF,
-//! until [`gcc::MAX_REPLY_LEN`] bytes, or until a read brings nothing. These are VectorCraft's own
-//! rules; none has been tried on a cutter.
+//! A query is sent once what arrived before it has been dropped, and its reply must end with a LF.
+//! A timeout or [`gcc::MAX_REPLY_LEN`] bytes without a LF rejects the reply. These are
+//! VectorCraft's own rules; none has been tried on a cutter.
 
 use std::io;
 
@@ -57,8 +57,8 @@ fn named(query: Query) -> &'static str {
 
 /// Opens a port with `open`, asks the cutter for its model name, its panel settings and the loaded
 /// media's size, and closes the port. A model name or media size whose reply cannot be parsed is
-/// left out and listed in [`Report::unread`]; a missing reply, a connection error or panel settings
-/// that cannot be parsed are an error.
+/// left out and listed in [`Report::unread`]; a missing or incomplete reply, a connection error or
+/// panel settings that cannot be parsed are an error.
 pub fn read<P: Port>(open: impl FnOnce() -> io::Result<P>, control: &Control) -> Result<Report, PanelError> {
     if control.canceled() {
         return Err(PanelError::Canceled);
@@ -130,6 +130,9 @@ fn ask<P: Port>(port: &mut P, query: Query, control: &Control) -> Result<Vec<u8>
         return Err(PanelError::NoAnswer(named(query)));
     }
     reply.truncate(len);
+    if !reply.ends_with(b"\n") {
+        return Err(PanelError::Read(io::Error::new(io::ErrorKind::InvalidData, format!("the {} reply is incomplete: missing LF", named(query)))));
+    }
     Ok(reply)
 }
 
