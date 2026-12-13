@@ -123,6 +123,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("type.recentFont14", "Recent Font 14", "", "{} apply the 14. most recently used font"),
     ("type.recentFont15", "Recent Font 15", "", "{} apply the 15. most recently used font"),
     ("file.clearRecent", "Clear Recent Files", "", "{}"),
+    (
+        "type.createFont",
+        "Create Font…",
+        "",
+        "{} opens the font editor for character artboards. The editor previews text and exports TTF, OTF, WOFF, WOFF2, SVG and UFOZ files.",
+    ),
     ("type.findFont", "Find Font…", "", "{} open the Find Font dialog (engine: text.fonts / text.replaceFont / select.font)"),
     (
         "ui.missingFontsDialog",

@@ -1,0 +1,293 @@
+use crate::cmd::{bad, fileio};
+pub use crate::font_design::Letters;
+use craft_geom::{Affine, BezPath, FillRule, PathData, Shape};
+use serde_json::{Value, json};
+use vectorcraft_doc::Document;
+
+pub const KEY: &str = "vectorcraftFontDesign";
+
+pub fn validate(letters: &Letters, family: &str, pairs: &str) -> Result<(), String> {
+    crate::font_design::validate_settings(letters, family, pairs)
+}
+
+struct Pen(tiny_skia::PathBuilder);
+impl ttf_parser::OutlineBuilder for Pen {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(x, y);
+    }
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(x, y);
+    }
+    fn quad_to(&mut self, a: f32, b: f32, x: f32, y: f32) {
+        self.0.quad_to(a, b, x, y);
+    }
+    fn curve_to(&mut self, a: f32, b: f32, c: f32, d: f32, x: f32, y: f32) {
+        self.0.cubic_to(a, b, c, d, x, y);
+    }
+    fn close(&mut self) {
+        self.0.close();
+    }
+}
+
+pub fn proof(bytes: &[u8], sample: &str) -> Result<tiny_skia::Pixmap, String> {
+    let face = ttf_parser::Face::parse(bytes, 0).map_err(|e| e.to_string())?;
+    let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
+    image.fill(tiny_skia::Color::WHITE);
+    let mut x = 0.;
+    let mut left = 0.0_f32;
+    let mut positions = Vec::new();
+    let bounds = face.global_bounding_box();
+    let top = f32::from(bounds.y_max.max(face.ascender()));
+    let bottom = f32::from(bounds.y_min.min(face.descender()));
+    let scale = 140. / (top - bottom);
+    let baseline = 20. + top * scale;
+    let mut prev = None;
+    for ch in sample.chars().take(80) {
+        let id = face.glyph_index(ch).ok_or_else(|| format!("The sample contains an unmapped character.\n{ch}"))?;
+        if let Some(left) = prev
+            && let Some(k) = face.tables().kern.and_then(|k| k.subtables.into_iter().next()).and_then(|t| t.glyphs_kerning(left, id))
+        {
+            x += f32::from(k) * scale;
+        }
+        if let Some(b) = face.glyph_bounding_box(id) {
+            left = left.min(x + f32::from(b.x_min) * scale);
+        }
+        positions.push((id, x));
+        x += f32::from(face.glyph_hor_advance(id).unwrap_or(0)) * scale;
+        prev = Some(id);
+    }
+    for (id, position) in positions {
+        let x = 12. + position - left;
+        let mut pen = Pen(tiny_skia::PathBuilder::new());
+        face.outline_glyph(id, &mut pen);
+        if let Some(path) = pen.0.finish() {
+            image.fill_path(
+                &path,
+                &tiny_skia::Paint::default(),
+                tiny_skia::FillRule::Winding,
+                tiny_skia::Transform::from_row(scale, 0., 0., -scale, x, baseline),
+                None,
+            );
+        }
+    }
+    Ok(image)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    family: String,
+    #[serde(default)]
+    sequence: String,
+    #[serde(default = "default_baseline")]
+    baseline: u16,
+    #[serde(default)]
+    pairs: String,
+    #[serde(default)]
+    sample: String,
+}
+
+fn default_baseline() -> u16 {
+    800
+}
+
+pub(crate) fn save_settings(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "document.setFontSettings";
+    let settings: Settings = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    if settings.baseline > 1000 {
+        return Err(bad(CMD, "Use an integer baseline from 0 to 1,000."));
+    }
+    let st = session.doc()?;
+    let value = serde_json::to_value(&settings).map_err(|e| bad(CMD, e.to_string()))?;
+    if st.doc.unknown.get(KEY) == Some(&value) {
+        return Ok(json!({"changed":false}));
+    }
+    let letters = collect(&st.doc, &settings.sequence, settings.baseline).map_err(|e| bad(CMD, e))?;
+    crate::font_design::validate_settings(&letters, &settings.family, &settings.pairs).map_err(|e| bad(CMD, e))?;
+    session.edit("Save Font Settings", move |doc, _| {
+        doc.unknown.insert(KEY.into(), value);
+        Ok(())
+    })?;
+    Ok(json!({"changed":true}))
+}
+
+pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+    crate::font_formats::export(letters, family, pairs, format)
+}
+
+pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
+    const CMD: &str = "document.exportFont";
+    let params = p.as_object().ok_or_else(|| bad(CMD, "Specify font export options."))?;
+    for key in params.keys() {
+        if !matches!(key.as_str(), "family" | "format" | "sequence" | "baseline" | "pairs" | "path" | "acknowledgeLoss" | "sample") {
+            return Err(bad(CMD, format!("Unknown font export option {key}.")));
+        }
+    }
+    let st = session.doc()?;
+    let saved = st.doc.unknown.get(KEY);
+    if p.get("acknowledgeLoss").is_some_and(|v| !v.is_boolean()) {
+        return Err(bad(CMD, "acknowledgeLoss must be a boolean."));
+    }
+    let text = |key: &str| -> crate::Result<Option<&str>> {
+        p.get(key).or_else(|| saved.and_then(|s| s.get(key))).map(|v| v.as_str().ok_or_else(|| bad(CMD, format!("{key} must be text.")))).transpose()
+    };
+    let format = p.get("format").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or_else(|| bad(CMD, "Specify a font format."))?;
+    let path = p.get("path").map(|v| v.as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| bad(CMD, "Specify a nonempty path."))).transpose()?;
+    if let Some(dest) = path {
+        fileio::check_not_lossy_overwrite(st, dest, p, CMD)?;
+    }
+    let baseline = p
+        .get("baseline")
+        .or_else(|| saved.and_then(|s| s.get("baseline")).filter(|v| !v.is_null()))
+        .map(|v| v.as_u64().filter(|n| *n <= 1000).ok_or_else(|| bad(CMD, "Use an integer baseline from 0 to 1,000.")))
+        .transpose()?
+        .unwrap_or(800);
+    let letters = collect(&st.doc, text("sequence")?.unwrap_or(""), baseline as u16).map_err(|e| bad(CMD, e))?;
+    let family = text("family")?.ok_or_else(|| bad(CMD, "Specify a font family."))?;
+    let pairs = text("pairs")?.unwrap_or("");
+    let bytes = if format == "png" {
+        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(CMD, e))?;
+        let default: String = letters.keys().take(80).collect();
+        let sample = text("sample")?.filter(|s| !s.is_empty()).unwrap_or(&default);
+        proof(&ttf, sample).map_err(|e| bad(CMD, e))?.encode_png().map_err(|e| bad(CMD, e.to_string()))?
+    } else {
+        if p.get("sample").is_some() {
+            return Err(bad(CMD, "Only PNG proofs accept sample text."));
+        }
+        export(&letters, family, pairs, format).map_err(|e| bad(CMD, e))?
+    };
+    fileio::write_or_return(path, &bytes, json!({"format":format,"glyphs":letters.len()}))
+}
+
+pub fn collect(doc: &Document, sequence: &str, baseline: u16) -> Result<Letters, String> {
+    let doc = &*doc.without_edit_modes();
+    if !sequence.is_empty() && sequence.chars().count() != doc.artboards.len() {
+        return Err("Enter one character for each artboard, in artboard order.".into());
+    }
+    if baseline > 1000 {
+        return Err("Use an integer baseline from 0 to 1,000.".into());
+    }
+    let mut letters = Letters { baseline: baseline as i16, glyphs: Default::default() };
+    let mut chars = sequence.chars();
+    let mut boards = Vec::new();
+    for board in &doc.artboards {
+        let name = board.name.trim();
+        let ch = if let Some(c) = chars.next() {
+            c
+        } else if let Some(code) = name.strip_prefix("U+") {
+            u32::from_str_radix(code, 16).ok().and_then(char::from_u32).ok_or("Invalid Unicode artboard name.")?
+        } else if name.chars().count() == 1 {
+            name.chars().next().ok_or("Missing character.")?
+        } else {
+            continue;
+        };
+        let r = board.rect;
+        let scale = 1000. / r.height();
+        let width = (r.width() * scale).round();
+        if !r.is_finite() || r.height() <= 0. || !(1.0..=16000.).contains(&width) {
+            return Err(format!("The glyph artboard has an invalid size.\n{ch}"));
+        }
+        if letters.glyphs.insert(ch, (BezPath::new(), width as u16)).is_some() {
+            return Err(format!("Multiple artboards map to this character.\n{ch}"));
+        }
+        boards.push((ch, r, Affine::new([scale, 0., 0., -scale, -r.x0 * scale, r.y0 * scale + f64::from(baseline)])));
+    }
+    if boards.is_empty() {
+        return Err("Name each glyph artboard with a character or a code such as U+0041.".into());
+    }
+    let mut shapes = std::collections::BTreeMap::<char, Vec<(PathData, FillRule)>>::new();
+    let mut stack: Vec<_> = doc.layers.iter().map(|node| (node, false)).collect();
+    let symbols = doc.symbol_boxes();
+    while let Some((node, clipped)) = stack.pop() {
+        if !node.visible || node.opacity <= 0. || node.is_guide() || node.is_template() {
+            continue;
+        }
+        let path = node.stroke_path();
+        let clipped = clipped
+            || node.clips()
+            || node.is_compound_shape()
+            || node.extras().trace.is_some()
+            || node.extras().mask.as_ref().is_some_and(|m| !m.disabled)
+            || node.appearance.effects.iter().any(|effect| effect.visible)
+            || node.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|effect| effect.visible));
+        if matches!(&node.kind, vectorcraft_doc::NodeKind::Group { .. } | vectorcraft_doc::NodeKind::Layer { .. }) {
+            stack.extend(node.drawn_children().map(|child| (child, clipped)));
+            continue;
+        }
+        let Some(b) = node.geometric_bounds_with(&symbols) else { continue };
+        let mut hits = boards.iter().filter(|(_, r, _)| r.contains(b.center()));
+        let Some(&(ch, _, matrix)) = hits.next() else { continue };
+        if hits.next().is_some() {
+            return Err(format!("Overlapping artboards make the mapping ambiguous.\n{ch}"));
+        }
+        if clipped {
+            return Err(format!("Expand traces, compound shapes and effects and flatten masks before exporting.\n{ch}"));
+        }
+        let p = path.ok_or_else(|| format!("Convert the artwork to paths.\n{ch}"))?;
+        if !node.appearance.has_drawn_fill() {
+            if node.appearance.has_drawn_stroke() {
+                return Err(format!("Apply a fill or expand strokes before exporting.\n{ch}"));
+            }
+            continue;
+        }
+        let rule = match &node.kind {
+            vectorcraft_doc::NodeKind::Path { rule, .. } | vectorcraft_doc::NodeKind::Compound { rule, .. } => *rule,
+            _ => return Err(format!("Convert the artwork to paths.\n{ch}")),
+        };
+        let transformed = matrix * p;
+        if !transformed.is_finite() {
+            return Err(format!("The glyph outline is invalid.\n{ch}"));
+        }
+        let pd = PathData::from_bezpath(&transformed);
+        if pd.subpaths.iter().any(|s| !s.closed) {
+            return Err(format!("Close all paths on this artboard.\n{ch}"));
+        }
+        shapes.entry(ch).or_default().push((pd, rule));
+    }
+    for (ch, paths) in shapes {
+        let outline = match paths.as_slice() {
+            [(p, FillRule::NonZero)] if p.to_bezpath().area() != 0. => p.to_bezpath(),
+            _ => {
+                let refs: Vec<_> = paths.iter().map(|(p, r)| (p, *r)).collect();
+                craft_pathops::try_boolean_n(&refs, |inside| !inside.is_empty())
+                    .map_err(|e| format!("The glyph paths could not be combined.\n{ch} {e:?}"))?
+                    .to_bezpath()
+            }
+        };
+        if let Some(entry) = letters.glyphs.get_mut(&ch) {
+            entry.0 = outline;
+        }
+    }
+    Ok(letters)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::{Rect, Shape, shapes};
+    use vectorcraft_doc::{Appearance, Node};
+    #[test]
+    fn font_command_unites_opposite_windings_and_rejects_clips() -> Result<(), String> {
+        let mut doc = Document::new(600., 1000.);
+        doc.artboards[0].name = "A".into();
+        let layer = doc.layers[0].id;
+        for (i, x) in [20., 120.].into_iter().enumerate() {
+            let mut path = shapes::rectangle(Rect::new(x, 100., x + 200., 400.));
+            if i == 1 {
+                path = PathData::from_bezpath(&path.to_bezpath().reverse_subpaths());
+            }
+            let node = Node::path(doc.alloc_id(), path, Appearance::default_art());
+            doc.insert(Some(layer), i, node).map_err(|e| e.to_string())?;
+        }
+        let mut session = crate::Session::new();
+        session.add_document(doc.clone(), None);
+        let result = session.execute("document.exportFont", &json!({"format":"otf","family":"Example"})).map_err(|e| e.to_string())?;
+        assert!(result["dataBase64"].as_str().is_some_and(|s| s.starts_with("T1RU")));
+        assert!(session.execute("document.exportFont", &json!({"format":"ttf","family":"Example","baseline":1001})).is_err());
+        let letters = collect(&doc, "", 800)?;
+        assert!(letters[&'A'].0.contains(craft_geom::Point::new(150., 550.)));
+        std::sync::Arc::make_mut(&mut doc.layers[0]).set_clips(true);
+        assert!(collect(&doc, "", 800).is_err());
+        Ok(())
+    }
+}

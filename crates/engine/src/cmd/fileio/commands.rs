@@ -5,6 +5,24 @@ use super::{CommandSpec, action_batch, always, batch, cmd, export, has_doc, has_
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
+            "document.setFontSettings",
+            "Save Font Settings",
+            [],
+            None,
+            "{family, sequence?, baseline?, pairs?, sample?} replaces the font settings in the document. The baseline defaults to 800 of 1,000 units. Omitted text fields default to empty strings.",
+            has_doc,
+            crate::font_export::save_settings
+        ),
+        cmd!(
+            query "document.exportFont",
+            "Export Font",
+            [],
+            None,
+            "{format: ttf|otf|woff|woff2|svg|ufoz|png, family?, sequence?, baseline?, pairs?, sample?, path?, acknowledgeLoss?} exports character artboards or a PNG proof with optional sample text. Omitted settings use saved values. The family is required unless saved. The baseline defaults to 800 of 1,000 units. Omit path for dataBase64.",
+            has_doc,
+            crate::font_export::command
+        ),
+        cmd!(
             "document.open",
             "Open Document",
             [],
