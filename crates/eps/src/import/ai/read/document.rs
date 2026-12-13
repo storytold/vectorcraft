@@ -462,7 +462,7 @@ pub struct GraphicStyles {
     pub styles: Vec<GraphicStyle>,
     pub patterns: Vec<PatternDef>,
     pub images: std::collections::BTreeMap<String, ImageBlob>,
-    /// The named inks the kept patterns paint with.
+    /// The named inks the kept styles and patterns paint with.
     pub swatches: Vec<Swatch>,
     pub canvas_scale: f64,
     pub warning: Option<String>,
@@ -503,15 +503,24 @@ pub fn graphic_styles(
         warning = Some(STYLES_UNREAD.to_string());
     }
     if !pattern_placement_known {
+        let mut rejected = Vec::new();
         styles.retain(|style| {
             if style.patterns().next().is_none() {
                 return true;
             }
-            warning.get_or_insert_with(|| {
-                format!("{} `{}`. The artboards use different orientations or scales.", crate::import::GRAPHIC_STYLE_LOOK_UNREAD, style.name)
-            });
+            rejected.push(format!("`{}`", style.name));
             false
         });
+        if !rejected.is_empty() {
+            let loss =
+                format!("{} {}. The artboards use different orientations or scales.", crate::import::GRAPHIC_STYLE_LOOK_UNREAD, rejected.join(", "));
+            if let Some(notes) = &mut warning {
+                notes.push(' ');
+                notes.push_str(&loss);
+            } else {
+                warning = Some(loss);
+            }
+        }
     }
     let (defined, renamed) = beside(std::mem::take(&mut r.doc.patterns), page);
     let mut pending = Vec::new();
@@ -552,11 +561,13 @@ pub fn graphic_styles(
     shown.visit_images(|_, image| keep_blob(&image.key));
     shown.visit_placed(|_, placed| keep_blob(&placed.key));
     let mut linked = std::collections::HashSet::new();
-    shown.visit_paints(&mut |paint| match paint {
+    let mut collect_links = |paint: &Paint| match paint {
         Paint::Solid { swatch, .. } => linked.extend(swatch.iter().cloned()),
         Paint::Gradient(g) => linked.extend(g.gradient.stops.iter().filter_map(|stop| stop.swatch.clone())),
         Paint::None | Paint::Pattern { .. } => {}
-    });
+    };
+    shown.visit_paints(&mut collect_links);
+    styles.iter().flat_map(|style| style.appearance.items.iter().map(vectorcraft_doc::AppearanceItem::paint)).for_each(collect_links);
     let swatches = r.referenced_file_swatches(linked);
     let used: Vec<&str> = styles
         .iter()

@@ -1746,11 +1746,7 @@ fn fallback_pattern_with_spot(page: Document, other: &str, stroke: bool) -> Docu
     let styles = "%AI9_BeginArtStyles\n/KnownStyle :\n(Tile Fill) /Name ,\n/SimpleStyle :\n0 O\n\
                   (Ink Tile) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n0 1 Xd\n/Paint ;\n/Def ;\n%AI9_EndArtStyles\n\
                   %AI9_BeginArtStyleList\n(Tile Fill)\n%AI9_EndArtStyleList\n";
-    let styles = if stroke {
-        styles.replace("0 1 Xd", "0 R\n0 0 1 0 (Ink) 0.75 0 XX\n2 w\n1 1 Xd")
-    } else {
-        styles.to_string()
-    };
+    let styles = if stroke { styles.replace("0 1 Xd", "0 R\n0 0 1 0 (Ink) 0.75 0 XX\n2 w\n1 1 Xd") } else { styles.to_string() };
     let (d, warnings, read) = crate::layered_ai(&private(&native(&format!("{tile}{styles}{other}"))), page, vec![], false, true, 1.0);
     assert!(!read, "the style comes in with the PDF part: {warnings:?}");
     d
@@ -2105,9 +2101,8 @@ fn a_symbol_and_its_linked_style_use_the_same_trim_scale_on_a_larger_pdf_crop() 
     let styled = format!("0 Ae\nu\n0 0 0 0 0 0 1 XA\n0 J 0 j 3 w 10 M []0 d\n{path}S\nU\n{hidden}%_S\n1 (Thick) XW\n");
     let symbols = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Line", &styled, 5));
     let data = style_library(&format!("{board}{symbols}"));
-    let layers = crate::AiLayers::decode(&private(&data))
-        .with_pdf_crop_box()
-        .with_pdf_trim(Some(craft_geom::Affine::IDENTITY), Some(vec![(1000.0, 1000.0)]));
+    let layers =
+        crate::AiLayers::decode(&private(&data)).with_pdf_crop_box().with_pdf_trim(Some(craft_geom::Affine::IDENTITY), Some(vec![(1000.0, 1000.0)]));
     let (d, warnings, read) = crate::layered_ai_from(layers, Document::new(1200.0, 1100.0), vec![], false, true, 10.0, Default::default());
     assert!(!read, "the selected PDF crop is kept: {warnings:?}");
     let style = d.graphic_style("Thick").unwrap();

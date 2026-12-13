@@ -66,8 +66,9 @@ pub(in super::super) fn layered(
                 let have = v.document.patterns.len();
                 let own_palette = use_palette(data, &mut v.document, &mut read);
                 use_brushes(data, &mut v.document, have, &mut v.warnings, &mut read);
-                let style_inks = use_styles(data, &mut v.document, have, StylePage::Eps(page_space), &mut v.warnings, &mut read);
-                use_symbols(data, &mut v.document, own_palette, None, &style_inks, &mut v.warnings, &mut read);
+                let page = LibraryPage::Eps(page_space);
+                let style_inks = use_styles(data, &mut v.document, have, page, &mut v.warnings, &mut read);
+                use_symbols(data, &mut v.document, own_palette, page, &style_inks, &mut v.warnings, &mut read);
                 use_variables(data, &mut v.document, &mut v.warnings, &mut read);
                 add_notes(&mut v.warnings, read.notes());
             }
@@ -179,9 +180,9 @@ pub fn layered_ai_from(
         let have = visible.patterns.len();
         let own_palette = use_palette(&data, &mut visible, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
-        let style_inks =
-            use_styles(&data, &mut visible, have, StylePage::Pdf { unit, boards: &boards, trim: pdf_trim.as_deref() }, &mut warnings, &mut read);
-        use_symbols(&data, &mut visible, own_palette, Some((unit, boards.as_slice())), &style_inks, &mut warnings, &mut read);
+        let page = LibraryPage::Pdf { unit, boards: &boards, trim: pdf_trim.as_deref() };
+        let style_inks = use_styles(&data, &mut visible, have, page, &mut warnings, &mut read);
+        use_symbols(&data, &mut visible, own_palette, page, &style_inks, &mut warnings, &mut read);
         use_variables(&data, &mut visible, &mut warnings, &mut read);
         add_notes(&mut warnings, read.notes());
         return (visible, warnings, false);
@@ -204,10 +205,10 @@ pub fn layered_ai_from(
         let have = visible.patterns.len();
         let own_palette = use_palette(&data, &mut visible, &mut read);
         use_brushes(&data, &mut visible, have, &mut warnings, &mut read);
-        let style_inks =
-            use_styles(&data, &mut visible, have, StylePage::Pdf { unit, boards: &boards, trim: pdf_trim.as_deref() }, &mut warnings, &mut read);
+        let page = LibraryPage::Pdf { unit, boards: &boards, trim: pdf_trim.as_deref() };
+        let style_inks = use_styles(&data, &mut visible, have, page, &mut warnings, &mut read);
         let mut all = unread(warnings, why);
-        use_symbols(&data, &mut visible, own_palette, Some((unit, boards.as_slice())), &style_inks, &mut all, &mut read);
+        use_symbols(&data, &mut visible, own_palette, page, &style_inks, &mut all, &mut read);
         use_variables(&data, &mut visible, &mut all, &mut read);
         add_notes(&mut all, read.notes());
         (visible, all, false)
@@ -653,7 +654,9 @@ fn use_brushes(data: &[u8], doc: &mut Document, have: usize, warnings: &mut Vec<
     warnings.extend(note.filter(|n| !warnings.contains(n)));
 }
 
-enum StylePage<'a> {
+/// The visible page that supplies placement and scale for the editing data's library artwork.
+#[derive(Clone, Copy)]
+enum LibraryPage<'a> {
     Eps(Affine),
     Pdf { unit: f64, boards: &'a [(String, Rect)], trim: Option<&'a PdfTrim> },
 }
@@ -668,16 +671,16 @@ fn use_styles(
     data: &[u8],
     doc: &mut Document,
     have: usize,
-    page: StylePage<'_>,
+    page: LibraryPage<'_>,
     warnings: &mut Vec<String>,
     names: &mut ai::Names,
 ) -> HashMap<String, String> {
     let page_patterns = doc.patterns.get(..have).unwrap_or(&doc.patterns);
     let visible_space = match page {
-        StylePage::Eps(space) => Some(space),
-        StylePage::Pdf { .. } => None,
+        LibraryPage::Eps(space) => Some(space),
+        LibraryPage::Pdf { .. } => None,
     };
-    let pattern_placement_known = !matches!(page, StylePage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
+    let pattern_placement_known = !matches!(page, LibraryPage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
     let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, warning } =
         ai::graphic_styles(data, visible_space.is_some(), page_patterns, visible_space, pattern_placement_known, names);
     if let Some(warning) = warning.filter(|note| !warnings.contains(note)) {
@@ -686,7 +689,7 @@ fn use_styles(
     if styles.is_empty() {
         return HashMap::new();
     }
-    if let StylePage::Pdf { unit, boards, trim } = page {
+    if let LibraryPage::Pdf { unit, boards, trim } = page {
         let scale = data_scale(doc, unit, canvas_scale, boards, trim.and_then(|t| t.sizes.as_deref()));
         let transform = trim.and_then(|t| t.transform);
         for style in &mut styles {
@@ -701,9 +704,14 @@ fn use_styles(
     for (key, blob) in images {
         doc.images.entry(key).or_insert(blob);
     }
-    // Keep the visible page's swatches. A conflicting ink from the style gets its own name.
+    // Keep the visible page's swatches. The style paints and their tiles follow the same imported ink name.
     let renamed = merge_file_inks(doc, swatches, false, None);
     let mut follow = |_: &mut vectorcraft_color::Color, link: &mut Option<String>, _: &mut f32| follow_ink(&renamed, link);
+    if !renamed.is_empty() {
+        for item in styles.iter_mut().flat_map(|style| &mut style.appearance.items) {
+            item.paint_mut().map_links(&mut follow);
+        }
+    }
     for mut pattern in patterns {
         if let Some((index, existing)) = doc.patterns.iter_mut().enumerate().find(|(_, p)| p.name == pattern.name) {
             // The palette or brushes already brought the same tile from the editing data.
@@ -755,17 +763,16 @@ fn data_scale(doc: &Document, unit: f64, canvas: f64, boards: &[(String, Rect)],
 /// the note about instances that can't be drawn added to `warnings`. An object of their art linked
 /// to a graphic style keeps the link when [`use_styles`] gave `doc` the editing data's styles. The
 /// symbols' art is drawn as large as a document read from the layers draws it
-/// ([`scale_symbol_art`]): with `units` `None` (an EPS's page), as many times as large as the data's
-/// declared large canvas scale; with `Some((unit, boards))`, as many times as large as
-/// [`use_styles`] draws the styles' strokes and effects ([`data_scale`], `boards` the editing data's
-/// artboards); at its own size in data VectorCraft wrote. Left as it is when `doc` has symbols
+/// ([`scale_symbol_art`]): at the editing data's declared large canvas scale for EPS, and at the
+/// same trim-derived scale as [`use_styles`] for PDF. At its own size in data VectorCraft wrote.
+/// Left as it is when `doc` has symbols
 /// already or the editing data has none this reads. `names` reads the symbols' names and keeps the
 /// notes on them.
 fn use_symbols(
     data: &[u8],
     doc: &mut Document,
     own_palette: bool,
-    units: Option<(f64, &[(String, Rect)])>,
+    page: LibraryPage<'_>,
     style_inks: &HashMap<String, String>,
     warnings: &mut Vec<String>,
     names: &mut ai::Names,
@@ -775,10 +782,10 @@ fn use_symbols(
     }
     let Some(ai::Symbols { symbols, images, swatches, canvas_scale, own_size }) = ai::symbols(data, doc, names) else { return };
     let (mut symbols, registrations): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
-    let k = match units {
+    let k = match page {
         _ if own_size => None,
-        None => Some(canvas_scale),
-        Some((unit, boards)) => data_scale(doc, unit, canvas_scale, boards, None),
+        LibraryPage::Eps(_) => Some(canvas_scale),
+        LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas_scale, boards, trim.and_then(|t| t.sizes.as_deref())),
     };
     if let Some(k) = k {
         scale_symbol_art(&mut symbols, k);

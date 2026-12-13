@@ -521,6 +521,8 @@ impl<'a> Reader<'a> {
     /// Keep the pattern `sub` read, when it read it `whole`, as a pattern swatch; `v7` when it was
     /// defined in the version 7 form.
     fn keep_pattern(&mut self, mut sub: Reader<'_>, whole: bool, v7: bool) {
+        // A raster still open at the end of the tile has not produced its artwork.
+        let whole = whole && sub.raster.is_none();
         let (Some(head), Some(frame)) = (sub.pattern.take(), sub.frames.pop()) else { return };
         let Some(tile) = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0 && !frame.children.is_empty()) else {
             return;
