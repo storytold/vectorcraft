@@ -1459,6 +1459,151 @@ fn the_undo_group_params_text_names_the_default_label_next_to_label() {
     assert!(params.contains("each edit stays its own undo step: for automation"), "{params}");
 }
 
+/// Unsupported commands must be refused before rollback or execution, with the original scope
+/// still usable. An accepted replay may be rejected by its caller without losing the original edit.
+#[test]
+fn paint_scope_replay_keeps_its_checkpoint_on_refusal() {
+    for scenario in ["unsupported", "rejected", "elsewhere"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let original = s.doc().unwrap().doc.clone();
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        let command = if scenario == "unsupported" { "object.move" } else { "paint.setFill" };
+        let params = if scenario == "unsupported" { json!({"dx": 7, "dy": 0}) } else { json!({"color": "#ff0000"}) };
+        s.execute(command, &params).unwrap();
+        let entry = s.journal.last().unwrap().clone();
+        let edited = s.doc().unwrap().doc.clone();
+        let journal = s.journal.clone();
+        let history = format!("{:?}", s.doc().unwrap().history);
+        if scenario == "elsewhere" {
+            s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        }
+        let journal = if scenario == "elsewhere" { s.journal.clone() } else { journal };
+        let mut checked = false;
+        assert!(!s.replay_paint_scope(scope.clone(), &[entry], |_, _, _| {
+            checked = true;
+            false
+        }));
+        assert_eq!(checked, scenario == "rejected", "unsupported commands and other documents are refused before execution");
+        if scenario == "elsewhere" {
+            assert_eq!(s.active, Some(1), "the replay does not switch documents");
+            s.set_active(0);
+        }
+        assert_eq!(s.doc().unwrap().doc, edited, "a refused split retains all edits");
+        assert_eq!(s.journal, journal, "no attempted replay stays journaled");
+        assert_eq!(format!("{:?}", s.doc().unwrap().history), history, "both history stacks survive");
+        s.end_undo_scope(scope, true);
+        assert_eq!(s.doc().unwrap().doc, original, "the restored scope can still cancel");
+    }
+}
+
+/// A failed replay after a successful one restores both the document and the complete history.
+#[test]
+fn paint_scope_replay_restores_after_a_partial_error() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+    let other = s.execute("shape.rectangle", &json!({"x": 50, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    s.execute("appearance.removeItem", &json!({"index": 1})).unwrap();
+    let scope = s.begin_undo_scope().unwrap();
+    s.execute("stroke.set", &json!({"profile": "lens"})).unwrap();
+    let start = s.journal.len();
+    s.execute("paint.setFill", &json!({"id": other, "color": "#ff0000"})).unwrap();
+    s.execute("stroke.set", &json!({"item": 1, "weight": 8})).unwrap();
+    let entries = s.journal.since(start).to_vec();
+    let doc = s.doc().unwrap().doc.clone();
+    let journal = s.journal.clone();
+    let history = format!("{:?}", s.doc().unwrap().history);
+    let mut accepted = Vec::new();
+    assert!(!s.replay_paint_scope(scope.clone(), &entries, |i, _, _| {
+        accepted.push(i);
+        true
+    }));
+    assert_eq!(accepted, [0], "the fill replay succeeds before the explicit stroke item fails");
+    assert_eq!(s.doc().unwrap().doc, doc, "both edits survive");
+    assert_eq!(s.journal, journal, "the original commands survive without partial replays");
+    assert_eq!(format!("{:?}", s.doc().unwrap().history), history, "the original history survives");
+    s.end_undo_scope(scope, false);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(s.doc().unwrap().doc, doc, "the original step remains undoable");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, doc, "Redo recovers both edits");
+}
+
+/// Identical command text in another document is not evidence that the scope's edit survived.
+/// A scope that joined an existing group must refuse the split before truncating that entry.
+#[test]
+fn paint_scope_replay_keeps_other_document_entries() {
+    for (joined, replay) in [(false, true), (true, true), (true, false)] {
+        let mut s = Session::new();
+        for _ in 0..2 {
+            s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+            s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        }
+        s.set_active(0);
+        if joined {
+            s.begin_undo_group();
+        }
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let entry = s.journal.last().unwrap().clone();
+        s.set_active(1);
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        assert_eq!(s.journal.last(), Some(&entry), "both documents have the same command text");
+        s.set_active(0);
+        let docs: Vec<_> = s.documents().iter().map(|st| st.doc.clone()).collect();
+        let journal = s.journal.clone();
+        let entries = if replay { vec![entry] } else { vec![] };
+        assert!(!s.replay_paint_scope(scope.clone(), &entries, |_, _, _| true), "joined: {joined}, replay: {replay}");
+        assert_eq!(s.documents().iter().map(|st| st.doc.clone()).collect::<Vec<_>>(), docs, "both documents retain their own edits");
+        assert_eq!(s.journal, journal, "both original entries survive");
+        s.end_undo_scope(scope, false);
+    }
+}
+
+/// A joined scope can roll back its own edits without dropping the edits before it in the group.
+#[test]
+fn paint_scope_replay_keeps_earlier_edits_in_its_group() {
+    for replay in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let original = s.doc().unwrap().doc.clone();
+        s.begin_undo_group();
+        s.execute("object.move", &json!({"dx": 7, "dy": 0})).unwrap();
+        let prior = s.doc().unwrap().doc.clone();
+        assert_ne!(prior, original, "the enclosing group already has an edit");
+        let scope = s.begin_undo_scope().unwrap();
+        s.execute("stroke.set", &json!({"weight": 4})).unwrap();
+        let entries = if replay {
+            s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+            vec![s.journal.last().unwrap().clone()]
+        } else {
+            vec![]
+        };
+        let mut checked = false;
+        assert!(s.replay_paint_scope(scope, &entries, |_, before, after| {
+            checked = true;
+            assert_eq!(before, &*prior, "only the scope's edits roll back");
+            assert_ne!(after, before, "the fill changes the rolled-back document");
+            true
+        }));
+        assert_eq!(checked, replay, "empty replays do not call the validator");
+        if !replay {
+            assert_eq!(s.doc().unwrap().doc, prior, "canceling the scope keeps the earlier move");
+        }
+        let finished = s.doc().unwrap().doc.clone();
+        s.end_undo_group(false);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, original, "the enclosing group keeps its original undo step");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.doc().unwrap().doc, finished, "Redo restores the earlier move and any replayed fill");
+    }
+}
+
 /// An undo scope ([`Session::begin_undo_scope`]) in a document without an open undo group opens
 /// one, and [`Session::end_undo_scope`] closes that group only, whichever document is active, and
 /// leaves another document's group open; canceled, it undoes only that group's edits and cuts the

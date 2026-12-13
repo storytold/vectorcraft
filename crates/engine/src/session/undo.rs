@@ -19,7 +19,9 @@ impl Session {
             && st.undo_group.is_none()
         {
             let isolation = st.isolation;
-            st.undo_group = Some(UndoGroup { first: None, journal: vec![], steps: vec![], label, paint, gradient_marks, isolation });
+            let isolation_changes = st.isolation_changes;
+            st.undo_group =
+                Some(UndoGroup { first: None, journal: vec![], steps: vec![], label, paint, gradient_marks, isolation, isolation_changes });
         }
     }
 
@@ -35,6 +37,7 @@ impl Session {
         for st in &mut self.docs {
             if !open.contains(&st.uid) && st.undo_group.is_none() {
                 let isolation = st.isolation;
+                let isolation_changes = st.isolation_changes;
                 st.undo_group = Some(UndoGroup {
                     first: None,
                     journal: vec![],
@@ -43,6 +46,7 @@ impl Session {
                     paint: paint.clone(),
                     gradient_marks,
                     isolation,
+                    isolation_changes,
                 });
             }
         }
@@ -167,7 +171,7 @@ impl Session {
                 st.selection = Arc::unwrap_or_clone(e.selection);
                 st.selections = st.selections.wrapping_add(1);
                 deselect_hidden(&self.menu, &st.doc, &mut st.selection);
-                st.restore_isolation(g.isolation, &undone);
+                st.restore_isolation(g.isolation, &undone, g.isolation_changes);
                 st.sync_new_art();
                 cmd::globaledit::follow_history(st);
                 st.drop_stale_variables_highlight();
@@ -296,11 +300,92 @@ impl Session {
         let paint = self.paint.clone();
         let joined = st.undo_group.as_ref().map(|g| (st.doc.clone(), st.selection.clone(), g.first.clone()));
         let isolation = st.isolation;
+        let isolation_changes = st.isolation_changes;
         if joined.is_none() {
             self.begin_undo_group();
         }
         let appearance_item = self.active_appearance_item.clone();
-        Some(UndoScope { uid, appearance_item, row_metadata, row_remaps, journal, joined, isolation, paint, color_mode_paints })
+        Some(UndoScope { uid, appearance_item, row_metadata, row_remaps, journal, joined, isolation, isolation_changes, paint, color_mode_paints })
+    }
+
+    /// Cancel a scope and replay paint/stroke commands as separate steps. `accept` must confirm
+    /// each command reproduced its original document effects. Any error or rejected effect restores
+    /// the documents, histories, journal and paint editing state, leaving the original scope open.
+    /// Other command kinds are refused because they may have effects outside this checkpoint.
+    /// With entries to replay, the scope's document must still be active. A joined scope refuses
+    /// rollback when its journal tail contains entries outside its enclosing group.
+    /// Returns true after every replay is accepted; false leaves the original scope open.
+    pub fn replay_paint_scope(
+        &mut self,
+        scope: UndoScope,
+        entries: &[crate::journal::JournalEntry],
+        mut accept: impl FnMut(usize, &Document, &Document) -> bool,
+    ) -> bool {
+        if entries.iter().any(|(id, _)| {
+            !matches!(
+                id.as_str(),
+                "paint.setFill"
+                    | "paint.setStroke"
+                    | "paint.swap"
+                    | "paint.default"
+                    | "paint.toggleActive"
+                    | "stroke.set"
+                    | "stroke.setAdvanced"
+                    | "stroke.weightUp"
+                    | "stroke.weightDown"
+            )
+        }) {
+            return false;
+        }
+        // A joined scope truncates its journal tail. Entries absent from its group's journal
+        // cannot be safely removed, including when there is nothing to replay.
+        if scope.joined.is_some()
+            && self
+                .docs
+                .iter()
+                .find(|st| st.uid == scope.uid)
+                .and_then(|st| st.undo_group.as_ref())
+                .is_none_or(|group| (scope.journal..self.journal.len()).any(|entry| group.journal.binary_search_by_key(&entry, |(n, _)| *n).is_err()))
+        {
+            return false;
+        }
+        if entries.is_empty() {
+            self.end_undo_scope(scope, true);
+            return true;
+        }
+        if self.active().is_none_or(|st| st.uid != scope.uid) {
+            return false;
+        }
+        let docs = self.docs.clone();
+        let journal = self.journal.clone();
+        let paint = self.paint.clone();
+        let remembered = (self.fill_active, self.last_solid, self.last_gradient.clone(), self.recent_colors.clone());
+        let pending_paint = self.pending_paint.clone();
+        let item = self.active_appearance_item.clone();
+        let marks = self.gradient_marks();
+        let menu = self.menu.clone();
+        let start = scope.journal;
+        self.end_undo_scope(scope, true);
+        // Entries left after rollback belong to other documents, or rollback could not take
+        // the scope back. Matching command text cannot establish which edits were removed.
+        let success = self.journal.since(start).is_empty()
+            && entries.iter().enumerate().all(|(i, (command, params))| {
+                let Some(before) = self.active().map(|st| st.doc.clone()) else { return false };
+                self.replay(command, params).is_ok() && self.active().is_some_and(|st| accept(i, &before, &st.doc))
+            });
+        if !success {
+            self.docs = docs;
+            self.journal = journal;
+            self.active_appearance_item = item;
+            self.put_gradient_marks(marks);
+            self.menu = menu;
+            self.histories_seen = None;
+            self.sync_front_profiles();
+        }
+        self.paint = paint;
+        self.pending_paint = pending_paint;
+        (self.fill_active, self.last_solid, self.last_gradient, self.recent_colors) = remembered;
+        success
     }
 
     /// End `scope` in its own document, whichever document is active now; undo groups open in other
@@ -357,7 +442,7 @@ impl Session {
         let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
         st.selection = selection;
         st.selections = st.selections.wrapping_add(1);
-        st.restore_isolation(scope.isolation, &undone);
+        st.restore_isolation(scope.isolation, &undone, scope.isolation_changes);
         cmd::globaledit::follow_history(st);
         st.drop_stale_variables_highlight();
         deselect_hidden(&menu, &st.doc, &mut st.selection);

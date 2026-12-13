@@ -98,6 +98,7 @@ mod interactivity;
 mod interpolate_handles;
 mod intertwine;
 mod isolation_removed;
+mod isolation_scope;
 mod journal;
 mod keep_handle_angles;
 mod keyanchor;
