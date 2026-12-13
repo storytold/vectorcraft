@@ -74,7 +74,8 @@ impl Anchors {
                 && (regular.len() != heavy.len()
                     || regular.into_iter().zip(heavy).any(|((class, point), (other_class, other))| class != other_class || moves(point, other)))
         });
-        let moving_mark = is_nonspacing_mark(base)
+        let moving_mark = regular_role.1
+            && heavy_role.1
             && self.marks.get(&base).zip(self.marks.get(&master)).is_some_and(|((class, regular), (heavy_class, heavy))| {
                 active.contains(class) && active.contains(heavy_class) && (class != heavy_class || moves(regular, heavy))
             });
@@ -103,10 +104,9 @@ impl Anchors {
             .collect()
     }
 
-    fn placement(&self, base: char, mark: char) -> Option<Coordinate> {
-        let &(class, [mx, my]) = self.marks.get(&mark)?;
-        let &[x, y] = self.bases.get(&base)?.get(&class)?;
-        Some([x.checked_sub(mx)?, y.checked_sub(my)?])
+    fn attachment(&self, base: char, mark: char) -> Option<(Coordinate, Coordinate)> {
+        let &(class, mark) = self.marks.get(&mark)?;
+        Some((*self.bases.get(&base)?.get(&class)?, mark))
     }
 
     pub(crate) fn positioning(&self, ids: &BTreeMap<char, u16>) -> Option<(PositionLookup, Gdef)> {
@@ -254,6 +254,14 @@ pub(crate) fn apply(
     let glyph =
         |text: &str| glyph_character(text).filter(|ch| letters.contains_key(ch)).ok_or_else(|| format!("Use one mapped glyph character.\n{text}"));
     let recipes = rules(components)?;
+    let needed = sample
+        .map(|sample| {
+            let mut needed = sample.chars().collect();
+            include_sources(&mut needed, components)?;
+            Ok::<_, String>(needed)
+        })
+        .transpose()?;
+    let is_needed = |ch: char| needed.as_ref().is_none_or(|needed| needed.contains(&ch));
     let mut origins = BTreeMap::new();
     for &(target, recipe) in &recipes {
         let first = recipe.split('+').next().unwrap_or_default();
@@ -276,12 +284,16 @@ pub(crate) fn apply(
         Ok(())
     };
     for (&ch, points) in &mut anchors.bases {
-        for point in points.values_mut() {
-            move_anchor(ch, point)?;
+        if is_needed(ch) {
+            for point in points.values_mut() {
+                move_anchor(ch, point)?;
+            }
         }
     }
     for (&ch, (_, point)) in &mut anchors.marks {
-        move_anchor(ch, point)?;
+        if is_needed(ch) {
+            move_anchor(ch, point)?;
+        }
     }
     let mut composites = BTreeMap::new();
     for (target, recipe) in recipes {
@@ -294,8 +306,15 @@ pub(crate) fn apply(
                 None => [0, 0],
                 Some("anchor") => {
                     let (base, [x, y]) = parts.first().copied().ok_or("Start a component recipe with its base glyph.")?;
-                    let [mx, my] = anchors.placement(base, part).ok_or("Set matching base and mark anchors before attaching the accent.")?;
-                    [x.checked_add(mx).ok_or("Use a smaller component offset.")?, y.checked_add(my).ok_or("Use a smaller component offset.")?]
+                    let ([bx, by], [mx, my]) =
+                        anchors.attachment(base, part).ok_or("Set matching base and mark anchors before attaching the accent.")?;
+                    if is_needed(ch) {
+                        let dx = bx.checked_sub(mx).ok_or("Use a smaller component offset.")?;
+                        let dy = by.checked_sub(my).ok_or("Use a smaller component offset.")?;
+                        [x.checked_add(dx).ok_or("Use a smaller component offset.")?, y.checked_add(dy).ok_or("Use a smaller component offset.")?]
+                    } else {
+                        [0, 0]
+                    }
                 }
                 Some(value) => point(value).ok_or("Enter component offsets as x:y in font units.")?,
             };
@@ -442,8 +461,8 @@ mod tests {
             *glyph = crate::font_spacing::spacing(&glyph.0, 50)?;
         }
         let anchors = apply(&mut fitted, "Á=A+\u{300}@anchor", "A=top:300:650,Á=top:300:650", "\u{300}=top:10:0", None, true)?;
-        assert_eq!(anchors.placement('A', '\u{300}'), Some([280, 650]));
-        assert_eq!(anchors.placement('Á', '\u{300}'), Some([280, 650]));
+        assert_eq!(anchors.attachment('A', '\u{300}'), Some(([340, 650], [60, 0])));
+        assert_eq!(anchors.attachment('Á', '\u{300}'), Some(([340, 650], [60, 0])));
         assert!(apply(&mut fitted, "Á=Á", "", "", Some("A"), true).is_err());
         Ok(())
     }

@@ -180,8 +180,8 @@ Automation accepts `components`, `baseAnchors`, and `markAnchors` in
 `features`. Separate recipes or anchors with commas. Each field accepts
 up to 4,096 bytes. Each component recipe can use up to eight parts and
 eight levels of nesting. Use a Unicode escape such as `\u{002B}` for a
-plus glyph. Kerning suggestions use the composed outlines
-when the sample contains a composed character. When the font positions marks,
+plus glyph. Kerning suggestions calculate component placements for the sample
+and its component sources. Use Validate TTF to check all placements. When the font positions marks,
 suggestions skip mapped nonspacing marks that are not bases. Manual
 kerning pairs require glyphs outside that mark class.
 SVG and UFOZ can export the combined outlines
