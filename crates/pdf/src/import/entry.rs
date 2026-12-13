@@ -359,6 +359,7 @@ fn read_opened(
     let mut slots: Vec<Slot> = vec![];
     let mut group_art: HashMap<usize, Vec<Arc<Node>>> = HashMap::new();
     let mut nesting = Nesting::new();
+    let mut bounding_source = None;
     // The top-level groups in the order the pages mark them, bottom first.
     let (mut order, mut known) = (vec![], HashSet::new());
     // Artboards on the trim boxes have the bleed boxes round them as the document's bleed, so the
@@ -456,6 +457,9 @@ fn read_opened(
             && let Some(art) = vectorcraft_doc::live::nodes_bounds(&children)
         {
             right = right.max(art.x1);
+            if ai && pages.len() == 1 {
+                bounding_source = Some(ab);
+            }
             ab = art;
         }
         x = right + spacing;
@@ -570,7 +574,7 @@ fn read_opened(
     }
     warnings.extend(depth_notes);
     let user_unit = picked.first().and_then(|&n| pages.get(n)).map_or(1.0, |page| f64::from(page.user_unit()));
-    Ok(ImportReport { document: doc, warnings, native: crate::editing::editing_in(pdf), only_text, user_unit })
+    Ok(ImportReport { document: doc, warnings, native: crate::editing::editing_in(pdf), only_text, bounding_source, user_unit })
 }
 
 /// The page a PDF-compatible `.ai` paints under its layers is the editor's page, not art: an opaque

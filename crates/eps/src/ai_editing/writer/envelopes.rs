@@ -178,8 +178,7 @@ fn as_read(m: &GradientMesh) -> Option<(u32, u32, Vec<GridPoint>)> {
 
 /// Does the reader lay out grid `pts` (`rows`×`cols` patches) as it is written?
 fn reads_as_written(rows: usize, cols: usize, pts: &[GridPoint]) -> bool {
-    let points =
-        pts.iter().map(|(p, handles)| MeshPoint { p: *p, color: vectorcraft_color::Color::BLACK, opacity: 1.0, handles: *handles }).collect();
+    let points = pts.iter().map(|(p, handles)| MeshPoint::new(*p, vectorcraft_color::Color::BLACK, 1.0, *handles)).collect();
     let mesh = GradientMesh { rows: rows as u32, cols: cols as u32, points };
     envelope_upright(&mesh).is_some_and(|(r, c, read)| (r as usize, c as usize) == (rows, cols) && read == pts)
 }

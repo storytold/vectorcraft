@@ -5,12 +5,12 @@ use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Shape, SubPath, shapes};
+use craft_pathops::BoolOp;
 use vectorcraft_color::cms::Cms;
 use vectorcraft_color::swatch::{REGISTRATION, Swatch};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Knockout, LayerColor, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, TextWrap};
 use vectorcraft_effects::stroke;
-use vectorcraft_pathops::BoolOp;
 
 use crate::ai_ops::{self, unit};
 use crate::ps;
@@ -1397,8 +1397,8 @@ impl<'a> Writer<'a> {
     /// `path` (filled by `rule`) cut to the region the art is cut to, as a non-zero path.
     fn cut(&self, path: &PathData, rule: FillRule) -> PathData {
         match &self.clip {
-            Some(clip) => vectorcraft_pathops::boolean(path, rule, clip, FillRule::NonZero, BoolOp::Intersect),
-            None => vectorcraft_pathops::boolean(path, rule, path, rule, BoolOp::Intersect),
+            Some(clip) => craft_pathops::boolean(path, rule, clip, FillRule::NonZero, BoolOp::Intersect),
+            None => craft_pathops::boolean(path, rule, path, rule, BoolOp::Intersect),
         }
     }
 

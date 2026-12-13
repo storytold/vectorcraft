@@ -54,6 +54,8 @@ impl Scene {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("app.language", json!({"lang": "en"})).unwrap();
         i18n::set_current(i18n::Lang::EN);
+        // Off by default: Alt reaches the menu bar only with it on.
+        app.run("prefs.set", json!({"key": "altSelectsMenuBar", "value": true})).unwrap();
         app.run("file.new", json!({"width": 500, "height": 350})).unwrap();
         let id = app.run("shape.rectangle", json!({"x": 70, "y": 60, "width": 120, "height": 80})).unwrap()["id"].clone();
         app.run("select.set", json!({"ids": [id]})).unwrap();

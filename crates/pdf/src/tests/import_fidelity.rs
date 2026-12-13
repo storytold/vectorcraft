@@ -253,6 +253,100 @@ fn opacity_masks_round_trip_through_pdf() {
     }
 }
 
+// ---------- gray images ----------
+
+/// A page drawing one image with dictionary entries `keys` and the hex samples `hex`.
+fn image_page(keys: &str, hex: &str) -> Vec<u8> {
+    let g = first_extra(1);
+    let image = stream(&format!("/Type /XObject /Subtype /Image {keys} /Filter /ASCIIHexDecode"), &format!("{hex}>"));
+    one_page("q 40 0 0 40 0 0 cm /Im0 Do Q", &format!("/XObject << /Im0 {g} 0 R >>"), &[&image])
+}
+
+/// The document's only image as it is stored: its channel layout and its samples.
+fn stored_samples(d: &Document) -> (craft_image_codecs::ChannelLayout, Vec<u8>) {
+    let blobs: Vec<&ImageBlob> = d.images.values().collect();
+    let [blob] = blobs[..] else { panic!("one image expected, found {}", blobs.len()) };
+    let img = craft_image_codecs::decode(&blob.bytes).unwrap();
+    (img.layout(), img.into_data())
+}
+
+/// Stripes of 25, 50, 75 and 100 % black.
+const GRAY_STRIPES: [u8; 4] = [0xBF, 0x7F, 0x40, 0x00];
+
+/// A DeviceGray image comes in as a grayscale image of its own levels, not as RGB, whatever its
+/// depth or Decode array, inline (`/CS /G`) too, and without a colorize paint (#11397). Gray
+/// pixels of a DeviceRGB image stay RGB.
+#[test]
+fn device_gray_images_come_in_as_grayscale_images() {
+    use craft_image_codecs::ChannelLayout::{Gray, Rgb};
+    let d = open(&image_page("/Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "BF7F4000"));
+    assert_eq!(stored_samples(&d), (Gray, GRAY_STRIPES.to_vec()));
+    let image = all(&d).into_iter().find(|n| matches!(n.kind, NodeKind::Image(_))).expect("an image");
+    assert!(image.extras().colorize.is_none(), "not colorized");
+    let inverted = open(&image_page("/Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 4 /Decode [1 0]", "F0"));
+    assert_eq!(stored_samples(&inverted), (Gray, vec![0, 255]));
+    let one_bit = open(&image_page("/Width 8 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 1", "A5"));
+    assert_eq!(stored_samples(&one_bit), (Gray, vec![255, 0, 255, 0, 0, 255, 0, 255]));
+    let two_bit = open(&image_page("/Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 2", "1B"));
+    assert_eq!(stored_samples(&two_bit), (Gray, vec![0, 85, 170, 255]));
+    let inline = open(&one_page("q 40 0 0 40 0 0 cm BI /W 2 /H 1 /CS /G /BPC 8 /F /AHx ID\n2080>\nEI Q", "", &[]));
+    assert_eq!(stored_samples(&inline), (Gray, vec![0x20, 0x80]));
+    let rgb = open(&image_page("/Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8", "404040808080"));
+    assert_eq!(stored_samples(&rgb), (Rgb, vec![0x40, 0x40, 0x40, 0x80, 0x80, 0x80]));
+}
+
+/// A masked DeviceGray image read as RGB samples (4 bits a sample) comes in as gray with its
+/// alpha, each level beside its own alpha (#11397).
+#[test]
+fn a_masked_device_gray_image_comes_in_as_gray_with_alpha() {
+    let g = first_extra(1);
+    let image = stream(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 4 /Filter /ASCIIHexDecode /SMask {} 0 R",
+            g + 1
+        ),
+        "F0>",
+    );
+    let smask =
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode", "40C0>");
+    let d = open(&one_page("q 40 0 0 40 0 0 cm /Im0 Do Q", &format!("/XObject << /Im0 {g} 0 R >>"), &[&image, &smask]));
+    assert_eq!(stored_samples(&d), (craft_image_codecs::ChannelLayout::GrayA, vec![255, 0x40, 0, 0xC0]));
+}
+
+/// A DeviceGray image drawn with transfer functions that tint its grays (ISO 32000-1 §10.5) keeps
+/// the tinted colors as RGB.
+#[test]
+fn a_device_gray_image_tinted_by_transfer_functions_stays_rgb() {
+    let identity = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>";
+    let half = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [0.5] /N 1 >>";
+    let g = first_extra(1);
+    let image =
+        stream("/Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /ASCIIHexDecode", "FF00>");
+    let d = open(&one_page(
+        "/GS0 gs q 40 0 0 40 0 0 cm /Im0 Do Q",
+        &format!("/XObject << /Im0 {g} 0 R >> /ExtGState << /GS0 << /TR [{identity} {half} {identity} {identity}] >> >>"),
+        &[&image],
+    ));
+    let (layout, px) = stored_samples(&d);
+    assert_eq!(layout, craft_image_codecs::ChannelLayout::Rgb, "{px:?}");
+    assert_ne!(px[0], px[1], "the green channel is halved: {px:?}");
+}
+
+/// A DeviceGray image opened from a PDF is written in DeviceGray again, with its levels, in an RGB
+/// and in a CMYK document, so its grays print in black ink alone (#11397).
+#[test]
+fn a_device_gray_image_round_trips_as_device_gray() {
+    let pdf = image_page("/Width 4 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8", "BF7F4000");
+    for mode in [vectorcraft_doc::ColorMode::Rgb, vectorcraft_doc::ColorMode::Cmyk] {
+        let mut d = open(&pdf);
+        d.color_mode = mode;
+        let out = export(&d, &PdfOptions::uncompressed()).unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("/ColorSpace/DeviceGray") && !text.contains("/ColorSpace/DeviceRGB"), "{mode:?}");
+        assert_eq!(stored_samples(&open(&out)), (craft_image_codecs::ChannelLayout::Gray, GRAY_STRIPES.to_vec()), "{mode:?}");
+    }
+}
+
 // ---------- isolation and knockout ----------
 
 /// A 50% group (isolated or not) holding a Multiply square over a backdrop.

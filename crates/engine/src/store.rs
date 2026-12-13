@@ -204,7 +204,15 @@ fn stamped_file(p: PathBuf, ext: &str) -> Option<(PathBuf, (u64, SystemTime))> {
 
 /// The content of `path` when it is at most `max` bytes; the file is never read past `max`.
 pub(crate) fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>, String> {
-    let bytes = read_past_cap(path, max).map_err(|e| e.to_string())?;
+    read_capped_checked(path, max, |_| Ok(()))
+}
+
+/// [`read_capped`], reading the file only when `opened` accepts it once it is open.
+pub(crate) fn read_capped_checked(path: &Path, max: u64, opened: impl FnOnce(&std::fs::File) -> Result<(), String>) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    opened(&file)?;
+    let mut bytes = vec![];
+    file.take(max + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > max {
         return Err(too_large(max));
     }

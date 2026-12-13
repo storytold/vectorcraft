@@ -22,9 +22,9 @@ use craft::ui::buttons::Button;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::{Bind, Entry, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::dialog_id;
-use craft::ui::display::Picture;
+use craft::ui::display::{Picture, PictureSize};
 use craft::ui::layout_components::{Row, Stack};
-use craft::ui::list::ThumbAspect;
+use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::patterns::form_dialogs::{
     CustomContext, DialogFields, FieldValue, HostedPropertiesDialog, Param, ParamKind, PropertiesDialog, PropertiesTab, PropertyRow,
 };
@@ -356,7 +356,7 @@ fn edit_artboards_row(ui: &mut egui::Ui, fields: &mut DialogFields, _: &mut Cust
     button
 }
 
-/// The Transparency tab: the grid, its preview beside it, paper simulation and the flattener.
+/// The Transparency tab: the grid, its preview under its settings, paper simulation and the flattener.
 fn transparency(setup: DocSetup, presets: Vec<String>, display: Display) -> Vec<PropertyRow> {
     let sizes = GridSize::ALL.iter().map(|g| (g.id().to_string(), g.label().to_string()));
     vec![
@@ -478,11 +478,10 @@ fn grid_preview_row(setup: DocSetup, display: Display) -> Param {
         let (size, colors) = preview_grid(&json_map(fields), &setup);
         let [light, dark] = colors.map(|c| DataColor(crate::display_profile::color32(display.as_deref(), crate::panels::c32(&c))));
         let checker = Checker::new().size(size.cell()).colors(light, dark);
-        // PLAN: the picture takes the default extent; the 112 × 72 pt size wants a sample extent in the framework.
         Picture::painter(tl!("Transparency Grid"), ThumbAspect::new(14, 9), move |cx, rect| cx.checker_with(&checker, rect, egui::CornerRadius::ZERO))
+            .extent(PictureSize::Sample(ThumbSize::Medium))
             .show(ui)
     })
-    .beside()
 }
 
 /// The grid size and the two colors the grid preview shows for the dialog's fields `fields`, read
@@ -684,6 +683,16 @@ mod tests {
         assert!(!is_open(&app), "{}", app.ui.status);
     }
 
+    /// The bleed fields show a length with the document unit's decimals, four in millimeters.
+    #[test]
+    fn the_bleed_shows_the_document_units_decimals() {
+        let mut panel = setup_panel("General");
+        set(&panel.app(), panel.ctx(), "units", json!("Millimeters"));
+        set(&panel.app(), panel.ctx(), "bleed", json!([10, 10, 10, 10]));
+        panel.frame();
+        assert!(panel.shows_value("3.5278 mm"), "{:?}", panel.values());
+    }
+
     /// A language highlighted in the Language menu changes neither the language nor the quotes, and
     /// Escape closes the menu with the dialog open and its values as they were.
     #[test]
@@ -761,6 +770,17 @@ mod tests {
         assert_eq!(dialog_grid(&panel.app()), ["#123456", LIGHT[1]].map(hex).to_vec());
         panel_ok(&mut panel);
         assert_eq!(panel.app().session.active().unwrap().doc.setup.grid_colors, ["#123456", LIGHT[1]].map(hex));
+    }
+
+    /// The bleed fields line up in their two columns whatever their captions' widths: Bottom starts where Top does,
+    /// and Right where Left does.
+    #[test]
+    fn the_bleed_fields_line_up_in_their_columns() {
+        let panel = setup_panel("General");
+        for (first, second) in [("Top", "Bottom"), ("Left", "Right")] {
+            let (a, b) = (panel.rect(first), panel.rect(second));
+            assert!((a.left() - b.left()).abs() <= 0.5, "{second} at {b:?} starts where {first} at {a:?} does");
+        }
     }
 
     /// A bleed typed into Top changes no side while it is a draft; Tab commits it to the four linked
@@ -1433,6 +1453,18 @@ mod tests {
     fn tile(a: &str, b: &str) -> Vec<egui::Color32> {
         let c = |h| crate::panels::c32(&hex(h));
         vec![c(a), c(b), c(b), c(a)]
+    }
+
+    /// The grid preview starts under the Grid Size menu, where the tab's controls start, and is as high as the
+    /// theme's medium sample.
+    #[test]
+    fn the_grid_preview_stands_under_the_grid_settings_at_the_sample_size() {
+        let panel = setup_panel("Transparency");
+        let preview = panel.rect_role("Transparency Grid", Role::IMAGE);
+        let size = panel.rect_role("Grid Size", Role::COMBO_BOX);
+        let side = craft::ui::runtime::env::Env::of_root(panel.ctx()).tokens.size.thumb.sample.md;
+        assert!((preview.height() - side).abs() <= 1.0, "the preview {preview:?} is {side} high");
+        assert!((preview.left() - size.left()).abs() <= 0.5, "the preview {preview:?} starts at Grid Size's menu {size:?}");
     }
 
     /// In an open dialog, the preview follows each edit of Grid Colors and Grid Size: after a

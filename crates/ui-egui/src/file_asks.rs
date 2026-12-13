@@ -78,9 +78,14 @@ impl FileAsks {
         self.automated
     }
 
+    /// A file picker continuation has not consumed its answer yet.
+    pub(crate) fn waiting_for_pick(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// A file dialog or a replace question is waiting to answer.
     pub(crate) fn asking(&self) -> bool {
-        !self.waiting.is_empty() || !self.replacing.is_empty()
+        self.waiting_for_pick() || !self.replacing.is_empty()
     }
 
     /// Whether the newest open replace question goes on confined to automation roots, and whether

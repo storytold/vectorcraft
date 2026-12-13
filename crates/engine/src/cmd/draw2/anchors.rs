@@ -365,10 +365,17 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "invalid delta"));
     }
     let perpendicular = switch_or(p, "perpendicular", false, C)?;
+    let keep_angles = crate::cmd::path::keeps_handle_angles(s, p, C)?;
     s.edit("Reshape", |d, _| {
         with_anchor_path(d, id, |path| {
             let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-            let bent = if perpendicular { sp.bend_segment_perpendicular(seg, t, dv) } else { sp.bend_segment(seg, t, dv) };
+            let bent = if perpendicular {
+                sp.bend_segment_perpendicular(seg, t, dv)
+            } else if keep_angles {
+                sp.bend_segment_keeping_angles(seg, t, dv)
+            } else {
+                sp.bend_segment(seg, t, dv)
+            };
             if !bent {
                 return Err(EngineError::Other("no such segment".into()));
             }

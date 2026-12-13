@@ -10,6 +10,15 @@ use super::{
 
 /// Lay out a text object into text-space glyph outlines (default [`LayoutOptions`]).
 pub fn layout(db: &FontDb, t: &TextObject) -> TextLayout {
+    layout_inks(db, t, false)
+}
+
+/// Lay out preview glyphs with their foreground ink identity. Ordinary output uses [`layout`].
+pub fn layout_for_proof(db: &FontDb, t: &TextObject) -> TextLayout {
+    layout_inks(db, t, true)
+}
+
+fn layout_inks(db: &FontDb, t: &TextObject, color_glyph_ink_links: bool) -> TextLayout {
     let a = &t.area;
     let opts = LayoutOptions {
         rows: a.rows,
@@ -22,6 +31,7 @@ pub fn layout(db: &FontDb, t: &TextObject) -> TextLayout {
         vertical_align: a.vertical_align,
         flow: a.flow,
         fit: a.fit,
+        color_glyph_ink_links,
         ..LayoutOptions::default()
     };
     layout_with(db, t, &opts)

@@ -11,6 +11,59 @@ use vectorcraft_doc::{AnchorRef, LiveCorners, LiveShape, NodeKind};
 
 use crate::*;
 
+#[test]
+fn an_edge_length_sizes_every_polygon_or_star_edge() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    for align in [false, true] {
+        s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": align})).unwrap();
+        for (command, params) in [
+            ("shape.polygon", json!({"cx": 100, "cy": 100, "sides": 5, "edgeLength": 24})),
+            ("shape.star", json!({"cx": 200, "cy": 200, "points": 6, "radius1": 30, "radius2": 10, "edgeLength": 24})),
+        ] {
+            let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+            let (path, live) = node_path(&s, id);
+            let anchors = &path.subpaths[0].anchors;
+            for (a, b) in anchors.iter().zip(anchors.iter().cycle().skip(1)) {
+                assert!((a.p.distance(b.p) - 24.0).abs() < 1e-9, "{command} with pixel alignment {align}: {a:?} to {b:?}");
+            }
+            if let Some(LiveShape::Star { r1, r2, .. }) = live {
+                assert!((r1 / r2 - 3.0).abs() < 1e-9);
+            }
+            assert!(!s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned);
+            assert!(s.execute(command, &json!({"cx": 0, "cy": 0, "edgeLength": 0})).is_err());
+        }
+    }
+}
+
+#[test]
+fn optional_edge_length_parameters_reject_null_and_omission_keeps_the_radius() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    s.execute("document.setup", &json!({"alignNewObjectsToPixelGrid": true})).unwrap();
+    for (command, mut params) in [
+        ("shape.polygon", json!({"cx": 100, "cy": 100, "radius": 30, "edgeLength": null})),
+        ("shape.star", json!({"cx": 100, "cy": 100, "radius1": 30, "edgeLength": null})),
+    ] {
+        let before = s.doc().unwrap().doc.clone();
+        let undo = s.doc().unwrap().history.undo.len();
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains("edgeLength"), "{error}");
+        assert!(s.doc().unwrap().doc == before);
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+        params.as_object_mut().unwrap().remove("edgeLength");
+        let id = NodeId(s.execute(command, &params).unwrap()["id"].as_u64().unwrap());
+        assert!(s.doc().unwrap().doc.node(id).unwrap().extras().pixel_aligned);
+        params["edgeLength"] = json!("24");
+        assert!(s.execute(command, &params).is_err());
+    }
+
+    assert!(s.execute("shape.star", &json!({"cx": 100, "cy": 100, "edgeLength": 24, "radius1": null})).is_err());
+    let id = NodeId(s.execute("shape.star", &json!({"cx": 100, "cy": 100, "edgeLength": 24})).unwrap()["id"].as_u64().unwrap());
+    let (_, Some(LiveShape::Star { r1, r2, .. })) = node_path(&s, id) else { panic!("expected a live star") };
+    assert!((r1 / r2 - 2.0).abs() < 1e-9);
+}
+
 /// A 100 × 60 pt live rectangle at (10, 10), selected.
 fn session() -> (Session, NodeId) {
     let mut s = Session::new();
@@ -642,7 +695,7 @@ fn constrain_pie_keeps_each_ellipses_span() {
 
 /// Invert Pie and Make Sides Equal given as text or as another value that is not true or false are
 /// an error naming the key: the ellipse's pie, the polygon and the undo history stay as they were.
-/// True makes the change, and false and null leave the shape as it is.
+/// So is a null. True makes the change, and false leaves the shape as it is.
 #[test]
 fn invert_pie_and_make_sides_equal_refuse_a_boolean_given_as_text() {
     let mut s = Session::new();
@@ -666,13 +719,14 @@ fn invert_pie_and_make_sides_equal_refuse_a_boolean_given_as_text() {
         ("invertPie", json!({"id": ellipse.0, "pieEnd": 180, "invertPie": 1})),
         ("makeSidesEqual", json!({"id": polygon.0, "makeSidesEqual": "true"})),
         ("makeSidesEqual", json!({"id": polygon.0, "sides": 5, "makeSidesEqual": [true]})),
+        ("makeSidesEqual", json!({"id": polygon.0, "makeSidesEqual": null})),
     ] {
         let r = s.execute("object.setLiveShape", &p);
         let want = format!("`{key}` must be true or false");
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{p}: {r:?}");
         assert_eq!((undo(&s), shapes(&s)), before, "{p}");
     }
-    for p in [json!({"id": ellipse.0, "invertPie": false}), json!({"id": polygon.0, "makeSidesEqual": null})] {
+    for p in [json!({"id": ellipse.0, "invertPie": false}), json!({"id": polygon.0, "makeSidesEqual": false})] {
         run(&mut s, p);
     }
     assert_eq!((undo(&s), shapes(&s)), before);

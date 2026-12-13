@@ -1,13 +1,13 @@
 //! Tangent Circle: draw the circles that touch two paths or compound paths at a given radius, or
 //! that touch three of them. The geometry is the pathops crate's
-//! ([`tangent_circles`](vectorcraft_pathops::addons::pathtools::tangent_circles)).
+//! ([`tangent_circles`](craft_pathops::addons::pathtools::tangent_circles)).
 
 use std::collections::HashSet;
 
 use craft_geom::{Affine, FillRule, PathData};
+use craft_pathops::addons::pathtools::{self as pt, TangentCircleError};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, LiveShape, Node, NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools::{self as pt, TangentCircleError};
 
 use super::super::super::{CommandSpec, bad, checked_ids_or_selection, checked_ids_param, cmd, has_selection, index_opt, number_or};
 use crate::{Result, Session};

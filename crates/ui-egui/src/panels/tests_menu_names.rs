@@ -4,6 +4,7 @@ use craft::ui::runtime::commands;
 
 use super::tests_appearance::app_with_rect;
 use super::*;
+use crate::tests::panel_harness::Panel;
 
 /// The command rows of `rows`, each with the level it is on (0 for the menu, then one number per submenu), submenus'
 /// rows included. A row with a Shift alternate brings the alternate's command too.
@@ -66,4 +67,31 @@ fn panel_menu_rows_with_the_east_asian_options_show_names() {
     app.session.prefs.show_indic_options = true;
     let wrong = unnamed_rows(&mut app);
     assert!(wrong.is_empty(), "{} rows:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The Transform panel's menu rows.
+fn transform_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
+    PanelMenu::new(transform::menu_rows(app), Vec::new()).show(ui);
+}
+
+/// The Paragraph panel's menu rows.
+fn paragraph_menu(app: &mut VectorcraftApp, ui: &mut Ui) {
+    PanelMenu::new(paragraph::menu_rows(app), Vec::new()).show(ui);
+}
+
+/// A panel menu row whose name holds an `&` draws it and is named with it.
+#[test]
+fn panel_menu_rows_draw_their_ampersands() {
+    type Draw = fn(&mut VectorcraftApp, &mut Ui);
+    let menus: [(Draw, &[&str]); 2] = [
+        (transform_menu, &["Scale Strokes & Effects"]),
+        (paragraph_menu, &["Middle Eastern & South Asian Single-line Composer", "Middle Eastern & South Asian Every-line Composer"]),
+    ];
+    for (draw, labels) in menus {
+        let panel = Panel::new(app_with_rect(), draw);
+        for label in labels {
+            assert_eq!(panel.painted(label).len(), 1, "the row draws {label:?}: {:?}", panel.texts());
+            assert!(panel.shows(label), "the row is named {label:?}");
+        }
+    }
 }

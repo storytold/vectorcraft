@@ -51,6 +51,27 @@ fn a_percentage_typed_in_a_field_is_a_share_of_the_value_before_it() {
     assert!((got - want).abs() < SAME, "{got} points, not {want}");
 }
 
+/// #11356: a size field shows a length with the document unit's decimals, four in millimeters and three in points.
+#[test]
+fn a_size_field_shows_the_document_units_decimals() {
+    let shown = |unit: UnitKind| {
+        let lengths = LengthUnits::new(UnitKind::Points, unit, PPI);
+        let mut fixture = Fixture::new(move |ui| {
+            fields::size_field(ui, "Width", Some(100.1234), lengths).id_salt("width").show(ui);
+        });
+        fixture.settle();
+        fixture.texts().iter().map(|t| t.text.clone()).collect::<Vec<_>>()
+    };
+    let mm = shown(UnitKind::Millimetres);
+    assert!(mm.windows(2).any(|t| t == ["35.3213", "mm"]), "millimeters show four decimals: {mm:?}");
+    let pt = shown(UnitKind::Points);
+    assert!(pt.windows(2).any(|t| t == ["100.123", "pt"]), "points show three decimals: {pt:?}");
+    for (kind, suffix) in [(UnitKind::Q, "Q"), (UnitKind::Ha, "H")] {
+        let text = shown(kind);
+        assert!(text.windows(2).any(|pair| pair == ["141.285", suffix]), "{kind:?} shows three decimals: {text:?}");
+    }
+}
+
 /// Preferences › Units › Numbers Without Units Are Points (#394): on (the default), a bare number typed into a picas
 /// field is points and a typed unit still wins; off, it is picas. Any other unit's field reads it in its own unit.
 #[test]

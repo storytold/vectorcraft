@@ -463,17 +463,12 @@ fn set_bounds_whole_number_references_match_integer_references() {
             }
         }
     }
-    for reference in [None, Some(Value::Null)] {
-        let mut s = session();
-        let a = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
-        sel(&mut s, &[a]);
-        let mut p = json!({"x": 200, "y": 300});
-        if let Some(reference) = reference {
-            p["reference"] = reference;
-        }
-        s.execute("object.setBounds", &p).unwrap();
-        assert!(selection_box(&s).center().distance(Point::new(200.0, 300.0)) < 1e-6);
-    }
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 20.0, 100.0, 50.0);
+    sel(&mut s, &[a]);
+    assert!(s.execute("object.setBounds", &json!({"x": 200, "y": 300, "reference": Value::Null})).is_err());
+    s.execute("object.setBounds", &json!({"x": 200, "y": 300})).unwrap();
+    assert!(selection_box(&s).center().distance(Point::new(200.0, 300.0)) < 1e-6);
 }
 
 #[test]

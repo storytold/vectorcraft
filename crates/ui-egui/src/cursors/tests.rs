@@ -106,14 +106,132 @@ fn drawing_pointers_draw_in_black_and_white() {
     }
 }
 
-/// A `cursor-` icon name a cursor uses must be in the set the host registers.
+/// The Type tool's I-beam, the Area Type pointer and the Type on a Path pointer draw a black stem on a white halo, with
+/// no colored pixel, in dark, medium and light interfaces (#11315), and each beam has its baseline tick across the stem
+/// below the pointer and none above it.
+#[test]
+fn text_pointers_draw_a_black_beam() {
+    use crate::theme::{Brightness, Scheme};
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::runtime::frame::{FrameInput, set_input};
+    crate::icons::register();
+    register_app_icons(&CURSOR_ICONS);
+    let dark = |px: [u8; 4]| px[3] > 200 && px[..3].iter().all(|value| *value < 30);
+    let white = |px: &[u8; 4]| px[3] > 200 && px[..3].iter().all(|value| *value > 225);
+    let looks = [(Scheme::Modern, Brightness::Dark), (Scheme::Classic, Brightness::MediumDark), (Scheme::Classic, Brightness::Light)];
+    for (scheme, brightness) in looks {
+        let ctx = crate::testing::ui_context();
+        let prefs = vectorcraft_engine::Prefs { ui_color_scheme: scheme.id().into(), ui_brightness: brightness.id().into(), ..Default::default() };
+        set_input(&ctx, FrameInput::new(crate::app::root_env(&prefs, 1.0, None)));
+        ctx.run_ui(Default::default(), |ui| {
+            let env = Env::of(ui);
+            for c in [Cursor::Text, Cursor::TypeArea, Cursor::TypeOnPath] {
+                let cb::Cursor::Painted(painted) = tool_cursor(c) else { panic!("{c:?} is painted") };
+                let image = painted_image(&env, &painted, 2.0).unwrap_or_else(|| panic!("{c:?} has no image"));
+                let pixels = image.rgba.as_chunks::<4>().0;
+                let colored =
+                    pixels.iter().find(|px| px[3] > 0 && px[..3].iter().max().zip(px[..3].iter().min()).is_some_and(|(hi, lo)| hi - lo > 8));
+                assert!(colored.is_none(), "{scheme:?} {brightness:?} {c:?}: a colored pixel: {colored:?}");
+                let [w, h] = image.size.map(i64::from);
+                let [hx, hy] = image.hotspot.map(i64::from);
+                // A pixel `dx`, `dy` from the hotspot; transparent outside the image.
+                let pixel = |dx: i64, dy: i64| {
+                    let (x, y) = (hx + dx, hy + dy);
+                    let inside = (0..w).contains(&x) && (0..h).contains(&y);
+                    let i = usize::try_from((y * w + x) * 4).ok().filter(|_| inside);
+                    i.and_then(|i| image.rgba.get(i..i + 4)).map_or([0; 4], |px| [px[0], px[1], px[2], px[3]])
+                };
+                assert!(dark(pixel(0, 0)), "{scheme:?} {brightness:?} {c:?}: the stem is black: {:?}", pixel(0, 0));
+                // Five points above the pointer at scale 2, clear of the serif and the tick: the stem has white halo
+                // pixels within two points on each side.
+                for side in [-1, 1] {
+                    let halo = (1..=4).any(|d| white(&pixel(side * d, -10)));
+                    assert!(halo, "{scheme:?} {brightness:?} {c:?}: the stem has a white halo on side {side}");
+                }
+                // About three points below the pointer, one row must have a connected black span through the stem.
+                // Above it, check both sides on each row, clear of the surrounding dots and excluding the top serif.
+                assert!(
+                    (5..=7).any(|dy| (-3..=3).all(|dx| dark(pixel(dx, dy)))),
+                    "{scheme:?} {brightness:?} {c:?}: the baseline tick is black across the stem"
+                );
+                assert!(
+                    !(-13..=-2).any(|dy| dark(pixel(-3, dy)) && dark(pixel(3, dy))),
+                    "{scheme:?} {brightness:?} {c:?}: no tick above the pointer"
+                );
+            }
+        })
+        .textures_delta
+        .clear();
+    }
+}
+
+/// The images the window gets for `cursors`, at 100% display scale.
+fn drawn<const N: usize>(cursors: [Cursor; N]) -> [craft::ui::runtime::cursor::CursorBitmap; N] {
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::runtime::frame::{FrameInput, set_input};
+    crate::icons::register();
+    register_app_icons(&CURSOR_ICONS);
+    let ctx = crate::testing::ui_context();
+    set_input(&ctx, FrameInput::new(crate::app::root_env(&vectorcraft_engine::Prefs::default(), 1.0, None)));
+    let mut images = None;
+    ctx.run_ui(Default::default(), |ui| {
+        let env = Env::of(ui);
+        images = Some(cursors.map(|c| {
+            let cb::Cursor::Painted(painted) = tool_cursor(c) else { panic!("{c:?} is painted") };
+            painted_image(&env, &painted, 1.0).unwrap_or_else(|| panic!("{c:?} has no image"))
+        }));
+    })
+    .textures_delta
+    .clear();
+    images.unwrap_or_else(|| panic!("the pass ran"))
+}
+
+/// The pointer tells the tools apart (#1998): a brush, a selection tool, a tool that cuts, a tool that keeps the
+/// crosshair to aim with and a symbolism tool each draw something other than the plain crosshair and than each other.
+#[test]
+fn tools_are_told_apart_by_their_pointer() {
+    let [crosshair, tools @ ..] =
+        drawn([Cursor::Crosshair, Cursor::Paintbrush, Cursor::Lasso, Cursor::Scissors, Cursor::Measure, Cursor::SymbolSprayer, Cursor::SymbolSizer]);
+    for (i, tool) in tools.iter().enumerate() {
+        assert!(tool.rgba != crosshair.rgba, "tool {i} is the plain crosshair");
+        assert!(tools[..i].iter().all(|other| other.rgba != tool.rgba), "tool {i} looks like one before it");
+    }
+}
+
+/// A tool that says what a press does keeps its own glyph and its point, and only the badge changes: the Pencil before a
+/// new path, a closing release, a straight line and a continued path, and the Scissors where a click cuts nothing.
+#[test]
+fn a_tools_states_keep_its_point_and_change_its_badge() {
+    for states in [
+        &drawn([Cursor::Pencil, Cursor::PencilNew, Cursor::PencilClose, Cursor::PencilStraight, Cursor::PencilContinue])[..],
+        &drawn([Cursor::Paintbrush, Cursor::PaintbrushClose])[..],
+        &drawn([Cursor::Scissors, Cursor::ScissorsNotAllowed])[..],
+    ] {
+        let window = |b: &craft::ui::runtime::cursor::CursorBitmap| {
+            drawn_pixels(&egui::CustomCursorImage { rgba: b.rgba.clone(), size: b.size, hotspot: b.hotspot })
+        };
+        let plain = window(&states[0]);
+        let near = |pixels: &[(isize, isize, [u8; 4])]| pixels.iter().filter(|(x, y, _)| x.abs() <= 4 && y.abs() <= 4).copied().collect::<Vec<_>>();
+        assert!(!near(&plain).is_empty(), "the glyph has a point on the pointer");
+        for (i, state) in states.iter().enumerate().skip(1) {
+            let state = window(state);
+            assert_eq!(near(&state), near(&plain), "state {i} draws the same point");
+            assert!(state != plain, "state {i} has its badge");
+        }
+    }
+}
+
+/// The icon a cursor uses must be in the sets the host registers: an unknown name draws nothing beside a crosshair and
+/// only logs an error.
 #[test]
 fn every_cursor_icon_the_app_names_is_in_its_set() {
+    crate::icons::register();
+    craft::ui::primitives::register_app_icons(&CURSOR_ICONS);
     for c in GLYPHS {
         let cb::Cursor::Painted(PaintedCursor::Tool { icon, .. } | PaintedCursor::PointerTool { icon, .. }) = tool_cursor(c) else { continue };
-        if icon.name().starts_with("cursor-") {
-            assert!(CURSOR_ICONS.icons.iter().any(|(name, _)| *name == icon.name()), "{c:?} names {}", icon.name());
-        }
+        assert!(craft::ui::primitives::has_icon(&icon), "{c:?} names {}", icon.name());
     }
 }
 
@@ -132,7 +250,7 @@ fn the_painted_pen_nibs_keep_their_breather_holes() {
             let is_ink = |px: &[u8]| px[3] >= 240 && px[..3].iter().all(|value| *value <= 8);
             let scale = 4.0;
             let from_art_units = scale;
-            for c in [Cursor::Pen, Cursor::PenConvert, Cursor::PenJoin, Cursor::Curvature] {
+            for c in [Cursor::Pen, Cursor::PenConvert, Cursor::PenJoin, Cursor::Curvature, Cursor::SmartPen] {
                 let cb::Cursor::Painted(painted @ PaintedCursor::Tool { hotspot, .. }) = tool_cursor(c) else {
                     panic!("{c:?} must have painted tool art");
                 };
@@ -150,6 +268,59 @@ fn the_painted_pen_nibs_keep_their_breather_holes() {
         })
         .textures_delta
         .clear();
+}
+
+/// The Width tool's three cursors map to their dedicated arrow-plus-mark SVGs (`cursor-width`,
+/// `cursor-width-add`, `cursor-width-point`), share the same wave-and-handle base, and render
+/// distinct images with the plus on `WidthAdd` and the filled diamond on `WidthPoint`.
+#[test]
+fn width_cursors_map_to_their_marks_and_draw_distinct_badges() {
+    use craft::ui::primitives::{painted_image, register_app_icons};
+    use craft::ui::runtime::env::Env;
+    use craft::ui::runtime::frame::{FrameInput, set_input};
+
+    register_app_icons(&crate::icons::APP_ICONS);
+    register_app_icons(&CURSOR_ICONS);
+    let ctx = crate::testing::ui_context();
+    let prefs = vectorcraft_engine::Prefs::default();
+    set_input(&ctx, FrameInput::new(crate::app::root_env(&prefs, 1.0, None)));
+    ctx.run_ui(Default::default(), |ui| {
+        let env = Env::of(ui);
+        let scale = 4.0;
+        let side = env.tokens.size.icon.md;
+        // Monochrome arrow pointer-tool icons paint foreground ink in white over a black halo.
+        let is_ink = |px: &[u8]| px[3] >= 240 && px[..3].iter().all(|&v| v >= 240);
+        let mut images = Vec::new();
+        for (c, expected_icon) in
+            [(Cursor::Width, "cursor-width"), (Cursor::WidthAdd, "cursor-width-add"), (Cursor::WidthPoint, "cursor-width-point")]
+        {
+            let cursor = tool_cursor(c);
+            let cb::Cursor::Painted(painted @ PaintedCursor::PointerTool { pointer: PointerGlyph::Arrow, icon, .. }) = &cursor else {
+                panic!("{c:?} must map to an Arrow PointerTool cursor");
+            };
+            assert_eq!(icon.name(), expected_icon, "{c:?} must use {expected_icon}");
+            let image = painted_image(&env, painted, scale).unwrap_or_else(|| panic!("{c:?} has no image"));
+            images.push((c, image));
+        }
+        assert_ne!(images[0].1.rgba, images[1].1.rgba, "Width and WidthAdd images must differ");
+        assert_ne!(images[0].1.rgba, images[2].1.rgba, "Width and WidthPoint images must differ");
+        assert_ne!(images[1].1.rgba, images[2].1.rgba, "WidthAdd and WidthPoint images must differ");
+
+        let ink_at = |image: &craft::ui::runtime::cursor::CursorBitmap, ix: f32, iy: f32| {
+            let [hx, hy] = image.hotspot.map(f32::from);
+            let x = (hx + (10.0 + ix / 24.0 * side) * scale).round() as usize;
+            let y = (hy + (12.0 + iy / 24.0 * side) * scale).round() as usize;
+            let i = (y * usize::from(image.size[0]) + x) * 4;
+            is_ink(&image.rgba[i..i + 4])
+        };
+        for (c, image) in &images {
+            assert!(ink_at(image, 8.76, 4.4), "{c:?}: shared top handle dot must be ink");
+            assert_eq!(ink_at(image, 18.75, 17.5), *c == Cursor::WidthAdd, "{c:?}: plus center ink mismatch");
+            assert_eq!(ink_at(image, 8.0, 11.29), *c == Cursor::WidthPoint, "{c:?}: diamond shoulder ink mismatch");
+        }
+    })
+    .textures_delta
+    .clear();
 }
 
 /// The pixels of `image` with any alpha, as (x, y, rgba) from its hotspot.

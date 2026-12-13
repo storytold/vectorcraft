@@ -1,6 +1,7 @@
 //! #1636: the key anchor. When multiple anchors are selected with Direct Selection,
 //! clicking an already-selected anchor point without modifiers designates it as the key anchor;
-//! Align moves the other points to it, Distribute with a spacing places them from it, and it stays in place.
+//! Align moves the other points to it and Distribute with a spacing places them from it.
+//! The key anchor stays in place before the path's pixel snapping.
 //! Deselecting, pressing Escape, or clicking canvas clears the key anchor designation.
 
 use serde_json::json;
@@ -184,6 +185,249 @@ fn distribute_with_a_spacing_places_the_points_from_the_key_anchor() {
     // Without a spacing, Distribute spaces the points between the first and the last.
     s.execute("object.distribute", &json!({"horizontal": "center"})).unwrap();
     assert_eq!(pts(&s, id)[1].0, 80.0);
+}
+
+#[test]
+fn distribute_uses_a_key_anchor_only_when_aligning_to_key() {
+    for cmd in ["object.distribute", "object.distributeSpacing"] {
+        for to in [None, Some("key"), Some("selection"), Some("artboard"), Some("invalid")] {
+            let mut s = session();
+            let id = path(&mut s, "M0 0 L10 10 L40 40");
+            s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1], [0, 2]], "mode": "set"})).unwrap();
+            s.execute("select.key", &json!({"id": id.0, "anchor": [0, 1]})).unwrap();
+            let before = pts(&s, id);
+            let history = super::history(&s);
+            let mut params = json!({"horizontal": "left", "axis": "horizontal", "spacing": 5});
+            if let Some(to) = to {
+                params["to"] = json!(to);
+            }
+            let result = s.execute(cmd, &params);
+            if to == Some("invalid") {
+                assert!(result.is_err(), "{cmd}: invalid target");
+                assert_eq!(pts(&s, id), before, "{cmd}: failure leaves geometry unchanged");
+                assert_eq!(super::history(&s), history, "{cmd}: failure leaves history unchanged");
+                continue;
+            }
+            result.unwrap();
+            let expected = match to {
+                None | Some("key") => [5.0, 10.0, 15.0],
+                _ if cmd == "object.distribute" => [0.0, 20.0, 40.0],
+                _ => [0.0, 5.0, 10.0],
+            };
+            assert_eq!(pts(&s, id), expected.into_iter().zip([0.0, 10.0, 40.0]).collect::<Vec<_>>(), "{cmd} {to:?}");
+        }
+    }
+}
+
+/// A session with a rectangle from (250, 100) to (350, 160) selected whole as the key object, and
+/// points of the path M50 20 L80 40 L120 200 L400 220 selected beside it: (session, key, path).
+fn key_object_and_points(points: &serde_json::Value) -> (Session, NodeId, NodeId) {
+    let mut s = session();
+    let b = path(&mut s, "M50 20 L80 40 L120 200 L400 220");
+    let key = path(&mut s, "M250 100 L350 100 L350 160 L250 160 Z");
+    s.execute("select.anchors", &json!({"id": b.0, "anchors": points, "mode": "set"})).unwrap();
+    s.execute("select.add", &json!({"ids": [key.0]})).unwrap();
+    s.execute("select.key", &json!({"id": key.0})).unwrap();
+    (s, key, b)
+}
+
+const KEY_RECT: [(f64, f64); 4] = [(250.0, 100.0), (350.0, 100.0), (350.0, 160.0), (250.0, 160.0)];
+
+#[test]
+fn align_moves_the_points_to_the_key_object_which_keeps_its_shape() {
+    for (params, expected) in [
+        (json!({"horizontal": "left"}), (250.0, 20.0)),
+        (json!({"horizontal": "center", "to": "key"}), (300.0, 20.0)),
+        (json!({"horizontal": "right", "to": "auto"}), (350.0, 20.0)),
+        (json!({"vertical": "top"}), (50.0, 100.0)),
+        (json!({"vertical": "center"}), (50.0, 130.0)),
+        (json!({"vertical": "bottom"}), (50.0, 160.0)),
+    ] {
+        let mut params = params;
+        params["bounds"] = json!("geometric");
+        let (mut s, key, b) = key_object_and_points(&json!([[0, 0]]));
+        s.execute("object.align", &params).unwrap();
+        assert_eq!(pts(&s, key), KEY_RECT, "{params}: the key object stays");
+        assert_eq!(pts(&s, b), [expected, (80.0, 40.0), (120.0, 200.0), (400.0, 220.0)], "{params}: one point moves");
+        let steps = super::history(&s);
+        s.execute("object.align", &params).unwrap();
+        assert_eq!(super::history(&s), steps, "{params}: nothing moved, so no undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(pts(&s, b)[0], (50.0, 20.0), "{params}: one undo");
+    }
+}
+
+#[test]
+fn align_keeps_a_key_group_and_a_key_path_with_selected_points_in_place() {
+    // The key is a group: the points go to its bounds.
+    let mut s = session();
+    let b = path(&mut s, "M50 20 L80 40");
+    let (c, d) = (path(&mut s, "M250 100 L300 160"), path(&mut s, "M300 100 L350 160"));
+    s.execute("select.set", &json!({"ids": [c.0, d.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.anchors", &json!({"id": b.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    s.execute("select.add", &json!({"ids": [group]})).unwrap();
+    s.execute("select.key", &json!({"id": group})).unwrap();
+    s.execute("object.align", &json!({"horizontal": "right", "bounds": "geometric"})).unwrap();
+    assert_eq!((pts(&s, c), pts(&s, d)), (vec![(250.0, 100.0), (300.0, 160.0)], vec![(300.0, 100.0), (350.0, 160.0)]));
+    assert_eq!(pts(&s, b), [(350.0, 20.0), (80.0, 40.0)]);
+    // A selected group that contains the key stays too, with the points selected inside it.
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": b.0, "anchors": [[0, 0]]}, {"id": c.0, "anchors": [[0, 0]]}]})).unwrap();
+    s.execute("select.add", &json!({"ids": [d.0]})).unwrap();
+    s.execute("select.key", &json!({"id": d.0})).unwrap();
+    s.execute("select.add", &json!({"ids": [group]})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.key, Some(d));
+    s.execute("object.align", &json!({"horizontal": "left", "bounds": "geometric"})).unwrap();
+    assert_eq!((pts(&s, c), pts(&s, d)), (vec![(250.0, 100.0), (300.0, 160.0)], vec![(300.0, 100.0), (350.0, 160.0)]));
+    assert_eq!(pts(&s, b), [(300.0, 20.0), (80.0, 40.0)], "Align uses the key path's own left edge, not the group's");
+    // Spacing uses the selected group's bounds, including the sibling path, rather than the key path alone.
+    s.execute("edit.undo", &json!({})).unwrap();
+    for cmd in ["object.distribute", "object.distributeSpacing"] {
+        let before = (pts(&s, c), pts(&s, d));
+        s.execute(cmd, &json!({"horizontal": "left", "axis": "horizontal", "spacing": 10, "bounds": "geometric"})).unwrap();
+        assert_eq!((pts(&s, c), pts(&s, d)), before, "{cmd}: the selected group stays");
+        assert!((pts(&s, b)[0].0 - (before.0[0].0 - 10.0)).abs() < 1e-9, "{cmd}: spacing starts at the group's left edge");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    // The key path's own selected points stay too.
+    let (mut s, key, b) = key_object_and_points(&json!([[0, 1], [0, 2]]));
+    s.execute("select.anchorsMany", &json!({"items": [{"id": b.0, "anchors": [[0, 1], [0, 2]]}, {"id": key.0, "anchors": [[0, 1]]}]})).unwrap();
+    s.execute("select.key", &json!({"id": key.0})).unwrap();
+    s.execute("object.align", &json!({"horizontal": "left", "bounds": "geometric"})).unwrap();
+    assert_eq!(pts(&s, key), KEY_RECT);
+    assert_eq!(pts(&s, b), [(50.0, 20.0), (250.0, 40.0), (250.0, 200.0), (400.0, 220.0)]);
+}
+
+#[test]
+fn distribute_places_the_points_around_the_key_object_which_keeps_its_shape() {
+    let run = |cmd: &str, p: serde_json::Value| {
+        let (mut s, key, b) = key_object_and_points(&json!([[0, 0], [0, 1], [0, 2], [0, 3]]));
+        s.execute(cmd, &p).unwrap();
+        assert_eq!(pts(&s, key), KEY_RECT, "{cmd} {p}: the key object stays");
+        pts(&s, b)
+    };
+    let xs = |v: Vec<(f64, f64)>| v.iter().map(|q| q.0).collect::<Vec<_>>();
+    let ys = |v: Vec<(f64, f64)>| v.iter().map(|q| q.1).collect::<Vec<_>>();
+    // With positive spacing, outward from the key object's line, or from its box with Distribute Spacing.
+    let geo = |mut p: serde_json::Value| {
+        p["bounds"] = json!("geometric");
+        p
+    };
+    assert_eq!(xs(run("object.distribute", geo(json!({"horizontal": "right", "spacing": 10})))), [320.0, 330.0, 340.0, 360.0]);
+    assert_eq!(xs(run("object.distributeSpacing", geo(json!({"axis": "horizontal", "spacing": 10})))), [220.0, 230.0, 240.0, 360.0]);
+    assert_eq!(ys(run("object.distributeSpacing", geo(json!({"axis": "vertical", "spacing": 10, "to": "key"})))), [80.0, 90.0, 170.0, 180.0]);
+    // Without one, the points are spaced among themselves.
+    for (cmd, p) in [("object.distribute", json!({"horizontal": "left"})), ("object.distributeSpacing", json!({"to": "key"}))] {
+        let thirds: Vec<f64> = xs(run(cmd, p)).iter().map(|x| (x * 3.0).round()).collect();
+        assert_eq!(thirds, [150.0, 500.0, 850.0, 1200.0], "{cmd}: 50 to 400 in equal steps");
+    }
+}
+
+#[test]
+fn explicit_distribution_targets_keep_key_objects_only_with_spacing() {
+    for cmd in ["object.distribute", "object.distributeSpacing"] {
+        for to in ["selection", "artboard", "invalid"] {
+            for spacing in [None, Some(10)] {
+                let (mut s, key, b) = key_object_and_points(&json!([[0, 0], [0, 1], [0, 2]]));
+                let before = pts(&s, b);
+                let history = super::history(&s);
+                let mut params = json!({"horizontal": "left", "axis": "horizontal", "to": to, "bounds": "geometric"});
+                if let Some(spacing) = spacing {
+                    params["spacing"] = json!(spacing);
+                }
+                let result = s.execute(cmd, &params);
+                if to == "invalid" {
+                    assert!(result.is_err(), "{cmd}: invalid target");
+                    assert_eq!(pts(&s, key), KEY_RECT, "{cmd}: failure keeps the key");
+                    assert_eq!(pts(&s, b), before, "{cmd}: failure keeps the other points");
+                    assert_eq!(super::history(&s), history, "{cmd}: failure keeps history");
+                    continue;
+                }
+                result.unwrap();
+                if spacing.is_some() {
+                    assert_eq!(pts(&s, key), KEY_RECT, "{cmd} {to}: spacing keeps the key");
+                } else {
+                    assert_ne!(pts(&s, key), KEY_RECT, "{cmd} {to}: all selected points participate");
+                }
+                s.execute("edit.undo", &json!({})).unwrap();
+                assert_eq!(pts(&s, key), KEY_RECT, "{cmd}: undo restores the key");
+                assert_eq!(pts(&s, b), before, "{cmd}: undo restores the other points");
+            }
+        }
+    }
+}
+
+#[test]
+fn negative_spacing_crosses_the_key_reference_and_reverses_point_order() {
+    for cmd in ["object.distribute", "object.distributeSpacing"] {
+        let (mut s, key, b) = key_object_and_points(&json!([[0, 0], [0, 1], [0, 2]]));
+        let before = pts(&s, b);
+        let reference = if cmd == "object.distribute" { KEY_RECT[1].0 } else { KEY_RECT[0].0 };
+        s.execute(cmd, &json!({"horizontal": "right", "axis": "horizontal", "spacing": -10, "bounds": "geometric"})).unwrap();
+        let after = pts(&s, b);
+        assert_eq!(pts(&s, key), KEY_RECT, "{cmd}: the key stays");
+        assert!(after[..3].iter().all(|p| p.0 > reference), "{cmd}: points cross the reference");
+        assert!(after[..3].windows(2).all(|p| p[0].0 > p[1].0), "{cmd}: order reverses");
+        assert!(((after[0].0 - after[1].0) - (after[1].0 - after[2].0)).abs() < 1e-9, "{cmd}: equal steps");
+        assert_eq!(after[3], before[3], "{cmd}: the unselected point stays");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(pts(&s, b), before, "{cmd}: one undo restores the points");
+    }
+}
+
+#[test]
+fn aligning_or_distributing_a_diagonal_can_snap_its_key_anchor() {
+    for (cmd, params) in [
+        ("object.align", json!({"vertical": "top"})),
+        ("object.distribute", json!({"vertical": "top", "spacing": 0})),
+        ("object.distributeSpacing", json!({"axis": "vertical", "spacing": 0})),
+    ] {
+        for pixel_aligned in [false, true] {
+            let mut s = session();
+            let id = path(&mut s, "M10.4 10.4 L40.4 30.4");
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("stroke.set", &json!({"weight": 2})).unwrap();
+            s.execute("object.setPixelAligned", &json!({"on": pixel_aligned})).unwrap();
+            s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
+            s.execute("select.key", &json!({"id": id.0, "anchor": [0, 0]})).unwrap();
+            let before = pts(&s, id);
+            s.execute(cmd, &params).unwrap();
+            let after = pts(&s, id);
+            assert!((after[0].1 - after[1].1).abs() < 1e-9, "the segment becomes horizontal");
+            if pixel_aligned {
+                assert_ne!(after[0].1, before[0].1, "the key anchor snaps with its segment");
+                assert!((after[0].1 - after[0].1.round()).abs() < 1e-9, "the even stroke snaps to whole points");
+            } else {
+                assert_eq!(after[0], before[0], "without pixel alignment the key anchor stays");
+            }
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(pts(&s, id), before, "one undo restores the diagonal");
+        }
+    }
+}
+
+#[test]
+fn distributing_from_an_empty_key_group_requires_bounds_only_with_spacing() {
+    for (cmd, params) in [("object.distribute", json!({"horizontal": "left", "to": "key"})), ("object.distributeSpacing", json!({"to": "key"}))] {
+        let mut s = session();
+        let id = path(&mut s, "M50 20 L80 40 L150 60");
+        let key = NodeId(s.execute("object.newGroup", &json!({})).unwrap()["id"].as_u64().unwrap());
+        s.execute("select.anchors", &json!({"id": id.0, "anchors": [[0, 0], [0, 1], [0, 2]], "mode": "set"})).unwrap();
+        s.execute("select.add", &json!({"ids": [key.0]})).unwrap();
+        s.execute("select.key", &json!({"id": key.0})).unwrap();
+
+        let before = pts(&s, id);
+        let history = super::history(&s);
+        let mut spaced = params.clone();
+        spaced["spacing"] = json!(10);
+        assert!(matches!(s.execute(cmd, &spaced), Err(EngineError::NoNode(id)) if id == key), "{cmd}");
+        assert_eq!(pts(&s, id), before, "{cmd}");
+        assert_eq!(super::history(&s), history, "{cmd}");
+
+        s.execute(cmd, &params).unwrap();
+        assert_eq!(pts(&s, id), [(50.0, 20.0), (100.0, 40.0), (150.0, 60.0)], "{cmd}");
+    }
 }
 
 #[test]

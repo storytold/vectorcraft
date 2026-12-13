@@ -57,7 +57,8 @@
 //!
 //! ## Import approximations
 //!
-//! * One CSS pixel (user unit) is one point, as on export, and absolute lengths (`in`, `cm`, `mm`,
+//! * Legacy import treats one CSS pixel (user unit) as one point when neither root dimension is
+//!   physical. Standard import uses 0.75 pt per CSS pixel. Absolute lengths (`in`, `cm`, `mm`,
 //!   `pt`, `pc`) keep their physical size (72 pt per inch): `font-size="12pt"` is 12 pt. A root
 //!   `width`/`height` in absolute units keeps its physical size, so a 210 mm SVG opens on a 210 mm
 //!   artboard, its user units being CSS pixels of it (96 per inch), the other side's too when only
@@ -230,7 +231,8 @@ impl SizeUnit {
 }
 
 fn explicit_size_unit<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<SizeUnit>, D::Error> {
-    SizeUnit::deserialize(d).map(Some)
+    let unit = String::deserialize(d)?;
+    if unit == "document" { Ok(None) } else { SizeUnit::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(unit)).map(Some) }
 }
 
 /// The SVG profile written (SVG Options → SVG Profile).
@@ -280,7 +282,10 @@ pub struct ExportOptions {
     /// Omit `width`/`height` so the SVG scales to its container.
     pub responsive: bool,
     /// Override the document's unit for `width` and `height` (ignored when `responsive`).
-    /// Absent follows the document; explicit `px` writes bare numbers. Null is invalid.
+    /// Absent or `document` follows the document: its SVG unit, `pt` for a document in points opened from an
+    /// SVG sized in points ([`Document::svg_size_in_points`]), else bare numbers. Preserve Editing
+    /// also infers point sizing from a `pt` root on open, retaining stored provenance for
+    /// responsive roots. Explicit `px` writes bare numbers. Null is invalid.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "explicit_size_unit")]
     pub units: Option<SizeUnit>,
     /// Fonts → Convert to Outlines: text becomes paths (portable, no font needed to view it).
@@ -466,6 +471,10 @@ pub struct Editing {
     /// outside its `<metadata>` matches (whitespace between tags and line endings aside). False
     /// once another app edited the SVG; true for editing data written without a hash.
     pub intact: bool,
+    /// The root declares a physical width or height, independently of the native ruler units.
+    pub physical_size: bool,
+    /// The root width is in points, including when older editing data lacks that provenance.
+    pub size_in_points: bool,
 }
 
 /// The native document an SVG carries, if any, and whether the SVG was edited since.
@@ -491,7 +500,8 @@ pub fn editing(svg: &str) -> Option<Editing> {
         }
         (Some(_), None) => false,
     };
-    Some(Editing { data, intact })
+    let physical_size = import::physical_root_size(xml.root_element());
+    Some(Editing { data, intact, physical_size, size_in_points: import::root_size_in_points(xml.root_element()) })
 }
 
 /// The native document an SVG carries (base64), if any, edited since or not (see [`editing`]).
@@ -611,7 +621,27 @@ pub fn import_within(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Resul
 /// [`import_with`], also returning the object made of each element whose id `ids` lists (the
 /// first object named after it), by element id. Ids with no object are left out.
 pub fn import_finding(svg: &str, opts: &ImportOptions, ids: &std::collections::HashSet<String>) -> Result<(Document, Vec<String>, Found), SvgError> {
-    vectorcraft_doc::depth::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids))
+    import_finding_with_sizing(svg, opts, ids, ImportSizing::Legacy)
+}
+
+/// How SVG viewport pixels and absolute lengths map to document points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImportSizing {
+    /// Preserve the historical conversion for roots without a physical width or height.
+    #[default]
+    Legacy,
+    /// Use 96 CSS pixels per inch and convert the viewport and artwork to points at 0.75 pt per pixel.
+    Standard,
+}
+
+/// [`import_finding`] with an explicit SVG sizing convention.
+pub fn import_finding_with_sizing(
+    svg: &str,
+    opts: &ImportOptions,
+    ids: &std::collections::HashSet<String>,
+    sizing: ImportSizing,
+) -> Result<(Document, Vec<String>, Found), SvgError> {
+    vectorcraft_doc::depth::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
 }
 
 /// The object made of each element [`import_finding`] looked for, by element id.

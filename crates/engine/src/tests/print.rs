@@ -393,6 +393,38 @@ fn for_a_printer_a_landscape_page_is_written_upright() {
 }
 
 #[test]
+fn for_a_queue_that_makes_the_copies_the_pdf_holds_one() {
+    let (mut s, _) = session();
+    s.execute("artboard.new", &json!({"x": 400, "y": 0, "width": 200, "height": 100})).unwrap();
+    let pages = |pdf: &[u8]| vectorcraft_pdf::info(pdf, None).unwrap().pages.len();
+    for (collate, reverse) in [(true, false), (true, true), (false, false), (false, true)] {
+        let settings = json!({"copies": 5, "collate": collate, "reverse": reverse});
+        let (one, v) = print(&mut s, json!({"settings": settings, "spoolerCopies": true}));
+        assert_eq!((v["pages"].clone(), v["copies"].clone(), v["collate"].clone()), (json!(10), json!(5), json!(collate)));
+        assert_eq!(pages(&one), 2, "one copy of the two artboards");
+        // A file holds every copy, and its reply names none for a queue.
+        let (all, v) = print(&mut s, json!({"settings": settings}));
+        assert_eq!((pages(&all), v["pages"].clone(), v.get("copies")), (10, json!(10), None));
+    }
+    // One copy of a separated job is every plate of it, and copies per sheet stay on their sheet.
+    let separations = json!({"copies": 3, "output": {"mode": "separations"}});
+    let (plates, v) = print(&mut s, json!({"settings": separations, "spoolerCopies": true}));
+    assert_eq!(v["pages"], 3 * pages(&plates));
+    let grid = json!({"copies": 3, "copiesPerSheet": true});
+    let (sheets, v) = print(&mut s, json!({"settings": grid, "spoolerCopies": true}));
+    assert_eq!((pages(&sheets), v["pages"].clone()), (2, json!(6)));
+    // The page limit still counts every copy.
+    let v = s.execute("file.print", &json!({"settings": {"copies": 5}, "spoolerCopies": true, "maxPages": 9})).unwrap();
+    assert_eq!(v, json!({"pages": 10, "format": "pdf"}));
+    // Only a PDF for a queue leaves the copies out.
+    for p in
+        [json!({"spoolerCopies": true, "path": "job.pdf"}), json!({"spoolerCopies": true, "format": "postscript"}), json!({"spoolerCopies": "yes"})]
+    {
+        assert!(matches!(s.execute("file.print", &p), Err(EngineError::BadParams { .. })), "{p}");
+    }
+}
+
+#[test]
 fn a_spot_ink_converted_to_process_is_saved_and_listed_without_a_plate() {
     let (mut s, _) = session();
     s.execute("swatch.new", &json!({"name": "Gold", "color": {"model": "cmyk", "c": 0, "m": 0.2, "y": 0.8, "k": 0.1}, "spot": true})).unwrap();

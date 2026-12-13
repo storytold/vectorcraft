@@ -28,9 +28,10 @@ pub struct Design {
 /// ignores on `n`.
 pub fn ignored_appearance(n: &Node) -> impl Iterator<Item = &'static str> {
     let a = &n.appearance;
+    let rows = a.items.iter().filter(|i| i.visible()).flat_map(|i| i.effects());
     [
         n.extras().mask.as_ref().is_some_and(|m| !m.disabled).then_some(MASKS),
-        a.effects.iter().chain(a.items.iter().flat_map(|i| i.effects())).any(|e| e.visible).then_some(EFFECTS),
+        a.effects.iter().chain(rows).any(|e| e.visible).then_some(EFFECTS),
         matches!(&n.kind, NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. }).then_some(CLIPPED),
         n.is_compound_shape().then_some(COMPOUND_SHAPES),
     ]

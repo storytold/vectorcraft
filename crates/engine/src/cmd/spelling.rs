@@ -107,6 +107,24 @@ pub fn specs() -> Vec<CommandSpec> {
             edit_dictionary
         ),
         cmd!(
+            query "text.spelling.importDictionary",
+            "Import Custom Dictionary",
+            [],
+            None,
+            "{path? | data?: UTF-8 text | dataBase64?, preview?: bool (default false)} imports one custom word per line, merging without deleting existing words; give exactly one source. Blank lines and a leading UTF-8 BOM are ignored. Invalid words reject the whole import. At most 1,000,000 bytes and 10000 nonblank lines. preview returns normalized words without changing the dictionary; otherwise the words are saved together → {words: [word…], added?: [word…]}",
+            always,
+            import_dictionary
+        ),
+        cmd!(
+            query "text.spelling.exportDictionary",
+            "Export Custom Dictionary",
+            [],
+            None,
+            "{words?: [word…] (default the saved custom dictionary)} exports the sorted, deduplicated words as UTF-8 text, one per line, at most 1,000,000 bytes and 10000 words → {data: text}",
+            always,
+            export_dictionary
+        ),
+        cmd!(
             query "text.spelling.ignoreAll",
             "Ignore All",
             [],
@@ -488,6 +506,90 @@ fn change_word(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Most words `text.spelling.editDictionary` takes in each of its lists.
 const MAX_EDIT_WORDS: usize = 10_000;
+
+/// An explicit import is strict: unlike startup recovery, malformed input must not
+/// silently lose entries. The dialog previews it so Cancel keeps the saved dictionary.
+fn import_dictionary(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "text.spelling.importDictionary";
+    let limit = usize::try_from(MAX_DICTIONARY_FILE_BYTES).map_err(|_| bad(C, "unsupported dictionary limit"))?;
+    let source = ["path", "data", "dataBase64"].into_iter().filter(|key| p.get(*key).is_some()).collect::<Vec<_>>();
+    let [key] = source.as_slice() else { return Err(bad(C, "give exactly one of `path`, `data` and `dataBase64`")) };
+    let value = p.get(*key).and_then(Value::as_str).ok_or_else(|| bad(C, format!("`{key}` must be a string")))?;
+    let bytes = match *key {
+        "path" => super::fileio::read_file_head(value, limit + 1)?,
+        "dataBase64" => {
+            // A padded prefix may decode to exactly the limit. Reject any encoded
+            // content beyond the window instead of silently importing that prefix.
+            if value.bytes().filter(|b| !b.is_ascii_whitespace()).nth(limit.div_ceil(3) * 4).is_some() {
+                return Err(bad(C, "the dictionary text is too large"));
+            }
+            vectorcraft_format::base64_decode(value).ok_or_else(|| bad(C, "bad dataBase64"))?
+        }
+        _ => {
+            if value.len() > limit {
+                return Err(bad(C, "the dictionary text is too large"));
+            }
+            value.as_bytes().to_vec()
+        }
+    };
+    if bytes.len() > limit {
+        return Err(bad(C, "the dictionary text is too large"));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| bad(C, "the dictionary must be UTF-8 text"))?;
+    let preview = match p.get("preview") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err(bad(C, "`preview` must be a boolean")),
+    };
+    let mut words = BTreeSet::new();
+    let mut count = 0;
+    for line in text.strip_prefix('\u{feff}').unwrap_or(text).lines().filter(|line| !line.trim().is_empty()) {
+        count += 1;
+        if count > MAX_EDIT_WORDS {
+            return Err(bad(C, "the dictionary contains too many words"));
+        }
+        let word = custom_word(line)
+            .filter(|word| custom_word(word).as_deref() == Some(word.as_str()))
+            .ok_or_else(|| bad(C, format!("line {count} is not one valid custom word")))?;
+        words.insert(word);
+    }
+    let words: Vec<String> = words.into_iter().collect();
+    if preview {
+        return Ok(json!({ "words": words }));
+    }
+    let merged: BTreeSet<String> = craft_proof::user_dictionary().into_iter().chain(words.iter().cloned()).collect();
+    export_dictionary(s, &json!({ "words": merged }))?;
+    let result = edit_dictionary(s, &json!({ "add": words }))?;
+    Ok(json!({ "words": words, "added": result["added"] }))
+}
+
+/// Export the dialog's unsaved draft, or the dictionary when called without a draft.
+/// The format is the existing custom dictionary's plain UTF-8 word list.
+fn export_dictionary(_s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "text.spelling.exportDictionary";
+    let words: BTreeSet<String> =
+        if p.get("words").is_some() { word_list(p, "words", C)? } else { craft_proof::user_dictionary().into_iter().collect() };
+    if words.len() > MAX_EDIT_WORDS {
+        return Err(bad(C, "the dictionary contains too many words to export"));
+    }
+    let mut data = String::new();
+    for word in words {
+        if custom_word(&word).as_deref() != Some(word.as_str()) {
+            return Err(bad(C, "a normalized dictionary word cannot be read back"));
+        }
+        // A literal U+FEFF is accepted in custom words. Keep it away from the
+        // file's first byte so importing cannot mistake the word for a BOM.
+        if data.is_empty() && word.starts_with('\u{feff}') {
+            data.push('\n');
+        }
+        data.push_str(&word);
+        data.push('\n');
+        if data.len() as u64 > MAX_DICTIONARY_FILE_BYTES {
+            return Err(bad(C, "the dictionary text is too large"));
+        }
+    }
+    Ok(json!({ "data": data }))
+}
 
 /// `p`'s `key`, a list of custom-dictionary words (none when it is missing), deduplicated.
 fn word_list(p: &Value, key: &str, command: &str) -> Result<BTreeSet<String>> {

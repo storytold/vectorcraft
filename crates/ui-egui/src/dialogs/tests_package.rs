@@ -561,6 +561,23 @@ fn a_background_package_behind_another_dialog_names_every_font_in_the_status() {
     assert!(!status.contains('…'), "{status}");
 }
 
+/// A package written in the background while a panel shows in its icon column's flyout offers to show its folder: the
+/// flyout is not a dialog, and the question asks over it.
+#[test]
+fn a_background_package_asks_while_a_panel_shows_in_its_flyout() {
+    let dir = Folder::new("flyout");
+    let gate = Gate::default();
+    let (mut app, _files) = saved_with_worker(&dir, &gate);
+    package_dialog(&mut app, &dir.path("out"));
+    assert!(press_ok(&mut app));
+    let (mut app, _frame) = crate::opening::tests::panel_in_flyout(app);
+    gate.open();
+    background::wait_all(&mut app);
+    let (_, _, command) = confirm::open_question(&app).expect("the package asks");
+    assert_eq!(command, "file.showPackage");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+}
+
 /// A package status written in English, for one file or several, with or without a folder and a
 /// note, is translated by every catalog when the status bar shows it after a language switch, in
 /// the form the language's plural rule picks for the count, and a folder whose name has a space or

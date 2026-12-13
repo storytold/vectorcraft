@@ -9,6 +9,9 @@ use craft_geom::Point;
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NodeExtras {
+    /// Source inks of an expanded mesh piece that lost its swatch link. Export diagnostics
+    /// retain these through geometry changes; documents do not save them.
+    pub mesh_ink_sources: crate::PaintSources,
     /// Opacity mask (Transparency panel). Its art lives here, outside the layer tree.
     pub mask: Option<Box<OpacityMask>>,
     /// Image Trace object: `{preset, params, view?, split?}` it was traced with (the Image Trace
@@ -68,12 +71,18 @@ pub struct NodeExtras {
     pub objects_on_path: Option<Box<crate::objects_on_path::ObjectsOnPath>>,
     /// A grayscale or 1-bit image's fill color (`paint.setFill` on the image): a solid paint that
     /// colorizes it. Each pixel is drawn in this color, as opaque as the pixel is dark, so white
-    /// pixels are transparent. `None`: the image shows its own pixels.
+    /// pixels are transparent (unless [`Self::colorize_opaque`]). `None`: the image shows its own
+    /// pixels.
     pub colorize: Option<Box<vectorcraft_color::Paint>>,
     /// Attributes panel › Overprint Fill on a colorized image: its color prints over the inks
     /// below instead of knocking them out. It counts only while [`Self::colorize`] is set
     /// ([`crate::Node::colorize_overprints`]).
     pub colorize_overprint: bool,
+    /// A colorized image that is opaque, as a PDF image in one ink is: each pixel is the
+    /// [`Self::colorize`] color at the tint the pixel's darkness gives, over paper white, so white
+    /// pixels knock out what is below instead of being clear. It counts only while
+    /// [`Self::colorize`] is set ([`crate::Node::colorize_opaque`]).
+    pub colorize_opaque: bool,
     /// Pathfinder panel › Make Compound Shape: this group is a compound shape
     /// ([`Node::is_compound_shape`], [`crate::compound_shape`]).
     pub compound_shape: bool,
@@ -99,10 +108,24 @@ pub struct NodeExtras {
     /// are applied, one path or compound path per fill and stroke: as the clipping path of a clip group it paints
     /// those pieces as the path paints its fills and strokes ([`Node::clip_paint`]).
     pub clip_pieces: bool,
+    /// As a group made the clipping path of a clip group by Object › Clipping Mask › Make: it clips
+    /// to where all of its visible members overlap, not to their union ([`Node::clip_parts`]).
+    /// Groups without it, such as imported ones, clip to their union.
+    pub clip_intersect: bool,
+    /// Marks a clip group made by Object › Clipping Mask › Make as eligible for Release to take
+    /// apart and put its members back where it was. Groups with settings of their own, or without
+    /// this mark (such as imported ones), stay as plain groups after Release.
+    pub clip_wrapper: bool,
     /// As an image after Perspective Distort or Free Distort, where its pixel rectangle's corners
     /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
     pub image_quad: Option<Box<[Point; 4]>>,
+    /// A CMYK image whose inks show through the CMYK ICC profile its file embeds instead of the
+    /// working CMYK profile: a CMYK TIFF opened as a document while Color Settings' CMYK policy is
+    /// Preserve Embedded Profiles. Its inks and profile are kept as the file has them; separations
+    /// and exports of its inks are unchanged. Unset, and for an image without a usable embedded
+    /// profile, its inks show through the working CMYK profile.
+    pub embedded_profile: bool,
     /// Generated art object: the generator plug-in and parameters its group's children were drawn
     /// with (`plugin.generate`); its ordinary group children hold its art ([`crate::generated`]).
     pub generated: Option<Box<crate::generated::GeneratedArt>>,
@@ -110,6 +133,7 @@ pub struct NodeExtras {
 
 /// No extras: what [`Node::extras`] gives for a node without any.
 pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
+    mesh_ink_sources: None,
     mask: None,
     trace: None,
     wrap: None,
@@ -132,6 +156,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     objects_on_path: None,
     colorize: None,
     colorize_overprint: false,
+    colorize_opaque: false,
     compound_shape: false,
     shape_mode: crate::ShapeMode::Add,
     symbol_overrides: Vec::new(),
@@ -140,7 +165,10 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     color_mask: None,
     warp_piece: false,
     clip_pieces: false,
+    clip_intersect: false,
+    clip_wrapper: false,
     image_quad: None,
+    embedded_profile: false,
     generated: None,
 };
 

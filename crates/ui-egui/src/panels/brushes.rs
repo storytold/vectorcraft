@@ -867,6 +867,7 @@ impl LibraryKind for BrushLibraries {
     /// Stroke previews need room to show the brush.
     const VIEW: super::swatches::View = super::swatches::View::LargeThumb;
     type Lib = Rc<Vec<LibBrush>>;
+    type Items = Vec<LibBrush>;
     type Item = LibBrush;
     type Thumbs = ();
 
@@ -888,7 +889,10 @@ impl LibraryKind for BrushLibraries {
         Rc::ptr_eq(a, b)
     }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibBrush>> {
-        lib.iter().map(|b| Row { name: b.name(), item: Some(b) }).collect()
+        lib.iter().enumerate().map(|(index, b)| Row { name: b.name(), item: Some((b, library_panel::ItemIndex::Flat(index))) }).collect()
+    }
+    fn item_at(items: &Self::Items, index: library_panel::ItemIndex) -> Option<&Self::Item> {
+        index.in_flat(items)
     }
     /// A built-in library's brush in the UI language; a User Defined or loaded library's brush as
     /// it is named.
@@ -902,7 +906,7 @@ impl LibraryKind for BrushLibraries {
         row.search_name = Some(b.name().to_string());
         row
     }
-    fn thumbs(_: &VectorcraftApp, _: &Self::Lib) {}
+    fn thumbs(_: &VectorcraftApp, _: &Self::Lib, _: &[library_panel::ItemIndex]) {}
     /// The brush's stroke preview, drawn with the library's resources.
     fn thumb(_: &(), cx: &ContentPainterCx, rect: Rect, b: &LibBrush) {
         paint_brush(cx, rect, &b.lib.doc, &b.shown);

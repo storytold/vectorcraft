@@ -15,7 +15,7 @@ use vectorcraft_doc::{
 };
 
 use crate::export::Reuse;
-use crate::{ImportOptions, SvgError, fnv1a};
+use crate::{ImportOptions, ImportSizing, SvgError, fnv1a};
 use css::XNode;
 use text::TextSlots;
 
@@ -67,6 +67,11 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
     }
     roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() })
         .map_err(|e| SvgError::Parse(e.to_string()))
+}
+
+/// Whether the root width establishes point-sized SVG export provenance.
+pub(crate) fn root_size_in_points(root: roxmltree::Node<'_, '_>) -> bool {
+    RootUnits::of(root, ImportSizing::Legacy).unit == Unit::Points
 }
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -126,7 +131,7 @@ pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) 
 
 /// The document SVG text `svg` holds, read with `opts`, and the warnings about what it couldn't keep.
 pub(crate) fn import(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
-    import_finding(svg, opts, max_nodes, &HashSet::new()).map(|(doc, warnings, _)| (doc, warnings))
+    import_finding(svg, opts, max_nodes, &HashSet::new(), ImportSizing::Legacy).map(|(doc, warnings, _)| (doc, warnings))
 }
 
 /// [`import`], also finding the object made of each element whose id `wanted` lists (the first
@@ -136,6 +141,7 @@ pub(crate) fn import_finding(
     opts: &ImportOptions,
     max_nodes: usize,
     wanted: &HashSet<String>,
+    sizing: ImportSizing,
 ) -> Result<(Document, Vec<String>, crate::Found), SvgError> {
     // Before anything reads the tree: the XML reader, usvg, and what is made of its tree, all by
     // recursion.
@@ -162,7 +168,7 @@ pub(crate) fn import_finding(
     // (`convolve_matrices_ok` below), and there is no panic guard to fall back on.
     convolve_matrices_ok(&xml)?;
     let svg = svg.as_ref();
-    let units = RootUnits::of(xml.root_element());
+    let units = RootUnits::of(xml.root_element(), sizing);
     let root_name = root_layer_name(xml.root_element());
     let mut warnings = found.warnings;
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;
@@ -187,10 +193,11 @@ pub(crate) fn import_finding(
     if let Some(err) = files.refused() {
         return Err(err);
     }
-    let size = tree.size();
+    let (width, height) = units.size(xml.root_element(), tree.size());
     let k = units.k;
-    let mut doc = Document::new(size.width() as f64 * k, size.height() as f64 * k);
+    let mut doc = Document::new(width * k, height * k);
     doc.units = units.unit;
+    doc.svg_size_in_points = units.unit == Unit::Points;
     // The file's own title, when it gives one, is the document's File Info title; the document's
     // name stays what `Document::new` gave it, for the caller to name after the file.
     doc.metadata.title = root_title(xml.root_element());
@@ -409,4 +416,9 @@ struct Importer {
     wanted: HashSet<String>,
     /// The object made of each element `wanted` lists, by its id.
     found: HashMap<String, NodeId>,
+}
+
+/// Whether a root dimension selects physical sizing in the legacy importer too.
+pub(crate) fn physical_root_size(root: XNode) -> bool {
+    RootUnits::of(root, ImportSizing::Legacy).k != 1.0
 }

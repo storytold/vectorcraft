@@ -4,18 +4,17 @@ use craft::behavior::{EditEvent, IconId};
 use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, ToggleButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Entry, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Entry, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _};
 use craft::ui::form::Field;
-use craft::ui::layout_components::{Grid, Row};
+use craft::ui::layout_components::Row;
 use craft::ui::pickers::Select;
-use craft::ui::runtime::env::LengthUnits;
+use craft::ui::runtime::env::{Label, LengthUnits};
 use craft::ui::text::NumberField;
 use egui::Ui;
 use serde_json::json;
 use vectorcraft_doc::Unit;
 
 use super::artboard_sections::rearrange_button;
-use super::object_sections::HALVES;
 use crate::VectorcraftApp;
 use crate::edits::EditPath;
 use crate::panels::transform;
@@ -39,8 +38,8 @@ pub(super) fn document_sections(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.run("document.setUnits", json!({ "units": u.label() })).ok();
     }
     super::section(tl!("Appearance")).show(ui, |ui, _| super::appearance_section::fill_stroke_rows(app, ui));
-    memoized("properties-rulers", Language { lang }, rulers_section, ui);
-    memoized("properties-guides", Language { lang }, guides_section, ui);
+    memoized("properties-rulers", ShownProps { shown: shown(app, &RULERS), lang }, rulers_section, ui);
+    memoized("properties-guides", ShownProps { shown: shown(app, &GUIDES), lang }, guides_section, ui);
     let mut snaps = Vec::new();
     let (point, grid) = (app.ui.view.snap_to_point, app.ui.view.snap_to_grid);
     let snap = SnapProps { point, grid, lang, picked: Outbox::new(&mut snaps) };
@@ -91,12 +90,12 @@ fn document_section(p: &mut DocumentProps<'_>, ui: &mut Ui) {
 }
 
 /// The Rulers & Grids section: its header and [`rulers_body`].
-fn rulers_section(p: &mut Language, ui: &mut Ui) {
+fn rulers_section(p: &mut ShownProps, ui: &mut Ui) {
     super::section(tl!("Rulers & Grids")).show(ui, |ui, _| rulers_body(p, ui));
 }
 
 /// The Guides section: its header and [`guides_body`].
-fn guides_section(p: &mut Language, ui: &mut Ui) {
+fn guides_section(p: &mut ShownProps, ui: &mut Ui) {
     super::section(tl!("Guides")).show(ui, |ui, _| guides_body(p, ui));
 }
 
@@ -148,39 +147,62 @@ fn document_body(p: &mut DocumentProps<'_>, ui: &mut Ui) {
             p.picked.send(*u);
         }
     });
-    Grid::new(&HALVES).show(ui, |ui, _| {
-        Button::command(CommandRef::new("file.documentSetup")).label(tl!("Document Setup")).sizing(Sizing::FillWidth).show(ui);
-        Button::command(CommandRef::with_params("tool.select", json!({ "tool": "artboard" })))
-            .label(tl!("Edit Artboards"))
-            .sizing(Sizing::FillWidth)
-            .show(ui);
+    Row::new().wrap(true).show(ui, |ui, _| {
+        Button::command(CommandRef::new("file.documentSetup")).label(tl!("Document Setup")).show(ui);
+        Button::command(CommandRef::with_params("tool.select", json!({ "tool": "artboard" }))).label(tl!("Edit Artboards")).show(ui);
         if p.artboards > 1 {
             rearrange_button(ui, p.artboards);
         }
     });
 }
 
-/// The Rulers & Grids section's body. The checked and enabled states and the tooltips come from the commands (Trim
-/// View turns the grid off).
-fn rulers_body(_: &mut Language, ui: &mut Ui) {
-    #[cfg(test)]
-    tests::count_run();
+/// What the Rulers & Grids and Guides sections read: whether each of their toggles is on. The Show and Hide commands
+/// they run name the change in their labels and report no checked state, so the buttons read the state itself.
+#[derive(MemoProps)]
+struct ShownProps {
+    /// Whether each of the section's commands is on, in their order; `false` past the last one.
+    shown: [bool; 3],
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+}
+
+/// The Rulers & Grids section's commands with their icons.
+const RULERS: [(&str, &str); 3] = [("view.rulers", "ruler"), ("view.grid", "grid-3x3"), ("view.transparencyGrid", "square-dashed")];
+
+/// The Guides section's commands with their icons.
+const GUIDES: [(&str, &str); 2] = [("view.guides", "layout-grid"), ("view.smartGuides", "sparkles")];
+
+/// Whether each of `commands` is on ([`crate::menus::toggle_on`]), in their order.
+fn shown(app: &VectorcraftApp, commands: &[(&str, &str)]) -> [bool; 3] {
+    let mut shown = [false; 3];
+    for (on, (command, _)) in shown.iter_mut().zip(commands) {
+        *on = crate::menus::toggle_on(app, command, &serde_json::Value::Null) == Some(true);
+    }
+    shown
+}
+
+/// A row of icon toggles for `commands`, each on while its `shown` entry is. The enabled state and the tooltip come
+/// from the command, which each click runs (Trim View dims the grid and guides buttons and keeps their settings).
+fn view_toggles(commands: &[(&'static str, &'static str)], shown: &[bool; 3], ui: &mut Ui) {
     Row::new().show(ui, |ui, _| {
-        for (command, icon) in [("view.rulers", "ruler"), ("view.grid", "grid-3x3"), ("view.transparencyGrid", "square-dashed")] {
-            ToggleButton::command(CommandRef::new(command)).icon(IconId::new(icon)).icon_only().show(ui);
+        for (&(command, icon), &on) in commands.iter().zip(shown) {
+            ToggleButton::new(Label::Empty, Bind::given(on)).command(CommandRef::new(command)).icon(IconId::new(icon)).icon_only().show(ui);
         }
     });
 }
 
-/// The Guides section's body: Show Guides and Smart Guides, from their commands.
-fn guides_body(_: &mut Language, ui: &mut Ui) {
+/// The Rulers & Grids section's body.
+fn rulers_body(p: &mut ShownProps, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
-    Row::new().show(ui, |ui, _| {
-        for (command, icon) in [("view.guides", "layout-grid"), ("view.smartGuides", "sparkles")] {
-            ToggleButton::command(CommandRef::new(command)).icon(IconId::new(icon)).icon_only().show(ui);
-        }
-    });
+    view_toggles(&RULERS, &p.shown, ui);
+}
+
+/// The Guides section's body: Show Guides and Smart Guides.
+fn guides_body(p: &mut ShownProps, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::count_run();
+    view_toggles(&GUIDES, &p.shown, ui);
 }
 
 /// What the Snap Options section reads: whether Snap to Point and Snap to Grid are on.
@@ -253,9 +275,9 @@ fn preferences_body(p: &mut PreferencesProps<'_>, ui: &mut Ui) {
 fn quick_actions_body(_: &mut Language, ui: &mut Ui) {
     #[cfg(test)]
     tests::count_run();
-    Grid::new(&HALVES).show(ui, |ui, _| {
+    Row::new().wrap(true).show(ui, |ui, _| {
         for (command, label) in [("file.documentSetup", tl!("Document Setup")), ("edit.preferences", tl!("Preferences"))] {
-            Button::command(CommandRef::new(command)).label(label).sizing(Sizing::FillWidth).show(ui);
+            Button::command(CommandRef::new(command)).label(label).show(ui);
         }
     });
 }
@@ -263,6 +285,7 @@ fn quick_actions_body(_: &mut Language, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::LangExt;
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
 
@@ -334,6 +357,34 @@ mod tests {
             assert!(panel.shows(name), "the panel registers {name:?} below the fold");
             assert!(panel.rect(name).top() > 200.0, "{name:?} is below the fold of a 200 pt panel");
         }
+    }
+
+    /// In German at a docked panel's width, the Document section's Document Setup, Edit Artboards and Rearrange All
+    /// and the Quick Actions' Document Setup and Preferences show their whole labels: the buttons continue on a new line
+    /// instead of being cut. It runs in a process of its own ([`crate::testing::in_own_process`]): the interface
+    /// language is the whole process's.
+    #[test]
+    fn the_document_buttons_show_their_whole_german_labels() {
+        if !crate::testing::in_own_process("panels::properties::document_sections::tests::the_document_buttons_show_their_whole_german_labels") {
+            return;
+        }
+        let de = crate::i18n::Lang::from_code("de").expect("de registered");
+        crate::i18n::set_current(de);
+        let app = || {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+            app.run("artboard.new", json!({"x": 600, "y": 0, "width": 200, "height": 100})).unwrap();
+            app
+        };
+        let panel = Panel::new(app(), document_sections);
+        let labels: Vec<&str> =
+            ["Document Setup", "Edit Artboards", "Rearrange All", "Preferences"].into_iter().map(|s| crate::i18n::tr(de, s)).collect();
+        panel.assert_whole(&labels, crate::tests::panel_harness::ROOM.x);
+        // In English the pairs fit beside each other and stay on one line.
+        crate::i18n::set_current(crate::i18n::Lang::EN);
+        let panel = Panel::new(app(), document_sections);
+        let (setup, edit) = (panel.painted("Document Setup"), panel.painted("Edit Artboards"));
+        assert!((setup[0].center().y - edit[0].center().y).abs() <= 1.0, "Document Setup {setup:?} and Edit Artboards {edit:?} share a line");
     }
 
     #[test]
@@ -441,5 +492,40 @@ mod tests {
         assert_eq!(panel.app().ui.view.snap_to_grid, !grid, "the click toggles Snap to Grid once");
         panel.click("Scale Strokes & Effects");
         assert_eq!(panel.app().session.prefs.scale_strokes, !scale);
+    }
+
+    /// Each Rulers & Grids and Guides button is on while its setting is on and off while it is off, and a click runs
+    /// the command once: the Show and Hide buttons, which read the state their label follows, and Smart Guides, which
+    /// reads its checked state.
+    #[test]
+    fn view_toggles_show_whether_their_view_shows() {
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+        app.ui.view.rulers = true;
+        app.ui.view.grid = true;
+        app.ui.view.guides = true;
+        app.ui.view.smart_guides = true;
+        app.run("view.transparencyGrid", json!({})).unwrap();
+        let mut panel = Panel::new(app, document_sections);
+        panel.room(egui::vec2(400.0, 1000.0));
+        panel.frame();
+        panel.frame();
+        let transparency_grid = |app: &VectorcraftApp| app.session.active().is_some_and(|d| d.transparency_grid);
+        for (hide, show, shown) in [
+            ("Hide Rulers", "Show Rulers", (|app: &VectorcraftApp| app.ui.view.rulers) as fn(&VectorcraftApp) -> bool),
+            ("Hide Grid", "Show Grid", |app: &VectorcraftApp| app.ui.view.grid),
+            ("Hide Transparency Grid", "Show Transparency Grid", transparency_grid),
+            ("Hide Guides", "Show Guides", |app: &VectorcraftApp| app.ui.view.guides),
+            ("Smart Guides", "Smart Guides", |app: &VectorcraftApp| app.ui.view.smart_guides),
+        ] {
+            assert_eq!(panel.toggled(hide), Some(craft::behavior::Mixed::Same(true)), "{hide} is on while the view shows");
+            let runs = panel.app().run_count;
+            panel.click(hide);
+            assert_eq!(panel.app().run_count, runs + 1, "{hide} runs its command once");
+            assert!(!shown(&panel.app()), "{hide} hides the view");
+            panel.frame();
+            panel.frame();
+            assert_eq!(panel.toggled(show), Some(craft::behavior::Mixed::Same(false)), "{show} is off while the view is hidden");
+        }
     }
 }

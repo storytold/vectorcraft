@@ -240,7 +240,11 @@ impl SaveOptions {
     /// Is `doc` small enough to save pretty-printed with these options: at most
     /// [`PRETTY_MAX_OBJECTS`] objects, and at most [`PRETTY_MAX_BYTES`] of pretty-printed JSON
     /// as [`save_to`] writes the document with them (in their version)?
+    /// Compressed files always use compact JSON.
     pub fn pretty_fits(&self, doc: &Document) -> bool {
+        if self.compress {
+            return false;
+        }
         let objects: usize = doc.layers.iter().map(|l| l.count()).sum();
         objects <= PRETTY_MAX_OBJECTS && body(doc, self).is_ok_and(|b| pretty_size_at_most(&b, PRETTY_MAX_BYTES))
     }
