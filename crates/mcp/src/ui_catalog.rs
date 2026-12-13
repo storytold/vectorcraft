@@ -1022,7 +1022,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.transform.scalePercentage",
         "Scale by Percentage…",
         "",
-        "{} open the Scale dialog from the Transform panel using its current reference point → {dialog: object.scale}. Use Uniform or Non-Uniform to enter percentages. Requires a selection",
+        "{} open the Scale dialog from the Transform panel using its current reference point → {dialog: object.scale}. Enter percentages; turn off Uniform to scale width and height separately. Requires a selection",
     ),
     (
         "tool.selectLastSelection",

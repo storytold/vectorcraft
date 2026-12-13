@@ -185,7 +185,7 @@ pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference
     PanelReference { index, point: q, shift: q - bx.reference_point(index) }
 }
 
-/// The page point the selection's reference is at, as the `origin` param of the rotations, shears and
+/// The page point the selection's reference is at, as the `origin` param of scaling, rotations, shears and
 /// reflections; `Null` with nothing selected.
 pub(crate) fn reference_origin(app: &mut VectorcraftApp) -> Value {
     app.selection_box().map_or(Value::Null, |b| panel_reference(app, &b).origin())

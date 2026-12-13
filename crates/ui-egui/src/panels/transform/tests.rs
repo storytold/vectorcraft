@@ -855,6 +855,41 @@ fn panel_percentage_scaling_uses_the_panel_reference_and_one_undo_step() {
 }
 
 #[test]
+fn percentage_scaling_requires_a_window_and_selection() {
+    let mut app = new_app();
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 100, "height": 50})).unwrap();
+    let before = app.selection_box().unwrap().rect;
+    assert!(app.run(SCALE_PERCENTAGE, json!({})).is_err());
+    assert!(app.object_dialogs.transform.is_none());
+    assert_eq!(app.selection_box().unwrap().rect, before);
+
+    app.adopt_context(&crate::testing::ui_context());
+    app.run("select.none", json!({})).unwrap();
+    assert!(app.run(SCALE_PERCENTAGE, json!({})).is_err());
+    assert!(app.object_dialogs.transform.is_none());
+    app.run("select.all", json!({})).unwrap();
+    assert_eq!(app.run(SCALE_PERCENTAGE, json!({})).unwrap(), json!({"dialog": "object.scale"}));
+    cancel_dialog(&mut app);
+    assert_eq!(app.selection_box().unwrap().rect, before);
+}
+
+#[test]
+fn percentage_scaling_cancel_restores_the_preview() {
+    let mut app = new_app();
+    let ctx = crate::testing::ui_context();
+    app.adopt_context(&ctx);
+    app.run("shape.rectangle", json!({"x": 20, "y": 30, "width": 100, "height": 50})).unwrap();
+    let before = app.selection_box().unwrap().rect;
+    app.run(SCALE_PERCENTAGE, json!({})).unwrap();
+    set_dialog_field(&mut app, "sx", json!(150));
+    crate::dialogs::transform::pump(&mut app, &ctx);
+    assert!(app.selection_box().unwrap().rect.width() > before.width());
+    cancel_dialog(&mut app);
+    assert_eq!(app.selection_box().unwrap().rect, before);
+    assert!(app.object_dialogs.transform.is_none());
+}
+
+#[test]
 fn percentage_scaling_uses_the_reference_point_before_the_replaced_preview() {
     let mut app = new_app();
     let ctx = crate::testing::ui_context();
