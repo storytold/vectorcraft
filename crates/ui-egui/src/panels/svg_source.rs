@@ -89,3 +89,43 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     }
     app.ui.svg_source_editor = editor;
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+
+    use craft::ui::contract::Role;
+    use vectorcraft_engine::Session;
+
+    use super::*;
+    use crate::tests::panel_harness::Panel;
+
+    #[test]
+    fn large_svg_source_still_registers_and_paints_its_editor() {
+        const SOURCE: &str = "SVG Source";
+        const EDITOR: Role = Role::MULTILINE_TEXT_INPUT;
+        const FIRST_PATH: &str = "svg-source-viewport-first-path-0000";
+        let mut svg = String::from(r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">"#);
+        for n in 0..1000 {
+            writeln!(svg, r#"<path id="svg-source-viewport-first-path-{n:04}" d="M10 10 C20 10 30 50 50 10 L60 60 Z"/>"#).unwrap();
+        }
+        svg.push_str("</svg>");
+        let mut session = Session::new();
+        session.add_document(vectorcraft_svg::import(&svg).unwrap(), None);
+        let mut app = VectorcraftApp::new(session, Default::default());
+        let projection = app.run("document.svgSource", json!({})).unwrap();
+        let source = projection["source"].as_str().unwrap();
+        assert!(source.contains(FIRST_PATH), "the fixture contains the editable first path");
+
+        let room = egui::vec2(300.0, 360.0);
+        let mut panel = Panel::new(app, show);
+        panel.room(room).frame();
+        assert!(panel.shows_role(SOURCE, EDITOR), "the large projection still registers its editor");
+        let bounds = panel.rect_role(SOURCE, EDITOR);
+        let clip = panel.seen_rect_role(SOURCE, EDITOR).unwrap();
+        assert!(clip.is_positive() && bounds.height() <= room.y, "the editor is visible and fits its dock room");
+
+        let painted = panel.texts().into_iter().find(|(text, _)| text.contains(FIRST_PATH)).expect("the source is painted");
+        assert!(painted.1.intersects(clip), "the painted SVG overlaps the visible editor");
+    }
+}
