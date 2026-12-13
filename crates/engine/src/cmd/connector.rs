@@ -295,6 +295,61 @@ mod tests {
     }
 
     #[test]
+    fn a_connector_bound_to_an_object_on_another_connector_follows_in_the_same_edit() {
+        let mut session = Session::new();
+        let (_, target) = two_boxes(&mut session);
+        let guide =
+            session.execute("connector.create", &json!({"start": [100, 270], "end": {"object": target, "port": "right"}})).unwrap()["id"].clone();
+        let [first, last] = attach_members(&mut session, &guide);
+        let binding = Binding { object: last, port: Port::Right };
+        let wire = session.execute("connector.create", &json!({"start": [320, 220], "end": binding})).unwrap()["id"].clone();
+        let query = json!({"id": wire});
+        let original_wire = session.execute("connector.get", &query).unwrap();
+        let original_last = member_center(&session, last);
+        assert_eq!(original_wire["points"][1], json!([original_last.x + 10.0, original_last.y]));
+
+        session.execute("object.move", &json!({"ids": [target], "dx": 20, "dy": 0})).unwrap();
+        let moved_last = member_center(&session, last);
+        assert_eq!(moved_last, original_last + Vec2::new(20.0, 0.0));
+        assert_eq!(member_center(&session, first), Point::new(100.0, 270.0));
+        let moved = session.execute("connector.get", &query).unwrap();
+        assert_eq!(moved["start"], original_wire["start"]);
+        assert_eq!(moved["points"][0], original_wire["points"][0]);
+        assert_eq!(moved["end"], original_wire["end"]);
+        assert_eq!(moved["points"][1], json!([moved_last.x + 10.0, moved_last.y]));
+
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(member_center(&session, last), original_last);
+        assert_eq!(session.execute("connector.get", &query).unwrap(), original_wire);
+        session.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(member_center(&session, last), moved_last);
+        assert_eq!(session.execute("connector.get", &query).unwrap(), moved);
+    }
+
+    #[test]
+    fn a_connector_bound_to_its_own_path_member_does_not_drift_on_unrelated_edits() {
+        let mut session = Session::new();
+        let (unrelated, _) = two_boxes(&mut session);
+        let right = session.execute("shape.rectangle", &json!({"x": 390, "y": 260, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let left = session.execute("shape.rectangle", &json!({"x": 90, "y": 250, "width": 20, "height": 20})).unwrap()["id"].clone();
+        let wire = session
+            .execute("connector.create", &json!({"start": [100, 270], "end": {"object": right, "port": "right"}}))
+            .unwrap()["id"]
+            .clone();
+        session.execute("object.objectsOnPath.attach", &json!({"path": wire, "ids": [left, right], "pivot": 4, "rotate": 0})).unwrap();
+        let query = json!({"id": wire});
+        let previous = session.execute("connector.get", &query).unwrap();
+        let member = NodeId(right.as_u64().unwrap());
+        let center = member_center(&session, member);
+        assert_eq!(previous["end"], json!({"object": right, "port": "right"}));
+        for dx in [4, 6] {
+            session.execute("object.move", &json!({"ids": [unrelated], "dx": dx, "dy": 0})).unwrap();
+            assert_eq!(session.execute("connector.get", &query).unwrap(), previous);
+            assert_eq!(member_center(&session, member), center);
+        }
+    }
+
+    #[test]
     fn dependent_art_follows_a_connector_while_its_symbol_is_being_edited() {
         let mut session = Session::new();
         session.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
