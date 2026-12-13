@@ -13291,9 +13291,11 @@ paths; `create: true` makes the folder first. `applyTemplate`'s `name` takes eit
 `document.rasterEffectsSettings` holds how raster effects (shadows, glows, blurs, feathers) become images when PDF
 export or Expand Appearance renders them: `resolution` (1 to 2,400 ppi, also New Document's `rasterEffectsPpi`; a
 file's value outside that range opens as the nearer end), `colorModel`
-(the document's `rgb`/`cmyk`, `grayscale` or `bitmap`), `background` (`white` makes the images opaque), `antiAlias`
-(off: hard edges), `clippingMask` (the white stays under the art only), `addAround` (0 to 1,000 points of room
-around the art; a file's value outside that range opens as the nearer end) and `preserveSpotColors` (below). They are
+(the document's `rgb`/`cmyk`, `grayscale` or `bitmap`: every pixel is black or white on a white background, and black
+or transparent on a transparent one, where dark art that covers at least half a pixel makes it black),
+`background` (`white` makes the images opaque), `antiAlias` (off: hard edges), `clippingMask` (the white stays under
+the art only), `addAround` (0 to 1,000 points of room around the art; a file's value outside that range opens as the
+nearer end) and `preserveSpotColors` (below). They are
 also the defaults of `object.rasterize`, whose params override them (its
 `clippingMask` puts the image in a clip group with the art's outline; it makes process colors only). No params reports
 them; any of them changes them
@@ -13345,7 +13347,8 @@ geometry effects, its brush art and its raster effects. The effects above Raster
 are part of the image, and the shadows and glows below it are cast by the image. The canvas draws an image of up to
 8.4 million pixels, at most 32,768 a side, on its own grid and then at the view's zoom: an image pixel wider than a
 screen pixel shows as one flat square, and smaller ones are averaged. A larger image is made from the art drawn at the canvas's resolution
-(lower for very large art), and its pixels no wider than a pixel of that drawing show the art as drawn.
+(lower for very large art), and its pixels no wider than a pixel of that drawing show the art as drawn, in its color model.
+Dark art that a transparent `bitmap` image draws in pixels smaller than those keeps its alpha on the canvas only.
 When Rasterize is an object's only raster effect, Expand Appearance and PDF export replace the object with spot-ink
 images when the preservation rules above apply, or the process-color image `object.rasterize` makes with the same
 options otherwise. SVG export and `object.rasterize` always make process-color images.

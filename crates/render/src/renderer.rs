@@ -85,6 +85,7 @@ impl Renderer {
             pixel_fx: PtrMap::default(),
             ink_pan_reuse: None,
             ink_retry: false,
+            bitmap_ink_pass: false,
             type_edges: FrameCache::new(lru::TYPE_EDGE_BUDGET, 0),
             doc_inputs: None,
             live: live::LiveCache::default(),

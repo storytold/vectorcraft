@@ -459,7 +459,7 @@ fn color_model_maps_straight_color_before_rounding_coverage() {
         assert_eq!(color_model_pixel([0.0; 4], model, white), [0; 4]);
         for rgb in [[127, 127, 127], [128, 128, 128], [255, 0, 0], [0, 255, 0], [0, 0, 255]] {
             let mut expected = [rgb[0], rgb[1], rgb[2], 255];
-            vectorcraft_doc::RasterEffectsSettings { color_model: model, ..Default::default() }.finish_pixels(&mut expected);
+            model.convert_pixels(&mut expected, white);
             let p = [f32::from(rgb[0]) / 255.0, f32::from(rgb[1]) / 255.0, f32::from(rgb[2]) / 255.0, 1.0];
             assert_eq!(color_model_pixel(p, model, white), expected, "{model:?}, white {white}: {rgb:?}");
         }

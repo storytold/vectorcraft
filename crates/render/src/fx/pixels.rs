@@ -3,8 +3,8 @@ use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGe
 #[cfg(test)]
 use super::raster::RASTERIZED;
 use super::raster::{
-    DRAG_PIXEL_BUDGET, PIXEL_BUDGET, PixelEntry, ViewCrop, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, filter_region,
-    filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin,
+    DRAG_PIXEL_BUDGET, PIXEL_BUDGET, PixelEntry, ViewCrop, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled,
+    filter_region, filter_region_within, hard_edged, image_size, linear_key, looks_around, pan_margin, separate_bitmap,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, DefaultHasher, Document, FillRule, Frame, GeomContext, Hash, Hasher, Ink, Node, PixelFx,
@@ -138,6 +138,15 @@ impl Renderer {
             }
             None => (f, Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64)),
         };
+        // A Bitmap image on a transparent background is clear where the art's color is light, which
+        // one ink plane alone does not show: its content and effects draw in screen colors, and the
+        // result is separated into the plane.
+        let ink = f.ink;
+        let separated = bitmap_plane(ink, &chain);
+        let screen_colors = Frame { ink: separated.map_or(ink, Ink::screen), ..*f };
+        let f = &screen_colors;
+        let mut paint = |r: &mut Self, ctx: &mut RenderContext, frame: &Frame| r.paint_content(ctx, frame, separated, &mut *paint);
+        let paint = &mut paint;
         // Where the result can paint: each effect spreads what the ones before it painted.
         let reach = chain.iter().fold(content.reach, |r, fx| {
             let o = fx.outset(r);
@@ -155,7 +164,7 @@ impl Renderer {
         let line = 72.0 / ppi;
         let margin = chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line).map(|d| m + d / f.px));
         let linear = linear_key(f.view);
-        let key = content.cache.map(|slot| (content.node as *const Node as usize, slot, f.ink, f.raster_neutral_marks(content.node)));
+        let key = content.cache.map(|slot| (content.node as *const Node as usize, slot, ink, f.raster_neutral_marks(content.node)));
         // Made again at this zoom and rotation (after a pan), a raster cropped to the view covers a
         // margin around the view too, so that later pans within the margin draw it.
         let again = key.and_then(|key| self.pixel_fx.get(&key)).is_some_and(|e| e.linear == linear && e.valid.is_none())
@@ -297,7 +306,7 @@ impl Renderer {
         let pattern_images_left_out = crate::pattern::images_left_out();
         let stills = crate::pattern::stills_in_draft();
         // A Rasterize first in the chain draws the content on its image's own grid instead, unless
-        // that image is too large: the content is drawn once.
+        // that image is too large.
         let mut rasterized = match chain.first() {
             Some(RasterFx::Rasterize(r)) => {
                 let rect = r.image(content.bounds.unwrap_or(content.reach), line);
@@ -307,6 +316,7 @@ impl Renderer {
             _ => None,
         };
         let mut pm = vello_cpu::Pixmap::new(wu, hu);
+        let source_anti_alias = f.opts.anti_alias != crate::AntiAlias::None && !hard_edged(&chain, px);
         if rasterized.is_none() {
             #[cfg(test)]
             if matches!(chain.first(), Some(RasterFx::Rasterize(_))) {
@@ -367,7 +377,7 @@ impl Renderer {
                             let (pixels, cols, rows) = &*image;
                             r.compose(pm.data_as_u8_slice_mut(), wz, hz, &space, pixels, *cols, *rows, rect)
                         }
-                        None => r.apply(pm.data_as_u8_slice_mut(), wz, hz, &space, before),
+                        None => r.apply(pm.data_as_u8_slice_mut(), wz, hz, &space, before, source_anti_alias),
                     }
                     if let Some((g, rule)) = outline.filter(|_| r.clipping_mask) {
                         self.clip_pixels(&mut pm, &frame, g, rule);
@@ -379,6 +389,7 @@ impl Renderer {
                 _ => {}
             }
         }
+        separate_bitmap(separated, pm.data_as_u8_slice_mut());
         let image = std::sync::Arc::new(pm);
         // A raster kept for this view alone at a lower resolution than the view's is resampled to the
         // view's pixels once: each frame that draws it then copies it pixel for pixel, where sampling
@@ -438,6 +449,49 @@ impl Renderer {
             }
             None => self.draw_kept(ctx, f, kept_low, screen, (image, (x0, y0), k)),
         }
+    }
+
+    /// Paint content into `ctx` with `paint`: in both planes of `separated` (see
+    /// [`Self::paint_in_inks`]) when it is an ink plane and no other transparent Bitmap effect is
+    /// painting its planes, and in `frame` otherwise.
+    fn paint_content(
+        &mut self,
+        ctx: &mut RenderContext,
+        frame: &Frame,
+        separated: Option<Ink>,
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) {
+        match separated {
+            Some(ink) if !self.bitmap_ink_pass => self.paint_in_inks(ctx, frame, ink, paint),
+            _ => paint(self, ctx, frame),
+        }
+    }
+
+    /// Paint content into `ctx` in both planes of `ink` and draw the two composed into screen
+    /// colors, without a soft proof, so a transparent Bitmap cutoff reads the content blended in
+    /// inks. Both passes start with the same allowances, and nested transparent Bitmap effects,
+    /// including earlier ones in the same appearance stack, paint once in screen colors.
+    fn paint_in_inks(&mut self, ctx: &mut RenderContext, frame: &Frame, ink: Ink, paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame)) {
+        let bitmap_ink_pass = std::mem::replace(&mut self.bitmap_ink_pass, true);
+        let [cmy_ink, k_ink] = ink.planes();
+        let (w, h) = (ctx.width(), ctx.height());
+        let budgets = (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work);
+        let mut cmy = vello_cpu::Pixmap::new(w, h);
+        paint(self, ctx, &Frame { ink: cmy_ink, ..*frame });
+        ctx.flush();
+        ctx.render(&mut cmy, &mut self.resources);
+        ctx.reset();
+        (self.symbol_nodes, self.twice_drawn, self.offscreen_live, self.offscreen_budget, self.stack_work) = budgets;
+        let mut k = vello_cpu::Pixmap::new(w, h);
+        paint(self, ctx, &Frame { ink: k_ink, ..*frame });
+        ctx.flush();
+        ctx.render(&mut k, &mut self.resources);
+        ctx.reset();
+        self.bitmap_ink_pass = bitmap_ink_pass;
+        let opts = crate::RenderOptions { proof: None, ..frame.opts.clone() };
+        let (pixels, _) = crate::ink::compose(cmy.data_as_u8_slice(), k.data_as_u8_slice(), &[], &opts, self.threads);
+        cmy.data_as_u8_slice_mut().copy_from_slice(&pixels);
+        draw_placed(ctx, Arc::new(cmy), Affine::IDENTITY);
     }
 
     /// Draw or reuse the Rasterize image on its own grid for this draw's placements.

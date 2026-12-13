@@ -56,6 +56,97 @@ fn cyan_multiplied_over_magenta_prints_both_inks() {
     assert!((0..3).any(|i| (screen[i] - want[i] as i32).abs() > 10), "{screen:?} vs {want:?}");
 }
 
+/// Dark inks in a live Bitmap Rasterize effect on a transparent background show as black, in black
+/// ink alone and in the other inks alone, and light ones show what is under the art; also when
+/// another effect comes first.
+#[test]
+fn a_transparent_bitmap_reads_all_the_inks() {
+    let bitmap = ("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72, "colorModel": "bitmap"}));
+    let blur = ("blur.gaussian", serde_json::json!({"radius": 0.1}));
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let violet = Color::cmyk(1.0, 1.0, 0.0, 0.0);
+    let yellow = Color::cmyk(0.0, 0.0, 1.0, 0.0);
+    for fx in [vec![bitmap.clone()], vec![blur, bitmap]] {
+        for (top, dark) in [(black, true), (violet, true), (yellow, false)] {
+            let mut d = doc(ColorMode::Cmyk, Some(Color::WHITE), top, Blend::Normal, 1.0);
+            let l = d.layers[0].id;
+            let n = std::sync::Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[1]);
+            n.appearance.effects =
+                fx.iter().map(|(id, params)| vectorcraft_doc::Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+            let want = if dark { [0, 0, 0, 255] } else { [255; 4] };
+            let got = centre(&d);
+            assert!(near(got, want, 40), "{} effects, {top:?}: {got:?}", fx.len());
+        }
+        // CMYK white blends with black ink inside the group before the bitmap cutoff.
+        for (blend, want) in [(Blend::Difference, [0, 0, 0, 255]), (Blend::Normal, CYAN.to_rgba8(1.0))] {
+            let mut d = doc(ColorMode::Cmyk, Some(black), Color::cmyk(0.0, 0.0, 0.0, 0.0), blend, 1.0);
+            let l = d.layers[0].id;
+            let members = std::mem::take(d.children_mut(Some(l)).unwrap());
+            let below = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), CYAN);
+            add(&mut d, below);
+            let mut group = Node::group(d.alloc_id(), members);
+            group.appearance.effects =
+                fx.iter().map(|(id, params)| vectorcraft_doc::Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
+            add(&mut d, group);
+            let got = centre(&d);
+            assert!(near(got, want, 40), "{} effects, {blend:?}: {got:?}, expected {want:?}", fx.len());
+        }
+    }
+}
+
+/// Nested transparent Bitmap Rasterize effects in a CMYK document that blends in inks make a
+/// number of images that grows linearly with their depth.
+#[test]
+fn nested_transparent_bitmaps_keep_dark_art_black_with_linear_raster_work() {
+    let depth = 12;
+    // A translucent corner makes the document blend in inks.
+    let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let mut corner = rect(&mut d, Rect::new(0.0, 0.0, 2.0, 2.0), CYAN);
+    corner.opacity = 0.5;
+    add(&mut d, corner);
+    let mut art = rect(&mut d, Rect::new(5.0, 5.0, 15.0, 15.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    for _ in 0..depth {
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        group.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "rasterize".into(),
+            params: serde_json::json!({"useDocumentResolution": false, "resolution": 72, "colorModel": "bitmap", "background": "transparent"}),
+            visible: true,
+        });
+        art = group;
+    }
+    add(&mut d, art);
+    let before = crate::fx::RASTERIZED.get();
+    let got = centre(&d);
+    let rasters = crate::fx::RASTERIZED.get() - before;
+    assert!(near(got, [0, 0, 0, 255], 40), "dark art stays black: {got:?}");
+    assert!(rasters > 0 && rasters <= 8 * depth, "{depth} effects used {rasters} rasters");
+}
+
+/// Transparent Bitmap Rasterize effects stacked in one object's appearance in a CMYK document
+/// that blends in inks make a number of images that grows linearly with their count.
+#[test]
+fn stacked_transparent_bitmaps_keep_dark_art_black_with_linear_raster_work() {
+    let count = 12;
+    let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
+    let mut corner = rect(&mut d, Rect::new(0.0, 0.0, 2.0, 2.0), CYAN);
+    corner.opacity = 0.5;
+    add(&mut d, corner);
+    let mut art = rect(&mut d, Rect::new(5.0, 5.0, 15.0, 15.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    for _ in 0..count {
+        art.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "rasterize".into(),
+            params: serde_json::json!({"useDocumentResolution": false, "resolution": 72, "colorModel": "bitmap", "background": "transparent"}),
+            visible: true,
+        });
+    }
+    add(&mut d, art);
+    let before = crate::fx::RASTERIZED.get();
+    let got = centre(&d);
+    let rasters = crate::fx::RASTERIZED.get() - before;
+    assert!(near(got, [0, 0, 0, 255], 40), "dark art stays black: {got:?}");
+    assert!(rasters > 0 && rasters <= 8 * count, "{count} effects used {rasters} rasters");
+}
+
 #[test]
 fn opacity_mixes_inks() {
     let got = centre(&doc(ColorMode::Cmyk, None, CYAN, Blend::Normal, 0.5));
@@ -440,6 +531,31 @@ fn black_image(d: &mut Document) -> Node {
             pixels: None,
         })),
     )
+}
+
+/// Opaque bitmap black hides vector black eligibility; cleared white leaves it visible.
+#[test]
+fn rich_black_uses_transparent_bitmap_alpha_for_vector_coverage() {
+    let mut d = Document::new_with_mode(40.0, 20.0, ColorMode::Cmyk);
+    let below = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    add(&mut d, below);
+    let dark = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    let white = rect(&mut d, Rect::new(20.0, 0.0, 40.0, 20.0), Color::WHITE);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(dark), Arc::new(white)]);
+    group.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "rasterize".into(),
+        params: serde_json::json!({"useDocumentResolution": false, "resolution": 72, "colorModel": "bitmap"}),
+        visible: true,
+    });
+    add(&mut d, group);
+    let opts = RenderOptions { rich_black: true, image_mips: true, ..Default::default() };
+    let off = RenderOptions { rich_black: false, ..opts.clone() };
+    let mut r = Renderer::new();
+    let accurate = r.render(&d, 40, 20, Affine::IDENTITY, &off);
+    let rich = r.render(&d, 40, 20, Affine::IDENTITY, &opts);
+    assert!(accurate.pixel(10, 10)[..3].iter().any(|c| *c > 0), "bitmap black has a profile color");
+    assert_eq!(rich.pixel(10, 10), accurate.pixel(10, 10), "bitmap black hides vector eligibility");
+    assert_eq!(rich.pixel(30, 10), [0, 0, 0, 255], "cleared white leaves the underlying vector black eligible");
 }
 
 #[test]

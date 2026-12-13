@@ -161,6 +161,68 @@ fn screens_and_rasterize_take_anti_aliasing() {
     assert!(s.execute("object.rasterize", &json!({"antiAlias": "fuzzy"})).is_err());
 }
 
+/// Bitmap on a transparent background makes white art clear and dark art black, from Object ›
+/// Rasterize and from a live Rasterize effect's Expand Appearance, and the image stays so in a
+/// saved document, a PDF and an SVG. On an opaque background every pixel is black or white.
+#[test]
+fn rasterize_bitmap_is_black_and_clear_on_a_transparent_background() {
+    for command in ["object.rasterize", "effect.apply"] {
+        let mut s = session(40.0, 20.0, 1);
+        s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+        let mut ids = Vec::new();
+        for (x, color) in [(0, "#ffffff"), (20, "#000000")] {
+            s.execute("select.none", &json!({})).unwrap();
+            s.execute("paint.setFill", &json!({"color": color})).unwrap();
+            let result = s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 20, "height": 20})).unwrap();
+            ids.push(result["id"].as_u64().unwrap());
+        }
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        let options = json!({"colorModel": "bitmap", "background": "transparent"});
+        if command == "effect.apply" {
+            s.execute(command, &json!({"effect": "rasterize", "params": options})).unwrap();
+            s.execute("effect.expandAppearance", &json!({})).unwrap();
+        } else {
+            s.execute(command, &options).unwrap();
+        }
+        let doc = s.doc().unwrap().doc.clone();
+        let mut images = vec![];
+        doc.walk(|n| {
+            if let vectorcraft_doc::NodeKind::Image(im) = &n.kind {
+                images.push(rgba(&doc.images[&im.key].bytes));
+            }
+        });
+        let [bitmap] = images.as_slice() else { panic!("{command}: {} images", images.len()) };
+        let want = |x: u32| if x < 20 { 0 } else { 255 };
+        assert!(bitmap.enumerate_pixels().all(|(x, _, p)| p[3] == want(x) && (x < 20 || p.0 == [0, 0, 0, 255])), "{command}");
+        let files = [
+            ("a.vectorcraft", vectorcraft_format::save_file(&doc)),
+            ("a.pdf", b64(&s.execute("document.export", &json!({"format": "pdf"})).unwrap())),
+            ("a.svg", b64(&s.execute("document.export", &json!({"format": "svg"})).unwrap())),
+        ];
+        for (name, bytes) in files {
+            s.execute("document.open", &json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)})).unwrap();
+            let shown = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72})).unwrap()));
+            assert_eq!((shown.get_pixel(10, 10)[3], shown.get_pixel(30, 10).0), (0, [0, 0, 0, 255]), "{command}, {name}");
+        }
+    }
+    // A dark circle, whose edge covers part of some pixels.
+    let mut s = session(40.0, 30.0, 1);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#400000"})).unwrap();
+    let id = s.execute("shape.ellipse", &json!({"x": 5.3, "y": 4.7, "width": 25.8, "height": 21.5})).unwrap()["id"].as_u64().unwrap();
+    for (background, corner) in [("white", 255), ("#ffff00", 255), ("black", 0), ("#ff0000", 0)] {
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("object.rasterize", &json!({"ppi": 72, "colorModel": "bitmap", "background": background})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let vectorcraft_doc::NodeKind::Image(im) = &doc.layers[0].children().unwrap()[0].kind else { panic!("rasterized to an image") };
+        let bitmap = rgba(&doc.images[&im.key].bytes);
+        assert!(bitmap.pixels().all(|p| p.0 == [0, 0, 0, 255] || p.0 == [255; 4]), "{background}");
+        assert_eq!((bitmap.get_pixel(0, 0)[0], bitmap.get_pixel(13, 11)[0]), (corner, 0), "{background}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+}
+
 /// Appearance of Black › Printing / Exporting (#394): Output All Blacks as Rich Black makes an
 /// RGB PNG of a CMYK document draw pure black ink as RGB black; Accurately (the default) shows it
 /// through the CMYK profile. `blackOnScreen` does not change the export; a rich black is the same
