@@ -676,6 +676,91 @@ fn a_corner_rounded_alone_rounds_up_to_its_neighbours() {
     }
 }
 
+/// With relative radii a corner draws no larger than its own maximum (half the side of a square),
+/// and a drag on the widget beside a picked corner stops there, with or without a rounded
+/// neighbor, and the limit shows.
+#[test]
+fn a_drag_beside_a_relative_corner_stops_at_the_corners_largest_radius() {
+    for top_right in [0.0, 0.6] {
+        let live = LiveShape::Rectangle {
+            w: 100.0,
+            h: 100.0,
+            radii: [0.0, top_right, 0.0, 0.0],
+            kinds: Default::default(),
+            radii_relative: true,
+            xf: Affine::translate((100.0, 100.0)),
+        };
+        let max = path_corners_max(&live, 2);
+        let (d, id) = doc_with(live.to_path(), Some(live));
+        // The top-right corner is picked; the press is on the bottom-right widget, not picked.
+        let mut s = selected(id);
+        s.anchors.insert(id, [(0, 1)].into());
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let mut t = crate::create("directSelection");
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 190.0, 190.0));
+        let r = radius(&t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 0.0, 0.0))[1]);
+        assert!(r <= max + 1e-9, "the drag stops at the corner's largest radius {max}, not {r}");
+        assert!(r >= max - 1e-9, "the drag reaches the corner's largest radius {max}, not {r}");
+        assert!(t.overlays(&cx).iter().any(|o| matches!(o, Overlay::Path { .. })), "the limit shows");
+    }
+}
+
+/// With relative radii on two squares of different sizes, a drag to the larger corner's limit
+/// draws the smaller square's red cut at that corner's own largest radius, as the preview does.
+#[test]
+fn the_limit_outline_of_a_smaller_relative_corner_stops_at_its_largest_radius() {
+    let square = |side: f64, at: f64| LiveShape::Rectangle {
+        w: side,
+        h: side,
+        radii: [0.0; 4],
+        kinds: Default::default(),
+        radii_relative: true,
+        xf: Affine::translate((at, at)),
+    };
+    let (large, small) = (square(200.0, 20.0), square(120.0, 300.0));
+    let small_max = path_corners_max(&small, 0);
+    let (mut d, big) = doc_with(large.to_path(), Some(large));
+    let little = d.alloc_id();
+    let mut n = Node::path(little, small.to_path(), Appearance::default_art());
+    if let NodeKind::Path { live: slot, .. } = &mut n.kind {
+        *slot = Some(Box::new(small));
+    }
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    // The larger square's bottom-right corner and the smaller one's top-left corner are picked.
+    let mut s = selected(big);
+    s.add(little);
+    s.anchors.insert(big, [(0, 2)].into());
+    s.anchors.insert(little, [(0, 0)].into());
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = crate::create("directSelection");
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 210.0, 210.0));
+    let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, -300.0, -300.0));
+    assert!(radius(&a[1]) > small_max, "the drag goes past the smaller corner's largest radius");
+    let red = t
+        .overlays(&cx)
+        .into_iter()
+        .find_map(|o| match o {
+            Overlay::Path { path, color, .. } if color == crate::builder::HIGHLIGHT_RED => Some(path),
+            _ => None,
+        })
+        .expect("the limit shows");
+    // The smaller square's cut ends at its largest radius along its sides, and no farther.
+    let on_small: Vec<Point> = red.elements().iter().filter_map(|e| e.end_point()).filter(|p| p.x >= 300.0 - 1e-9 && p.y >= 300.0 - 1e-9).collect();
+    assert!(!on_small.is_empty(), "the smaller corner is at its limit");
+    assert!(on_small.iter().all(|p| p.x <= 300.0 + small_max + 1e-6 && p.y <= 300.0 + small_max + 1e-6), "{on_small:?}");
+    assert!(on_small.iter().any(|p| p.x >= 300.0 + small_max - 1e-6), "the cut reaches the largest radius: {on_small:?}");
+    assert!(on_small.iter().any(|p| p.y >= 300.0 + small_max - 1e-6), "the cut reaches the largest radius: {on_small:?}");
+}
+
+/// The largest radius corner `index` of a live shape's uncut outline draws on its own.
+fn path_corners_max(live: &LiveShape, index: usize) -> f64 {
+    let LiveShape::Rectangle { w, h, .. } = live else { panic!("not a rectangle: {live:?}") };
+    let base = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, *w, *h));
+    craft_geom::corners::path_corners(&base).into_iter().find(|c| c.index == index).map(|c| c.max_radius()).unwrap_or(0.0)
+}
+
 #[test]
 fn alt_click_cycles_the_kind_and_double_click_opens_the_dialog() {
     let (d, id) = live_rect(10.0, Affine::translate((100.0, 100.0)));
