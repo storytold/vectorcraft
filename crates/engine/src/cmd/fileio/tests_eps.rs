@@ -790,3 +790,43 @@ fn painted_clipping_gradients_give_raster_warnings() {
         }
     }
 }
+
+/// A gradient stroke's empty interior does not contribute to an exported page.
+#[test]
+fn painted_clip_gradient_warnings_follow_the_stroke_footprint() {
+    let _settings = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for format in ["eps", "pdf"] {
+        for whole in [false, true] {
+            for (x, expected) in [(110, false), (995, true), (1020, false)] {
+                let mut s = session(80.0, 80.0, 1);
+                s.execute("artboard.move", &json!({"index": 0, "dx": x, "dy": 110, "moveArt": false})).unwrap();
+                let child = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1000, "height": 1000})).unwrap()["id"].clone();
+                s.execute("transparency.set", &json!({"ids": [child], "opacity": 50})).unwrap();
+                let clip = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 1000, "height": 1000})).unwrap()["id"].clone();
+                s.execute("object.clippingMask.make", &json!({"ids": [child, clip]})).unwrap();
+                s.execute(
+                    "paint.setStroke",
+                    &json!({"ids": [clip], "gradient": {"kind": "linear", "stops": [
+                    {"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]}}),
+                )
+                .unwrap();
+                s.execute("stroke.set", &json!({"ids": [clip], "weight": 10})).unwrap();
+                let mut options = json!({"artboards": [0], "thumbnails": false,
+                    "flattener": {"balance": if whole {0} else {100}, "clipComplexRegions": !whole, "lineArtPpi": 18, "gradientPpi": 18}});
+                if format == "eps" {
+                    options["previewFormat"] = json!("none");
+                } else {
+                    options["compatibility"] = json!("1.3");
+                    options["preserveEditing"] = json!(false);
+                }
+                let result = s.execute(if format == "eps" { "document.exportEps" } else { "document.exportPdf" }, &options).unwrap();
+                assert_eq!(
+                    warnings(&result).iter().any(|w| w.contains("gradients or meshes")),
+                    expected,
+                    "{format}, whole {whole}, x {x}: {:?}",
+                    warnings(&result)
+                );
+            }
+        }
+    }
+}

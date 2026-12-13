@@ -82,6 +82,25 @@ fn gradient_paths(n: &Node) -> Vec<PathData> {
     let own = matches!(n.kind, NodeKind::Mesh(_))
         || n.appearance.items.iter().any(|i| i.visible() && i.opacity() > 0.0 && matches!(i.paint(), Paint::Gradient(_)));
     if own {
+        if !has_effects(n)
+            && let Some((path, rule)) = node_path(n)
+        {
+            // Warning geometry follows the painted area, including a stroke's holes. The
+            // whole-object rectangle remains the rasterization geometry in Builder::elem.
+            return n
+                .appearance
+                .items
+                .iter()
+                .filter(|i| i.visible() && i.opacity() > 0.0 && matches!(i.paint(), Paint::Gradient(_)))
+                .filter_map(|i| match i {
+                    super::AppearanceItem::Fill(_) => Some(po::boolean(&path, rule, &path, rule, po::BoolOp::Union)),
+                    // Brush artwork needs its resources; retain its conservative extents.
+                    super::AppearanceItem::Stroke(st) if st.width > 0.0 && st.brush.is_some() => reach(n).map(shapes::rectangle),
+                    super::AppearanceItem::Stroke(st) if st.width > 0.0 => Some(effects::stroke::outline_region(&path, rule, st)),
+                    _ => None,
+                })
+                .collect();
+        }
         return reach(n).map(|b| vec![shapes::rectangle(b)]).unwrap_or_default();
     }
     let Some(children) = n.children() else { return vec![] };
@@ -549,6 +568,53 @@ impl<'a> Composer<'a> {
 mod ramp_tests {
     use super::*;
     use vectorcraft_color::{Gradient, GradientStop};
+
+    #[test]
+    fn gradient_warning_footprints_keep_stroke_holes_and_conservative_brush_bounds() {
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 1000.0));
+        let mut node = Node::path(super::super::NodeId(1), path, super::super::Appearance::basic(Paint::None, gradient, 10.0));
+        let interior = shapes::rectangle(Rect::new(110.0, 110.0, 190.0, 190.0));
+        let inside = |n: &Node| {
+            gradient_paths(n)
+                .iter()
+                .any(|p| po::area(&po::boolean(p, FillRule::NonZero, &interior, FillRule::NonZero, po::BoolOp::Intersect), FillRule::NonZero) > 0.0)
+        };
+        assert!(!inside(&node));
+        let mut ring = shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 1000.0));
+        ring.subpaths.extend(shapes::rectangle(Rect::new(100.0, 100.0, 900.0, 900.0)).subpaths);
+        let mut fill = Node::path(
+            super::super::NodeId(2),
+            ring,
+            super::super::Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0),
+        );
+        if let NodeKind::Path { rule, .. } = &mut fill.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        assert!(!inside(&fill), "gradient fills retain their holes too");
+        for item in &mut node.appearance.items {
+            if let super::super::AppearanceItem::Stroke(st) = item {
+                st.brush = Some("warning-bounds".into());
+            }
+        }
+        assert!(inside(&node), "unexpanded brush art keeps conservative bounds");
+        for item in &mut node.appearance.items {
+            if let super::super::AppearanceItem::Stroke(st) = item {
+                st.width = 0.0;
+            }
+        }
+        assert!(gradient_paths(&node).is_empty(), "zero-width brush strokes do not paint");
+        for item in &mut node.appearance.items {
+            if let super::super::AppearanceItem::Stroke(st) = item {
+                st.width = 10.0;
+            }
+        }
+        node.opacity = 0.0;
+        assert!(gradient_paths(&node).is_empty());
+        node.opacity = 1.0;
+        node.visible = false;
+        assert!(gradient_paths(&node).is_empty());
+    }
 
     #[test]
     fn placed_ramp_prepares_valid_boundaries_and_rejects_nonfinite_ones() {
