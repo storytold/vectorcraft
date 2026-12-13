@@ -441,6 +441,143 @@ fn blend_expand_of_plain_paths_gives_no_compound_paths() {
     assert!(kinds.iter().all(|(_, members)| *members == 0), "{kinds:?}");
 }
 
+/// A 40×40 square path at `x` with no fill and a black stroke, and a one-click path at
+/// (`x` + 200, 20) with a fill of `point_fill` and a stroke of `point_stroke` (`None`: none),
+/// drawn first (the blend's first key) when `point_first`.
+fn shape_and_point(s: &mut Session, x: f64, point_fill: &str, point_stroke: Option<&str>, point_first: bool) -> (NodeId, NodeId) {
+    let click = |s: &mut Session| id_of(&s.execute("path.create", &json!({"d": format!("M{} 20", x + 200.0)})).unwrap());
+    let early = point_first.then(|| click(s));
+    let shape = id_of(&s.execute("path.create", &json!({"d": format!("M{x} 0L{} 0L{} 40L{x} 40Z", x + 40.0, x + 40.0)})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [shape.0], "none": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [shape.0], "color": "#000000"})).unwrap();
+    let point = early.unwrap_or_else(|| click(s));
+    fill(s, point, point_fill);
+    match point_stroke {
+        Some(c) => s.execute("paint.setStroke", &json!({"ids": [point.0], "color": c})).unwrap(),
+        None => s.execute("paint.setStroke", &json!({"ids": [point.0], "none": true})).unwrap(),
+    };
+    (shape, point)
+}
+
+/// Blend `a` to `b` with 3 steps and expand it: the three steps between the keys.
+fn expanded_steps(s: &mut Session, a: NodeId, b: NodeId) -> Vec<Node> {
+    sel(s, &[a, b]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    s.execute("object.blend.expand", &json!({})).unwrap();
+    let children = node(s, g).children().unwrap().to_vec();
+    assert_eq!(children.len(), 5, "two keys and three steps");
+    children[1..4].iter().map(|c| (**c).clone()).collect()
+}
+
+#[test]
+fn blend_expand_to_a_point_gives_plain_stroked_steps_without_the_points_fill() {
+    // The point first and last: every step, on either side of halfway, is a plain path with the
+    // square's black stroke and no fill.
+    for point_first in [false, true] {
+        let mut s = session();
+        let (shape, point) = shape_and_point(&mut s, 0.0, "#000000", None, point_first);
+        let steps = expanded_steps(&mut s, shape, point);
+        // The blend's first key is the one drawn first: the point's side comes first when it is.
+        let first = steps[0].geometric_bounds().unwrap();
+        assert_eq!(first.x0 > 100.0, point_first, "{first:?}");
+        for (i, step) in steps.iter().enumerate() {
+            assert!(matches!(step.kind, NodeKind::Path { .. }), "step {i} is a plain path: {}", step.kind_label());
+            assert!(step.appearance.fill_paint().is_none(), "step {i} has no fill: {:?}", step.appearance.fill_paint());
+            assert_eq!(step.appearance.stroke_paint(), Paint::solid(Color::BLACK), "step {i} keeps the stroke");
+            assert!(step.appearance.stroke_width() > 0.0, "step {i} draws its stroke");
+        }
+    }
+}
+
+#[test]
+fn blend_to_a_point_still_interpolates_paints_both_keys_have() {
+    let mut s = session();
+    let (shape, point) = shape_and_point(&mut s, 0.0, "#ff0000", Some("#ff0000"), false);
+    let steps = expanded_steps(&mut s, shape, point);
+    let Some([r, g, b]) = steps[1].appearance.stroke_paint().color().map(|c| c.to_rgb()) else { panic!("the middle step keeps a solid stroke") };
+    assert!(r > 0.2 && r < 0.8 && g < 0.05 && b < 0.05, "the middle stroke lies between black and red: {r} {g} {b}");
+    assert!(steps.iter().all(|n| n.appearance.fill_paint().is_none()), "the square has no fill, so no step has one");
+}
+
+#[test]
+fn blend_expand_to_a_point_gives_plain_path_steps_between_compound_keys() {
+    let mut s = session();
+    let (outer, inner) = (rect(&mut s, 0.0, 0.0, 40.0, 40.0), rect(&mut s, 10.0, 10.0, 20.0, 20.0));
+    sel(&mut s, &[outer, inner]);
+    let ring = id_of(&s.execute("object.compoundPath.make", &json!({})).unwrap());
+    let click = id_of(&s.execute("path.create", &json!({"d": "M240 20"})).unwrap());
+    let point = one_member_compound(&mut s, click);
+    let kinds = expanded_kinds(&mut s, ring, point);
+    // The keys stay as they were drawn; every step between them is a plain path.
+    assert_eq!(kinds.len(), 5, "{kinds:?}");
+    assert_eq!((kinds[0], kinds[4]), (("Compound Path", 2), ("Compound Path", 1)));
+    assert!(kinds[1..4].iter().all(|k| *k == ("Path", 0)), "{kinds:?}");
+}
+
+#[test]
+fn a_blend_to_a_point_measures_the_stroke_its_steps_carry() {
+    let mut s = session();
+    let (shape, point) = shape_and_point(&mut s, 0.0, "#000000", None, false);
+    s.edit("Widen", |d, _| {
+        d.node_mut(shape).unwrap().appearance.stroke_mut().unwrap().width = 20.0;
+        Ok(())
+    })
+    .unwrap();
+    sel(&mut s, &[shape, point]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 50})).unwrap());
+    let bounds = node(&s, g).visual_bounds().unwrap();
+    // The step nearest the point draws its 20 pt stroke past the point.
+    let steps = steps_of(&s, g);
+    let last = steps[50].visual_bounds().unwrap();
+    assert!(last.x1 > 200.0, "{last:?}");
+    for (i, step) in steps.iter().enumerate() {
+        let r = step.visual_bounds().unwrap();
+        let b = bounds.inflate(1e-6, 1e-6);
+        assert!(r.x0 >= b.x0 && r.y0 >= b.y0 && r.x1 <= b.x1 && r.y1 <= b.y1, "step {i} {r:?} lies in the blend's {bounds:?}");
+    }
+}
+
+#[test]
+fn a_blend_without_a_point_key_measures_its_keys_strokes_only() {
+    let mut s = session();
+    let (a, b) = (rect(&mut s, 0.0, 0.0, 40.0, 40.0), rect(&mut s, 200.0, 0.0, 40.0, 40.0));
+    for id in [a, b] {
+        s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+    }
+    s.edit("Widen", |d, _| {
+        d.node_mut(a).unwrap().appearance.stroke_mut().unwrap().width = 20.0;
+        Ok(())
+    })
+    .unwrap();
+    let keys = node(&s, a).visual_bounds().unwrap().union(node(&s, b).visual_bounds().unwrap());
+    sel(&mut s, &[a, b]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    assert_eq!(node(&s, g).visual_bounds(), Some(keys), "no padding past the keys' own strokes");
+}
+
+#[test]
+fn a_point_key_is_measured_by_its_neighbors_strokes_only() {
+    // Wide stroke, then a filled square with no stroke, then a point: the point's neighbor has no
+    // stroke, so nothing is drawn past the keys.
+    let mut s = session();
+    let (wide, plain) = (rect(&mut s, 0.0, 0.0, 40.0, 40.0), rect(&mut s, 200.0, 0.0, 40.0, 40.0));
+    let point = id_of(&s.execute("path.create", &json!({"d": "M400 20"})).unwrap());
+    s.execute("paint.setStroke", &json!({"ids": [wide.0], "color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [plain.0, point.0], "none": true})).unwrap();
+    for id in [plain, point] {
+        fill(&mut s, id, "#000000");
+    }
+    s.edit("Widen", |d, _| {
+        d.node_mut(wide).unwrap().appearance.stroke_mut().unwrap().width = 20.0;
+        Ok(())
+    })
+    .unwrap();
+    let keys = [wide, plain, point].iter().map(|id| node(&s, *id).visual_bounds().unwrap()).reduce(|a, b| a.union(b)).unwrap();
+    sel(&mut s, &[wide, plain, point]);
+    let g = id_of(&s.execute("object.blend.make", &json!({"steps": 3})).unwrap());
+    assert_eq!(node(&s, g).visual_bounds(), Some(keys));
+}
+
 #[test]
 fn blend_make_undo_is_one_step() {
     let mut s = session();

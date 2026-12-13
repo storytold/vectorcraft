@@ -8,7 +8,9 @@
 //! - **Paint**: colours, gradients (stops resampled to a common set when their counts differ),
 //!   opacity, stroke weight, dashes, miter limit, width profiles and the pen pressure, tilt,
 //!   bearing, rotation and wheel that brushes read interpolate; what can't
-//!   (caps, joins, brushes, fonts, symbols, text content) switches halfway.
+//!   (caps, joins, brushes, fonts, symbols, text content) switches halfway. A key that is a single
+//!   point takes the other key's fill or stroke wherever only one of the two paints it, and the
+//!   steps of a blend to a point are plain paths.
 //! - **Groups** pair their children in stacking order; the children one group has more of grow
 //!   out of the other group's centre. Compound paths stay compound paths; a step of one subpath
 //!   is a plain path.
@@ -1492,6 +1494,9 @@ pub struct Lerp {
     a: Node,
     b: Node,
     shape: Shape,
+    /// The key (0 = `a`, 1 = `b`) whose contours every step's arrowheads go on: the key that is not
+    /// a single point when the other one is ([`is_point_key`]); `None`: the nearer key's.
+    heads_from: Option<f64>,
 }
 
 /// A live rectangle's size, transform, corner kinds and corner radii in document units.
@@ -1540,6 +1545,68 @@ fn collapsed(n: &Node, c: Point) -> Node {
     x
 }
 
+/// Whether path or compound path `n` draws one point: it has a subpath, and every subpath sits at
+/// the same point ([`point_of`]), as a one-click path does.
+fn is_point_key(n: &Node) -> bool {
+    let subpaths: Vec<&SubPath> = match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().collect(),
+        NodeKind::Compound { children, .. } => children.iter().filter_map(|c| c.path_data()).flat_map(|p| p.subpaths.iter()).collect(),
+        _ => return false,
+    };
+    let mut points = subpaths.into_iter().map(point_of);
+    match points.next() {
+        Some(Some(first)) => points.all(|p| p == Some(first)),
+        _ => false,
+    }
+}
+
+/// Whether `key`, or any object in it, is a single point ([`is_point_key`]).
+pub(crate) fn has_point_key(key: &Node) -> bool {
+    let mut any = false;
+    key.walk(&mut |n| any |= is_point_key(n));
+    any
+}
+
+/// Whether appearance item `i` draws: shown, with a paint other than none and an opacity above 0,
+/// and for a stroke a weight above 0 (as [`Appearance::has_drawn_fill`] and
+/// [`Appearance::has_drawn_stroke`] count them).
+fn paints(i: &AppearanceItem) -> bool {
+    i.visible()
+        && !i.paint().is_none()
+        && i.opacity() > 0.0
+        && match i {
+            AppearanceItem::Stroke(s) => s.width > 0.0,
+            _ => true,
+        }
+}
+
+/// The appearance of a key that is a single point (`point`) made to show what the other key
+/// (`shape`) shows: each fill and stroke that paints on one key and not on the other is copied from
+/// `shape`, so a stroked shape blends to a point in stroked steps and none of them gains the
+/// point's fill. Fills and strokes that paint on both keys keep the point's, so their colors and
+/// weights still interpolate. When the two stacks differ in structure, `point` takes `shape`'s
+/// items, and the first fill and the first stroke of `shape` that paint become the point's first
+/// fill and first stroke that paint, where it has them.
+fn paint_like(point: &mut Appearance, shape: &Appearance) {
+    let same = point.items.len() == shape.items.len() && point.items.iter().zip(&shape.items).all(|(p, s)| p.is_fill() == s.is_fill());
+    if same {
+        for (p, s) in point.items.iter_mut().zip(&shape.items) {
+            if paints(p) != paints(s) {
+                *p = s.clone();
+            }
+        }
+        return;
+    }
+    let own = |fill: bool| point.items.iter().find(|i| i.is_fill() == fill && paints(i)).cloned();
+    let (fill, stroke) = (own(true), own(false));
+    point.items = shape.items.clone();
+    for (kind, mine) in [(true, fill), (false, stroke)] {
+        if let (Some(slot), Some(m)) = (point.items.iter_mut().find(|i| i.is_fill() == kind && paints(i)), mine) {
+            *slot = m;
+        }
+    }
+}
+
 fn center_of(n: &Node) -> Point {
     n.geometric_bounds().map(|b| b.center()).unwrap_or_default()
 }
@@ -1547,7 +1614,7 @@ fn center_of(n: &Node) -> Point {
 impl Lerp {
     /// Prepare `a` → `b`; `starts` as in [`PathPair::new`].
     pub fn new(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>)) -> Self {
-        let shape = match (&a.kind, &b.kind) {
+        let mut shape = match (&a.kind, &b.kind) {
             (NodeKind::Group { children: ca, clip: k1 }, NodeKind::Group { children: cb, clip: k2 })
                 if k1 == k2 && !(*k1 && ca.len() != cb.len()) =>
             {
@@ -1617,11 +1684,32 @@ impl Lerp {
             },
         };
         let (mut a, mut b) = (a.clone(), b.clone());
-        if let Shape::Path { pair, .. } = &shape {
+        let mut heads_from = None;
+        if let Shape::Path { pair, rules, members } = &mut shape {
             reorient_strokes(&mut a, pair.orient.0);
             reorient_strokes(&mut b, pair.orient.1);
+            // A key that is a single point has no area or contours of its own: the steps are plain
+            // paths that show the other key's fills and strokes with its fill rule, and their
+            // arrowheads go on that key's contours.
+            let points = (is_point_key(&a), is_point_key(&b));
+            if points.0 || points.1 {
+                *members = None;
+            }
+            heads_from = match points {
+                (true, false) => {
+                    paint_like(&mut a.appearance, &b.appearance);
+                    rules.0 = rules.1;
+                    Some(1.0)
+                }
+                (false, true) => {
+                    paint_like(&mut b.appearance, &a.appearance);
+                    rules.1 = rules.0;
+                    Some(0.0)
+                }
+                _ => None,
+            };
         }
-        Self { a, b, shape }
+        Self { a, b, shape, heads_from }
     }
 
     /// The object at `t` (0 = `a`, 1 = `b`), with id 0.
@@ -1665,7 +1753,7 @@ impl Lerp {
                     _ => None,
                 });
                 let heads = strokes.fold((false, false), |(s, e), st| (s || st.start_arrow.is_some(), e || st.end_arrow.is_some()));
-                let order = pair.step_order(tc, heads);
+                let order = pair.step_order(self.heads_from.unwrap_or(tc), heads);
                 let rule = if t < 0.5 { rules.0 } else { rules.1 };
                 // A step of one subpath is a plain path, even between compound paths of one member.
                 match members {
@@ -3403,6 +3491,18 @@ mod tests {
         assert_eq!((subpaths[0].anchors[0].p, subpaths[1].anchors[0].p), (Point::new(100.0, 0.0), Point::new(100.0, 20.0)));
     }
 
+    #[test]
+    fn a_point_key_draws_the_other_keys_end_arrowhead_on_that_keys_last_contour() {
+        let a = Node::path(NodeId(1), PathData::new(lines(0.0, 10.0, &[0.0, 20.0])), arrowed(None, Some(Arrowhead::Triangle)));
+        let click = PathData::single(SubPath::polyline(&[Point::new(200.0, 10.0)], false));
+        let b = Node::path(NodeId(2), click, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let step = Lerp::new(&a, &b, (None, None)).at(0.75);
+        assert_eq!(step.appearance.stroke().and_then(|s| s.end_arrow.as_ref()), Some(&Arrowhead::Triangle));
+        // The head stays on the line that starts at y 20, past halfway as before it.
+        let subpaths = &step.path_data().unwrap().subpaths;
+        assert!(subpaths.last().unwrap().anchors[0].p.y > subpaths[0].anchors[0].p.y, "{subpaths:?}");
+    }
+
     /// A compound path whose members hold open lines from `x0` to `x1`, one at each y of `groups`.
     fn compound_lines(x0: f64, x1: f64, groups: &[&[f64]], ap: Appearance) -> Node {
         let children = groups.iter().map(|ys| Arc::new(Node::path(NodeId(0), PathData::new(lines(x0, x1, ys)), Appearance::default()))).collect();
@@ -5112,6 +5212,73 @@ mod tests {
         let ((cx, cy), (w, h)) = (c, size);
         let rect = Rect::new(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0);
         Node::path(NodeId(1), shapes::rectangle(rect), Appearance::basic(fill, stroke, width))
+    }
+
+    /// A compound path of one-click paths at `points`, filled black with no stroke item.
+    fn clicks(points: &[(f64, f64)]) -> Node {
+        let mut filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        filled.items.retain(AppearanceItem::is_fill);
+        let members = points
+            .iter()
+            .map(|&(x, y)| Arc::new(Node::path(NodeId(2), PathData::single(SubPath::polyline(&[Point::new(x, y)], false)), Appearance::default())));
+        let mut n = Node::new(NodeId(1), NodeKind::Compound { children: members.collect(), rule: FillRule::default() });
+        n.appearance = filled.into();
+        n
+    }
+
+    #[test]
+    fn a_point_key_does_not_give_its_fill_to_a_shape_whose_fill_draws_nothing() {
+        let mut square = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0);
+        square.appearance.fill_mut().unwrap().opacity = 0.0;
+        let point = Node::path(
+            NodeId(2),
+            PathData::single(SubPath::polyline(&[Point::new(200.0, 0.0)], false)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        let step = Lerp::new(&square, &point, (None, None)).at(0.75);
+        assert!(!step.appearance.has_drawn_fill(), "{:?}", step.appearance.items);
+        assert!(step.appearance.has_drawn_stroke());
+    }
+
+    #[test]
+    fn a_point_key_takes_the_other_keys_paint_when_their_stacks_differ() {
+        // The square has only a stroke and the point only a fill: steps on the point's side of
+        // halfway have the square's stroke and no fill.
+        let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+        stroked.items.retain(|i| !i.is_fill());
+        let mut square = smooth_key((0.0, 0.0), (40.0, 40.0), Paint::None, Paint::None, 0.0);
+        square.appearance = stroked.into();
+        let step = Lerp::new(&square, &clicks(&[(200.0, 0.0), (200.0, 0.0)]), (None, None)).at(0.75);
+        assert!(step.appearance.fill_paint().is_none(), "{:?}", step.appearance.items);
+        assert_eq!(step.appearance.stroke_paint(), Paint::solid(Color::BLACK));
+        assert!((step.appearance.stroke_width() - 2.0).abs() < 1e-9);
+        // A stroke both keys paint keeps interpolating its weight.
+        let mut red = clicks(&[(200.0, 0.0)]);
+        red.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 6.0).into();
+        let step = Lerp::new(&square, &red, (None, None)).at(0.5);
+        assert!((step.appearance.stroke_width() - 4.0).abs() < 1e-9, "{:?}", step.appearance.items);
+        assert!(step.appearance.fill_paint().is_none());
+        // Clicks at two places draw more than one point: that key keeps its own paint.
+        let step = Lerp::new(&square, &clicks(&[(200.0, 0.0), (220.0, 0.0)]), (None, None)).at(0.75);
+        assert_eq!(step.appearance.fill_paint(), Paint::solid(Color::BLACK));
+    }
+
+    #[test]
+    fn a_point_key_takes_the_other_keys_fill_rule() {
+        // A filled even-odd ring keeps its hole in the steps on the point's side of halfway.
+        let mut subpaths = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)).subpaths;
+        subpaths.extend(shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)).subpaths);
+        let mut ring = Node::path(NodeId(1), PathData::new(subpaths), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        if let NodeKind::Path { rule, .. } = &mut ring.kind {
+            *rule = FillRule::EvenOdd;
+        }
+        let click = PathData::single(SubPath::polyline(&[Point::new(200.0, 20.0)], false));
+        let point = Node::path(NodeId(2), click, Appearance::basic(Paint::None, Paint::None, 0.0));
+        for (a, b, t) in [(&ring, &point, 0.75), (&point, &ring, 0.25)] {
+            let step = Lerp::new(a, b, (None, None)).at(t);
+            assert!(matches!(step.kind, NodeKind::Path { rule: FillRule::EvenOdd, .. }), "{:?}", step.kind);
+            assert_eq!(step.appearance.fill_paint(), Paint::solid(Color::BLACK));
+        }
     }
 
     /// Smooth Color's steps between two filled `size` rectangles centered on `a` and `b`.
