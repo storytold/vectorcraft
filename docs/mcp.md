@@ -2011,8 +2011,9 @@ PDF, which Illustrator shows but doesn't edit and keeps as a PDF inside the edit
 as a group named "Non-native art" fitted to the object's box; one whose PDF can't be read is left out with a warning.
 Without editing data it says it can't be opened. `pages` that name every page of a file saved without PDF compatibility
 also open it from its editing data. `file.place` reads it from its editing data too and places the art of the layers
-that show on artboard `page`, clipped to that artboard unless `crop` is `bounding`. `clipboard.importPdf` takes every
-object of its editing data.
+that show on artboard `page`, clipped to that artboard unless `crop` is `bounding`. This also works for VectorCraft's
+own `.ai` files saved with `pdfCompatible: false`, with Link on or off. A blank page in a PDF-compatible file stays
+blank when placed. `clipboard.importPdf` takes every object of its editing data.
 
 What a PDF holds comes in as editable art: soft masks become opacity masks (an alpha mask as a white copy of its art;
 the backdrop colour gives Clip, an inverting transfer function Invert), transparency groups keep isolation and knockout,

@@ -453,7 +453,7 @@ fn load_into(
         if let Some(o) = &opened {
             opts.text_as = opts.text_as_for(format.id, fileio::carries_copy(o));
         }
-        let a = pdf_art(src.name, (&src.bytes, opened.as_ref()), src.path, page, opts, !crop, cmd)?;
+        let a = pdf_art(src.name, (&src.bytes, opened.as_ref(), true), src.path, page, opts, !crop, cmd)?;
         let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
         return Ok(Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None });
     }
@@ -597,10 +597,10 @@ fn psd_objects(layers: &[Arc<Node>]) -> Vec<Node> {
 /// artboard `page`, its linked images found from its folder. So is page 1 of a .ai or PDF whose
 /// PDF part can't be read. `opened`, when given, is the PDF `bytes` already read
 /// ([`vectorcraft_pdf::open_pdf`] with `opts`' password): its pages are read without reading the
-/// file again.
+/// file again. `check_attachment` is false when the linked-pages importer already checked it once.
 pub(crate) fn pdf_art(
     src: &str,
-    (bytes, opened): (&[u8], Option<&vectorcraft_pdf::Opened>),
+    (bytes, opened, check_attachment): (&[u8], Option<&vectorcraft_pdf::Opened>, bool),
     path: Option<&str>,
     page: usize,
     opts: fileio::LoadOptions,
@@ -610,6 +610,9 @@ pub(crate) fn pdf_art(
     let name = fileio::file_name(src);
     let index = page.checked_sub(1).ok_or_else(|| bad(cmd, "page must be a whole number from 1"))?;
     let o = fileio::LoadOptions { crop: if bounding { CropTo::Crop } else { opts.crop }, ..opts };
+    // Reuse the same PDF for the page and the native editing attachment check.
+    let parsed = opened.is_none().then(|| vectorcraft_pdf::open_pdf(bytes, o.password.as_deref()).ok()).flatten();
+    let opened = opened.or(parsed.as_ref());
     let page_document = |i: usize| match opened {
         Some(opened) => fileio::opened_page_document(bytes, opened, i, &o),
         None => fileio::page_document(bytes, i, &o),
@@ -623,7 +626,8 @@ pub(crate) fn pdf_art(
     {
         read = Err(e);
     }
-    let (mut doc, warnings, alone) = fileio::page_or_editing_data(src, bytes, &o, index, read).map_err(|e| bad(cmd, format!("{name}: {e}")))?;
+    let (mut doc, warnings, alone) = fileio::page_or_editing_data(src, bytes, opened.filter(|_| check_attachment), &o, index, read)
+        .map_err(|e| bad(cmd, format!("{name}: {e}")))?;
     // Linked images show their files, found from its folder. Its placed documents can place this
     // file again: one already being read further up, or past the most nested reads, keeps its links
     // as stored, as a VectorCraft document's do.

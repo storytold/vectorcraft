@@ -1,0 +1,1 @@
+File › Place shows the selected artboard of an AI file saved by VectorCraft with Create PDF-Compatible File off. It uses the file's editing data with Link on or off. An intentionally blank PDF-compatible page keeps its original frame and stays blank. Import PDF pages as links still requires PDF-compatible input.

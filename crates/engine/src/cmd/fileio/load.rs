@@ -417,21 +417,65 @@ fn every_page(count: usize, opts: &LoadOptions) -> bool {
     parse_range(range, count).is_ok_and(|p| p.len() == count)
 }
 
+/// The intact native attachment of an editing-only AI envelope. Normal PDF exports with Preserve
+/// Editing do not set a PDF compatibility preference in their attachments.
+pub(super) fn editing_only_attachment(opened: &vectorcraft_pdf::Opened) -> Option<vectorcraft_pdf::Editing> {
+    opened.editing().filter(|e| e.intact && vectorcraft_format::pdf_compatibility_preference(&e.data) == Some(false))
+}
+
+/// A new import flows its story through its frames. A restored document keeps its saved text and
+/// recomputes the frame properties that depend on the rest of the thread.
+fn initialize_file_threads(doc: &mut Document, restored: bool) {
+    if doc.text_threads.is_empty() {
+        return;
+    }
+    let fonts = doc.composite_fonts.clone();
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
+    if restored {
+        crate::cmd::threads::keep_frame_sizes(doc);
+        crate::cmd::threads::share_optical_margin(doc);
+        crate::cmd::threads::share_orientation(doc);
+        // A continued paragraph starts without the first-line indent or list marker.
+        crate::cmd::threads::mark_continued(doc);
+    } else {
+        crate::cmd::threads::reflow(&Document::new(1.0, 1.0), doc);
+    }
+}
+
 /// Page `page_index` (0-based) read from a PDF or `.ai` (`read`, as [`super::page_document`] reads
 /// it) → (document, notes, false); for a `.ai` saved without PDF compatibility (its page only a
 /// placeholder), the file `name` read as `document.open` reads it with `opts`' password, from its
-/// editing copy alone → (document, notes, true). So too, read with `opts` but every page, for the
-/// first page of a `.ai` or PDF whose PDF part can't be read and whose editing copy reads; the
-/// error of any other page stays.
+/// editing copy alone → (document, notes, true). VectorCraft records that option in the native
+/// attachment; its PDF pages can still draw backgrounds or marks. So too, read with `opts` but every
+/// page, for the first page of a `.ai` or PDF whose PDF part can't be read and whose editing copy
+/// reads; the error of any other page stays.
 pub(crate) fn page_or_editing_data(
     name: &str,
     bytes: &[u8],
+    opened: Option<&vectorcraft_pdf::Opened>,
     opts: &LoadOptions,
     page_index: usize,
     read: Result<(Document, Vec<String>)>,
 ) -> Result<(Document, Vec<String>, bool)> {
     match read {
-        Ok((doc, notes)) => Ok((doc, notes, false)),
+        Ok((doc, notes)) => {
+            if let Some(editing) = opened.and_then(editing_only_attachment) {
+                let (mut doc, _, mut notes) = decode_native_file(&editing.data)?;
+                notes.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
+                initialize_file_threads(&mut doc, true);
+                let fonts = doc.composite_fonts.clone();
+                let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
+                for note in Session::refresh_text_bounds(&mut doc) {
+                    if !notes.contains(&note) {
+                        notes.push(note);
+                    }
+                }
+                let (doc, notes) = outlined_if_asked(doc, notes, opts);
+                Ok((doc, notes, true))
+            } else {
+                Ok((doc, notes, false))
+            }
+        }
         Err(e) if is_placeholder(&e) => {
             let l = load_with(name, bytes, &LoadOptions { password: opts.password.clone(), legacy_names: opts.legacy_names, ..Default::default() })?;
             Ok((l.doc, l.warnings, true))
@@ -695,26 +739,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
         super::super::fileinfo::read_pdf(&mut doc.metadata, info);
     }
     doc.type_measured.set(fonts_generation);
-    // Threaded type read from a file flows through its frames (the threaded type of a restored
-    // document keeps its text as saved), and every frame of a thread takes its first frame's
-    // Optical Margin Alignment setting and writing direction. When that changes the direction of a
-    // frame of a restored document, the story flows through that frame's thread again. Threaded
-    // frames keep their size: Auto Size is off for them. The story is laid out in the document's
-    // own composite fonts, and type naming one the document does not define flows as in a missing
-    // font, also when the document defines none.
-    let fonts = if doc.text_threads.is_empty() { Default::default() } else { doc.composite_fonts.clone() };
-    let lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
-    if !doc.text_threads.is_empty() && !restored {
-        crate::cmd::threads::reflow(&Document::new(1.0, 1.0), &mut doc);
-    } else if !doc.text_threads.is_empty() {
-        crate::cmd::threads::keep_frame_sizes(&mut doc);
-        crate::cmd::threads::share_optical_margin(&mut doc);
-        crate::cmd::threads::share_orientation(&mut doc);
-        // A frame whose first paragraph continues from the frame before draws it without the
-        // paragraph's first-line indent and list marker.
-        crate::cmd::threads::mark_continued(&mut doc);
-    }
-    drop(lent);
+    initialize_file_threads(&mut doc, restored);
     if let Some(mode) = opts.color_mode.filter(|m| *m != doc.color_mode) {
         super::super::colormgmt::set_color_mode(&mut doc, mode, true, None, opts.grays);
     }

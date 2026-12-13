@@ -675,6 +675,12 @@ fn relink_missing_in_folder_finds_placed_documents_except_with_copy() {
 /// 100×50 page per color of `pages`, filled with it (`extra` more rectangles on each change the
 /// file's size).
 fn pdf_source(path: &str, format: &str, pages: &[[u8; 3]], extra: usize) {
+    let d = pdf_artwork(pages, extra);
+    let p = if format == "ai" { json!({"pdfCompatible": true}) } else { json!({"range": "all", "preserveEditing": false}) };
+    write(path, &cmd::fileio::encode_all(&d, format, &p).unwrap().files[0].1);
+}
+
+fn pdf_artwork(pages: &[[u8; 3]], extra: usize) -> Document {
     let mut d = Document::new(100.0, 50.0);
     let layer = d.layers[0].id;
     for (i, rgb) in pages.iter().enumerate() {
@@ -690,8 +696,7 @@ fn pdf_source(path: &str, format: &str, pages: &[[u8; 3]], extra: usize) {
             d.insert(Some(layer), usize::MAX, Node::path(id, shapes::rectangle(page), look(*rgb))).unwrap();
         }
     }
-    let p = if format == "ai" { json!({"pdfCompatible": true}) } else { json!({"range": "all", "preserveEditing": false}) };
-    write(path, &cmd::fileio::encode_all(&d, format, &p).unwrap().files[0].1);
+    d
 }
 
 #[test]
@@ -1207,6 +1212,101 @@ fn a_pdf_compatible_ai_file_places_linked_like_a_pdf() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
     let (images, _) = pdf_contents(&decode(&s.execute("document.serialize", &json!({"format": "pdf"})).unwrap()));
     assert_eq!(images, 0);
+}
+
+#[test]
+fn an_ai_saved_without_pdf_compatibility_places_the_requested_artboard() {
+    let dir = Folder::new("placed-ai-editing-only");
+    let path = dir.file("badge.ai");
+    let mut d = pdf_artwork(&[RED, BLUE], 0);
+    // Even a PDF envelope that paints a background lacks the actual artwork.
+    d.artboards[1].color = Some(Color::rgb8(255, 255, 255));
+    write(&path, &cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": false})).unwrap().files[0].1);
+    for link in [false, true] {
+        let mut s = session();
+        let r = s.execute("file.place", &json!({"path": path, "link": link, "page": 2, "at": [200, 150]})).unwrap();
+        assert_eq!(r["linked"], link, "{r}");
+        assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE), "place must show the second artboard with link={link}");
+        if link {
+            let id = NodeId(r["ids"][0].as_u64().unwrap());
+            assert_eq!(placed(&s, id).link.page, Some(2));
+            s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+            assert!(!s.doc().unwrap().doc.has_placed());
+            assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE), "embedding keeps the artboard's appearance");
+        }
+    }
+}
+
+#[test]
+fn an_ai_saved_without_pdf_compatibility_cannot_open_as_linked_pdf_pages() {
+    let dir = Folder::new("open-ai-editing-only-as-pdf-pages");
+    let path = dir.file("badge.ai");
+    let d = pdf_artwork(&[RED], 0);
+    write(&path, &cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": false})).unwrap().files[0].1);
+    let mut s = Session::new();
+    let error = s.execute("document.open", &json!({"path": path, "linkPages": true})).unwrap_err();
+    assert!(error.to_string().contains("isn't a PDF or a PDF-compatible .ai file"), "{error}");
+    assert!(s.documents().is_empty());
+}
+
+#[test]
+fn an_editing_only_ai_places_continued_paragraphs_where_the_source_draws_them() {
+    let dir = Folder::new("placed-ai-threaded-type");
+    let path = dir.file("threaded.ai");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    let story = "The quick brown fox jumps over the lazy dog and keeps running far beyond the first frame of this story. ".repeat(4);
+    let a =
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": story, "area": {"width": 150, "height": 60}})).unwrap()["id"].as_u64().unwrap();
+    let b = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 150, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    s.execute("text.thread.create", &json!({})).unwrap();
+    s.execute("text.setFormat", &json!({"ids": [a, b], "leftIndent": 0, "firstLineIndent": 24})).unwrap();
+    let source = &s.doc().unwrap().doc;
+    let frame = Rect::new(190.0, 0.0, 360.0, 90.0);
+    let expected = vectorcraft_render::Renderer::new().render_region(source, frame, 1.0, false);
+    assert!(expected.pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0), "the reference frame draws text");
+    write(&path, &cmd::fileio::encode_all(source, "ai", &json!({"pdfCompatible": false})).unwrap().files[0].1);
+
+    s.execute("file.new", &json!({"width": 600, "height": 300})).unwrap();
+    s.execute("file.place", &json!({"path": path, "link": true, "at": [300, 150]})).unwrap();
+    let placed = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, frame, 1.0, false);
+    assert!(placed.pixels == expected.pixels, "the placed view preserves the continuation frame's rendering");
+}
+
+#[test]
+fn a_blank_pdf_compatible_ai_page_stays_blank_and_keeps_its_frame() {
+    let dir = Folder::new("placed-ai-blank-page");
+    let path = dir.file("blank.ai");
+    let mut d = pdf_artwork(&[RED, BLUE], 0);
+    let old = d.layers[0].children().unwrap()[1].id;
+    d.remove(old).unwrap();
+    write(&path, &cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": true})).unwrap().files[0].1);
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"path": path, "link": true, "page": 2, "at": [200, 150]})).unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    assert_eq!(bounds(&s, id), Rect::new(150.0, 125.0, 250.0, 175.0));
+    let region = Rect::new(199.0, 149.0, 201.0, 151.0);
+    let image = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, false);
+    assert_eq!(image.pixel(1, 1)[3], 0);
+}
+
+#[test]
+fn an_ai_with_a_stale_editing_copy_places_its_pdf_page() {
+    let dir = Folder::new("placed-ai-stale-editing-data");
+    let path = dir.file("stale.ai");
+    let d = pdf_artwork(&[RED], 0);
+    let mut bytes = cmd::fileio::encode_all(&d, "ai", &json!({"pdfCompatible": false})).unwrap().files.remove(0).1;
+    // Invalidate the seal without moving the PDF objects or changing any of the page bytes.
+    let seal = b"(VectorCraft editing data; page hash ";
+    let index = bytes.windows(seal.len()).position(|w| w == seal).unwrap() + seal.len();
+    bytes[index] = if bytes[index] == b'f' { b'0' } else { b'f' };
+    write(&path, &bytes);
+    let mut s = session();
+    place(&mut s, &path);
+    let region = Rect::new(199.0, 149.0, 201.0, 151.0);
+    let image = vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, region, 1.0, false);
+    assert_eq!(image.pixel(1, 1)[3], 0, "a changed seal cannot restore the old artwork");
 }
 
 /// An EPS file written by hand at `path`: a 100×50 bounding box holding a 40×20 rectangle of `rgb`
