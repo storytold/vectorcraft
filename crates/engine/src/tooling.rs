@@ -162,6 +162,11 @@ impl Session {
         self.tool.id()
     }
 
+    /// Whether the active tool can carry a text selection, including one held by the Eyedropper.
+    pub fn tool_has_text_selection(&self) -> bool {
+        matches!(self.tool_id(), "type" | "areaType" | "typeOnPath" | "verticalType" | "verticalAreaType" | "verticalTypeOnPath" | "eyedropper")
+    }
+
     /// The selection tool chosen last (Selection, Direct Selection or Group Selection), which
     /// `tool.selectLastSelection` chooses: the Selection tool until one is chosen.
     pub fn last_selection_tool(&self) -> &'static str {
@@ -1688,6 +1693,12 @@ impl Session {
     pub fn tool_options(&self) -> Value {
         self.tool.options()
     }
+
+    /// The active tool's mesh point selection, when any points are picked.
+    pub fn tool_mesh_points(&self) -> Option<&vectorcraft_tools::meshedit::MeshPointSelection> {
+        self.tool.mesh_point_selection().filter(|points| !points.is_empty())
+    }
+
     pub fn set_tool_option(&mut self, key: &str, v: &Value) {
         // The active tool's edit being computed is applied with the options it was started with. A
         // failure to apply it was the edit's own, and the option is set all the same.
@@ -2072,6 +2083,7 @@ impl Session {
                     // typing left the document as it was.
                     let settles_typing = label != "Typing" && crate::cmd::typing_in_progress(self);
                     self.begin_interaction(&label)?;
+                    self.preview_count += 1;
                     if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
                         it.tool_joined = true;
                         if settles_typing || open != Some(std::sync::Arc::as_ptr(&it.doc)) {
@@ -2086,14 +2098,37 @@ impl Session {
                     // symbol's 9-slice guide being dragged.
                     if !self.prefs.real_time_drawing && !matches!(cmd.as_str(), "guide.add" | "guide.move") && !nine_slice_guide_preview(&cmd, &p) {
                         self.clear_deferred_overlay_cache();
+                        let menu = self.menu.clone();
                         let st = self.doc_mut()?;
                         if let Some(it) = &mut st.interaction {
+                            // A deferred preview replaces the shown preview and its direct edits,
+                            // just as an eager preview does. Commit applies the queued command once,
+                            // unless a direct edit replaces it before release.
+                            let undone = std::mem::replace(&mut st.doc, it.doc.clone());
+                            if !std::sync::Arc::ptr_eq(&undone, &st.doc) || st.selection != *it.selection {
+                                st.revision += 1;
+                            }
+                            if undone.peek_next_id() > st.doc.peek_next_id() {
+                                st.rollbacks += 1;
+                            }
+                            st.selection.clone_from(&it.selection);
+                            let isolation = it.isolation;
+                            let isolation_changes = it.isolation_changes;
                             it.preview = Some((cmd, p));
+                            it.preview_queued = true;
+                            it.preview_commands.clear();
+                            crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
+                            st.restore_isolation(isolation, &undone, isolation_changes);
+                            crate::cmd::globaledit::follow_history(st);
                         }
+                        self.sync_front_profiles();
+                        crate::cmd::compositefonts::sync(self);
+                        self.preview_count += 1;
                         continue;
                     }
                     if holds {
                         self.sampled_preview = Some((cmd, p));
+                        self.preview_count += 1;
                         continue;
                     }
                     // This preview replaces a held preview of the same command.
@@ -2224,9 +2259,17 @@ impl Session {
             if !std::sync::Arc::ptr_eq(&it.doc, &st.doc) {
                 return None;
             }
-            let interaction_fields = (it.preview.clone(), it.copies.clone(), it.perspective_again.clone(), it.plane_placed);
+            let interaction_fields = (
+                it.preview.clone(),
+                it.copies.clone(),
+                it.perspective_again.clone(),
+                it.plane_placed,
+                it.preview_commands.clone(),
+                it.preview_queued,
+            );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
+        let preview_count = self.preview_count;
         let (overlays, transform_box) = if self.preview(cmd, p).is_ok() {
             let overlays = self.active().map(|st| outlines_for_selection(&st.doc, &st.selection, cmd, p)).unwrap_or_default();
             let (objects, color) = self
@@ -2249,9 +2292,13 @@ impl Session {
                 it.copies = interaction_fields.1;
                 it.perspective_again = interaction_fields.2;
                 it.plane_placed = interaction_fields.3;
+                it.preview_commands = interaction_fields.4;
+                it.preview_queued = interaction_fields.5;
             }
         }
         self.pending_paint = paint;
+        // A measurement for canvas feedback leaves the preview count as it was.
+        self.preview_count = preview_count;
         Some(DeferredFeedback { cmd: cmd.to_string(), params: p.clone(), overlays, transform_box })
     }
 }

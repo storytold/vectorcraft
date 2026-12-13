@@ -346,11 +346,39 @@ impl Session {
             }
         }
         let journaled = spec.journal || (self.depth == 0 && std::mem::take(&mut self.journal_query));
+        let typing = cmd::typing_in_progress(self);
         let unchanged_settings = id == "document.setFontSettings" && r.get("changed").and_then(Value::as_bool) == Some(false);
-        if journaled && !unchanged_settings && self.depth == 0 && self.active().is_none_or(|d| d.interaction.is_none()) {
+        // Selecting the typed text must leave its pending preview intact. Every other journaled
+        // command is recorded, including commands that only change defaults or preferences.
+        if journaled
+            && !unchanged_settings
+            && self.depth == 0
+            && !(id == "select.all" && self.tool_wants_text() && typing)
+            && (!self.previewing || self.active().is_none_or(|d| d.interaction.is_none()))
+        {
+            // Session::preview takes the notes for previews itself, after execute returns.
             let p = self.noted(params);
-            self.note_shape_drawn(id, &p);
-            self.journal.push((id.to_string(), p));
+            let ran_defaults_only = self.defaults_only_ran.is_some();
+            // Refreshing fonts changes shared font state and measured bounds, not artwork. It
+            // survives preview cancellation and must not turn layout cache changes into an undo step.
+            // Commands that leave typing active are already accepted independently of its
+            // replaceable text preview. Journal them now without consuming that preview.
+            if let Some(it) = self.active_mut().and_then(|d| d.interaction.as_mut()).filter(|_| id != "text.rescanFonts" && !typing) {
+                // Commands run directly in a panel's preview change its shown document. Keep them
+                // with the preview for replay; replacing or canceling the preview discards them too.
+                // An unapplied tool preview is replaced by the direct edit, not journaled as art.
+                if it.preview_queued {
+                    it.preview = None;
+                    it.preview_queued = false;
+                }
+                // Cancellation must preserve the baseline defaults even when the restored selection
+                // would otherwise replace them through appearance inheritance.
+                it.used_defaults_only |= ran_defaults_only || cmd::asks_defaults_only(&p);
+                it.preview_commands.push((id.to_string(), p));
+            } else {
+                self.note_shape_drawn(id, &p);
+                self.journal.push((id.to_string(), p));
+            }
         }
         if self.depth == 0 {
             self.journal_in_undo_groups(doc, &grouped, journal);
@@ -548,9 +576,11 @@ impl Session {
             .map(|d| (d.uid, d.doc.clone(), d.selection.clone(), d.interaction.clone(), (!in_run).then(|| d.history.clone())))
             .collect();
         let active = self.active().map(|d| d.uid);
+        let swatch_renames = self.swatch_renames.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
+                self.swatch_renames = swatch_renames;
                 self.depth = 0;
                 self.journal_note.clear();
                 for (uid, doc, selection, interaction, history) in snapshot {
