@@ -517,6 +517,7 @@ mod tests {
         let draw = |text| proof(&bytes, text, &letters, &features);
         assert!(draw("A가")? == draw("A가")?);
         let marked = draw("A\u{301}")?;
+        assert_eq!(marked.data().len(), 840 * 180 * 4);
         assert!(marked.data()[..840 * 15 * 4].iter().all(|b| *b == 255));
         let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
         let table = face.tables().gsub.ok_or("Missing GSUB")?;

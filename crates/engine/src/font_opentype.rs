@@ -366,7 +366,13 @@ mod tests {
         };
         let mut glyphs = Letters::from([('A', curve(100.)), ('B', curve(480.))]);
         Features { weight_masters: "A=B".into(), ..Default::default() }.apply(&mut glyphs)?;
-        export(&glyphs, "Sample", "", "ttf")?;
+        let bytes = export(&glyphs, "Sample", "", "ttf")?;
+        let mut face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+        let id = face.glyph_index('A').ok_or("Missing A")?;
+        let regular = face.glyph_bounding_box(id).ok_or("Missing regular outline")?;
+        face.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 900.).ok_or("Missing weight axis")?;
+        let heavy = face.glyph_bounding_box(id).ok_or("Missing heavy outline")?;
+        assert!(heavy.y_max > regular.y_max);
         Ok(())
     }
 
