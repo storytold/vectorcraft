@@ -62,7 +62,7 @@ use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
-use craft::behavior::{IconId, Mixed, Selection};
+use craft::behavior::{CancelReason, EditEvent, IconId, Mixed, Selection};
 use craft::color_ui::ui::{ChannelRule, HarmonyCommand};
 use craft::color_ui::ui::{PaintChip, PaintChipSize, PairWell, SwatchPair, SwatchPairOutput, Well};
 use craft::keymap::CommandRef;
@@ -71,8 +71,8 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::{IconButton, Link, PopupMark};
 use craft::ui::choice::{Radio, RadioGroup, Swatch, SwatchRows, SwatchSpacing, SwatchTable};
 use craft::ui::contract::{
-    ActivateOn, Bind, CaptionColumn, CommandSet as _, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, Props as _, Show as _,
-    ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
+    ActivateOn, Bind, CaptionColumn, CommandSet as _, EditResponse, Entry, Gap, LabelScheme, LeastWidth, ListDrag, Pad, PopupKind, Props as _,
+    Show as _, ShowCollection as _, ShowContainer as _, Sizing, SpaceAction, Trigger,
 };
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::{Field, FieldGroup};
@@ -95,7 +95,7 @@ use vectorcraft_engine::inspect::StrokeMixed;
 
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
-use crate::edits::{EditPath, apply_edits};
+use crate::edits::{EditPath, apply_edits, apply_event};
 use crate::paint_preview::well_paint;
 use crate::panel_drag::PanelDrag;
 
@@ -492,6 +492,24 @@ pub(crate) fn set_picked_corners(app: &mut VectorcraftApp, picked: &PickedCorner
     app.run("object.setLiveShape", p).ok();
 }
 
+/// Applies the edits of a corner radius field showing [`PickedCorners::radius`] to `picked`'s corners: every value of a
+/// scrub, a wheel run or typing sets them, and the gesture is one undo step. A field left blank puts back the radii the
+/// edit began with. The Control bar's field, the Properties panel's and the Corners pop-up's share it.
+pub(crate) fn apply_picked_radius(app: &mut VectorcraftApp, picked: &PickedCorners, edit: &EditResponse<Option<f64>>) {
+    for event in &edit.events {
+        let blank = match event {
+            EditEvent::Commit { id, after: None, .. } => Some(EditEvent::cancel(*id, CancelReason::Dismissed, None)),
+            _ => None,
+        };
+        apply_event(app, blank.as_ref().unwrap_or(event), &EditPath::Scope, &mut |app, v: &Option<f64>, _| {
+            // A negative radius typed in rounds nothing: the command takes 0 or more.
+            if let Some(r) = v {
+                set_picked_corners(app, picked, json!({"radius": r.max(0.0)}));
+            }
+        });
+    }
+}
+
 /// The Corners link of the Control bar and the Properties panel: a click on it opens or closes
 /// [`corners_popup`] under it.
 pub(crate) fn corners_link(app: &mut VectorcraftApp, ui: &mut Ui) {
@@ -537,12 +555,7 @@ fn corners_popup(app: &mut VectorcraftApp, ui: &mut Ui) {
     });
     // Applied after the Stack, whose body runs twice (measure, then real), as the radios' `set`.
     if let Some(radius) = radius {
-        apply_edits(app, &radius, EditPath::Scope, |app, v: &Option<f64>, _| {
-            // A negative radius typed in rounds nothing: the command takes 0 or more.
-            if let Some(r) = v {
-                set_picked_corners(app, &picked, json!({"radius": r.max(0.0)}));
-            }
-        });
+        apply_picked_radius(app, &picked, &radius);
     }
     if let Some(p) = set {
         set_picked_corners(app, &picked, p);
@@ -1175,6 +1188,9 @@ pub(crate) fn paint_chip(app: &mut VectorcraftApp, ui: &mut Ui, stroke: bool) {
         // A click that asks for the panel this chip's open popover already shows closes it (#11338); a click asking
         // for another panel, or on the other chip, switches to that one.
         let wanted = PaintPopover { chip, view };
+        if app.ui.paint_popover.is_none_or(|p| p.chip != chip) {
+            app.ui.paint_popover_size = (app.ui.color_popup, HeldSize::default());
+        }
         if app.ui.paint_popover == Some(wanted) {
             app.ui.paint_popover = None;
         } else {
@@ -1228,13 +1244,83 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
         open.view = v;
     }
     Divider::horizontal().show(ui);
-    match view {
+    // The views keep the largest size they have taken while the popover is open. Hide Options and Show Recent
+    // Colors let the mixer's height follow its content again.
+    let (sized_for, mut size) = app.ui.paint_popover_size;
+    let popup_view = app.ui.color_popup;
+    if mixer && sized_for != popup_view {
+        size.restart_height();
+    }
+    if !mixer {
+        size.keep_height();
+    }
+    held_size(ui, &mut size, |ui| match view {
         ChipView::Mixer => {
             Stack::new().width(LeastWidth::DockColumn).show(ui, |ui, _| color::show_popup(app, ui));
         }
         ChipView::Gradient => popup_view::show(app, ui, gradient::show),
         ChipView::Swatches => popup_view::show(app, ui, swatches::popover),
+    });
+    if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
+        app.ui.paint_popover_size = (if mixer { popup_view } else { sized_for }, size);
     }
+}
+
+/// The largest size a popover body has taken, with an option to let its height settle again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct HeldSize {
+    size: egui::Vec2,
+    settling: bool,
+}
+
+impl HeldSize {
+    /// Starts with a measured minimum size.
+    pub(crate) fn with_minimum(size: egui::Vec2) -> Self {
+        Self { size, settling: false }
+    }
+
+    /// Stops following a folding Color view when a different view is shown.
+    pub(crate) fn keep_height(&mut self) {
+        self.settling = false;
+    }
+
+    /// Follows the body's height until two runs agree, then keeps the largest height again.
+    pub(crate) fn restart_height(&mut self) {
+        self.size.y = 0.0;
+        self.settling = true;
+    }
+}
+
+/// Runs `body` at least as large as the largest size it has taken before (`held`), then grows `held` to the size it
+/// takes now. A popover body whose content changes with a view, a mode or a search keeps its size this way, so the
+/// popover's edges and the controls after the body stay where they are.
+pub(crate) fn held_size<R>(ui: &mut Ui, held: &mut HeldSize, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let least = egui::vec2(held.size.x, if held.settling { 0.0 } else { held.size.y });
+    // Only the real run's own content counts: a measuring run is offered room the body does not keep.
+    let real = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+    let (out, took) = ui
+        .scope(|ui| {
+            let out = body(ui);
+            let took = ui.min_rect().size();
+            // The held size is allocated from the body's top corner, so the layout around counts the room the body does
+            // not take now, with no gap added after the body's last item.
+            if least.x > took.x || least.y > took.y {
+                ui.allocate_rect(egui::Rect::from_min_size(ui.min_rect().min, least.max(took)), egui::Sense::hover());
+            }
+            (out, took)
+        })
+        .inner;
+    if real {
+        held.size.x = held.size.x.max(took.x);
+        if held.settling {
+            // An animated change (options folding away) takes a few runs; the size is held once two runs agree.
+            held.settling = (took.y - held.size.y).abs() >= 0.5;
+            held.size.y = took.y;
+        } else {
+            held.size.y = held.size.y.max(took.y);
+        }
+    }
+    out
 }
 
 /// Where a live control's gesture stands this pass.
@@ -1270,6 +1356,14 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
         // As the scrub's undo step was, the gesture's previews stay in their document when another becomes active.
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
+            // A drag that begins over a dialog's live preview takes its interaction over: the drag's preview replaces
+            // the dialog's, so the step is named for the drag, and commands from outside run inside it as they do in
+            // any panel's drag.
+            if it.dialog_preview && label != it.label {
+                it.label = label.to_string();
+                it.dialog = false;
+                it.dialog_preview = false;
+            }
         }
         let edit = app.session.preview(cmd, &params).map_err(|e| e.to_string());
         match &edit {
@@ -1759,6 +1853,8 @@ mod tests {
         assert_eq!(paint_params(&tint), json!({"swatch": "Ink", "tint": 50.0}), "a tint keeps its percentage");
     }
 }
+#[cfg(test)]
+mod tests_access_names;
 #[cfg(test)]
 mod tests_appearance;
 #[cfg(test)]

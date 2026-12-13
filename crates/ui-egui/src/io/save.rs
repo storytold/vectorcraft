@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-#[cfg(all(test, not(target_arch = "wasm32")))]
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
 
 // The save panel's flow is the desktop's (craft-dialogs is native only); the web downloads.
 #[cfg(not(target_arch = "wasm32"))]
@@ -62,7 +60,126 @@ struct Checking {
 }
 
 /// The name of the thread on which the watcher compares a file and then wakes the app.
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) const COMPARE_THREAD: &str = "craft-file-compare";
+
+#[cfg(any(not(test), target_arch = "wasm32"))]
+type SaveKey = u64;
+
+#[cfg(any(not(test), target_arch = "wasm32"))]
+fn save_key(uid: u64) -> SaveKey {
+    uid
+}
+
+#[cfg(all(not(test), not(target_arch = "wasm32")))]
+fn document_uid(key: &SaveKey) -> u64 {
+    *key
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use self::comparison_probe::{SaveKey, document_uid, save_key};
+
+// A comparison owns a clone of its file-watch key until it has sent its answer and called Wake.
+// The test can observe that clone even when SaveFlow returns the answer before the wake.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod comparison_probe {
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+
+    use super::COMPARE_THREAD;
+
+    thread_local! {
+        pub(super) static COMPARE_WOKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[derive(Debug, Default)]
+    struct Probe {
+        state: Mutex<Observation>,
+        changed: Condvar,
+    }
+
+    #[derive(Debug, Default)]
+    struct Observation {
+        copies: usize,
+        woke: bool,
+    }
+
+    impl Probe {
+        /// Waits while another clone can wake the app, then consumes the wake for this answer.
+        fn take_wake(&self) -> bool {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            // SaveFlow splits the original key and one clone between the returned step and
+            // its pending state. FileWatch's worker holds the only other clone until it exits.
+            let mut state = self.changed.wait_while(state, |state| !state.woke && state.copies > 1).unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut state.woke)
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct SaveKey {
+        uid: u64,
+        probe: Option<Tracked>,
+    }
+
+    pub(super) fn save_key(uid: u64) -> SaveKey {
+        SaveKey { uid, probe: None }
+    }
+
+    pub(super) fn document_uid(key: &SaveKey) -> u64 {
+        key.uid
+    }
+
+    impl SaveKey {
+        pub(super) fn observe(&mut self) {
+            self.probe = Some(Tracked { probe: Arc::default(), copy: false });
+        }
+
+        pub(super) fn take_comparison_wake(&self) -> bool {
+            self.probe.as_ref().is_some_and(|tracked| tracked.probe.take_wake())
+        }
+    }
+
+    impl Clone for SaveKey {
+        fn clone(&self) -> Self {
+            let probe = self.probe.as_ref().map(|tracked| {
+                tracked.probe.state.lock().unwrap_or_else(PoisonError::into_inner).copies += 1;
+                Tracked { probe: tracked.probe.clone(), copy: true }
+            });
+            Self { uid: self.uid, probe }
+        }
+    }
+
+    impl PartialEq for SaveKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.uid == other.uid
+        }
+    }
+
+    impl Eq for SaveKey {}
+
+    impl Hash for SaveKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.uid.hash(state);
+        }
+    }
+
+    #[derive(Debug)]
+    struct Tracked {
+        probe: Arc<Probe>,
+        copy: bool,
+    }
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            if self.copy {
+                let mut state = self.probe.state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.copies -= 1;
+                state.woke |= std::thread::current().name() == Some(COMPARE_THREAD) && COMPARE_WOKE.with(std::cell::Cell::get);
+                self.probe.changed.notify_all();
+            }
+        }
+    }
+}
 
 /// What the watcher wakes when a comparison answers: the window, and the app's own wake. The
 /// wakes given on a comparison's thread are counted, so a test can wait for the comparisons'
@@ -71,8 +188,8 @@ pub(crate) const COMPARE_THREAD: &str = "craft-file-compare";
 struct Waker {
     ui: Mutex<Option<egui::Context>>,
     then: Wake,
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     wakes: Mutex<u64>,
-    woke: Condvar,
 }
 
 impl Waker {
@@ -81,9 +198,10 @@ impl Waker {
             ctx.request_repaint();
         }
         self.then.wake();
+        #[cfg(all(test, not(target_arch = "wasm32")))]
         if std::thread::current().name() == Some(COMPARE_THREAD) {
             *self.wakes.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-            self.woke.notify_all();
+            comparison_probe::COMPARE_WOKE.set(true);
         }
     }
 
@@ -92,22 +210,14 @@ impl Waker {
     fn count(&self) -> u64 {
         *self.wakes.lock().unwrap_or_else(PoisonError::into_inner)
     }
-
-    /// Whether the comparison threads give at least `count` wakes within `timeout`.
-    #[cfg(all(test, not(target_arch = "wasm32")))]
-    fn wait_for(&self, count: u64, timeout: Duration) -> bool {
-        let wakes = self.wakes.lock().unwrap_or_else(PoisonError::into_inner);
-        let (wakes, _) = self.woke.wait_timeout_while(wakes, timeout, |wakes| *wakes < count).unwrap_or_else(PoisonError::into_inner);
-        *wakes >= count
-    }
 }
 
 /// The saves of the app: one [`SaveFlow`] per document, and what the flows need to ask and write.
 pub(crate) struct Saves {
     #[cfg(not(target_arch = "wasm32"))]
-    flows: HashMap<u64, SaveFlow<u64>>,
+    flows: HashMap<u64, SaveFlow<SaveKey>>,
     /// The version of each document's file the app last read or wrote, with the digest of its bytes.
-    pub(crate) watch: FileWatch<u64>,
+    watch: FileWatch<SaveKey>,
     /// What the watcher wakes when a save's comparison answers.
     #[cfg(not(target_arch = "wasm32"))]
     waker: Arc<Waker>,
@@ -116,7 +226,7 @@ pub(crate) struct Saves {
     checks: HashMap<u64, Checking>,
     /// The steps the flows gave once a test waited for their comparisons, for the next [`pump`].
     #[cfg(not(target_arch = "wasm32"))]
-    ready: HashMap<u64, SaveStep<u64>>,
+    ready: HashMap<u64, SaveStep<SaveKey>>,
     /// A comparison's save waited in the last pass for a dialog, a file picker or a gesture in
     /// another document: [`after_ui`] asks for a frame once it no longer has to.
     #[cfg(not(target_arch = "wasm32"))]
@@ -126,14 +236,11 @@ pub(crate) struct Saves {
     /// Each save in place clears it.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) hold_answers: bool,
-    /// Tests: the next save in place compares its file on a thread (the file's stamp changed at the
-    /// same length since the version the app recorded, whose digest is taken). When `hold_answers`
-    /// keeps a step that thread gave before the save looked, the thread's wake is awaited too.
-    /// Each save in place clears it.
+    /// Tests: with `hold_answers`, require the next in-place comparison to answer on a worker.
+    /// A synchronous answer fails the test. Each in-place comparison clears this flag.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) held_from_thread: bool,
-    /// Tests: how many answers the app has taken from comparisons' threads. Each thread wakes the
-    /// window once after it sends its answer, so [`wait_for_answers`] waits for that many wakes.
+    /// Tests: how many comparison answers the app has taken and confirmed a worker wake for.
     #[cfg(all(test, not(target_arch = "wasm32")))]
     answers: u64,
     /// The files written beside each document's file, which its next save replaces.
@@ -149,7 +256,12 @@ pub(crate) struct Saves {
 impl Saves {
     /// No save in progress; `wake` runs a frame when the watcher has news.
     pub(crate) fn new(wake: Wake) -> Self {
-        let waker = Arc::new(Waker { ui: Mutex::new(None), then: wake, wakes: Mutex::new(0), woke: Condvar::new() });
+        let waker = Arc::new(Waker {
+            ui: Mutex::new(None),
+            then: wake,
+            #[cfg(all(test, not(target_arch = "wasm32")))]
+            wakes: Mutex::new(0),
+        });
         let watched = Arc::clone(&waker);
         Self {
             #[cfg(not(target_arch = "wasm32"))]
@@ -179,46 +291,63 @@ impl Saves {
 
     /// The app just read document `uid`'s file at `path`: that version is not a change on disk.
     pub(crate) fn known_now(&mut self, uid: u64, path: &Path) {
-        self.watch.known_now(uid, path);
+        self.watch.known_now(save_key(uid), path);
     }
 
     /// Stops tracking document `uid`'s file (the document closed).
     #[cfg(not(target_arch = "wasm32"))]
     fn forget(&mut self, uid: u64) {
-        self.watch.forget(&uid);
+        self.watch.forget(&save_key(uid));
         self.drop_check(uid);
     }
 
     /// Drops document `uid`'s pending comparison and any step it gave; `true` when one was pending.
     /// A comparison whose thread sent its answer wakes the window once after it, even when no one
-    /// takes the answer. Tests take that answer here before the flow is canceled, so the thread's
-    /// send succeeds and its wake comes, and count it so [`wait_for_answers`] waits for it too.
+    /// takes the answer. Tests take the answer and confirm its wake before canceling the flow.
     #[cfg(not(target_arch = "wasm32"))]
     fn drop_check(&mut self, uid: u64) -> bool {
         let taken = self.ready.remove(&uid).is_some();
         let dropped = self.checks.remove(&uid).is_some();
         #[cfg(test)]
-        if dropped && !taken && self.flows.get_mut(&uid).and_then(SaveFlow::wait_check).is_some() {
-            self.answers += 1;
+        if dropped
+            && !taken
+            && let Some(step) = self.flows.get_mut(&uid).and_then(SaveFlow::wait_check)
+        {
+            assert!(self.take_comparison_wake(&step), "the save comparison stopped without waking the window");
         }
         #[cfg(not(test))]
         let _ = taken;
         dropped
     }
 
-    /// Starts document `uid`'s save on its flow; the watcher's comparison wakes `ui` when it
-    /// answers.
+    /// Starts the document's save flow. The watcher's comparison wakes `ui` when it answers.
     #[cfg(not(target_arch = "wasm32"))]
     fn start(
         &mut self,
         files: &dyn Files,
-        document: SaveDocument<u64>,
+        document: SaveDocument<SaveKey>,
         (target, compare): (SaveTarget, Compare),
         ui: Option<egui::Context>,
-    ) -> SaveStep<u64> {
+    ) -> SaveStep<SaveKey> {
         *self.waker.ui.lock().unwrap_or_else(PoisonError::into_inner) = ui;
         let Self { flows, watch, .. } = self;
-        flows.entry(document.key).or_default().start_comparing(files, watch, document, target, compare)
+        #[cfg(test)]
+        let mut document = document;
+        let uid = document_uid(&document.key);
+        #[cfg(test)]
+        document.key.observe();
+        flows.entry(uid).or_default().start_comparing(files, watch, document, target, compare)
+    }
+
+    /// Counts an answer once its comparison thread has woken the window.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    fn take_comparison_wake(&mut self, step: &SaveStep<SaveKey>) -> bool {
+        let woke = match step {
+            SaveStep::AskChangedOnDisk { key, .. } | SaveStep::Write { key, .. } => key.take_comparison_wake(),
+            _ => false,
+        };
+        self.answers += u64::from(woke);
+        woke
     }
 
     /// Document `uid`'s flow compares its file at `path` before it writes or asks.
@@ -231,7 +360,7 @@ impl Saves {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn release(&mut self, uid: u64) {
         if let Some(flow) = self.flows.get_mut(&uid) {
-            flow.failed(&uid);
+            flow.failed(&save_key(uid));
         }
     }
 }
@@ -364,15 +493,15 @@ fn finish(
                 // before this call does not make the next save ask.
                 Some(id) => match wrote {
                     Some((stamp, Some(digest))) => {
-                        flow.written_id_stamped_digest(&mut app.saves.watch, id, uid, path, compare, Some((stamp, digest)))
+                        flow.written_id_stamped_digest(&mut app.saves.watch, id, save_key(uid), path, compare, Some((stamp, digest)))
                     }
-                    _ => flow.written_id_stamped(&mut app.saves.watch, id, uid, path, compare, stamp),
+                    _ => flow.written_id_stamped(&mut app.saves.watch, id, save_key(uid), path, compare, stamp),
                 },
                 None if compare == Compare::Bytes => match wrote {
-                    Some((stamp, Some(digest))) => app.saves.watch.known_as_digest(uid, path, Some(stamp), digest),
-                    _ => app.saves.watch.known_as(uid, path, stamp),
+                    Some((stamp, Some(digest))) => app.saves.watch.known_as_digest(save_key(uid), path, Some(stamp), digest),
+                    _ => app.saves.watch.known_as(save_key(uid), path, stamp),
                 },
-                None => app.saves.watch.known_stamp_only_as(uid, path, stamp),
+                None => app.saves.watch.known_stamp_only_as(save_key(uid), path, stamp),
             }
         }
         _ => {
@@ -489,13 +618,10 @@ pub(crate) fn wait_for_answers(app: &mut VectorcraftApp) {
             continue;
         }
         if let Some(step) = app.saves.flows.get_mut(&uid).and_then(SaveFlow::wait_check) {
+            assert!(app.saves.take_comparison_wake(&step), "the save comparison stopped without waking the window");
             app.saves.ready.insert(uid, step);
-            app.saves.answers += 1;
         }
     }
-    // Each answer taken from a comparison's thread is followed by one wake from that thread: the
-    // wait ends once every answer taken so far has its wake, so no other wake stands in for one.
-    wait_for_compare_wakes(app, app.saves.answers);
 }
 
 /// Wakes the saves' watcher from a thread named `thread`, as a watcher thread does, and gives how
@@ -509,16 +635,18 @@ pub(crate) fn wake_from(app: &VectorcraftApp, thread: &str) -> u64 {
     app.saves.waker.count()
 }
 
-/// How many wakes from the comparisons' threads [`wait_for_answers`] waits for.
+/// How many answers were taken and confirmed to have a comparison worker's wake.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn awaited_wakes(app: &VectorcraftApp) -> u64 {
     app.saves.answers
 }
 
-/// Waits until the comparisons' threads have given at least `count` wakes since the app started.
+/// Checks the wake count after [`wait_for_answers`] or a save whose comparison was already collected.
+/// Each collected comparison answer has already waited for its own worker's wake.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn wait_for_compare_wakes(app: &VectorcraftApp, count: u64) {
-    assert!(app.saves.waker.wait_for(count, Duration::from_secs(30)), "expected {count} save comparison wakes, received {}", app.saves.waker.count());
+    let woke = app.saves.waker.count();
+    assert!(woke >= count, "expected {count} wakes from comparison threads, but {woke} came and no thread is left to give the rest");
 }
 
 /// Waits for the digest of the active document's file, the version it was opened or last saved
@@ -526,7 +654,22 @@ pub(crate) fn wait_for_compare_wakes(app: &VectorcraftApp, count: u64) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) fn wait_for_contents(app: &VectorcraftApp) -> Option<()> {
     let document = app.session.active()?;
-    app.saves.watch.wait_for_digest(&document.uid).then_some(())
+    app.saves.watch.wait_for_digest(&save_key(document.uid)).then_some(())
+}
+
+/// Records the active document's file stamp and drops its digest for a save test.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn record_stamp_only(app: &mut VectorcraftApp, path: &Path) -> Option<()> {
+    let uid = app.session.active()?.uid;
+    app.saves.watch.known_stamp_only(save_key(uid), path);
+    Some(())
+}
+
+/// Makes file comparisons answer on the caller's thread for a save test.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn use_inline_watch(app: &mut VectorcraftApp) {
+    let waker = Arc::clone(&app.saves.waker);
+    app.saves.watch = FileWatch::new(Wake::new(move || waker.wake())).inline();
 }
 
 /// The web has no save flows: nothing answers between passes.
@@ -536,7 +679,7 @@ pub(crate) fn pump(_: &mut VectorcraftApp, _: &egui::Context) {}
 #[cfg(not(target_arch = "wasm32"))]
 /// The step the document's flow has reached since the last pass: its question's answer, else its
 /// pick or its comparison's answer.
-fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<u64>> {
+fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<SaveKey>> {
     if let Some(step) = app.saves.ready.remove(&uid) {
         app.saves.checks.remove(&uid);
         return Some(step);
@@ -560,19 +703,22 @@ fn next_step(app: &mut VectorcraftApp, uid: u64) -> Option<SaveStep<u64>> {
         if let Some(path) = app.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.clone()) {
             app.saves.checking(uid, PathBuf::from(path));
         }
-    } else if app.saves.checks.remove(&uid).is_some() {
-        // The comparison's thread gave this answer.
+    } else {
+        let checking = app.saves.checks.remove(&uid).is_some();
         #[cfg(test)]
         {
-            app.saves.answers += 1;
+            let woke = app.saves.take_comparison_wake(&step);
+            assert!(!checking || woke, "the save comparison stopped without waking the window");
         }
+        #[cfg(not(test))]
+        let _ = checking;
     }
     Some(step)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 /// Runs `step` of the document `uid`'s save; a failure frees the flow and tells the caller.
-fn run_step(app: &mut VectorcraftApp, uid: u64, step: SaveStep<u64>) -> Result<Value, String> {
+fn run_step(app: &mut VectorcraftApp, uid: u64, step: SaveStep<SaveKey>) -> Result<Value, String> {
     let r = proceed(app, step);
     settle(app, uid, r)
 }
@@ -600,15 +746,16 @@ fn ask_changed_on_disk(app: &mut VectorcraftApp, key: u64, path: &Path) -> Resul
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn proceed(app: &mut VectorcraftApp, step: SaveStep<u64>) -> Result<Value, String> {
+fn proceed(app: &mut VectorcraftApp, step: SaveStep<SaveKey>) -> Result<Value, String> {
     match step {
         SaveStep::Picking => Ok(json!({ "pending": "fileDialog" })),
         // The flow has compared the file with the bytes the app last read or wrote (a file whose
         // stamp alone changed, as when a cloud-sync folder puts the same bytes back as a new file,
         // is written over without asking, #10734): its bytes changed.
-        SaveStep::AskChangedOnDisk { key, path } => ask_changed_on_disk(app, key, &path),
-        SaveStep::Write { key, path, target, file_type } => write_step(app, key, &path.to_string_lossy(), target, file_type),
+        SaveStep::AskChangedOnDisk { key, path } => ask_changed_on_disk(app, document_uid(&key), &path),
+        SaveStep::Write { key, path, target, file_type } => write_step(app, document_uid(&key), &path.to_string_lossy(), target, file_type),
         SaveStep::Cancelled { key } => {
+            let key = document_uid(&key);
             terminate(app, key, Err("cancelled".into()));
             Err("cancelled".into())
         }
@@ -719,7 +866,7 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
     // document, or one saved in another format, keeps the file it was read from (#11305).
     let target = if s.target == SaveTarget::InPlace && first.path.is_none() { SaveTarget::As } else { s.target };
     let document = SaveDocument {
-        key: uid,
+        key: save_key(uid),
         name: s.name.clone(),
         path: st.path.clone().map(PathBuf::from),
         extension: first.format.extensions.first().map_or_else(String::new, |e| (*e).to_string()),
@@ -744,19 +891,16 @@ fn start_flow(app: &mut VectorcraftApp, first: &SavePlan, s: Start<'_>) -> Resul
         return Err(SAVE_IN_PROGRESS.english.into());
     }
     #[cfg(test)]
-    if compares && std::mem::take(&mut app.saves.hold_answers) && !matches!(step, SaveStep::Picking) {
-        app.saves.ready.insert(uid, std::mem::replace(&mut step, SaveStep::Picking));
-        // The step may be synchronous (an unchanged stamp, a different length, or StampOnly), or
-        // come from a comparison thread that answered before the flow looked. The flow does not
-        // say which, so the test says when the comparison runs on a thread: that thread wakes the
-        // window after its answer, and the wake is awaited.
-        if std::mem::take(&mut app.saves.held_from_thread) {
-            app.saves.answers += 1;
-        }
-    }
-    #[cfg(test)]
     if compares {
-        app.saves.held_from_thread = false;
+        let hold = std::mem::take(&mut app.saves.hold_answers);
+        let claimed = std::mem::take(&mut app.saves.held_from_thread);
+        if !matches!(step, SaveStep::Picking) {
+            let woke = app.saves.take_comparison_wake(&step);
+            assert!(!hold || !claimed || woke, "held_from_thread is set, but the save answered without a comparison thread's wake");
+            if hold {
+                app.saves.ready.insert(uid, std::mem::replace(&mut step, SaveStep::Picking));
+            }
+        }
     }
     let then = app.saves.done.remove(&uid).and_then(|d| d.then);
     let done = SaveDone {
@@ -916,8 +1060,8 @@ pub(crate) struct WriteContext {
     pub(crate) over: Option<DialogId>,
 }
 
-/// [`write_named_as`], a failed write told over the dialog `over` when there is one.
-fn write_named_in(
+/// Write with the caller's file types and picker lifetime, reporting write errors over `over`.
+pub(crate) fn write_named_in(
     app: &mut VectorcraftApp,
     context: WriteContext,
     path: Option<String>,
@@ -1430,11 +1574,16 @@ pub(super) fn ask_before_losing_with(
 }
 
 /// [`ask_before_losing`] for bytes already made from the document `uid`, which need not be the
-/// active one: OK runs `then`, which writes them → `{pending}` while it asks, `None` when nothing
-/// is lost or the document is closed.
-pub(crate) fn ask_before_losing_then(app: &mut VectorcraftApp, uid: u64, path: &str, params: &Value, then: dialogs::confirm::Then) -> Option<Value> {
-    let st = app.session.documents().iter().find(|st| st.uid == uid)?;
-    let what = fileio::losses_summary(fileio::overwrite_losses(st, path, params)?);
+/// active one or still be open: `source` is its [`fileio::lossy_source`], taken when the bytes were
+/// made. OK runs `then`, which writes them → `{pending}` while it asks, `None` when nothing is lost.
+pub(crate) fn ask_before_losing_then(
+    app: &mut VectorcraftApp,
+    uid: u64,
+    source: Option<&(String, Vec<String>)>,
+    path: &str,
+    then: dialogs::confirm::Then,
+) -> Option<Value> {
+    let what = fileio::losses_summary(fileio::source_overwrite_losses(source?, path)?);
     #[cfg(not(target_arch = "wasm32"))]
     app.saves.release(uid);
     let (message, detail) = losing_question(path, &what);
@@ -1834,14 +1983,30 @@ mod tests {
     use super::{NO_FILE_TO_SAVE, SaveMode, plan, write_plan};
     use crate::{Services, VectorcraftApp};
 
-    /// A missing comparison wake ends the wait even if no worker can notify it.
+    /// The wake check fails until a comparison thread wakes the window.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_missing_save_comparison_wake_does_not_wait_forever() {
         let app = VectorcraftApp::new(Session::new(), Services::default());
-        assert!(!app.saves.waker.wait_for(1, super::Duration::ZERO));
-        assert_eq!(super::wake_from(&app, super::COMPARE_THREAD), 1);
-        assert!(app.saves.waker.wait_for(1, super::Duration::ZERO));
+        let missing = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| super::wait_for_compare_wakes(&app, 1)));
+        let woke = super::wake_from(&app, super::COMPARE_THREAD);
+        super::wait_for_compare_wakes(&app, 1);
+        assert!(missing.is_err(), "the wait for a wake no comparison owes fails");
+        assert_eq!(woke, 1, "a comparison's thread woke the window");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_comparison_key_dropped_by_a_failed_spawn_owes_no_wake() {
+        let mut key = super::save_key(1);
+        key.observe();
+        let would_compare = {
+            let worker_key = key.clone();
+            move || drop(worker_key)
+        };
+        drop(would_compare);
+        let question_key = key.clone();
+        assert!(!question_key.take_comparison_wake(), "only the caller holds a copy of the comparison key");
     }
 
     /// Outside the web, a save that names no file is refused: nothing is written and the document

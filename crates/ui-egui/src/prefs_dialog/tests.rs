@@ -62,6 +62,47 @@ fn field(a: &VectorcraftApp, key: &str) -> Value {
 }
 
 #[test]
+fn transparency_grid_preferences_preview_uses_the_draft_colors() {
+    let mut a = app();
+    let initial = a.session.prefs.to_json();
+    open(&mut a, Some("Guides & Grid"));
+    assert!(row_state(&mut a, "transparencyGridPreview").is_some());
+    set_field(&mut a, "transparencyGridSize", json!("large")).unwrap();
+    set_field(&mut a, "transparencyGridColor1", json!("#123456")).unwrap();
+    set_field(&mut a, "transparencyGridColor2", json!("#abcdef")).unwrap();
+
+    let ctx = a.ui_ctx.clone().expect("a window context");
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), ..Default::default() };
+    let mut out = crate::testing::part_frame_uploads(&mut a, &ctx, raw, |a, ui| {
+        let mut w = a.prefs.take().expect("Preferences is open");
+        model::Live { app: a, w: &mut w }.custom_row(ui, "transparencyGridPreview");
+        a.prefs = Some(w);
+    });
+    let first = egui::Color32::from_rgb(0x12, 0x34, 0x56);
+    let second = egui::Color32::from_rgb(0xab, 0xcd, 0xef);
+    let painted = out.textures_delta.set.values().flatten().any(|delta| {
+        let egui::ImageData::Color(img) = &delta.image;
+        img.size == [2, 2] && img.pixels == [first, second, second, first]
+    });
+    out.textures_delta.clear();
+    assert!(painted, "the preview paints both draft colors while the override is off");
+    cancel(&mut a);
+    assert_eq!(a.session.prefs.to_json(), initial);
+
+    open(&mut a, Some("Guides & Grid"));
+    set_field(&mut a, "transparencyGridOverride", json!(true)).unwrap();
+    set_field(&mut a, "transparencyGridSize", json!("small")).unwrap();
+    set_field(&mut a, "transparencyGridColor1", json!("#1e1e1e")).unwrap();
+    set_field(&mut a, "transparencyGridColor2", json!("#1e1e1e")).unwrap();
+    confirm(&mut a).unwrap();
+    let prefs = a.session.prefs.to_json();
+    assert_eq!(prefs["transparencyGridOverride"], json!(true));
+    assert_eq!(prefs["transparencyGridSize"], json!("small"));
+    assert_eq!(prefs["transparencyGridColor1"], json!("#1e1e1e"));
+    assert_eq!(prefs["transparencyGridColor2"], json!("#1e1e1e"));
+}
+
+#[test]
 fn applying_a_reset_allows_a_later_explicit_document_units_edit() {
     use craft::ui::patterns::preferences::PreferencesDraft as _;
     let mut a = app();

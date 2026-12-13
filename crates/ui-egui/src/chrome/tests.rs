@@ -3387,6 +3387,229 @@ fn the_control_bar_opacity_steps_at_every_arrow_press() {
     }
 }
 
+/// The Control bar over a document with two squares at 50% and 80% opacity, the first selected, with the squares' ids.
+fn opacity_bar() -> (crate::tests::panel_harness::Panel, [vectorcraft_doc::NodeId; 2]) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let ids = [(20, 50), (200, 80)].map(|(x, opacity)| {
+        let id = app.run("shape.rectangle", json!({"x": x, "y": 50, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run("transparency.set", json!({"ids": [id], "opacity": opacity})).unwrap();
+        vectorcraft_doc::NodeId(id)
+    });
+    app.run("select.set", json!({"ids": [ids[0].0]})).unwrap();
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 300.0)).frame();
+    (bar, ids)
+}
+
+/// The opacity of each of `ids` in whole percent, and how many undo steps the document has.
+fn opacities(bar: &crate::tests::panel_harness::Panel, ids: [vectorcraft_doc::NodeId; 2]) -> ([i32; 2], usize) {
+    let app = bar.app();
+    let st = app.session.active().unwrap();
+    (ids.map(|id| (st.doc.node(id).unwrap().opacity * 100.0).round() as i32), st.history.undo.len())
+}
+
+/// The art follows a wheel run over the Control bar's Opacity before the run ends, and the run is one undo step. Frames
+/// with a still pointer preview nothing again, and a run back to the opacity it began with adds no undo step.
+#[test]
+fn a_wheel_run_on_the_control_bar_opacity_shows_on_the_art_as_it_turns() {
+    let (mut bar, ids) = opacity_bar();
+    let depth = opacities(&bar, ids).1;
+    bar.wheel_field("Opacity:", 1);
+    assert_eq!(opacities(&bar, ids), ([51, 80], depth), "the first notch shows");
+    bar.wheel_on("Opacity:", 2);
+    assert_eq!(opacities(&bar, ids), ([53, 80], depth), "each notch shows before the run ends");
+    let revision = |bar: &crate::tests::panel_harness::Panel| bar.app().session.active().unwrap().revision;
+    let before = revision(&bar);
+    bar.frame();
+    bar.frame();
+    assert_eq!(revision(&bar), before, "a still pointer changes nothing");
+    bar.end_wheel();
+    assert_eq!(opacities(&bar, ids), ([53, 80], depth + 1), "the run is one undo step");
+    bar.app().run("edit.undo", json!({})).unwrap();
+    bar.frame();
+    assert_eq!(opacities(&bar, ids), ([50, 80], depth));
+
+    bar.wheel_field("Opacity:", 2);
+    bar.wheel_on("Opacity:", -2);
+    bar.end_wheel();
+    assert_eq!(opacities(&bar, ids), ([50, 80], depth), "back at 50%, nothing to undo");
+}
+
+/// The art follows a drag on the Control bar's Opacity: link, whose release is one undo step and whose Escape puts the
+/// old value back.
+#[test]
+fn a_drag_on_the_control_bar_opacity_label_shows_on_the_art() {
+    use egui::{Key, Modifiers};
+    let (mut bar, ids) = opacity_bar();
+    let depth = opacities(&bar, ids).1;
+    let link = |bar: &crate::tests::panel_harness::Panel| {
+        let field = bar.rect_role("Opacity:", Role::SPIN_BUTTON);
+        bar.painted("Opacity:").into_iter().find(|r| r.right() <= field.left()).expect("the Opacity: link").center()
+    };
+    let from = link(&bar);
+    bar.drag_hold_between(from, from + egui::vec2(20.0, 0.0));
+    let (dragged, steps) = opacities(&bar, ids);
+    assert!(dragged[0] > 50 && dragged[1] == 80, "the art follows the drag: {dragged:?}");
+    assert_eq!(steps, depth, "the drag is not over");
+    bar.release();
+    assert_eq!(opacities(&bar, ids), (dragged, depth + 1), "the release keeps the value as one undo step");
+
+    bar.app().run("edit.undo", json!({})).unwrap();
+    bar.frame();
+    let from = link(&bar);
+    bar.drag_hold_between(from, from + egui::vec2(20.0, 0.0));
+    assert!(opacities(&bar, ids).0[0] > 50);
+    bar.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(opacities(&bar, ids), ([50, 80], depth), "Escape puts the old value back");
+    bar.release();
+    assert_eq!(opacities(&bar, ids), ([50, 80], depth), "the release after Escape changes nothing");
+}
+
+/// A wheel run over the Control bar's Opacity stays with the object it began on when another is selected before it
+/// ends, and one over two objects whose opacities differ sets both.
+#[test]
+fn a_wheel_run_on_the_control_bar_opacity_keeps_its_objects() {
+    let (mut bar, ids) = opacity_bar();
+    let depth = opacities(&bar, ids).1;
+    bar.wheel_field("Opacity:", 2);
+    bar.app().run("select.set", json!({"ids": [ids[1].0]})).unwrap();
+    bar.frame();
+    bar.wheel_on("Opacity:", 2);
+    bar.end_wheel();
+    assert_eq!(opacities(&bar, ids), ([52, 80], depth + 1), "the first object keeps 52%, the second takes no notch");
+
+    bar.app().run("select.set", json!({"ids": [ids[0].0, ids[1].0]})).unwrap();
+    bar.frame();
+    bar.wheel_field("Opacity:", 1);
+    assert_eq!(opacities(&bar, ids), ([53, 53], depth + 1), "both objects show the value");
+    bar.end_wheel();
+    assert_eq!(opacities(&bar, ids), ([53, 53], depth + 2));
+    bar.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(opacities(&bar, ids), ([52, 80], depth + 1), "one Undo gives each its own back");
+}
+
+/// The art follows a value as it is typed into the Control bar's Opacity: Escape puts the old value back, and Enter keeps
+/// the typed one as one undo step.
+#[test]
+fn typing_in_the_control_bar_opacity_shows_on_the_art() {
+    use egui::{Key, Modifiers};
+    let (mut bar, ids) = opacity_bar();
+    let depth = opacities(&bar, ids).1;
+    for (end, want) in [(Key::Escape, ([50, 80], depth)), (Key::Enter, ([25, 80], depth + 1))] {
+        bar.click_role("Opacity:", Role::SPIN_BUTTON);
+        bar.key(Key::A, Modifiers::COMMAND);
+        bar.type_text("2");
+        bar.type_text("5");
+        assert_eq!(opacities(&bar, ids), ([25, 80], depth), "the typed value shows");
+        bar.key(end, Modifiers::NONE);
+        assert_eq!(opacities(&bar, ids), want, "{end:?}");
+    }
+
+    // A field emptied after a value showed enters nothing and leaves no preview open.
+    bar.click_role("Opacity:", Role::SPIN_BUTTON);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.type_text("7");
+    assert_eq!(opacities(&bar, ids).0, [7, 80]);
+    bar.key(Key::A, Modifiers::COMMAND);
+    bar.key(Key::Backspace, Modifiers::NONE);
+    bar.key(Key::Enter, Modifiers::NONE);
+    assert!(!bar.app().session.in_interaction(), "no preview is open: {:?}", opacities(&bar, ids));
+    assert_eq!(opacities(&bar, ids), ([25, 80], depth + 1));
+}
+
+/// A wheel run over the Control bar's Opacity that another document interrupts stays with its own document.
+#[test]
+fn a_wheel_run_on_the_control_bar_opacity_stays_in_its_document() {
+    let (mut bar, ids) = opacity_bar();
+    bar.wheel_field("Opacity:", 2);
+    bar.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    bar.frame();
+    bar.end_wheel();
+    bar.app().run("window.previousDocument", json!({})).unwrap();
+    bar.frame();
+    assert_eq!(opacities(&bar, ids).0, [52, 80]);
+}
+
+/// An Opacity edit ends when the Control bar stops showing the field or nothing stays selected: the art keeps the value
+/// it showed, as one undo step, and no preview stays open.
+#[test]
+fn a_control_bar_opacity_edit_ends_when_its_field_or_its_objects_go() {
+    use egui::{Key, Modifiers};
+    for (typed, hides) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (mut bar, ids) = opacity_bar();
+        if !hides {
+            // With the other groups off, the field stays the same control when nothing is selected.
+            let others = crate::chrome::CONTROL_BAR_GROUPS.iter().filter(|g| **g != "opacity").map(|g| g.to_string()).collect();
+            bar.app().ui.control_bar_hidden_groups = others;
+            bar.frame();
+        }
+        let depth = opacities(&bar, ids).1;
+        if typed {
+            bar.click_role("Opacity:", Role::SPIN_BUTTON);
+            bar.key(Key::A, Modifiers::COMMAND);
+            bar.type_text("52");
+        } else {
+            bar.wheel_field("Opacity:", 2);
+        }
+        let case = format!("typed {typed}, hides {hides}");
+        assert_eq!(opacities(&bar, ids), ([52, 80], depth), "{case}: the value shows");
+        if hides {
+            bar.app().ui.control_bar_hidden_groups.insert("opacity".into());
+        } else {
+            bar.app().run("select.none", json!({})).unwrap();
+        }
+        bar.frame();
+        bar.end_wheel();
+        assert!(!bar.app().session.in_interaction(), "{case}: no preview is open");
+        assert_eq!(opacities(&bar, ids), ([52, 80], depth + 1), "{case}: the value stays as one undo step");
+        assert_eq!(bar.app().session.active().unwrap().selection.objects.is_empty(), !hides, "{case}: the selection stays as it was set");
+        bar.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(opacities(&bar, ids).0, [50, 80], "{case}");
+    }
+}
+
+/// The art follows a wheel run over the Control bar's Corner Radius before the run ends, and the run is one undo step
+/// that rounds the Direct-Selected corner alone.
+#[test]
+fn a_wheel_run_on_the_control_bar_corner_radius_shows_on_the_art_as_it_turns() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("object.expandShape", json!({})).unwrap();
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": id, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    let mut bar = crate::tests::panel_harness::Panel::new(app, crate::chrome::control_bar);
+    bar.room(egui::vec2(2400.0, 400.0)).frame();
+    let radii = |bar: &crate::tests::panel_harness::Panel| {
+        let n = bar.app().session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        let corners = vectorcraft_doc::LiveCorners::of(&n).unwrap();
+        (0..4).map(|k| corners.radius(k)).collect::<Vec<_>>()
+    };
+    let depth = |bar: &crate::tests::panel_harness::Panel| bar.app().session.active().unwrap().history.undo.len();
+    let before = depth(&bar);
+    bar.wheel_field("Corner Radius:", 1);
+    assert_eq!(radii(&bar), [1.0, 0.0, 0.0, 0.0], "the first notch shows");
+    bar.wheel_on("Corner Radius:", 2);
+    assert_eq!(radii(&bar), [3.0, 0.0, 0.0, 0.0], "each notch shows before the run ends");
+    bar.end_wheel();
+    assert_eq!((radii(&bar), depth(&bar)), (vec![3.0, 0.0, 0.0, 0.0], before + 1), "the run is one undo step");
+    bar.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(radii(&bar), [0.0; 4]);
+
+    // A field emptied after a value showed enters nothing.
+    bar.click_role("Corner Radius:", Role::SPIN_BUTTON);
+    bar.key(egui::Key::A, egui::Modifiers::COMMAND);
+    bar.type_text("7");
+    assert_eq!(radii(&bar), [7.0, 0.0, 0.0, 0.0]);
+    bar.key(egui::Key::A, egui::Modifiers::COMMAND);
+    bar.key(egui::Key::Backspace, egui::Modifiers::NONE);
+    bar.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!((radii(&bar), depth(&bar)), (vec![0.0; 4], before));
+}
+
 /// File › Revert drops an unfinished Opacity expression in the Control bar, though the reverted document has the same
 /// object, with the same opacity, selected again before the next frame.
 #[test]

@@ -70,8 +70,8 @@ mod input;
 mod readout;
 
 pub use context::{
-    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, nudge_step,
-    ordinary_isolation,
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
+    nudge_step, ordinary_isolation,
 };
 pub use cursor::Cursor;
 pub(crate) use input::PressCmd;
@@ -120,6 +120,8 @@ pub enum Overlay {
     Swatch { p: Point, color: [u8; 4], selected: bool },
     /// A hairline in a translucent colour (perspective gridlines), RGBA.
     GridLine { a: Point, b: Point, color: [u8; 4] },
+    /// A short dotted guide on a gridline that a drawing or edit has reached.
+    GridSnapGuide { a: Point, b: Point, color: [u8; 3] },
     /// Hover text for the disc of `radius` (document units) around `center`: while the pointer
     /// rests there and nothing is being dragged, the UI shows `text`, an English UI string it
     /// translates, as a tooltip. Nothing is drawn for it.
@@ -706,6 +708,7 @@ pub(crate) mod testutil {
             outline: false,
             smart_guides: true,
             guides: true,
+            guides_visible: true,
             snap_to_grid: false,
             force_snap_to_grid: true,
             show_bbox: true,

@@ -259,6 +259,16 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             Some(path) => io::open_reporting(app, &path),
             None => Err("no such recent file".into()),
         },
+        "type.createFont" => {
+            if !p.is_null() && !p.as_object().is_some_and(|params| params.is_empty()) {
+                return Some(Err("Create Font takes no parameters.".into()));
+            }
+            if app.session.active().is_none() {
+                return Some(Err("Open a document first.".into()));
+            }
+            app.ui.font_studio.get_or_insert_with(Default::default).open = true;
+            Ok(Value::Null)
+        }
         "type.findFont" => {
             crate::find_font::open(app);
             Ok(Value::Null)
@@ -422,6 +432,7 @@ fn run_ui_part3(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "type.highlightFontSize" => crate::panels::character::highlight(app, crate::panels::character::Field::FontSize),
         "type.highlightKerning" => crate::panels::character::highlight(app, crate::panels::character::Field::Kerning),
         "type.highlightTracking" => crate::panels::character::highlight(app, crate::panels::character::Field::Tracking),
+        "window.focusSelectionProperties" => crate::panels::properties::focus_selection(app),
         "type.underline" => crate::panels::character::toggle_underline(app),
         "type.superscript" => crate::panels::character::toggle_position(app, "superscript"),
         "type.subscript" => crate::panels::character::toggle_position(app, "subscript"),

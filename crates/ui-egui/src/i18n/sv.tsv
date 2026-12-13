@@ -6888,6 +6888,8 @@ arrowhead	Feather	Fjäder
 	⚠ {chord} was already used by {names} — it has been removed there.	Obs! {chord} användes redan av {names} – det har tagits bort där.
 @id	file.close	Stäng
 @id	pathfinder.add	Addera
+@id	object.pathfinder.outline	Kontur
+@id	pathfinder.outline	Kontur
 @msg	give corners of the path: anchors between two straight sides	ange hörn på banan: ankarpunkter mellan två raka sidor
 @msg	this kind of brush has no options dialog yet	den här typen av pensel har ingen dialogruta för alternativ än
 @plural	{n} PR|{n} PRs	{n} PR|{n} PR:er
@@ -7781,7 +7783,7 @@ axis	Y Axis	Y-axel
 	Polar Grid Tool Options	Alternativ för verktyget för polärt rutnät
 	Fill Line	Fyll linje
 	Pathfinder Options	Alternativ för banfinnare
-	Divide and Outline Will Remove Unpainted Artwork	Dela upp och Konturvy tar bort omålat bildmaterial
+	Divide and Outline Will Remove Unpainted Artwork	Dela upp och Kontur tar bort omålat bildmaterial
 @msg	precision must be from 0.001 to 10 pt	precision måste vara från 0,001 till 10 pt
 @msg	`pathfinder` must be an object	`pathfinder` måste vara ett objekt
 	Add to Brushes	Lägg till i penslar
