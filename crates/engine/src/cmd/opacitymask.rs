@@ -3,8 +3,8 @@
 //!
 //! The mask art is stored on the masked object ([`vectorcraft_doc::OpacityMask`]), outside the
 //! layer tree, so it is never hit-tested or selected. Its luminance sets the object's opacity.
-//! Every command here (and `transparency.set`) acts on [`transparency_targets`]: explicit ids, else
-//! the object whose mask is being edited, else the selection.
+//! Mask commands keep their original targets. Whole-object transparency follows the compound that
+//! draws the selected member paths.
 
 use std::collections::HashSet;
 
@@ -130,25 +130,35 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// The objects the Transparency panel's commands act on: `ids` / `id`, else the object whose
-/// opacity mask is being edited (the selection then is its mask art), else the targeted object,
-/// group or layer (`layer.target`), else the selection. A compound stands for the members it draws.
+/// The objects that can carry the mask: explicit ids, else the object whose mask is being edited,
+/// else the targeted object, group or layer (`layer.target`), else the selection.
+fn mask_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+    let st = s.doc()?;
+    if p.get("ids").is_some() || p.get("id").is_some() {
+        return targets(s, p);
+    }
+    Ok(match st.doc.mask_edit {
+        Some(edit) => vec![edit.object],
+        None => st.selection.subjects().to_vec(),
+    })
+}
+
+/// The objects that supply the drawn transparency. A compound represents the members it draws.
 pub(crate) fn transparency_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
-    let mut ids = if p.get("ids").is_some() || p.get("id").is_some() {
-        targets(s, p)?
-    } else if let Some(edit) = st.doc.mask_edit {
-        return Ok(vec![edit.object]);
-    } else {
-        st.selection.subjects().to_vec()
-    };
-    let mut seen = HashSet::new();
+    let mut ids = mask_targets(s, p)?;
+    if st.doc.mask_edit.is_some() && p.get("ids").is_none() && p.get("id").is_none() {
+        return Ok(ids);
+    }
     for id in &mut ids {
         if let Some(node) = st.doc.node(*id) {
             *id = super::appearance_owner(&st.doc, node).id;
         }
     }
-    ids.retain(|id| seen.insert(*id));
+    if ids.len() > 1 {
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(*id));
+    }
     Ok(ids)
 }
 
@@ -167,12 +177,12 @@ pub(crate) fn refuse_symbol_part_unnamed(s: &Session, p: &Value) -> Result<()> {
     Ok(())
 }
 
-/// The [`transparency_targets`] that have an opacity mask, refused as
+/// The [`mask_targets`] that have an opacity mask, refused as
 /// [`refuse_symbol_part_unnamed`] says.
 fn masked_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     let d = &s.doc()?.doc;
     refuse_symbol_part_unnamed(s, p)?;
-    let ids: Vec<NodeId> = transparency_targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some_and(|n| n.extras().mask.is_some())).collect();
+    let ids: Vec<NodeId> = mask_targets(s, p)?.into_iter().filter(|id| d.node(*id).is_some_and(|n| n.extras().mask.is_some())).collect();
     if ids.is_empty() {
         return Err(EngineError::Other("no target object has an opacity mask: select one or give `id`".into()));
     }
@@ -507,10 +517,9 @@ impl Session {
         }
     }
 
-    /// The first of the objects the Transparency panel shows ([`TransparencyInfo::ids`]), without comparing their
-    /// values.
+    /// The first object shown in the Transparency panel's mask row.
     pub fn transparency_target(&self) -> Option<NodeId> {
-        transparency_targets(self, &Value::Null).ok()?.first().copied()
+        mask_targets(self, &Value::Null).ok()?.first().copied()
     }
 }
 
@@ -541,7 +550,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn mask_info(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
-    let v: Vec<Value> = nodes_of(d, &transparency_targets(s, p)?)
+    let v: Vec<Value> = nodes_of(d, &mask_targets(s, p)?)
         .into_iter()
         .filter_map(|n| {
             let m = n.extras().mask.as_deref()?;
