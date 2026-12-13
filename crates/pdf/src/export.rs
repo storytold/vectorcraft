@@ -47,6 +47,8 @@ use exporter::{MAX_COORD, writable, xf};
 use images::{png_8_bit, png_16_bit};
 #[cfg(test)]
 pub(crate) use nodes::{KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
+#[cfg(test)]
+pub(crate) use paint::INK_COVERAGE;
 pub(crate) use writer::{Sheet, Writer};
 
 pub(crate) struct Exporter<'a> {
