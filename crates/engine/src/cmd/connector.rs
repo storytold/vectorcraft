@@ -608,4 +608,57 @@ mod tests {
         session.execute("edit.redo", &json!({})).unwrap();
         check_fill_edge(&session, 215.0);
     }
+
+    #[test]
+    fn an_ordinary_connector_move_updates_the_dimension_of_a_rebuilt_shaper_fill() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
+        let target = session.execute("shape.rectangle", &json!({"x": 270, "y": 280, "width": 40, "height": 40})).unwrap()["id"].clone();
+        let shape = session.execute("shape.rectangle", &json!({"x": 150, "y": 140, "width": 100, "height": 120})).unwrap()["id"].clone();
+        session.execute("paint.setFill", &json!({"ids": [shape], "color": "#54c97c"})).unwrap();
+        let wire = session
+            .execute("connector.create", &json!({"start": [100, 100], "end": {"object": target, "port": "right"}, "route": "elbow"}))
+            .unwrap()["id"]
+            .clone();
+        let shaper =
+            session.execute("shaper.scribble", &json!({"ids": [shape, wire], "points": [[165, 176], [183, 184], [169, 197]]})).unwrap()["id"]
+                .as_u64()
+                .unwrap();
+        let fill = {
+            let doc = &session.doc().unwrap().doc;
+            let mut fills = doc
+                .node(NodeId(shaper))
+                .unwrap()
+                .children()
+                .unwrap()
+                .iter()
+                .filter(|node| node.name.as_deref().is_some_and(|name| name.starts_with(vectorcraft_doc::shaper::FILL_PREFIX)));
+            let fill = fills.next().unwrap().id;
+            assert!(fills.next().is_none());
+            fill
+        };
+        let dimension = session
+            .execute(
+                "dimension.create",
+                &json!({"source": {"kind": "extent", "node": fill}, "orientation": "horizontal", "options": {"units": "pt"}}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let check_fill_and_measurement = |session: &Session, expected_left: f64| {
+            let doc = &session.doc().unwrap().doc;
+            let bounds = doc.node(fill).unwrap().geometric_bounds().unwrap();
+            assert!((bounds.min_x() - expected_left).abs() < 1e-6 && (bounds.max_x() - 250.0).abs() < 1e-6, "{bounds:?}");
+            let d = doc.node(NodeId(dimension)).unwrap().extras().dimension.as_deref().unwrap();
+            assert_eq!(d.source.as_ref().unwrap().nodes(), vec![fill]);
+            assert!((d.length - bounds.width()).abs() < 1e-6, "dimension measures {}; fill width is {}", d.length, bounds.width());
+        };
+        check_fill_and_measurement(&session, 205.0);
+        session.execute("object.move", &json!({"ids": [target], "dx": 20, "dy": 0})).unwrap();
+        check_fill_and_measurement(&session, 215.0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        check_fill_and_measurement(&session, 205.0);
+        session.execute("edit.redo", &json!({})).unwrap();
+        check_fill_and_measurement(&session, 215.0);
+    }
 }
