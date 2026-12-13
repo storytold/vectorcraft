@@ -26,7 +26,7 @@ use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::overlay::Anchor as OverlayAnchor;
-use craft::ui::contract::{Bind, Entry, PopupKind, Show as _, ShowContainer as _, Trigger};
+use craft::ui::contract::{Bind, Entry, PopupKind, Scroll, Show as _, ShowContainer as _, Trigger};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
@@ -34,6 +34,7 @@ use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::notices::Notice;
 use craft::ui::popover::Popover;
 use craft::ui::runtime::env::{Env, Label, UnitKind};
+use craft::ui::runtime::measure;
 use craft::ui::runtime::overlay::CloseReason;
 use craft::ui::text::NumberField;
 use craft_geom::{Point, Rect};
@@ -48,7 +49,7 @@ use vectorcraft_tools::params::color_json;
 use crate::VectorcraftApp;
 use crate::panels::color::model_values;
 use crate::panels::gradient::{edit_point, edit_stop, edits_points, select_stop, shown_points};
-use crate::panels::{Live, active_paint, c32};
+use crate::panels::{HeldSize, Live, active_paint, c32, held_size};
 
 /// The dialog kind of the gradient stop popover.
 pub const KIND: &str = "gradientStop";
@@ -457,6 +458,8 @@ pub(crate) struct GradientStopPopover {
     /// A command the popover's Color mode menu ran, which runs outside `pump`: the document's history step when it
     /// ran, the mode it picked, and whether the Color panel already showed that mode at an earlier pass.
     own_mode: Option<OwnMode>,
+    /// The size reserved for the Color and Swatches views after the first real pass.
+    view_size: Option<HeldSize>,
 }
 
 impl GradientStopPopover {
@@ -472,6 +475,7 @@ impl GradientStopPopover {
             set: PopoverFields::default(),
             filed: Filed::default(),
             own_mode: None,
+            view_size: None,
         }
     }
 
@@ -492,12 +496,12 @@ impl StackDialog for GradientStopPopover {
     }
 
     fn show(&mut self, ui: &mut Ui, _stack: &DialogStack) -> Option<DialogResult<PopoverAnswer>> {
-        let Self { feed: Some(feed), tab, panel, filed, at, .. } = self else { return None };
+        let Self { feed: Some(feed), tab, panel, filed, at, view_size, .. } = self else { return None };
         let mut open = true;
         let shown = Popover::new("Gradient stop", Bind::bound(&mut open))
             .overlay(|overlay| overlay.anchor(OverlayAnchor::Rect(*at)))
             .close_on_enter(true)
-            .show(ui, |ui, _| body(ui, feed, tab, panel, filed));
+            .show(ui, |ui, _| body(ui, feed, tab, panel, filed, view_size));
         if shown.inner == Some(true) {
             return Some(DialogResult::Cancel);
         }
@@ -549,9 +553,51 @@ impl StackDialog for GradientStopPopover {
     }
 }
 
-/// The popover's body: the tabs and the eyedropper, the Color panel or the swatches, then opacity and location (a
-/// point: spread). What the user edits is filed in `filed`.
-fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, filed: &mut Filed) -> bool {
+/// The popover's body: the tabs, the eyedropper and the Color panel or the swatches ([`show_view`]), then opacity and
+/// location (a point: spread). What the user edits is filed in `filed`. On the first pass the view that is not shown is
+/// measured without drawing it, and the shown view keeps the larger size of the two and the largest it takes later
+/// (`view_size`), so the popover's edges and the opacity and location fields stay where they are when the view or the
+/// color mode changes.
+fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, filed: &mut Filed, view_size: &mut Option<HeldSize>) -> bool {
+    let mut outside = false;
+    Stack::new().show(ui, |ui, _| {
+        let mut size = match *view_size {
+            Some(size) => {
+                // Keep the real view's widget IDs after the measuring child is no longer needed.
+                ui.skip_ahead_auto_ids(1);
+                size
+            }
+            None => {
+                let mut hidden_tab = match *tab {
+                    Tab::Color => Tab::Swatches,
+                    Tab::Swatches => Tab::Color,
+                };
+                let mut hidden_panel = *panel;
+                let ctx = ui.ctx().clone();
+                let size = measure::run(&ctx, || {
+                    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("hidden gradient stop view").sizing_pass().invisible());
+                    show_view(&mut child, feed, &mut hidden_tab, &mut hidden_panel, &mut Filed::default(), true);
+                    child.min_rect().height()
+                });
+                // Only the height counts: the swatches take the whole width an unplaced child offers.
+                HeldSize::with_minimum(egui::vec2(0.0, size))
+            }
+        };
+        outside = held_size(ui, &mut size, |ui| show_view(ui, feed, tab, panel, filed, false));
+        if !ui.is_sizing_pass() && !measure::active(ui.ctx()) {
+            *view_size = Some(size);
+        }
+        Row::new().show(ui, |ui, _| {
+            filed.fields.opacity = percent_field(ui, tl!("Opacity").to_owned(), feed.opacity).or(filed.fields.opacity);
+            let (label, amount) = if feed.point { (tl!("Spread"), &mut filed.fields.spread) } else { (tl!("Location"), &mut filed.fields.location) };
+            *amount = percent_field(ui, label.to_owned(), feed.amount).or(*amount);
+        });
+    });
+    outside
+}
+
+/// The tabs, the eyedropper and the Color panel or the swatches. With `measure_only` it shows no Color mode menu.
+fn show_view(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, filed: &mut Filed, measure_only: bool) -> bool {
     let mut outside = false;
     Stack::new().show(ui, |ui, _| {
         Row::new().show(ui, |ui, _| {
@@ -567,7 +613,7 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
             };
             filed.eyedropper |= DropperButton::new(tip.to_owned(), Bind::given(false)).show(ui).edit.value() == Some(&true);
             if *tab == Tab::Color {
-                let (closed, picked) = mode_menu(ui, &feed.shown, panel.mode, feed.point);
+                let (closed, picked) = mode_menu(ui, &feed.shown, panel.mode, feed.point, measure_only);
                 outside |= closed;
                 if feed.point {
                     filed.mode = picked.or(filed.mode);
@@ -594,13 +640,11 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
                 }
                 filed.color_picker |= Button::new(tl!("Color Picker...")).show(ui).clicked();
             }
-            Tab::Swatches => swatches(ui, feed, filed),
+            // A long swatch list scrolls inside the view.
+            Tab::Swatches => {
+                Stack::new().scroll(Scroll::vertical()).room_height(SWATCHES_ROOM).show(ui, |ui, _| swatches(ui, feed, filed));
+            }
         }
-        Row::new().show(ui, |ui, _| {
-            filed.fields.opacity = percent_field(ui, tl!("Opacity").to_owned(), feed.opacity).or(filed.fields.opacity);
-            let (label, amount) = if feed.point { (tl!("Spread"), &mut filed.fields.spread) } else { (tl!("Location"), &mut filed.fields.location) };
-            *amount = percent_field(ui, label.to_owned(), feed.amount).or(*amount);
-        });
     });
     outside
 }
@@ -608,7 +652,7 @@ fn body(ui: &mut Ui, feed: &Feed, tab: &mut Tab, panel: &mut ColorPanelState, fi
 /// The Color panel's five modes. A freeform point's rows report the choice to the owning popover;
 /// the linear stop's rows still fire their Color panel commands. Native menu ownership keeps the
 /// parent open on a pick and gives the menu the first Escape, even when its rows extend outside the parent.
-fn mode_menu(ui: &mut Ui, shown: &ColorPanelShown, fallback: ColorPanelMode, point: bool) -> (bool, Option<ColorPanelMode>) {
+fn mode_menu(ui: &mut Ui, shown: &ColorPanelShown, fallback: ColorPanelMode, point: bool, measure_only: bool) -> (bool, Option<ColorPanelMode>) {
     let words = Env::of(ui).words::<ColorPanelWords>();
     let label = match shown {
         ColorPanelShown::Mode(mode) => mode.label(&words),
@@ -616,6 +660,9 @@ fn mode_menu(ui: &mut Ui, shown: &ColorPanelShown, fallback: ColorPanelMode, poi
         _ => fallback.label(&words),
     };
     let button = Button::new(label).popup(PopupKind::Menu).show(ui);
+    if measure_only {
+        return (false, None);
+    }
     let mut picked = None;
     let menu = Menu::new(tl!("Color mode")).opened_by(&button, Trigger::Click).show(ui, |ui, _| {
         for mode in ColorPanelMode::FILL_STROKE {
@@ -665,6 +712,9 @@ fn percent_field(ui: &mut Ui, label: String, value: f64) -> Option<f64> {
     });
     field.inner?.edit.events.landed().copied().flatten()
 }
+
+/// The most height the Swatches view's tiles take before they scroll, in points: VectorCraft's own value.
+const SWATCHES_ROOM: f32 = 240.0;
 
 /// The popover's size before it has been drawn, for placing it.
 const POPOVER_SIZE: egui::Vec2 = vec2(272.0, 360.0);
@@ -1157,6 +1207,56 @@ mod tests {
         set(&panel.app(), "tab", json!("swatches")).unwrap();
         panel.frame();
         panel
+    }
+
+    /// The popover keeps its size, and the Opacity and Location fields their places, when its view changes between
+    /// Color and Swatches: neither view moves the popover's edges or the fields under the pointer.
+    #[test]
+    fn the_popover_keeps_its_size_when_its_view_changes() {
+        let mut app = app();
+        for name in ["Teal", "Plum"] {
+            app.run("swatch.new", json!({"name": name, "color": "#008080"})).unwrap();
+        }
+        let mut panel = swatches_view(app);
+        let shown = |panel: &mut crate::tests::panel_harness::Panel, tab: &str| {
+            set(&panel.app(), "tab", json!(tab)).unwrap();
+            panel.frame();
+            panel.frame();
+            (panel.rect("Gradient stop"), panel.rect("Opacity"), panel.rect("Location"))
+        };
+        shown(&mut panel, "color");
+        let color = shown(&mut panel, "color");
+        let swatches = shown(&mut panel, "swatches");
+        let again = shown(&mut panel, "color");
+        for (name, (a, b, c)) in
+            [("popover", (color.0, swatches.0, again.0)), ("Opacity", (color.1, swatches.1, again.1)), ("Location", (color.2, swatches.2, again.2))]
+        {
+            assert!((a.min - b.min).length() < 0.5 && (a.max - b.max).length() < 0.5, "Swatches moves the {name}: {a:?} -> {b:?}");
+            assert!((a.min - c.min).length() < 0.5 && (a.max - c.max).length() < 0.5, "Color again moves the {name}: {a:?} -> {c:?}");
+        }
+    }
+
+    /// A popover opened on the Swatches view keeps its size, and the Opacity field its place, the first time it
+    /// changes to the Color view.
+    #[test]
+    fn the_popover_keeps_its_size_on_the_first_switch_from_swatches_to_color() {
+        let mut app = app();
+        app.run("swatch.new", json!({"name": "Teal", "color": "#008080"})).unwrap();
+        let mut panel = swatches_view(app);
+        panel.frame();
+        let swatches = [panel.rect("Gradient stop"), panel.rect("Opacity")];
+
+        set(&panel.app(), "tab", json!("color")).unwrap();
+        for _ in 0..2 {
+            panel.frame();
+            let color = [panel.rect("Gradient stop"), panel.rect("Opacity")];
+            for (name, (before, after)) in ["popover", "Opacity"].into_iter().zip(swatches.into_iter().zip(color)) {
+                assert!(
+                    (before.min - after.min).length() < 0.5 && (before.max - after.max).length() < 0.5,
+                    "Color moves the {name}: {before:?} -> {after:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2293,12 +2393,13 @@ mod tests {
         let mut panel = ColorPanelState::default();
         panel.mode = mode;
         app.borrow_mut().ui.color_panel.mode = mode;
+        let mut view_size = None;
         let mut fx = Fixture::new(move |ui| {
             let mut app = app.borrow_mut();
             let Some(target) = selected(&app) else { return };
             let feed = feed(&app, &target, None);
             let mut filed = Filed::default();
-            body(ui, &feed, &mut tab, &mut panel, &mut filed);
+            body(ui, &feed, &mut tab, &mut panel, &mut filed, &mut view_size);
             for output in &filed.panels {
                 let Some(target) = selected(&app).map(|t| t.panel_target(&app)) else { break };
                 crate::panels::color::apply_output(&mut app, &target, output);
