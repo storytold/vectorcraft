@@ -914,7 +914,7 @@ fn is_placed_document(app: &VectorcraftApp, id: u64) -> bool {
 
 /// With one placed PDF page selected, both surfaces show its file name with Embed and Edit
 /// Original; Embed turns it into editable art in one undo step, and the status names a linked
-/// file.
+/// file and says how to edit the clip group it is in.
 #[test]
 fn a_placed_document_offers_embed_and_edit_original() {
     let dir = Folder::new("placed-document");
@@ -931,7 +931,7 @@ fn a_placed_document_offers_embed_and_edit_original() {
         h.click("Embed");
         let mut app = h.app();
         assert!(!is_placed_document(&app, id), "{surface}: the page is editable art");
-        assert_eq!(app.ui.status, "Embedded 1 linked file", "{surface}");
+        assert!(app.ui.status.starts_with("Embedded 1 linked file; placed art is in a clip group"), "{surface}: {}", app.ui.status);
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1, "{surface}: in one undo step");
         app.run("edit.undo", json!({})).unwrap();
         assert!(is_placed_document(&app, id), "{surface}: one undo places it linked again");

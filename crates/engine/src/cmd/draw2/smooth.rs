@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use vectorcraft_pathops::addons::pathtools as pt;
-use vectorcraft_pathops::start_nearest;
+use craft_pathops::addons::pathtools as pt;
+use craft_pathops::start_nearest;
 
 use super::common::{dist_to_polyline, ids_json, path_mut, path_of, points_param, poly_bounds, ranged, subpath_len, target_paths};
 use super::{
@@ -968,7 +968,7 @@ pub(super) fn smooth_region(s: &mut Session, p: &Value) -> Result<Value> {
     let mut plan = vec![];
     let (mut before, mut after) = (0, 0);
     let mut paths = vec![];
-    for id in target_paths(&st.doc, &st.selection, poly_bounds(&pts, radius)) {
+    for id in target_paths(st, &st.selection, poly_bounds(&pts, radius)) {
         paths.push((id, path_of(&st.doc, id)?.0));
     }
     let reach = DragReach::new(&pts, radius);
@@ -1117,7 +1117,7 @@ pub(super) fn join_scrub(s: &mut Session, p: &Value) -> Result<Value> {
     let pts = points_param(p, "points", C)?;
     let tol = ranged(p, "tolerance", 12.0, vectorcraft_tools::draw2::REACH_RANGE, C)?;
     let st = s.doc()?;
-    let targets = target_paths(&st.doc, &st.selection, poly_bounds(&pts, tol));
+    let targets = target_paths(st, &st.selection, poly_bounds(&pts, tol));
     // Paths that cross with their ends scrubbed are trimmed there and joined (#5844).
     if let Some(TrimJoin { a: (ida, sa), b: (idb, sb), joined }) = trim_join(&st.doc, &targets, &pts, tol)? {
         s.edit("Join", |d, sel| {
@@ -1242,7 +1242,7 @@ pub(super) fn join_scrub(s: &mut Session, p: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use vectorcraft_pathops::START_SNAP;
+    use craft_pathops::START_SNAP;
 
     use super::*;
 

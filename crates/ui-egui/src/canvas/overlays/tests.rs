@@ -140,6 +140,73 @@ fn segments(shapes: &[egui::Shape]) -> Vec<[Pos2; 2]> {
     out
 }
 
+/// A look for the tools' marks with plain colors.
+fn marks_style() -> ToolMarksStyle {
+    ToolMarksStyle {
+        metrics: Metrics::new(),
+        dark: StyleColor(Color32::BLACK),
+        ink: StyleColor(Color32::WHITE),
+        accent: StyleColor(Color32::BLUE),
+        pad: Vec2::ZERO,
+        radius: CornerRadius::ZERO,
+        small: 6.0,
+        large: 8.0,
+    }
+}
+
+/// The circles in `shapes`, with nested shape lists opened.
+fn circles(shapes: &[egui::Shape]) -> Vec<egui::epaint::CircleShape> {
+    let mut out = Vec::new();
+    for s in shapes {
+        match s {
+            egui::Shape::Circle(c) => out.push(*c),
+            egui::Shape::Vec(inner) => out.extend(circles(inner)),
+            _ => {}
+        }
+    }
+    out
+}
+
+// The tools' marks size a direction handle's end with the anchors, as the canvas's anchor marks do: as wide as an
+// anchor at the Path Options' anchor size with Solid and Hollow handles, and bigger as the theme's large handle end is
+// than its small one with Large handles.
+#[test]
+#[allow(clippy::field_reassign_with_default)] // `PathOptionsSettings` is non-exhaustive: no struct literal outside its crate
+fn tool_handle_ends_follow_the_anchor_size() {
+    use craft::i18n::Direction;
+    use craft::theme::{Contrast, Mode};
+    use craft::ui::style::Ink;
+    use craft::ui::testing::Frames;
+    use craft::ui::testing::style::{paint_frame, tokens};
+
+    let (view, tokens, style) = (view(), tokens(Mode::Light, Contrast::Standard), marks_style());
+    let handle = Overlay::Handle { p: Point::new(80.0, 100.0), color: [0, 0, 255] };
+    let mut frames = Frames::new();
+    let mut end_at = |anchor: Option<f32>, handles: HandleStyle| {
+        let mut options = PathOptionsSettings::default();
+        options.anchor_size = anchor;
+        options.handles = handles;
+        let (shapes, _) = paint_frame(&mut frames, &tokens, Direction::Ltr, Ink::OnPanel, |draw| {
+            paint(draw, &view, std::slice::from_ref(&handle), &options, &style);
+        });
+        let dots = circles(&shapes);
+        assert!(!dots.is_empty(), "{handles:?} at {anchor:?}: the handle end is drawn: {shapes:?}");
+        let white = dots.iter().any(|d| d.fill == Color32::WHITE);
+        assert_eq!(white, handles == HandleStyle::Hollow, "{handles:?} at {anchor:?}: only a Hollow end has a white body: {dots:?}");
+        dots.iter().map(|d| d.radius * 2.0).fold(0.0_f32, f32::max)
+    };
+    assert_eq!(end_at(None, HandleStyle::Solid), style.small, "without an anchor size, the theme's small handle end");
+    assert_eq!(end_at(None, HandleStyle::Hollow), style.small, "without an anchor size, a Hollow end is the theme's small end");
+    assert_eq!(end_at(None, HandleStyle::Large), style.large, "without an anchor size, a Large end is the theme's large end");
+    let mut end = |anchor: f32, handles: HandleStyle| end_at(Some(anchor), handles);
+    for anchor in [4.0, 9.0] {
+        assert_eq!(end(anchor, HandleStyle::Solid), anchor, "a Solid end is as wide as the anchors");
+        assert_eq!(end(anchor, HandleStyle::Hollow), anchor, "a Hollow end is as wide as the anchors");
+        let large = end(anchor, HandleStyle::Large);
+        assert!((large / anchor - style.large / style.small).abs() < 1e-5, "a Large end at {anchor} is {large} wide");
+    }
+}
+
 /// A long dashed line overlay painted through `paint` gives only the dashes near the canvas, each on the line.
 #[test]
 fn a_long_dashed_line_overlay_paints_only_its_dashes_on_the_canvas() {
@@ -151,15 +218,7 @@ fn a_long_dashed_line_overlay_paints_only_its_dashes_on_the_canvas() {
 
     let view = view();
     let tokens = tokens(Mode::Light, Contrast::Standard);
-    let style = ToolMarksStyle {
-        metrics: Metrics::new(),
-        dark: StyleColor(Color32::BLACK),
-        ink: StyleColor(Color32::WHITE),
-        accent: StyleColor(Color32::BLUE),
-        pad: Vec2::ZERO,
-        radius: CornerRadius::ZERO,
-        handle: 3.0,
-    };
+    let style = marks_style();
     let line = Overlay::Line { a: Point::new(-1000.0, 100.0), b: Point::new(1900.0, 100.0), color: [255, 0, 255], dashed: true };
     let mut frames = Frames::new();
     let (shapes, _) = paint_frame(&mut frames, &tokens, Direction::Ltr, Ink::OnPanel, |draw| {

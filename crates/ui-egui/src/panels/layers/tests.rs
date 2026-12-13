@@ -4,9 +4,9 @@ use vectorcraft_engine::Session;
 use super::*;
 use crate::i18n::LangExt;
 // PLAN: assumed paths for the framework and keymap types the table tests build events from.
-use craft::behavior::SelectionChange;
+use craft::behavior::{CancelReason, EditEvent, GestureId, Mixed, SelectionChange};
 use craft::keymap::{Chord, Mods};
-use craft::layers::ui::panel::{LayerColumn, LayerSelect, LayersEvent};
+use craft::layers::ui::panel::{LayerColumn, LayerSelect, LayerToggle, LayersEvent};
 use craft::layers::ui::tree::LayerRowKey;
 use craft::layers::ui::tree::LayerTree;
 
@@ -364,6 +364,91 @@ fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
 /// The undo steps of the active document.
 pub(super) fn undo_len(app: &VectorcraftApp) -> usize {
     app.session.active().unwrap().history.undo.len()
+}
+
+fn toggle_rows(app: &mut VectorcraftApp, column: LayerColumn, rows: &[NodeId], edit: EditEvent<bool>) {
+    feed(app, vec![LayersEvent::Toggle(LayerToggle::new(rows.iter().copied().map(layer_key).collect(), column, edit))]);
+}
+
+/// Read each node's own state, including the two objects inside the first layer.
+fn own_toggle_state(app: &VectorcraftApp, rows: [NodeId; 4], column: LayerColumn) -> [bool; 4] {
+    let doc = &app.session.active().unwrap().doc;
+    rows.map(|id| {
+        let node = doc.node(id).unwrap();
+        if column == LayerColumn::Visibility { node.visible } else { node.locked }
+    })
+}
+
+#[test]
+fn separately_reported_eye_and_lock_rows_stay_changed_through_release_and_one_undo() {
+    for (column, prop, on) in [(LayerColumn::Visibility, "visible", false), (LayerColumn::Lock, "locked", true)] {
+        let (mut app, layer, [a, b]) = two_rects();
+        let last = NodeId(app.run("layer.new", json!({"top": true})).unwrap()["id"].as_u64().unwrap());
+        app.run("layer.setProps", json!({"ids": [b.0], prop: on})).unwrap();
+        let rows = [layer, a, b, last];
+        let initial = [!on, !on, on, !on];
+        let before = undo_len(&app);
+        let id = GestureId::new(1);
+        toggle_rows(&mut app, column, &[layer], EditEvent::begin(id, Mixed::Same(!on), "Sweep".into(), None));
+        toggle_rows(&mut app, column, &[layer], EditEvent::update(id, on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on, !on, on, !on]);
+        toggle_rows(&mut app, column, &[a, b], EditEvent::update(id, on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on, on, on, !on]);
+        toggle_rows(&mut app, column, &[last], EditEvent::update(id, on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on; 4]);
+        assert_eq!(undo_len(&app), before);
+        toggle_rows(&mut app, column, &[layer], EditEvent::commit(id, Mixed::Same(!on), on));
+        assert_eq!(own_toggle_state(&app, rows, column), [on; 4]);
+        assert_eq!(undo_len(&app), before + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(own_toggle_state(&app, rows, column), initial);
+    }
+}
+
+#[test]
+fn cancelling_a_sweep_restores_mixed_flags_and_the_next_click_only_edits_its_row() {
+    let (mut app, layer, [a, b]) = two_rects();
+    let column = LayerColumn::Visibility;
+    let last = NodeId(app.run("layer.new", json!({"top": true})).unwrap()["id"].as_u64().unwrap());
+    app.run("layer.setProps", json!({"ids": [b.0], "visible": false})).unwrap();
+    let rows = [layer, a, b, last];
+    let before = undo_len(&app);
+    let id = GestureId::new(1);
+    toggle_rows(&mut app, column, &[layer], EditEvent::begin(id, Mixed::Same(true), "Sweep".into(), None));
+    toggle_rows(&mut app, column, &[layer, a], EditEvent::update(id, false));
+    toggle_rows(&mut app, column, &[b, last], EditEvent::update(id, false));
+    assert_eq!(own_toggle_state(&app, rows, column), [false; 4]);
+    toggle_rows(&mut app, column, &[layer, a, last], EditEvent::cancel(id, CancelReason::Escape, Some(Mixed::Same(true))));
+    toggle_rows(&mut app, column, &[b], EditEvent::cancel(id, CancelReason::Escape, Some(Mixed::Same(false))));
+    assert_eq!(own_toggle_state(&app, rows, column), [true, true, false, true]);
+    assert_eq!(undo_len(&app), before);
+    assert!(!app.session.in_interaction());
+    toggle_rows(&mut app, column, &[a], EditEvent::set(Mixed::Same(true), false, "Visibility".into(), None));
+    assert_eq!(own_toggle_state(&app, rows, column), [true, false, false, true]);
+    assert_eq!(undo_len(&app), before + 1);
+}
+
+#[test]
+fn a_sweep_release_does_not_apply_to_the_next_document() {
+    let (mut app, layer, [a, _]) = two_rects();
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let other = app.session.active().unwrap().doc.layers[0].id;
+    let column = LayerColumn::Lock;
+    let id = GestureId::new(1);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let before = undo_len(&app);
+    toggle_rows(&mut app, column, &[layer], EditEvent::begin(id, Mixed::Same(false), "Lock".into(), None));
+    toggle_rows(&mut app, column, &[layer], EditEvent::update(id, true));
+    toggle_rows(&mut app, column, &[a], EditEvent::update(id, true));
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let other_before = undo_len(&app);
+    toggle_rows(&mut app, column, &[other], EditEvent::commit(id, Mixed::Same(false), true));
+    assert!(!app.session.active().unwrap().doc.node(other).unwrap().locked);
+    assert_eq!(undo_len(&app), other_before);
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let doc = &app.session.active().unwrap().doc;
+    assert!(doc.node(layer).unwrap().locked && doc.node(a).unwrap().locked);
+    assert_eq!(undo_len(&app), before + 1);
 }
 
 /// Cmd+Alt+L pressed through the key stage opens Layer Options for a new layer on the host, as

@@ -1,12 +1,50 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use craft_geom::{Point, Vec2};
+use craft_geom::{BezPath, Point, Vec2};
 use serde_json::Value;
 use vectorcraft_doc::NodeId;
 
 use super::{canvas, render_worker};
+
+/// The outline of the object under the pointer in document units.
+#[derive(Clone)]
+pub(crate) struct Hovered {
+    pub path: BezPath,
+    pub color: egui::Color32,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct HoverOutlineKey {
+    pub doc: (u64, u64),
+    pub object: NodeId,
+    pub templates_hidden: bool,
+    pub guides_hidden: bool,
+}
+
+/// The current hover target's geometry, including when it is too large to outline.
+#[derive(Default)]
+pub(crate) struct HoverOutlineCache(RefCell<Option<(HoverOutlineKey, Option<Hovered>)>>);
+
+impl HoverOutlineCache {
+    pub fn resolve(&self, key: HoverOutlineKey, build: impl FnOnce() -> Option<Hovered>) -> Option<Hovered> {
+        if let Some((kept, outline)) = &*self.0.borrow()
+            && *kept == key
+        {
+            return outline.clone();
+        }
+        let outline = build();
+        self.0.replace(Some((key, outline.clone())));
+        outline
+    }
+
+    pub fn clear(&self) {
+        self.0.take();
+    }
+}
 
 /// Cached canvas raster.
 pub struct CanvasCache {
@@ -39,6 +77,8 @@ pub struct CanvasCache {
     /// (seconds, egui's input time): it renders whole once it has been shown for
     /// [`canvas::STILL_SECS`] with the view unmoved.
     pub reused: Option<f64>,
+    /// The frame shown before isolation mode last changed ([`canvas::IsolationFrame`]).
+    pub(crate) isolation_frame: Option<canvas::IsolationFrame>,
     /// Set in the web build, which has no render worker: while the view changes on a document whose
     /// last render took more than 8 ms, the canvas draws the frame shown reprojected and renders
     /// once the view has been still for [`canvas::STILL_SECS`].
@@ -94,6 +134,10 @@ pub struct CanvasCache {
     pub selection_box: Option<((u64, u64, vectorcraft_effects::preview::Measure), Option<vectorcraft_doc::OrientedBox>)>,
     /// [`VectorcraftApp::selection_bounds`] for (document uid, revision).
     pub selection_bounds: Option<((u64, u64), Option<craft_geom::Rect>)>,
+    /// Selection descriptions and announcements, kept with each open document.
+    pub(crate) selection_descriptions: HashMap<u64, canvas::SelectionDescription>,
+    /// The last live canvas's document, so returning to a visited tab announces its selection.
+    pub(crate) selection_document_uid: Option<u64>,
     /// The selection's outlines, anchors and dots the canvas drew last ([`canvas::selection::SelectionMarks`]).
     pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
     /// [`VectorcraftApp::content_bounds_of`] for (document uid, revision), one entry for each open document.
@@ -121,10 +165,12 @@ pub struct CanvasCache {
     /// The cursor the active tool last gave over the canvas, with the tool and the modifier keys
     /// it was for: kept while the view moves.
     pub hover_cursor: Option<(&'static str, vectorcraft_tools::Mods, vectorcraft_tools::Cursor)>,
-    /// The object the Eyedropper's click at the pointer would act on, which Object Highlighting
-    /// outlines, with what it was found for: finding it again, which can sample a color, waits
-    /// until one of those changes.
-    pub hover_object: Option<(canvas::HoverObjectKey, Option<vectorcraft_doc::NodeId>)>,
+    /// The object the Eyedropper's or a Type tool's click at the pointer would act on, which the
+    /// canvas outlines, with what it was found for: finding it again, which can sample a color or
+    /// walk a long path, waits until one of those changes.
+    pub hover_object: Option<(canvas::HoverObjectKey, Option<vectorcraft_tools::HoverTarget>)>,
+    /// The current target's outline, before it is projected into the canvas view.
+    pub(crate) hover_outline: HoverOutlineCache,
     /// Where the press of the gesture running on the canvas landed, in document points: a move carried out of the
     /// canvas drops its art there relative to the pointer (`canvas::drops`).
     pub grab: Option<Point>,
@@ -149,6 +195,10 @@ pub struct CanvasCache {
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
     /// next reading; `None` before the first pass.
     pub host_caps_lock: Option<bool>,
+    /// The theme's standard handle side (`size.handle.md`) at the last canvas pass, which the bounding box's handles
+    /// are drawn from: the tools take the handles at the same size (`VectorcraftApp::view_info`). `None` before the
+    /// first pass.
+    pub theme_handle_side: Option<f32>,
     /// A press on the canvas committed a panel field's running preview before the tool took the press, as the field's
     /// commit came first in production: the field's own commit later in the pass has nothing left to run.
     pub committed_preview: bool,

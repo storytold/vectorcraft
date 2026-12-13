@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use craft_geom::{PathData, Point, Vec2};
+use craft_pathops::addons::pathtools as pt;
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{AnchorRef, Document, NodeId, NodeKind};
-use vectorcraft_pathops::addons::pathtools as pt;
 use vectorcraft_tools::addons::shared_edge::{DIAMETER, DIAMETER_RANGE, ID};
 
 use super::super::super::{CommandSpec, always, bad, checked_id, cmd, finite_numbers, has_doc, number_or, switch_or, text_param};
@@ -33,7 +33,7 @@ pub(super) fn specs() -> Vec<CommandSpec> {
             "Keep Shared Points Together",
             [],
             None,
-            "{enabled?: bool (default: the opposite of now)} Keep Shared Points Together: whether anchors coincident (within the Shared Edge Merge Tool's `tolerance`) with one that Slide Anchor Along Path, Extend Path or Set Anchor moves move with it, on any editable path (the `together` option of tool `sharedEdge`, kept with the preferences; off by default) → {enabled}",
+            "{enabled?: bool (default: the opposite of now)} Keep Shared Points Together: whether anchors coincident (within the Shared Edge Merge Tool's `tolerance`) with one that Slide Anchor Along Path, Extend Path or Set Anchor moves move with it, on any editable path, in isolation mode any in the isolated object (the `together` option of tool `sharedEdge`, kept with the preferences; off by default) → {enabled}",
             always,
             move_points_together
         ),
@@ -101,8 +101,8 @@ fn move_points_together(s: &mut Session, p: &Value) -> Result<Value> {
 /// Anchors to move along with others: each with how far.
 pub(super) type SharedPoints = Vec<(NodeId, AnchorRef, Vec2)>;
 
-/// With Keep Shared Points Together on, the anchors of editable paths coincident with an anchor
-/// that `changed` (paths in their new form) moves, and not moving themselves. Subpaths whose
+/// With Keep Shared Points Together on, the anchors of editable paths (in isolation mode, those in
+/// the isolated object) coincident with an anchor that `changed` (paths in their new form) moves, and not moving themselves. Subpaths whose
 /// anchors `changed` adds or removes move none: their anchors stay put.
 pub(super) fn shared_points<'a>(s: &Session, changed: impl IntoIterator<Item = (NodeId, &'a PathData)>) -> Result<SharedPoints> {
     let options = s.tool_options_of(ID);
@@ -110,7 +110,8 @@ pub(super) fn shared_points<'a>(s: &Session, changed: impl IntoIterator<Item = (
         return Ok(vec![]);
     }
     let tol = options["tolerance"].as_f64().unwrap_or(pt::COINCIDENCE);
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let d = &st.doc;
     let mut moved: BTreeSet<(NodeId, AnchorRef)> = BTreeSet::new();
     let mut from: Vec<(Point, Vec2)> = vec![];
     for (id, new) in changed {
@@ -127,7 +128,7 @@ pub(super) fn shared_points<'a>(s: &Session, changed: impl IntoIterator<Item = (
         return Ok(out);
     }
     from.sort_by(|a, b| a.0.x.total_cmp(&b.0.x));
-    let editable = d.editable();
+    let editable = st.editable_in_isolation();
     d.walk(|n| {
         let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
         if !editable(n.id) {

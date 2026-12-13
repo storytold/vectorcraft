@@ -12,8 +12,9 @@
 
 use craft::color_ui::ui::{ChannelRow, ChannelUnit};
 use craft::theme::Srgba;
-use craft::ui::contract::Bind;
+use craft::ui::contract::{Bind, ShowContainer as _};
 use craft::ui::dialog::DialogId;
+use craft::ui::form::FieldGroup;
 use craft::ui::patterns::form_dialogs::{CustomContext, DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::Label;
 use serde_json::{Value, json};
@@ -218,12 +219,14 @@ fn track(key: &str, x: f32) -> Srgba {
     Srgba::from(c32(&c))
 }
 
-/// The channel rows of the current mode.
+/// The channel rows of the current mode. Their labels share one column, so the sliders start at one x.
 fn channels(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut CustomContext) -> egui::Response {
     super::form::stacked(ui, fields, |ui, fields| {
-        for (key, label) in mode(fields).channels {
-            percent_row(ui, fields, key, tl!(label), |x| track(key, x));
-        }
+        FieldGroup::new(tl!("Channels")).show(ui, |ui, _| {
+            for (key, label) in mode(fields).channels {
+                percent_row(ui, fields, key, tl!(label), |x| track(key, x));
+            }
+        });
     })
 }
 
@@ -444,6 +447,47 @@ mod tests {
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo + 1);
         // #808080 holds less than 50% black, so taking 50% away leaves none.
         assert_eq!(fill_hex(&app, id), "#ffffff");
+    }
+
+    /// The channel labels share one column: in each mode the sliders start at one x and end at one x, whatever the
+    /// length of their own labels.
+    #[test]
+    fn channel_sliders_share_both_edges_in_each_mode() {
+        use craft::ui::contract::Role;
+
+        use crate::tests::panel_harness::Panel;
+
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 900.0));
+        open(&mut panel.app());
+        panel.frame();
+        for (mode, channels) in [("rgb", &["Red", "Green", "Blue"][..]), ("cmyk", &["Cyan", "Magenta", "Yellow", "Black"][..])] {
+            let ctx = panel.ctx().clone();
+            set(&panel.app(), &ctx, "mode", json!(mode));
+            panel.frame();
+            panel.frame();
+            let first = panel.rect_role(channels[0], Role::SLIDER);
+            for name in channels {
+                let slider = panel.rect_role(name, Role::SLIDER);
+                assert!(
+                    (slider.left() - first.left()).abs() < 0.5,
+                    "{mode}: {name} starts at x {}, {} at x {}",
+                    slider.left(),
+                    channels[0],
+                    first.left()
+                );
+                assert!(
+                    (slider.right() - first.right()).abs() < 0.5,
+                    "{mode}: {name} ends at x {}, {} at x {}",
+                    slider.right(),
+                    channels[0],
+                    first.right()
+                );
+            }
+        }
     }
 
     #[test]

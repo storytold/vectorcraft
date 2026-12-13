@@ -1311,6 +1311,59 @@ mod tests {
         assert_eq!(face(&panel, tl!("Start arrowhead")).as_deref(), Some(tl!("Custom")), "a head with a blank name reads Custom");
     }
 
+    /// Whether the latest frame paints the Profile select's tooltip.
+    fn shows_profile_tip(panel: &Panel) -> bool {
+        let tip = crate::i18n::fmt(tl!("Variable Width Profile: {profile}"), &[("profile", tl!("Uniform"))]);
+        panel.texts().iter().any(|(text, _)| *text == tip)
+    }
+
+    /// Lets the tooltip delay pass and settles the frames after it.
+    fn rest(panel: &mut Panel) {
+        panel.advance(2.0);
+        panel.frame();
+        panel.frame();
+    }
+
+    /// A click on the Profile select's face opens its list, and the select's tooltip stays hidden over the open list
+    /// while the pointer rests on the face, and after Escape closes the list.
+    #[test]
+    fn a_click_that_opens_the_profile_list_hides_its_tooltip() {
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        panel.hover(tl!("Profile"));
+        rest(&mut panel);
+        assert!(shows_profile_tip(&panel), "a rest on the select shows its tooltip");
+
+        panel.click(tl!("Profile"));
+        rest(&mut panel);
+        assert!(panel.shows(tl!("Lens")), "the click opens the list");
+        assert!(!shows_profile_tip(&panel), "the tooltip stays hidden over the open list");
+
+        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+        rest(&mut panel);
+        assert!(!panel.shows(tl!("Lens")), "Escape closes the list");
+        assert!(!shows_profile_tip(&panel), "the tooltip stays hidden after the list closes while the pointer rests on the face");
+    }
+
+    /// A Profile list opened with Space hides the tooltip the keyboard showed on the focused select.
+    #[test]
+    fn a_profile_list_opened_with_space_hides_its_tooltip() {
+        let (app, _) = profiled_line(None);
+        let mut panel = Panel::new(app, show);
+        // Tab away and back, so the focus on the select came from the keyboard.
+        panel.focus(tl!("Profile"));
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+        panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
+        assert!(panel.focused(tl!("Profile")), "Shift+Tab brings the focus back to the select");
+        rest(&mut panel);
+        assert!(shows_profile_tip(&panel), "the keyboard on the select shows its tooltip");
+
+        panel.key(egui::Key::Space, egui::Modifiers::NONE);
+        rest(&mut panel);
+        assert!(panel.shows(tl!("Lens")), "Space opens the list");
+        assert!(!shows_profile_tip(&panel), "the tooltip hides while the list is open");
+    }
+
     /// A line with weight 6 whose stroke has `profile` (a list of width points, or a profile id), or the uniform one.
     fn profiled_line(profile: Option<Value>) -> (VectorcraftApp, Value) {
         let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());

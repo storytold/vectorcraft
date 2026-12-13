@@ -62,7 +62,7 @@ pub mod overprint;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
-pub use pixels::{GraySource, MAX_RASTER_ALLOC, PixelPick, header_size};
+pub use pixels::{DarknessAndAlpha, GraySource, MAX_RASTER_ALLOC, PixelPick, header_size};
 pub mod placed_document;
 pub mod plugin_data;
 pub mod ppi;
@@ -99,8 +99,8 @@ pub(crate) mod skip;
 
 pub use appearance::StrokeGradientMode;
 pub use appearance::{
-    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PressureProfile,
-    ProfilePreset, SavedProfile, StrokeAlign, StrokeLayer, WidthProfile,
+    AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, Dash, Effect, FillLayer, LineCap, LineJoin, PaintSources,
+    PressureProfile, ProfilePreset, SavedProfile, StrokeAlign, StrokeLayer, WidthProfile,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -389,6 +389,11 @@ pub struct Document {
     /// is set, so documents without any pay nothing for them.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dimensions: bool,
+    /// The SVG this document was opened from gave its root `width` in points (`216pt`): while
+    /// the document is in Points, an SVG export without `units` writes its size in `pt`, not as
+    /// bare numbers a browser reads as pixels (#11605). Native files keep it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub svg_size_in_points: bool,
     /// Where each node is in the tree, for lookups by id ([`id_index`]): a cache, never saved.
     #[serde(skip)]
     index: id_index::IdIndex,

@@ -368,6 +368,9 @@ struct Found {
     path: String,
     size: u64,
     modified: Option<u64>,
+    /// `modified` when it had settled ([`settled`]) as the file was found, before any of its bytes
+    /// were read.
+    settled: Option<u64>,
     /// Read when telling whether it changed needed them.
     bytes: Option<Vec<u8>>,
     /// `path` relative to the folder of [`LinkBase::relative`], when [`locate`] had that file.
@@ -417,7 +420,7 @@ impl Found {
 
     /// [`Self::link`] with the bytes' hash already taken.
     fn link_hashed(&self, hash: String, base: &LinkInfo) -> LinkInfo {
-        LinkInfo { size: Some(self.size), modified: self.modified, hash: Some(hash), ..self.moved(base) }
+        LinkInfo { size: Some(self.size), modified: self.settled, hash: Some(hash), ..self.moved(base) }
     }
 
     /// `base` pointing at this file. A file found away from `base`'s path takes its relative path
@@ -431,21 +434,72 @@ impl Found {
     }
 }
 
-/// The link to the file at `path` whose bytes were just read.
+/// The link to the file at `path` whose bytes were just read. It keeps the file's modification time
+/// when that time has settled ([`settled`]) and the file still has the size of `bytes`.
 pub(crate) fn link_info(path: &str, bytes: &[u8]) -> LinkInfo {
     let path = absolute_path(path);
+    let size = bytes.len() as u64;
     LinkInfo {
-        size: Some(bytes.len() as u64),
-        modified: file_stamp(&path).and_then(|(_, m)| m),
+        size: Some(size),
+        modified: settled(file_stamp(&path).filter(|(now, _)| *now == size).and_then(|(_, m)| m)),
         hash: Some(hash_bytes(bytes)),
         ..LinkInfo::new(path)
     }
 }
 
+/// How long after a file's modification time (ms) a link keeps that time. File systems store
+/// modification times in coarse steps (2 s on FAT and exFAT, 1 s on HFS+, the clock tick on NTFS
+/// and ext4), and a write in the same step as the one before it can leave a file with the same size
+/// and time and different content.
+#[cfg(not(target_arch = "wasm32"))]
+const STAMP_SETTLE_MS: u64 = 2_000;
+
+/// `modified`, a file's modification time read just now, when at least [`STAMP_SETTLE_MS`] have
+/// passed since it; `None` for a newer time or one in the future. A link without a time has its
+/// file's content compared by [`probe`].
+#[cfg(not(target_arch = "wasm32"))]
+fn settled(modified: Option<u64>) -> Option<u64> {
+    #[cfg(test)]
+    let set = test_clock::NOW.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    let set = None;
+    let now = match set {
+        Some(now) => now,
+        None => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as u64,
+    };
+    modified.filter(|m| now >= m.saturating_add(STAMP_SETTLE_MS))
+}
+
+/// The time [`settled`] compares with on this thread (ms since the Unix epoch), set by tests.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    thread_local! {
+        pub(crate) static NOW: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) struct Clock(Option<u64>);
+
+    pub(crate) fn at(now: u64) -> Clock {
+        Clock(NOW.replace(Some(now)))
+    }
+
+    impl Drop for Clock {
+        fn drop(&mut self) {
+            NOW.set(self.0);
+        }
+    }
+}
+
+/// The web build has no file times.
+#[cfg(target_arch = "wasm32")]
+fn settled(modified: Option<u64>) -> Option<u64> {
+    modified
+}
+
 /// The file at `path` when there is one.
 fn found_at(path: String) -> Option<Found> {
     let (size, modified) = file_stamp(&path)?;
-    Some(Found { path, size, modified, bytes: None, relative: None })
+    Some(Found { path, size, modified, settled: settled(modified), bytes: None, relative: None })
 }
 
 /// Where the file of `link` (of a document looking from `base`) is: at its path, else at its
@@ -610,8 +664,9 @@ fn refused(link: &LinkInfo, doc_path: Option<&str>) -> Option<craft_docpath::Ref
 }
 
 /// Where the file of group `g` (of a document looking from `base`) is and whether it still has
-/// the content shown. Its bytes are read only when its size or modification time changed. An image
-/// placed from a DCS file is modified when one of its plate files of their own changed.
+/// the content shown. Its bytes are read when its size or modification time changed, or when the
+/// link keeps no time (it was read within [`STAMP_SETTLE_MS`] of the file's modification). An
+/// image placed from a DCS file is modified when one of its plate files of their own changed.
 fn probe(g: &Group, base: LinkBase) -> (Status, Option<Found>) {
     #[cfg(test)]
     probe_gate::hold(&g.link.path);
@@ -652,7 +707,7 @@ fn missing(g: &Group, base: LinkBase) -> bool {
 }
 
 /// Is image `key` of `d` showing its preview (its file not read)?
-fn previewing(d: &Document, key: &str) -> bool {
+pub(crate) fn previewing(d: &Document, key: &str) -> bool {
     d.images.get(key).is_none_or(ImageBlob::is_proxy)
 }
 
@@ -3627,6 +3682,34 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, write};
+
+    #[test]
+    fn link_times_are_trusted_only_after_the_settle_interval() {
+        let _clock = test_clock::at(10_000);
+        assert_eq!(settled(Some(8_000)), Some(8_000));
+        assert_eq!(settled(Some(8_001)), None);
+        assert_eq!(settled(Some(10_001)), None);
+        assert_eq!(settled(None), None);
+        {
+            let _nested = test_clock::at(20_000);
+            assert_eq!(settled(Some(10_001)), Some(10_001));
+        }
+        assert_eq!(settled(Some(10_001)), None, "the previous clock is restored");
+    }
+
+    #[test]
+    fn a_link_keeps_a_settled_time_only_for_the_bytes_size() {
+        let dir = Folder::new("link-info-size");
+        let path = dir.file("pic.png");
+        let bytes = png(40, 20, RED);
+        write(&path, &bytes);
+        crate::tests::links::settle(&path);
+        let _clock = test_clock::at(1_700_000_010_000);
+        assert!(link_info(&path, &bytes).modified.is_some());
+        assert_eq!(link_info(&path, &bytes[..bytes.len() - 1]).modified, None);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(link_info(&path, &bytes).modified, None);
+    }
 
     #[test]
     fn groups_of_one_file_share_one_decoded_image() {

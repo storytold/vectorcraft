@@ -622,10 +622,11 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
         let (g, runs) = padded_on(g, bounds)?;
         let g = &*g;
         let frame = Frame::new(g, bounds);
+        let mixed = as_drawn(&g.gradient, d);
         match to {
-            GradientTo::Mesh => vec![Node::new(d.alloc_id(), NodeKind::Mesh(frame.mesh(&g.gradient)))],
+            GradientTo::Mesh => vec![Node::new(d.alloc_id(), NodeKind::Mesh(frame.mesh(&mixed)))],
             GradientTo::Objects(n) => frame
-                .pieces(&g.gradient, n as usize, runs)
+                .pieces(&mixed, n as usize, runs)
                 .into_iter()
                 .map(|(shape, (color, opacity))| {
                     let fill = FillLayer { opacity, overprint: f.overprint, ..FillLayer::new(Paint::solid(color)) };
@@ -1381,34 +1382,47 @@ fn tile_art(d: &mut Document, l: &Node, f: &FillLayer, tiles: &[Node]) -> Option
     Some(art)
 }
 
-/// The colour and opacity gradient fill `g` paints at a document point of an object whose box is
-/// `bounds`, as the canvas draws it (the end colours continue past the ends). Colours stay in the
-/// color model their stops share; display RGB where models differ. Freeform points mix in the
-/// model they share ([`vectorcraft_color::Freeform::model_field`]); where their models differ, the
-/// RGB color they mix to is stored as the document `doc` stores it, the way `paint.setFill` stores
-/// an RGB color ([`super::paint::stored_color`]). In a CMYK document those points mix in display
-/// RGB through the document's own profiles, and the mixed color is taken into the document's RGB
-/// space before it is stored.
+/// The color and opacity gradient fill `g` paints at a document point of an object whose box is
+/// `bounds`, with the end colors continuing past the ends. In an RGB document, stops keep their
+/// shared color model, or mix in display RGB when their models differ. In a CMYK document,
+/// expanded stops (including generated midpoint colors) that are not all CMYK or all gray, or
+/// that a method other than Classic mixes, separate through the document's own profiles and mix
+/// as inks ([`as_drawn`]). Freeform points mix in their shared model in either document mode
+/// ([`vectorcraft_color::Freeform::model_field`]). When their models differ, a CMYK document
+/// separates the points through its own profiles and mixes the inks; an RGB document mixes them
+/// in display RGB.
 pub(crate) fn gradient_sampler<'a>(g: &'a GradientPaint, bounds: Rect, doc: &Document) -> Box<dyn Fn(Point) -> (Color, f32) + 'a> {
     if g.gradient.kind == GradientKind::Freeform {
         let b = bounds.abs();
-        let (freeform, scale) = (g.freeform_on(b), spread_scale(b));
+        let (mut freeform, scale) = (g.freeform_on(b), spread_scale(b));
         if freeform.shared_model().is_none()
             && let Some(to) = super::paint::StoreIn::document(doc)
         {
-            let cms = to.cms().clone();
-            let mixed = freeform.field_with(scale, &|c| cms.display_rgb(c));
-            return Box::new(move |p| {
-                let (srgb, a) = mixed.sample(p);
-                let [r, g, b] = cms.srgb_to_rgb(srgb);
-                (super::paint::stored_color(Some(&to), Color::rgb(r, g, b)), a)
-            });
+            let (cms, intent) = (to.cms(), to.cms().settings().intent);
+            for p in &mut freeform.to_mut().points {
+                let [c, m, y, k] = cms.to_cmyk(&p.color, intent);
+                p.color = Color::cmyk(c, m, y, k);
+            }
         }
         let field = freeform.model_field(scale);
         return Box::new(move |p| field.sample(p));
     }
-    let (geom, spread) = (g.resolve(bounds), g.gradient.spreader());
-    Box::new(move |p| g.gradient.sample_keep_model(spread(geom.param_at(g.gradient.kind, p)) as f32))
+    let (geom, spread, kind) = (g.resolve(bounds), g.gradient.spreader(), g.gradient.kind);
+    let mixed = as_drawn(&g.gradient, doc);
+    Box::new(move |p| mixed.sample_keep_model(spread(geom.param_at(kind, p)) as f32))
+}
+
+/// Gradient `g` as the canvas mixes its colors in document `d`: in a CMYK document, its stops
+/// separated through the document's own profiles and mixed as inks where they would not already
+/// mix that way ([`vectorcraft_color::Gradient::in_inks`]); otherwise `g` as it is.
+fn as_drawn<'g>(g: &'g Gradient, d: &Document) -> std::borrow::Cow<'g, Gradient> {
+    use std::borrow::Cow;
+    if g.mixes_as_inks() {
+        return Cow::Borrowed(g);
+    }
+    let Some(to) = super::paint::StoreIn::document(d) else { return Cow::Borrowed(g) };
+    let (cms, intent) = (to.cms(), to.cms().settings().intent);
+    g.in_inks(|c| cms.to_cmyk(c, intent)).map_or(Cow::Borrowed(g), Cow::Owned)
 }
 
 /// For stops repeated by [`padded_on`]: where along the vector (0 to 1) their first run starts and

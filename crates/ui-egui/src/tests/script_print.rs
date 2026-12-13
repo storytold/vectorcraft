@@ -13,6 +13,7 @@ use vectorcraft_engine::Session;
 use super::script_dialogs::{cancel, confirm, fields, is_open, pump, set};
 use crate::dialogs::script_run::{self, PRINT_BY_PERSON, PRINT_ENABLE_DELAY_SECS, PRINT_KIND, PRINTS_DROPPED, PrintAnswer, ScriptPrint};
 use crate::print::{PrintJob, PrintService, Printer};
+use crate::script_palettes::PaletteWindow;
 use crate::{Services, VectorcraftApp, menus, script_runs};
 
 /// What the service was sent: (printer, title, bytes).
@@ -184,6 +185,20 @@ fn a_scripts_print_job_is_sent_only_when_the_person_clicks_print() {
     }
     assert_eq!(sent.borrow().len(), 1, "a job is sent once");
     assert!(!asking(&app));
+}
+
+/// A palette an earlier run left open beside the documents does not keep the question from opening.
+#[test]
+fn the_question_opens_while_a_palette_is_open() {
+    let (mut app, sent, _) = print_app(true);
+    run(&mut app, "#targetengine tools\nvar p = new Window('palette', 'Tools'); p.add('button', undefined, 'Go'); p.show();");
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::script_palettes::show(&mut app, &ctx);
+    assert!(is_open::<PaletteWindow>(&app), "the palette stays open after its run");
+    run(&mut app, PRINT_TO_LAB);
+    assert!(asking(&app), "the question opens beside the palette");
+    assert!(is_open::<PaletteWindow>(&app), "the palette stays open");
+    assert!(sent.borrow().is_empty(), "nothing is sent before the person answers");
 }
 
 /// Enter does not print, and Print takes no click until [`PRINT_ENABLE_DELAY_SECS`] after the
@@ -678,4 +693,25 @@ fn space_on_the_focused_print_button_prints() {
     key(&mut app, later + 0.2, egui::Key::Space);
     assert!(!asking(&app));
     assert_eq!(sent.borrow().len(), 1);
+}
+
+/// The first Tab gives Print the keyboard focus on every OS the footer orders its buttons for:
+/// Enter on it leaves the question open, and Space on it prints.
+#[test]
+fn tab_reaches_print_first_on_every_os() {
+    use craft::host::target::Os;
+    for os in [Os::Windows, Os::Mac, Os::Linux] {
+        for (press, prints) in [(egui::Key::Enter, false), (egui::Key::Space, true)] {
+            let (mut app, sent, _) = print_app(true);
+            craft::ui::testing::windows::set_os(&app.ui_ctx.clone().unwrap(), os);
+            run(&mut app, PRINT_TO_LAB);
+            frame(&mut app, 10.0, vec![]);
+            let later = 10.0 + PRINT_ENABLE_DELAY_SECS + 0.1;
+            frame(&mut app, later, vec![]);
+            key(&mut app, later + 0.1, egui::Key::Tab);
+            key(&mut app, later + 0.2, press);
+            assert_eq!(asking(&app), !prints, "{press:?} after Tab on {os:?}");
+            assert_eq!(sent.borrow().len(), usize::from(prints), "{press:?} after Tab on {os:?}");
+        }
+    }
 }

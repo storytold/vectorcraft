@@ -31,7 +31,8 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, TabAlign, Tab
 use crate::VectorcraftApp;
 use crate::canvas::rulers::{general_lengths, unit_kind};
 
-const ALIGNS: [(TabAlign, &str); 4] = [(TabAlign::Left, "⇥"), (TabAlign::Center, "⇹"), (TabAlign::Right, "⇤"), (TabAlign::Decimal, ".⇥")];
+/// Each alignment button's symbol. The interface fonts have a glyph for every character of these.
+const ALIGNS: [(TabAlign, &str); 4] = [(TabAlign::Left, "⇥"), (TabAlign::Center, "↔"), (TabAlign::Right, "⇤"), (TabAlign::Decimal, ".⇥")];
 
 /// The name of alignment `a`'s button: its tool tip and what screen readers call it. A line of
 /// vertical type runs from top to bottom, so in vertical type a Left stop is named Top-Justified

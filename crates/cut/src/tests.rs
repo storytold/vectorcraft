@@ -82,6 +82,15 @@ fn paths_inside_groups_and_compound_paths_are_collected_and_other_kinds_are_name
     let design = collect(&[&roughened], 0.1).unwrap();
     assert_eq!(design.paths.len(), 1);
     assert!(design.warnings.iter().any(|w| w.starts_with("effects")), "{:?}", design.warnings);
+    // So does a fill's effect, and not a hidden fill's.
+    for visible in [true, false] {
+        roughened.appearance = vectorcraft_doc::Appearance::default_art().into();
+        let fill = roughened.appearance.fill_mut().unwrap();
+        fill.effects = vec![effect(true)];
+        fill.visible = visible;
+        let warnings = collect(&[&roughened], 0.1).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w.starts_with("effects")), visible, "{warnings:?}");
+    }
 
     // An enabled opacity mask leaves the path whole, with one warning for all masked paths.
     let mut masked = square(15, 0.0, 0.0, 10.0);

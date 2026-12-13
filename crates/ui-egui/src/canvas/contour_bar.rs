@@ -74,7 +74,11 @@ pub(super) fn contour_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasS
     let selection = egui::Rect::from_points(&space.view.quad(b));
     // The gap is part of the anchor, so the bar keeps it above the selection and below it after a flip.
     let hung = selection.expand2(vec2(0.0, gap));
-    let area = space.view.rect.shrink(gap);
+    let area = super::bar_area(app, ui, space.view.rect);
+    // A canvas this small has no room for the bar.
+    if !area.is_positive() {
+        return;
+    }
     let corner_entries = [Entry::new(SHARP, tl!("Sharp")), Entry::new(ROUND, tl!("Round")), Entry::new(SQUARE, tl!("Square"))];
 
     let mut run: Option<(&str, Value)> = None;

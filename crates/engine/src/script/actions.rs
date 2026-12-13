@@ -25,7 +25,8 @@ use std::rc::Rc;
 use serde_json::{Map, Value, json};
 use vectorcraft_js::{Data, HostError, HostMember};
 
-use super::{Host, Link, command, current, refused_to_scripts};
+use super::{Host, Link, command_value, current, refused_to_scripts};
+use crate::cmd::fileio::save_without_file;
 
 /// The most actions a run's request may carry.
 pub const MAX_ACTIONS: usize = 4096;
@@ -273,7 +274,11 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         let start = Start { active, picks, batch: s.artboard };
         let params = on_active_artboard(&h.session.borrow(), &start, &s.id, &s.params);
         let outer = h.session.borrow_mut().set_replaying(true);
-        let r = command(h, &s.id, &params);
+        // A save step that writes no file fails, as when the panel plays the action.
+        let r = command_value(h, &s.id, &params).and_then(|(_, reply)| match save_without_file(&s.id, &reply) {
+            Some(reason) => Err(HostError::Error(reason.to_string())),
+            None => Ok(()),
+        });
         h.session.borrow_mut().set_replaying(outer);
         super::dom::forget_removed(h)?;
         if let Err(e) = r {

@@ -13,7 +13,7 @@ use craft::behavior::Mixed;
 use craft::behavior::item_source::keyed;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, CollectionEvent, FieldLayout, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout_components::{Row, Stack};
@@ -247,10 +247,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let entries = blend_entries();
     let target = super::transparency_target(app);
     let mut opacity = None;
-    Row::new().show(ui, |ui, _| {
-        Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend).policy(EditPolicy::OnCommit), &entries).enabled(has).show(ui);
+    Row::new().fill_width().show(ui, |ui, _| {
+        Select::new(tl!("Blend Mode"), Bind::bound_mixed(&mut shown_blend).policy(EditPolicy::OnCommit), &entries)
+            .sizing(Sizing::FillWidth)
+            .enabled(has)
+            .show(ui);
         opacity = Field::new(tl!("Opacity"))
-            .layout(FieldLayout::Line)
             .sizing(Sizing::Content)
             .show(ui, |ui, _| {
                 NumberField::new(tl!("Opacity"), Bind::given(op.map(|o| f64::from(o) * 100.0)))
@@ -442,6 +444,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::panel_docking::PANEL_MIN_WIDTH;
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
     use vectorcraft_engine::Session;
@@ -536,6 +539,37 @@ mod tests {
         assert_eq!(labels.len(), 1, "one Opacity label painted before the field at {field:?}: {:?}", panel.texts());
     }
 
+    /// At a panel's width the Blend Mode select, the Opacity label and the Opacity field sit on one line inside the
+    /// panel, and the label and the blend mode are painted whole, not cut to an ellipsis.
+    #[test]
+    fn opacity_label_and_blend_mode_are_painted_whole_on_one_line() {
+        for (selected, width) in [(false, 300.0), (false, PANEL_MIN_WIDTH), (true, PANEL_MIN_WIDTH), (true, 300.0)] {
+            let mut app = new_app();
+            if selected {
+                run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20}));
+            }
+            let mut panel = Panel::new(app, show);
+            panel.room(egui::vec2(width, 600.0));
+            panel.frame();
+            panel.frame();
+            let at = format!("object selected: {selected}, {width} pt wide");
+            let texts = panel.texts();
+            let cut: Vec<_> = panel.elided_texts().into_iter().filter(|t| matches!(t.trim_end_matches(':'), "Opacity" | "Normal")).collect();
+            assert!(cut.is_empty(), "{at}: the Opacity label and the blend mode are painted whole: cut {cut:?} of {texts:?}");
+            let label =
+                texts.iter().find(|(t, _)| t.trim_end_matches(':') == "Opacity").unwrap_or_else(|| panic!("{at}: no Opacity label: {texts:?}")).1;
+            let (blend, field) = (panel.rect_role("Blend Mode", Role::COMBO_BOX), panel.rect_role("Opacity", Role::SPIN_BUTTON));
+            assert!(
+                blend.right() <= label.left() && label.right() <= field.left(),
+                "{at}: the select, the label and the field: {blend:?} {label:?} {field:?}"
+            );
+            assert!(field.right() <= width + 0.5, "{at}: the field stays inside the panel: {field:?}");
+            for r in [blend, label] {
+                assert!((r.center().y - field.center().y).abs() <= 2.0, "{at}: {r:?} sits on the field's line: {field:?}");
+            }
+        }
+    }
+
     #[test]
     fn panel_in_mask_editing_mode_shows_and_edits_the_masked_object() {
         let mut app = new_app();
@@ -573,6 +607,44 @@ mod tests {
         panel.frame();
         assert!(panel.shows("Make Mask"));
         assert!(panel.app().session.active().unwrap().doc.mask_edit.is_none());
+    }
+
+    /// The row of the art and mask thumbnails keeps room for the corner brackets round the thumbnail being edited: all
+    /// four brackets are drawn whole inside their clip, not cut to two specks between the thumbnails, for an object
+    /// without a mask, for a masked object and while its mask is being edited.
+    #[test]
+    fn the_mask_row_draws_the_brackets_round_the_edited_thumbnail_whole() {
+        let rectangle =
+            |app: &mut VectorcraftApp, x| run_cmd(app, "shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20}))["id"].clone();
+        let brackets = |panel: &mut Panel| {
+            let row = panel.rect("Opacity mask thumbnails").expand(8.0);
+            panel
+                .clipped_shapes()
+                .into_iter()
+                .filter(|(_, shape)| matches!(shape, egui::Shape::Path(path) if !path.closed && path.points.len() == 3))
+                .map(|(clip, shape)| (clip, shape.visual_bounding_rect()))
+                .filter(|(_, bounds)| row.contains_rect(*bounds))
+                .collect::<Vec<_>>()
+        };
+        let mut plain = new_app();
+        rectangle(&mut plain, 10);
+        let mut masked = new_app();
+        let object = rectangle(&mut masked, 10);
+        let art = rectangle(&mut masked, 12);
+        run_cmd(&mut masked, "transparency.makeOpacityMask", json!({"ids": [object, art]}));
+        run_cmd(&mut masked, "select.set", json!({"ids": [object]}));
+        let mut editing = new_app();
+        rectangle(&mut editing, 10);
+        run_cmd(&mut editing, "transparency.makeOpacityMask", json!({}));
+        for (case, app) in [("no mask", plain), ("a mask", masked), ("editing the mask", editing)] {
+            let mut panel = Panel::new(app, show);
+            panel.frame();
+            let marks = brackets(&mut panel);
+            assert_eq!(marks.len(), 4, "{case}: four corner brackets mark the edited thumbnail: {marks:?}");
+            for (clip, bounds) in &marks {
+                assert!(clip.contains_rect(*bounds), "{case}: the bracket {bounds:?} is drawn whole inside its clip {clip:?}");
+            }
+        }
     }
 
     /// Picking other gradient mesh points (which gives the document no new revision) shows their

@@ -7,7 +7,7 @@ use craft::ui::contract::Bind;
 use craft::ui::contract::overlay::{FloatPlace, Place as OverlayPlace};
 use craft::ui::dialog::DialogId;
 use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, ParamDialog, ParamLayout, ParamResult};
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{Env, Label};
 use serde_json::{Map, Value};
 use vectorcraft_doc::{Document, Selection, Unit};
 use vectorcraft_effects::{MAP_ART, MAP_INVISIBLE, MAP_SHADE, MapSurface, is_classic_three_d};
@@ -197,18 +197,18 @@ pub(crate) fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String>
     let footer_effect = effect.clone();
     // The canvas of the current window: the gizmo and the droppers work there while the dialog is open.
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
-    // At the window's end edge from the canvas's top (the right edge, or the left one in a right-to-left interface),
-    // where the 3D panel docks, so the dialog leaves the art the gizmo turns in view.
+    // At the canvas's top, a section's gap in from the window's end edge (the right edge, or the left one in a
+    // right-to-left interface), where the 3D panel docks, so the dialog leaves the art the gizmo turns in view.
     let rtl = app.ui_direction().is_rtl();
-    let (edge, align) = if rtl { (ctx.content_rect().left(), egui::Align2::LEFT_TOP) } else { (ctx.content_rect().right(), egui::Align2::RIGHT_TOP) };
+    let window = ctx.content_rect().shrink2(egui::vec2(Env::of_root(&ctx).tokens.space.gap.section, 0.0));
+    let (edge, align) = if rtl { (window.left(), egui::Align2::LEFT_TOP) } else { (window.right(), egui::Align2::RIGHT_TOP) };
     let beside = app.canvas_view().map(|v| egui::pos2(edge, v.rect.top()));
     let dialog = HostedParamDialog::new(&ctx, "effect.dialog", fields, move |f| {
         let rows = revolve::params(&read(&build_data), f, Place::Dialog);
         let reset = revolve::reset_all_button(&footer_effect, f).or_else(|| super::three_d_classic::map_done_button(f));
-        let hint = hint_for(&footer_effect, f.bool("preview").unwrap_or(false), f);
         let dialog = ParamDialog::new("effect.dialog", title.clone(), rows).values(Bind::bound(f)).previews(true).layout(ParamLayout::Stacked);
         let dialog = match reset {
-            Some(reset) => dialog.extra_buttons(vec![reset]).footer_note(hint),
+            Some(reset) => dialog.extra_buttons(vec![reset]),
             None => dialog,
         };
         let dialog = match beside {
@@ -316,14 +316,14 @@ pub(crate) fn gizmo_shown(app: &VectorcraftApp) -> bool {
     peek(app, HostedParamDialog::is_previewing).unwrap_or(false)
 }
 
-/// The hint the status bar and the dialog show; `None` when no 3D dialog is open.
+/// The hint the help bar shows; `None` when no 3D dialog is open.
 pub(crate) fn hint(app: &VectorcraftApp) -> Option<&'static str> {
     let effect = app.three_d_dialog.as_ref()?.effect.clone();
     peek(app, |d| hint_for(&effect, d.is_previewing(), d.fields()))
 }
 
 /// The hint for `effect` with the dialog's `fields`: the gizmo's use while Preview is on and the page has one.
-pub(crate) fn hint_for(effect: &str, previewing: bool, fields: &DialogFields) -> &'static str {
+fn hint_for(effect: &str, previewing: bool, fields: &DialogFields) -> &'static str {
     let lighting = fields.text("__page") == Some("lighting");
     let lit = if is_classic_three_d(effect) {
         matches!(fields.text("surface"), Some("diffuse" | "plastic"))
@@ -814,8 +814,15 @@ mod place_tests {
     use super::*;
     use serde_json::json;
 
-    /// The dialog opens at the window's end edge, where the 3D panel docks: the right edge, or the left one in a
-    /// right-to-left interface.
+    /// The rect of the one dialog shown.
+    fn dialog_rect(h: &ThreeD) -> egui::Rect {
+        let dialogs = h.fixture.by_role(craft::ui::contract::Role::DIALOG);
+        assert_eq!(dialogs.len(), 1, "the 3D dialog is the one dialog shown");
+        dialogs[0].rect
+    }
+
+    /// The dialog opens a section's gap in from the window's end edge, where the 3D panel docks: the right edge, or
+    /// the left one in a right-to-left interface.
     #[test]
     fn the_dialog_opens_at_the_end_edge_of_the_window() {
         for rtl in [false, true] {
@@ -830,11 +837,42 @@ mod place_tests {
             let window = h.fixture.ctx().content_rect();
             let (ok, cancel) = (h.target("OK").rect, h.target("Cancel").rect);
             let middle = window.center().x;
+            let dialog = dialog_rect(&h);
+            let gap = if rtl { dialog.left() - window.left() } else { window.right() - dialog.right() };
+            let section = Env::of_root(h.fixture.ctx()).tokens.space.gap.section;
+            assert!((gap - section).abs() < 1.0, "rtl {rtl}: {dialog:?} stands {gap} from the edge of {window:?}, not {section}");
             if rtl {
                 assert!(ok.right() < middle && cancel.right() < middle, "rtl: OK {ok:?} and Cancel {cancel:?} are in the left half of {window:?}");
             } else {
                 assert!(ok.left() > middle && cancel.left() > middle, "ltr: OK {ok:?} and Cancel {cancel:?} are in the right half of {window:?}");
             }
         }
+    }
+
+    /// Every page of a 3D effect's dialog takes its width from its rows and buttons: the help bar's hint, long in
+    /// German, and Map Art's flat view do not widen it. A third of the window leaves the art the gizmo turns in view.
+    #[test]
+    fn every_page_of_the_dialog_is_as_wide_as_its_rows() {
+        use vectorcraft_effects::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, EXTRUDE};
+        for effect in [EXTRUDE, CLASSIC_EXTRUDE, CLASSIC_ROTATE] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.session.prefs.interface_language = "de".to_owned();
+            app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+            app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap();
+            let mut h = ThreeD::new(app);
+            h.settle();
+            h.open(json!({"effect": effect, "item": null}));
+            let window = h.fixture.ctx().content_rect();
+            let mut pages: Vec<_> = revolve::pages(effect, Place::Dialog).into_iter().map(|(page, _)| page).collect();
+            if vectorcraft_effects::takes_map_art(effect) {
+                pages.push(MAP_ART_PAGE);
+            }
+            for page in pages {
+                h.set("__page", json!(page));
+                let dialog = dialog_rect(&h);
+                assert!(dialog.width() <= window.width() / 3.0, "{effect} {page}: {dialog:?} in {window:?}");
+            }
+        }
+        crate::i18n::set_current(crate::i18n::Lang::EN);
     }
 }

@@ -119,27 +119,120 @@ fn tags_cover(tags: &[&str], script: &str) -> bool {
 
 /// The script tags of the interface's faces: the embedded craft-fonts faces, and on the web the
 /// faces the interface font stack serves (`SERVED_FONTS`, the `startup` and `demand` lines of
-/// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts.
+/// `crates/text/web-fonts.txt`) and fetches when its text needs one of their scripts, except those
+/// whose file failed to load ([`note_served_face`]).
 fn interface_face_scripts() -> Vec<&'static [&'static str]> {
+    configured_face_scripts(true, vectorcraft_text::CRAFT_FONTS, served_faces())
+}
+
+/// Catalog membership uses the declared faces, so a failure before the first lookup cannot
+/// permanently remove a language from the catalog. Availability is checked separately each frame.
+fn configured_face_scripts(
+    filter_failed: bool,
+    embedded: &[craft::ui::fonts::EmbeddedFace],
+    served: &[craft::ui::fonts::ServedFace],
+) -> Vec<&'static [&'static str]> {
+    let served = served.iter().map(|f| (f.url, f.scripts));
+    let served = if filter_failed { loaded_served(served) } else { served.map(|(_, scripts)| scripts).collect() };
+    embedded.iter().map(|f| f.scripts).chain(served).collect()
+}
+
+pub(crate) fn served_faces() -> &'static [craft::ui::fonts::ServedFace] {
     #[cfg(target_arch = "wasm32")]
-    let served = vectorcraft_text::SERVED_FONTS.iter().map(|f| f.scripts);
+    {
+        vectorcraft_text::SERVED_FONTS
+    }
     #[cfg(not(target_arch = "wasm32"))]
-    let served = std::iter::empty();
-    vectorcraft_text::CRAFT_FONTS.iter().map(|f| f.scripts).chain(served).collect()
+    {
+        &[]
+    }
+}
+
+/// The URLs of the served interface faces whose file failed to load in this page, and has not
+/// loaded since.
+static FAILED_FACES: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// Record whether the file of the served interface face at `url` loaded. The web shell's font
+/// fetcher calls it for every fetch. While a face's file has failed, its scripts do not count
+/// toward the languages offered ([`LangExt::for_picker`], [`LangExt::from_pref`]); a later fetch
+/// that loads counts them again.
+pub fn note_served_face(url: &'static str, loaded: bool) {
+    let mut failed = FAILED_FACES.lock().unwrap_or_else(PoisonError::into_inner);
+    let known = failed.iter().position(|u| *u == url);
+    match (loaded, known) {
+        (true, Some(i)) => {
+            failed.swap_remove(i);
+        }
+        (false, None) => failed.push(url),
+        _ => {}
+    }
+}
+
+/// The script tags of the `served` faces (each its URL and script tags) whose file has not failed
+/// to load ([`note_served_face`]).
+fn loaded_served<'a>(served: impl IntoIterator<Item = (&'a str, &'a [&'a str])>) -> Vec<&'a [&'a str]> {
+    let failed = FAILED_FACES.lock().unwrap_or_else(PoisonError::into_inner);
+    served.into_iter().filter(|(url, _)| !failed.contains(url)).map(|(_, scripts)| scripts).collect()
+}
+
+/// Names whose glyphs to request without painting, keeping the loader active even when
+/// English is displayed and Preferences is closed. The loader still owns retry timing and deduplication.
+pub(crate) fn retry_language_names(served: &[craft::ui::fonts::ServedFace]) -> Vec<&'static str> {
+    let failed = FAILED_FACES.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if failed.is_empty() {
+        return Vec::new();
+    }
+    Lang::all()
+        .filter(|lang| {
+            craft::i18n::scripts(lang.code())
+                .iter()
+                .any(|script| served.iter().any(|face| failed.contains(&face.url) && tags_cover(face.scripts, script.code())))
+        })
+        .map(Lang::name)
+        .collect()
+}
+
+/// Whether the interface can draw `lang` now: always on the desktop; on the web, when its faces
+/// (`faces`, as [`interface_face_scripts`] gives them) draw every script of the language.
+fn drawable(lang: Lang, web: bool, faces: &[&[&str]]) -> bool {
+    !web || has_face_for(lang.code(), faces)
+}
+
+/// [`LangExt::for_picker`] with the languages `drawable` accepts. English is always listed.
+fn picker_languages(drawable: impl Fn(Lang) -> bool) -> Vec<Lang> {
+    let mut rest: Vec<Lang> = offered().iter().copied().filter(|l| *l != Lang::EN && drawable(*l)).collect();
+    rest.sort_by_cached_key(|l| name_sort_key(l.name()));
+    std::iter::once(Lang::EN).chain(rest).collect()
+}
+
+/// [`LangExt::from_pref`] with the languages `drawable` accepts: a language it rejects, the system
+/// language included, resolves to English.
+fn pref_language(pref: &str, drawable: impl Fn(Lang) -> bool) -> Lang {
+    let lang = <Lang as LangExt>::from_code(pref).unwrap_or_else(system_lang);
+    if drawable(lang) { lang } else { Lang::EN }
+}
+
+/// [`drawable`] for this build, with the interface's faces as they are now.
+fn drawable_now() -> impl Fn(Lang) -> bool {
+    let web = cfg!(target_arch = "wasm32");
+    let faces = if web { interface_face_scripts() } else { Vec::new() };
+    move |lang| drawable(lang, web, &faces)
 }
 
 /// The one catalog set of the process, built on first use. A catalog is unpacked on the first
 /// lookup in its language.
 fn shared_cell() -> &'static Arc<I18n> {
     static SHARED: OnceLock<Arc<I18n>> = OnceLock::new();
-    SHARED.get_or_init(|| {
-        let offered = offered_codes(cfg!(target_arch = "wasm32"), &interface_face_scripts());
-        let (i18n, problems) = I18n::from_sources(sources(CATALOGS, unpack), &offered);
-        for problem in problems {
-            log::warn!("vectorcraft: interface language catalog: {problem}");
-        }
-        Arc::new(i18n)
-    })
+    SHARED.get_or_init(|| Arc::new(build_catalogs(cfg!(target_arch = "wasm32"), vectorcraft_text::CRAFT_FONTS, served_faces())))
+}
+
+fn build_catalogs(web: bool, embedded: &[craft::ui::fonts::EmbeddedFace], served: &[craft::ui::fonts::ServedFace]) -> I18n {
+    let offered = offered_codes(web, &configured_face_scripts(false, embedded, served));
+    let (i18n, problems) = I18n::from_sources(sources(CATALOGS, unpack), &offered);
+    for problem in problems {
+        log::warn!("vectorcraft: interface language catalog: {problem}");
+    }
+    i18n
 }
 
 /// The app's catalogs, the same for the whole process.
@@ -171,14 +264,16 @@ pub trait LangExt: Sized {
     /// A language by its exact code, if this build offers it.
     fn from_code(code: &str) -> Option<Lang>;
     /// Resolve the `interfaceLanguage` preference: a language code, or `auto` (and anything
-    /// unknown, e.g. a code from a newer version) to follow the system locale.
+    /// unknown, e.g. a code from a newer version) to follow the system locale. On the web, a
+    /// language whose served face failed to load resolves to English.
     fn from_pref(pref: &str) -> Lang;
     /// Every language available in this build.
     fn all() -> impl Iterator<Item = Lang>;
     /// Every available language in the order a picker lists them: English first (the source
     /// language and the fallback), then the rest by their own name with accents folded, so
     /// Čeština sits under C rather than after Z. Names in other scripts follow the Latin ones in
-    /// code point order: Greek, Cyrillic, Arabic, then the CJK languages.
+    /// code point order: Greek, Cyrillic, Arabic, then the CJK languages. On the web, a language
+    /// whose served face failed to load is left out.
     fn for_picker() -> Vec<Lang>;
 }
 
@@ -201,7 +296,7 @@ impl LangExt for Lang {
     }
 
     fn from_pref(pref: &str) -> Lang {
-        <Lang as LangExt>::from_code(pref).unwrap_or_else(system_lang)
+        pref_language(pref, drawable_now())
     }
 
     fn all() -> impl Iterator<Item = Lang> {
@@ -209,9 +304,7 @@ impl LangExt for Lang {
     }
 
     fn for_picker() -> Vec<Lang> {
-        let mut rest: Vec<Lang> = offered().iter().copied().filter(|l| *l != Lang::EN).collect();
-        rest.sort_by_cached_key(|l| name_sort_key(l.name()));
-        std::iter::once(Lang::EN).chain(rest).collect()
+        picker_languages(drawable_now())
     }
 }
 

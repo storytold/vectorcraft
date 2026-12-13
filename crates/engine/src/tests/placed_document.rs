@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, PlacedDocument};
 
-use crate::tests_links::{BLUE, Folder, RED, centre_colour, near, open, save, session, write};
+use crate::tests_links::{BLUE, Folder, RED, centre_colour, near, open, save, session, settle, write};
 use crate::*;
 
 /// A VectorCraft document at `path`: one `w`×`h` artboard filled with `rgb` (and `extra` more
@@ -272,6 +272,7 @@ fn ai_export_preserves_placed_links_while_drawing_full_art_or_previews() {
         let dir = Folder::new(&format!("placed-ai-editable-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("placed-ai-editable-{missing}"));
+        settle(&src);
         let mut s = session();
         let id = place(&mut s, &src);
         let parent = dir.file("parent.vectorcraft");
@@ -968,12 +969,14 @@ fn saving_and_reopening_keeps_a_linked_pdf_pages_number_and_box() {
     let dir = Folder::new("placed-pdf-reopen");
     let src = dir.file("flyer.pdf");
     pdf_source(&src, "pdf", &[RED, BLUE], 4);
+    settle(&src);
     let mut s = session();
     let r = s.execute("file.place", &json!({"path": src, "page": 2, "crop": "media", "at": [200, 150]})).unwrap();
     assert_eq!(r["linked"], true, "{r}");
     let id = NodeId(r["ids"][0].as_u64().unwrap());
     let before = placed(&s, id);
     assert_eq!((before.link.page, before.page_box), (Some(2), vectorcraft_doc::PageBox::Media), "{before:?}");
+    assert!(before.link.modified.is_some(), "{before:?}");
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE), "page 2");
     let doc_path = dir.file("poster.vectorcraft");
     save(&mut s, &doc_path);
@@ -1973,6 +1976,7 @@ fn pdf_editing_keeps_placed_links_separate_from_drawn_previews() {
         let dir = Folder::new(&format!("pdf-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("pdf-editable-links-{missing}"));
+        settle(&src);
         let mut s = session();
         parent_star(&mut s);
         let id = place(&mut s, &src);
@@ -2038,6 +2042,7 @@ fn eps_editing_keeps_placed_links_and_requested_source_bytes() {
         let dir = Folder::new(&format!("eps-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("eps-editable-links-{missing}"));
+        settle(&src);
         let source_bytes = std::fs::read(&src).unwrap();
         let mut s = session();
         parent_star(&mut s);
@@ -2116,6 +2121,7 @@ fn svg_editing_keeps_placed_links_separate_from_drawn_previews() {
         let dir = Folder::new(&format!("svg-editable-links-{missing}"));
         let src = dir.file("logo.vectorcraft");
         star_source(&src, &format!("svg-editable-links-{missing}"));
+        settle(&src);
         let mut s = session();
         parent_star(&mut s);
         let id = place(&mut s, &src);

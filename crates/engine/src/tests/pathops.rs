@@ -39,7 +39,7 @@ fn path_of(s: &Session, id: NodeId) -> (PathData, FillRule) {
 
 fn area_of(s: &Session, id: NodeId) -> f64 {
     let (p, r) = path_of(s, id);
-    vectorcraft_pathops::area(&p, r)
+    craft_pathops::area(&p, r)
 }
 
 fn bounds(s: &Session, id: NodeId) -> Rect {
@@ -179,7 +179,7 @@ fn divide_refuses_cutting_lines_past_the_segment_cap() {
     let base = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
     let cutter = NodeId(s.execute("path.create", &json!({"anchors": [{"x": -10, "y": 50}, {"x": 110, "y": 50}]})).unwrap()["id"].as_u64().unwrap());
     // A zigzag across the square with one segment more than the cap, the square's four sides aside.
-    let segments = vectorcraft_pathops::SHAPE_BUILDER_MAX_SEGMENTS - 3;
+    let segments = craft_pathops::SHAPE_BUILDER_MAX_SEGMENTS - 3;
     s.edit("zigzag", |d, sel| {
         let mut bp = craft_geom::BezPath::new();
         bp.move_to((-10.0, 40.0));
@@ -1454,7 +1454,7 @@ fn hairline_slivers_keep_shapes_too_complex_to_measure_and_count_them() {
     let mut s = session();
     let sliver = filled(&mut s, "M10 10 L50 40 L10.001 10.0015 Z");
     // A closed zigzag of more anchors than one shape is measured with.
-    let n = vectorcraft_pathops::MAX_THICKNESS_PIECES + 1;
+    let n = craft_pathops::MAX_THICKNESS_PIECES + 1;
     let anchors = (0..n).map(|k| craft_geom::Anchor::corner(kurbo::Point::new(100.0 + k as f64 * 0.001, 100.0 + (k % 2) as f64))).collect();
     let huge = filled(&mut s, "M100 100 L110 100 L110 110 Z");
     s.edit("t", |d, _| {
@@ -1648,8 +1648,10 @@ fn path_commands_refuse_a_param_of_the_wrong_type() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{cmd} {p}: {r:?}");
         assert!(state(&s) == before, "{cmd} {p} changed the document, the selection or the undo history");
     }
-    // Null takes the default: a 10 pt offset with mitered joins.
-    let r = ids(&s.execute("object.path.offsetPath", &json!({"offset": null, "joins": null, "miterLimit": null})).unwrap());
+    // A null is refused; left out, the default is a 10 pt offset with mitered joins.
+    assert!(s.execute("object.path.offsetPath", &json!({"joins": null})).is_err());
+    assert!(state(&s) == before, "a null changes nothing");
+    let r = ids(&s.execute("object.path.offsetPath", &json!({})).unwrap());
     assert!(close(bounds(&s, r[0]), Rect::new(90.0, 90.0, 160.0, 150.0), 1e-2), "{:?}", bounds(&s, r[0]));
     // A distance with a unit, and a join named in capitals.
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
@@ -1659,12 +1661,15 @@ fn path_commands_refuse_a_param_of_the_wrong_type() {
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
     let r = ids(&s.execute("object.path.offsetPath", &json!({"offset": "0.05x2 in", "joins": "Bevel"})).unwrap());
     assert!(close(bounds(&s, r[0]), Rect::new(92.8, 92.8, 157.2, 147.2), 1e-2), "{:?}", bounds(&s, r[0]));
-    // Null switches keep Clean Up's defaults, which remove the stray point.
-    let r = s.execute("object.path.cleanUp", &json!({"strayPoints": null, "unpaintedObjects": null, "emptyTextPaths": null})).unwrap();
+    // A null switch is refused; left out, Clean Up's defaults remove the stray point.
+    assert!(s.execute("object.path.cleanUp", &json!({"strayPoints": null})).is_err());
+    let r = s.execute("object.path.cleanUp", &json!({})).unwrap();
     assert_eq!(r["removed"], 1);
-    // Split Into Grid with null counts and a gutter with a unit: two by two, 0.5 in apart.
+    // Split Into Grid refuses a null count; with the counts left out and a gutter with a unit: two
+    // by two, 0.5 in apart.
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
-    let r = ids(&s.execute("object.path.splitIntoGrid", &json!({"rows": null, "columns": null, "gutter": "0.5 in", "addGuides": null})).unwrap());
+    assert!(s.execute("object.path.splitIntoGrid", &json!({"rows": null})).is_err());
+    let r = ids(&s.execute("object.path.splitIntoGrid", &json!({"gutter": "0.5 in"})).unwrap());
     assert_eq!(r.len(), 4);
     assert!(close(bounds(&s, r[0]), Rect::new(100.0, 100.0, 107.0, 102.0), 1e-9), "{:?}", bounds(&s, r[0]));
 }
