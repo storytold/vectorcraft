@@ -1942,7 +1942,7 @@ fn color_below(
     let ids = st.selection.objects.clone();
     let (center, picked) = read_point(&st.doc, &st.selection)?;
     let picked = picked.as_ref().map(|sp| (sp, center));
-    let stack = Stack::of(&st.doc, &ids, picked.map(|(sp, _)| sp));
+    let stack = Stack::of(&st.doc, &ids, picked.map(|(sp, _)| sp), !s.fill_active);
     // The objects the proxy's color comes from, with the row each shows (`proxy_color`); for a picked
     // object, the object itself at `sp.path`, with its topmost row of the kind.
     let (stroke, item) = (!s.fill_active, s.appearance_item());
@@ -2168,7 +2168,7 @@ enum Drawing {
 }
 
 impl Stack {
-    fn of(doc: &Document, selected: &[NodeId], picked: Option<&vectorcraft_doc::SymbolPart>) -> Self {
+    fn of(doc: &Document, selected: &[NodeId], picked: Option<&vectorcraft_doc::SymbolPart>, stroke: bool) -> Self {
         let targets: HashSet<NodeId> = match picked {
             Some(sp) => HashSet::from([sp.instance]),
             None => selected.iter().map(|id| doc.node(*id).map_or(*id, |n| super::appearance_owner(doc, n).id)).collect(),
@@ -2176,7 +2176,7 @@ impl Stack {
         let around: HashSet<NodeId> = targets.iter().flat_map(|t| doc.ancestry(*t).unwrap_or_default()).filter(|a| !targets.contains(a)).collect();
         let mut order = vec![];
         let mut seen = 0;
-        Self::walk(&doc.layers, &targets, &around, &mut seen, &mut order);
+        Self::walk(&doc.layers, &targets, &around, stroke, &mut seen, &mut order);
         let mut out = Stack {
             below: vec![],
             above: vec![],
@@ -2217,15 +2217,14 @@ impl Stack {
                     path.push(0);
                     out.art_clip_strokes.push(path);
                 }
+                let clip_stroke = stroke && clips(n) && at == 0 && children.first().is_some_and(|c| c.clip_paint().stroke.is_some());
                 for j in 0..children.len() {
                     let Ok(j32) = u32::try_from(j) else { break };
                     let mut path = sp.path[..k].to_vec();
                     path.push(j32);
                     match j32.cmp(&at) {
                         std::cmp::Ordering::Less => out.art_below.push(path),
-                        std::cmp::Ordering::Greater if clips(n) && at == 0 && children.first().is_some_and(|c| c.clip_paint().stroke.is_some()) => {
-                            out.art_below.push(path)
-                        }
+                        std::cmp::Ordering::Greater if clip_stroke => out.art_below.push(path),
                         std::cmp::Ordering::Greater => out.art_above.push(path),
                         std::cmp::Ordering::Equal => {}
                     }
@@ -2240,8 +2239,16 @@ impl Stack {
     /// Lists the objects of `nodes` back to front, each with how many of `targets` are drawn before
     /// it (`seen` counts them), going into the groups and layers `around` them, and after the art a
     /// clipping group around them clips, its clipping path's stroke. Container rows are listed
-    /// before or after the members according to Contents.
-    fn walk(nodes: &[Arc<Node>], targets: &HashSet<NodeId>, around: &HashSet<NodeId>, seen: &mut usize, out: &mut Vec<(NodeId, usize, Drawing)>) {
+    /// before or after the members according to Contents. `stroke` classifies clipped art before
+    /// a measured clipping stroke, and after a measured clipping fill.
+    fn walk(
+        nodes: &[Arc<Node>],
+        targets: &HashSet<NodeId>,
+        around: &HashSet<NodeId>,
+        stroke: bool,
+        seen: &mut usize,
+        out: &mut Vec<(NodeId, usize, Drawing)>,
+    ) {
         for n in nodes {
             if targets.contains(&n.id) {
                 *seen += 1;
@@ -2250,14 +2257,15 @@ impl Stack {
                     for row in 0..n.appearance.contents_at() {
                         out.push((n.id, *seen, Drawing::Row(row)));
                     }
-                    if clips(n)
+                    if stroke
+                        && clips(n)
                         && children.first().is_some_and(|c| (targets.contains(&c.id) || around.contains(&c.id)) && c.clip_paint().stroke.is_some())
                     {
-                        // The selected clipping paint ends with its stroke, after the clipped art.
-                        Self::walk(&children[1..], targets, around, seen, out);
-                        Self::walk(&children[..1], targets, around, seen, out);
+                        // A measured clipping stroke draws after the clipped art; a fill draws before it.
+                        Self::walk(&children[1..], targets, around, stroke, seen, out);
+                        Self::walk(&children[..1], targets, around, stroke, seen, out);
                     } else {
-                        Self::walk(children, targets, around, seen, out);
+                        Self::walk(children, targets, around, stroke, seen, out);
                     }
                     for row in n.appearance.contents_at()..n.appearance.items.len() {
                         out.push((n.id, *seen, Drawing::Row(row)));
@@ -2320,7 +2328,7 @@ fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black:
     let ids = &st.selection.objects;
     let (center, picked) = read_point(&st.doc, &st.selection)?;
     let picked = picked.as_ref();
-    let stack = Stack::of(&st.doc, ids, picked);
+    let stack = Stack::of(&st.doc, ids, picked, !s.fill_active);
     if stack.above.is_empty()
         && stack.art_above.is_empty()
         && stack.clip_strokes.is_empty()

@@ -336,10 +336,14 @@ pub(crate) fn facet_paths(fx: &Effect, shapes: &[Profile]) -> Result<Vec<WireFac
     let face = |f: &Facet| WireFace { path: f.path(), stroke: if classic { super::classic::stroke_width(f, &p) } else { super::seam_width(f) } };
     let mut out = vec![];
     if is_plane(&fx.id) {
-        for s in shapes.iter().filter(|s| !s.scopes.iter().any(|s| s.exclude_effect_paint)) {
+        for s in shapes {
+            let excluded = s.scopes.iter().any(|s| s.exclude_effect_paint);
             for item in &s.items {
                 let (area, rule) = region(&s.path, s.rule, item);
-                out.extend(facets(ROTATE, &area, rule, b, &p)?.iter().map(face));
+                let built = facets(ROTATE, &area, rule, b, &p)?;
+                if !excluded {
+                    out.extend(built.iter().map(face));
+                }
             }
         }
         return Ok(out);

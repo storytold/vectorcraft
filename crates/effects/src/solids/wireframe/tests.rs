@@ -628,3 +628,27 @@ fn wireframe_sampling_exclusions_survive_clipped_geometry_scopes() {
         assert!(face_paths(&drawn(&g)).is_empty(), "{id}: excluded cut pieces draw no edges");
     }
 }
+
+/// Excluded Rotate profiles still determine whether the canvas falls back to source art.
+#[test]
+fn wireframe_sampling_exclusions_preserve_rotate_build_failures() {
+    let member = |key, path| Arc::new(Node::path(NodeId(key), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let mut g = Node::group(NodeId(1), vec![member(2, square(100.0, 100.0, 50.0)), member(3, square(300.0, 100.0, 50.0))]);
+    let fx = crate::new_effect(crate::solids::ROTATE, &json!({"render": {"mode": "wireframe"}})).unwrap();
+    let profiles = |g: &Node| members(g, "Rotate").unwrap();
+    assert!(!facet_paths(&fx, &profiles(&g)).unwrap().is_empty());
+    Arc::make_mut(&mut g.children_mut().unwrap()[0]).extras_mut().exclude_effect_paint = true;
+    assert!(!facet_paths(&fx, &profiles(&g)).unwrap().is_empty(), "valid excluded profiles leave surviving edges");
+    let anchors = (0..65_537)
+        .map(|i| {
+            let angle = i as f64 * std::f64::consts::TAU / 65_537.0;
+            craft_geom::Anchor::corner(craft_geom::Point::new(100.0 + 50.0 * angle.cos(), 100.0 + 50.0 * angle.sin()))
+        })
+        .collect();
+    let mut oversized = member(2, PathData::single(craft_geom::SubPath::new(anchors, true)));
+    Arc::make_mut(&mut oversized).extras_mut().exclude_effect_paint = true;
+    g.children_mut().unwrap()[0] = oversized;
+    assert!(facet_paths(&fx, &profiles(&g)).is_err(), "excluded over-limit profiles must still reject the build");
+    Arc::make_mut(&mut g.children_mut().unwrap()[0]).extras_mut().exclude_effect_paint = false;
+    assert!(facet_paths(&fx, &profiles(&g)).is_err(), "the visible profile rejects the same build");
+}

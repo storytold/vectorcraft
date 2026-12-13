@@ -2076,6 +2076,7 @@ fn contrast_selected_clipping_stroke_reads_clipped_art_below() {
             s.active_mut().unwrap().selection.symbol_part =
                 Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![0] });
         }
+        s.fill_active = !stroked;
         let r = s.execute("color.contrast", &json!({"color": "#000000"}));
         if stroked {
             let r = r.unwrap();
@@ -2085,6 +2086,41 @@ fn contrast_selected_clipping_stroke_reads_clipped_art_below() {
             assert!(e.contains("art above the selection"), "a clipping fill paints before the clipped art: {e}");
         }
         assert!(s.execute("color.contrast", &json!({"color": "#000000", "against": "#ffffff"})).is_ok());
+    }
+}
+
+/// A clipping fill paints before clipped art; its stroke paints after it, in both walks.
+#[test]
+fn contrast_selected_clipping_paint_uses_the_active_pass() {
+    for picked in [false, true] {
+        let mut s = session();
+        let square = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 160, "height": 160})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+        let clip = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [square, clip]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [clip]})).unwrap();
+        s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 1})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+        if picked {
+            let group = s.active().unwrap().doc.ancestry(vectorcraft_doc::NodeId(clip)).unwrap()[1];
+            let instance = s.execute("symbol.new", &json!({"name": "Clip", "ids": [group.0], "type": "dynamic"})).unwrap()["id"].as_u64().unwrap();
+            s.active_mut().unwrap().selection.symbol_part =
+                Some(vectorcraft_doc::SymbolPart { instance: vectorcraft_doc::NodeId(instance), path: vec![0] });
+        }
+        for stroke in [false, true] {
+            s.fill_active = !stroke;
+            let r = s.execute("color.contrast", &json!({}));
+            if stroke {
+                let r = r.unwrap();
+                assert_eq!(r["against"], "#ff0000", "picked={picked}: {r}");
+            } else {
+                let e = r.unwrap_err().to_string();
+                assert!(e.contains("art above the selection"), "picked={picked}: a clipping fill paints before clipped art: {e}");
+            }
+            assert!(s.execute("color.contrast", &json!({"against": "#ffffff"})).is_ok());
+        }
     }
 }
 
