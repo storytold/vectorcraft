@@ -1,5 +1,5 @@
 use craft::ui::contract::Role;
-use egui::{Event, Key, Modifiers, Ui, vec2};
+use egui::{Event, Key, Modifiers, Rect, Ui, vec2};
 use serde_json::{Value, json};
 use vectorcraft_engine::Session;
 
@@ -45,6 +45,12 @@ fn click_popup_menu_item(bar: &mut Panel, name: &str) {
     bar.click_role(name, role);
 }
 
+fn open_popup_menu(bar: &mut Panel, bar_menu: Rect) {
+    let first = bar.rect_role("Panel menu", Role::BUTTON);
+    let index = usize::from(first == bar_menu);
+    bar.click_role_nth("Panel menu", Role::BUTTON, index);
+}
+
 /// Hide Options in a panel's menu leaves the options of that panel's Control bar pop-up, which has no Show Options,
 /// in place, and hides them in the panel.
 #[test]
@@ -64,7 +70,7 @@ fn hide_options_of_a_panel_leaves_its_pop_up_whole() {
         (&app_with_rect, "ui.transform.hideOptions", Value::Null, "Transform", "Scale Corners", panels::transform::show),
         (&app_with_rect, "ui.stroke.options", Value::Null, "Stroke:", "Dashed line", panels::stroke::show),
         (&app_with_rect, "ui.transparency.options", Value::Null, "Opacity:", "Isolate Blending", panels::transparency::show),
-        (&app_with_rect, "ui.transparency.thumbnails", Value::Null, "Opacity:", "Object thumbnail", panels::transparency::show),
+        (&app_with_rect, "ui.transparency.thumbnails", Value::Null, "Opacity:", "Opacity Mask", panels::transparency::show),
         (&type_app, "ui.character.show", json!({"option": "options"}), "Character:", "Baseline shift", panels::character::show),
         (&type_app, "ui.paragraph.show", Value::Null, "Paragraph:", "Hyphenate", panels::paragraph::show),
         (&gradient_app, "ui.gradient.toggleOptions", Value::Null, "Fill", "Edit Gradient", panels::gradient::show),
@@ -93,10 +99,11 @@ fn the_swatches_pop_up_has_its_own_view_and_recent_colors() {
     let mut app = app_with_rect();
     app.run("paint.setFill", json!({"color": "#2467b2"})).unwrap();
     let mut bar = control_bar(app);
+    let bar_menu = bar.rect_role("Panel menu", Role::BUTTON);
     bar.click("Fill");
     assert!(bar.shows("Recent Colors"), "the pop-up starts with Recent Colors");
     for row in ["Small List View", "Show Recent Colors", "Show Find Field"] {
-        bar.click("Panel menu");
+        open_popup_menu(&mut bar, bar_menu);
         click_popup_menu_item(&mut bar, row);
         bar.key(Key::Escape, Modifiers::NONE);
         if !bar.shows("Show Swatch Kinds") {
@@ -144,8 +151,10 @@ fn the_graphic_styles_pop_up_has_its_own_view_and_previews() {
     let mut app = app_with_rect();
     app.run("ui.panelView", json!({"panel": "graphicStyles", "view": "largeList"})).unwrap();
     let mut bar = control_bar(app);
-    bar.click("Style:");
-    bar.click("Panel menu");
+    let bar_menu = bar.rect_role("Panel menu", Role::BUTTON);
+    bar.click_role("Style:", Role::LINK);
+    assert!(bar.shows("Break Link to Graphic Style"), "the Graphic Styles pop-up opens");
+    open_popup_menu(&mut bar, bar_menu);
     click_popup_menu_item(&mut bar, "Small List View");
     assert_eq!(views(&mut bar.app(), "graphicStyles"), [json!("largeList"), json!("smallList")]);
     let checked = |app: &VectorcraftApp, popup: bool| {
