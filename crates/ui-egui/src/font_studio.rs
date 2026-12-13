@@ -611,7 +611,6 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         let result = if ext == "settings" { s.store(&mut app.session) } else { s.build(app, ext) };
         if let Err(e) = result {
             s.error = e;
-            s.preview = None;
         }
     }
     s.open = open;
