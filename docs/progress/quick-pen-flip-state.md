@@ -1,0 +1,1 @@
+Quick Pen keeps its placed arc targeted through stationary hover after release. Rejected arc edits preserve the accepted geometry and tool state. Flip Arc reports whether a side changed, and the drawing guide gives the headless nudge command.

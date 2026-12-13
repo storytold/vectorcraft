@@ -749,13 +749,14 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
             let view = app.view_info();
             let key = vectorcraft_tools::ToolKey::Letter('c');
-            if app.session.tool_id() != vectorcraft_tools::quickpen::ID || !app.session.tool_claims_key(key, view) {
+            let before = app.session.tool_key_toggle_state(key, view);
+            if app.session.tool_id() != vectorcraft_tools::quickpen::ID || before.is_none() {
                 return Some(Ok(json!(false)));
             }
             match app.session.tool_key(key, vectorcraft_tools::Mods::default(), view) {
                 Ok(reqs) => {
                     crate::canvas::apply_requests(app, Ok(reqs));
-                    Ok(json!(true))
+                    Ok(json!(app.session.tool_key_toggle_state(key, view) != before))
                 }
                 Err(e) => Err(e.to_string()),
             }
@@ -763,7 +764,8 @@ fn run_ui_part6(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "tool.quickPen.arcLarger" | "tool.quickPen.arcSmaller" => {
             // `]` or `[`, for Ctrl+wheel over the canvas: the arc size 15° larger or smaller. Input
             // held for an edit is finished first, as for Flip Arc. False, with nothing changed beyond
-            // that, while the Quick Pen tool is not active or the step would leave 1° to 359°.
+            // that, while the Quick Pen tool is not active, the step would leave 1° to 359°, or
+            // the resized arc would leave the canvas.
             match app.session.finish_tool_edit() {
                 Ok(reqs) => crate::canvas::apply_requests(app, Ok(reqs)),
                 Err(e) => return Some(Err(e.to_string())),

@@ -362,3 +362,47 @@ fn more_options_rows_read_as_their_commands() {
         assert!(rig.app().ui.quick_pen_bar_place.place.pinned, "Pin Toolbar Position pins the toolbar");
     });
 }
+
+/// Remote flips report no change during a length drag and work again after release.
+#[test]
+fn flip_arc_reports_no_change_during_a_length_drag() {
+    let mut app = app();
+    app.run("tool.setOption", json!({"key": "action", "value": "sharpArc"})).unwrap();
+    let v = app.view_info();
+    for (kind, x, y) in [
+        (PointerKind::Down, 100.0, 150.0),
+        (PointerKind::Up, 100.0, 150.0),
+        (PointerKind::Down, 200.0, 150.0),
+        (PointerKind::Up, 200.0, 150.0),
+        (PointerKind::Down, 200.0, 170.0),
+        (PointerKind::Drag, 180.0, 200.0),
+    ] {
+        app.session.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+    }
+    let before = paths(&app);
+    let undo = app.session.active().unwrap().history.undo.len();
+    assert_eq!(app.run("tool.quickPen.flipArc", json!({})).unwrap(), json!(false));
+    assert_eq!(paths(&app), before);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    app.session.pointer(&PointerEvent::new(PointerKind::Up, 180.0, 200.0), v).unwrap();
+    let released = paths(&app);
+    assert_eq!(app.run("tool.quickPen.flipArc", json!({})).unwrap(), json!(true));
+    assert_ne!(paths(&app), released);
+}
+
+/// A rejected remote flip reports false and leaves its geometry and toggle untouched.
+#[test]
+fn flip_arc_reports_rejected_geometry() {
+    let mut app = app();
+    app.run("tool.setOption", json!({"key": "action", "value": "continuousArc"})).unwrap();
+    let v = app.view_info();
+    for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Up, 100.0), (PointerKind::Down, 500.0), (PointerKind::Up, 500.0)] {
+        app.session.pointer(&PointerEvent::new(kind, x, 3_999_900.0), v).unwrap();
+    }
+    let before = paths(&app);
+    let undo = app.session.active().unwrap().history.undo.len();
+    assert_eq!(app.run("tool.quickPen.flipArc", json!({})).unwrap(), json!(false));
+    assert_eq!(paths(&app), before);
+    assert_eq!(app.session.tool_key_toggle_state(ToolKey::Letter('c'), v), Some(false));
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+}

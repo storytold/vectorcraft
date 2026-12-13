@@ -10910,12 +10910,15 @@ incoming direction to the other side of its chord. It flips the arc being aimed 
 rubber band off. After placing an arc, press C before moving the pointer again to flip the placed arc as one undo step.
 If you have already aimed another arc, select Straight Line briefly to target the placed arc again.
 Up and Down choose the upper and lower sides of the chord. On a nearly vertical chord, Up chooses left and Down
-chooses right. Use Shift+Arrow to nudge while aiming an arc. The flipped setting for upcoming arcs stays until the
+chooses right. In the desktop app, use Shift+Arrow to nudge while aiming an arc. Headless `press_key` does not
+nudge with Shift+Arrow while Quick Pen is active; use `object.nudge {"dx": 0, "dy": -1, "big": true}` to move the
+selection up by ten keyboard increments. The flipped setting for upcoming arcs stays until the
 path ends, and applies relative to the direction each arc is drawn.
 `[` and `]` make the arc size 15° smaller or larger, for the last sharp-corner arc and the
 arcs after it, as `tool.quickPen.arcSmaller {}` and `tool.quickPen.arcLarger {}` do (each first finishes any pending
-tool edit, then returns false, changing nothing more, when the Quick Pen tool is not active or the step would leave 1° to
-359°). `tool.quickPen.arcSmaller` and `tool.quickPen.arcLarger` run in the desktop app (`--connect`). Ctrl with a
+tool edit, then returns false, changing nothing more, when the Quick Pen tool is not active, the step would leave 1° to
+359°, or the resized arc would leave the canvas). Rejected arc edits keep the accepted piece and tool options.
+`tool.quickPen.arcSmaller` and `tool.quickPen.arcLarger` run in the desktop app (`--connect`). Ctrl with a
 scroll on a touchpad over the canvas (the Control key on macOS too) changes the arc size as well, as
 [Quick Pen tool keyboard shortcuts](https://helpx.adobe.com/illustrator/web/add-and-edit-artwork/draw-and-edit-paths/quick-pen-tool-keyboard-shortcuts.html)
 lists: the touchpad makes one step for each wheel line of its motion, and motion that goes on after the fingers lift

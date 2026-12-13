@@ -463,6 +463,8 @@ pub struct QuickPenTool {
     edit: Option<Edit>,
     length: Option<LengthDrag>,
     hover: Option<Point>,
+    /// Last physical pointer position, including release, to distinguish motion from rehover.
+    last_pointer: Option<Point>,
     snap: DrawSnap,
     /// The pointer while it hovers, whether it lies on a Smart Guide target ([`Self::landed`]), and
     /// the snap settings then; `hover` is where Smart Guides put it. The protractor's tick is
@@ -481,6 +483,7 @@ impl Default for QuickPenTool {
             edit: None,
             length: None,
             hover: None,
+            last_pointer: None,
             snap: DrawSnap::default(),
             pointer: None,
         }
@@ -572,8 +575,8 @@ impl QuickPenTool {
         self.drawing.as_ref()?.pieces.last().copied().filter(|p| p.stroke == Stroke::SharpArc)
     }
 
-    /// The placed or pressed arc and its incoming points, when it can flip.
-    fn flippable_piece(&self, cx: &ToolContext) -> Option<(SubPath, Piece)> {
+    /// The placed or pressed piece and the incoming points used to rebuild it.
+    fn editable_piece(&self, cx: &ToolContext) -> Option<(SubPath, Piece)> {
         let (_, sp) = self.active(cx)?;
         let dr = self.drawing.as_ref()?;
         let piece = *dr.pieces.last()?;
@@ -582,7 +585,17 @@ impl QuickPenTool {
             None => tail(sp, *dr.kept.last()?)?,
             _ => return None,
         };
-        can_flip(piece.stroke, &before).then_some((before, piece))
+        Some((before, piece))
+    }
+
+    /// The placed or pressed arc and its incoming points, when it can flip.
+    fn flippable_piece(&self, cx: &ToolContext) -> Option<(SubPath, Piece)> {
+        self.editable_piece(cx).filter(|(before, piece)| can_flip(piece.stroke, before))
+    }
+
+    /// Validate an edit before changing either the accepted piece or the tool's options.
+    fn piece_fits(&self, cx: &ToolContext, piece: Piece) -> bool {
+        self.editable_piece(cx).is_some_and(|(before, _)| on_canvas(&build(&before, &[piece], false)))
     }
 
     /// The arc under the pointer takes C before an earlier arc. Keep that target when the pointer leaves for the toolbar.
@@ -615,7 +628,15 @@ impl QuickPenTool {
     }
 
     /// Invert the chosen side, or set it without changing an arc already on that side.
-    fn flip_arc(&mut self, target: FlipTarget, side: Option<bool>) -> Vec<Action> {
+    fn flip_arc(&mut self, cx: &ToolContext, target: FlipTarget, side: Option<bool>) -> Vec<Action> {
+        if matches!(target, FlipTarget::Last) {
+            let Some((before, mut piece)) = self.flippable_piece(cx) else { return vec![] };
+            piece.flip = side.unwrap_or(!piece.flip);
+            // Reject before changing the marker, just as length previews stay on the canvas.
+            if !on_canvas(&build(&before, &[piece], false)) {
+                return vec![];
+            }
+        }
         let Some(dr) = self.drawing.as_mut() else { return vec![] };
         let flip = match target {
             FlipTarget::Next => &mut dr.flip_next,
@@ -644,7 +665,8 @@ impl QuickPenTool {
 
     /// Moves the end of the piece a press draws to `p` (snapped) and previews it. An edit made
     /// outside the tool since the last preview ends the drawing instead: the press then commits
-    /// the document as it is.
+    /// the document as it is. A candidate curve outside the canvas keeps the accepted piece and
+    /// press endpoint.
     fn drag_to(&mut self, cx: &ToolContext, p: Point) -> Vec<Action> {
         if !self.held(cx) {
             self.drawing = None;
@@ -655,18 +677,19 @@ impl QuickPenTool {
         let before = self.before_piece();
         let from = before.as_ref().and_then(|sp| sp.anchors.last()).map(|a| Leave::segment(cx, a.p, false).without_contact());
         let q = self.snap.drag(cx, p, from.as_ref());
+        let Some(piece) = self.drawing.as_ref().and_then(|dr| dr.pieces.last()) else { return vec![] };
+        let piece = Piece { to: self.press_end(cx, piece, p, q), ..*piece };
+        if !self.piece_fits(cx, piece) {
+            return vec![];
+        }
         if let Some(pr) = self.press.as_mut() {
             pr.end = Some((p, q));
         }
-        let q = match self.drawing.as_ref().and_then(|dr| dr.pieces.last()) {
-            Some(piece) => self.press_end(cx, piece, p, q),
-            None => q,
-        };
         let Some(last) = self.drawing.as_mut().and_then(|dr| dr.pieces.last_mut()) else { return vec![] };
-        if last.to == q {
+        if last.to == piece.to {
             return vec![];
         }
-        last.to = q;
+        *last = piece;
         vec![Action::Preview(COMMAND.into(), self.params(false)), drawn()]
     }
 
@@ -1138,11 +1161,13 @@ impl Tool for QuickPenTool {
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
+        let moved = self.last_pointer.replace(p) != Some(p);
         match ev.kind {
             PointerKind::Move => {
                 let (on, from) = self.leave(cx).unzip();
                 let q = self.snap.hover(cx, p, on.as_slice(), from.as_ref());
-                if on.is_some()
+                if moved
+                    && on.is_some()
                     && let Some(dr) = self.drawing.as_mut()
                 {
                     dr.aiming = true;
@@ -1355,18 +1380,21 @@ impl Tool for QuickPenTool {
             // C and [ ] change the last piece once the drag has ended.
             ToolKey::Letter('c') | ToolKey::BracketLeft | ToolKey::BracketRight if self.length.is_some() => vec![],
             ToolKey::Escape | ToolKey::Enter => self.end(cx),
-            ToolKey::Letter('c') => self.flip_target(cx).map_or_else(Vec::new, |target| self.flip_arc(target, None)),
+            ToolKey::Letter('c') => self.flip_target(cx).map_or_else(Vec::new, |target| self.flip_arc(cx, target, None)),
             ToolKey::Up | ToolKey::Down if mods == Mods::default() && self.length.is_none() => {
                 let Some((target, chord)) = self.aimed_chord(cx) else { return vec![] };
                 // A shallow horizontal component makes above and below ambiguous. Use left and right instead.
                 let flip = if chord.x.abs() < 0.2 * chord.y.abs() { chord.y > 0.0 } else { chord.x < 0.0 };
-                self.flip_arc(target, Some(flip ^ (key == ToolKey::Down)))
+                self.flip_arc(cx, target, Some(flip ^ (key == ToolKey::Down)))
             }
             ToolKey::BracketLeft | ToolKey::BracketRight => {
                 let by = if key == ToolKey::BracketLeft { -TURN_STEP } else { TURN_STEP };
                 let arc = self.last_sharp_arc(cx);
                 let turn = arc.map_or(self.turn, |a| a.turn) + by;
                 if !(MIN_TURN..=MAX_TURN).contains(&turn) {
+                    return vec![];
+                }
+                if arc.is_some_and(|piece| !self.piece_fits(cx, Piece { turn, ..piece })) {
                     return vec![];
                 }
                 self.turn = turn;
@@ -1379,22 +1407,27 @@ impl Tool for QuickPenTool {
                 self.redraw()
             }
             ToolKey::AltTap => {
-                self.action = self.action.next();
+                let action = self.action.next();
                 // A drag under way draws its piece with the new action. Its end goes through the
                 // protractor's tick again for that action: a continuous arc's end on a tick goes
                 // back to where the snap put the pointer for another action, and the other way.
                 if self.press.is_some_and(|pr| pr.begun) && self.held(cx) {
-                    let (action, turn, end) = (self.action, self.turn, self.press.and_then(|pr| pr.end));
+                    let (turn, end) = (self.turn, self.press.and_then(|pr| pr.end));
                     let flip = self.drawing.as_ref().is_some_and(|dr| dr.flip_next);
                     let piece = self.drawing.as_ref().and_then(|dr| dr.pieces.last()).map(|&pc| {
                         let pc = Piece { stroke: action, turn, flip, ..pc };
                         end.map_or(pc, |(p, q)| Piece { to: self.press_end(cx, &pc, p, q), ..pc })
                     });
+                    if !piece.is_some_and(|piece| self.piece_fits(cx, piece)) {
+                        return vec![];
+                    }
+                    self.action = action;
                     if let (Some(piece), Some(last)) = (piece, self.drawing.as_mut().and_then(|dr| dr.pieces.last_mut())) {
                         *last = piece;
                     }
                     return vec![Action::Preview(COMMAND.into(), self.params(false)), drawn()];
                 }
+                self.action = action;
                 vec![]
             }
             _ => vec![],

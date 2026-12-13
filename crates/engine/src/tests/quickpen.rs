@@ -168,6 +168,7 @@ fn arrows_choose_the_aimed_or_dragged_arc_side() {
         (pt(100.0, 300.0), pt(300.0, 300.0), pt(200.0, 400.0)),
         (pt(300.0, 300.0), pt(100.0, 300.0), pt(200.0, 400.0)),
         (pt(200.0, 200.0), pt(200.0, 400.0), pt(300.0, 300.0)),
+        (pt(200.0, 400.0), pt(200.0, 200.0), pt(300.0, 300.0)),
     ] {
         let mut s = session();
         quick_pen(&mut s);
@@ -1770,4 +1771,63 @@ fn a_press_while_drawing_adds_a_piece() {
     let got = points(&s);
     assert_eq!(got.len(), 4);
     assert!(got[1].distance(pt(200.0, 50.0)) < 1e-9, "{got:?}");
+}
+
+/// Rejected flips preserve both the arc and its reported side, during and after placement.
+#[test]
+fn rejected_arc_flips_preserve_the_piece_state() {
+    for action in ["sharpArc", "continuousArc"] {
+        for held in [false, true] {
+            let mut s = session();
+            quick_pen(&mut s);
+            s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": action})).unwrap();
+            click(&mut s, 100.0, 3_999_900.0);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 500.0, 3_999_900.0), view()).unwrap();
+            if !held {
+                s.pointer(&PointerEvent::new(PointerKind::Up, 500.0, 3_999_900.0), view()).unwrap();
+            }
+            let before = only_path(&s);
+            let undo = undo_steps(&s);
+            for k in [ToolKey::Letter('c'), ToolKey::Down] {
+                s.tool_key(k, Mods::default(), view()).unwrap();
+                assert_eq!(only_path(&s), before, "rejected geometry, {action}, held={held}");
+                assert_eq!(s.tool_key_toggle_state(ToolKey::Letter('c'), view()), Some(false));
+                assert_eq!(undo_steps(&s), undo);
+            }
+        }
+    }
+}
+
+/// Repeated hover after a release keeps the placed arc targeted; actual motion aims the next one.
+#[test]
+fn stationary_hover_keeps_the_placed_arc_target() {
+    for action in ["sharpArc", "continuousArc"] {
+        for dragged in [false, true] {
+            let mut s = session();
+            quick_pen(&mut s);
+            s.set_tool_option_cmd(&json!({"tool": "quickPen", "key": "action", "value": action})).unwrap();
+            click(&mut s, 100.0, 300.0);
+            s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 300.0), view()).unwrap();
+            if dragged {
+                s.pointer(&PointerEvent::new(PointerKind::Drag, 340.0, 300.0), view()).unwrap();
+            }
+            let x = if dragged { 360.0 } else { 300.0 };
+            s.pointer(&PointerEvent::new(PointerKind::Up, x, 300.0), view()).unwrap();
+            let before = only_path(&s);
+            for _ in 0..2 {
+                s.pointer(&PointerEvent::new(PointerKind::Move, x, 300.0), view()).unwrap();
+            }
+            key(&mut s, ToolKey::Letter('c'));
+            assert_ne!(only_path(&s), before, "stationary hover must keep the placed arc targeted");
+            let flipped = only_path(&s);
+            s.pointer(&PointerEvent::new(PointerKind::Move, x + 40.0, 340.0), view()).unwrap();
+            if action == "continuousArc" {
+                assert_eq!(s.tool_key_toggle_state(ToolKey::Letter('c'), view()), None);
+            } else {
+                key(&mut s, ToolKey::Letter('c'));
+                assert_eq!(only_path(&s), flipped, "real motion targets the next arc");
+                assert_eq!(s.tool_key_toggle_state(ToolKey::Letter('c'), view()), Some(true));
+            }
+        }
+    }
 }
