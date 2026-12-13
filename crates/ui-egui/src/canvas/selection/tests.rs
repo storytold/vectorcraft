@@ -1394,8 +1394,8 @@ thread_local! {
     pub(super) static OVERLAY_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether [`AnchorMarks`] paints its shapes one by one instead of as a mesh.
     pub(in crate::canvas) static RAW_MARKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// How many meshes [`AnchorMarks`] tessellated.
-    pub(super) static MESHES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many meshes [`AnchorMarks`] and the tools' kept lines tessellated.
+    pub(in crate::canvas) static MESHES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The anchor marks as `show` drew them before [`AnchorMarks`]: two `BezierOverlay`s under `BezierTool::Anchors`.
