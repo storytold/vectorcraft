@@ -281,6 +281,53 @@ fn moving_a_run_boundary_in_selected_characters_drops_an_unfinished_weight() {
     assert_eq!(widths, [("Strok", 1.0), ("e", 2.0)], "the fresh weight edits only the selected characters");
 }
 
+/// A Weight left blank, or one Escape cancels, keeps the text being typed and its open typing edit.
+#[test]
+fn a_weight_that_sets_nothing_keeps_the_text_being_typed() {
+    use vectorcraft_doc::NodeKind;
+    let mut app = app_with_rect();
+    let id = NodeId(run(&mut app, "text.create", json!({"x": 20, "y": 100, "text": "Stroke"}))["id"].as_u64().unwrap());
+    run(&mut app, "text.setRangeStyle", json!({"id": id.0, "strokeOptions": {"weight": 1}}));
+    run(&mut app, "select.set", json!({"ids": [id.0]}));
+    app.session.select_tool("type", Default::default()).unwrap();
+    app.session.begin_interaction("Typing").unwrap();
+    app.session.preview("text.editRange", &json!({"id": id.0, "start": 6, "end": 6, "insert": "s"})).unwrap();
+    app.session.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 7}));
+    let mut p = Panel::new(app, stroke::show);
+    for end in [Key::Enter, Key::Escape] {
+        p.click_role("Weight", Role::SPIN_BUTTON);
+        p.key(Key::A, Modifiers::COMMAND);
+        p.type_text("4");
+        p.key(Key::A, Modifiers::COMMAND);
+        p.key(Key::Backspace, Modifiers::NONE);
+        p.key(end, Modifiers::NONE);
+        let app = p.app();
+        let st = app.session.active().unwrap();
+        let NodeKind::Text(t) = &st.doc.node(id).unwrap().kind else { panic!("type") };
+        assert_eq!(t.plain_text(), "Strokes", "{end:?} keeps the typed text");
+        assert!(!t.runs.is_empty(), "{end:?} keeps the text runs");
+        assert!(t.runs.iter().all(|run| run.style.stroke_width == 1.0), "{end:?} sets no weight");
+        assert!(st.interaction.as_ref().is_some_and(|it| it.label == "Typing"), "{end:?} leaves the typing open");
+    }
+}
+
+/// An object's Weight left blank after a value showed puts back the weight the edit began with.
+#[test]
+fn a_blank_weight_puts_the_objects_weight_back() {
+    let (app, a, _) = two_lines();
+    let before = stroke_of(&app, a).width;
+    let mut p = Panel::new(app, stroke::show);
+    p.click_role("Weight", Role::SPIN_BUTTON);
+    p.key(Key::A, Modifiers::COMMAND);
+    p.type_text("7");
+    assert_eq!(stroke_of(&p.app(), a).width, 7.0, "the typed weight shows");
+    p.key(Key::A, Modifiers::COMMAND);
+    p.key(Key::Backspace, Modifiers::NONE);
+    p.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(stroke_of(&p.app(), a).width, before);
+    assert!(!p.app().session.in_interaction(), "no preview is open");
+}
+
 /// Enables drags on numeric field bodies while showing the Stroke panel.
 fn show_with_field_scrubbing(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     use craft::ui::runtime::env::{ScrubDrags, with_env};

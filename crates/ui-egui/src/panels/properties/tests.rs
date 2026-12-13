@@ -2908,6 +2908,55 @@ fn dynamic_text_gaps_drop_an_unfinished_value_when_the_selection_changes() {
     }
 }
 
+/// The type follows a wheel run over Word Gap or Line Gap before the run ends, and the run is one undo step.
+#[test]
+fn a_wheel_run_on_a_dynamic_text_gap_shows_in_the_type_as_it_turns() {
+    for (name, turned) in [("Word Gap", (120.0, 2.0)), ("Line Gap", (100.0, 4.0))] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let (a, _) = dynamic_text_frames(&mut app);
+        app.run("select.set", json!({"ids": [a]})).unwrap();
+        let steps = undo_depth(&app);
+        let mut panel = Panel::new(app, type_sections);
+        panel.wheel_field(name, 2);
+        assert_eq!(block_gaps(&panel.app(), a), turned, "{name} shows before the run ends");
+        assert_eq!(undo_depth(&panel.app()), steps, "{name}: the run is not over");
+        panel.end_wheel();
+        assert_eq!(block_gaps(&panel.app(), a), turned, "{name} keeps the value");
+        assert_eq!(undo_depth(&panel.app()), steps + 1, "{name} is one undo step");
+        panel.app().run("edit.undo", json!({})).unwrap();
+        assert_eq!(block_gaps(&panel.app(), a), (100.0, 2.0), "{name}");
+    }
+}
+
+/// A step arrow of Word Gap takes no focus, so a click on it leaves a Line Gap typed and not yet entered in its field.
+/// Both values stay, each as its own undo step, and Enter in Line Gap adds no third one.
+#[test]
+fn stepping_word_gap_keeps_a_line_gap_being_typed() {
+    use craft::ui::contract::Role;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let (a, _) = dynamic_text_frames(&mut app);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    let steps = undo_depth(&app);
+    let mut panel = Panel::new(app, type_sections);
+    panel.click_role("Line Gap", Role::SPIN_BUTTON);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("4");
+    let shown = |panel: &Panel| {
+        let app = panel.app();
+        (block_gaps(&app, a), undo_depth(&app))
+    };
+    assert_eq!(shown(&panel), ((100.0, 4.0), steps), "the typed gap shows");
+    panel.click_part("Word Gap", craft::ui::text::NumberField::STEP_UP, Modifiers::NONE);
+    let ((word, line), depth) = shown(&panel);
+    assert!(word > 100.0, "Word Gap steps up: {word}");
+    assert_eq!((line, depth), (4.0, steps + 2), "Line Gap keeps its typed value as a step of its own");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(shown(&panel), ((word, 4.0), steps + 2), "Enter changes nothing more");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(block_gaps(&panel.app(), a), (100.0, 4.0), "Undo takes back Word Gap alone");
+    assert!(!panel.app().session.in_interaction(), "no preview is open");
+}
+
 /// The gap fields' unfinished value follows the area type frames Dynamic Text changes, not the selected objects: a
 /// rectangle added to the selection keeps it, and a frame moved into a selected group drops it.
 #[test]

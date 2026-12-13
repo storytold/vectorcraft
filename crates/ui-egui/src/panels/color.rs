@@ -480,8 +480,13 @@ fn try_apply(app: &mut VectorcraftApp, tgt: &Target, c: Color, phase: Live, behi
 
 /// Recolor stop `index` with `write`. When an open interaction's preview shows that stop (`Session::shown_stop`),
 /// or a Location gesture moves it, the recolor changes the stops they found it among, so both are pointed at the
-/// recolored stop after the write and later updates of the same drag keep editing it.
-fn recolor_stop(app: &mut VectorcraftApp, index: usize, write: impl FnOnce(&mut VectorcraftApp) -> Result<(), String>) -> Result<(), String> {
+/// recolored stop after the write and later updates of the same drag keep editing it. The Color Wheel's stop writes
+/// go through it too.
+pub(crate) fn recolor_stop(
+    app: &mut VectorcraftApp,
+    index: usize,
+    write: impl FnOnce(&mut VectorcraftApp) -> Result<(), String>,
+) -> Result<(), String> {
     let shown = app.session.previews_stop() && app.session.shown_stop() == Some(index);
     let moved = super::gradient::location_scrub_moves(app, index);
     write(app)?;
