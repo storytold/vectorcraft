@@ -38,8 +38,7 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
     let mut image = tiny_skia::Pixmap::new(840, 180).ok_or("Cannot allocate the preview.")?;
     image.fill(tiny_skia::Color::WHITE);
     let mut x = 0.;
-    let mut left = 0.0_f32;
-    let mut right = 0.0_f32;
+    let mut horizontal = None::<(f32, f32)>;
     let mut positions = Vec::new();
     let bounds = face.global_bounding_box();
     let mut top = f32::from(bounds.y_max.max(face.ascender()));
@@ -88,8 +87,9 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
                 let offset = pos.y_offset as f32;
                 let mut place = |glyph, color| {
                     if let Some(b) = face.glyph_bounding_box(glyph) {
-                        left = left.min(origin + f32::from(b.x_min));
-                        right = right.max(origin + f32::from(b.x_max));
+                        let (left, right) = (origin + f32::from(b.x_min), origin + f32::from(b.x_max));
+                        let (min, max) = horizontal.unwrap_or((left, right));
+                        horizontal = Some((min.min(left), max.max(right)));
                         top = top.max(offset + f32::from(b.y_max));
                         bottom = bottom.min(offset + f32::from(b.y_min));
                     }
@@ -106,6 +106,7 @@ pub fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features)
             }
         }
     }
+    let (left, right) = horizontal.unwrap_or_default();
     let scale = (140. / (top - bottom)).min(816. / (right - left).max(1.));
     for (id, position, offset, [r, g, b]) in positions {
         let x = 12. + (position - left) * scale;
@@ -467,6 +468,8 @@ mod tests {
         let mut rows = image.pixels().chunks_exact(image.width() as usize);
         assert!(rows.clone().any(|row| row[..80].iter().any(|pixel| pixel.red() < 128)));
         assert!(rows.any(|row| row[760..].iter().any(|pixel| pixel.red() < 128)));
+        let image = proof(&bytes, &format!("{}A", " ".repeat(79)), &letters, &features)?;
+        assert!(image.pixels().iter().filter(|pixel| pixel.red() < 128).count() > 300);
         Ok(())
     }
 
