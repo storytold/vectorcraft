@@ -148,18 +148,22 @@ fn copy_tile_art(d: &mut Document, art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     art.iter().map(|node| Arc::new(d.reid(node))).collect()
 }
 
+fn tile_options(pattern: &PatternDef) -> PatternDef {
+    PatternDef { name: String::new(), art: vec![], ..pattern.clone() }
+}
+
+fn tile_art_for_comparison(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    // A fresh document supplies the same IDs to identical sequences, including masks and their members.
+    copy_tile_art(&mut Document::new(1.0, 1.0), art)
+}
+
 /// Compare the options and the artwork a library adds after the artwork is detached from its drawing.
 fn matching_pattern<'a>(d: &'a Document, def: &PatternDef) -> Option<&'a PatternDef> {
-    let options = |pattern: &PatternDef| PatternDef { name: String::new(), art: vec![], ..pattern.clone() };
-    let wanted = options(def);
-    let mut candidates = d.patterns.iter().filter(|p| p.art.len() == def.art.len() && options(p) == wanted);
+    let wanted = tile_options(def);
+    let mut candidates = d.patterns.iter().filter(|p| p.art.len() == def.art.len() && tile_options(p) == wanted);
     candidates.clone().find(|p| p.art == def.art).or_else(|| {
-        // A fresh document supplies the same IDs to identical sequences, including masks and their members.
         let mut wanted_art = None;
-        candidates.find(|p| {
-            copy_tile_art(&mut Document::new(1.0, 1.0), &p.art)
-                == *wanted_art.get_or_insert_with(|| copy_tile_art(&mut Document::new(1.0, 1.0), &def.art))
-        })
+        candidates.find(|p| tile_art_for_comparison(&p.art) == *wanted_art.get_or_insert_with(|| tile_art_for_comparison(&def.art)))
     })
 }
 
@@ -246,18 +250,28 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
     })
 }
 
-/// Compare the library style after resolving its pattern names to their artwork in this document.
+/// A style can keep the tile it already names when its options and artwork match the library's.
 fn reusable_plain_style(d: &Document, lib: &StyleLibrary, style: &GraphicStyle) -> Option<String> {
-    let mut candidate = style.clone();
-    for item in &mut candidate.appearance.items {
-        if let Paint::Pattern { pattern, .. } = item.paint_mut()
-            && let Some(def) = lib.patterns.iter().find(|tile| tile.name == *pattern)
-        {
-            pattern.clone_from(&matching_pattern(d, def)?.name);
-        }
-    }
-    let name = unique_name(&style.name, |name| d.graphic_style(name).is_some_and(|g| !g.same_look(&candidate)));
+    let name = unique_name(&style.name, |name| d.graphic_style(name).is_some_and(|have| !matches_plain_style(d, lib, have, style)));
     d.graphic_style(&name).map(|_| name)
+}
+
+fn matches_plain_style(d: &Document, lib: &StyleLibrary, have: &GraphicStyle, style: &GraphicStyle) -> bool {
+    let mut candidate = style.clone();
+    for (item, have_item) in candidate.appearance.items.iter_mut().zip(&have.appearance.items) {
+        let Paint::Pattern { pattern, .. } = item.paint_mut() else { continue };
+        let Some(def) = lib.patterns.iter().find(|tile| tile.name == *pattern) else { continue };
+        let Paint::Pattern { pattern: kept, .. } = have_item.paint() else { return false };
+        if !d.pattern(kept).is_some_and(|p| {
+            p.art.len() == def.art.len()
+                && tile_options(p) == tile_options(def)
+                && (p.art == def.art || tile_art_for_comparison(&p.art) == tile_art_for_comparison(&def.art))
+        }) {
+            return false;
+        }
+        pattern.clone_from(kept);
+    }
+    have.same_look(&candidate)
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
