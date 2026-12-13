@@ -1,5 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use craft_geom::hit::fill_contains;
+use vectorcraft_doc::{LineCap, StrokeAlign};
+use vectorcraft_render::effects::stroke::is_closed;
+
 use super::common::{fix_ids, ids_json, is_mesh, replace_with, roots_param, selected_of};
 use super::envelope::{outline_of, rows_cols};
 use super::{
@@ -25,19 +29,19 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (rows, cols) = if at.is_some() { (1, 1) } else { (rows, cols) };
     let roots = roots_param(s, p)?;
-    // The distorted images left as they are, each with why.
-    let mut distorted = vec![];
+    // The distorted images and compound paths left as they are, each with why.
+    let mut skipped = vec![];
     let (ids, index) = s.edit("Create Gradient Mesh", |d, sel| {
         let mut out = vec![];
         let mut index = None;
         let mut refused = None;
-        distorted.clear();
+        skipped.clear();
         for id in &roots {
             let Some(n) = d.node(*id).cloned() else { continue };
             let m = if let NodeKind::Image(im) = &n.kind {
                 if n.is_distorted_image() {
                     let e = super::super::xform::distorted_image_error(C, *id);
-                    distorted.push(json!({"id": id.0, "reason": e.to_string()}));
+                    skipped.push(json!({"id": id.0, "reason": e.to_string()}));
                     refused.get_or_insert(e);
                     continue;
                 }
@@ -54,6 +58,45 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             } else {
                 let Some(path) = outline_of(&n) else { continue };
+                let rule = match &n.kind {
+                    NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => *rule,
+                    _ => continue,
+                };
+                // A gradient mesh has one outline and no holes, so an object of more than one drawn
+                // subpath stays as it is. A round or projecting cap can draw a closed one-anchor
+                // subpath as a dot. With inside alignment on a closed path, the anchor must lie
+                // in the fill area.
+                let mut bp = None;
+                let drawable_subpaths = path.subpaths.iter().filter(|sp| match (sp.anchors.len(), sp.anchors.first()) {
+                    (0, _) => false,
+                    (1, Some(anchor)) => {
+                        sp.closed
+                            && n.appearance
+                                .painted_strokes()
+                                .filter(|st| st.width > 0.0 && st.opacity > 0.0 && matches!(st.cap, LineCap::Round | LineCap::Square))
+                                .any(|st| {
+                                    if st.align != StrokeAlign::Inside {
+                                        return true;
+                                    }
+                                    let bp = bp.get_or_insert_with(|| path.to_bezpath());
+                                    !is_closed(bp) || fill_contains(bp, rule, anchor.p)
+                                })
+                    }
+                    _ => true,
+                });
+                if drawable_subpaths.take(2).count() > 1 {
+                    let e = bad(
+                        C,
+                        if matches!(n.kind, NodeKind::Compound { .. }) {
+                            "a compound path can't become a gradient mesh: release it first"
+                        } else {
+                            "a path of several subpaths can't become a gradient mesh: release it first"
+                        },
+                    );
+                    skipped.push(json!({"id": id.0, "reason": e.to_string()}));
+                    refused.get_or_insert(e);
+                    continue;
+                }
                 match n.appearance.fill_paint() {
                     // The points take the colours the gradient paints there.
                     Paint::Gradient(g) => {
@@ -92,8 +135,17 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(i) = index {
         r["index"] = json!(i);
     }
-    if !distorted.is_empty() {
-        r["skipped"] = json!(distorted);
+    if !skipped.is_empty() {
+        // The status bar shows `warning`, so it also carries why the skipped objects stayed as they
+        // are, each reason once: objects skipped for one reason give one message.
+        let mut reasons: Vec<&str> = vec![];
+        for reason in skipped.iter().filter_map(|k| k["reason"].as_str()) {
+            if !reasons.contains(&reason) {
+                reasons.push(reason);
+            }
+        }
+        r["warning"] = json!(reasons.join("; "));
+        r["skipped"] = json!(skipped);
     }
     Ok(r)
 }
