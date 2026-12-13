@@ -408,10 +408,8 @@ impl CircleTool {
     }
 
     /// Enter, or a release with a value typed: draws the circle on the first point and `second`.
-    /// Where there is none, the first point and the typed values stay.
+    /// Where there is none, the tool's state stays.
     fn draw_shown(&mut self, second: Option<Point>) -> Vec<Action> {
-        self.press = None;
-        self.snap.clear();
         let (Some(a), Some(b)) = (self.first, second) else { return vec![] };
         if drawn_circle(&[a, b], self.centered, self.options.standard_anchors).is_none() {
             return vec![];
@@ -714,6 +712,8 @@ impl Tool for CircleTool {
                     return vec![];
                 }
                 let second = self.pointer;
+                self.press = None;
+                self.snap.clear();
                 self.draw_shown(second)
             }
             PointerKind::Up => match (self.press.take(), self.first, self.pointer) {

@@ -179,14 +179,16 @@ impl<'a> SessionTool<'a> {
         }
     }
 
-    /// Removes the barrier for the delivered event and feeds keys up to the next barrier.
+    /// Removes the first barrier for the delivered event, wherever it waits: the host delivers a pass's pointer events
+    /// before its keys. When that barrier led the queue, feeds keys up to the next barrier.
     fn value_delivered(&mut self, barrier: super::value_box::ValueKey) {
         let typed = {
             let mut app = self.app();
-            if app.canvas.value_keys.first() != Some(&barrier) {
+            let Some(at) = app.canvas.value_keys.iter().position(|key| key == &barrier) else { return };
+            app.canvas.value_keys.remove(at);
+            if at != 0 {
                 return;
             }
-            app.canvas.value_keys.remove(0);
             let has_keys = canvas_has_keys(&app, self.canvas);
             super::value_box::feed(&mut app, self.ui, self.canvas, has_keys, self.view)
         };

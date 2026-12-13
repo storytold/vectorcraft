@@ -155,6 +155,31 @@ fn the_keys_of_one_frame_reach_the_box_in_order() {
     }
 }
 
+/// A press and release delivered before the frame's Enter leave no barriers blocking the text after them.
+#[test]
+fn text_after_enter_and_a_click_in_one_frame_reaches_the_box() {
+    let (mut app, ctx) = first_point();
+    step(&mut app, &ctx, vec![Event::Text("5+".into())]);
+    assert_eq!(shown(&mut app).unwrap()[0].text, "5+");
+    let at = app.canvas_view().unwrap().to_screen(Point::new(140.0, 100.0));
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    step(
+        &mut app,
+        &ctx,
+        vec![
+            Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            button(true),
+            button(false),
+            Event::Text("8".into()),
+        ],
+    );
+    for _ in 0..3 {
+        step(&mut app, &ctx, vec![]);
+    }
+    assert_eq!(shown(&mut app).unwrap()[0].text, "5+8");
+    assert!(circle(&app).is_none());
+}
+
 /// Text after the first press in the same frame reaches the new box once; text before the press stays out.
 #[test]
 fn text_in_the_frame_of_the_first_point_reaches_the_box() {

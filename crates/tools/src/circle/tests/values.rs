@@ -256,6 +256,11 @@ fn enter_during_a_press_on_the_first_point_draws_nothing() {
     assert_eq!(t.points(), vec![first]);
     assert!(preview(&t.overlays(&cx)).is_none());
     assert!(keys(&mut t, &cx, &["Enter"]).is_empty());
+    assert!(preview(&t.overlays(&cx)).is_none());
+    assert!(keys(&mut t, &cx, &["Enter"]).is_empty());
+    assert!(t.pointer(&cx, &ev(PointerKind::Up, (102.0, 100.0), Mods::default())).is_empty());
+    assert!(preview(&t.overlays(&cx)).is_none());
+    assert!(t.second.is_none());
     assert_eq!(t.first, Some(first));
     assert!(t.busy() && t.value_box_open());
 }
