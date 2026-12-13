@@ -594,10 +594,13 @@ impl FileIdentity {
     /// A path alone groups repeat visits within a scan but cannot identify its previous target.
     fn reusable(&self) -> bool {
         #[cfg(not(unix))]
-        if matches!(self, Self::Path(_)) {
-            return false;
+        {
+            !matches!(self, Self::Path(_))
         }
-        true
+        #[cfg(unix)]
+        {
+            true
+        }
     }
 }
 
