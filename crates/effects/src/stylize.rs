@@ -298,7 +298,7 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
     let mut center = PathData::new(lines);
     center.transform(to_local);
     let stroke = kurbo::Stroke::new(width).with_join(kurbo::Join::Round).with_caps(kurbo::Cap::Round);
-    let outline = kurbo::stroke(center.to_bezpath(), &stroke, &kurbo::StrokeOpts::default(), 0.05);
+    let outline = crate::stroke::expand(&center.to_bezpath(), &stroke, 0.05);
     PathData::from_bezpath(&outline)
 }
 

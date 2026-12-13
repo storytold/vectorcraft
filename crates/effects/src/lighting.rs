@@ -340,7 +340,7 @@ pub(crate) const UNDERLAY_SEAM: f64 = 2.0;
 /// leave partial coverage where a union of footprints meets at a pixel.
 pub(crate) fn footprint(path: &craft_geom::BezPath, seam: f64) -> craft_geom::BezPath {
     use kurbo::{PathEl, Shape};
-    let stroke = kurbo::stroke(path.iter(), &kurbo::Stroke::new(seam).with_join(kurbo::Join::Round), &kurbo::StrokeOpts::default(), 0.05);
+    let stroke = crate::stroke::expand(path, &kurbo::Stroke::new(seam).with_join(kurbo::Join::Round), 0.05);
     let sign = if stroke.area() < 0.0 { -1.0 } else { 1.0 };
     let mut footprint = craft_geom::BezPath::new();
     let mut contour = craft_geom::BezPath::new();

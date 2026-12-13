@@ -8563,6 +8563,7 @@ dependencies = [
  "craft-svg",
  "image",
  "kurbo 0.13.1",
+ "proptest",
  "serde_json",
  "svgtypes 0.16.1",
  "vectorcraft-color",
