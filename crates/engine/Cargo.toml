@@ -24,6 +24,11 @@ craft-codepage = { workspace = true }
 craft-docpath = { workspace = true }
 craft-proof = { workspace = true }
 craft-geom = { workspace = true }
+write-fonts = "0.48.1"
+brotli = { version = "9.1", default-features = false, features = ["std"] }
+ttf-parser = "0.25.1"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "png-format"] }
+web-time = "1"
 vectorcraft-color = { workspace = true }
 vectorcraft-doc = { workspace = true }
 vectorcraft-tools = { workspace = true }

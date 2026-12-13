@@ -81,6 +81,46 @@ Effect ids from `effect.list` / `apply_effect` / `vectorcraft://effect/{id}` (fo
 
 A release `vectorcraft-cli` on `PATH` can lag the checkout. Prefer `cargo install --path apps/vectorcraft-cli --locked` and put `$CARGO_HOME/bin` first in the MCP client's environment, or set the client's `command` to that binary's absolute path (#6460).
 
+## Create a font from artboards
+
+In an open window, `type.createFont` with `{}` opens **Type > Create Font**.
+Use `document.exportFont` to export without opening the editor. For example,
+`{"format":"otf","family":"Poster","sequence":"AV","pairs":"AV -60"}`
+returns the font in `dataBase64` for a two-artboard document. Include `path`
+to write a file instead. The destination must differ from every open drawing.
+Set `acknowledgeLoss` to `true` only if you intend
+to overwrite a source file after a lossy import. The command accepts `ttf`, `otf`, `woff`, `woff2`,
+`svg` and `ufoz` as the format. It uses saved values for omitted `family`,
+`sequence`, `pairs` and `baseline` settings. Supply a family if none is saved.
+Use `"format":"png"` with optional `sample` text for an 840 by 180 pixel
+proof. The proof shows up to 80 characters and clips text at the right edge.
+
+Use `document.setFontSettings` with `family` and optional `sequence`, `pairs`,
+`sample` and `baseline` to replace the document settings. Omitted text fields
+default to empty strings. The baseline defaults to 800.
+
+1. Draw each character with closed, filled paths on a separate artboard. Expand strokes
+   and live objects and convert text to outlines first. Expand group and layer
+   appearances and flatten clipping masks before exporting.
+   The editor uses the fill outline and ignores any stroke on a filled path.
+   The editor combines overlapping filled outlines. It uses the center of each
+   path or compound path's bounds to assign it to an artboard. If that center
+   also lies on another artboard, move the artboards apart before exporting.
+2. Name each artboard with one character or a Unicode value such as `U+0041`.
+   The editor skips other names. To override the names, enter one character
+   per artboard in **Characters**, in artboard order.
+3. Enter a family name. Each artboard scales to 1,000 units high. The baseline
+   starts 800 units below the top. The artboard width sets the advance.
+   Move artwork horizontally to adjust the side bearings.
+4. Enter optional kerning pairs such as `AV -60, To -30`. Enter sample text
+   and click **Preview** to see the compiled outlines and pair adjustments.
+5. Click **Save Settings**, then save the native document to keep the settings
+   with the artwork. Under **Export**, choose **TTF** for TrueType outlines,
+   **OTF** for cubic CFF outlines, **WOFF** or **WOFF2** for web fonts,
+   **SVG** for a legacy SVG font or **UFOZ** for an editable UFO 3 archive.
+   The editor creates one regular monochrome style and adds a space with
+   a 300-unit advance.
+
 ## Missing-link canvas markers
 
 Use `run_command` with these engine commands (the `command_run` alias takes the same calls with `id` in place of `command`):

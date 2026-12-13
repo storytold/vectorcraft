@@ -8595,6 +8595,7 @@ name = "vectorcraft-engine"
 version = "0.25.3"
 dependencies = [
  "apple-native-keyring-store",
+ "brotli 9.1.3",
  "cfb",
  "chrono",
  "craft-cdr",
@@ -8637,6 +8638,8 @@ dependencies = [
  "skrifa 0.47.0",
  "thiserror 2.0.21",
  "tiff",
+ "tiny-skia 0.12.0",
+ "ttf-parser",
  "unicode-normalization",
  "vectorcraft-affinity",
  "vectorcraft-apischema",
@@ -8661,7 +8664,9 @@ dependencies = [
  "vectorcraft-tools",
  "vectorcraft-trace",
  "wat",
+ "web-time",
  "windows-native-keyring-store",
+ "write-fonts",
  "zbus-secret-service-keyring-store",
  "zune-core",
  "zune-jpegxl",
