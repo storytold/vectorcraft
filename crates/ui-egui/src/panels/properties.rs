@@ -182,13 +182,14 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
     if n_sel > 1 {
         section(tl!("Pathfinder")).show(ui, |ui, _| {
             Row::new().show(ui, |ui, _| {
-                for (icon, tip, op) in [
-                    ("squares-unite", tl!("Unite"), "unite"),
-                    ("squares-subtract", tl!("Minus Front"), "minusFront"),
-                    ("squares-intersect", tl!("Intersect"), "intersect"),
-                    ("squares-exclude", tl!("Exclude"), "exclude"),
+                for (icon, op) in [
+                    ("squares-unite", "unite"),
+                    ("squares-subtract", "minusFront"),
+                    ("squares-intersect", "intersect"),
+                    ("squares-exclude", "exclude"),
                 ] {
-                    IconButton::command(IconId::new(icon), CommandRef::new(format!("object.pathfinder.{op}"))).label(tip).show(ui);
+                    let name = super::pathfinder::operation_name(op).unwrap_or(op);
+                    IconButton::command(IconId::new(icon), CommandRef::new(format!("object.pathfinder.{op}"))).label(name).show(ui);
                 }
                 more_options(ui, "pathfinder", tl!("More Pathfinder options"));
             });
