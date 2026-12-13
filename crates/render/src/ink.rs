@@ -968,12 +968,14 @@ mod tests {
             for plane in [Ink::Cmy, Ink::K, Ink::K.darkened(0.2)] {
                 let (_, pixels) = ink_image(&key, &pm, plane, Some(&blob), false);
                 assert_eq!(pixels.data().iter().map(|p| p.a).collect::<Vec<_>>(), [0, 128, 255]);
+                assert_eq!(pixels.data().len(), 3);
                 assert!(pixels.data().iter().all(|p| p.r <= p.a && p.g <= p.a && p.b <= p.a));
             }
             let proof = cms::ProofSetup { target: cms::ProofTarget::WorkingCmyk, preserve_numbers: true, ..Default::default() };
             let lut = crate::proof::plate_lut(&RenderOptions { proof: Some(proof), ..Default::default() }, &Document::new(3.0, 1.0)).unwrap();
             let (_, proofed) = crate::proof::plate_image(&lut, &key, &pm, Some(&blob), false);
             assert_eq!(proofed.data().iter().map(|p| p.a).collect::<Vec<_>>(), [0, 128, 255]);
+            assert_eq!(proofed.data().len(), 3);
             assert!(proofed.data().iter().all(|p| p.r <= p.a && p.g <= p.a && p.b <= p.a));
             let mip = ImageKey { mip: 1, ..key.clone() };
             let small = Arc::new(images::half(&pm));
@@ -990,6 +992,7 @@ mod tests {
         }
         let clear = Inks::new(3, 1, [255, 0, 0, 0].repeat(3)).unwrap();
         let (clear, alpha) = half_alpha_inks(&clear, &[0; 3]).unwrap();
+        assert_eq!(clear.data.len(), 8);
         assert!(clear.data.iter().all(|v| *v == 0));
         assert_eq!(alpha, [0; 2]);
         let (clear, alpha) = half_alpha_inks(&clear, &alpha).unwrap();
@@ -997,7 +1000,9 @@ mod tests {
         assert_eq!(alpha, [0]);
         let opaque = tagged_image(None).unwrap();
         let lut = InkLut::build(&cms::active());
-        assert!(cmyk_pixmap(&opaque, &lut).unwrap().data().iter().all(|p| p.a == 255));
+        let opaque_pixels = cmyk_pixmap(&opaque, &lut).unwrap();
+        assert_eq!(opaque_pixels.data().len(), 16 * 16);
+        assert!(opaque_pixels.data().iter().all(|p| p.a == 255));
         assert!(cmyk_pixmap(&ImageBlob::new("image/tiff", b"broken".to_vec()), &lut).is_none());
     }
 
