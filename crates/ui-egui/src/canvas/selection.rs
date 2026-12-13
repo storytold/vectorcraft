@@ -623,7 +623,11 @@ pub(super) fn dots(app: &VectorcraftApp, st: &DocState) -> Dots {
     };
     if app.ui.view.object_centers {
         for layer in &st.doc.layers {
-            walk_visible_centers(layer, hides, &mut add);
+            // `drawn_children` applies visibility below a root layer. Root layers are iterated
+            // directly, so apply the same visibility rule here before walking their contents.
+            if layer.visible {
+                walk_visible_centers(layer, hides, &mut add);
+            }
         }
     } else {
         for id in &st.selection.objects {
@@ -1429,6 +1433,8 @@ pub(crate) struct SelectionMarks {
     selection: vectorcraft_doc::Selection,
     /// Visible descendants of selected objects whose centers move with that selection.
     moving_centers: HashSet<NodeId>,
+    /// Ancestor centers whose geometry changes when a selected descendant moves.
+    recomputed_centers: HashSet<NodeId>,
     /// The document they show.
     doc: Weak<Document>,
     /// A document they show moved by a distance: the one they were built for and no distance, or the document the
@@ -1448,6 +1454,7 @@ impl SelectionMarks {
         tests::MARKS_BUILT.with(|built| built.set(built.get() + 1));
         let doc = Arc::downgrade(&st.doc);
         let mut moving_centers = HashSet::new();
+        let mut recomputed_centers = HashSet::new();
         let hides = ViewHides::of(app);
         for id in &st.selection.objects {
             if let Some(node) = st.doc.node(*id) {
@@ -1455,12 +1462,16 @@ impl SelectionMarks {
                     moving_centers.insert(child.id);
                 });
             }
+            if let Some(ancestry) = st.doc.ancestry(*id) {
+                recomputed_centers.extend(ancestry.into_iter().take_while(|ancestor| ancestor != id));
+            }
         }
         Self {
             key,
             view,
             selection: st.selection.clone(),
             moving_centers,
+            recomputed_centers,
             from: (doc.clone(), Vec2::ZERO),
             doc,
             outlines: outlines(app, st),
@@ -1484,7 +1495,7 @@ impl SelectionMarks {
             } else {
                 return None;
             };
-            self.translate(by);
+            self.translate(by, st);
             self.from = (moved.from.clone(), moved.by);
             self.doc = moved.to.clone();
         }
@@ -1499,7 +1510,7 @@ impl SelectionMarks {
 
     /// Moves every mark by `by`, and the kept mesh of the anchor marks with them when it can move as it is
     /// ([`KeptMesh::translate`]); otherwise the next paint tessellates the marks again.
-    fn translate(&mut self, by: Vec2) {
+    fn translate(&mut self, by: Vec2, st: &DocState) {
         let mesh = self.mesh.get_mut();
         if mesh.as_mut().is_some_and(|kept| !kept.translate(by, knot_points(&self.anchors), &self.anchors.options)) {
             *mesh = None;
@@ -1518,8 +1529,14 @@ impl SelectionMarks {
         for (at, _) in dots.origins.iter_mut().chain(&mut dots.key_anchor) {
             *at += by;
         }
+        let symbols = st.doc.symbol_boxes();
         for (i, (at, _)) in dots.centers.iter_mut().enumerate() {
-            if dots.center_ids.get(i).is_some_and(|id| self.moving_centers.contains(id)) {
+            let Some(id) = dots.center_ids.get(i) else { continue };
+            if self.recomputed_centers.contains(id) {
+                if let Some(center) = st.doc.node(*id).and_then(|node| node.center_point_with(&symbols)) {
+                    *at = center;
+                }
+            } else if self.moving_centers.contains(id) {
                 *at += by;
             }
         }

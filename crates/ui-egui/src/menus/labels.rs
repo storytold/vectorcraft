@@ -385,6 +385,8 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Hide Missing Links",
     "Hide Guides",
     "Show Guides",
+    "Hide Object Centers",
+    "Show Object Centers",
     "Hide Grid",
     "Show Grid",
     "Unlock Guides",

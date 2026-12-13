@@ -1400,6 +1400,66 @@ fn the_view_toggle_keeps_deselected_shape_centers_at_anchor_size() {
     assert_eq!(dots(&app, app.session.active().unwrap()).centers.len(), 1, "the existing selected-object center remains");
 }
 
+#[test]
+fn object_center_dots_skip_hidden_roots_and_keep_visible_locked_objects() {
+    let mut app = blank();
+    let hidden = id_of(&app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 20, "height": 20})).unwrap());
+    let hidden_layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("layer.setProps", json!({"id": hidden_layer.0, "visible": false})).unwrap();
+    let visible_layer = id_of(&app.run("layer.new", json!({"name": "Visible"})).unwrap());
+    let locked = id_of(&app.run("shape.rectangle", json!({"x": 100, "y": 40, "width": 30, "height": 30})).unwrap());
+    app.run("object.setProps", json!({"ids": [locked.0], "locked": true})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("view.objectCenters", json!({})).unwrap();
+
+    let dots = dots(&app, app.session.active().unwrap());
+    assert!(!dots.center_ids.contains(&hidden), "an invisible root and its contents are not drawn");
+    assert!(dots.center_ids.contains(&locked), "locked art on a visible root remains drawn");
+    assert!(app.session.active().unwrap().doc.node(visible_layer).unwrap().visible);
+}
+
+#[test]
+fn moving_a_selected_child_recomputes_its_cached_group_center() {
+    let mut app = blank();
+    let first = id_of(&app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap());
+    let second = id_of(&app.run("shape.rectangle", json!({"x": 100, "y": 20, "width": 60, "height": 40})).unwrap());
+    let unrelated = id_of(&app.run("shape.rectangle", json!({"x": 200, "y": 180, "width": 20, "height": 20})).unwrap());
+    app.run("select.set", json!({"ids": [first.0, second.0]})).unwrap();
+    let group = id_of(&app.run("object.group", json!({})).unwrap());
+    app.run("attributes.set", json!({"ids": [group.0], "showCenter": true})).unwrap();
+    app.run("select.set", json!({"ids": [first.0]})).unwrap();
+    app.run("view.objectCenters", json!({})).unwrap();
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+
+    let center_for = |app: &VectorcraftApp, id| {
+        let dots = &app.canvas.selection_marks.as_ref().unwrap().dots;
+        dots.center_ids.iter().position(|candidate| *candidate == id).map(|i| dots.centers[i].0).unwrap()
+    };
+    let group_before = center_for(&app, group);
+    let first_before = center_for(&app, first);
+    let unrelated_before = center_for(&app, unrelated);
+    app.run("object.move", json!({"dx": 70, "dy": 0})).unwrap();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let group_after = center_for(&app, group);
+    let first_after = center_for(&app, first);
+    assert_ne!(
+        group_after,
+        group_before + craft_geom::Vec2::new(70.0, 0.0),
+        "an unequal child move changes the group bounds, not just its translated center"
+    );
+    assert_eq!(first_after, first_before + craft_geom::Vec2::new(70.0, 0.0));
+    assert_eq!(center_for(&app, unrelated), unrelated_before, "unrelated cached centers stay put");
+    assert_eq!(
+        group_after,
+        app.session.active().unwrap().doc.node(group).unwrap().center_point_with(&app.session.active().unwrap().doc.symbol_boxes()).unwrap()
+    );
+
+    app.run("edit.undo", json!({})).unwrap();
+    canvas_frame(&mut app, &ctx, vec![]);
+    assert_eq!(center_for(&app, group), group_before, "undo rebuilds the group's original center");
+}
+
 /// A path key that counts the comparisons made with it.
 #[derive(Clone, Copy, Debug)]
 struct Counted<'a>(u64, &'a std::cell::Cell<usize>);

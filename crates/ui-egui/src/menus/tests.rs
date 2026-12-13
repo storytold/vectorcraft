@@ -913,6 +913,9 @@ fn last_effect_dialog_and_view_toggles() {
         app.run(id, json!({})).unwrap();
         assert_eq!(dynamic_label(&app, id, ""), off);
     }
+    let strings = crate::menus::labels::menu_strings();
+    assert!(strings.contains("Show Object Centers"));
+    assert!(strings.contains("Hide Object Centers"));
 }
 
 /// Edit › Undo and Edit › Redo name the step in the UI language as the History panel lists it: a
