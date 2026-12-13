@@ -319,6 +319,7 @@ fn to_postscript(p: &Value) -> Result<bool> {
 }
 
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
+    vectorcraft_doc::cancel::check()?;
     if let Some(path) = str_param(p, "path") {
         super::fileio::check_not_lossy_overwrite(s.doc()?, path, p, PRINT)?;
     }
@@ -378,6 +379,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         && set.output.mode == vectorcraft_pdf::OutputMode::Composite;
     // Those pages are counted on the artboards with no art, which is not prepared for the count.
     if max_pages.is_some() && by_artboards {
+        vectorcraft_doc::cancel::check()?;
         let mut bare = Document::new(0.0, 0.0);
         bare.artboards = doc.artboards.clone();
         bare.setup.bleed = doc.setup.bleed;
@@ -385,6 +387,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         bare.layers.clear();
         let pv = vectorcraft_pdf::preview(&bare, &set).map_err(|e| pdf_error(PRINT, e))?;
         if too_many(pv.pages) {
+            vectorcraft_doc::cancel::check()?;
             return Ok(json!({ "pages": pv.pages, "format": if postscript { "postscript" } else { "pdf" } }));
         }
     }
@@ -406,6 +409,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
         let laid_out = vectorcraft_pdf::preview(printed, &set).map_err(|e| pdf_error(PRINT, e))?;
         // `maxPages` is checked on the art as it prints, before the job is composed.
         if too_many(laid_out.pages) {
+            vectorcraft_doc::cancel::check()?;
             return Ok(json!({ "pages": laid_out.pages, "format": "pdf" }));
         }
         let typed = type_warnings(&full, which, &areas(&laid_out));
@@ -470,6 +474,7 @@ fn print(s: &mut Session, p: &Value) -> Result<Value> {
     let plan = vectorcraft_pdf::plan(prepared.as_ref().unwrap_or(doc), &PrintOptions { settings: set, postscript: true, ..Default::default() })
         .map_err(|e| pdf_error(PRINT, e))?;
     if too_many(plan.order.len()) {
+        vectorcraft_doc::cancel::check()?;
         return Ok(json!({ "pages": plan.order.len(), "format": "postscript" }));
     }
     let pages: Vec<PrintPage> = plan

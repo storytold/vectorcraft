@@ -20,6 +20,22 @@ fn print(s: &mut Session, p: Value) -> (Vec<u8>, Value) {
 }
 
 #[test]
+fn canceled_print_page_limit_does_not_return_or_record_a_count() {
+    for format in ["pdf", "postscript"] {
+        let (mut s, _) = session();
+        let params = json!({"format": format, "maxPages": 1, "settings": {"copies": 2}});
+        let count = s.execute("file.print", &params).unwrap();
+        assert_eq!(count, json!({"format": format, "pages": 2}));
+        let journal = s.journal.clone();
+        let token = vectorcraft_doc::cancel::CancelToken::new();
+        token.cancel();
+        let result = vectorcraft_doc::cancel::scope(&token, None, || s.execute("file.print", &params));
+        assert!(matches!(result, Err(EngineError::Cancelled)), "{result:?}");
+        assert_eq!(s.journal, journal);
+    }
+}
+
+#[test]
 #[cfg(not(target_arch = "wasm32"))]
 fn canceled_native_print_keeps_output_and_journal_and_allows_replay() {
     for (format, with_path, stage) in [
