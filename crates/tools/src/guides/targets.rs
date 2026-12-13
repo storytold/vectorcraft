@@ -45,6 +45,9 @@ pub struct Targets {
     pub(super) straight_angles: std::sync::OnceLock<Vec<(f64, Line, bool)>>,
     /// Ruler guides, which pull a point into line where they run (Snap to Point).
     pub(super) rulers: Vec<Ruler>,
+    /// Angled ruler guides, as the guide and the stretch of its line it runs along (None: edge to
+    /// edge): a point lands on the nearest ([`Self::on_ruler_line`]).
+    pub(super) ruler_lines: Vec<(vectorcraft_doc::Guide, Option<(f64, f64)>)>,
     /// The bounds of the objects a moved selection spaces itself evenly with (Spacing Guides):
     /// gathered only for moves ([`Self::for_move`]).
     pub(super) boxes: Vec<Rect>,
@@ -794,6 +797,7 @@ impl Targets {
         self.xs.clear();
         self.ys.clear();
         self.rulers.clear();
+        self.ruler_lines.clear();
         self.boxes.clear();
         self.extensions.clear();
         self.angled.clear();
@@ -809,15 +813,18 @@ impl Targets {
     }
 
     /// These targets and the ruler guides, when they are shown (and so unlocked to the selection
-    /// tools): they pull a point into line where they run.
+    /// tools): they pull a point into line where they run, and onto an angled one.
     pub(super) fn with_rulers(mut self, cx: &ToolContext) -> Self {
         if cx.guides {
-            self.rulers = cx
-                .doc
-                .ruler_guides()
-                .iter()
-                .filter(|g| cx.doc.guide_shown(g))
-                .map(|g| Ruler { vertical: g.vertical, pos: g.pos, span: cx.doc.guide_span(g) })
+            let (angled, square): (Vec<_>, Vec<_>) =
+                cx.doc.ruler_guides().into_iter().filter(|g| cx.doc.guide_shown(g)).partition(|g| g.slant().is_some());
+            self.rulers = square.iter().map(|g| Ruler { vertical: g.vertical, pos: g.pos, span: cx.doc.guide_span(g) }).collect();
+            self.ruler_lines = angled
+                .into_iter()
+                .map(|g| {
+                    let span = cx.doc.guide_span(&g);
+                    (g, span)
+                })
                 .collect();
         }
         self
@@ -827,6 +834,17 @@ impl Targets {
     /// gathered for (#8363).
     pub(crate) fn forget_rulers(&mut self) {
         self.rulers.clear();
+        self.ruler_lines.clear();
+    }
+
+    /// The point of an angled ruler guide ([`Self::ruler_lines`]) nearest `p`, within `tol` of it,
+    /// where it runs.
+    fn on_ruler_line(&self, p: Point, tol: f64) -> Option<Point> {
+        self.ruler_lines
+            .iter()
+            .filter(|(g, span)| g.offset(p).abs() <= tol && span.is_none_or(|(a, b)| (a - tol..=b + tol).contains(&g.along(p))))
+            .min_by(|a, b| a.0.offset(p).abs().total_cmp(&b.0.offset(p).abs()))
+            .map(|(g, _)| g.point_at(g.along(p)))
     }
 
     /// The ruler guides alone ([`Self::with_rulers`]): what a dragged selection's grabbed point
@@ -928,6 +946,13 @@ impl Targets {
         if let Some(q) = self.on_segment(p, tol) {
             return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), true);
         }
+        if let Some(q) = self.on_ruler_line(p, tol) {
+            let (out, ov, held) = self.snap_line_up(p, tol, &[], &[]);
+            if held.contains(&true) {
+                return (out, ov, true);
+            }
+            return (q, self.label(q, Kind::Guide.label()).into_iter().collect(), true);
+        }
         // A construction guide through the point it leaves, else a dragged segment's extension:
         // it lands on the guide, sliding into line with a target crossing it nearby.
         if let Some((at, dir, q)) = from
@@ -941,6 +966,14 @@ impl Targets {
                 None => (q, vec![construction(q)], true),
             };
         }
+        let (out, ov, held) = self.snap_line_up(p, tol, &self.xs, &self.ys);
+        (out, ov, held.contains(&true))
+    }
+
+    /// `p` lined up with the nearest of the lines `xs` (upright) and `ys` (level) and the
+    /// vertical and horizontal ruler guides running past it, each axis within `tol`: where it
+    /// goes, the guides showing it, and whether it lined up on each axis (x, y).
+    fn snap_line_up(&self, p: Point, tol: f64, xs: &[(f64, Point, Kind)], ys: &[(f64, Point, Kind)]) -> (Point, Vec<Overlay>, [bool; 2]) {
         let mut out = p;
         let mut ov = vec![];
         // The targets' lines along one axis and the ruler guides running past `p`, the nearest
@@ -954,18 +987,18 @@ impl Targets {
                 .filter(|(t, ..)| (t - v).abs() <= tol)
                 .min_by(|a, b| (a.0 - v).abs().total_cmp(&(b.0 - v).abs()))
         };
-        let mut aligned = false;
-        if let Some((x, from, _)) = nearest(&self.xs, true, p.x) {
+        let mut aligned = [false; 2];
+        if let Some((x, from, _)) = nearest(xs, true, p.x) {
             out.x = x;
-            aligned = true;
+            aligned[0] = true;
             ov.extend(self.line(from, Point::new(x, p.y)));
         }
-        if let Some((y, from, _)) = nearest(&self.ys, false, p.y) {
+        if let Some((y, from, _)) = nearest(ys, false, p.y) {
             out.y = y;
-            aligned = true;
+            aligned[1] = true;
             ov.extend(self.line(from, Point::new(p.x, y)));
         }
-        if aligned {
+        if aligned.contains(&true) {
             ov.extend(self.label(out, "align"));
         }
         (out, ov, aligned)
@@ -1127,8 +1160,8 @@ impl Targets {
     }
 
     /// Slide `q`, on the line through `at` along `dir` (beyond `at` only, for a `ray`), to where
-    /// the nearest target line or angled glyph guide crosses it, at most twice `tol` away: where it lands and the
-    /// target's own point (where its line starts).
+    /// the nearest target line crosses it, at most twice `tol` away. Returns the crossing and the
+    /// target's own point.
     fn slide(&self, at: Point, dir: Vec2, q: Point, tol: f64, ray: bool) -> Option<(Point, Point)> {
         if !dir.hypot2().is_finite() || dir.hypot2() <= 1e-18 {
             return None;
@@ -1152,14 +1185,18 @@ impl Targets {
                 }
             }
         }
-        // The angled glyph guides it crosses.
-        for &(on, e) in &self.angled {
+        let glyphs = self.angled.iter().map(|&(on, e)| (on, e, None));
+        let rulers = self.ruler_lines.iter().map(|(g, span)| (g.point_at(0.0), g.direction(), *span));
+        for (on, e, span) in glyphs.chain(rulers) {
             let across = dir.cross(e);
             if across.abs() <= 1e-9 * dir.hypot() {
                 continue;
             }
             let s = (on - at).cross(e) / across;
             let hit = at + dir * s;
+            if span.is_some_and(|(lo, hi)| !(lo..=hi).contains(&e.dot(hit.to_vec2()))) {
+                continue;
+            }
             let moved = hit.distance(q);
             if moved <= reach && (!ray || s > 0.0) && best.is_none_or(|b| moved < b.0) {
                 best = Some((moved, hit, on));
@@ -1185,7 +1222,7 @@ impl Targets {
         if self.segments.is_empty() {
             return None;
         }
-        if let Some(q) = self.crossing_with(p, tol, rulers.map_or(&self.rulers, |r| &r.rulers)) {
+        if let Some(q) = self.crossing_with(p, tol, rulers.unwrap_or(self)) {
             return Some((q, self.label(q, "intersect").into_iter().collect()));
         }
         let q = self.on_segment(p, tol)?;
@@ -1203,7 +1240,7 @@ impl Targets {
         if self.segments.is_empty() {
             return None;
         }
-        if let Some(q) = self.crossing_with(p, tol, rulers.map_or(&self.rulers, |r| &r.rulers)) {
+        if let Some(q) = self.crossing_with(p, tol, rulers.unwrap_or(self)) {
             return Some((q, self.label(q, "intersect").into_iter().collect()));
         }
         let (seg, q) = self.nearest_segment(p, tol)?;
@@ -1248,11 +1285,11 @@ impl Targets {
     /// Where two target paths, a path and a ruler guide, or two ruler guides cross, the crossing
     /// nearest `p` within `tol` ("intersect", #1602).
     pub(super) fn crossing(&self, p: Point, tol: f64) -> Option<Point> {
-        self.crossing_with(p, tol, &self.rulers)
+        self.crossing_with(p, tol, self)
     }
 
-    /// [`Self::crossing`] with the ruler guides `rulers`.
-    fn crossing_with(&self, p: Point, tol: f64, rulers: &[Ruler]) -> Option<Point> {
+    /// [`Self::crossing`] with the axis-aligned and angled ruler guides from `rulers`.
+    fn crossing_with(&self, p: Point, tol: f64, rulers: &Targets) -> Option<Point> {
         // A ruler guide running past, as a short line through the reach of `p`.
         let ruler = |r: &Ruler| {
             let (pos, ..) = r.line_at(p, tol)?;
@@ -1266,7 +1303,20 @@ impl Targets {
             .iter()
             .filter(|(b, c)| b.inflate(tol, tol).contains(p) && c.nearest(p, 1e-6).distance_sq <= tol * tol)
             .map(|(_, c)| *c)
-            .chain(rulers.iter().filter_map(ruler))
+            .chain(rulers.rulers.iter().filter_map(ruler))
+            // Clip angled rulers to both the pointer's reach and their actual artboard span.
+            .chain(rulers.ruler_lines.iter().filter_map(|(g, span)| {
+                if g.offset(p).abs() > tol {
+                    return None;
+                }
+                let along = g.along(p);
+                let (mut lo, mut hi) = (along - tol, along + tol);
+                if let Some((a, b)) = span {
+                    lo = lo.max(*a);
+                    hi = hi.min(*b);
+                }
+                (lo <= hi).then(|| PathSeg::Line(Line::new(g.point_at(lo), g.point_at(hi))))
+            }))
             // shortcut: the first 32 lines in reach are paired, raise it if busier crossings matter
             .take(32)
             .collect();
@@ -1599,18 +1649,19 @@ impl Targets {
     }
 
     /// Snap a selection grabbed at `p` and moved as a whole, its bounds now `r`, to the ruler
-    /// guides: the grabbed point goes into line with a guide running within `tol` of it
-    /// ([`Self::snap_point`]), and on an axis where none does and that is not `taken` (x, y)
-    /// already, the edge or centre of `r` nearest a guide running past it within `tol` goes onto it
-    /// (#5746). Returns the shift, the guides (none when nothing lines up) and whether a guide held
-    /// the grabbed point.
+    /// guides: the grabbed point goes into line with a vertical or horizontal guide running within
+    /// `tol` of it, else onto an angled guide within `tol` of it, and on an axis where none does
+    /// and that is not `taken` (x, y) already, the edge or centre of `r` nearest a guide running
+    /// past it within `tol` goes onto it (#5746). Returns the shift, the guides (none when nothing
+    /// lines up) and whether a guide held the grabbed point.
     pub(crate) fn snap_moved_to_rulers(&self, p: Point, r: Option<Rect>, tol: f64, taken: [bool; 2]) -> (Vec2, Vec<Overlay>, bool) {
-        let near = |vertical: bool| {
-            let v = if vertical { p.x } else { p.y };
-            self.rulers.iter().any(|g| g.vertical == vertical && (g.pos - v).abs() <= tol && g.line_at(p, tol).is_some())
-        };
-        let held = [near(true), near(false)];
-        let (q, mut ov) = if held.contains(&true) { self.snap_point(p, tol) } else { (p, vec![]) };
+        let (q, mut ov, held) = self.snap_line_up(p, tol, &[], &[]);
+        // The grabbed point near an angled ruler guide lands on it.
+        if !held.contains(&true)
+            && let Some(q) = self.on_ruler_line(p, tol)
+        {
+            return (q - p, self.label(q, Kind::Guide.label()).into_iter().collect(), true);
+        }
         let mut d = q - p;
         let Some(r) = r.map(|r| r + d) else { return (d, ov, held.contains(&true)) };
         // The guide upright (`vertical`) or level nearest one of `vs`, running past `r` across.
@@ -1940,5 +1991,54 @@ fn scale_landed(bx: &OrientedBox, edges: Option<(Rect, bool)>, out: Affine) -> R
         }
         Some((g, false)) => (bx.to_doc() * out).transform_rect_bbox(g),
         None => (bx.to_doc() * out).transform_rect_bbox(r),
+    }
+}
+
+#[cfg(test)]
+mod angled_crossing_tests {
+    use super::*;
+    use vectorcraft_doc::Guide;
+
+    #[test]
+    fn angled_rulers_snap_to_crossings_within_their_span() {
+        let hit = Point::new(400.0, 200.0);
+        let p = Point::new(401.0, 200.5);
+        let mut g = Guide { angle: 45.0, ..Guide::new(false, 0.0) };
+        g.pos = g.normal().dot(hit.to_vec2());
+        let line = Line::new((300.0, 200.0), (500.0, 200.0));
+        let mut paths = Targets::default();
+        paths.segments.push((line.bounding_box(), PathSeg::Line(line)));
+        for span in [None, Some((g.along(hit) - 10.0, g.along(hit) + 10.0))] {
+            let mut rulers = Targets::default();
+            rulers.ruler_lines.push((g.clone(), span));
+            let (q, _) = paths.snap_onto_path(p, 2.0, Some(&rulers)).unwrap();
+            assert!(q.distance(hit) < 1e-8, "separate ruler targets: {q:?}");
+            let (q, _) = paths.snap_held_onto_path(p, Rect::new(390.0, 190.0, 410.0, 210.0), 2.0, Some(&rulers)).unwrap();
+            assert!(q.distance(hit) < 1e-8, "held point: {q:?}");
+            paths.ruler_lines = rulers.ruler_lines;
+            assert!(paths.snap_point(p, 2.0).0.distance(hit) < 1e-8);
+            // Anchors keep priority over a crossing.
+            paths.points.push((p, Kind::Anchor));
+            assert_eq!(paths.snap_point(p, 2.0).0, p);
+            paths.points.clear();
+        }
+        paths.ruler_lines = vec![(g.clone(), Some((g.along(hit) + 0.2, g.along(hit) + 10.0)))];
+        assert!(paths.crossing(p, 2.0).is_none(), "the crossing is outside the clipped span");
+        paths.ruler_lines = vec![(g.clone(), Some((1.0, 0.0)))];
+        assert!(paths.crossing(p, 2.0).is_none(), "a guide missing its artboard has no crossing");
+        paths.ruler_lines = vec![(g, None)];
+        let away = Point::new(450.0, 201.0);
+        assert_eq!(paths.snap_point(away, 2.0).0, Point::new(450.0, 200.0), "path projection away from the crossing");
+        paths.segments.clear();
+        paths.rulers.push(Ruler { vertical: true, pos: hit.x, span: None });
+        assert!(paths.crossing(p, 2.0).unwrap().distance(hit) < 1e-8, "an angled and an axis-aligned ruler");
+        paths.rulers.clear();
+        let mut other = Guide { angle: -45.0, ..Guide::new(false, 0.0) };
+        other.pos = other.normal().dot(hit.to_vec2());
+        paths.ruler_lines.push((other, None));
+        assert!(paths.crossing(p, 2.0).unwrap().distance(hit) < 1e-8, "two angled rulers");
+        assert!(paths.crossing(away, 2.0).is_none(), "no nearby crossing");
+        paths.forget_rulers();
+        assert!(paths.crossing(p, 2.0).is_none(), "hidden rulers stop contributing");
     }
 }
