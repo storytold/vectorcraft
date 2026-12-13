@@ -156,7 +156,14 @@ pub(super) fn objects_on_path_section(app: &mut VectorcraftApp, ui: &mut Ui, oop
                 .show(ui);
             crate::edits::apply_edits(app, &out.edit, crate::edits::EditPath::Scope, |app, v: &Option<f64>, _| {
                 if let Some(a) = *v
-                    && oop.rotate != Some(a)
+                    && app.session.active().is_some_and(|st| {
+                        oop.ids.iter().any(|id| {
+                            st.doc
+                                .node(vectorcraft_doc::NodeId(*id))
+                                .and_then(|n| n.extras().objects_on_path.as_deref())
+                                .is_some_and(|rec| rec.rotate != a)
+                        })
+                    })
                 {
                     set(app, json!({ "rotate": a }));
                 }
