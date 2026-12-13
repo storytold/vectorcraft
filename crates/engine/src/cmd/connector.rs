@@ -235,10 +235,7 @@ mod tests {
         let mut session = Session::new();
         let (left, right) = two_boxes(&mut session);
         let id = session
-            .execute(
-                "connector.create",
-                &json!({"start":{"object":left,"port":"bottom"},"end":{"object":right,"port":"top"},"route":"elbow"}),
-            )
+            .execute("connector.create", &json!({"start":{"object":left,"port":"bottom"},"end":{"object":right,"port":"top"},"route":"elbow"}))
             .unwrap()["id"]
             .as_u64()
             .unwrap();
