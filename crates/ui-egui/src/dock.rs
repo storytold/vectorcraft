@@ -164,6 +164,13 @@ fn memoized(app: &mut VectorcraftApp, ui: &mut Ui, id: &str, body: fn(&mut BodyP
         body(&mut props, ui);
         return;
     }
+    #[cfg(test)]
+    if id == "properties"
+        && props.app.session.interaction_joined_by_tool()
+        && props.inputs.as_ref().is_some_and(|inputs| inputs.live == Live::EveryPass)
+    {
+        tests::count_live_properties_capture();
+    }
     let _ = MemoView::new(("panel-body", id), props, body).shown_out_of_view().show(ui);
 }
 
@@ -592,6 +599,8 @@ mod tests {
     thread_local! {
         /// How many times this thread ran a panel body.
         static BODY_RUNS: Cell<u64> = const { Cell::new(0) };
+        /// Live geometry passes that still entered the Properties outer memo view.
+        static LIVE_PROPERTIES_CAPTURES: Cell<u64> = const { Cell::new(0) };
         /// This thread shows the memoized bodies directly, outside their `MemoView`s.
         static DIRECT: Cell<bool> = const { Cell::new(false) };
         /// The panel [`draw`] shows.
@@ -602,6 +611,10 @@ mod tests {
 
     pub(super) fn count_run() {
         BODY_RUNS.with(|n| n.set(n.get() + 1));
+    }
+
+    pub(super) fn count_live_properties_capture() {
+        LIVE_PROPERTIES_CAPTURES.with(|n| n.set(n.get() + 1));
     }
 
     fn runs() -> u64 {
@@ -1018,6 +1031,37 @@ mod tests {
             runs_in(&mut panel, 1);
             assert_eq!(runs_in(&mut panel, 5), 0, "frames of the drag without a move replay the {id} panel");
         }
+    }
+
+    #[test]
+    fn a_rectangle_drag_updates_properties_without_capturing_a_live_body() {
+        use vectorcraft_tools::PointerKind;
+        let mut panel = panel("properties");
+        panel.app().run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        start_drag(&mut panel, "rectangle", 60.0, 70.0);
+        let captures = LIVE_PROPERTIES_CAPTURES.with(Cell::get);
+        let mut previous = None;
+        for (x, y) in [(90.0, 100.0), (102.0, 124.0), (125.0, 150.0)] {
+            pointer(&mut panel, PointerKind::Drag, x, y);
+            assert!(runs_in(&mut panel, 1) > 0, "moving the rectangle updates Properties");
+            let (bounds, at) = {
+                let app = panel.app();
+                let st = app.session.active().unwrap();
+                let bounds = st.doc.node(st.selection.objects[0]).unwrap().path_data().unwrap().bounds().unwrap();
+                (bounds, bounds.center() - app.ruler_origin().to_vec2())
+            };
+            assert_ne!(previous.replace(bounds), Some(bounds), "each move resizes the rectangle");
+            for (label, expected) in [("X position", at.x), ("Y position", at.y), ("Width", bounds.width()), ("Height", bounds.height())] {
+                let value = panel.value(label);
+                assert!(
+                    value.as_deref().and_then(leading_number).is_some_and(|actual| (actual - expected).abs() < 0.01),
+                    "drag to ({x}, {y}) shows {expected} for {label}: {value:?}"
+                );
+            }
+        }
+        assert_eq!(LIVE_PROPERTIES_CAPTURES.with(Cell::get), captures, "live Properties geometry never enters the outer memo view");
+        runs_in(&mut panel, 1);
+        assert_eq!(runs_in(&mut panel, 5), 0, "stationary drag frames replay the Properties body");
     }
 
     /// The number a field's value text starts with, before its unit: 42.5 for "42.5 pt".
