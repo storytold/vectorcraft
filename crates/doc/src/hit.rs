@@ -572,6 +572,7 @@ fn evaluates(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Path { guide, .. } => !guide,
         NodeKind::Compound { .. } => true,
+        NodeKind::Text(_) => has_own_effects(n) && n.type_path_shape().is_some(),
         NodeKind::Group { .. } | NodeKind::Layer { .. } => !n.appearance.items.is_empty() || has_own_effects(n),
         _ => false,
     }
@@ -613,13 +614,21 @@ fn drawn_reach(symbols: &SymbolBoxes, n: &Node, base: Option<Rect>) -> Option<Re
 /// The box round the art that the geometry effects in `n` draw: that of its own art ([`drawn`])
 /// when it is evaluated ([`evaluates`]), else the union of its members' in a group, layer or
 /// Intertwine group. `None` when
-/// no geometry effect changes what it draws, and while a [`DrawnOff`] guard lives.
+/// no geometry effect changes what it draws, and while a [`DrawnOff`] guard lives. Type also
+/// includes the reach of the geometry effects on its frame or path paint.
 fn effects_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     if DRAWN_OFF.get() {
         return None;
     }
     if evaluates(n) {
-        return drawn(symbols, n).filter(|(art, _)| !art.is_empty()).and_then(|(_, reach)| reach);
+        let reach = drawn(symbols, n).filter(|(art, _)| !art.is_empty()).and_then(|(_, reach)| reach);
+        // Raster-only text effects leave its frame's geometry effects to the path traversal.
+        if reach.is_some() || !matches!(n.kind, NodeKind::Text(_)) {
+            return reach;
+        }
+    }
+    if let Some(shape) = n.type_path_shape() {
+        return effects_reach(symbols, &shape);
     }
     match &n.kind {
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } => {
@@ -1750,7 +1759,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
     LEAVES_TESTED.with(|c| c.set(c.get() + 1));
     // A path or compound path whose geometry effects reshape it is hit where its art is drawn, and
     // not where its own geometry no longer paints.
-    if let Some(art) = drawn_art(symbols, n, opt.outline) {
+    if let Some(art) = drawn_art(symbols, n, opt.outline || opt.type_path_only && matches!(n.kind, NodeKind::Text(_))) {
         let _off = DrawnOff::set();
         return art.iter().rev().find_map(|a| hit_any(a, p, opt, symbols));
     }
@@ -1858,14 +1867,10 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
             if !opt.outline
                 && let Some(shape) = n.type_path_shape()
                 && (shape.appearance.has_visible_fill() || shape.appearance.painted_strokes().next().is_some())
-                && let Some(bp) = shape.stroke_path()
             {
-                // The type path's own fill and stroke take a click as a path's do.
-                if let Some(hit) = hit_stroke(&shape, &bp, FillRule::NonZero, p, opt) {
+                // The type path uses the same effect-aware tests as other painted paths.
+                if let Some(hit) = hit_leaf(&shape, p, HitOptions { unfilled_interiors: false, ..opt }, symbols) {
                     return Some(hit);
-                }
-                if !opt.path_only && shape.appearance.has_visible_fill() && fill_contains(&bp, FillRule::NonZero, p) {
-                    return Some(HitKind::Fill);
                 }
             }
             n.geometric_bounds_with(symbols).filter(|b| b.inflate(opt.tol, opt.tol).contains(p))?;
@@ -2722,7 +2727,7 @@ pub fn marquee(doc: &Document, r: Rect, scope: Option<NodeId>, leaves: bool) -> 
         Probe::Rect(r),
         scope,
         leaves,
-        Rules { whole_compounds: false, skip_guides: false, ignore_fills: false, type_path_only: false },
+        Rules { painted_rects: false, whole_compounds: false, skip_guides: false, ignore_fills: false, type_path_only: false },
         false,
     )
 }
@@ -2738,7 +2743,7 @@ pub fn marquee_in_view(doc: &Document, r: Rect, scope: Option<NodeId>, leaves: b
         Probe::Rect(r),
         scope,
         leaves,
-        Rules { whole_compounds: false, skip_guides, ignore_fills: false, type_path_only: false },
+        Rules { painted_rects: false, whole_compounds: false, skip_guides, ignore_fills: false, type_path_only: false },
         outline,
     )
 }
@@ -2746,7 +2751,14 @@ pub fn marquee_in_view(doc: &Document, r: Rect, scope: Option<NodeId>, leaves: b
 /// Candidates for whole-object enclosure by a loop bounded by `r`. Eligibility and group
 /// traversal follow [`marquee_in_view`]; compounds contribute the complete path they paint.
 pub fn enclosure_candidates(doc: &Document, r: Rect, scope: Option<NodeId>, outline: bool, skip_guides: bool) -> Vec<NodeId> {
-    marquee_with(doc, Probe::Rect(r), scope, true, Rules { whole_compounds: true, skip_guides, ignore_fills: false, type_path_only: false }, outline)
+    marquee_with(
+        doc,
+        Probe::Rect(r),
+        scope,
+        true,
+        Rules { painted_rects: false, whole_compounds: true, skip_guides, ignore_fills: false, type_path_only: false },
+        outline,
+    )
 }
 
 /// Options for [`touched_by_path`].
@@ -2776,7 +2788,13 @@ pub fn touched_by_path(doc: &Document, points: &[Point], opt: PathTouchOptions) 
         probe,
         opt.scope,
         true,
-        Rules { whole_compounds: true, skip_guides: opt.skip_guides, ignore_fills: opt.ignore_fills, type_path_only: opt.type_path_only },
+        Rules {
+            painted_rects: false,
+            whole_compounds: true,
+            skip_guides: opt.skip_guides,
+            ignore_fills: opt.ignore_fills,
+            type_path_only: opt.type_path_only,
+        },
         opt.outline,
     )
 }
@@ -2965,15 +2983,32 @@ fn path_touches_bezpath(bp: &BezPath, fill: Option<FillRule>, stroke: StrokeTest
 }
 
 /// Does a marquee touch the visible fill or stroke of a type path, using the path paint tests?
-fn type_path_touches(n: &Node, probe: &Probe, ignore_fills: bool) -> bool {
+fn type_path_touches(n: &Node, symbols: &SymbolBoxes, probe: &Probe, ignore_fills: bool) -> bool {
     let Some(shape) = n.type_path_shape() else { return false };
+    painted_path_touches(&shape, symbols, probe, ignore_fills)
+}
+
+fn painted_path_touches(shape: &Node, symbols: &SymbolBoxes, probe: &Probe, ignore_fills: bool) -> bool {
+    if let Some(art) = drawn_art(symbols, shape, false) {
+        let _off = DrawnOff::set();
+        return art.iter().any(|a| a.visible && painted_path_touches(a, symbols, probe, ignore_fills));
+    }
+    if !matches!(shape.kind, NodeKind::Compound { .. })
+        && let Some(children) = shape.children()
+    {
+        return children.iter().any(|c| c.visible && painted_path_touches(c, symbols, probe, ignore_fills));
+    }
     let Some(bp) = shape.stroke_path() else { return false };
     let ap = &shape.appearance;
-    let fill = (!ignore_fills && ap.has_visible_fill()).then_some(FillRule::NonZero);
+    let rule = match shape.kind {
+        NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } => rule,
+        _ => return false,
+    };
+    let fill = (!ignore_fills && ap.has_visible_fill()).then_some(rule);
     if fill.is_none() && ap.painted_strokes().next().is_none() {
         return false;
     }
-    let stroke = StrokeTest::Appearance(ap, FillRule::NonZero);
+    let stroke = StrokeTest::Appearance(ap, rule);
     match probe {
         Probe::Path { segs, bounds } => path_touches_bezpath(&bp, fill, stroke, segs, *bounds),
         Probe::Rect(r) => {
@@ -3394,6 +3429,8 @@ fn point_on_effective_boundary(rule: FillRule, segs: &[PathSeg], p: Point) -> bo
 /// selection ignores filled interiors (`ignore_fills`).
 #[derive(Clone, Copy)]
 struct Rules {
+    /// Outlined text keeps painted frame interiors selectable by rectangle, as live text does.
+    painted_rects: bool,
     whole_compounds: bool,
     skip_guides: bool,
     ignore_fills: bool,
@@ -3568,12 +3605,14 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
         }
         // A path or compound path whose geometry effects reshape it, or a group or layer whose own
         // geometry effects reshape its members, is touched where that art is drawn ([`drawn_art`]).
-        if let Some(art) = drawn_art(s, n, outline || previews_off(n)) {
+        if let Some(art) = drawn_art(s, n, outline || previews_off(n) || rules.type_path_only && matches!(n.kind, NodeKind::Text(_))) {
             let _off = DrawnOff::set();
+            let rules = Rules { painted_rects: rules.painted_rects || matches!(n.kind, NodeKind::Text(_)), ..rules };
             return art.iter().any(|a| a.visible && touches(a, s, probe, None, rules, false));
         }
         match &n.kind {
             NodeKind::Path { path, rule, .. } => match probe {
+                Probe::Rect(_) if rules.painted_rects && !outline => painted_path_touches(n, s, probe, rules.ignore_fills),
                 Probe::Rect(r) => craft_geom::hit::intersects_rect(path, *r),
                 Probe::Path { segs, bounds } => {
                     if !n.reach_bounds_with(s).is_some_and(|b| probe.meets_reach(b.inflate(1e-6, 1e-6))) {
@@ -3599,6 +3638,9 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                             inner.as_ref().is_some_and(|p| touches(c, s, p, scope, rules, outline))
                         }
                 })
+            }
+            NodeKind::Compound { .. } if rules.painted_rects && !outline && matches!(probe, Probe::Rect(_)) => {
+                painted_path_touches(n, s, probe, rules.ignore_fills)
             }
             NodeKind::Compound { children, rule } if rules.whole_compounds => match probe {
                 // Guide contours left out ([`Rules::skips`]) don't make the compound a candidate.
@@ -3647,7 +3689,7 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
                 frame_hit || !outline && painted_touches(n, s, probe, rules.ignore_fills)
             }
             NodeKind::Text(t) => {
-                !outline && !rules.type_path_only && type_path_touches(n, probe, rules.ignore_fills)
+                !outline && !rules.type_path_only && type_path_touches(n, s, probe, rules.ignore_fills)
                     || match probe {
                         Probe::Rect(_) => box_touches(n, s, probe),
                         Probe::Path { segs, bounds } => path_touches_text(n, t, s, segs, *bounds, rules),

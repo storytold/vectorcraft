@@ -63,6 +63,7 @@ pub fn needs_bake(n: &Node) -> bool {
         || n.projection().is_some()
         || n.appearance.items.iter().any(|i| has_geometry(item_effects(i)))
         || has_instance_row_raster(n)
+        || n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
         || n.children().is_some_and(|ch| ch.iter().any(|c| needs_bake(c)))
 }
 
@@ -340,6 +341,14 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     if n.is_ruler_guide() || !(needs_bake(n) || placed_symbol_in(n, false)) || vectorcraft_doc::cancel::is_cancelled() {
         return None;
     }
+    if n.type_path_shape().is_some_and(|shape| needs_bake(&shape))
+        && let Some(group) = n.separate_type_path()
+    {
+        let mut baked = bake_node(d, &group).unwrap_or(group);
+        // Separation shares the source id; keep it through evaluation for id-seeded effects.
+        fresh_ids(d, &mut baked, &mut HashSet::new());
+        return Some(baked);
+    }
     // Colour adjustments: the object recoloured (inside it too), then baked as it is.
     if has_adjustment(n)
         && let Some(m) = adjust_in_document(d, n, None)
@@ -489,7 +498,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
 }
 
 /// Clip group or clipping layer `n` whose clipping path is type with geometry effects (its own, its
-/// fills' or strokes', or a perspective), baked as the canvas draws it: the type becomes a
+/// fills' or strokes', its frame's, or a perspective), baked as the canvas draws it: the type becomes a
 /// clipping path of the region the canvas clips to ([`crate::clip_outline`]), its fills (with their
 /// effects baked) paint behind the clipped art inside the clip, and its strokes paint over it
 /// outside the clip, in a group that `n` becomes with its clip group inside ([`Node::clip_paint`]).
@@ -499,7 +508,10 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     let (first, rest) = n.children()?.split_first()?;
     if !n.clips()
         || !matches!(first.kind, NodeKind::Text(_))
-        || !(has_geometry(&first.appearance.effects) || first.projection().is_some() || has_item_geometry(first))
+        || !(has_geometry(&first.appearance.effects)
+            || first.projection().is_some()
+            || has_item_geometry(first)
+            || first.type_path_shape().is_some_and(|frame| needs_bake(&frame)))
     {
         return None;
     }

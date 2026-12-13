@@ -1119,7 +1119,8 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
         let depth = depth + 1;
         // A fill is drawn when it is visible, and a stroke when it also paints and has a width
         // (as `Exporter::shape` draws them).
-        for item in n.appearance.items.iter().filter(|i| i.visible()) {
+        let frame = n.type_path_shape();
+        for item in n.appearance.items.iter().chain(frame.iter().flat_map(|shape| shape.appearance.items.iter())).filter(|i| i.visible()) {
             let paint = match item {
                 AppearanceItem::Fill(f) => &f.paint,
                 AppearanceItem::Stroke(st) if st.paint.is_none() || st.width <= 0.0 => continue,

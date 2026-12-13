@@ -3170,3 +3170,45 @@ fn graphs_the_records_cant_keep_are_written_as_their_art() {
         assert_eq!(paths(&read.document), paths(&doc), "{what}: the graph's art is kept");
     }
 }
+
+/// An earlier even-odd path cannot change the fill rule of an inline painted type frame.
+#[test]
+fn type_path_review_inline_fill_resets_inherited_rule() {
+    let mut doc = typed();
+    let area = texts(&doc)[1].0.id;
+    paint_type_path(&mut doc, area, Appearance::basic(red(), Paint::None, 0.0));
+    let layer = doc.layers[0].id;
+    let mut earlier = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(red(), Paint::None, 0.0));
+    let NodeKind::Path { rule, .. } = &mut earlier.kind else { panic!("the preceding artwork is a path") };
+    *rule = FillRule::EvenOdd;
+    doc.insert(Some(layer), 0, earlier).unwrap();
+    let output = String::from_utf8(write(&doc).bytes).unwrap();
+    let frame = output.split("1 To\n").nth(1).unwrap().split("TP\n").next().unwrap();
+    assert!(output.contains("1 XR"));
+    assert!(frame.contains("0 XR"), "{frame}");
+    assert!(frame.contains("\nf\n"));
+}
+
+/// Direct legacy export expands frame geometry effects and leaves editable type unpainted once.
+#[test]
+fn type_path_review_legacy_export_expands_frame_effects() {
+    let mut doc = typed();
+    let area = texts(&doc)[1].0.id;
+    let original = doc.node(area).unwrap().type_path_shape();
+    assert!(original.is_none());
+    let mut ap = Appearance::basic(red(), Paint::None, 0.0);
+    ap.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 12}), visible: true });
+    paint_type_path(&mut doc, area, ap);
+    let frame = doc.node(area).unwrap().type_path_shape().unwrap().geometric_bounds().unwrap();
+    let back = crate::import(&write(&doc).bytes).unwrap().document;
+    let mut red_bounds = None;
+    for layer in &back.layers {
+        layer.walk(&mut |n| {
+            if n.path_data().is_some() && rgb_of(&n.appearance.fill_paint()) == Some([1.0, 0.0, 0.0]) {
+                red_bounds = craft_geom::union_opt(red_bounds, n.geometric_bounds());
+            }
+        });
+    }
+    assert!(red_bounds.unwrap().width() > frame.width());
+    assert!(texts(&back)[1].1.type_path_paint.is_none());
+}

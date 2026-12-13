@@ -454,7 +454,7 @@ const REMOVE_ITEM: &str = "ui.appearance.removeItem";
 const THUMBNAIL: &str = "ui.appearance.thumbnail";
 
 /// Whether the selection supports adding, duplicating, deleting and reordering appearance rows.
-/// Type paths keep their fixed fill and stroke rows.
+/// Type paths allow row edits but do not support changing the stack's structure.
 fn can_edit_stack(app: &VectorcraftApp) -> bool {
     !app.session.active().is_some_and(|st| st.selection.is_type_paths())
 }
@@ -467,7 +467,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mix = summary.as_ref().and_then(|s| s.mixed(app));
     let new_art = app.session.new_art();
     let label = object_row_label(app, summary.as_deref(), mix.is_some(), node.is_some());
-    let rows = StackRows::new(node.as_deref(), &new_art, mix, &app.ui.appearance_panel.open);
+    let mut rows = StackRows::new(node.as_deref(), &new_art, mix, &app.ui.appearance_panel.open);
+    if type_paths_selected(app) {
+        rows.restrict_type_path();
+    }
     let order = rows.keys();
     let sel = current_sel(app, node.as_deref());
     let mut selection = node.as_deref().map_or_else(Selection::default, |n| list_selection(app, n, sel));
@@ -683,14 +686,18 @@ enum RowAct {
 /// Clear Appearance and Reduce to Basic Appearance on the object row; Duplicate, Delete and Hide or Show on a
 /// fill/stroke row, and Edit Effect…, Duplicate, Delete and Hide or Show on an effect row, Duplicate and Delete for
 /// every picked row of its kind. Duplicate and Delete are disabled when the selection does not support
-/// stack edits. The other rows have none.
+/// stack edits. Type paths also disable object actions and effect controls. The other rows have none.
+fn type_paths_selected(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| st.selection.is_type_paths())
+}
+
 fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &Node, key: RowKey) {
     let sel = current_sel(app, Some(n));
     let can_edit = can_edit_stack(app);
     let rows: Vec<(RowAct, &str, bool)> = match key {
         RowKey::Object => vec![
-            (RowAct::Clear, tl!("Clear Appearance"), true),
-            (RowAct::Reduce, tl!("Reduce to Basic Appearance"), any_subject_needs_reduction(app)),
+            (RowAct::Clear, tl!("Clear Appearance"), !type_paths_selected(app)),
+            (RowAct::Reduce, tl!("Reduce to Basic Appearance"), !type_paths_selected(app) && any_subject_needs_reduction(app)),
         ],
         RowKey::Item(i) => {
             let Some(it) = n.appearance.items.get(i) else { return };
@@ -716,10 +723,10 @@ fn row_menu(app: &mut VectorcraftApp, ui: &mut Ui, opener: &egui::Response, n: &
                 if many { (tl!("Duplicate Effects"), tl!("Delete Effects")) } else { (tl!("Duplicate Effect"), tl!("Delete Effect")) };
             let eye = if e.visible { tl!("Hide Effect") } else { tl!("Show Effect") };
             vec![
-                (RowAct::EditEffect, tl!("Edit Effect…"), true),
+                (RowAct::EditEffect, tl!("Edit Effect…"), !type_paths_selected(app)),
                 (RowAct::Duplicate, duplicate, can_edit),
                 (RowAct::Delete, delete, can_edit),
-                (RowAct::Eye(!e.visible), eye, true),
+                (RowAct::Eye(!e.visible), eye, !type_paths_selected(app)),
             ]
         }
         _ => return,
@@ -877,7 +884,8 @@ fn link_output(pass: &RefCell<Pass>, key: RowKey) -> impl FnOnce(ButtonOutput) +
 }
 
 /// The object row: the selection's name and, unless Hide Thumbnail is on or the objects' fills
-/// differ, a thumbnail of the fill that drags this object's appearance onto art.
+/// differ, a thumbnail of the fill. Ordinary object thumbnails drag their appearance onto art;
+/// a type path thumbnail has no appearance drag.
 fn object_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     let row = ListRow::new(cx.label.to_string()).strong(true);
     if cx.hide_thumb || cx.mix.is_some_and(|m| m.fills_differ) {
@@ -889,10 +897,10 @@ fn object_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     };
     let row = row.thumb(ThumbSize::Small, move |painter, rect| paint_preview::paint_rect(painter, rect, &fill));
     match cx.node.filter(|_| cx.mix.is_none()).zip(cx.app.session.active()) {
-        Some((n, st)) => {
+        Some((n, st)) if !type_paths_selected(cx.app) => {
             row.part_drag(RowDragSpot::Thumb(ThumbTarget::First), PanelDrag::Appearance { document: st.uid, reverts: st.reverts, source: n.id })
         }
-        None => row,
+        _ => row,
     }
 }
 
@@ -1068,6 +1076,9 @@ fn effect_row<'r>(cx: &'r RowCx<'_>, key: RowKey, item: &mut ItemCx<'_, 'r, RowK
     let Some((list, k)) = key.effect() else { return ListRow::new(Label::Empty) };
     let Some(e) = cx.node.and_then(|n| n.appearance.effects_at(list)).and_then(|fx| fx.get(k)) else { return ListRow::new(Label::Empty) };
     let label = effect_row_label(&e.id);
+    if type_paths_selected(cx.app) {
+        return ListRow::new(label);
+    }
     let tip = skipped_effect_tip(&e.id).unwrap_or_else(|| tl!("Click to edit").to_string());
     let row = ListRow::new(label.clone())
         .toggle(ToggleCell::eye(EYE, e.visible))
@@ -1196,6 +1207,16 @@ struct StackRow {
 }
 
 impl StackRows {
+    /// Type paths expose item opacity but have no editable object opacity or effect controls.
+    fn restrict_type_path(&mut self) {
+        self.rows.retain(|row| row.key != RowKey::Opacity);
+        for row in &mut self.rows {
+            if row.key.effect().is_some() {
+                row.eye = row.eye.map(|(on, _)| (on, false));
+            }
+        }
+    }
+
     /// The rows of `node`, or of `new_art` with nothing selected; `mix`: a mixed selection (`node`
     /// its first object), which lists only the rows its objects share and no Contents row (each
     /// object's differs).
@@ -1281,9 +1302,10 @@ impl DisplayOrder<RowKey> for StackRows {
 
     /// The note and new art's rows are never picked: they only show what is there.
     fn enabled(&self, at: usize) -> bool {
-        self.rows
-            .get(at)
-            .is_some_and(|row| !matches!(row.key, RowKey::Mixed | RowKey::NewArtItem(_) | RowKey::NewArtEffect(..) | RowKey::NewArtOpacity))
+        self.rows.get(at).is_some_and(|row| {
+            !matches!(row.key, RowKey::Mixed | RowKey::NewArtItem(_) | RowKey::NewArtEffect(..) | RowKey::NewArtOpacity)
+                && !(row.key.effect().is_some() && row.eye.is_some_and(|(_, enabled)| !enabled))
+        })
     }
 }
 
@@ -1436,6 +1458,9 @@ pub(super) fn aligned(app: &VectorcraftApp, mut params: Value) -> Value {
 
 /// Shows or hides a fill/stroke or effect: its eye was clicked.
 fn toggle_eye(app: &mut VectorcraftApp, key: RowKey, on: bool) {
+    if type_paths_selected(app) && key.effect().is_some() {
+        return;
+    }
     let (cmd, params) = match key {
         RowKey::Item(i) => ("appearance.setItem", json!({"index": i, "visible": on})),
         RowKey::Effect(k) => ("effect.setParams", json!({"item": null, "index": k, "visible": on})),
@@ -1467,6 +1492,9 @@ fn activate(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
 /// Edits effect row `key` of `n`: its settings dialog, or the inline editor of an effect without
 /// settings.
 fn edit_effect(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
+    if type_paths_selected(app) {
+        return;
+    }
     let Some((item, k)) = key.effect() else { return };
     let Some(id) = n.appearance.effects_at(item).and_then(|fx| fx.get(k)).map(|e| e.id.clone()) else { return };
     select_row(app, key.sel());

@@ -1438,3 +1438,18 @@ fn right_clicking_multi_selected_items_shows_plural_duplicate_and_delete() {
     run(&mut panel.app(), "edit.undo", json!({}));
     assert_eq!(stack_items(&panel.app()).len(), 2, "one undo step");
 }
+
+/// A frame's object menu disables actions that require an ordinary object appearance.
+#[test]
+fn type_path_review_object_menu_disables_unsupported_actions() {
+    let mut frame = selected_type_path_panel();
+    let before = stack_gesture_state(&frame);
+    frame.secondary_click("Path");
+    assert!(!frame.menu_item_enabled("Clear Appearance"));
+    assert!(!frame.menu_item_enabled("Reduce to Basic Appearance"));
+    frame.click("Clear Appearance");
+    assert_eq!(stack_gesture_state(&frame), before);
+    let mut ordinary = appearance_panel(app_with_rect(), &[]);
+    ordinary.secondary_click("Rectangle");
+    assert!(ordinary.menu_item_enabled("Clear Appearance"));
+}

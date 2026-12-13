@@ -1375,14 +1375,17 @@ pub fn keeps_brush_size(lib: &[Brush], stroke: &StrokeLayer) -> bool {
 
 /// How far brush art can paint past the visual box of `n`: `16 × w + 8`, where `w` is the widest
 /// stroke of `n` (at least 1), when `n` has a visible brushed stroke with a paint; 0 when it has
-/// none, as a brushed stroke without a paint draws no brush art. This is the room the renderer and
+/// none, as a brushed stroke without a paint draws no brush art. Drawable type-path strokes count too.
+/// This is the room the renderer and
 /// the exports leave for brush art when they cull.
 pub fn reach(n: &Node) -> f64 {
     let paints = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.visible && s.brush.is_some() && !s.paint.is_none());
-    if !n.appearance.items.iter().any(paints) {
+    let frame = n.type_path_shape();
+    let items = || n.appearance.items.iter().chain(frame.iter().flat_map(|shape| shape.appearance.items.iter()));
+    if !items().any(paints) {
         return 0.0;
     }
-    let w = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
+    let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
     16.0 * w + 8.0
 }
 

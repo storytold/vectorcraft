@@ -538,3 +538,28 @@ fn selected_type_paths_annotate_the_frame_paint() {
     selection.type_paths.clear();
     assert_eq!(Annotator::of(&cx(&d, &selection, &paint)).unwrap().gradient.kind, GradientKind::Radial);
 }
+
+/// Freeform and linear annotators share the selected frame owner, with characters used only for whole text.
+#[test]
+fn type_path_review_freeform_annotator_reads_the_selected_frame() {
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let (mut d, id) = doc_with_rect();
+    let freeform = GradientPaint::new(Gradient::new(GradientKind::Freeform, two()));
+    let mut text =
+        TextObject::point(Point::new(100.0, 100.0), "Hi", CharStyle { fill: Paint::Gradient(Box::new(freeform.clone())), ..Default::default() });
+    text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)) };
+    text.type_path_paint =
+        Some(Box::new(vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))), Paint::None, 0.0)));
+    d.node_mut(id).unwrap().kind = NodeKind::Text(Box::new(text));
+    let mut selection = Selection::default();
+    selection.set_type_paths([id]);
+    let paint = paint();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_none());
+    let NodeKind::Text(text) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    text.type_path_paint.as_mut().unwrap().set_fill(Paint::Gradient(Box::new(freeform)));
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_some());
+    selection.type_paths.clear();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_some());
+    selection.clear();
+    assert!(super::super::freeform::Annotator::of(&cx(&d, &selection, &paint)).is_none());
+}

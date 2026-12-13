@@ -1231,7 +1231,8 @@ fn object_steps(selection: &Selection, doc: &Document) -> Vec<(String, Value)> {
         return vec![("object.objectsOnPath.selectMember".into(), json!({ "member": member.0 }))];
     } else {
         let ids: Vec<u64> = selection.objects.iter().map(|id| id.0).collect();
-        let mut steps = vec![("select.set".to_string(), json!({ "ids": ids }))];
+        let command = if selection.is_type_paths() { "select.typePath" } else { "select.set" };
+        let mut steps = vec![(command.to_string(), json!({ "ids": ids }))];
         // `select.set` selects each path whole: subtracting the anchors that are not selected leaves
         // the ones that are, and keeps the order of the objects. A path with every anchor selected
         // as anchors gets them back with `select.anchors`, which keeps them all as anchors.

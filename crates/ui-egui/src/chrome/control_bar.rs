@@ -298,6 +298,7 @@ fn opacity_field(app: &mut VectorcraftApp, ui: &mut Ui, opacity: f32, selected: 
     group(ui, rank::OPACITY, |ui| {
         let field = Field::new(label).side(SideLabel::new().link().scrub(true)).show(ui, |ui, _| {
             let number = NumberField::new(label, Bind::given(Some(f64::from(opacity) * 100.0)))
+                .enabled(selected)
                 .range(0.0..=100.0)
                 .unit("%")
                 .scrub_by_label()
@@ -598,8 +599,9 @@ fn members(app: &mut VectorcraftApp, ui: &mut Ui) {
         fill_and_stroke(app, ui);
     }
     if group_on(app, "opacity") {
-        let opacity = if has_first { crate::panels::current_transparency(app).map_or(1.0, |t| t.0) } else { 1.0 };
-        opacity_field(app, ui, opacity, count > 0);
+        let transparency = has_first.then(|| crate::panels::current_transparency(app)).flatten();
+        let opacity = transparency.map_or(1.0, |t| t.0);
+        opacity_field(app, ui, opacity, count > 0 && transparency.is_some());
     }
     if group_on(app, "graphicStyle") && count > 0 {
         style_group(app, ui);

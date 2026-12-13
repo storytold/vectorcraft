@@ -1553,3 +1553,551 @@ fn a_named_type_path_decides_the_gradient_rows_kind() {
     assert!(matches!(type_path(&s, b).stroke_at(Some(0)).unwrap().paint, Paint::Gradient(_)), "row 0 of b is its stroke");
     assert_eq!(type_path(&s, a), before_a, "the other type path is left alone");
 }
+
+/// Restoring paint treats a null weight like omission, while numeric zero remains intentional.
+#[test]
+fn type_path_review_null_weight_restores_only_omitted_width() {
+    for weight in [None, Some(json!(null)), Some(json!(0)), Some(json!(4))] {
+        let mut s = session();
+        let id = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("paint.none", &json!({})).unwrap();
+        let mut params = json!({"index": 0, "color": "#0000ff"});
+        if let Some(weight) = &weight {
+            params["weight"] = weight.clone();
+        }
+        s.execute("appearance.setItem", &params).unwrap();
+        let width = type_path(&s, id).stroke().unwrap().width;
+        if weight == Some(json!(0)) {
+            assert_eq!(width, 0.0);
+        } else {
+            assert!(width > 0.0);
+        }
+        let before = text(&s, id);
+        let undo = undo_len(&s);
+        assert!(s.execute("appearance.setItem", &json!({"index": 0, "weight": "invalid"})).is_err());
+        assert_eq!(text(&s, id), before);
+        assert_eq!(undo_len(&s), undo);
+    }
+}
+
+/// Inserting a fill keeps the stroke active; replacing the stack clears it, defaults-only does not.
+#[test]
+fn type_path_review_active_rows_follow_their_stack() {
+    for command in ["paint.setFill", "paint.swap", "paint.editGradient"] {
+        let mut s = session();
+        let id = area(&mut s);
+        s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+        let params = match command {
+            "paint.setFill" => json!({"color": "#0000ff"}),
+            "paint.editGradient" => json!({"stroke": false}),
+            _ => json!({}),
+        };
+        s.execute(command, &params).unwrap();
+        s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+        assert!(type_path(&s, id).stroke().unwrap().opacity < type_path(&s, id).fill().unwrap().opacity, "{command}");
+        let active = s.appearance_item();
+        s.execute(command, &params).unwrap();
+        assert_eq!(s.appearance_item(), active, "updating an existing fill: {command}");
+        s.execute("paint.default", &json!({"defaultsOnly": true})).unwrap();
+        assert_eq!(s.appearance_item(), active);
+        s.execute("paint.default", &json!({})).unwrap();
+        assert!(s.appearance_item().is_none());
+        let before = text(&s, id);
+        assert!(s.execute("transparency.set", &json!({"opacity": 20})).is_err());
+        assert_eq!(text(&s, id), before);
+    }
+}
+
+/// Explicit object stack edits cannot remap a row belonging to the frame.
+#[test]
+fn type_path_review_object_edits_leave_frame_row_active() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#0000ff"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    s.execute("appearance.removeItem", &json!({"ids": [id.0], "index": 0})).unwrap();
+    s.execute("transparency.set", &json!({"opacity": 40})).unwrap();
+    assert!(type_path(&s, id).stroke().unwrap().opacity < type_path(&s, id).fill().unwrap().opacity);
+}
+
+/// Counts describe strokes visited, including a clamped stroke, rather than every selected frame.
+#[test]
+fn type_path_review_weight_counts_missing_and_clamped_strokes() {
+    let mut s = session();
+    let a = area(&mut s);
+    let b = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    let undo = undo_len(&s);
+    assert_eq!(s.execute("stroke.weightUp", &json!({})).unwrap()["objects"], 0);
+    assert_eq!(undo_len(&s), undo);
+    s.execute("select.typePath", &json!({"ids": [a.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 1000})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    let undo = undo_len(&s);
+    assert_eq!(s.execute("stroke.weightUp", &json!({})).unwrap()["objects"], 1);
+    assert_eq!(undo_len(&s), undo);
+    assert!(s.execute("stroke.weightUp", &json!({"item": 7})).is_err());
+    assert_eq!(undo_len(&s), undo);
+}
+
+/// Frame samples must not silently replace characters; explicitly targeted text still accepts them.
+#[test]
+fn type_path_review_copy_from_refuses_implicit_character_edits() {
+    let mut s = session();
+    let id = area(&mut s);
+    let source = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [source.0], "color": "#ff0000"})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    let before = text(&s, id);
+    let undo = undo_len(&s);
+    assert!(s.execute("appearance.copyFrom", &json!({"source": source.0})).is_err());
+    assert_eq!(text(&s, id), before);
+    assert_eq!(undo_len(&s), undo);
+    s.execute("appearance.copyFrom", &json!({"source": source.0, "ids": [id.0]})).unwrap();
+    assert_ne!(text(&s, id).runs, before.runs);
+}
+
+/// Whole-object anchor selection exits frame mode, even if the same text id was already selected.
+#[test]
+fn type_path_review_anchor_members_exit_frame_mode() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("select.anchorsMany", &json!({"items": [{"id": id.0, "anchors": []}], "mode": "add"})).unwrap();
+    assert!(!s.doc().unwrap().selection.is_type_paths());
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert!(text(&s, id).type_path_paint.is_none());
+    assert_eq!(text(&s, id).runs[0].style.fill, solid("#ff0000"));
+}
+
+/// Restored selection commands replay the frame target, not the characters.
+#[test]
+fn type_path_review_journal_keeps_frame_selection() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    let saved = s.doc().unwrap().selection.clone();
+    let uid = s.doc().unwrap().uid;
+    s.execute("select.none", &json!({})).unwrap();
+    s.restore_selection(uid, saved).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let mut replay = Session::new();
+    for (command, params) in &s.journal {
+        replay.execute(command, params).unwrap();
+    }
+    assert_eq!(text(&replay, id), text(&s, id));
+    assert!(replay.doc().unwrap().selection.is_type_paths());
+}
+
+/// Panel availability and snapshots follow frame paint despite a different object-level row.
+#[test]
+fn type_path_review_gradient_panel_reads_frame_paint() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    assert!(s.gradient_edit_has_objects(false));
+    let before = s.gradient_edit_paints(false).unwrap();
+    s.execute("paint.editGradient", &json!({"aspect": 40})).unwrap();
+    assert!(s.gradient_edit_paints(false).unwrap() != before);
+    assert!(s.gradient_edit_paints(false).unwrap().all_paints_match(|p| matches!(p, Paint::Gradient(_))));
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(!s.gradient_edit_has_objects(false));
+    assert!(s.gradient_edit_paints(false).unwrap().all_paints_match(|_| false));
+}
+
+/// Freeform commands edit only the selected frame and reject missing gradients atomically.
+#[test]
+fn type_path_review_freeform_edits_frame_and_preserves_characters() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    let runs = text(&s, id).runs;
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    let undo = undo_len(&s);
+    assert!(s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#ff0000"})).is_err());
+    assert_eq!(text(&s, id).runs, runs);
+    assert_eq!(undo_len(&s), undo);
+    s.execute("paint.editGradient", &json!({"kind": "freeform"})).unwrap();
+    let before = type_path(&s, id);
+    s.execute("paint.freeform.setPoint", &json!({"index": 0, "color": "#ff0000"})).unwrap();
+    assert_ne!(type_path(&s, id), before);
+    assert_eq!(text(&s, id).runs, runs);
+    let before = text(&s, id);
+    let undo = undo_len(&s);
+    assert!(s.execute("paint.freeform.setPoint", &json!({"index": 999, "at": [70, 80]})).is_err());
+    assert_eq!(text(&s, id), before);
+    assert_eq!(undo_len(&s), undo);
+    s.execute("paint.editGradient", &json!({"stroke": true, "kind": "freeform"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 1})).unwrap();
+    s.fill_active = true;
+    let fill = type_path(&s, id).fill_paint();
+    let stroke = type_path(&s, id).stroke_paint();
+    s.execute("paint.freeform.setPoint", &json!({"ids": null, "id": null, "index": 0, "color": "#0000ff"})).unwrap();
+    assert_ne!(type_path(&s, id).stroke_paint(), stroke);
+    assert_eq!(type_path(&s, id).fill_paint(), fill);
+    assert_eq!(text(&s, id).runs, runs);
+}
+
+/// Shift-click removes an already selected frame, whereas a drag keeps and reshapes it.
+#[test]
+fn type_path_review_direct_shift_click_removes_but_drag_keeps_frame() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    let shift = Mods { shift: true, ..Default::default() };
+    click(&mut s, "directSelection", Point::new(180.0, 100.0), shift);
+    assert!(!s.doc().unwrap().selection.contains(id));
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    let before = text(&s, id).type_path_outline();
+    let view = ViewInfo::default();
+    for (kind, x) in [(PointerKind::Down, 180.0), (PointerKind::Drag, 190.0), (PointerKind::Up, 190.0)] {
+        s.pointer(&PointerEvent::new(kind, x, 100.0).with_mods(shift), view).unwrap();
+    }
+    assert!(s.doc().unwrap().selection.type_paths.contains(&id));
+    assert_ne!(text(&s, id).type_path_outline(), before);
+    let before = text(&s, id);
+    s.pointer(&PointerEvent::new(PointerKind::Down, 190.0, 100.0).with_mods(shift), view).unwrap();
+    s.select_tool("selection", view).unwrap();
+    assert!(s.doc().unwrap().selection.type_paths.contains(&id));
+    assert_eq!(text(&s, id), before);
+}
+
+fn frame_effect(s: &mut Session, id: NodeId, effect: &str, params: Value) {
+    s.edit("Prepare frame effect", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
+        let mut ap = Appearance::basic(solid("#ff0000"), Paint::None, 0.0);
+        ap.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+        t.type_path_paint = Some(Box::new(ap));
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Click culling and both marquee probes follow live frame geometry; path-only keeps the original frame.
+#[test]
+fn type_path_review_effect_hit_tests_follow_visible_frame() {
+    use vectorcraft_doc::hit::{HitOptions, PathTouchOptions, hit_test, marquee, touched_by_path};
+    let mut s = session();
+    let id = area(&mut s);
+    frame_effect(&mut s, id, "distort.transform", json!({"moveH": 300}));
+    let doc = &s.doc().unwrap().doc;
+    let point = Point::new(400.0, 100.0);
+    assert_eq!(hit_test(doc, point, HitOptions::default()).map(|h| h.leaf), Some(id));
+    assert!(hit_test(doc, Point::new(600.0, 100.0), HitOptions::default()).is_none());
+    assert!(hit_test(doc, point, HitOptions { outline: true, ..Default::default() }).is_none());
+    assert!(hit_test(doc, point, HitOptions { type_path_only: true, ..Default::default() }).is_none());
+    assert!(marquee(doc, Rect::new(390.0, 90.0, 410.0, 110.0), None, true).contains(&id));
+    let points = [Point::new(390.0, 100.0), Point::new(410.0, 100.0)];
+    assert!(touched_by_path(doc, &points, PathTouchOptions::default()).contains(&id));
+    assert!(!touched_by_path(doc, &points, PathTouchOptions { type_path_only: true, ..Default::default() }).contains(&id));
+    // An outer pixel effect must not hide the frame's geometry from culling.
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(hit_test(doc, point, HitOptions::default()).map(|h| h.leaf), Some(id));
+    assert!(marquee(doc, Rect::new(390.0, 90.0, 410.0, 110.0), None, true).contains(&id));
+    assert!(touched_by_path(doc, &points, PathTouchOptions::default()).contains(&id));
+}
+
+/// Geometry baking keeps the characters editable and places the frame with its effects behind them once.
+#[test]
+fn type_path_review_exports_bake_frame_geometry() {
+    let mut s = session();
+    let id = area(&mut s);
+    frame_effect(&mut s, id, "distort.transform", json!({"moveH": 15}));
+    let doc = &s.doc().unwrap().doc;
+    let baked = vectorcraft_render::effects::bake_document(doc).unwrap();
+    let n = baked.node(id).unwrap();
+    let ch = n.children().unwrap();
+    assert!(ch[0].geometric_bounds().unwrap().x0 > text(&s, id).type_path_outline().unwrap().bounds().unwrap().x0);
+    assert!(matches!(ch.last().unwrap().kind, NodeKind::Text(_)));
+    assert_eq!(rgb(&baked, 190, 120), RED);
+    let board = doc.artboards[0].rect;
+    let opts = vectorcraft_eps::EpsOptions { region: board, origin: Point::new(board.x0, board.y1), ..Default::default() };
+    let eps = vectorcraft_eps::export(doc, &opts, None, None).unwrap();
+    let imported = vectorcraft_eps::import(&eps.bytes).unwrap().document;
+    assert_eq!(rgb(&imported, 190, 120), RED);
+    assert_eq!(rgb(&imported, 25, 120), [255, 255, 255]);
+}
+
+/// Raster preparation images the frame alone; plain frames need no preparation.
+#[test]
+fn type_path_review_raster_preparation_keeps_characters_vector() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert!(crate::cmd::rasterfx::flatten_raster_effects(&s.doc().unwrap().doc).is_none());
+    frame_effect(&mut s, id, "blur.gaussian", json!({"radius": 3}));
+    let before = s.doc().unwrap().doc.clone();
+    let flat = crate::cmd::rasterfx::flatten_raster_effects(&before).unwrap();
+    let mut images = 0;
+    let mut types = 0;
+    for layer in &flat.layers {
+        layer.walk(&mut |n| match &n.kind {
+            NodeKind::Image(_) => images += 1,
+            NodeKind::Text(t) => {
+                types += 1;
+                assert!(t.type_path_paint.is_none());
+            }
+            _ => {}
+        });
+    }
+    assert!(images > 0);
+    assert!(types > 0);
+    assert_eq!(s.doc().unwrap().doc, before);
+}
+
+/// Whole-text geometry effects transform the frame with the characters.
+#[test]
+fn type_path_review_whole_text_effects_keep_frame_artwork() {
+    use vectorcraft_doc::hit::{HitOptions, PathTouchOptions, hit_test, marquee, touched_by_path};
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 15}})).unwrap();
+    assert_eq!(rgb(&s.doc().unwrap().doc, 190, 120), RED);
+    assert_eq!(rgb(&s.doc().unwrap().doc, 25, 120), [255, 255, 255]);
+    let doc = &s.doc().unwrap().doc;
+    let point = Point::new(190.0, 120.0);
+    assert_eq!(hit_test(doc, point, Default::default()).map(|h| h.leaf), Some(id));
+    assert!(hit_test(doc, Point::new(25.0, 120.0), Default::default()).is_none());
+    assert!(hit_test(doc, point, HitOptions { outline: true, ..Default::default() }).is_none());
+    assert!(hit_test(doc, point, HitOptions { type_path_only: true, ..Default::default() }).is_none());
+    assert!(marquee(doc, Rect::new(188.0, 118.0, 192.0, 122.0), None, true).contains(&id));
+    assert!(!marquee(doc, Rect::new(23.0, 118.0, 27.0, 122.0), None, true).contains(&id));
+    let points = [Point::new(189.0, 119.0), Point::new(191.0, 121.0)];
+    assert!(touched_by_path(doc, &points, PathTouchOptions::default()).contains(&id));
+    assert!(!touched_by_path(doc, &points, PathTouchOptions { type_path_only: true, ..Default::default() }).contains(&id));
+}
+
+/// Transparency and backdrop preflights include only drawable frame appearances.
+#[test]
+fn type_path_review_preflights_include_drawable_frame_paint() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert!(!s.doc().unwrap().doc.node(id).unwrap().shows_transparency());
+    s.execute("transparency.set", &json!({"item": 0, "blend": "Multiply", "opacity": 50})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    assert!(n.shows_transparency());
+    assert!(n.blends_through());
+    s.execute("appearance.setItem", &json!({"index": 0, "visible": false})).unwrap();
+    let n = s.doc().unwrap().doc.node(id).unwrap();
+    assert!(!n.shows_transparency());
+    assert!(!n.blends_through());
+}
+
+/// Isolated text blends its frame against its own group rather than the surrounding page.
+#[test]
+fn type_path_review_isolation_contains_frame_blending() {
+    let mut s = session();
+    let back = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 200, "height": 200})).unwrap());
+    s.execute("paint.setFill", &json!({"ids": [back.0], "color": "#0000ff"})).unwrap();
+    let id = area(&mut s);
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    s.execute("transparency.set", &json!({"item": 0, "blend": "Multiply"})).unwrap();
+    let outside = rgb(&s.doc().unwrap().doc, 150, 120);
+    s.execute("transparency.set", &json!({"ids": [id.0], "isolate": true})).unwrap();
+    assert_eq!(rgb(&s.doc().unwrap().doc, 150, 120), RED);
+    assert_ne!(outside, RED);
+}
+
+/// Area resize honors Transform Patterns without scaling character paints or stroke weights.
+#[test]
+fn type_path_review_area_resize_transforms_patterns_only_when_requested() {
+    for patterns in [false, true] {
+        let mut s = session();
+        let id = area(&mut s);
+        s.edit("Prepare pattern", |d, _| {
+            let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("not text") };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, Paint::None, 0.0)));
+            Ok(())
+        })
+        .unwrap();
+        let runs = text(&s, id).runs;
+        s.execute("object.transform", &json!({"ids": [id.0], "matrix": [2, 0, 0, 1, 10, 0], "typeAreas": true, "patterns": patterns})).unwrap();
+        let Paint::Pattern { xf, .. } = type_path(&s, id).fill_paint() else { panic!("pattern") };
+        assert_eq!(xf == Affine::IDENTITY, !patterns);
+        assert_eq!(text(&s, id).runs, runs);
+        let before = text(&s, id);
+        assert!(s.execute("object.transform", &json!({"ids": [id.0], "matrix": [2, 0, 0, 1, 10, 0], "typeAreas": true, "patterns": "bad"})).is_err());
+        assert_eq!(text(&s, id), before);
+    }
+}
+
+/// Expand Appearance recognizes frame effects and expands them without applying them to the text.
+#[test]
+fn type_path_review_expand_appearance_includes_frame_effects() {
+    let mut s = session();
+    let id = area(&mut s);
+    frame_effect(&mut s, id, "path.offsetPath", json!({"offset": 10}));
+    let before = text(&s, id).type_path_outline().unwrap().bounds().unwrap();
+    s.execute("effect.expandAppearance", &json!({"ids": [id.0]})).unwrap();
+    let node = s.doc().unwrap().doc.node(id).unwrap();
+    assert!(node.geometric_bounds().unwrap().width() > before.width());
+    let mut ids = std::collections::HashSet::new();
+    node.walk(&mut |n| assert!(ids.insert(n.id), "expanded art repeats {:?}", n.id));
+    let mut types = 0;
+    node.walk(&mut |n| {
+        if let NodeKind::Text(t) = &n.kind {
+            types += 1;
+            assert!(t.type_path_paint.is_none());
+        }
+    });
+    assert!(types > 0);
+}
+
+/// Empty text whose brushed frame reaches the page survives export culling.
+#[test]
+fn type_path_review_pdf_culling_keeps_frame_brush_reach() {
+    let mut s = session();
+    let id = id_of(&s.execute("text.create", &json!({"x": -30, "y": 10, "text": "", "area": {"width": 27, "height": 60}})).unwrap());
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"weight": 2, "join": "round"})).unwrap();
+    s.execute("stroke.setAdvanced", &json!({"brush": "Dots"})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    assert!(red_and_dark(&doc).1 > 0, "the canvas also keeps the frame brush reach");
+    let with = vectorcraft_pdf::export(&doc, &Default::default()).unwrap();
+    let imported = vectorcraft_pdf::import(&with).unwrap();
+    assert!(red_and_dark(&imported).1 > 0);
+    s.execute("stroke.setAdvanced", &json!({"brush": null})).unwrap();
+    let without = vectorcraft_pdf::export(&s.doc().unwrap().doc, &Default::default()).unwrap();
+    assert_eq!(red_and_dark(&vectorcraft_pdf::import(&without).unwrap()).1, 0);
+}
+
+/// Unprepared EPS exports report raster loss on frame artwork, while hidden effects add no warning.
+#[test]
+fn type_path_review_eps_reports_omitted_frame_raster_effects() {
+    let mut s = session();
+    let id = area(&mut s);
+    frame_effect(&mut s, id, "stylize.dropShadow", json!({"x": 4, "y": 4}));
+    let opts = vectorcraft_eps::EpsOptions { region: Rect::new(0.0, 0.0, 200.0, 200.0), origin: Point::new(0.0, 200.0), ..Default::default() };
+    let raw = vectorcraft_eps::export(&s.doc().unwrap().doc, &opts, None, None).unwrap();
+    assert!(raw.warnings.iter().any(|w| w.contains("raster")), "{:?}", raw.warnings);
+    s.edit("Hide frame effect", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+        t.type_path_paint.as_mut().unwrap().effects[0].visible = false;
+        Ok(())
+    })
+    .unwrap();
+    let hidden = vectorcraft_eps::export(&s.doc().unwrap().doc, &opts, None, None).unwrap();
+    assert!(!hidden.warnings.iter().any(|w| w.contains("raster")), "{:?}", hidden.warnings);
+}
+
+/// SVG pixel preparation includes the frame; a canceled render leaves the editable source intact.
+#[test]
+fn type_path_review_pixel_preparation_and_cancellation_preserve_source() {
+    let mut s = session();
+    let id = area(&mut s);
+    frame_effect(&mut s, id, "blur.radial", json!({"amount": 4}));
+    let source = s.doc().unwrap().doc.clone();
+    let flat = crate::cmd::rasterfx::flatten_pixel_effects(&source).unwrap();
+    let mut images = 0;
+    let mut text = 0;
+    for layer in &flat.layers {
+        layer.walk(&mut |n| {
+            images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+            text += usize::from(matches!(n.kind, NodeKind::Text(_)));
+        });
+    }
+    assert!(images > 0 && text > 0);
+    let token = vectorcraft_doc::cancel::CancelToken::default();
+    token.cancel();
+    vectorcraft_doc::cancel::scope(&token, None, || {
+        assert!(crate::cmd::rasterfx::flatten_pixel_effects(&source).is_none());
+    });
+    assert_eq!(s.doc().unwrap().doc, source);
+}
+
+/// Direct Selection toggles a selected path anchor as well as an area edge, keeping neighboring frames selected.
+#[test]
+fn type_path_review_shift_removes_on_path_anchors() {
+    let mut s = session();
+    let other = area(&mut s);
+    let path = s.execute("path.create", &json!({"d": "M20 160 L180 160"})).unwrap()["id"].clone();
+    let id = id_of(&s.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Hi", "size": 12, "at": [80, 160]})).unwrap());
+    s.execute("select.typePath", &json!({"ids": [other.0, id.0]})).unwrap();
+    click(&mut s, "directSelection", Point::new(180.0, 160.0), Mods { shift: true, ..Default::default() });
+    assert_eq!(s.doc().unwrap().selection.objects, vec![other]);
+    assert!(s.doc().unwrap().selection.is_type_paths());
+}
+
+/// A frame snapshot must not resolve through the text object's unrelated appearance row.
+#[test]
+fn type_path_review_gradient_snapshots_capture_frame_rows() {
+    let mut s = session();
+    let id = area(&mut s);
+    s.execute("appearance.addFill", &json!({"ids": [id.0]})).unwrap();
+    s.execute("select.typePath", &json!({"ids": [id.0]})).unwrap();
+    s.execute("paint.editGradient", &json!({"kind": "radial"})).unwrap();
+    s.execute("appearance.setActiveItem", &json!({"index": 0})).unwrap();
+    let before = s.gradient_edit_paints(false).unwrap();
+    assert!(before.all_paints_match(|p| matches!(p, Paint::Gradient(_))));
+    s.execute("paint.editGradient", &json!({"aspect": 40})).unwrap();
+    assert!(s.gradient_edit_paints(false).unwrap() != before);
+    s.execute("select.none", &json!({})).unwrap();
+    assert!(s.gradient_edit_paints(false).unwrap().all_paints_match(|_| false));
+}
+
+/// A frame Rasterize followed by Transform keeps the same pixel grid and padding as a path.
+#[test]
+fn type_path_review_raster_staging_preserves_frame_pixels() {
+    let mut s = session();
+    let id = area(&mut s);
+    frame_effect(&mut s, id, "rasterize", json!({"useDocumentResolution": false, "resolution": 72, "addAround": 3}));
+    s.edit("Transform the rasterized frame", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+        t.type_path_paint.as_mut().unwrap().effects.push(vectorcraft_doc::Effect {
+            id: "distort.transform".into(),
+            params: json!({"scaleH": 150, "scaleV": 150, "rotate": 20}),
+            visible: true,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let mut path_doc = before.as_ref().clone();
+    *path_doc.node_mut(id).unwrap() = before.node(id).unwrap().type_path_shape().unwrap();
+    let expected = crate::flatten_raster_effects(&path_doc).unwrap();
+    let actual = crate::flatten_raster_effects(&before).unwrap();
+    let images = |d: &Document| {
+        let mut images = vec![];
+        for layer in &d.layers {
+            layer.walk(&mut |n| {
+                if let NodeKind::Image(im) = &n.kind {
+                    images.push((im.width, im.height, im.xf, d.images[&im.key].bytes.to_vec()));
+                }
+            });
+        }
+        images
+    };
+    let want = images(&expected);
+    assert!(!want.is_empty());
+    assert_eq!(images(&actual), want, "frame and equivalent path keep the same image and placements");
+    let mut types = 0;
+    for layer in &actual.layers {
+        layer.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Text(_)) {
+                types += 1;
+            }
+        });
+    }
+    assert!(types > 0, "characters remain editable text");
+    assert_eq!(s.doc().unwrap().doc, before);
+}

@@ -46,7 +46,8 @@ pub(super) struct Annotator {
 impl Annotator {
     pub fn of(cx: &ToolContext) -> Option<Self> {
         cx.selection.objects.iter().find_map(|id| {
-            let (freeform, scale) = cx.doc.node(*id)?.proxy_freeform(!cx.fill_active, cx.appearance_item)?;
+            let n = super::gradient::paint_node(cx, *id)?;
+            let (freeform, scale) = n.proxy_freeform(!cx.fill_active, cx.appearance_item)?;
             Some(Self { id: *id, freeform, scale })
         })
     }
@@ -256,7 +257,7 @@ pub(super) fn drag(cx: &ToolContext, g: &mut Gesture, p: Point) -> Vec<Action> {
     let (cmd, params) = match g.grab {
         Grab::Point(index) => {
             // Out of the object the point goes (never the last one).
-            g.out = g.points > 1 && cx.doc.node(g.id).is_some_and(|n| !n.contains_fn()(p));
+            g.out = g.points > 1 && super::gradient::paint_node(cx, g.id).is_some_and(|n| !n.contains_fn()(p));
             g.left |= g.out;
             if g.out {
                 ("paint.freeform.deletePoint", json!({ "index": index }))
@@ -659,6 +660,37 @@ mod tests {
         t.pointer(&cx, &ev(PointerKind::Drag, 60.0, 60.0));
         t.pointer(&cx, &ev(PointerKind::Drag, 110.0, 110.0));
         assert_eq!(t.key(&cx, ToolKey::Escape, Default::default()), vec![Action::Cancel, select(Some(0))]);
+    }
+
+    /// Frame points use the selected paint geometry for removal and restore selection on return.
+    #[test]
+    fn type_path_review_freeform_drag_out_uses_frame_geometry() {
+        use vectorcraft_doc::{CharStyle, NodeKind, TextKind, TextObject};
+        for on_path in [false, true] {
+            let (mut d, mut s) = doc(FreeformMode::Points);
+            let id = *s.objects.first().unwrap();
+            let node = d.node_mut(id).unwrap();
+            let frame = node.path_data().unwrap().clone();
+            let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+            text.kind = if on_path { TextKind::OnPath { path: frame, start: 0.0, end: None } } else { TextKind::Area { frame } };
+            text.type_path_paint = Some(Box::new((*node.appearance).clone()));
+            node.kind = NodeKind::Text(Box::new(text));
+            node.appearance = Default::default();
+            s.set_type_paths([id]);
+            let p = paint();
+            let mut cx = cx(&d, &s, &p);
+            cx.freeform_point = Some(0);
+            assert!(on_object(&cx, id, Point::new(150.0, 150.0)), "empty type still has its frame interior");
+            assert!(!on_object(&cx, id, Point::new(60.0, 60.0)));
+            let mut t = GradientTool::default();
+            t.pointer(&cx, &ev(PointerKind::Down, 120.0, 120.0));
+            let outside = t.pointer(&cx, &ev(PointerKind::Drag, 60.0, 60.0));
+            assert!(outside.contains(&Action::Preview("paint.freeform.deletePoint".into(), json!({"index": 0, "stroke": false}))));
+            assert_eq!(t.cursor(&cx, Point::new(60.0, 60.0), Default::default()), Cursor::RemoveStop);
+            let inside = t.pointer(&cx, &ev(PointerKind::Drag, 140.0, 140.0));
+            assert!(inside.contains(&Action::Preview("paint.freeform.setPoint".into(), json!({"index": 0, "at": [140.0, 140.0], "stroke": false}))));
+            assert_eq!(t.pointer(&cx, &ev(PointerKind::Up, 140.0, 140.0)), vec![Action::Commit, select(Some(0))]);
+        }
     }
 
     #[test]

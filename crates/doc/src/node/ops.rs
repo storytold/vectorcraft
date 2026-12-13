@@ -33,7 +33,7 @@ impl Node {
     /// The type path of type `self` as the path object it draws as, behind the characters: its
     /// frame or path in document space, with the type path's own fills and strokes
     /// ([`crate::TextObject::type_path_appearance`]) and this node's id. None for anything else,
-    /// for type in perspective, and for a type path without fills or strokes.
+    /// for type in perspective, and for a type path without stored paint.
     pub fn type_path_shape(&self) -> Option<Node> {
         let NodeKind::Text(t) = &self.kind else { return None };
         if self.extras().perspective.is_some() {
@@ -41,6 +41,26 @@ impl Node {
         }
         let ap = t.type_path_appearance()?;
         Some(Node::path(self.id, t.type_path_outline()?, ap.clone()))
+    }
+
+    /// Separate drawable type-path artwork from the characters for export preparation.
+    /// Object effects and transparency enclose both; frame effects enclose only the path.
+    pub fn separate_type_path(&self) -> Option<Node> {
+        let frame = self.type_path_shape()?;
+        let mut text = self.clone();
+        let NodeKind::Text(t) = &mut text.kind else { return None };
+        t.type_path_paint = None;
+        text.opacity = 1.0;
+        text.blend = BlendMode::Normal;
+        text.isolate = false;
+        text.appearance.effects.clear();
+        text.extras_mut().mask = None;
+        let mut group = self.clone();
+        group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(text)], clip: false };
+        // The frame and characters still composite as one element inside a knockout group.
+        group.knockout = Knockout::Off;
+        group.appearance = Appearance { effects: self.appearance.effects.clone(), ..Default::default() }.into();
+        Some(group)
     }
 
     pub fn group(id: NodeId, children: Vec<Arc<Node>>) -> Self {
@@ -1071,6 +1091,9 @@ impl Node {
 
     /// [`Self::blends_through`], with `inner` answering it for the children (e.g. from a cache).
     pub fn blends_through_with(&self, inner: &mut dyn FnMut(&Arc<Node>) -> bool) -> bool {
+        if self.type_path_shape().is_some_and(|shape| shape.blends_through()) {
+            return true;
+        }
         match self.children() {
             Some(ch) if !matches!(self.kind, NodeKind::Compound { .. }) => Self::children_blend(ch, inner),
             _ => self.appearance.items.iter().any(|i| i.visible() && i.blend() != BlendMode::Normal),
@@ -1177,6 +1200,7 @@ impl Node {
         let see_through = |p: &Paint| matches!(p, Paint::Gradient(g) if g.gradient.stops.iter().any(|s| s.opacity < 1.0));
         let effects = |fx: &[crate::Effect]| fx.iter().any(|e| e.visible);
         self.opacity < 1.0
+            || self.type_path_shape().is_some_and(|shape| shape.shows_transparency_with(colorize))
             || self.blend != BlendMode::Normal
             || self.extras().mask.as_ref().is_some_and(|m| !m.disabled)
             || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && colorize(self))

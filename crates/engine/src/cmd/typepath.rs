@@ -105,10 +105,15 @@ pub(crate) fn shape_of(n: &Node) -> Option<Node> {
 
 /// Run `f` on the fills and strokes of the type path of each of `ids`, with the type's id and the
 /// bounds of its type path (document space), in one undo step labeled `label`. A fill or stroke
-/// without paint stays, with its options, as on a path; a type path left with no fill or stroke
-/// stores none. Replies how many type paths changed; when none did, no undo step is recorded.
+/// without paint stays, with its options, as on a path; a type path left with no rows or stack
+/// effects stores none. Replies how many type paths changed; when none did, no undo step is recorded.
 pub(crate) fn edit(s: &mut Session, ids: &[NodeId], label: &str, mut f: impl FnMut(&mut Appearance, NodeId, Rect) -> Result<()>) -> Result<usize> {
-    super::overprint::edit_counted(s, label, |d| {
+    let before = s.appearance_item().and_then(|index| {
+        let id = *s.active()?.selection.objects.first()?;
+        let n = s.active()?.doc.node(id)?;
+        Some((id, index, stored_items(n).iter().filter(|it| it.is_fill()).count()))
+    });
+    let changed = super::overprint::edit_counted(s, label, |d| {
         let mut changed = 0;
         for id in ids {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
@@ -123,7 +128,14 @@ pub(crate) fn edit(s: &mut Session, ids: &[NodeId], label: &str, mut f: impl FnM
             }
         }
         Ok(changed)
-    })
+    })?;
+    if let Some((id, index, 0)) = before
+        && ids.contains(&id)
+        && s.active().and_then(|st| st.doc.node(id)).is_some_and(|n| stored_items(n).iter().any(|it| it.is_fill()))
+    {
+        s.reactivate_appearance_item(index + 1);
+    }
+    Ok(changed)
 }
 
 /// The paint the proxies remember after an edit of the type paths of `ids`: the first one's fill

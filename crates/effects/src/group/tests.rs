@@ -357,6 +357,116 @@ fn type_h() -> Node {
     Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(70.0, 80.0), "H", style))))
 }
 
+/// A frame paints behind outlined characters but never adds area to their clipping region.
+#[test]
+fn type_path_review_clipping_outlines_exclude_frame_art() {
+    check_frame_clipping(false);
+}
+
+/// The geometry-effect route must use the same glyph-only clipping geometry.
+#[test]
+fn type_path_review_effected_clipping_outlines_exclude_frame_art() {
+    check_frame_clipping(true);
+}
+
+/// Frame effects must finish before the enclosing type scales the resulting artwork.
+#[test]
+fn type_path_review_frame_effects_precede_text_effects() {
+    check_frame_effect_order(false);
+}
+
+/// Fill effects on the frame use the same ordering as frame stack effects.
+#[test]
+fn type_path_review_frame_row_effects_precede_text_effects() {
+    check_frame_effect_order(true);
+}
+
+fn effect_order_type(on_path: bool) -> Node {
+    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0));
+    text.kind =
+        if on_path { vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None } } else { vectorcraft_doc::TextKind::Area { frame: path } };
+    text.type_path_paint = Some(Box::new(Appearance::default_art()));
+    Node::new(NodeId(70), NodeKind::Text(Box::new(text)))
+}
+
+fn check_frame_effect_order(row: bool) {
+    for on_path in [false, true] {
+        let mut text = effect_order_type(on_path);
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+        let ap = t.type_path_paint.as_deref_mut().unwrap();
+        let turn_frame = Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 90.0}), visible: true };
+        if row {
+            ap.items[0].effects_mut().push(turn_frame);
+        } else {
+            ap.effects.push(turn_frame);
+        }
+        let frame = crate::reshape::own_effects_art(None, &text.type_path_shape().unwrap()).unwrap();
+        let mut expected = Node::group(NodeId(71), vec![Arc::new(frame)]);
+        let scale = Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200.0}), visible: true };
+        expected.appearance.effects.push(scale.clone());
+        text.appearance.effects.push(scale);
+        let expected = evaluate_container(None, &expected).unwrap().geometric_bounds().unwrap();
+        let mut drawn = crate::reshape::as_art(None, &text, None).unwrap();
+        members_as_drawn(None, &mut drawn);
+        let actual = drawn.geometric_bounds().unwrap();
+        assert!(
+            (actual.origin() - expected.origin()).hypot() < 1e-6
+                && (actual.size().width - expected.size().width).abs() < 1e-6
+                && (actual.size().height - expected.size().height).abs() < 1e-6,
+            "frame then text effects: {actual:?}, expected {expected:?}; on_path={on_path}, row={row}"
+        );
+    }
+}
+
+/// Export preparation must preserve the original text's single knockout element.
+#[test]
+fn type_path_review_baked_frame_stays_one_knockout_element() {
+    for on_path in [false, true] {
+        let mut text = effect_order_type(on_path);
+        let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+        t.runs = TextObject::point(Point::ZERO, "H", CharStyle::default()).runs;
+        t.type_path_paint.as_deref_mut().unwrap().effects.push(Effect {
+            id: "path.offsetPath".into(),
+            params: serde_json::json!({"offset": 5.0}),
+            visible: true,
+        });
+        text.appearance = Appearance::default_art().into();
+        let AppearanceItem::Fill(fill) = &mut text.appearance.items[0] else { panic!("fill fixture") };
+        fill.opacity = 0.5;
+        let mut knockout = Node::group(NodeId(71), vec![Arc::new(text)]);
+        knockout.knockout = vectorcraft_doc::Knockout::On;
+        let mut doc = Document::new(400.0, 400.0);
+        doc.insert(Some(doc.layers[0].id), 0, knockout).unwrap();
+        let baked = crate::bake_document(&doc).unwrap();
+        let group = baked.node(NodeId(71)).unwrap();
+        let elements = Node::knockout_elements(group.children().unwrap());
+        assert_eq!(elements.len(), 1, "frame and translucent characters composite together");
+        assert!(elements[0].children().unwrap().iter().any(|n| matches!(n.kind, NodeKind::Text(_))), "characters stay editable");
+    }
+}
+
+fn check_frame_clipping(effected: bool) {
+    let mut text = TextObject::point(Point::ZERO, "H", CharStyle::default());
+    text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+    let mut unpainted = Node::new(NodeId(70), NodeKind::Text(Box::new(text)));
+    if effected {
+        unpainted.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30.0}), visible: true });
+    }
+    let mut painted = unpainted.clone();
+    let NodeKind::Text(t) = &mut painted.kind else { panic!("text fixture") };
+    t.type_path_paint = Some(Box::new(Appearance::default_art()));
+    let drawable = crate::outline_text(&painted).unwrap();
+    assert!(drawable.geometric_bounds().unwrap().width() >= 500.0, "drawable outlines keep the frame");
+    let outline = crate::reshape::clipping_text_outline(&painted).unwrap();
+    let expected = crate::reshape::clipping_text_outline(&unpainted).unwrap();
+    assert_eq!(crate::clip_outline(&outline), crate::clip_outline(&expected), "frame paint must not widen outlined clipping text");
+    assert_eq!(crate::clip_outline(&painted), crate::clip_outline(&unpainted), "direct clipping uses the same glyph region");
+    let mut nested = Node::group(NodeId(71), vec![Arc::new(painted)]);
+    crate::reshape::outline_nested_text(None, &mut nested, true);
+    assert_eq!(crate::clip_outline(&nested.children().unwrap()[0]), crate::clip_outline(&expected));
+}
+
 /// Returns a group with `effect` that holds a red 100 x 100 square and `front` in front of it.
 fn square_and(front: Option<Node>, effect: &str) -> Node {
     let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
@@ -2327,4 +2437,59 @@ fn a_groups_own_fill_follows_a_clip_groups_clipping_path_not_its_hidden_art() {
     assert_eq!(member_shapes(None, &own).len(), 1);
     let b = member_shapes(None, &own)[0].0.bounds().unwrap();
     assert!(near(b, Rect::new(100.0, 100.0, 200.0, 200.0)), "the clipping path's region: {b:?}");
+}
+
+#[test]
+fn type_path_review_frame_only_effect_preserves_baked_clip() {
+    let mut t = TextObject::point(Point::ZERO, "H", CharStyle::default());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+    let mut ap = Appearance::default_art();
+    ap.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 30.0}), visible: true });
+    t.type_path_paint = Some(Box::new(ap));
+    let text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+    let expected = crate::clip_outline(&text);
+    for layer in [false, true] {
+        let children = vec![Arc::new(text.clone()), sq(71, 0.0, Color::BLACK)];
+        let mut group = Node::group(NodeId(72), children);
+        if layer {
+            let mut doc = Document::new(600.0, 600.0);
+            group = (*doc.layers.remove(0)).clone();
+            *group.children_mut().unwrap() = vec![Arc::new(text.clone()), sq(71, 0.0, Color::BLACK)];
+            group.id = NodeId(72);
+        }
+        match &mut group.kind {
+            NodeKind::Group { clip, .. } | NodeKind::Layer { clip, .. } => *clip = true,
+            _ => panic!("container fixture"),
+        }
+        let mut doc = Document::new(600.0, 600.0);
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+        let result = crate::bake_document(&doc).unwrap();
+        let baked = result.node(NodeId(72)).unwrap();
+        assert_eq!(crate::clip_outline(&baked.children().unwrap()[0]), expected, "frame effects must not enlarge the clip");
+    }
+}
+
+#[test]
+fn type_path_review_hidden_frame_is_not_a_solid_profile() {
+    let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0)) };
+    let mut ap = Appearance::default_art();
+    for item in &mut ap.items {
+        match item {
+            AppearanceItem::Fill(f) => f.visible = false,
+            AppearanceItem::Stroke(s) => s.visible = false,
+        }
+    }
+    t.type_path_paint = Some(Box::new(ap));
+    let mut text = Node::new(NodeId(70), NodeKind::Text(Box::new(t)));
+    assert!(crate::solids::profile(&text).is_none(), "hidden frame cannot supply a solid profile");
+    assert!(crate::solids::solid_paints(&text).is_empty(), "hidden frame cannot supply solid paint");
+    let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+    for item in &mut t.type_path_paint.as_mut().unwrap().items {
+        match item {
+            AppearanceItem::Fill(f) => f.visible = true,
+            AppearanceItem::Stroke(s) => s.visible = true,
+        }
+    }
+    assert!(crate::solids::profile(&text).is_some(), "visible frame still contributes geometry");
 }

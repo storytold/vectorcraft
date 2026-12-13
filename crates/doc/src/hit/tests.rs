@@ -4646,3 +4646,27 @@ fn painted_type_path_strokes_are_picked_outside_text_bounds() {
         assert_eq!(touched_by_path(&d, &[r.origin(), Point::new(r.x1, r.y1)], PathTouchOptions::default()), [id]);
     }
 }
+
+/// Effect artwork can be compound: its own fill and rule apply to the combined contours.
+#[test]
+fn type_path_review_marquee_respects_compound_effect_art() {
+    let doc = Document::new(200.0, 200.0);
+    let contours = [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(20.0, 20.0, 80.0, 80.0)]
+        .into_iter()
+        .map(|r| Arc::new(Node::path(NodeId(0), shapes::rectangle(r), Appearance::default())))
+        .collect();
+    let mut compound = Node::new(NodeId(1), NodeKind::Compound { children: contours, rule: FillRule::EvenOdd });
+    compound.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let hole = Probe::from_path(&[Point::new(40.0, 50.0), Point::new(60.0, 50.0)]).unwrap();
+    let ring = Probe::from_path(&[Point::new(5.0, 40.0), Point::new(10.0, 60.0)]).unwrap();
+    let symbols = doc.symbol_boxes();
+    assert!(painted_path_touches(&compound, &symbols, &ring, false));
+    assert!(!painted_path_touches(&compound, &symbols, &hole, false));
+    assert!(!painted_path_touches(&compound, &symbols, &ring, true));
+    let NodeKind::Compound { rule, .. } = &mut compound.kind else { panic!("compound") };
+    *rule = FillRule::NonZero;
+    assert!(painted_path_touches(&compound, &symbols, &hole, false));
+    compound.visible = false;
+    let group = Node::group(NodeId(2), vec![Arc::new(compound)]);
+    assert!(!painted_path_touches(&group, &symbols, &ring, false));
+}

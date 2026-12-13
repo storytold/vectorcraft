@@ -219,6 +219,7 @@ enum State {
         items: FrameAnchors,
         start: Point,
         began: bool,
+        deselect: Option<NodeId>,
     },
 }
 
@@ -1341,7 +1342,7 @@ impl Tool for DirectSelectionTool {
             (PointerKind::Drag, State::MoveObject { start, grab, hold, edge, began, .. }) => {
                 self.drag_move_object(cx, ev, p, (start, grab, hold, edge, began))
             }
-            (PointerKind::Drag, State::TypeArea { items, start, began }) => {
+            (PointerKind::Drag, State::TypeArea { items, start, began, deselect }) => {
                 let mut out = vec![];
                 let on_path = items.first().and_then(|(id, _)| cx.doc.node(*id)).is_some_and(is_path_type);
                 if !began {
@@ -1353,7 +1354,7 @@ impl Tool for DirectSelectionTool {
                 let d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
                 let cmd = if on_path { "text.reshapePath" } else { "text.reshapeArea" };
                 out.push(Action::Preview(cmd.into(), reshape_params(&items, d)));
-                self.state = State::TypeArea { items, start, began: true };
+                self.state = State::TypeArea { items, start, began: true, deselect };
                 out
             }
             (PointerKind::Drag, State::Handles { handle, from, start, items, began }) => {
@@ -1664,7 +1665,7 @@ impl DirectSelectionTool {
             });
         }
         let items: FrameAnchors = picked.iter().map(|(id, set)| (*id, set.iter().copied().collect())).collect();
-        self.state = if items.is_empty() { State::Idle } else { State::TypeArea { items, start: p, began: false } };
+        self.state = if items.is_empty() { State::Idle } else { State::TypeArea { items, start: p, began: false, deselect: None } };
         self.frame = picked;
         self.frame_click = (on && !shift).then_some((id, anchor));
         out.push(Action::Notify(FRAME_PICKED.into()));
@@ -1674,9 +1675,11 @@ impl DirectSelectionTool {
     /// Press on area type's frame anchors (a corner, or an edge's two ends) or an anchor of type
     /// on a path's path, of `id`: select its type path (Shift adds it to the selected type paths, or
     /// the type to other selected objects) and get ready to drag `items`. Type already selected
-    /// keeps the selection: the type is deselected first to pick its type path.
+    /// keeps the selection on a plain click. A Shift-click removes a selected type path on release;
+    /// dragging keeps it selected and reshapes it.
     fn press_type_area(&mut self, cx: &ToolContext, id: NodeId, items: FrameAnchors, p: Point, shift: bool) -> Vec<Action> {
-        self.state = State::TypeArea { items, start: p, began: false };
+        let deselect = (shift && cx.selection.is_type_paths() && cx.selection.contains(id)).then_some(id);
+        self.state = State::TypeArea { items, start: p, began: false, deselect };
         if cx.selection.contains(id) {
             vec![]
         } else if shift && !cx.selection.is_empty() && !cx.selection.is_type_paths() {
@@ -2269,7 +2272,7 @@ impl DirectSelectionTool {
     /// Commit a drag or finish a click, preserving type path selection when Shift removes a path.
     fn release_move(&mut self, cx: &ToolContext, began: bool) -> Vec<Action> {
         let deselect = match self.state {
-            State::MoveObject { deselect, .. } => deselect,
+            State::MoveObject { deselect, .. } | State::TypeArea { deselect, .. } => deselect,
             _ => None,
         };
         // The frame anchors a drag moved stay selected.

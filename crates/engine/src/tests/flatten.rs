@@ -121,6 +121,82 @@ fn changed(a: &Rendered, b: &Rendered) -> f64 {
     n as f64 / (a.pixels.len() / 4) as f64
 }
 
+/// Our synthetic clipping type has a painted frame larger than its glyph and transparent art.
+fn painted_type_clip(layer: bool) -> (Session, NodeId) {
+    let mut s = session();
+    let id =
+        run(&mut s, "text.create", json!({"x": 20, "y": 20, "size": 48, "area": {"width": 160, "height": 120}, "text": "H"}))["id"].as_u64().unwrap();
+    let root = s
+        .edit("Clipping fixture", |d, _| {
+            let mut text = d.node(NodeId(id)).unwrap().clone();
+            let NodeKind::Text(t) = &mut text.kind else { panic!("text fixture") };
+            for run in &mut t.runs {
+                run.style.stroke = Paint::solid(Color::BLACK);
+                run.style.stroke_width = 1.0;
+            }
+            t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(
+                Paint::solid(Color::from_hex("#ff0000").unwrap()),
+                Paint::solid(Color::from_hex("#00ff00").unwrap()),
+                4.0,
+            )));
+            let mut art = Node::path(
+                d.alloc_id(),
+                craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)),
+                vectorcraft_doc::Appearance::basic(Paint::solid(Color::from_hex("#0000ff").unwrap()), Paint::None, 0.0),
+            );
+            art.opacity = 0.5;
+            let mut clip = if layer {
+                Node::layer(d.alloc_id(), "Clipping type", vectorcraft_doc::LayerColor::Preset(0))
+            } else {
+                Node::group(d.alloc_id(), vec![])
+            };
+            *clip.children_mut().unwrap() = vec![Arc::new(text), Arc::new(art)];
+            clip.set_clips(true);
+            // Keep the clipping layer inside an object so the same traversal sees both kinds.
+            let root = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+            let id = root.id;
+            *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(root)];
+            Ok(id)
+        })
+        .unwrap();
+    (s, root)
+}
+
+fn assert_painted_type_clip(before: &Rendered, after: &Rendered) {
+    let outside = before.pixel(140, 100);
+    assert!(outside[0] > outside[2], "the frame paints outside the glyph without the clipped blue artwork");
+    assert_eq!(after.pixel(140, 100), before.pixel(140, 100), "frame paint must not enlarge the glyph clip");
+    let stroke = before.pixel(20, 100);
+    assert!(stroke[1] > stroke[0] && stroke[1] > stroke[2], "the frame stroke paints outside the glyph");
+    assert_eq!(after.pixel(20, 100), stroke, "retain the painted frame stroke");
+    assert!(changed(before, after) < 0.02, "retain the glyph artwork and frame paint order");
+}
+
+#[test]
+fn flatten_painted_type_clip_preserves_glyph_region() {
+    let _settings = settings_lock();
+    for layer in [false, true] {
+        let (mut s, root) = painted_type_clip(layer);
+        let before = picture(&s);
+        let (_, vector, rasterized) = flatten(&mut s, json!({"ids": [root.0], "preset": "high"}));
+        assert!(vector > 0 && rasterized == 0, "solid artwork stays vector");
+        assert_painted_type_clip(&before, &picture(&s));
+    }
+}
+
+#[test]
+fn flatten_painted_type_clip_preserves_glyph_region_for_export() {
+    let _settings = settings_lock();
+    for layer in [false, true] {
+        let (s, _) = painted_type_clip(layer);
+        let before = picture(&s);
+        let options = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+        let doc = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &options).unwrap().unwrap();
+        let after = Renderer::new().render_region(&doc, Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+        assert_painted_type_clip(&before, &after);
+    }
+}
+
 #[test]
 fn two_half_transparent_rects_give_three_regions_with_their_pixels() {
     let _settings = settings_lock();

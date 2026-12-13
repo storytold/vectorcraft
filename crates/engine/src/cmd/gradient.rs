@@ -422,13 +422,19 @@ impl Session {
     /// edit): it then edits no object and takes no `aspect`.
     pub fn gradient_edit_has_objects(&self, stroke: bool) -> bool {
         let p = json!({ "stroke": stroke });
-        !super::paint::for_tool(self, &p, stroke)
-            && item_target(self, &p, "paint.editGradient")
-                .is_ok_and(|item| item.of_kind(self, !stroke).targets_for(self, &p, !stroke).is_ok_and(|ids| !ids.is_empty()))
+        if super::paint::for_tool(self, &p, stroke) {
+            return false;
+        }
+        if super::typepath::targets(self, &p).is_ok_and(|ids| !ids.is_empty()) {
+            return true;
+        }
+        item_target(self, &p, "paint.editGradient")
+            .is_ok_and(|item| item.of_kind(self, !stroke).targets_for(self, &p, !stroke).is_ok_and(|ids| !ids.is_empty()))
     }
 
     /// Snapshot the paints a gradient edit without explicit targets would write, by object and
-    /// appearance item. Text without an item has one paint per run. The proxy can display just
+    /// appearance item. Selected type paths read their own rows; whole text without an item has
+    /// one paint per run. The proxy can display just
     /// the first paint when an edit goes to several objects or text runs.
     pub fn gradient_edit_paints(&self, stroke: bool) -> Result<GradientEditPaints> {
         const CMD: &str = "paint.editGradient";
@@ -437,6 +443,18 @@ impl Session {
             return Ok(GradientEditPaints(Vec::new()));
         }
         let doc = &self.doc()?.doc;
+        let paths = super::typepath::targets(self, &p)?;
+        if !paths.is_empty() {
+            let index = super::typepath::item(self, &p, &paths, !stroke, CMD)?;
+            let mut out = vec![];
+            for id in paths {
+                let Some(shape) = doc.node(id).and_then(super::typepath::shape_of) else { continue };
+                let item = index.or_else(|| shape.appearance.items.iter().rposition(|row| row.is_fill() != stroke));
+                let paints = shape.appearance.paint_at(index, !stroke).cloned().into_iter().collect();
+                out.push(EditedPaint { id, item, paints });
+            }
+            return Ok(GradientEditPaints(out));
+        }
         let item = item_target(self, &p, CMD)?.of_kind(self, !stroke);
         let ids = item.targets_for(self, &p, !stroke)?;
         let ids = super::appearance::drop_design_art_rows(self, ids, item, !stroke, CMD)?;
@@ -1087,7 +1105,7 @@ fn link_stop_edit(doc: &Document, mut params: Value) -> Parsed<Value> {
 
 /// Resolve a gradient edit's row, treating null target keys as omitted for selected type paths
 /// so the active row also determines the implicit fill or stroke kind.
-fn gradient_item_target(s: &Session, p: &Value, cmd: &str) -> Result<ItemTarget> {
+pub(super) fn gradient_item_target(s: &Session, p: &Value, cmd: &str) -> Result<ItemTarget> {
     let null_target = ["ids", "id"].iter().any(|k| p.get(*k).is_some_and(Value::is_null));
     if null_target && !super::typepath::targets(s, p)?.is_empty() {
         let mut p = p.clone();
@@ -1103,7 +1121,7 @@ fn gradient_item_target(s: &Session, p: &Value, cmd: &str) -> Result<ItemTarget>
 /// paths selected ([`super::typepath::targets`]): the `stroke` param, else the kind of the type
 /// path's row that `item` names (in the path `typePath` names, else the first one), else the
 /// stroke when the Stroke proxy is in front.
-fn gradient_edits_stroke(s: &Session, p: &Value, item: ItemTarget, cmd: &str) -> Result<bool> {
+pub(super) fn gradient_edits_stroke(s: &Session, p: &Value, item: ItemTarget, cmd: &str) -> Result<bool> {
     let targets = super::typepath::targets(s, p)?;
     let named = p.get("typePath").and_then(Value::as_u64).map(NodeId).filter(|id| targets.contains(id));
     if let Some(id) = named.as_ref().or(targets.first()) {

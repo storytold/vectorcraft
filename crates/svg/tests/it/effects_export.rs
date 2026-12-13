@@ -119,6 +119,47 @@ fn a_type_path_stack_filter_is_exported_around_its_frame() {
     assert!(svg[close..].contains("<text"), "the characters follow the filtered frame");
 }
 
+/// Separating a named frame from its characters must not reuse their exported IDs.
+#[test]
+fn named_baked_type_frames_have_unique_svg_ids() {
+    for on_path in [false, true] {
+        for row in [false, true] {
+            let mut t = TextObject::point(Point::ZERO, "Type", CharStyle::default());
+            let path = shapes::rectangle(Rect::new(20.0, 20.0, 160.0, 100.0));
+            t.kind = if on_path {
+                vectorcraft_doc::TextKind::OnPath { path, start: 0.0, end: None }
+            } else {
+                vectorcraft_doc::TextKind::Area { frame: path }
+            };
+            let mut ap = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            let effect = Effect { params: json!({"offset": 5.0}), ..fx("path.offsetPath") };
+            if row {
+                ap.items[0].effects_mut().push(effect);
+            } else {
+                ap.effects.push(effect);
+            }
+            t.type_path_paint = Some(Box::new(ap));
+            let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(t)));
+            n.name = Some("NamedType".into());
+            let d = doc_with(n);
+            let before = d.clone();
+            let svg = export(&d, &ExportOptions::default());
+            assert!(svg.contains("<text"), "characters stay text: {svg}");
+            assert!(vectorcraft_testkit::svg_shapes(&svg) > 0, "frame artwork is exported");
+            assert!(svg.contains("id=\"NamedType\""), "the source name survives: {svg}");
+            let mut ids = std::collections::HashSet::new();
+            for attr in svg.split(" id=\"").skip(1) {
+                let id = attr.split('"').next().unwrap();
+                assert!(ids.insert(id), "duplicate SVG id {id}; on_path={on_path}, row={row}: {svg}");
+            }
+            let baked = vectorcraft_effects::bake_document(&d).unwrap();
+            let mut ids = std::collections::HashSet::new();
+            baked.walk(|n| assert!(ids.insert(n.id), "duplicate baked node id {}", n.id));
+            assert_eq!(d, before, "export and baking preserve the source");
+        }
+    }
+}
+
 #[test]
 fn a_clipping_paths_transform_effect_moves_the_written_clip_path() {
     // A clip group whose clipping path covers x 0 to 50; `effect` moves it 50 pt right.

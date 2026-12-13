@@ -448,13 +448,15 @@ fn stroke_step(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
     if !type_paths.is_empty() {
         let index = super::typepath::item(s, p, &type_paths, false, c)?;
         let label = if up { "Stroke Weight Up" } else { "Stroke Weight Down" };
+        let mut objects = 0;
         super::typepath::edit(s, &type_paths, label, |ap, _, _| {
             if let Some(st) = ap.stroke_at_mut(index) {
+                objects += 1;
                 st.width = step_weight(st.width, unit, up);
             }
             Ok(())
         })?;
-        return Ok(json!({"objects": type_paths.len()}));
+        return Ok(json!({"objects": objects}));
     }
     let (ids, skipped) = if bucket { (vec![], false) } else { item.targets_and_skipped(s, p, false)? };
     if bucket || (no_targets(&ids, p) && !skipped) {

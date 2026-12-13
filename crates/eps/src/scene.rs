@@ -977,6 +977,7 @@ impl<'a> Scene<'a> {
         if let Some(shape) = n.type_path_shape()
             && let NodeKind::Path { path, rule, .. } = &shape.kind
         {
+            self.note_losses(&shape);
             self.shape(&shape, &path.to_bezpath(), *rule);
         }
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);

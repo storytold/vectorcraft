@@ -256,6 +256,7 @@ impl Session {
     /// of other objects leave it alone.
     fn remap_appearance_item(&mut self, ids: &[NodeId], f: impl FnOnce(usize) -> Option<usize>) {
         if let Some(a) = &mut self.active_appearance_item
+            && !a.type_paths
             && a.objects.first().is_some_and(|o| ids.contains(o))
         {
             match f(a.index) {
@@ -1491,7 +1492,7 @@ pub(super) fn set_item(s: &mut Session, p: &Value) -> Result<Value> {
         let rows = super::typepath::rows(s, &type_paths, idx, "appearance.setItem")?;
         super::typepath::edit(s, &type_paths, "Appearance", |ap, id, bounds| {
             let Some(&idx) = rows.get(&id) else { return Ok(()) };
-            if p.get("weight").is_none()
+            if p.get("weight").and_then(Value::as_f64).is_none()
                 && let Some(pa) = &paint
             {
                 super::paint::restore_unpainted_stroke(ap, Some(idx), pa);
@@ -1983,6 +1984,9 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         Picked::of(&src).to_defaults(s, &attrs.appearance);
         s.eyedropper_sample = Some(src);
         return Ok(json!({ "ids": [id.0] }));
+    }
+    if !super::typepath::targets(s, p)?.is_empty() {
+        return Err(bad(C, "select whole objects or give explicit ids to copy an appearance"));
     }
     let range = if !defaults_only && !reverse && !append && p.get("ids").is_none() {
         super::textedit::editing_range(s)?.filter(|(_, a, b)| a != b)

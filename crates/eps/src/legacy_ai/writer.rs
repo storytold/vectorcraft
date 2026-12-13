@@ -952,7 +952,12 @@ impl<'a> Writer<'a> {
             && !(as_text && type_path_inline(t).is_some())
             && let NodeKind::Path { path, rule, .. } = &shape.kind
         {
-            self.shape(shape, path, *rule);
+            let baked = vectorcraft_effects::bake_appearance(Some(self.doc), shape);
+            if let Some(baked) = baked {
+                self.node(&baked, false);
+            } else {
+                self.shape(shape, path, *rule);
+            }
         }
         if !self.outline_text {
             if as_text {
@@ -1013,6 +1018,7 @@ impl<'a> Writer<'a> {
                 self.line(if s.overprint { "1 R" } else { "0 R" });
                 self.line_style(s);
             }
+            self.line("0 XR");
             let placed = SubPath::new(sp.anchors.iter().map(|a| a.transform(t.xf)).collect(), sp.closed);
             self.subpath(&placed);
             let op = match (fill.is_some(), stroke.is_some()) {

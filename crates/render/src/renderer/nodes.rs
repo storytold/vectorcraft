@@ -470,6 +470,7 @@ impl Renderer {
         if let NodeKind::Text(t) = &a.kind
             && self.opacity_of(a) >= 1.0
             && a.blend == vectorcraft_color::BlendMode::Normal
+            && !a.isolate
             && !fx::has_fx(a)
         {
             self.draw_type_path(ctx, f, a);

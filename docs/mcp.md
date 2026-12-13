@@ -1006,7 +1006,8 @@ mode: "set"|"add"|"toggle"|"subtract"}`:
 
 A click with Direct Selection or Group Selection on the frame of area type that is not selected, or with Direct
 Selection on an anchor of type on a path that is not selected, selects the type path: `select.typePath {ids, mode?:
-"set"|"add"|"toggle"}` (Shift adds it). Point type has no type path, and `select.typePath` refuses it, type in
+"set"|"add"|"toggle"}` (Shift adds it or removes an already selected type path on a click). With Direct Selection,
+a drag reshapes it. Point type has no type path, and `select.typePath` refuses it, type in
 perspective, other objects and targets that are hidden, locked or outside the isolated object. A rejected request
 leaves the previous selection unchanged. Attaching selected type to perspective ends type path mode and keeps the
 object selection. While only type paths are selected, `paint.setFill`, `paint.setStroke`, `paint.none`,
@@ -1027,7 +1028,8 @@ edited kind from the active type path row. Repainting a type path stroke cleared
 weight with `paint.setStroke`, `paint.editGradient` or `paint.setGradientGeom`, keeping its other stroke options.
 `paint.setGradientGeom` also accepts `typePath: objectId` to edit only that selected type path, as a Gradient tool
 click does. It requires a type path selection and no non-null `ids` or `id`; an invalid or unselected id is refused.
-The Gradient tool's vector annotator reads the selected type path's gradient.
+The Gradient tool's vector and freeform annotators read the selected type path's gradient. Freeform point and line
+edits also use that paint and refuse a type path without a freeform gradient, leaving the characters unchanged.
 An opacity-only `paint.setFill` or `paint.setStroke` reports only the paths with a row that takes the opacity as
 `objects`; paths without that row are skipped, and a request with no such path is refused.
 For `paint.setFill` and `paint.setStroke`, `span: "selection"` places a gradient once across the targeted type paths'
@@ -1044,12 +1046,19 @@ row. Invalid blend mode names, non-string blends, and requests with neither non-
 refused before editing. Null `opacity` and `blend` count as omitted. Object transparency (no row or `item: null`),
 object-only keys such as `isolate`, `knockout` and `knockoutShape`, and `target: "contents"` are refused; give the type
 object's id to edit its own transparency. `appearance.setActiveItem` also supports selected type paths and sets their
-active fill or stroke row. Other `appearance.*` commands without non-null `ids` or `id` are refused while type paths are
+active fill or stroke row. Inserting a fill keeps an active stroke selected; replacing the stack with `paint.default`
+clears the active row. The panel exposes item opacity, but no object opacity, effect editing, or thumbnail appearance drag
+for a type path. The Transparency panel and Control bar require an active paint row for frame opacity edits;
+without one, their opacity controls are disabled. Unfinished values reset when switching between whole-object and
+frame paint rows. Other `appearance.*` commands without non-null `ids` or `id` are refused while type paths are
 selected. Create Outlines keeps a painted type path as a path behind the outlined characters. The type path draws behind
 the characters on the canvas and in SVG, PDF and EPS exports. Legacy `.ai` files write and read a solid fill and a plain
 stroke on the text object's frame or path, and write other fills and strokes as a path behind the type; the editing data
 of other `.ai` files leaves them out, with a warning. Selecting ordinary objects ends the type path selection. Removing
-selected type paths, including removal through `select.toggle`, keeps the remaining type paths in this mode.
+selected type paths, including removal through `select.toggle`, keeps the remaining type paths in this mode. Selection
+restoration records the type path mode for replay. Copy and paste carry the frame's paint resources, renaming conflicts.
+Geometry and raster export preparation process the frame separately from the characters; EPS reports omitted raster
+effects for callers that bypass preparation.
 ([Select a type path](https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=312))
 
 `press_key {key: "e"}` while a Selection or Group Selection marquee is being dragged makes the marquee select only the

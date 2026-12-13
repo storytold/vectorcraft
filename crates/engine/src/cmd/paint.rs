@@ -2062,6 +2062,7 @@ fn default_paint(s: &mut Session, p: &Value) -> Result<Value> {
             };
             Ok(())
         })?;
+        s.active_appearance_item = None;
     }
     let targets = if type_paths.is_empty() { paint_targets(s, p)? } else { vec![] };
     let given = !targets.is_empty();

@@ -150,6 +150,9 @@ fn node_refs(n: &Node, f: Visit) {
         }
         match &m.kind {
             NodeKind::Text(t) => {
+                if let Some(ap) = &t.type_path_paint {
+                    appearance_refs(ap, f);
+                }
                 for r in &t.runs {
                     paint_refs(&r.style.fill, f);
                     paint_refs(&r.style.stroke, f);
@@ -192,6 +195,11 @@ fn appearance_filters(a: &Appearance, out: &mut BTreeSet<(String, String)>) {
 fn node_filters(n: &Node, out: &mut BTreeSet<(String, String)>) {
     n.walk(&mut |m| {
         appearance_filters(&m.appearance, out);
+        if let NodeKind::Text(t) = &m.kind
+            && let Some(ap) = &t.type_path_paint
+        {
+            appearance_filters(ap, out);
+        }
         if let Some(mask) = &m.extras().mask {
             node_filters(&mask.art, out);
         }
@@ -209,6 +217,11 @@ fn appearance_filter_names(a: &Appearance, out: &mut BTreeSet<String>) {
 fn node_filter_names(n: &Node, out: &mut BTreeSet<String>) {
     n.walk(&mut |m| {
         appearance_filter_names(&m.appearance, out);
+        if let NodeKind::Text(t) = &m.kind
+            && let Some(ap) = &t.type_path_paint
+        {
+            appearance_filter_names(ap, out);
+        }
         if let Some(mask) = &m.extras().mask {
             node_filter_names(&mask.art, out);
         }
@@ -805,6 +818,9 @@ impl Relink {
         }
         match &mut n.kind {
             NodeKind::Text(t) => {
+                if let Some(ap) = &mut t.type_path_paint {
+                    self.appearance(ap);
+                }
                 for r in &mut t.runs {
                     self.paint(&mut r.style.fill);
                     self.paint(&mut r.style.stroke);

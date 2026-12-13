@@ -8,7 +8,7 @@ use vectorcraft_color::freeform::spread_scale;
 use vectorcraft_color::{Freeform, FreeformMode, FreeformPoint, GradientKind, Paint};
 use vectorcraft_doc::NodeKind;
 
-use super::appearance::{edit_items, edits_stroke, index_param, item_target};
+use super::appearance::{edit_items, index_param};
 use super::gradient::{StopOwner, item_paint_bounds, run_paint_mut};
 use super::{CommandSpec, Result, Session, bad, cmd, color_value, has_doc, index, number_or, point_indices, point_param, str_param, switch_or};
 
@@ -206,12 +206,17 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
         let none = tool_no_points(s, kind).unwrap_or(NOT_FREEFORM);
         return Err(bad(cmd, format!("{none} (give ids, id or item to edit an object's)")));
     }
-    let item = item_target(s, p, cmd)?;
-    let stroke = edits_stroke(s, p, item, !s.fill_active, cmd)?;
+    let type_paths = super::typepath::targets(s, p)?;
+    let item = super::gradient::gradient_item_target(s, p, cmd)?;
+    let stroke = super::gradient::gradient_edits_stroke(s, p, item, cmd)?;
     let item = item.of_kind(s, !stroke);
     // The art of a graph design in a series keeps the design's gradient; a Live Paint group's fill is on its faces and its
     // stroke on its edges.
-    let ids = super::appearance::without_design_art(&s.doc()?.doc, item.targets_for(s, p, !stroke)?, cmd)?;
+    let ids = if type_paths.is_empty() {
+        super::appearance::without_design_art(&s.doc()?.doc, item.targets_for(s, p, !stroke)?, cmd)?
+    } else {
+        type_paths.clone()
+    };
     if ids.is_empty() {
         return Err(bad(cmd, "select an object with a freeform gradient"));
     }
@@ -232,6 +237,20 @@ fn edit<R>(s: &mut Session, p: &Value, cmd: &str, mut f: impl FnMut(&mut Freefor
         first.get_or_insert(r);
         Ok(())
     };
+    if !type_paths.is_empty() {
+        let index = super::typepath::item(s, p, &type_paths, !stroke, cmd)?;
+        super::typepath::edit(s, &type_paths, "Gradient", |ap, _, bounds| {
+            let bounds =
+                if stroke { ap.stroke_at(index).map(|st| st.paint_bounds(bounds)) } else { Some(bounds) }.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
+            let paint = if stroke { ap.stroke_at_mut(index).map(|st| &mut st.paint) } else { ap.fill_at_mut(index).map(|f| &mut f.paint) };
+            apply(paint.ok_or_else(|| bad(cmd, NOT_FREEFORM))?, bounds, Affine::IDENTITY)
+        })?;
+        let result = first.ok_or_else(|| bad(cmd, NOT_FREEFORM))?;
+        if let Some(paint) = super::typepath::first_paint(s, &type_paths, stroke, index) {
+            s.remember_paint(&paint);
+        }
+        return Ok(result);
+    }
     let of = super::appearance::reference_of(s, p, item, cmd)?;
     let shown_at = super::appearance::first_edited(s, item, of, &ids);
     edit_items(s, &ids, item, of, cmd, "Gradient", !stroke, |n, index| {

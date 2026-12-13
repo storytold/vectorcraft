@@ -360,7 +360,7 @@ fn along_bar(geom: &GradientGeom, p: Point, min: f64) -> Option<Point> {
 
 /// The selected paint owner, using a type path's own appearance and document-space geometry
 /// while only type paths are selected, including frames that have no paint yet.
-fn paint_node<'a>(cx: &ToolContext<'a>, id: NodeId) -> Option<Cow<'a, Node>> {
+pub(super) fn paint_node<'a>(cx: &ToolContext<'a>, id: NodeId) -> Option<Cow<'a, Node>> {
     let n = cx.doc.node(id)?;
     if cx.selection.is_type_paths() {
         let NodeKind::Text(t) = &n.kind else { return None };
