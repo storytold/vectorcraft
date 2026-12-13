@@ -253,6 +253,48 @@ mod tests {
     use crate::font_export::{Letters, collect, export};
 
     #[test]
+    fn imported_true_type_source_exports_keep_the_outline_origin() -> Result<(), String> {
+        let mut curve = BezPath::new();
+        curve.move_to((40., 0.));
+        curve.quad_to((-100., 150.), (40., 300.));
+        curve.line_to((220., 300.));
+        curve.line_to((220., 0.));
+        curve.close_path();
+        let source = Letters::from([('A', (curve, 520))]);
+        let bytes = export(&source, "Origin", "", "ttf")?;
+        let doc = import(&bytes, "A")?;
+        let mut letters = collect(&doc, "", 800)?;
+        let features: Features = serde_json::from_value(doc.unknown[KEY]["features"].clone()).map_err(|error| error.to_string())?;
+        features.apply(&mut letters)?;
+
+        let ttf = export(&letters, "Origin", "", "ttf")?;
+        let face = ttf_parser::Face::parse(&ttf, 0).map_err(|error| error.to_string())?;
+        let glyph = face.glyph_index('A').ok_or("Missing A")?;
+        let font = FontRef::new(&ttf).map_err(|error| error.to_string())?;
+        let mut expected = Outline::default();
+        font.outline_glyphs()
+            .get(GlyphId::new(u32::from(glyph.0)))
+            .ok_or("Missing A outline")?
+            .draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut expected)
+            .map_err(|error| format!("{error:?}"))?;
+        let Some(craft_geom::PathEl::MoveTo(first)) = expected.path.elements().first() else { return Err("Missing contour start".into()) };
+        let ink_left = expected.path.bounding_box().x0;
+        assert_ne!(f64::from(face.glyph_hor_side_bearing(glyph).ok_or("Missing A side bearing")?), ink_left);
+
+        let svg = String::from_utf8(export(&letters, "Origin", "", "svg")?).map_err(|error| error.to_string())?;
+        let path_data = svg.split_once(" d=\"").and_then(|(_, tail)| tail.split_once('"')).ok_or("Missing SVG path")?.0;
+        let svg_path = BezPath::from_svg(path_data).map_err(|error| format!("{error:?}"))?;
+        assert!((svg_path.bounding_box().x0 - ink_left).abs() < 0.1, "SVG moved the ink relative to the font origin");
+
+        let ufoz = export(&letters, "Origin", "", "ufoz")?;
+        let archive = crate::cmd::fileio::zip::Archive::open(&ufoz, 20).map_err(|error| format!("{error:?}"))?;
+        let glif = archive.read("Origin.ufo/glyphs/uni0041.glif", 8192).map_err(|error| format!("{error:?}"))?.ok_or("Missing UFO glyph")?;
+        let glif = String::from_utf8(glif).map_err(|error| error.to_string())?;
+        assert!(glif.contains(&format!("<contour><point x=\"{}\" y=\"{}\"", first.x, first.y)), "UFO moved the contour start: {glif}");
+        Ok(())
+    }
+
+    #[test]
     fn imports_inherited_true_type_composite_advance_and_point_bearing() -> Result<(), String> {
         let mut curved = BezPath::new();
         curved.move_to((0., 0.));
