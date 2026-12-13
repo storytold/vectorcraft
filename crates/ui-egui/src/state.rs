@@ -1492,6 +1492,18 @@ pub fn sanitize_toolbar_pos(toolbar_pos: &mut Option<[f32; 2]>) {
 }
 
 impl UiState {
+    pub(crate) fn insert_note_slot(&mut self, index: usize) {
+        if index < self.status_startup_note_text.len() {
+            self.status_startup_note_text.insert(index, None);
+        }
+    }
+
+    pub(crate) fn remove_note_slot(&mut self, index: usize) {
+        if index < self.status_startup_note_text.len() {
+            self.status_startup_note_text.remove(index);
+        }
+    }
+
     /// Clear transient state after loading saved preferences.
     pub fn sanitized(mut self) -> Self {
         self.tools_drawer = false;
