@@ -512,9 +512,10 @@ pub(super) fn embed_or_refusal(
     profiles: SourceProfiles,
 ) -> Result<Image, Option<(u32, u32)>> {
     // The header's size first: the writer's decoders allocate what it declares, and the encoded
-    // bytes of an image that is far larger than any the app reads may be a few kilobytes.
-    let size = image::ImageReader::new(std::io::Cursor::new(blob.bytes.as_slice())).with_guessed_format().map_err(|_| None)?.into_dimensions();
-    if size.is_ok_and(|(w, h)| u64::from(w) * u64::from(h) > crate::images::max_embed_pixels()) {
+    // bytes of an image that is far larger than any the app reads may be a few kilobytes. A PNG's,
+    // JPEG's or GIF's size is read from its bytes, without a decoder that would copy its metadata.
+    let size = crate::images::header_size(&blob.bytes);
+    if size.is_some_and(|(w, h)| u64::from(w) * u64::from(h) > crate::images::max_embed_pixels()) {
         return Err(None);
     }
     // Only a JPEG's data is written without decoding it. The PDF writer decodes the pixels of the

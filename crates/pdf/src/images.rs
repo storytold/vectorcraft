@@ -1032,36 +1032,41 @@ fn gif_extension_bytes(bytes: &[u8], name: &[u8]) -> u64 {
     gif_extension_sizes(bytes, name).0
 }
 
-/// [`gif_extension_bytes`] and the data bytes alone of that extension.
+/// [`gif_extension_bytes`], and the data bytes alone of the last extension named `name`, which
+/// is the one the decoder keeps.
 fn gif_extension_sizes(bytes: &[u8], name: &[u8]) -> (u64, u64) {
     let palette = match bytes.get(10) {
         Some(flags) if flags & 0x80 != 0 => 3 << ((flags & 7) + 1),
         _ => 0,
     };
     let mut rest = bytes.get(13 + palette..).unwrap_or_default();
-    let mut longest = (0, 0);
+    let (mut longest, mut last) = (0, 0);
     while let [0x21, label, blocks @ ..] = rest {
         rest = blocks;
         let mut named = None;
         let (mut total, mut data_bytes) = (0, 0);
         while let Some((&len, data)) = rest.split_first() {
-            let Some((block, after)) = data.split_at_checked(usize::from(len)) else { return longest };
+            let Some((block, after)) = data.split_at_checked(usize::from(len)) else { return (longest, last) };
             rest = after;
             match named {
                 _ if len == 0 => break,
-                None => named = Some(*label == 0xff && block == name),
+                None => {
+                    named = Some(*label == 0xff && block == name);
+                    if named == Some(true) {
+                        last = 0;
+                    }
+                }
                 Some(true) => {
                     total += u64::from(len) + 1;
                     data_bytes += u64::from(len);
-                    if total > longest.0 {
-                        longest = (total, data_bytes);
-                    }
+                    longest = longest.max(total);
+                    last = data_bytes;
                 }
                 Some(false) => {}
             }
         }
     }
-    longest
+    (longest, last)
 }
 
 /// PNG chunks with valid CRCs before the first pixel-data chunk, borrowed from the input.
@@ -1164,9 +1169,10 @@ fn profile_extraction_bytes(bytes: &[u8]) -> Option<u64> {
             (data.len() as u64 == len && len <= MAX_ICC as u64).then_some(len)
         }
         // The copy of the profile the decoder holds.
+        // The decoder keeps the last profile; the longest extension stays the bound of its copy.
         ImageFormat::Gif => {
             let (held, profile) = gif_extension_sizes(bytes, GIF_ICC);
-            (held > 0 && profile <= MAX_ICC as u64).then_some(held)
+            (profile > 0 && profile <= MAX_ICC as u64).then_some(held)
         }
         _ => None,
     }
@@ -1175,6 +1181,12 @@ fn profile_extraction_bytes(bytes: &[u8]) -> Option<u64> {
 /// Is this JPEG segment (its marker and payload) a part of an ICC profile?
 fn is_icc_segment((marker, data): &(u8, &[u8])) -> bool {
     *marker == 0xe2 && data.starts_with(b"ICC_PROFILE\0")
+}
+
+/// The width and height the header of image `bytes` declares ([`recode_header`]): read from the
+/// bytes of a PNG, JPEG or GIF, by a decoder for other formats. `None` when it can't be read.
+pub(crate) fn header_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    recode_header(bytes).map(|h| h.dims)
 }
 
 fn recode_header(bytes: &[u8]) -> Option<RecodeHeader> {
@@ -1345,8 +1357,15 @@ pub(crate) fn recode(
             let deep = original.bits_per_pixel() > 8 * u16::from(original.channel_count());
             let mono = grey && selected.is_none_or(|(kind, _)| kind == Kind::Mono);
             let (converted, output) = profile_peak(fitted, mono, deep)?;
-            // Profile-only output can return directly, so include its native packing too.
-            peak = peak.max(converted).max(native_peak(output, deep && t.sixteen_bit)?);
+            peak = peak.max(converted);
+            // Converted pixels are packed at their own size and depth only when a rule that can
+            // apply keeps them as they are, losslessly, with nothing converting them further.
+            // Converted monochrome levels may take the Gray rule.
+            let native = |r: &Rule| kept(r) && convert.is_none() && then.is_none() && jpeg_quality(r, jpeg).is_none();
+            let gray_rule = mono.then(|| self::rule(c, Kind::Gray));
+            if native(writing) || alternate.is_some_and(native) || gray_rule.as_ref().is_some_and(native) {
+                peak = peak.max(native_peak(output, deep && t.sixteen_bit)?);
+            }
             // The ICC transform can fail and fall back to the original pixel layout.
             fitted = output;
             if jpeg && kept(writing) && convert.is_none() && then.is_none() {
@@ -2129,10 +2148,9 @@ mod tests {
 
     #[test]
     fn gif_profiles_longer_than_can_be_written_are_not_read() {
-        // An 8 × 8 GIF without a palette, then an ICC application extension of `blocks` of `len` bytes.
-        let gif = |len: u8, blocks: usize| {
-            let mut out = b"GIF89a\x08\0\x08\0\0\0\0".to_vec();
-            out.extend([0x21, 0xff, 11]);
+        // An ICC application extension of `blocks` of `len` bytes.
+        let extension = |len: u8, blocks: usize| {
+            let mut out = vec![0x21, 0xff, 11];
             out.extend_from_slice(GIF_ICC);
             for _ in 0..blocks {
                 out.push(len);
@@ -2141,12 +2159,20 @@ mod tests {
             out.push(0);
             out
         };
+        // An 8 × 8 GIF without a palette, then those extensions.
+        let gifs = |extensions: &[Vec<u8>]| b"GIF89a\x08\0\x08\0\0\0\0".iter().copied().chain(extensions.concat()).collect::<Vec<u8>>();
+        let gif = |len: u8, blocks: usize| gifs(&[extension(len, blocks)]);
         assert_eq!(profile_extraction_bytes(&gif(200, 2)), Some(402));
         assert_eq!(gif_extension_sizes(&gif(200, 2), GIF_ICC), (402, 400));
+        // The decoder keeps the last profile: an oversized one before it isn't what is read, but
+        // the copy is still bounded by the longest extension.
+        let over = MAX_ICC / 255 + 1;
+        let (big, small) = (extension(255, over), extension(200, 2));
+        assert_eq!(profile_extraction_bytes(&gifs(&[big.clone(), small.clone()])), Some(256 * over as u64));
+        assert_eq!(profile_extraction_bytes(&gifs(&[small, big])), None);
         // One-byte blocks count twice the profile's length, and the profile itself is what is limited.
         let short_blocks = MAX_ICC / 2 + 1;
         assert_eq!(profile_extraction_bytes(&gif(1, short_blocks)), Some(2 * short_blocks as u64));
-        let over = MAX_ICC / 255 + 1;
         assert!(over * 255 > MAX_ICC);
         assert_eq!(profile_extraction_bytes(&gif(255, over)), None);
         assert_eq!(profile_extraction_bytes(&gif(255, over - 1)), Some(256 * (over as u64 - 1)));

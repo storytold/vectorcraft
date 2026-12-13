@@ -519,6 +519,29 @@ fn a_sixteen_bit_png_kept_as_it_is_is_decoded_within_the_budget() {
 }
 
 #[test]
+fn converted_pixels_that_are_resampled_reserve_no_native_packing() {
+    use vectorcraft_color::cms::{DISPLAY_P3, SRGB, icc_bytes};
+    let pixels = DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(512, 512, |x, y| {
+        image::Rgba([x as u16 * 100, y as u16 * 100, 30_000, if y == 0 { 0 } else { 65_535 }])
+    }));
+    let d = image_doc(tagged(&pixels, &icc_bytes(DISPLAY_P3).unwrap(), ImageFormat::Png), "image/png", (512, 512));
+    let output = json!({"conversion": "destination", "destination": SRGB});
+    // Converted, resampled to 150 pixels and written: the 16-bit raster is never packed at its own
+    // size, so the 4 MiB that packing would hold isn't reserved.
+    let resampled =
+        json!({"compatibility": "1.7", "output": output, "compression": {"color": {"downsample": "bicubic", "ppi": 150, "abovePpi": 225}}});
+    let budget = 3_600_000;
+    let written = export_with_image_limits(&d, resampled, 1 << 20, budget);
+    assert_eq!(image_sizes(&written.bytes), [(150, 150), (150, 150)], "{:?}", written.warnings);
+    // Kept at its size and depth, the converted raster is packed, and the same budget refuses it.
+    let kept = json!({"compatibility": "1.7", "output": output, "compression": {"color": {"downsample": "none", "compression": "zip"}}});
+    let refused = export_with_image_limits(&d, kept.clone(), 1 << 20, budget);
+    assert!(has_budget_warning(&refused, "512 × 512"), "{:?}", refused.warnings);
+    let written = export_with_image_limits(&d, kept, 1 << 20, 8 << 20);
+    assert_eq!(image_sizes(&written.bytes), [(512, 512), (512, 512)], "{:?}", written.warnings);
+}
+
+#[test]
 fn fitting_an_extreme_aspect_ratio_keeps_one_pixel_on_the_short_side() {
     use crate::images::fit_size;
     assert_eq!(fit_size((100_000, 1), 90_000), (65_535, 1));
@@ -630,9 +653,15 @@ fn tiff_decoder_storage_shares_the_budget_while_fitting() {
 
 /// A 256 × 256 RGB TIFF with one strip and sample depths immediately after the directory.
 fn rgb_tiff_strip(compression: Option<u16>, data: &[u8]) -> Vec<u8> {
-    let entries = if compression.is_some() { 10u32 } else { 9 };
+    rgb_tiff_strip_with_tables(compression, data, &[])
+}
+
+/// [`rgb_tiff_strip`] with JPEGTables `tables` (when there are any) between the depths and the strip.
+fn rgb_tiff_strip_with_tables(compression: Option<u16>, data: &[u8], tables: &[u8]) -> Vec<u8> {
+    let entries = 9 + u32::from(compression.is_some()) + u32::from(!tables.is_empty());
     let depths = 8 + 2 + entries * 12 + 4;
-    let strip = depths + 6;
+    let table_at = depths + 6;
+    let strip = table_at + tables.len() as u32;
     let mut bytes = b"II\x2a\0\x08\0\0\0".to_vec();
     bytes.extend((entries as u16).to_le_bytes());
     for (tag, kind, count, value) in [
@@ -646,9 +675,10 @@ fn rgb_tiff_strip(compression: Option<u16>, data: &[u8]) -> Vec<u8> {
         (278, 4, 1, u32::MAX), // One strip, however many rows the image has.
         (279, 4, 1, data.len() as u32),
         (284, 3, 1, 1),
+        (347, 7, tables.len() as u32, table_at),
     ]
     .into_iter()
-    .filter(|(tag, ..)| *tag != 259 || compression.is_some())
+    .filter(|(tag, ..)| (*tag != 259 || compression.is_some()) && (*tag != 347 || !tables.is_empty()))
     {
         bytes.extend(tag.to_le_bytes());
         bytes.extend(kind.to_le_bytes());
@@ -657,6 +687,7 @@ fn rgb_tiff_strip(compression: Option<u16>, data: &[u8]) -> Vec<u8> {
     }
     bytes.extend(0u32.to_le_bytes());
     bytes.extend([8, 0, 8, 0, 8, 0]);
+    bytes.extend_from_slice(tables);
     bytes.extend_from_slice(data);
     bytes
 }
@@ -689,6 +720,23 @@ fn tiff_jpeg_strip_storage_shares_the_budget_while_fitting() {
     separate[scan + 4] = 1;
     let chunks = vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&rgb_tiff_strip(Some(7), &separate));
     assert_eq!(chunks, Some((raster + coefficients, jpeg.len() as u64)));
+    // With JPEGTables holding the headers before the scan, the frame read from the tables counts.
+    let split = |jpeg: &[u8]| {
+        let scan = segment(0xda);
+        let tables: Vec<u8> = jpeg[..scan].iter().copied().chain([0xff, 0xd9]).collect();
+        let strip: Vec<u8> = [0xff, 0xd8].into_iter().chain(jpeg[scan..].iter().copied()).collect();
+        let len = (tables.len() + strip.len()) as u64;
+        (rgb_tiff_strip_with_tables(Some(7), &strip, &tables), len)
+    };
+    let (baseline, len) = split(&jpeg);
+    assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&baseline), Some((raster, len)));
+    let (mut shared, len) = split(&progressive);
+    assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&shared), Some((raster + coefficients, len)));
+    // Tables that run past the end of the file can't be read.
+    let tables_count = 8 + 2 + 10 * 12 + 4;
+    let past = shared.len() as u32;
+    shared[tables_count..tables_count + 4].copy_from_slice(&past.to_le_bytes());
+    assert_eq!(vectorcraft_doc::cmyk::tiff_jpeg_chunk_bytes(&shared), None);
     let d = image_doc(bytes.clone(), "image/tiff", (256, 256));
     // image 0.25.10 reserves a private raster before giving tiff 0.11.3 the intermediate limit.
     // The plain TIFF needs two rasters and its fitted output; JPEG adds decoded and compressed chunks.

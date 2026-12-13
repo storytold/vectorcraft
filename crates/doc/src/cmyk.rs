@@ -643,8 +643,13 @@ pub fn tiff_jpeg_chunk_bytes(bytes: &[u8]) -> Option<(u64, u64)> {
     };
     let tables = d.image_ifd().find_entry(Tag::JPEGTables).map_or(0, |entry| entry.count());
     // The decoder reads the JPEGTables without their first and last two bytes, followed by each
-    // chunk after its first two bytes.
-    let table_bytes = if tables > 0 { d.get_tag_u8_vec(Tag::JPEGTables).ok()? } else { Vec::new() };
+    // chunk after its first two bytes. The tables are read where the file holds them, without a
+    // copy; tables of another field type, or that run past the end of the file, can't be read.
+    let table_bytes = match last_entry(bytes, 347) {
+        None => &[][..],
+        Some((1 | 7, count, at)) => bytes.get(at..at.checked_add(usize::try_from(count).ok()?)?)?,
+        Some(_) => return None,
+    };
     let table_part = table_bytes.get(2..table_bytes.len().saturating_sub(2)).unwrap_or_default();
     let offsets = d.get_tag_u64_vec(match chunk_type {
         ChunkType::Strip => Tag::StripOffsets,
@@ -771,10 +776,19 @@ pub fn tiff_icc_profile_len(bytes: &[u8]) -> Option<u64> {
 /// the end of the file.
 pub fn tiff_icc_profile_stored_len(bytes: &[u8]) -> Option<u64> {
     let len = tiff_icc_profile_len(bytes)?;
-    if len <= 4 {
-        return Some(len);
+    let (_, _, at) = last_entry(bytes, 34675)?;
+    (u64::try_from(at).ok()?.checked_add(len)? <= bytes.len() as u64).then_some(len)
+}
+
+/// The last entry of `tag` in the first directory of TIFF `bytes` whose field type the decoder
+/// knows, which is the entry the decoder keeps: its field type, its number of values, and where
+/// its values are (in the entry when they fit in its last four bytes, otherwise where those bytes
+/// point). `None` without one, and for bytes that aren't a TIFF (a BigTIFF included).
+fn last_entry(bytes: &[u8], tag: u16) -> Option<(u16, u64, usize)> {
+    let le = bytes.starts_with(b"II*\0");
+    if !le && !bytes.starts_with(b"MM\0*") {
+        return None;
     }
-    let le = bytes.starts_with(b"II");
     let u16_at = |at: usize| -> Option<u16> {
         let b: [u8; 2] = bytes.get(at..at.checked_add(2)?)?.try_into().ok()?;
         Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
@@ -783,16 +797,30 @@ pub fn tiff_icc_profile_stored_len(bytes: &[u8]) -> Option<u64> {
         let b: [u8; 4] = bytes.get(at..at.checked_add(4)?)?.try_into().ok()?;
         Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
     };
+    // The bytes one value of each field type takes; 0 for types the decoder doesn't know.
+    let width_of = |ty: u16| -> u64 {
+        match ty {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 | 16..=18 => 8,
+            _ => 0,
+        }
+    };
     let ifd = usize::try_from(u32_at(4)?).ok()?;
-    let mut offset = None;
+    let mut found = None;
     for i in 0..usize::from(u16_at(ifd)?) {
         let e = ifd.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
-        let (Some(tag), Some(ty)) = (u16_at(e), u16_at(e.checked_add(2)?)) else { break };
-        if tag == 34675 && matches!(ty, 1 | 7) {
-            offset = u32_at(e.checked_add(8)?);
+        let (Some(t), Some(ty), Some(count)) = (u16_at(e), u16_at(e.checked_add(2)?), u32_at(e.checked_add(4)?)) else { break };
+        if t != tag || width_of(ty) == 0 {
+            continue;
         }
+        let count = u64::from(count);
+        let value = e.checked_add(8)?;
+        let at = if width_of(ty).checked_mul(count).is_some_and(|n| n <= 4) { value } else { usize::try_from(u32_at(value)?).ok()? };
+        found = Some((ty, count, at));
     }
-    (u64::from(offset?).checked_add(len)? <= bytes.len() as u64).then_some(len)
+    found
 }
 
 /// The ICC profile of a JPEG, put together from all its numbered `ICC_PROFILE` APP2 segments;
