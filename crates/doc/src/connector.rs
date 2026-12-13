@@ -167,8 +167,9 @@ mod tests {
     fn insert_live(doc: &mut Document, shape: LiveShape) -> NodeId {
         let id = doc.alloc_id();
         let mut node = Node::path(id, shape.to_path(), Appearance::default_art());
-        let NodeKind::Path { live, .. } = &mut node.kind else { unreachable!() };
-        *live = Some(Box::new(shape));
+        if let NodeKind::Path { live, .. } = &mut node.kind {
+            *live = Some(Box::new(shape));
+        }
         doc.insert(Some(doc.layers[0].id), 0, node).unwrap()
     }
 
