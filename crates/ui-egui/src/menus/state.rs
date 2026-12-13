@@ -286,6 +286,8 @@ pub fn enabled(app: &VectorcraftApp, id: &str) -> bool {
 thread_local! {
     /// The ids [`why_off`] was asked about on this thread, in order.
     pub(crate) static WHY_OFF_ASKED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// How many times this thread looked for a graph in the current selection.
+    pub(crate) static GRAPH_SELECTION_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Why command `id` can't run now ([`enabled`]): `None` while it can, else `Some` with the
@@ -293,6 +295,11 @@ thread_local! {
 /// [`crate::panels::align::why_off`] for an Align panel button. The engine's check runs at most
 /// once.
 pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> {
+    why_off_with_graph_selection(app, id, &mut None)
+}
+
+/// The same check, sharing the Graph rows' selection lookup during one menu rebuild.
+pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph_selection: &mut Option<bool>) -> Option<Option<String>> {
     #[cfg(test)]
     WHY_OFF_ASKED.with_borrow_mut(|asked| asked.push(id.to_string()));
     if waits_for_ime(app, id) {
@@ -316,7 +323,12 @@ pub(crate) fn why_off(app: &VectorcraftApp, id: &str) -> Option<Option<String>> 
     if let Some(c) = vectorcraft_engine::find_command(id) {
         return match (c.enabled)(&app.session) {
             Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
-                (!vectorcraft_engine::has_graph_selection(&app.session)).then(|| Some("select a graph".into()))
+                let has_graph = *graph_selection.get_or_insert_with(|| {
+                    #[cfg(test)]
+                    GRAPH_SELECTION_WALKS.set(GRAPH_SELECTION_WALKS.get() + 1);
+                    vectorcraft_engine::has_graph_selection(&app.session)
+                });
+                (!has_graph).then(|| Some("select a graph".into()))
             }
             Ok(()) => None,
             // The system clipboard's contents can be pasted into an open document with an empty
