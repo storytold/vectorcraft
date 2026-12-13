@@ -160,6 +160,22 @@ fn control_bounds_leave_out_hidden_paths() {
     assert_eq!(out[1], out[0], "{out:?}");
 }
 
+/// The `controlBounds` of a compound path take in the handles of a hidden path in it, since the
+/// compound path still draws that path.
+#[test]
+fn control_bounds_of_a_compound_path_take_in_its_hidden_paths() {
+    let (mut s, a, _) = doc();
+    let id = s.execute("path.create", &json!({"d": "M100 200 C100 -400 200 -400 200 200"})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, id]})).unwrap();
+    s.execute("object.compoundPath.make", &json!({})).unwrap();
+    s.execute("object.setProps", &json!({"id": id, "visible": false})).unwrap();
+    let out = log(&mut s, "var c = app.activeDocument.compoundPathItems[0]; vc.log(c.visibleBounds); vc.log(c.controlBounds);");
+    let top = |v: &Value| v[1].as_f64().unwrap();
+    // The curve draws up to y 550; its handles reach y 700.
+    assert!(top(&out[0]) > 540.0, "{out:?}");
+    assert_eq!(top(&out[1]), 700.0, "{out:?}");
+}
+
 /// Each anchor `controlBounds` visits counts toward the data a run passes, so reading the bounds of
 /// a large path again and again ends the run where reading its geometric bounds does not.
 #[test]
