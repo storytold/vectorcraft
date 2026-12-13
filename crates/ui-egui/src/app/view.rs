@@ -49,6 +49,7 @@ impl VectorcraftApp {
     /// to the documents by the uid each was synced with, a closed document's view is dropped and a
     /// new document gets its saved view.
     pub fn sync_views(&mut self) {
+        panels::gradient::settle_ended_location_scrub(self);
         let docs = self.session.documents();
         let documents_changed = docs.iter().map(|d| d.uid).ne(self.view_uids.iter().copied());
         if documents_changed && self.view_uids.len() == self.views.len() {
