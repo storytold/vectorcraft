@@ -149,7 +149,12 @@ pub fn layered_ai_from(
         all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): they come from its PDF part"));
         all
     };
-    let AiLayers { data, structure, alone, mut text, page_widths, bounding_source } = layers;
+    let AiLayers { data, structure, alone, mut text, page_widths, page_frame } = layers;
+    let (page, bounding_source) = match page_frame {
+        AiPageFrame::Artboard => (Page::Artboard, None),
+        AiPageFrame::BoundingBox(source) => (Page::Artboard, Some(source)),
+        AiPageFrame::CropBox => (Page::CropBox, None),
+    };
     let data = match data {
         Ok(data) => data,
         Err(why) => return (visible, unread(warnings, &why), false),
@@ -226,8 +231,8 @@ pub fn layered_ai_from(
     });
     let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
-        let page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
-        build_weighing(*structure, &data, Some(page), Page::Artboard, outlined, trust, unit, &mut free, &mut text)
+        let visible_page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
+        build_weighing(*structure, &data, Some(visible_page), page, outlined, trust, unit, &mut free, &mut text)
     });
     // Layers that waited on the page only for their envelopes of type open alone, as they would
     // have without them, unless one opened live with the layers drawing as the page. Alone, each
@@ -378,10 +383,19 @@ pub fn ai_layers_alone_decoded(
 ) -> Result<(Document, Vec<String>), AiLayers> {
     let data = match decoded {
         Ok(data) => data,
-        Err(why) => return Err(AiLayers { data: Err(why), structure: None, alone: None, text: Box::default(), page_widths, bounding_source: None }),
+        Err(why) => {
+            return Err(AiLayers {
+                data: Err(why),
+                structure: None,
+                alone: None,
+                text: Box::default(),
+                page_widths,
+                page_frame: AiPageFrame::Artboard,
+            });
+        }
     };
     if !has_layers(&data) {
-        return Err(AiLayers { data: Ok(data), structure: None, alone: None, text: Box::default(), page_widths, bounding_source: None });
+        return Err(AiLayers { data: Ok(data), structure: None, alone: None, text: Box::default(), page_widths, page_frame: AiPageFrame::Artboard });
     }
     // An image past the hard limits is read as an unread box, which the PDF part's art replaces.
     let mut structure = match ai::read_over_page(&data, false, names) {
@@ -393,7 +407,7 @@ pub fn ai_layers_alone_decoded(
                 alone: None,
                 text: Box::default(),
                 page_widths,
-                bounding_source: None,
+                page_frame: AiPageFrame::Artboard,
             });
         }
     };
@@ -404,26 +418,41 @@ pub fn ai_layers_alone_decoded(
     // layers open alone as they would have, the envelopes keeping their drawn art ([`layered_ai_from`]).
     if structure.warped_type.has_envelopes() && alone_scale(&structure, &data, pages, unit, &mut text).is_some() {
         let alone = Some((pages.to_vec(), unit));
-        return Err(AiLayers { data: Ok(data), structure: Some(Ok(Box::new(structure))), alone, text, page_widths, bounding_source: None });
+        return Err(AiLayers {
+            data: Ok(data),
+            structure: Some(Ok(Box::new(structure))),
+            alone,
+            text,
+            page_widths,
+            page_frame: AiPageFrame::Artboard,
+        });
     }
     match build_without_page(structure, &data, pages, unit, &mut text) {
         Ok(Ok((doc, notes))) => Ok((doc, notes)),
-        Ok(_) => Err(AiLayers { data: Ok(data), structure: None, alone: None, text, page_widths, bounding_source: None }),
-        Err(structure) => Err(AiLayers { data: Ok(data), structure: Some(Ok(structure)), alone: None, text, page_widths, bounding_source: None }),
+        Ok(_) => Err(AiLayers { data: Ok(data), structure: None, alone: None, text, page_widths, page_frame: AiPageFrame::Artboard }),
+        Err(structure) => {
+            Err(AiLayers { data: Ok(data), structure: Some(Ok(structure)), alone: None, text, page_widths, page_frame: AiPageFrame::Artboard })
+        }
     }
+}
+
+enum AiPageFrame {
+    Artboard,
+    BoundingBox(Box<Rect>),
+    CropBox,
 }
 
 /// A `.ai`'s editing copy decoded, and its layers read when they were, for [`layered_ai_from`]:
 /// what [`ai_layers_alone`] read isn't decoded or read again.
 pub struct AiLayers {
-    bounding_source: Option<Box<Rect>>,
+    page_frame: AiPageFrame,
     /// The editing copy decoded, or why it can't be.
     data: Result<Vec<u8>, String>,
     /// Its layers read with [`ai::read`] as [`layered_ai`] reads them, or why they can't be; `None`
     /// when they are still to be read.
     structure: Option<Result<Box<ai::Structure>, String>>,
     /// The pages and their unit the layers open on without the PDF part, when they wait on it only
-    /// for their envelopes of type ([`ai_layers_alone`]).
+    /// for their envelopes of type ([`ai_layers_alone`]). Selecting a PDF frame clears this fallback.
     alone: Option<(Vec<(f64, f64)>, f64)>,
     /// The text objects' frames and the text document of the editing copy, as far as they were read.
     text: Box<ReadText>,
@@ -440,12 +469,22 @@ impl AiLayers {
     /// An editing copy already decoded (`decoded`, as [`decode_ai_private`] gives it, or why it
     /// can't be).
     pub fn decoded(decoded: Result<Vec<u8>, String>) -> Self {
-        Self { data: decoded, structure: None, alone: None, text: Box::default(), page_widths: Default::default(), bounding_source: None }
+        Self { data: decoded, structure: None, alone: None, text: Box::default(), page_widths: Default::default(), page_frame: AiPageFrame::Artboard }
     }
 
     /// Keep the original PDF frame available when the output is cropped to painted bounds.
     pub fn with_bounding_source(mut self, source: Option<Rect>) -> Self {
-        self.bounding_source = source.map(Box::new);
+        if source.is_some() {
+            self.alone = None;
+        }
+        self.page_frame = source.map_or(AiPageFrame::Artboard, |source| AiPageFrame::BoundingBox(Box::new(source)));
+        self
+    }
+
+    /// Honor the requested Crop Box when the PDF page differs from the editing data's artboard.
+    pub fn with_pdf_crop_box(mut self) -> Self {
+        self.page_frame = AiPageFrame::CropBox;
+        self.alone = None;
         self
     }
 
