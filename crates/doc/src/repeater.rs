@@ -461,6 +461,9 @@ fn cells_indexed(
     let (sx, x0, i0, i1) = axis(half.x, grid.extent_w, step.x, grid.shift_x, false);
     let (sy, y0, j0, j1) = axis(half.y, grid.extent_h, step.y, grid.shift_y, grid.reverse_rows);
     let (shift_x, shift_y) = (grid.shift_x / 100.0 * sx, grid.shift_y / 100.0 * sy);
+    if !(shift_x.is_finite() && shift_y.is_finite()) {
+        return None;
+    }
     let (hw, hh) = (grid.extent_w / 2.0, grid.extent_h / 2.0);
     // Whether a cell centered `d` from the center along an axis can reach the bounds.
     let near = |d: f64, cell: f64, half: f64| d.abs() - cell <= half;
@@ -791,6 +794,32 @@ mod tests {
 
     fn centers(v: &[Affine], source: Rect) -> Vec<Point> {
         v.iter().map(|m| *m * source.center()).collect()
+    }
+
+    #[test]
+    fn repeater_review_scaled_shifts_must_be_finite() {
+        let boundary = square(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let source = Rect::new(0.0, 0.0, 10.0, 10.0);
+        for vertical_first in [false, true] {
+            for y_axis in [false, true] {
+                let mut g = grid(10.0, 10.0);
+                g.vertical_first = vertical_first;
+                if y_axis {
+                    g.extent_h = 1e308;
+                    g.space_y = 0.0;
+                    g.shift_y = 1000.0;
+                } else {
+                    g.extent_w = 1e308;
+                    g.space_x = 0.0;
+                    g.shift_x = 1000.0;
+                }
+                assert!(g.valid());
+                assert!(checked_repeater_transforms(&g, source, &boundary, FillRule::NonZero).is_none());
+                assert!(repeater_transforms(&g, source, &boundary, FillRule::NonZero).is_empty());
+                g.fixed_tile_count = true;
+                assert!(checked_repeater_transforms(&g, source, &boundary, FillRule::NonZero).is_some(), "fitted steps stay finite");
+            }
+        }
     }
 
     #[test]

@@ -395,15 +395,16 @@ fn gradient_stop_mode_converts_only_selected_stop_and_unlinks_tint_with_one_undo
             scene.assert_modes(Some("RGB Sliders"));
             let row = scene.mode_rows().into_iter().find(|(label, _, _)| label == "Web Color Sliders").unwrap().2;
             let parent = scene.popover();
-            // The row is picked by a click on its part outside the editor.
+            // Pick the exposed part even when retained width leaves less than a point outside the editor.
             let outside = [
-                pos2(row.right() - 1.0, row.center().y),
-                pos2(row.center().x, row.bottom() - 1.0),
-                pos2(row.left() + 1.0, row.center().y),
-                pos2(row.center().x, row.top() + 1.0),
+                pos2((row.right() + parent.right()) / 2.0, row.center().y),
+                pos2(row.center().x, (row.bottom() + parent.bottom()) / 2.0),
+                pos2((row.left() + parent.left()) / 2.0, row.center().y),
+                pos2(row.center().x, (row.top() + parent.top()) / 2.0),
+                row.center(),
             ]
             .into_iter()
-            .find(|point| !parent.contains(*point));
+            .find(|point| row.contains(*point) && !parent.contains(*point));
             let outside =
                 outside.unwrap_or_else(|| panic!("compact editor must expose a real child row outside itself: parent={parent:?}, row={row:?}"));
             scene.click(outside);

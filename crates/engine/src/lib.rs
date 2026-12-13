@@ -25,6 +25,7 @@ pub mod plugin_events;
 pub mod schemas;
 pub mod steps;
 pub mod store;
+pub mod swatch_state;
 mod tooling;
 pub mod units;
 
@@ -70,8 +71,10 @@ pub struct ArtboardDeletionGuard {
     pub message: String,
 }
 
-/// The maximum number of newest swatch renames a session keeps until they are taken.
+/// The maximum retained compatibility renames.
 pub(crate) const MAX_SWATCH_RENAMES: usize = 64;
+/// The maximum retained identity notifications between frontend drains.
+pub(crate) const MAX_SWATCH_NOTIFICATIONS: usize = 4096;
 
 pub struct Session {
     docs: Vec<DocState>,
@@ -82,6 +85,9 @@ pub struct Session {
     pub unit_overrides: units::UnitOverrides,
     /// Whether Caps Lock is on, as the desktop host reports it; never saved with the preferences.
     pub caps_lock: bool,
+    /// Whether a `view.capsLock` call has set [`Session::caps_lock`]. The desktop app keeps a state set before its
+    /// first reading of the host's Caps Lock, and takes the host's state at that reading when none was set.
+    pub caps_lock_set: bool,
     pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
     /// Fill/stroke for new art (the toolbar proxy).
     pub paint: PaintDefaults,
@@ -348,9 +354,9 @@ pub struct Session {
     /// appearance: the documents ([`DocState::uid`]) whose newest history step takes the colors the
     /// command finally left.
     pub(crate) batch_paint_docs: Vec<u64>,
-    /// Committed swatch renames as (document uid, old name, new name), in execution order until taken by the frontend.
-    /// The uid is [`DocState::uid`]; the record is never saved in documents or history.
-    pub(crate) swatch_renames: Vec<(u64, String, String)>,
+    /// Bounded identity notifications for subscribed frontends and the compatibility rename record.
+    /// Contains names and tokens only, without retaining document or collection snapshots.
+    pub(crate) swatch_renames: swatch_state::Notifications,
     /// The composite fonts (lowercase names) that the open documents defined when the font
     /// database was last brought in step with them ([`cmd::compositefonts::sync`]).
     pub(crate) composite_names: Vec<String>,

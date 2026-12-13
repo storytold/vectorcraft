@@ -682,7 +682,7 @@ struct NestedCount<'a> {
     repeat_costs: RefCell<HashMap<usize, Cost>>,
     /// Source layout uses default symbol boxes, independently of document-aware copy costs.
     geometry_counts: Option<Box<NestedCount<'a>>>,
-    /// Geometry and placements shared by bounds, frame measurement, and budget walks.
+    /// Scalar layout measurements shared by bounds, frame measurement, and budget walks.
     layouts: RefCell<HashMap<usize, Arc<RepeatLayout>>>,
 }
 
@@ -791,8 +791,8 @@ pub fn repeat_transforms(kind: &RepeatKind, source_bounds: Option<Rect>) -> Vec<
 }
 
 struct RepeatLayout {
-    /// Placements before copy-cost limits; document-aware costs can allow more copies.
-    placements: Vec<Affine>,
+    /// Placement count before copy-cost limits; document-aware costs can allow more copies.
+    placement_count: usize,
     bounds: Option<Rect>,
     /// Bounds along this Repeat's grid axes, retained for an enclosing grid's frame.
     frame_bounds: Option<Rect>,
@@ -818,7 +818,8 @@ impl RepeatSpec {
     /// of `doc` that instances in the source show (none without a document).
     pub fn transforms(&self, doc: Option<&Document>) -> Vec<Affine> {
         let count = NestedCount::new(doc);
-        let mut transforms = self.measured_layout(count.geometry()).placements.clone();
+        let source = self.budget_source_bounds(count.geometry());
+        let mut transforms = self.laid_out_in(source, count.geometry());
         transforms.truncate(self.kept(count.nodes(self.repeated())));
         transforms
     }
@@ -963,7 +964,7 @@ impl RepeatSpec {
             RepeatKind::Repeater(_) => {
                 #[cfg(test)]
                 tests::BUDGET_LAYOUTS.with(|n| n.set(n.get() + 1));
-                self.measured_layout(count.geometry()).placements.len()
+                self.measured_layout(count.geometry()).placement_count
             }
             _ => self.kind.count(),
         }
@@ -983,7 +984,7 @@ impl RepeatSpec {
         match self.kind {
             RepeatKind::Repeater(_) => {
                 let count = NestedCount::new(doc);
-                self.measured_layout(count.geometry()).placements.len().min(self.kept(count.nodes(self.repeated())))
+                self.measured_layout(count.geometry()).placement_count.min(self.kept(count.nodes(self.repeated())))
             }
             _ => self.kept(NestedCount::new(doc).nodes(self.repeated())).min(self.kind.count()),
         }
@@ -1103,7 +1104,7 @@ impl RepeatSpec {
             }
             _ => (bounds, Affine::IDENTITY),
         };
-        let layout = Arc::new(RepeatLayout { placements, bounds, frame_bounds, frame_to_doc });
+        let layout = Arc::new(RepeatLayout { placement_count: placements.len(), bounds, frame_bounds, frame_to_doc });
         count.layouts.borrow_mut().insert(key, layout.clone());
         layout
     }
@@ -1182,6 +1183,51 @@ mod tests {
 
     fn close(a: Vec2, b: Vec2) -> bool {
         (a - b).hypot() < 1e-9
+    }
+
+    #[test]
+    fn repeater_review_boundary_allows_only_insertion_below() {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut r = repeater(true);
+        for child in &mut r.source {
+            Arc::make_mut(child).id = doc.alloc_id();
+        }
+        let boundary = r.boundary().unwrap().id;
+        let parent = doc.alloc_id();
+        doc.insert(None, 0, Node::new(parent, NodeKind::Repeat(r))).unwrap();
+        let copy = || Node::path(NodeId(100), shapes::rectangle(Rect::new(0.0, 0.0, 2.0, 2.0)), Appearance::default());
+        let before = doc.clone();
+        assert!(doc.insert_beside(vec![(boundary, vec![copy()])], false).is_err());
+        assert!(doc.insert_beside(vec![(boundary, vec![copy()])], true).is_err());
+        assert!(doc.remove_many(&[boundary]).is_err());
+        assert_eq!(doc, before);
+        doc.insert_below(vec![(boundary, vec![copy()])]).unwrap();
+        let NodeKind::Repeat(r) = &doc.node(parent).unwrap().kind else { panic!("repeat") };
+        assert_eq!(r.boundary().unwrap().id, boundary);
+        assert_eq!(r.repeated().last().unwrap().id, NodeId(100));
+        let before = doc.clone();
+        assert!(doc.insert_below(vec![(NodeId(999), vec![copy()])]).is_err());
+        assert!(doc.insert_below(vec![(boundary, vec![]), (boundary, vec![])]).is_err());
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn repeater_review_layout_cache_retains_only_measurements() {
+        // A budget walk may visit hundreds of large nested grids. Its summaries must not
+        // own placement buffers, including buffers for empty or rejected layouts.
+        assert!(!std::mem::needs_drop::<RepeatLayout>(), "cached measurements must not own allocations");
+        let valid = repeater(true);
+        let empty = RepeatSpec::repeater(vec![sq(0.0, 0.0, 0.0)], sq(0.0, 0.0, 100.0));
+        let mut invalid = repeater(false);
+        let RepeatKind::Repeater(g) = &mut invalid.kind else { panic!("repeater") };
+        g.extent_w = f64::NAN;
+        let count = NestedCount::new(None);
+        for r in [&valid, &empty, &invalid] {
+            let layout = r.measured_layout(&count);
+            assert_eq!(layout.placement_count, r.transforms(None).len());
+            assert_eq!(layout.bounds.is_some(), std::ptr::eq(r, &valid));
+            assert!(Arc::ptr_eq(&layout, &r.measured_layout(&count)));
+        }
     }
 
     #[test]
@@ -2212,10 +2258,10 @@ mod tests {
                 empty.source[0] = sq(0.0, 0.0, 0.0);
             }
             let count = NestedCount::new(None);
-            assert!(empty.measured_layout(&count).placements.is_empty());
+            assert_eq!(empty.measured_layout(&count).placement_count, 0);
             assert_eq!(empty.measured_layout(&count).bounds, None);
             SOURCE_LAYOUTS.with(|n| n.set(0));
-            assert!(empty.measured_layout(&count).placements.is_empty());
+            assert_eq!(empty.measured_layout(&count).placement_count, 0);
             assert_eq!(empty.in_all(&count).instances, 0);
             SOURCE_LAYOUTS.with(|n| assert_eq!(n.get(), 0, "empty and failed layouts stay cached"));
         }

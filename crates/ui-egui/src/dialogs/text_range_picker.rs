@@ -1,27 +1,26 @@
-//! Initial color for the full Fill picker when the Type tool has solid text selected.
+//! Initial paint for the full Fill picker when the Type tool has solid text selected.
 
 use serde_json::Value;
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::Paint;
 
 use crate::VectorcraftApp;
-use crate::panels::{character, color_json, current_paints};
+use crate::panels::{character, current_paints};
 
-/// Reuse the picker's explicit color input without changing its target or write path.
+/// Opens the picker on the selected text's solid fill in place of the fill proxy's, with its target
+/// and write path unchanged.
 pub fn open(app: &mut VectorcraftApp, params: &Value) -> Result<Value, String> {
+    let mut selected = None;
     if (params.is_null() || params.is_object())
         && params.get("color").is_none()
         && params.get("artboard").is_none_or(Value::is_null)
         && !params.get("stroke").and_then(Value::as_bool).unwrap_or(!app.session.fill_active)
-        && let Some(color) = selected_solid_fill(app)?
     {
-        let mut params = params.clone();
-        params["color"] = color_json(&color);
-        return super::color_picker::open(app, &params);
+        selected = selected_solid_fill(app)?;
     }
-    super::color_picker::open(app, params)
+    super::color_picker::open_on(app, params, selected)
 }
 
-fn selected_solid_fill(app: &mut VectorcraftApp) -> Result<Option<Color>, String> {
+fn selected_solid_fill(app: &mut VectorcraftApp) -> Result<Option<Paint>, String> {
     // The tool's range can extend into unapplied text. Reading the committed text first can turn it into a caret.
     let options = app.session.tool_options();
     let range = options["start"].as_u64().zip(options["end"].as_u64());
@@ -36,15 +35,13 @@ fn selected_solid_fill(app: &mut VectorcraftApp) -> Result<Option<Color>, String
     if start >= end || matches!(current_paints(app).0, Paint::Gradient(_)) {
         return Ok(None);
     }
-    Ok(match character::shared(app, |style| style.fill.clone()) {
-        Some(Paint::Solid { color, .. }) => Some(color),
-        _ => None,
-    })
+    Ok(character::shared(app, |style| style.fill.clone()).filter(|fill| matches!(fill, Paint::Solid { .. })))
 }
 
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
+    use vectorcraft_color::Color;
     use vectorcraft_doc::{NodeId, NodeKind, TextRun};
     use vectorcraft_engine::Session;
     use vectorcraft_tools::Action;
@@ -114,6 +111,33 @@ mod tests {
         assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len + 1);
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(runs(&app, id), before, "one Undo restores both runs");
+    }
+
+    /// OK with the color left as it opened keeps the selected characters' swatch link and tint. With
+    /// the type object selected, whose runs differ, every run takes the first run's fill.
+    #[test]
+    fn unchanged_ok_keeps_the_selected_texts_swatch_and_recolors_differing_runs() {
+        let (mut app, ctx, id) = fixture();
+        app.run("swatch.new", json!({"name": "Ink", "color": "#0066cc", "spot": true})).unwrap();
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 40})).unwrap();
+        let before = runs(&app, id).to_vec();
+        assert!(matches!(&before[1].style.fill, Paint::Solid { swatch: Some(name), .. } if name == "Ink"));
+        let undo_len = app.session.doc().unwrap().history.undo.len();
+        let confirm = |app: &mut VectorcraftApp| {
+            app.run("ui.colorPicker", json!({"stroke": false})).unwrap();
+            frame(app, &ctx);
+            let picker = app.color_dialogs.pickers.last().unwrap().id;
+            assert!(app.dialogs().unwrap().with(|host| host.confirm_by_id(&ctx, picker)));
+            frame(app, &ctx);
+        };
+        confirm(&mut app);
+        assert_eq!(runs(&app, id), before);
+        assert_eq!(app.session.doc().unwrap().history.undo.len(), undo_len);
+
+        app.session.select_tool("selection", Default::default()).unwrap();
+        app.run("select.set", json!({"ids": [id.0]})).unwrap();
+        confirm(&mut app);
+        assert!(runs(&app, id).iter().all(|run| run.style.fill == before[0].style.fill));
     }
 
     #[test]
