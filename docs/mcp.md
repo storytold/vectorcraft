@@ -1597,11 +1597,18 @@ that art in its own way; and with `"below"`, art drawn after the topmost selecte
 dynamic symbol instance, also the objects drawn after it in the instance's art) that draws on that square. A clipping
 path's stroke draws after the clipped artwork, so that artwork can be the background when measuring the stroke;
 when measuring the clipping path's fill, the clipped artwork draws over it. `against` in the
-answer is the background as a working RGB `#rrggbb`, the form `against` takes; the sampled background is rounded to 8
-bits, so giving it back answers the same ratio, except when `opacity` is omitted and a group or layer around the
-object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
+answer is the background as a working RGB `#rrggbb`, the form `against` takes. In an RGB document, the sampled
+background is rounded to 8 bits before measurement, so giving it back answers the same ratio, except when `opacity`
+is omitted and a group or layer around the object is translucent, has a blend mode or isolates its blending, a blend mode mixes with transparent art, or the
 measured row is translucent or blends over rows below it: there `"below"` reads the art below each such level without
 the paper, and a given background includes the paper and stands for that art.
+In a CMYK document the color, the background and the art below each level composite as inks, as the canvas draws
+the document: each blend mode and opacity applies to the C, M and Y inks and to K. Sampled pixels retain their
+inks through each level and convert to display colors before averaging. The returned hex rounds that average
+in working RGB; the ratio uses the display average before that rounding. Giving back the hex can answer another
+ratio, since it loses the individual pixels and is separated into inks again.
+A zero-opacity object, group, or layer in a CMYK document leaves a 1:1 ratio even when an inner blend
+would otherwise fail the uniformity check. A zero-opacity appearance row still includes surviving lower paint.
 Headless MCP answers it too. The answer also has `for` (the category `for` names: `normalText`, the default,
 `largeText` or `graphics`) and `fix: {aa, aaa}` (no `aaa` for graphics): for each level of that category, the closest
 color that meets it when drawn the same way, in the model of the measured color, as the Color Wheel stores a pick. The
@@ -16509,7 +16516,8 @@ from the documented Illustrator Add, Delete and Change actions.
 `text.spelling.importDictionary {path? | data? | dataBase64?, preview?}` takes exactly
 one source. Each nonblank line must contain one valid custom word. A leading UTF-8
 BOM and CRLF line endings are accepted; words are normalized and deduplicated.
-An invalid line rejects the whole import. `preview: true` returns `{words}` without
+An invalid line rejects the whole import, and the error gives that line's number
+in the text, counting blank lines. `preview: true` returns `{words}` without
 changing the dictionary; otherwise the command merges and saves once and returns
 `{words, added}`. Input is limited to 1,000,000 bytes and 10,000 nonblank lines.
 
@@ -18484,7 +18492,9 @@ effects keep their colours.
 `object.vectorHalftone` turns the selection into vector dots, lines or shapes sized by its
 tone (the `shape` and `style` values are those of the live effect below, Euclidean, Elliptical and Merging dots included; mono, or CMYK screens multiplied over each other), clipped to the art's outline by default. Here a `shape` or `angle` given with a `style` wins over the style's, and an unknown style is refused. `screening` and `minDot` work as in the live effect, and an unknown screening or a `minDot` outside 1 to 20 is refused. An image in the
 art that can't be decoded is sampled as blank (no dots, or full dots with `invert`), and the result carries the
-`warning` that Flatten Transparency gives:
+`warning` that Flatten Transparency gives. Object › Vector Halftone's dialog opens with the values of its last OK that
+applied, Keep Original and the values of rows its choices hid (Shape and Angle under a named style, Color under CMYK)
+included, until the app quits; Cancel and a failed OK keep the earlier values:
 
 ```json
 {"name":"run_command","arguments":{"command":"object.vectorHalftone","params":{"shape":"circle","frequency":25,"angle":45,"mode":"cmyk"}}}
@@ -20676,7 +20686,9 @@ status message. Messages from other commands stay displayed.
 `addon.color.halftone` (Effect › Color Effects › Vector Halftone…, also in Object › Plug-ins › Color Effects) draws its
 object as vector halftone dots sized by the object's tone, the dots `object.vectorHalftone` makes, and keeps them in step
 as the art or the settings change. It goes on through `effect.apply` like any other effect; its dialog has the fields of
-Object › Vector Halftone without Keep Original, and the Appearance panel reopens it.
+Object › Vector Halftone without Keep Original and with Dot Color from Art, and the Appearance panel reopens it. A new
+effect's dialog opens with the values of its last OK that applied, hidden rows' values included, until the app quits;
+editing an applied effect shows that effect's values.
 
 | Parameter | Values (default) | Does |
 |---|---|---|

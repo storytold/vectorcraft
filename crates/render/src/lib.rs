@@ -18,6 +18,8 @@ mod group;
 mod images;
 pub use images::{image_cached, keep_decoded_image, physical_memory};
 mod ink;
+pub use ink::display_inks;
+pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
