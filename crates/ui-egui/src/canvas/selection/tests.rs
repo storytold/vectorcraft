@@ -1465,8 +1465,16 @@ fn canvas_shapes(app: &mut VectorcraftApp, ctx: &egui::Context, overlay: bool) -
     let out = canvas_frame(app, ctx, vec![]);
     OVERLAY_MARKS.with(|on| on.set(false));
     RAW_MARKS.with(|on| on.set(false));
-    // A placeholder that was never filled paints nothing.
-    crate::tests::labels::flat_painted_shapes(&out.shapes).into_iter().filter(|shape| !matches!(shape, egui::Shape::Noop)).collect()
+    // The overlay can emit open paths with a zero-width stroke. Like an unused placeholder,
+    // these paths paint no pixels, so compare only the geometry that each implementation draws.
+    crate::tests::labels::flat_painted_shapes(&out.shapes)
+        .into_iter()
+        .filter(|shape| match shape {
+            egui::Shape::Noop => false,
+            egui::Shape::Path(path) => path.fill != Color32::TRANSPARENT || !path.stroke.is_empty(),
+            _ => true,
+        })
+        .collect()
 }
 
 /// `marks` with each run of shapes that `overlay` paints as one kept mesh replaced by that run tessellated into one
