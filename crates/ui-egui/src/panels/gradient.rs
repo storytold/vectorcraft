@@ -477,7 +477,9 @@ fn scrub_of(app: &VectorcraftApp) -> Option<&LocationScrub> {
 }
 
 /// Discards a written Location gesture's remaining events when a selection clears its open preview's stop choice.
-fn retire_selected_location_scrub(app: &mut VectorcraftApp) {
+/// The app also calls it after every command, so a stop selected during the preview stays selected when a later
+/// command commits the preview before the next panel pass.
+pub(crate) fn retire_selected_location_scrub(app: &mut VectorcraftApp) {
     if app.ui.gradient_panel.location_scrub.as_ref().is_some_and(|s| owns_location_interaction(s, app) && !app.session.previews_stop())
         && let Some(s) = app.ui.gradient_panel.location_scrub.as_mut()
     {
@@ -683,6 +685,17 @@ pub(crate) fn set_stops(app: &mut VectorcraftApp, stops: &[GradientStop], select
 /// picked there: the stops keep the color models given, in a CMYK document too.
 pub(crate) fn set_stops_keeping_models(app: &mut VectorcraftApp, stops: &[GradientStop], select: Option<usize>, phase: Live) {
     write_stops(app, json!({ "stops": stops_json(stops), "keepModel": true }), select, phase);
+}
+
+/// Write `stops` to the gradient behind the active proxy (live while dragging), as [`set_stops`] does without a stop to
+/// select, and return the edit's error. With `keep_model`, the stops keep the color models given, as
+/// [`set_stops_keeping_models`] does.
+pub(crate) fn try_set_stops(app: &mut VectorcraftApp, stops: &[GradientStop], keep_model: bool, phase: Live) -> Result<(), String> {
+    let mut params = json!({ "stops": stops_json(stops), "stroke": !app.session.fill_active });
+    if keep_model {
+        params["keepModel"] = json!(true);
+    }
+    super::try_live_run(app, "Gradient", "paint.editGradient", params, phase)
 }
 
 /// Edit one stop on each targeted paint, selecting `select` when the gesture ends.

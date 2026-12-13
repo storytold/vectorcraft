@@ -1939,7 +1939,7 @@ unknown label is refused. The `warnings` of the result name the first three such
 Opening a PDF (or `.ai`) imports every page as an artboard and layer; `document.open` takes `pages` ("2-3, 5", 1-based),
 `cropTo` (`bounding` (the art's bounds), `art`, `crop` (default), `trim`, `bleed`, `media`: the box each artboard gets;
 with `trim` the bleed box round it becomes the document's bleed and the artboards are 36 pt apart plus that bleed on both sides, and a PDF-compatible file whose first PDF page's `PieceInfo` holds a key, in `PieceInfo` itself or in a dictionary nested in it up to four dictionaries deep counting `PieceInfo`, that starts with `AIPrivateData` or `AIPDFPrivateData` opens on its trim boxes when `cropTo` and `crop` are omitted and its pages are imported (restoring its editing copy uses the artboards that copy holds instead); when its pages are imported as editable art instead of from an editing copy (for example with a `pages` range or `editingData: false`), the default still gives the
-trim boxes, and a `crop` the caller names (`cropTo: "crop"`, or its alias `crop: "crop"`) gives its crop boxes, which take in whatever part of the bleed the file's crop box covers: all of it, part of it or none, depending on where the crop box and the bleed lie) and `password` for an encrypted file. For a `.ai` file with an intact Preserve Editing copy, `document.open` with only `cropTo: "crop"` restores the embedded document. `document.pdfInfo` reads a file without opening it: the page count, each page's
+trim boxes, and a `crop` the caller names (`cropTo: "crop"`, or its alias `crop: "crop"`) gives its crop boxes, which take in whatever part of the bleed the file's crop box covers: all of it, part of it or none, depending on where the crop box and the bleed lie) and `password` for an encrypted file. An explicit Crop Box on a PDF-compatible `.ai` uses the PDF page sizes. It can keep editable layers and the native artboard arrangement when the artboard sizes match those pages. An `.ai` saved without PDF compatibility can still open from its editing data. `document.pdfInfo` reads a file without opening it: the page count, each page's
 size and boxes, `needsPassword`, and with `thumbnail: n` a PNG of page n. It reads a PostScript file (an EPS, a `.ps`
 file, a `.ai` in PostScript form) as one page the size of its bounding box (a US Letter page without one), with an
 empty `boxes`, and `thumbnail: 1` shows what that page prints. A page whose `UserUnit` (PDF 1.6) is above 1
@@ -2789,6 +2789,16 @@ message, as in `` `steps` must be a number, not "8" ``, and change nothing: `ste
 `object.envelope.makeWithMesh`, `resetWithMesh` and `object.mesh.create`; `fidelity` in `object.envelope.options`;
 `highlight` in `object.mesh.create`; and `opacity` in `object.mesh.setPointColor`. An explicit null is refused; omit the key to keep its default.
 `object.mesh.create` refuses an `at` that is not two numbers with `` `at` must be [x, y] ``.
+`object.mesh.create` leaves a path or compound path with more than one drawable subpath as it is
+([help page](https://web.archive.org/web/20220302121432/https://helpx.adobe.com/illustrator/using/meshes.html), Create
+mesh objects). A compound path with a single drawable outline can still convert. A closed subpath with one anchor counts
+when a round or projecting stroke cap draws a dot there. If the path's last nonempty subpath is closed, an inside-aligned
+dot counts only when its anchor lies in the path's fill area. On success, `ids` lists the converted objects. `skipped` lists
+objects left as they are because they have multiple drawable subpaths or are distorted images. Each entry has an `id`
+and a `reason`. For paths and compound paths, `reason` contains
+`` a path of several subpaths can't become a gradient mesh: release it first `` or
+`` a compound path can't become a gradient mesh: release it first ``. `warning` gives the skipped objects' reasons,
+each once, joined by `; `. If nothing converts, the command returns an error.
 
 The graph commands refuse a value of the wrong type, naming the key, and leave the graph and the undo history as they
 were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for `columnWidth` and `clusterWidth`;
@@ -4139,7 +4149,11 @@ through `$`:
   read as the grid snaps them.
   Setting `closed` to true on a path with no points gives it an empty closed subpath. When the points are written,
   selected anchors and segments that the path no longer has are deselected, and the path is deselected when none of
-  its selected anchors is left or it has no points. `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
+  its selected anchors is left or it has no points. `path.setAnchors` does the same, run on its own or played again
+  from an action, and refuses new geometry whose bounds reach more than 4000000 points from the origin on either
+  axis, whether or not the path is selected. With Global Edit on, the change is passed on to the other
+  members from what is still selected after the lost points are deselected.
+  `PathPoint.remove()` keeps the rest of the direct selection: selected anchors after the removed point are renumbered and stay
   selected, except that a selected segment that starts or ends at the removed point is deselected, and so is its other
   anchor unless another selected segment still uses it. When every anchor left is selected and no segment is, the
   path is selected as a whole. On a path aligned to the pixel grid, or in an object that is, which is written at each
@@ -8812,7 +8826,9 @@ with the same extension and bytes as one there, loads as that User Defined libra
 fill or stroke with one of the file's gradients by name loads with that gradient at the style's angle. The style stores
 only the gradient's name and angle, so the gradient is fitted to the bounds of each object the style is applied to; this
 placement is VectorCraft's own rule. A style that names a gradient the file doesn't define, or paints with a pattern, is
-left out.
+left out. A `.ai` or EPS whose style list names styles none of which can be read (for example when its art style section
+has an unbalanced `(`) is refused with an error that carries the file's import notes, and no library is listed; File ›
+Open still opens such a file with the default graphic styles and a note saying the listed ones couldn't be read.
 
 ## Symbol libraries
 
@@ -10647,8 +10663,9 @@ Every switch is on by default, and the tool draws as it did before the options e
 The Curvature tool edits any selected path, whatever drew it, keeping its shape except where edited (#798). Each edit
 is one undo step and leaves the anchor it edited direct-selected (the tool's current point):
 `path.curvatureEdit {id, subpath?, op, …}` answers `{anchor}`. `op: "move"` with `anchor`, `x`, `y` moves a point and
-re-curves only its two segments: a smooth point takes the tool's handles (along the circle through it and its neighbours; the one handle into
-the curve at an end), and the neighbours' handles keep their directions (their lengths scale with the chord), so the segments beyond don't change.
+curves its adjacent segments. The Curvature tool also passes `reflow: true` when dragging an existing path point. This turns
+the handles of the neighboring smooth points, so the curve adapts past them while their positions stay fixed.
+The default command and edits to live shapes keep the neighboring handle directions and the segments beyond them.
 `op: "insert"` with `segment`, `t` adds a smooth point there without changing the shape (with `x`, `y` it is then
 moved there: the tool's click-and-drag on a segment). `op: "extend"` with `x`, `y` goes on from the `end` (default)
 or the `start` of an open subpath (the new end curves into the path unless `corner` is true), and `op: "close"` closes it from that end; `from` says how the old end bends into
@@ -11429,6 +11446,9 @@ optional: `ui.newSwatch`, `ui.newColorGroup`, `ui.colorGroupOptions`, `ui.newBru
 params, as `{}` does: it opens the dialog for the selection or the current item, or the status bar shows why it cannot,
 for example "no brush selected".
 
+In `ui.brushOptions`, art, scatter and pattern brushes in Hue Shift mode show a live brush preview. With
+the Key Color eyedropper active, click the preview artwork to sample its source color and return to the previous tool.
+
 Edit › Keyboard Shortcuts and `shortcuts.list` leave out a command with no default shortcut when a key press cannot
 run it: no item of the menu bar runs it, it opens no dialog when run without params, and it is one of these:
 
@@ -11780,6 +11800,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   handle or segment for Direct Selection, the Anchor Point, Add and Delete Anchor Point and Scissors tools, and the
   Pen with Alt. A handle shorter than that leaves its anchor to be picked when pressed nearer the anchor.
 - `objectSelectionByPathOnly`: a click inside a filled path or compound path doesn't select it, one on its path does.
+  In a live compound shape, a click on a member's path inside the shape's area hits that member, and a click
+  inside the area elsewhere hits nothing.
 - `selectInsideUnfilledShapes` (off by default): off, a selection tool click or drag inside a closed path with no fill
   that hits nothing else there (its stroke, other art, a selected object's center point) starts a marquee, as it does
   on empty canvas. On, with `objectSelectionByPathOnly` off, a selection tool click
@@ -13922,6 +13944,8 @@ clip?}` decides how a relinked or updated file takes an image's place (default `
 bounds; `clip` puts it in a clip group of the old bounds when it is larger).
 MCP clients must reopen the Placement Options dialog (`ui.placementOptionsDialog`) before confirming again after
 Undo, Redo, a canceled edit that put back an earlier state, or a revert in the document where it opened.
+`ui.dialog.confirm` refuses an `align` outside the integer range 0 to 8 and leaves the dialog open unless `preserve` is
+`bounds`, in which case OK omits that `align` from `links.placementOptions` and keeps the saved alignment.
 The UI commands `links.editOriginal` and
 `links.reveal` open the linked file in its app or show it in its folder (desktop). Edit Original runs only from the app's window,
 except for a placed document, which opens in a tab. With the preference `editOriginalSystemDefaults` (Preferences ›
@@ -18397,6 +18421,14 @@ The Pencil's, the Paintbrush's and the Smooth tool's `fidelity` is in screen pix
 at any zoom. The Smooth tool's `fidelity` (0.05 to 100 px, 2.5 by default) and `smoothness` (0 to 100, 50 by default)
 are also the ones an Alt smoothing drag with the Pencil, Paintbrush or Blob Brush uses. The Blob Brush's `fidelity` is
 in points.
+
+Where the pointer wobbles right after the press or at the end of a freehand stroke, the Pencil and the Paintbrush send
+that end as one straight stretch, so the line keeps pointing where the stroke was heading and still starts and ends
+where the pointer did, or on the end of the path it continues, connects to or closes. The stretch is five times the
+tool's `fidelity` and from 8 to 16 px on screen (at most a quarter of a small stroke's size), and up to three times as
+long where the stroke is nearly straight before it. An end wobbles when a step within 8 to 16 px of it turns more than
+60° from the way the stretch goes, so a corner that close to an end goes too. These are VectorCraft's own values.
+`path.freehand` itself fits the points it is given.
 
 `tool.options {tool}` opens what double-clicking the tool's button opens (its params doc lists every tool), in the
 desktop app. A missing or null `tool` is an error, and so is a `tool` that is not a string. The Flare tool's are its Flare Tool Options (dialog `flareOptions`): `diameter` and `pathLength` (pt),

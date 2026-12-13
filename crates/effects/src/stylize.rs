@@ -196,6 +196,8 @@ fn scribble_param_eq(a: &Value, b: &Value) -> bool {
 /// of the shape, outlined to `strokeWidth` so the fill paints it. `overlapVariation` moves each
 /// line's ends along it by up to that many points, `spacingVariation` moves them across it, and
 /// each turn's curviness moves from `curviness` by up to `curvinessVariation` percent.
+/// If removing overlaps exceeds the path-operations budget, retain the raw outline; in that
+/// fallback, overlapping bands still depend on the inherited fill rule.
 pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
     let angle = num(p, "angle", 30.0).to_radians();
     let overlap = num(p, "overlap", 0.0);
@@ -298,8 +300,16 @@ pub fn scribble(path: &PathData, b: Rect, p: &Value) -> PathData {
     let mut center = PathData::new(lines);
     center.transform(to_local);
     let stroke = kurbo::Stroke::new(width).with_join(kurbo::Join::Round).with_caps(kurbo::Cap::Round);
-    let outline = kurbo::stroke(center.to_bezpath(), &stroke, &kurbo::StrokeOpts::default(), 0.05);
-    PathData::from_bezpath(&outline)
+    let outline = crate::stroke::expand(&center.to_bezpath(), &stroke, 0.05);
+    // Replacement geometry inherits the object's fill rule, so remove overlapping windings.
+    let region = craft_pathops::stroke_region(std::slice::from_ref(&outline));
+    if region.is_empty() {
+        // Normalization is bounded and can fail on dense, wide strokes. Keep the existing
+        // outline rather than discard the artwork or retry with a larger complexity budget.
+        PathData::from_bezpath(&outline)
+    } else {
+        region
+    }
 }
 
 /// A scribble line through `pts` whose curviness at each point is `curviness` percent plus
