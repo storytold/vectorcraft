@@ -667,3 +667,30 @@ fn export_as_cannot_use_a_destination_selected_after_native_revert() {
     try_confirm(&mut app).unwrap();
     assert_eq!(names(&written), ["/output/Fresh.png"]);
 }
+
+/// A command's output picked to go over the file a lossy open read is refused, also when the
+/// document it was made from has closed before the save panel answers.
+#[test]
+fn command_output_is_not_written_over_a_lossy_source_after_its_document_closes() {
+    let (mut app, written) = app_saving(1, |_| "/out/source.txt".into());
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some("/out/source.txt".into());
+    st.import_losses = vec!["hidden type".into()];
+    crate::io::save_command_output(&mut app, "document.export", "txt", json!({"format": "txt"}), |_, _| Ok(Value::Null)).unwrap();
+    app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    answer_saves(&mut app);
+    frame(&mut app);
+    assert!(written.borrow().is_empty(), "{:?}", names(&written));
+    // A file the document was not read from is written.
+    let (mut app, written) = app_saving(1, |_| "/out/copy.txt".into());
+    let st = app.session.doc_mut().unwrap();
+    st.imported_from = Some("/out/source.txt".into());
+    st.import_losses = vec!["hidden type".into()];
+    crate::io::save_command_output(&mut app, "document.export", "txt", json!({"format": "txt"}), |_, _| Ok(Value::Null)).unwrap();
+    app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    answer_saves(&mut app);
+    frame(&mut app);
+    assert_eq!(names(&written), ["/out/copy.txt"]);
+}
