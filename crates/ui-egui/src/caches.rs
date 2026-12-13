@@ -143,8 +143,10 @@ pub struct CanvasCache {
     pub(crate) selection_document_uid: Option<u64>,
     /// The selection's outlines, anchors and dots the canvas drew last ([`canvas::selection::SelectionMarks`]).
     pub(crate) selection_marks: Option<canvas::selection::SelectionMarks>,
-    /// [`VectorcraftApp::content_bounds_of`], one measurement for each open document.
-    pub(crate) content_bounds: Vec<ContentBounds>,
+    /// [`VectorcraftApp::content_bounds_of`] for (document uid, revision), one entry for each open document.
+    pub content_bounds: Vec<((u64, u64), Option<craft_geom::Rect>)>,
+    /// Drawing snapshots corresponding to the values in `content_bounds`.
+    pub(crate) content_bounds_sources: HashMap<u64, ContentBoundsSource>,
     /// Whether the 3D and Materials panel's Export 3D Object button is available (a selected
     /// object has a 3D effect that `assets.add3D` exports) for (document uid, revision).
     pub three_d_exportable: Option<((u64, u64), bool)>,
@@ -311,10 +313,10 @@ pub struct MapSurfacesKey {
 
 /// The art and artboards of one drawing snapshot. A weak reference keeps its identity distinct
 /// without keeping the art alive or requiring a clone when a uniquely owned snapshot is edited.
-pub(crate) struct ContentBounds {
-    pub uid: u64,
+pub(crate) struct ContentBoundsSource {
     pub doc: std::sync::Weak<vectorcraft_doc::Document>,
     pub fonts: u64,
+    pub revision: u64,
     pub rect: Option<craft_geom::Rect>,
 }
 

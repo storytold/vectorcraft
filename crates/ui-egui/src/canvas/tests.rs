@@ -9027,6 +9027,13 @@ fn the_canvas_measures_the_document_once_per_drawing_snapshot() {
     assert!(app.session.active().unwrap().selection.is_empty());
     app_step(&mut app, &ctx, vec![]);
     assert_eq!(measures() - before, 0, "selection changes leave full drawing bounds cached");
+    let st = app.session.active().unwrap();
+    let key = (st.uid, st.revision);
+    assert_eq!(app.canvas.content_bounds[0].0, key, "the public cache keeps the current drawing revision");
+    app.canvas.content_bounds.clear();
+    assert!(app.content_bounds().is_some());
+    assert_eq!(measures() - before, 1, "clearing the public cache discards the measurement");
+    let before = measures();
 
     app.run("view.setZoom", json!({"zoom": 200, "center": [30, 40]})).unwrap();
     app_step(&mut app, &ctx, vec![]);

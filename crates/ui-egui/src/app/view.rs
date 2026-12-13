@@ -496,18 +496,31 @@ impl VectorcraftApp {
     pub(crate) fn content_bounds_of(&mut self, index: usize) -> Option<craft_geom::Rect> {
         let docs = self.session.documents();
         let st = docs.get(index)?;
+        let key = (st.uid, st.revision);
         let fonts = vectorcraft_text::shared_layout_inputs();
         let art = std::sync::Arc::as_ptr(&st.doc);
-        if let Some(kept) = self.canvas.content_bounds.iter().find(|b| b.uid == st.uid && b.doc.as_ptr() == art && b.fonts == fonts) {
-            return kept.rect;
+        // Only reuse measurements this cache made. A caller can clear or replace the public entries.
+        if let Some(source) = self.canvas.content_bounds_sources.get_mut(&st.uid)
+            && source.doc.as_ptr() == art
+            && source.fonts == fonts
+            && let Some((previous, rect)) =
+                self.canvas.content_bounds.iter_mut().find(|(previous, rect)| *previous == (st.uid, source.revision) && *rect == source.rect)
+        {
+            *previous = key;
+            source.revision = st.revision;
+            return *rect;
         }
         #[cfg(test)]
         CONTENT_MEASURES.with(|n| n.set(n.get() + 1));
         let boards = st.doc.artboards.iter().map(|a| a.rect).reduce(|r, a| r.union(a));
         let b = craft_geom::union_opt(st.doc.art_bounds(), boards);
         // An older snapshot of this drawing and the drawings that have closed leave the cache.
-        self.canvas.content_bounds.retain(|kept| kept.uid != st.uid && docs.iter().any(|d| d.uid == kept.uid));
-        self.canvas.content_bounds.push(crate::caches::ContentBounds { uid: st.uid, doc: std::sync::Arc::downgrade(&st.doc), fonts, rect: b });
+        self.canvas.content_bounds.retain(|((uid, _), _)| *uid != st.uid && docs.iter().any(|d| d.uid == *uid));
+        self.canvas.content_bounds.push((key, b));
+        self.canvas.content_bounds_sources.retain(|uid, _| docs.iter().any(|d| d.uid == *uid));
+        self.canvas
+            .content_bounds_sources
+            .insert(st.uid, crate::caches::ContentBoundsSource { doc: std::sync::Arc::downgrade(&st.doc), fonts, revision: st.revision, rect: b });
         b
     }
 }
