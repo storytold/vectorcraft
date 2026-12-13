@@ -354,4 +354,45 @@ mod tests {
         assert_eq!(member_center(&session, last), port);
         assert_eq!(wrap(&session), widened_wrap);
     }
+
+    #[test]
+    fn shaper_art_follows_a_connector_while_its_symbol_is_being_edited() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
+        let seed = session.execute("shape.rectangle", &json!({"x": 40, "y": 60, "width": 40, "height": 40})).unwrap()["id"].clone();
+        session.execute("symbol.new", &json!({"name": "Port", "ids": [seed]})).unwrap();
+        let symbol = session.execute("symbol.place", &json!({"name": "Port", "x": 290, "y": 300})).unwrap()["id"].clone();
+        let shape = session.execute("shape.rectangle", &json!({"x": 150, "y": 140, "width": 100, "height": 120})).unwrap()["id"].clone();
+        session.execute("paint.setFill", &json!({"ids": [shape], "color": "#54c97c"})).unwrap();
+        let wire = session
+            .execute("connector.create", &json!({"start": [100, 100], "end": {"object": symbol, "port": "right"}, "route": "elbow"}))
+            .unwrap()["id"]
+            .clone();
+        let shaper = session
+            .execute("shaper.scribble", &json!({"ids": [shape, wire], "points": [[165, 176], [183, 184], [169, 197]]}))
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let check_fill_edge = |session: &Session, left: f64| {
+            let doc = &session.doc().unwrap().doc;
+            let children = doc.node(NodeId(shaper)).unwrap().children().unwrap();
+            let mut fills =
+                children.iter().filter(|node| node.name.as_deref().is_some_and(|name| name.starts_with(vectorcraft_doc::shaper::FILL_PREFIX)));
+            let fill = fills.next().unwrap();
+            assert!(fills.next().is_none());
+            let bounds = fill.geometric_bounds().unwrap();
+            assert!((bounds.min_x() - left).abs() < 1e-6 && (bounds.max_x() - 250.0).abs() < 1e-6, "{bounds:?}");
+        };
+        session.execute("symbol.edit", &json!({"id": symbol})).unwrap();
+        check_fill_edge(&session, 205.0);
+        let doc = &session.doc().unwrap().doc;
+        let layer = doc.symbol_edit.as_ref().unwrap().layer;
+        let art = doc.node(layer).unwrap().children().unwrap()[0].id;
+        session.execute("object.scale", &json!({"ids": [art.0], "sx": 200, "sy": 100})).unwrap();
+        check_fill_edge(&session, 215.0);
+        session.execute("edit.undo", &json!({})).unwrap();
+        check_fill_edge(&session, 205.0);
+        session.execute("edit.redo", &json!({})).unwrap();
+        check_fill_edge(&session, 215.0);
+    }
 }

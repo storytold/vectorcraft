@@ -152,12 +152,13 @@ impl Session {
                         }
                     }
                     let synced_art = symbol_synced.and_then(|()| {
-                        // Instances show the final edited symbol. Art that uses a connector as
-                        // a path, measured object or wrap outline follows its final geometry.
+                        // Instances show the final edited symbol. Art built from or laid out
+                        // against a connector follows its final geometry.
                         if st.doc.symbol_edit.is_some()
                             && let Some(before_route) = cmd::connector::refresh(&mut st.doc, None, &mut st.selection)
                         {
                             let doc = Arc::make_mut(&mut st.doc);
+                            cmd::shaper::refresh(&before_route, doc)?;
                             let placed = cmd::objects_on_path::refresh(&before_route, doc);
                             cmd::keep_aligned_in(doc, &placed);
                             cmd::dimension::refresh(&before_route, doc)?;
