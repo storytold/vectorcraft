@@ -131,6 +131,154 @@ fn moving_a_smooth_end_gives_it_the_end_handle() {
 }
 
 #[test]
+fn reflow_turns_adjacent_smooth_anchors_and_stops_at_corners() {
+    let points = [(0.0, 80.0), (70.0, 30.0), (144.0, 75.0), (217.0, 120.0), (300.0, 72.0), (375.0, 45.0), (450.0, 102.0)];
+    for closed in [false, true] {
+        for corner in [false, true] {
+            let points: Vec<_> = points.iter().enumerate().map(|(i, &(x, y))| (pt(x, y), corner && i == 4)).collect();
+            let original = curvature_spline(&points, closed);
+            let mut edited = original.clone();
+            assert!(curvature_move_reflow(&mut edited, 3, original.anchors[3].p));
+            assert_eq!(edited, original);
+
+            let moved = pt(210.0, 184.0);
+            assert!(curvature_move_reflow(&mut edited, 3, moved));
+            for (i, (before, after)) in original.anchors.iter().zip(&edited.anchors).enumerate() {
+                assert_eq!(after.p, if i == 3 { moved } else { before.p });
+                assert_eq!(after.kind, before.kind);
+            }
+            assert_eq!(edited.segment(0), original.segment(0));
+            assert_ne!(edited.segment(1), original.segment(1));
+            assert_eq!(edited.segment(4) == original.segment(4), corner);
+            assert_eq!(edited.segment(5), original.segment(5));
+            if closed {
+                assert_eq!(edited.segment(6), original.segment(6));
+                let mut across_seam = original.clone();
+                assert!(curvature_move_reflow(&mut across_seam, 0, pt(-18.0, 127.0)));
+                assert_ne!(across_seam.segment(5), original.segment(5));
+                assert_ne!(across_seam.segment(1), original.segment(1));
+                assert_eq!(across_seam.segment(3), original.segment(3));
+            }
+        }
+    }
+}
+
+#[test]
+fn reflow_fits_the_dragged_point_to_the_new_neighbor_tangents() {
+    let original = wave();
+    for q in [pt(130.0, -60.0), pt(200.0, 230.0), pt(280.0, -40.0), pt(325.0, 205.0)] {
+        let mut edited = original.clone();
+        assert!(curvature_move_reflow(&mut edited, 2, q));
+        let (prev, point, next) = (edited.anchors[1], edited.anchors[2], edited.anchors[3]);
+        let (h_in, h_out) = smooth_handles(prev.p, point.p, next.p).unwrap();
+        assert_eq!(point.h_in, fit_to_tangent(point.p, h_in, prev.p, prev.h_out), "dragged to {q:?}");
+        assert_eq!(point.h_out, fit_to_tangent(point.p, h_out, next.p, next.h_in), "dragged to {q:?}");
+    }
+}
+
+#[test]
+fn reflow_keeps_neighbor_handles_continuous_when_nudging_an_authored_path() {
+    let mut path = SubPath::new(
+        vec![Anchor::corner(pt(0.0, 0.0)), Anchor::with_handles(pt(100.0, 0.0), pt(100.0, -30.0), pt(100.0, 30.0)), Anchor::corner(pt(200.0, 0.0))],
+        false,
+    );
+    let original = path.anchors[1];
+    assert!(curvature_move_reflow(&mut path, 2, pt(200.0, 0.01)));
+    let nudged = path.anchors[1];
+    assert!(nudged.h_in.distance(original.h_in) < 0.05, "{nudged:?}");
+    assert!(nudged.h_out.distance(original.h_out) < 0.05, "{nudged:?}");
+}
+
+#[test]
+fn reflow_keeps_both_handles_on_one_smooth_tangent() {
+    let mut path = SubPath::new(
+        vec![Anchor::corner(pt(0.0, 0.0)), Anchor::with_handles(pt(100.0, 0.0), pt(65.0, 0.0), pt(151.0, 0.0)), Anchor::corner(pt(200.0, 0.0))],
+        false,
+    );
+    assert!(curvature_move_reflow(&mut path, 2, pt(166.0, 55.0)));
+    let a = path.anchors[1];
+    let (left, right) = (a.h_in - a.p, a.h_out - a.p);
+    assert!(collinear(left, right) && left.dot(right) < 0.0, "{a:?}");
+}
+
+#[test]
+fn reflow_separates_coincident_points_without_jumping_the_authored_handles() {
+    let mut path = SubPath::new(
+        vec![Anchor::corner(pt(0.0, 0.0)), Anchor::with_handles(pt(100.0, 0.0), pt(68.0, -5.0), pt(132.0, 5.0)), Anchor::corner(pt(100.0, 0.0))],
+        false,
+    );
+    let before = path.anchors[1];
+    assert!(curvature_move_reflow(&mut path, 2, pt(100.01, 0.0)));
+    let after = path.anchors[1];
+    assert!(after.h_in.distance(before.h_in) < 0.05 && after.h_out.distance(before.h_out) < 0.05, "{after:?}");
+}
+
+#[test]
+fn reflow_preserves_the_stationary_tangent_of_a_closed_two_point_path() {
+    let mut path = SubPath::new(vec![Anchor::corner(pt(0.0, 0.0)), Anchor::with_handles(pt(100.0, 0.0), pt(100.0, -30.0), pt(100.0, 40.0))], true);
+    assert!(curvature_move_reflow(&mut path, 0, pt(-100.0, 0.0)));
+    assert_eq!((path.anchors[1].h_in, path.anchors[1].h_out), (pt(100.0, -60.0), pt(100.0, 80.0)));
+}
+
+#[test]
+fn reflow_keeps_the_outer_handle_continuous_as_two_anchors_meet() {
+    let original = curvature_spline(&[(pt(0.0, 0.0), false), (pt(100.0, 0.0), false), (pt(200.0, 0.0), false)], false);
+    let mut almost = original.clone();
+    assert!(curvature_move_reflow(&mut almost, 2, pt(100.0001, 0.0)));
+    let mut exact = original;
+    assert!(curvature_move_reflow(&mut exact, 2, pt(100.0, 0.0)));
+    let (almost, exact) = (almost.anchors[1], exact.anchors[1]);
+    assert!(exact.h_in.distance(almost.h_in) < 0.01, "{exact:?} vs {almost:?}");
+    assert_eq!(exact.h_out, exact.p);
+}
+
+#[test]
+fn reflow_at_contact_has_the_same_limit_from_different_directions() {
+    let original = curvature_spline(&[(pt(0.0, 0.0), false), (pt(100.0, 0.0), false), (pt(200.0, 0.0), false)], false);
+    let mut at_contact = original.clone();
+    assert!(curvature_move_reflow(&mut at_contact, 2, pt(100.0, 0.0)));
+    for q in [pt(100.0001, 0.0), pt(100.0, 0.0001), pt(100.0, -0.0001)] {
+        let mut nearly = original.clone();
+        assert!(curvature_move_reflow(&mut nearly, 2, q));
+        assert!(at_contact.anchors[1].h_in.distance(nearly.anchors[1].h_in) < 0.01, "{q:?}");
+    }
+}
+
+#[test]
+fn reflow_preserves_a_scripts_authored_handle_angles_on_a_nudge() {
+    let middle = Anchor { p: pt(100.0, 0.0), h_in: pt(65.0, 10.0), h_out: pt(130.0, 25.0), kind: AnchorKind::Smooth };
+    let mut path = SubPath::new(vec![Anchor::corner(pt(0.0, 0.0)), middle, Anchor::corner(pt(200.0, 0.0))], false);
+    assert!(curvature_move_reflow(&mut path, 2, pt(200.0, 0.01)));
+    let after = path.anchors[1];
+    assert!(middle.h_in.distance(after.h_in) < 0.05 && middle.h_out.distance(after.h_out) < 0.05, "{after:?}");
+}
+
+#[test]
+fn reflow_on_either_side_of_an_authored_fold_is_continuous() {
+    let original = SubPath::new(
+        vec![Anchor::corner(pt(0.0, 0.0)), Anchor::with_handles(pt(100.0, 0.0), pt(70.0, 0.0), pt(130.0, 0.0)), Anchor::corner(pt(80.0, 0.0))],
+        false,
+    );
+    let mut above = original.clone();
+    let mut below = original;
+    assert!(curvature_move_reflow(&mut above, 2, pt(70.0, -0.0001)));
+    assert!(curvature_move_reflow(&mut below, 2, pt(70.0, 0.0001)));
+    let (above, below) = (above.anchors[1], below.anchors[1]);
+    assert!(above.h_in.distance(below.h_in) < 0.01 && above.h_out.distance(below.h_out) < 0.01, "{above:?} vs {below:?}");
+}
+
+#[test]
+fn reflow_collapses_neighbor_handles_when_the_path_folds_back() {
+    let mut path = curvature_spline(&[(pt(0.0, 0.0), false), (pt(100.0, 0.0), false), (pt(180.0, 90.0), false)], false);
+    assert!(path.anchors[1].has_in() && path.anchors[1].has_out());
+
+    assert!(curvature_move_reflow(&mut path, 2, pt(40.0, 0.0)));
+    let folded = path.anchors[1];
+    assert_eq!(folded.kind, AnchorKind::Smooth);
+    assert_eq!((folded.h_in, folded.h_out), (folded.p, folded.p));
+}
+
+#[test]
 fn moving_a_corner_without_handles_keeps_its_sides_straight() {
     let (d, id) = doc_with_rect();
     let mut sp = d.node(id).unwrap().path_data().unwrap().subpaths[0].clone();
@@ -506,8 +654,9 @@ fn a_press_on_a_point_selects_it_and_a_drag_moves_it() {
     assert_eq!(a, vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 2]], "mode": "set"}))]);
     let a = t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 260.0, 140.0));
     assert_eq!(a[0], Action::Begin("Curvature".into()));
-    let moved = edit_op(&a[1]).map(|(op, v)| (op, v["anchor"].clone(), v["x"].clone(), v["y"].clone()));
-    assert_eq!(moved, Some(("move", json!(2), json!(260.0), json!(140.0))));
+    let (op, moved) = edit_op(&a[1]).unwrap();
+    assert_eq!(op, "move");
+    assert_eq!(moved, &json!({"id": id.0, "subpath": 0, "op": "move", "anchor": 2, "x": 260.0, "y": 140.0, "reflow": true}));
     assert!(t.busy());
     assert_eq!(t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 260.0, 140.0)), vec![Action::Commit]);
     // A press without a drag only selects.
