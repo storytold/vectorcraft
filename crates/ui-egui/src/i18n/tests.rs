@@ -3121,9 +3121,21 @@ fn swedish_file_progress_and_errors_keep_user_names() {
         assert_ne!(translated, reason);
         assert_eq!(message(language, &format!("{reason}: {specifier}")), format!("{translated}: {specifier}"));
     }
-    let text_template = "Script file access denied: {_1} isn't valid text";
-    let expected = i18n().get(swedish, "@msg", text_template).expect("the invalid text diagnostic is translated");
-    assert_eq!(message(swedish, &fmt(text_template, &[("_1", specifier)])), fmt(expected, &[("_1", specifier)]));
+    let denial = "Script file access denied";
+    let path = "report isn't valid text";
+    let translated = message(swedish, denial);
+    assert_ne!(translated, denial);
+    for language in [swedish, lang("de"), lang("zh-hans")] {
+        let denial_with_path = format!("{denial}: {path}");
+        let expected = ["path", "_1"]
+            .iter()
+            .find_map(|key| i18n().get(language, "@msg", &format!("{denial}: {{{key}}}")).map(|template| fmt(template, &[(key, path)])))
+            .unwrap_or_else(|| format!("{}: {path}", message(language, denial)));
+        assert_eq!(message(language, &denial_with_path), expected);
+    }
+    let arabic = lang("ar");
+    let existing = i18n().get(arabic, "@msg", "Script file access denied: {_1} isn't valid text").expect("the existing diagnostic is translated");
+    assert_eq!(message(arabic, &format!("{denial}: {path}")), fmt(existing, &[("_1", "report")]));
 
     let plugin = "Open a document before drawing a graph";
     let status = format!("Installed plug-in {plugin}");

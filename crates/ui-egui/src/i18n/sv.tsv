@@ -12661,7 +12661,6 @@ file-filter	Perspective grid presets	Förinställningar för perspektivrutnät
 @msg	scope applies to a click: leave out points	scope gäller ett klick: utelämna points
 @msg	scope must be "one", "connected" or "samePaint"	scope måste vara "one", "connected" eller "samePaint"
 	Screening	Rastrering
-@msg	Script file access denied: {_1} isn't valid text	Skriptets filåtkomst nekades: {_1} är inte giltig text
 @msg	Script file dialogs are not available	Fildialogrutor för skript är inte tillgängliga
 @msg	Script file is open for writing	Skriptfilen är öppen för skrivning
 @msg	Script file is read-only	Skriptfilen är skrivskyddad
