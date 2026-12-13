@@ -496,7 +496,8 @@ fn expanding_a_compound_refuses_visible_brushed_stroke_row_effects_without_chang
 
 #[test]
 fn expanding_a_compound_drops_a_brushed_row_with_hidden_effects_and_keeps_other_rows_effects() {
-    for painted in [false, true] {
+    let rows = ["painted", "unpainted", "zero-width"];
+    for (row, object_effect) in rows.into_iter().flat_map(|row| [None, Some(true), Some(false)].map(|effect| (row, effect))) {
         let (mut s, shape, _, _) = compound_with_unused_paint("object.compoundShape.make");
         run(&mut s, "brush.apply", json!({"name": "3 pt. Round", "ids": [shape.0]}));
         let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
@@ -515,11 +516,20 @@ fn expanding_a_compound_drops_a_brushed_row_with_hidden_effects_and_keeps_other_
                 fill.effects = plain.effects.clone();
             }
         }
+        // A hidden brushed row is removed too when the visible row targets the compound.
+        let mut hidden = ap.stroke().unwrap().clone();
+        hidden.visible = false;
         // A silent brushed row is still removed, even though it generates no brush art.
-        if !painted {
+        if row == "unpainted" {
             ap.stroke_mut().unwrap().paint = Paint::None;
+        } else if row == "zero-width" {
+            ap.stroke_mut().unwrap().width = 0.0;
         }
+        ap.items.push(vectorcraft_doc::AppearanceItem::Stroke(hidden));
         ap.items.insert(1, vectorcraft_doc::AppearanceItem::Stroke(plain));
+        if let Some(visible) = object_effect {
+            ap.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveV": 30}), visible });
+        }
         let before = s.doc().unwrap().doc.clone();
         let mut kept_paint = before.node(shape).unwrap().appearance.clone();
         kept_paint.items.retain(|item| !matches!(item, vectorcraft_doc::AppearanceItem::Stroke(st) if st.brush.is_some()));
@@ -532,7 +542,7 @@ fn expanding_a_compound_drops_a_brushed_row_with_hidden_effects_and_keeps_other_
         let kept = &children[0];
         assert!(kept.is_compound_shape());
         assert_eq!(kept.appearance, kept_paint, "other paint rows keep their visible effects; the brushed row is removed");
-        if painted {
+        if row == "painted" {
             let [_, art] = children.as_slice() else { panic!("the group holds the editable base and brush outline") };
             assert!(art.geometric_bounds().is_some(), "hidden effects still allow brush art");
             assert!(art.appearance.effects.is_empty(), "row effects are not copied onto expanded art");

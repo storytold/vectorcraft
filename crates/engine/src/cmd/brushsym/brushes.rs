@@ -942,8 +942,19 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
     let brush_below = compound_brush_below_paint(n)?;
     // Check the area budget before asking the renderer to evaluate the shape.
     let hook = |c: &Node| effects::outline_object(Some(d), c);
-    let area = effects::compound_shape_art(Some(d), n, Some(&hook))
+    let mut area = effects::compound_shape_art(Some(d), n, Some(&hook))
         .ok_or_else(|| EngineError::Other("the compound shape is too complex to expand".into()))?;
+    let has_effects = !n.appearance.effects.is_empty();
+    // With effects, the evaluated paths supply the artwork and this area supplies only the
+    // brush names. Without effects, skip zero-width strokes as the compound renderer does.
+    for item in &mut area.appearance.items {
+        if let AppearanceItem::Stroke(st) = item
+            && st.brush.is_some()
+            && (has_effects || st.width <= 0.0)
+        {
+            st.visible = false;
+        }
+    }
     let composite = |mut group: Node| {
         // Object transparency belongs to the whole replacement, once, including its brush art.
         super::super::object::copy_transparency(&mut group, n);
@@ -960,7 +971,7 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
         }
         group
     };
-    if n.appearance.effects.is_empty() {
+    if !has_effects {
         return Ok(brush::expand_along(d, n, [&area]).map(composite));
     }
 
@@ -977,7 +988,8 @@ fn expand_compound_brush(d: &Document, n: &Node) -> Result<Option<Node>> {
             return Err(EngineError::Other("turn off the effect that groups the compound shape's brush art before expanding it".into()));
         }
     }
-    let Some(mut group) = brush::expand_along(d, n, paths.map(AsRef::as_ref)) else { return Ok(None) };
+    // Keep the omitted rows in the library lookup so a recognized silent brush can still be removed.
+    let Some(mut group) = brush::expand_along(d, n, paths.map(AsRef::as_ref).chain(std::iter::once(&area))) else { return Ok(None) };
     if let Some(base) = group.children_mut().and_then(|children| children.first_mut()).filter(|base| base.is_compound_shape()) {
         Arc::make_mut(base).appearance.effects.retain(|effect| effects::is_geometry(&effect.id) || effects::is_pathfinder(&effect.id));
     }
