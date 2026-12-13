@@ -93,10 +93,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, BezPath, PathData, Point, Rect, Shape, Vec2};
 use serde::Serialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, Shared, StrokeLayer};
-use vectorcraft_geom::{Affine, BezPath, PathData, Point, Rect, Shape, Vec2};
 
 use super::wand::{fill_of, stroke_of};
 use super::{CommandSpec, Result, Session, bad, bool_or, checked_id, cmd, has_doc};
@@ -291,7 +291,7 @@ impl Form {
 
     /// Add `n`, `depth` groups down from the selected object; `None` when it isn't supported.
     fn add(&mut self, n: &Node, depth: usize) -> Option<()> {
-        let rule = |r: vectorcraft_geom::FillRule| u64::from(r == vectorcraft_geom::FillRule::EvenOdd);
+        let rule = |r: craft_geom::FillRule| u64::from(r == craft_geom::FillRule::EvenOdd);
         match &n.kind {
             // A clipping path only as part of a (clip) group.
             NodeKind::Path { path, rule: r, clipping, guide: false, .. } if !*clipping || depth > 0 => {
@@ -928,11 +928,12 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
     use AppearanceItem::{Fill, Stroke};
     match (a, b, m, n) {
         (Fill(a), Fill(b), Fill(m), Fill(n)) => {
-            let FillLayer { paint, opacity, blend, visible, effects, overprint } = m;
+            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _ } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
         (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => {
             let StrokeLayer {
+                source_inks: _,
                 paint,
                 width,
                 cap,
@@ -1299,9 +1300,9 @@ fn outlines(st: &crate::DocState, members: &[(NodeId, Affine)]) -> Outlines {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::{Anchor, SubPath};
     use std::sync::Arc;
     use vectorcraft_doc::OpacityMask;
-    use vectorcraft_geom::{Anchor, SubPath};
 
     /// Global Edit's support as it was decided by building the form.
     fn by_form(n: &Node) -> bool {
@@ -1387,7 +1388,7 @@ mod tests {
                         _ => Arc::new(Node::path(d.alloc_id(), path_data(r), Appearance::default())),
                     })
                     .collect();
-                Node::new(d.alloc_id(), NodeKind::Compound { children, rule: vectorcraft_geom::FillRule::NonZero })
+                Node::new(d.alloc_id(), NodeKind::Compound { children, rule: craft_geom::FillRule::NonZero })
             }
             5 => {
                 let children = (0..r.below(3)).map(|_| Arc::new(object(r, d, text, depth + 1))).collect();

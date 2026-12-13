@@ -292,9 +292,9 @@ pub(crate) enum Class {
     ModuleNamespace(Box<ModuleExports>),
     /// An object of a class a host defined ([`crate::host_classes`]).
     Host(crate::host_classes::HostObj),
-    /// A `File` or `Folder` ([`crate::file_classes`]) and its path in the host's platform form,
-    /// which only the classes' own methods set.
-    FsEntry(Str),
+    /// A `File` or `Folder` ([`crate::file_classes`]): its path in the host's platform form and its
+    /// other native slots, which only the classes' own methods set.
+    FsEntry(Str, Box<PropMap<Value>>),
     /// A `UnitValue` object and its measurement ([`crate::unit_value`]).
     UnitValue(Box<crate::unit_value::Measure>),
     /// A promise (ECMA-262 11th edition, section 25.6) and its state.
@@ -618,7 +618,7 @@ impl Class {
             Class::Ordinary
             | Class::ForIn(_)
             | Class::Host(_)
-            | Class::FsEntry(_)
+            | Class::FsEntry(..)
             | Class::Symbol(_)
             | Class::Iterator(_)
             | Class::IterRecord(_)
@@ -1193,7 +1193,7 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             }
             extra = PROP_BYTES * exports.bindings.len();
         }
-        Class::String(s) | Class::FsEntry(s) => strings.add(s),
+        Class::String(s) => strings.add(s),
         Class::RegExp(re) => {
             if strings.seen.insert(Rc::as_ptr(re) as *const () as usize) {
                 strings.bytes += re.heap_bytes();
@@ -1291,8 +1291,22 @@ fn trace_object(o: &Object, work: &mut Vec<u32>, strings: &mut StringSizes) -> u
             }
             extra = std::mem::size_of::<PropMap<Value>>() + PROP_BYTES * fields.len();
         }
+        Class::FsEntry(path, fields) => {
+            strings.add(path);
+            for (name, value) in fields.iter() {
+                strings.add_key(name);
+                mark_value(value, work, strings);
+            }
+            extra = std::mem::size_of::<PropMap<Value>>() + PROP_BYTES * fields.len();
+        }
         Class::UnitValue(_) => extra = UNIT_VALUE_BYTES,
-        Class::Host(h) => extra = crate::host_classes::handle_bytes(h.handle.len()),
+        Class::Host(h) => {
+            for (_, file, _) in &h.files {
+                mark_value(file, work, strings);
+            }
+            extra = crate::host_classes::handle_bytes(h.handle.len())
+                + h.files.iter().map(|(name, _, path)| PROP_BYTES + name.len() + path.len()).sum::<usize>();
+        }
         Class::Promise(p) => {
             for v in p.values() {
                 mark_value(&v, work, strings);

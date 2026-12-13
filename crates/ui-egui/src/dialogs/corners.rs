@@ -13,9 +13,9 @@ use std::collections::BTreeSet;
 use craft::ui::contract::Bind;
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamResult};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
+use craft_geom::shapes::CornerKind;
 use serde_json::{Value, json};
 use vectorcraft_engine::doc::{LiveCorners, NodeId};
-use vectorcraft_geom::shapes::CornerKind;
 
 use super::host::open_held;
 use crate::VectorcraftApp;

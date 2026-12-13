@@ -692,7 +692,7 @@ fn rect_at(s: &mut Session, at: f64, size: f64) -> NodeId {
 }
 
 fn render(s: &Session) -> vectorcraft_render::Rendered {
-    vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true)
+    vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true)
 }
 
 #[test]
@@ -708,7 +708,7 @@ fn the_canvas_and_pdf_draw_the_filter() {
     let doc = s.doc().unwrap().doc.clone();
     let out = crate::cmd::rasterfx::export_pdf_with_report(&doc, &Default::default()).unwrap();
     let back = vectorcraft_pdf::import(&out.bytes).unwrap();
-    let again = vectorcraft_render::Renderer::new().render_region(&back, vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    let again = vectorcraft_render::Renderer::new().render_region(&back, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
     let px = again.pixel(100, 100);
     assert!(px[0] > 240 && px[1] < 15 && px[2] < 15, "{px:?}");
 }
@@ -785,7 +785,7 @@ fn svg_export_draws_a_filter_too_long_to_read_back_as_an_image() {
     assert!(out.contains("<image") && !out.contains("<filter"), "{} bytes", out.len());
     let (back, warnings) = vectorcraft_svg::import_with_report(&out).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
-    let again = vectorcraft_render::Renderer::new().render_region(&back, vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
+    let again = vectorcraft_render::Renderer::new().render_region(&back, craft_geom::Rect::new(0.0, 0.0, 200.0, 200.0), 1.0, true);
     let px = again.pixel(100, 100);
     assert!(px[0] > 240 && px[1] < 15 && px[2] < 15, "{px:?}");
 }

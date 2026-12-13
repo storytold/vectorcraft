@@ -34,18 +34,18 @@ use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
 use craft::ui::sections::{FooterAction, FooterBar, FooterOutput, Panel};
 use craft::ui::style::DataColor;
+use craft_geom::{Affine, Point, shapes};
 use egui::{Color32, Rect, TextureHandle, Ui, pos2};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::style_libs::STYLE_LIBRARIES;
 use vectorcraft_doc::text::{CharStyle, TextObject};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, DEFAULT_GRAPHIC_STYLE, Document, FillLayer, GraphicStyle, Node, NodeId, NodeKind, PatternDef, StrokeLayer,
+    Appearance, AppearanceItem, ColorMode, DEFAULT_GRAPHIC_STYLE, Document, FillLayer, GraphicStyle, Node, NodeId, NodeKind, PatternDef, StrokeLayer,
     StyleLibrary,
 };
 use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 use vectorcraft_engine::cmd::{styled_node, stylelib};
-use vectorcraft_geom::{Affine, Point, shapes};
 
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
 use super::{alt_held, selection_len};
@@ -119,8 +119,8 @@ impl ThumbLook {
     }
 }
 
-/// [`look_hashes`] of a document and the `(uid, revision)` they were computed at.
-type Looks = ((u64, u64), Arc<Vec<u64>>);
+/// [`look_hashes`] of a document and the `(uid, revision, color context)` they were computed at.
+type Looks = ((u64, u64, u64), Arc<Vec<u64>>);
 
 /// The Graphic Styles panel's state for the session (`UiState::graphic_styles_panel`).
 #[derive(Clone, Debug, Default)]
@@ -199,26 +199,34 @@ fn slash(img: &mut egui::ColorImage) {
     }
 }
 
-/// What a style's thumbnail paints with besides the style: the patterns and brushes of a document,
-/// or the patterns of a library.
+/// What a style's thumbnail paints with besides the style: the patterns, brushes and color mode of
+/// a document, or the patterns of a library (in RGB).
 #[derive(Clone, Copy)]
 struct Paints<'a> {
     patterns: &'a [PatternDef],
     brushes: Option<&'a Value>,
+    mode: ColorMode,
 }
 
 impl<'a> Paints<'a> {
     fn of(d: &'a Document) -> Self {
-        Self { patterns: &d.patterns, brushes: d.unknown.get("brushes") }
+        Self { patterns: &d.patterns, brushes: d.unknown.get("brushes"), mode: d.color_mode }
+    }
+
+    /// The patterns of a library, whose styles have no document.
+    fn library(patterns: &'a [PatternDef]) -> Self {
+        Self { patterns, brushes: None, mode: ColorMode::Rgb }
     }
 }
 
-/// The look of `g` hashed: its appearance and transparency, and the patterns and brushes it paints
-/// with. A thumbnail is made again only when its look changes.
+/// The look of `g` hashed: its appearance and transparency, the patterns and brushes it paints
+/// with, and the color mode, active color settings and profiles it is drawn in. A thumbnail is
+/// made again only when its look changes.
 fn look_hash(paints: Paints, g: &GraphicStyle) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    serde_json::to_vec(&(&g.appearance, g.opacity, g.blend, g.isolate, g.knockout)).unwrap_or_default().hash(&mut h);
+    super::color_key().hash(&mut h);
+    serde_json::to_vec(&(&g.appearance, g.opacity, g.blend, g.isolate, g.knockout, paints.mode)).unwrap_or_default().hash(&mut h);
     for it in &g.appearance.items {
         if let Paint::Pattern { pattern, .. } = it.paint()
             && let Some(p) = paints.patterns.iter().find(|p| p.name == *pattern)
@@ -232,10 +240,10 @@ fn look_hash(paints: Paints, g: &GraphicStyle) -> u64 {
     h.finish()
 }
 
-/// [`look_hash`] of every style of the active document, computed once per document revision.
+/// [`look_hash`] of every style of the active document, computed once per revision and color context.
 fn look_hashes(panel: &mut GraphicStylesPanel, app: &VectorcraftApp) -> Arc<Vec<u64>> {
     let Some(st) = app.session.active() else { return Arc::default() };
-    let key = (st.uid, st.revision);
+    let key = (st.uid, st.revision, super::color_key());
     match &panel.looks {
         Some((k, looks)) if *k == key => looks.clone(),
         _ => {
@@ -261,7 +269,8 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     } else {
         g
     };
-    let mut doc = Document::new(SIDE, SIDE);
+    // In the document's color mode, so the style shows its colors as the document's art does.
+    let mut doc = Document::new_with_mode(SIDE, SIDE, paints.mode);
     doc.patterns = paints.patterns.to_vec();
     if uses_brush(g)
         && let Some(b) = paints.brushes
@@ -270,7 +279,7 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     }
     let id = doc.alloc_id();
     let shape = match look.preview {
-        Preview::Square => Node::path(id, shapes::rectangle(vectorcraft_geom::Rect::new(22.0, 22.0, 78.0, 78.0)), Appearance::default()),
+        Preview::Square => Node::path(id, shapes::rectangle(craft_geom::Rect::new(22.0, 22.0, 78.0, 78.0)), Appearance::default()),
         Preview::Text => {
             let style = CharStyle { size: 54.0, ..Default::default() };
             let mut n = Node::new(id, NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "Aa", style))));
@@ -282,8 +291,8 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
     };
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), 0, styled_node(&shape, g, look.override_chars)).ok()?;
-    let img = RENDERER.with(|r| r.borrow_mut().render_region(&doc, vectorcraft_geom::Rect::new(0.0, 0.0, SIDE, SIDE), px as f64 / SIDE, true));
-    let mut img = crate::canvas::color_image(&img);
+    let img = RENDERER.with(|r| r.borrow_mut().render_region_words(&doc, craft_geom::Rect::new(0.0, 0.0, SIDE, SIDE), px as f64 / SIDE, true));
+    let mut img = crate::canvas::color_image_owned(img);
     if empty {
         slash(&mut img);
     }
@@ -336,7 +345,7 @@ impl ThumbSource<StyleKey> for LibThumbs<'_> {
     }
 
     fn render(&self, _: &StyleKey, request: &ThumbRequest) -> ThumbRender {
-        let paints = Paints { patterns: &self.style.lib.patterns, brushes: None };
+        let paints = Paints::library(&self.style.lib.patterns);
         render(paints, self.style.style(), self.look, request.side).map_or(ThumbRender::Blank, ThumbRender::Ready)
     }
 }
@@ -384,8 +393,8 @@ fn render_object(app: &VectorcraftApp, doc: &Document, n: &Node, g: &GraphicStyl
     } else {
         styled_node(n, g, app.session.prefs.override_char_color)
     };
-    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail(doc, &styled, px, Some([255; 4])))?;
-    let mut img = crate::canvas::color_image(&img);
+    let img = RENDERER.with(|r| r.borrow_mut().render_node_thumbnail_words(doc, &styled, px, Some([255; 4])))?;
+    let mut img = crate::canvas::color_image_owned(img);
     if empty {
         slash(&mut img);
     }
@@ -931,24 +940,25 @@ impl LibStyle {
 type LibStyles = Arc<Vec<LibStyle>>;
 
 thread_local! {
-    /// The libraries the library panel showed, with their styles' looks (computed once per library).
-    static SHOWN_LIBS: RefCell<Vec<(Arc<StyleLibrary>, LibStyles)>> = const { RefCell::new(Vec::new()) };
+    /// The libraries the library panel showed, with their styles' looks (computed once per library and color context).
+    static SHOWN_LIBS: RefCell<Vec<(Arc<StyleLibrary>, u64, LibStyles)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// `lib`'s styles with their looks.
 fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
     SHOWN_LIBS.with(|c| {
         let mut c = c.borrow_mut();
-        if let Some((_, shown)) = c.iter().find(|(l, _)| Arc::ptr_eq(l, &lib)) {
+        let color = super::color_key();
+        if let Some((_, _, shown)) = c.iter().find(|(l, k, _)| Arc::ptr_eq(l, &lib) && *k == color) {
             return shown.clone();
         }
-        let paints = Paints { patterns: &lib.patterns, brushes: None };
+        let paints = Paints::library(&lib.patterns);
         let shown: LibStyles =
             Arc::new(lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look_hash(paints, g) }).collect());
         if c.len() >= 16 {
             c.remove(0);
         }
-        c.push((lib, shown.clone()));
+        c.push((lib, color, shown.clone()));
         shown
     })
 }
@@ -988,6 +998,7 @@ impl LibraryKind for GraphicStyleLibraries {
     /// Styles need room to show their effects.
     const VIEW: super::swatches::View = super::swatches::View::LargeThumb;
     type Lib = LibStyles;
+    type Items = Vec<LibStyle>;
     type Item = LibStyle;
     type Thumbs = ThumbLook;
 
@@ -1008,7 +1019,10 @@ impl LibraryKind for GraphicStyleLibraries {
         Arc::ptr_eq(a, b)
     }
     fn rows<'a>(lib: &'a Self::Lib, _id: &str) -> Vec<Row<'a, LibStyle>> {
-        lib.iter().map(|s| Row { name: &s.style().name, item: Some(s) }).collect()
+        lib.iter().enumerate().map(|(index, s)| Row { name: &s.style().name, item: Some((s, library_panel::ItemIndex::Flat(index))) }).collect()
+    }
+    fn item_at(items: &Self::Items, index: library_panel::ItemIndex) -> Option<&Self::Item> {
+        index.in_flat(items)
     }
     /// A built-in library's style in the UI language; a User Defined or loaded library's style as
     /// it is named.
@@ -1023,7 +1037,7 @@ impl LibraryKind for GraphicStyleLibraries {
         row.search_name = Some(name);
         row
     }
-    fn thumbs(app: &VectorcraftApp, _: &LibStyles) -> ThumbLook {
+    fn thumbs(app: &VectorcraftApp, _: &LibStyles, _: &[library_panel::ItemIndex]) -> ThumbLook {
         ThumbLook::of(app, app.ui.graphic_styles_panel.preview)
     }
     /// The style on the Graphic Styles panel's preview shape.
@@ -1261,6 +1275,13 @@ mod tests {
         app.session.execute("graphicStyle.new", &json!({"name": "Red"})).unwrap();
         let i = doc(&app).graphic_style_index("Red").unwrap();
         let (red, first) = (rev(&app, &mut panel, i, Preview::Square), rev(&app, &mut panel, 0, Preview::Square));
+        let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
+        let cms = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
+        vectorcraft_color::cms::with_active(cms, || {
+            let changed = rev(&app, &mut panel, i, Preview::Square);
+            assert_ne!(changed, red, "a profile change refreshes the memoized style look");
+            assert_eq!(changed, rev(&app, &mut panel, i, Preview::Square), "idle frames reuse the style picture");
+        });
         // An unrelated edit keeps the revision; each preview shape has its own.
         app.session.execute("shape.ellipse", &json!({"x": 60, "y": 60, "width": 20, "height": 20})).unwrap();
         assert_eq!(rev(&app, &mut panel, i, Preview::Square), red);
@@ -1277,6 +1298,25 @@ mod tests {
         assert_eq!(img.pixels[2 * img.size[0] + 2], Color32::WHITE);
     }
 
+    /// Library memoization includes rendering settings and keeps empty libraries empty.
+    #[test]
+    fn library_style_thumbnails_follow_color_settings() {
+        let lib = Arc::new(StyleLibrary {
+            name: "Plain".into(),
+            styles: vec![GraphicStyle::new("Gray", Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0))],
+            patterns: vec![],
+        });
+        let before = shown_library(lib.clone());
+        let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
+        let cms = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
+        vectorcraft_color::cms::with_active(cms, || {
+            let after = shown_library(lib.clone());
+            assert_ne!(before[0].look, after[0].look, "a library's pictures change with its rendering settings");
+            assert!(Arc::ptr_eq(&after, &shown_library(lib)), "idle frames reuse the library looks");
+            assert!(shown_library(Arc::new(StyleLibrary::default())).is_empty(), "an empty library has no stale pictures");
+        });
+    }
+
     /// Is `c` the slash's red?
     fn red(c: Color32) -> bool {
         c.r() > 180 && c.g() < 70 && c.b() < 70
@@ -1285,6 +1325,34 @@ mod tests {
     /// Is `c` near black?
     fn dark(c: Color32) -> bool {
         c.r() < 90 && c.g() < 90 && c.b() < 90
+    }
+
+    /// A style's thumbnail in a CMYK document shows its colors as that document's page draws them,
+    /// opaque or translucent, and is made again when the document's color mode changes.
+    #[test]
+    fn a_style_thumbnail_takes_the_documents_color_mode() {
+        let app = app();
+        let (rgb, cmyk) = (Document::new(100.0, 100.0), Document::new_with_mode(100.0, 100.0, ColorMode::Cmyk));
+        for opacity in [1.0, 0.5] {
+            let mut g = GraphicStyle::new("Gray", Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0));
+            g.opacity = opacity;
+            let centre = |d: &Document| {
+                let img = render(Paints::of(d), &g, ThumbLook::of(&app, Preview::Square), 40).unwrap();
+                img.pixels[20 * img.size[0] + 20].to_array()
+            };
+            // The same square drawn on a CMYK page, on white.
+            let mut page = cmyk.clone();
+            let mut square = Node::path(page.alloc_id(), shapes::rectangle(craft_geom::Rect::new(22.0, 22.0, 78.0, 78.0)), g.appearance.clone());
+            square.opacity = opacity;
+            let layer = page.layers[0].id;
+            page.insert(Some(layer), 0, square).unwrap();
+            let page_rect = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+            let want = vectorcraft_render::Renderer::new().render_region(&page, page_rect, 0.4, true).pixel(20, 20);
+            let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
+            assert!(near(centre(&cmyk), want), "opacity {opacity}: {:?} vs the page's {want:?}", centre(&cmyk));
+            assert!(!near(centre(&rgb), want), "opacity {opacity}: an RGB document shows the Gray fill another way");
+            assert_ne!(look_hash(Paints::of(&rgb), &g), look_hash(Paints::of(&cmyk), &g));
+        }
     }
 
     /// A style with no fill and no stroke shows its thumbnail on the preview square or on type,
@@ -1321,13 +1389,17 @@ mod tests {
         // The large preview on the selected rectangle.
         let st = app.session.active().unwrap();
         let n = st.doc.node(st.selection.objects[0]).unwrap();
+        crate::canvas::clear_handed_over();
         let img = render_object(&app, &st.doc, n, &empty, 60).unwrap();
+        crate::canvas::assert_handed_over(&img, "the large preview with the slash");
         assert!(red(px(&img, 30, 30)));
         assert!(dark(px(&img, 1, 30)), "{:?}", px(&img, 1, 30));
         assert_eq!(px(&img, 10, 10), Color32::WHITE);
         // A style that paints keeps its own look there, without the slash.
         let blue = GraphicStyle::new("Blue", Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 1.0));
+        crate::canvas::clear_handed_over();
         let img = render_object(&app, &st.doc, n, &blue, 60).unwrap();
+        crate::canvas::assert_handed_over(&img, "the large preview");
         assert_eq!(px(&img, 30, 30), Color32::from_rgb(0, 0, 255));
     }
 

@@ -2,7 +2,7 @@ use super::tests_support::*;
 use super::*;
 use craft::automation::actions::{Action, ActionList, ActionStep};
 use craft::quit::CloseAnswer;
-use craft::ui::dialog::{DialogHost, UnsavedChangesDialog};
+use craft::ui::dialog::{DialogHost, HostedUnsavedChangesDialog};
 use vectorcraft_engine::Session;
 
 /// The list index of the first action of the first set: the action the fixtures build and these tests edit.
@@ -507,8 +507,8 @@ fn closing_the_playing_document_ends_a_paced_playback() {
     let close = |app: &mut VectorcraftApp, p: Value| {
         assert_eq!(app.run("file.close", p).unwrap(), json!({"pending": crate::unsaved::KIND}));
         on_host(app, |host, ctx| {
-            host.get_mut::<UnsavedChangesDialog>().unwrap().set_answer(CloseAnswer::DontSave);
-            host.confirm::<UnsavedChangesDialog>(ctx)
+            host.get_mut::<HostedUnsavedChangesDialog>().unwrap().set_answer(CloseAnswer::DontSave);
+            host.confirm::<HostedUnsavedChangesDialog>(ctx)
         });
     };
     // Step by Step, the only document closed: no document is active when the next step is due.

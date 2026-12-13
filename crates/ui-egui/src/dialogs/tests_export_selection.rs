@@ -70,6 +70,8 @@ fn export_selection_continues_in_each_formats_options() {
         }
     }
     assert_eq!(names(&written).len(), 5, "one file each");
+    assert!(app.ui.dxf_options.get(crate::io::EXPORT_SELECTION).is_none(), "Export Selection is no remembered DXF option");
+    assert!(app.ui.eps_options.get(crate::io::EXPORT_SELECTION).is_none(), "Export Selection is no remembered EPS option");
 }
 
 /// Text Export Options opens with Selection Only on, and OK writes the selected type alone.

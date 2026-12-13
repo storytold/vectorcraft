@@ -2,9 +2,9 @@
 //! three anchor points selected with Direct Selection, the Ellipse tool's three Shift-clicks that
 //! run it, and the Circle tool.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind};
-use vectorcraft_geom::Point;
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -36,7 +36,7 @@ fn id_of(v: &Value) -> NodeId {
 }
 
 /// Whether the geometric bounds of `id` are `want` to within 10⁻⁹ pt.
-fn bounds_are(s: &Session, id: NodeId, want: vectorcraft_geom::Rect) -> bool {
+fn bounds_are(s: &Session, id: NodeId, want: craft_geom::Rect) -> bool {
     let b = s.doc().unwrap().doc.bounds_of(&[id], false).unwrap();
     [(b.x0, want.x0), (b.y0, want.y0), (b.x1, want.x1), (b.y1, want.y1)].iter().all(|(a, w)| (a - w).abs() < 1e-9)
 }
@@ -69,7 +69,7 @@ fn the_circle_through_three_given_points_is_exact_and_one_undo_step() {
         },
         other => panic!("not a live shape: {other:?}"),
     }
-    assert!(bounds_are(&s, id, vectorcraft_geom::Rect::new(-10.0, -20.0, 90.0, 80.0)));
+    assert!(bounds_are(&s, id, craft_geom::Rect::new(-10.0, -20.0, 90.0, 80.0)));
     assert!(farthest_from_path(&s, id, &points) < 50.0 * 3e-4, "{}", farthest_from_path(&s, id, &points));
     assert_eq!(n.appearance, node(&s, reference).appearance, "the current paint, as the Ellipse tool draws");
     assert_eq!(s.doc().unwrap().selection.objects, [id]);
@@ -107,7 +107,7 @@ fn two_points_are_the_ends_of_a_diameter() {
     let out = s.execute(C, &json!({"points": [[20, 40], [100, 100]]})).unwrap();
     assert_eq!((out["cx"].as_f64(), out["cy"].as_f64(), out["radius"].as_f64()), (Some(60.0), Some(70.0), Some(50.0)), "{out}");
     let id = id_of(&out);
-    assert!(bounds_are(&s, id, vectorcraft_geom::Rect::new(10.0, 20.0, 110.0, 120.0)));
+    assert!(bounds_are(&s, id, craft_geom::Rect::new(10.0, 20.0, 110.0, 120.0)));
     assert!(farthest_from_path(&s, id, &[Point::new(20.0, 40.0), Point::new(100.0, 100.0)]) < 50.0 * 3e-4);
     assert_eq!(s.doc().unwrap().selection.objects, [id]);
     assert_eq!(undo_len(&s), undo + 1);
@@ -137,7 +137,7 @@ fn a_center_and_a_point_on_the_edge_give_the_circle() {
     assert_eq!((out["cx"].as_f64(), out["cy"].as_f64()), (Some(200.0), Some(200.0)), "{out}");
     assert!((out["radius"].as_f64().unwrap() - r).abs() < 1e-12, "{out}");
     let id = id_of(&out);
-    assert!(bounds_are(&s, id, vectorcraft_geom::Rect::new(200.0 - r, 200.0 - r, 200.0 + r, 200.0 + r)));
+    assert!(bounds_are(&s, id, craft_geom::Rect::new(200.0 - r, 200.0 - r, 200.0 + r, 200.0 + r)));
     assert!(farthest_from_path(&s, id, &[Point::new(100.0, 100.0)]) < r * 3e-4);
     assert_eq!(s.doc().unwrap().selection.objects, [id]);
     assert_eq!(undo_len(&s), undo + 1);
@@ -215,7 +215,13 @@ fn three_direct_selected_anchor_points_give_the_circle() {
     let other = id_of(&s.execute("path.create", &json!({"anchors": [{"x": 0, "y": 60}, {"x": 0, "y": 200}]})).unwrap());
     s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
     s.execute("select.anchors", &json!({"id": other.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
-    let out = s.execute(C, &json!({"points": null})).unwrap();
+    let before = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let error = s.execute(C, &json!({"points": null})).unwrap_err().to_string();
+    assert!(error.contains("points"), "{error}");
+    assert!(s.doc().unwrap().doc == before);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    let out = s.execute(C, &json!({})).unwrap();
     assert_eq!((out["cx"].as_f64(), out["cy"].as_f64()), (Some(40.0), Some(30.0)), "{out}");
     // Two anchors are the ends of a diameter: (0, 0) and (80, 0).
     s.execute("select.anchors", &json!({"id": path.0, "anchors": [[0, 0], [0, 1]], "mode": "set"})).unwrap();
@@ -319,7 +325,7 @@ fn the_circle_tool_draws_from_its_center() {
     assert_eq!(undo_len(&s), undo + 1);
     let id = *s.doc().unwrap().selection.objects.first().unwrap();
     let r = 100.0 * std::f64::consts::SQRT_2;
-    assert!(bounds_are(&s, id, vectorcraft_geom::Rect::new(200.0 - r, 200.0 - r, 200.0 + r, 200.0 + r)));
+    assert!(bounds_are(&s, id, craft_geom::Rect::new(200.0 - r, 200.0 - r, 200.0 + r, 200.0 + r)));
 }
 
 /// With the Ellipse tool, three Shift-clicks draw the circle through the three points, in one
@@ -336,7 +342,7 @@ fn three_shift_clicks_with_the_ellipse_tool_draw_the_circle_through_them() {
     click(&mut s, shift, 100.0, 160.0);
     assert_eq!(undo_len(&s), undo + 1);
     let id = *s.doc().unwrap().selection.objects.first().unwrap();
-    assert!(bounds_are(&s, id, vectorcraft_geom::Rect::new(90.0, 80.0, 190.0, 180.0)));
+    assert!(bounds_are(&s, id, craft_geom::Rect::new(90.0, 80.0, 190.0, 180.0)));
     // Escape after two points: the next three clicks start afresh.
     click(&mut s, shift, 0.0, 0.0);
     click(&mut s, shift, 10.0, 300.0);
@@ -347,5 +353,5 @@ fn three_shift_clicks_with_the_ellipse_tool_draw_the_circle_through_them() {
     click(&mut s, shift, 200.0, 260.0);
     assert_eq!(undo_len(&s), undo + 1);
     let id = *s.doc().unwrap().selection.objects.first().unwrap();
-    assert!(bounds_are(&s, id, vectorcraft_geom::Rect::new(190.0, 180.0, 290.0, 280.0)));
+    assert!(bounds_are(&s, id, craft_geom::Rect::new(190.0, 180.0, 290.0, 280.0)));
 }

@@ -4,9 +4,9 @@ use craft::ui::canvas::CanvasSpace;
 use craft::ui::contract::overlay::Anchor;
 use craft::ui::contract::{Bind, ShowContainer as _, Trigger};
 use craft::ui::menu::Menu;
+use craft_geom::Point;
 use egui::Pos2;
 use serde_json::json;
-use vectorcraft_geom::Point;
 
 use super::marks;
 use super::outline::{hit_with, selection_hit_at};

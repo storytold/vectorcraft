@@ -1,17 +1,19 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
+use std::sync::{Arc, Weak};
 
-use craft::behavior::{EditEvent, SelectionChange};
+use craft::behavior::{CancelReason, EditEvent, GestureId, SelectionChange};
 use craft::keymap::{CommandRef, Mods};
 use craft::layers::ui::panel::{ActivateOn, LayerColumn, LayerDrop, LayerMove, LayerPosition, LayerSelect, LayerToggle, LayersEvent};
 use craft::layers::ui::tree::{LayerRowKey, LayerTree};
 use craft::ui::contract::{DropPayload, OpenChange, ReorderMove};
+use vectorcraft_doc::Selection;
 use vectorcraft_engine::DocState;
 use vectorcraft_tools::intertwine::{in_intertwine, refused_member};
 
 use super::cells::ArtDrag;
 use super::model::{DocLayers, RowId, opens};
 use super::{Document, LayerFilter, Node, NodeId, NodeKind, Value, VectorcraftApp, json};
-use crate::edits::{EditPath, apply_event};
+use crate::edits::end_preview;
 use crate::panels::Live;
 
 /// Whether row `n` can take what is moved (`moving`, objects only when `objects`) inside it. A
@@ -270,6 +272,10 @@ pub(super) fn has_styled_target(n: &Node) -> bool {
 
 /// Applies what the panel reported this pass, in order, each through its commands.
 pub(super) fn apply(app: &mut VectorcraftApp, events: Vec<LayersEvent<RowId>>) {
+    let document = app.session.active().map(|st| (st.uid, st.reverts));
+    if app.ui.layers_ui.sweep.as_ref().is_some_and(|sweep| Some(sweep.document) != document) {
+        app.ui.layers_ui.sweep = None;
+    }
     for event in events {
         match event {
             LayersEvent::Toggle(toggle) => apply_toggle(app, &toggle),
@@ -408,25 +414,97 @@ fn cell_click(st: &DocState, row: &RowId, column: LayerColumn, mods: Mods) -> Op
     }
 }
 
-/// A sweep down the eye or lock column: live while it runs, one undo step at its release, taken
-/// back by Escape. A ruler guide's row sets its guide alone.
+/// The rows visited by one sweep and the preview it may finish or cancel.
+#[derive(Clone, Debug)]
+pub(super) struct ToggleSweep {
+    document: (u64, u64),
+    id: GestureId,
+    column: LayerColumn,
+    visited: BTreeSet<u64>,
+    preview: Option<Weak<Selection>>,
+}
+
+impl ToggleSweep {
+    fn owns_preview(&self, app: &VectorcraftApp) -> bool {
+        app.session.active().is_some_and(|st| {
+            (st.uid, st.reverts) == self.document
+                && st.interaction.as_ref().zip(self.preview.as_ref()).is_some_and(|(it, owner)| Arc::as_ptr(&it.selection) == owner.as_ptr())
+        })
+    }
+}
+
+/// A removed cell ends its sweep, keeping the last preview as the other panel edits do.
+pub(crate) fn end_removed_sweep(app: &mut VectorcraftApp, removed: &[GestureId]) {
+    if app.ui.layers_ui.sweep.as_ref().is_some_and(|sweep| removed.contains(&sweep.id))
+        && let Some(sweep) = app.ui.layers_ui.sweep.take()
+        && sweep.owns_preview(app)
+    {
+        end_preview(app, CancelReason::Removed);
+    }
+}
+
+/// Each batch contains only this pass's rows. Replay the whole sweep against the interaction's
+/// original snapshot, so release keeps every visited row in one undo step.
 fn apply_toggle(app: &mut VectorcraftApp, toggle: &LayerToggle<RowId>) {
     let Some(st) = app.session.active() else { return };
-    let ids: Vec<u64> = toggle
-        .rows
-        .iter()
-        .filter_map(|key| match key {
-            LayerRowKey::Layer(row) => row_node(st, row).map(|n| n.id.0),
-            _ => None,
-        })
-        .collect();
+    let document = (st.uid, st.reverts);
+    if let EditEvent::Begin { id, .. } = &toggle.edit {
+        app.ui.layers_ui.sweep = Some(ToggleSweep { document, id: *id, column: toggle.column, visited: BTreeSet::new(), preview: None });
+        return;
+    }
+    let mut sweep = match toggle.edit.id() {
+        None if matches!(toggle.edit, EditEvent::Set { .. }) => None,
+        Some(id) if app.ui.layers_ui.sweep.as_ref().is_some_and(|s| (s.document, s.id, s.column) == (document, id, toggle.column)) => {
+            app.ui.layers_ui.sweep.take()
+        }
+        _ => return,
+    };
+    if let Some(sweep) = &sweep
+        && sweep.preview.is_some()
+        && !sweep.owns_preview(app)
+    {
+        return;
+    }
+    if let EditEvent::Cancel { reason, .. } = &toggle.edit {
+        if sweep.as_ref().is_some_and(|sweep| sweep.owns_preview(app)) {
+            end_preview(app, *reason);
+        }
+        return;
+    }
+    let (on, phase) = match &toggle.edit {
+        EditEvent::Update { value, .. } => (*value, Live::Dragging),
+        EditEvent::Commit { after, .. } | EditEvent::Set { after, .. } => (*after, Live::Released),
+        _ => return,
+    };
+    let rows = toggle.rows.iter().filter_map(|key| match key {
+        LayerRowKey::Layer(row) => row_node(st, row).map(|n| n.id.0),
+        _ => None,
+    });
+    let ids: Vec<u64> = if let Some(sweep) = &mut sweep {
+        sweep.visited.extend(rows);
+        // A command may have removed a row from the snapshot while the sweep was held.
+        if let Some(it) = st.interaction.as_ref() {
+            sweep.visited.retain(|id| it.doc.node(NodeId(*id)).is_some());
+        }
+        sweep.visited.iter().copied().collect()
+    } else {
+        rows.collect()
+    };
     let (prop, label) = match toggle.column {
         LayerColumn::Visibility => ("visible", "Visibility"),
         _ => ("locked", "Lock"),
     };
-    apply_event(app, &toggle.edit, &EditPath::Preview, &mut |app: &mut VectorcraftApp, on: &bool, phase: Live| {
+    if !ids.is_empty() {
         crate::panels::live_run(app, label, "layer.setProps", json!({"ids": ids, prop: on}), phase);
-    });
+    }
+    if phase == Live::Dragging
+        && let Some(mut sweep) = sweep
+    {
+        if !ids.is_empty() {
+            sweep.preview = app.session.active().and_then(|st| st.interaction.as_ref()).map(|it| Arc::downgrade(&it.selection));
+        }
+        app.ui.layers_ui.sweep = Some(sweep);
+    }
 }
 
 /// A row opened or closed; Alt opens or closes every row inside it too. A view change: no undo step.

@@ -437,7 +437,7 @@ fn paths_colours_and_strokes() {
     assert_eq!(path.bounds(), Some(Rect::new(0.0, 90.0, 10.0, 100.0)));
     assert!(path.subpaths[0].closed);
     assert_eq!(path.subpaths[0].anchors.len(), 4, "the closing point merges with the first");
-    assert_eq!(*rule, vectorcraft_geom::FillRule::EvenOdd);
+    assert_eq!(*rule, craft_geom::FillRule::EvenOdd);
     assert_eq!(fill(&a[0]).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
     let st = a[0].appearance.stroke().unwrap();
     assert_eq!((st.width, st.cap, st.join, st.miter_limit), (3.0, LineCap::Round, LineJoin::Bevel, 4.0));
@@ -459,7 +459,7 @@ fn paths_colours_and_strokes() {
 }
 
 /// Each subpath's anchor kinds, in order.
-fn anchor_kinds(n: &Node) -> Vec<Vec<vectorcraft_geom::AnchorKind>> {
+fn anchor_kinds(n: &Node) -> Vec<Vec<craft_geom::AnchorKind>> {
     let Some(path) = n.path_data() else { panic!("{:?}", n.kind) };
     path.subpaths.iter().map(|s| s.anchors.iter().map(|a| a.kind).collect()).collect()
 }
@@ -475,7 +475,7 @@ fn anchor_points(n: &Node) -> Vec<[(f64, f64); 3]> {
 /// handles stay where they are.
 #[test]
 fn a_segment_operators_case_sets_the_kind_of_the_anchor_it_ends_on() {
-    use vectorcraft_geom::AnchorKind::{Corner, Smooth};
+    use craft_geom::AnchorKind::{Corner, Smooth};
     let doc = read_ok(&layer("0 0 m\n10 10 20 0 30 0 c\n40 10 50 0 60 0 C\nh\nS\n")).doc;
     let a = art(&doc);
     assert_eq!(anchor_kinds(&a[0]), [vec![Corner, Smooth, Corner]], "handles that aren't in line stay a smooth point's");
@@ -494,7 +494,7 @@ fn a_segment_operators_case_sets_the_kind_of_the_anchor_it_ends_on() {
 /// one keeps its first anchor's kind from its handles.
 #[test]
 fn a_closed_paths_start_takes_the_case_of_the_segment_back_to_it() {
-    use vectorcraft_geom::AnchorKind::{Corner, Smooth};
+    use craft_geom::AnchorKind::{Corner, Smooth};
     let start = |close: &str| {
         let doc = read_ok(&layer(&format!("{close}s\n"))).doc;
         anchor_kinds(&art(&doc)[0])
@@ -511,7 +511,7 @@ fn a_closed_paths_start_takes_the_case_of_the_segment_back_to_it() {
 /// Every `m` starts a subpath of its own, in a compound path's members and within one path.
 #[test]
 fn each_subpath_takes_the_case_of_its_own_segments() {
-    use vectorcraft_geom::AnchorKind::{Corner, Smooth};
+    use craft_geom::AnchorKind::{Corner, Smooth};
     let body = "*u\n0 0 m\n10 0 l\n10 10 L\nh\nf\n20 0 m\n30 0 L\n30 10 l\n20 0 l\nf\n*U\n\
                 0 50 m\n10 50 L\n10 60 l\nh\n20 50 m\n30 50 l\n30 60 L\n20 50 l\nf\n";
     let a = art(&read_ok(&layer(body)).doc);
@@ -524,7 +524,7 @@ fn each_subpath_takes_the_case_of_its_own_segments() {
 /// Guide paths and clipping paths keep the case of their segments too.
 #[test]
 fn guide_and_clipping_paths_take_the_case_of_their_segments() {
-    use vectorcraft_geom::AnchorKind::{Corner, Smooth};
+    use craft_geom::AnchorKind::{Corner, Smooth};
     let a = art(&read_ok(&layer("(N) *\n10 10 m\n50 10 l\n90 10 L\n(N) *\n")).doc);
     assert!(matches!(a[0].kind, NodeKind::Path { guide: true, .. }));
     assert_eq!(anchor_kinds(&a[0]), [vec![Corner, Smooth, Corner]]);
@@ -539,7 +539,7 @@ fn guide_and_clipping_paths_take_the_case_of_their_segments() {
 /// their own anchors.
 #[test]
 fn a_segment_that_isnt_read_leaves_the_kinds_in_step() {
-    use vectorcraft_geom::AnchorKind::{Corner, Smooth};
+    use craft_geom::AnchorKind::{Corner, Smooth};
     let a = art(&read_ok(&layer("10 c\n0 0 m\n5 l\n10 0 L\n(x) 20 y\n20 0 l\n30 0 L\nS\n")).doc);
     assert_eq!(anchor_kinds(&a[0]), [vec![Corner, Corner, Smooth, Corner]]);
     // A subpath of a lone `m` is a point of its own.
@@ -1623,18 +1623,6 @@ fn the_compound_of_clipping_paths_keeps_their_knockout_shape() {
 fn several_clipping_paths_clip_to_their_intersection() {
     let square = rect_path(0.0, 0.0, 80.0, 80.0);
     let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
-    // (clipping, fill color, bounds) of a clipping group's children, with a nested clipping group's children listed
-    // after it.
-    type Level = Vec<(bool, Option<Color>, Option<Rect>)>;
-    fn levels(children: &[Arc<Node>]) -> Vec<Level> {
-        let mut out = vec![];
-        let mut at = children;
-        loop {
-            out.push(at.iter().map(|c| (matches!(c.kind, NodeKind::Path { clipping: true, .. }), fill(c).color(), c.geometric_bounds())).collect());
-            let Some(NodeKind::Group { children, clip: true }) = at.last().map(|c| &c.kind) else { return out };
-            at = children;
-        }
-    }
     let red = Some(Color::rgb(1.0, 0.0, 0.0));
     let blue = Some(Color::rgb(0.0, 0.0, 1.0));
     // A rectangle as written, in the document's coordinates (y down from the 100 pt high page's top).
@@ -1701,28 +1689,86 @@ fn several_clipping_paths_clip_to_their_intersection() {
     assert_eq!(in_mask.len(), 2, "{in_mask:?}");
     assert_eq!((in_mask[0][0].0, in_mask[0][0].2, in_mask[1][0]), (true, ra, (true, None, rb)));
     assert_eq!(in_mask[1].len(), 2, "{in_mask:?}");
-    // Clipping paths are nested as far as the document's depth limit allows; past it they are refused rather than
-    // merged away, in a clipping group, a layer and an opacity mask's art.
-    let fits = |text: &dyn Fn(usize) -> String| (2..400).take_while(|n| read(stream(&layer(&text(*n))).as_bytes()).is_ok()).last().unwrap();
+}
+
+/// Clipping paths are nested as far as the document's depth limit allows, in a clipping group, a layer and an opacity
+/// mask's art. Past it, eligible plain clipping paths are read as one path for their common area, with a note.
+/// Unsupported clips and output that still exceeds the limit keep the refusal path.
+#[test]
+fn clipping_paths_too_many_to_nest_are_read_as_one() {
+    let square = rect_path(0.0, 0.0, 80.0, 80.0);
+    let (a, b) = (rect_path(20.0, 20.0, 60.0, 60.0), rect_path(25.0, 25.0, 70.0, 55.0));
+    let red = Some(Color::rgb(1.0, 0.0, 0.0));
+    // A rectangle as written, in the document's coordinates (y down from the 100 pt high page's top).
+    let r = |x0, y0, x1, y1| Some(Rect::new(x0, 100.0 - y1, x1, 100.0 - y0));
+    let ra = r(20.0, 20.0, 60.0, 60.0);
+    let combined = |body: &str| {
+        let r = read_ok(&layer(body));
+        let one = r.warnings.iter().any(|w| w.contains("read as one clipping path"));
+        (one, r)
+    };
+    let fits = |text: &dyn Fn(usize) -> String| (2..400).take_while(|n| !combined(&text(*n)).0).last().unwrap();
     let deep = |n: usize, last: &str| format!("0 Ae\nq\n{}{last}{RED}{square}f\nQ\n", format!("{a}h\nW\nn\n").repeat(n));
     // The layer is 1 deep, the clipping group 2, and the art in the innermost of `n` levels `n + 2`.
     let in_group = fits(&|n| deep(n, ""));
     assert_eq!(in_group, vectorcraft_doc::MAX_DEPTH - 2);
-    let r = read_ok(&layer(&deep(in_group, "")));
-    let NodeKind::Group { children, clip: true } = &art(&r.doc)[0].kind else { panic!("{:?}", art(&r.doc)[0].kind) };
-    assert_eq!(levels(children).len(), in_group, "{:?}", r.warnings);
-    assert!(read(stream(&layer(&deep(400, ""))).as_bytes()).unwrap_err().contains("nested too deeply"));
+    let got = read_ok(&layer(&deep(in_group, "")));
+    let NodeKind::Group { children, clip: true } = &art(&got.doc)[0].kind else { panic!("{:?}", art(&got.doc)[0].kind) };
+    assert_eq!(levels(children).len(), in_group, "{:?}", got.warnings);
+    // One more, or far more than the reader nests: one level, clipped to where the paths overlap.
+    let overlap = r(25.0, 25.0, 60.0, 55.0);
+    for n in [in_group / 2 + 1, 200] {
+        let (one, got) = combined(&format!("0 Ae\nq\n{}{RED}{square}f\nQ\n", format!("{a}h\nW\nn\n{b}h\nW\nn\n").repeat(n)));
+        assert!(one, "{n}: {:?}", got.warnings);
+        let NodeKind::Group { children, clip: true } = &art(&got.doc)[0].kind else { panic!("{:?}", art(&got.doc)[0].kind) };
+        assert_eq!(levels(children), [[(true, None, overlap), (false, red, r(0.0, 0.0, 80.0, 80.0))]], "{n}");
+        assert!(got.doc.layers[0].children().unwrap().len() == 1, "{n}");
+    }
     let in_layer = fits(&|n| format!("{}{RED}{square}f\n", format!("{a}h\nW\nn\n").repeat(n)));
     assert_eq!(in_layer, vectorcraft_doc::MAX_DEPTH - 1);
-    let in_mask = fits(&|n| {
-        let art: String = format!("{}1 g\n{square}f\n", format!("{a}h\nW\nn\n").repeat(n)).lines().map(|l| format!("%_{l}\n")).collect();
+    let (one, got) = combined(&format!("{}{RED}{square}f\n", format!("{a}h\nW\nn\n{b}h\nW\nn\n").repeat(in_layer)));
+    let NodeKind::Layer { clip: true, children, .. } = &got.doc.layers[0].kind else { panic!("{:?}", got.doc.layers[0].kind) };
+    assert!(one, "{:?}", got.warnings);
+    assert_eq!(levels(children), [[(true, None, overlap), (false, red, r(0.0, 0.0, 80.0, 80.0))]]);
+    let in_mask_art = |n: usize, paths: &str| {
+        let art: String = format!("{}1 g\n{square}f\n", paths.repeat(n)).lines().map(|l| format!("%_{l}\n")).collect();
         format!("{RED}{square}f\n%_/ArtDictionary :\n%_/Mask :\n%_X=\n{art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n")
-    });
+    };
+    let in_mask = fits(&|n| in_mask_art(n, &format!("{a}h\nW\nn\n")));
     // The masked object is 2 deep and its mask's art 3.
     assert_eq!(in_mask, vectorcraft_doc::MAX_DEPTH - 3);
-    // A compound clipping path holds its subpaths one level down: as the innermost one, it adds a level.
+    let (one, got) = combined(&in_mask_art(in_mask, &format!("{a}h\nW\nn\n{b}h\nW\nn\n")));
+    assert!(one, "{:?}", got.warnings);
+    let m = art(&got.doc)[0].extras().mask.clone().unwrap();
+    let NodeKind::Group { children, clip: true } = &m.art.kind else { panic!("{:?}", m.art.kind) };
+    assert_eq!((levels(children).len(), levels(children)[0][0]), (1, (true, None, overlap)));
+    // A clipping group too deep for the document even with one clipping path is still refused: the document would
+    // drop that clipping path and show the art unclipped.
+    let pairs = format!("{a}h\nW\nn\n{b}h\nW\nn\n").repeat(150);
+    let in_groups = |n: usize| format!("{}0 Ae\nq\n{pairs}{RED}{square}f\nQ\n{}", "0 Ae\nu\n".repeat(n), "U\n".repeat(n));
+    assert!(combined(&in_groups(vectorcraft_doc::MAX_DEPTH - 4)).0);
+    let refused = read(stream(&layer(&in_groups(vectorcraft_doc::MAX_DEPTH - 2))).as_bytes());
+    assert!(refused.as_ref().err().is_some_and(|e| e.contains("nested too deeply")), "{:?}", refused.map(|r| r.warnings));
+    // A compound clipping path holds its subpaths one level down: as the innermost one, it adds a level, and the
+    // clipping paths become one, where all of them, the compound path's union among them, overlap.
     let compound_last = format!("*u\n{a}h\nW\nn\n{b}h\nW\nn\n*U\n");
-    assert!(read(stream(&layer(&deep(in_group - 1, &compound_last))).as_bytes()).unwrap_err().contains("nested too deeply"));
+    let (one, got) = combined(&deep(in_group - 1, &compound_last));
+    assert!(one, "{:?}", got.warnings);
+    let NodeKind::Group { children, clip: true } = &art(&got.doc)[0].kind else { panic!("{:?}", art(&got.doc)[0].kind) };
+    assert_eq!(levels(children), [[(true, None, ra), (false, red, r(0.0, 0.0, 80.0, 80.0))]]);
+}
+
+/// (clipping, fill color, bounds) of a clipping group's children, with a nested clipping group's children listed
+/// after it.
+type Level = Vec<(bool, Option<Color>, Option<Rect>)>;
+fn levels(children: &[Arc<Node>]) -> Vec<Level> {
+    let mut out = vec![];
+    let mut at = children;
+    loop {
+        out.push(at.iter().map(|c| (matches!(c.kind, NodeKind::Path { clipping: true, .. }), fill(c).color(), c.geometric_bounds())).collect());
+        let Some(NodeKind::Group { children, clip: true }) = at.last().map(|c| &c.kind) else { return out };
+        at = children;
+    }
 }
 
 /// A clipping group's clipping path can sit alone in a group of its own, after the art it clips (`q … u <path> W n U
@@ -6793,7 +6839,7 @@ fn a_compound_clipping_path_with_a_fill_paints_once_under_its_clip() {
     let NodeKind::Group { children, clip: true } = &art(&doc)[0].kind else { panic!("a clipping group") };
     assert_eq!(children.len(), 2, "{children:#?}");
     let NodeKind::Compound { children: clip, rule } = &children[0].kind else { panic!("{:?}", children[0].kind) };
-    assert_eq!(*rule, vectorcraft_geom::FillRule::EvenOdd);
+    assert_eq!(*rule, craft_geom::FillRule::EvenOdd);
     assert_eq!(clip.len(), 2);
     assert!(clip.iter().all(|c| matches!(c.kind, NodeKind::Path { clipping: true, .. })));
     assert_eq!(fill(&children[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)));
@@ -7192,7 +7238,7 @@ fn a_style_library_reads_the_heads_of_symbols_defined_after_its_styles() {
         arrow_style("Arrowed", END_WEDGE, 2.0),
         symbols(&symbol("Wedge", WEDGE_ART, 5))
     ));
-    let (styles, _) = graphic_styles(data.as_bytes(), false, &mut obj::Names::default());
+    let (styles, _, _) = graphic_styles(data.as_bytes(), false, &mut obj::Names::default());
     let stroke = styles.iter().find(|g| g.name == "Arrowed").and_then(|g| g.appearance.stroke());
     assert!(matches!(stroke.and_then(|s| s.end_arrow.as_ref()), Some(Arrowhead::Custom(h)) if h.name == "Wedge"), "{styles:?}");
 }
@@ -7755,6 +7801,67 @@ fn without_a_style_list_the_default_graphic_styles_stay() {
     assert_eq!(style_names(&r.doc), defaults, "a list naming no style it can read");
 }
 
+/// A style list that names only styles the art styles don't define leaves the default graphic
+/// styles with a note saying so. A file without a style list, or with an empty one, gets no note.
+#[test]
+fn a_style_list_that_yields_no_style_is_noted() {
+    let defaults = style_names(&Document::new(1.0, 1.0));
+    let r = read_ok(&format!("{}{}", styles_and_list(&[shadow_style("Shadow")], &["Missing"]), layer(&styled_square("Missing"))));
+    assert_eq!(style_names(&r.doc), defaults);
+    assert_eq!(r.warnings.iter().filter(|w| *w == read::STYLES_UNREAD).count(), 1, "{:?}", r.warnings);
+    for (case, styles) in [("no list", ART_STYLES.to_string()), ("empty list", styles_and_list(&[shadow_style("Shadow")], &[]))] {
+        let r = read_ok(&format!("{styles}{}", layer("")));
+        assert!(!r.warnings.iter().any(|w| w == read::STYLES_UNREAD), "{case}: {:?}", r.warnings);
+    }
+}
+
+#[test]
+fn an_unread_style_list_is_noted_after_the_warning_limit() {
+    let rect = rect_path(10.0, 10.0, 30.0, 30.0);
+    let art: String = (0..65).map(|i| format!("{rect}Bb\n1 (Missing {i}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\nf\n")).collect();
+    let r = read_ok(&format!("{}{}", layer(&art), styles_and_list(&[], &["Missing style"])));
+    assert!(r.warnings.iter().filter(|w| w.contains("isn't defined in the file")).count() >= 64, "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w == read::STYLES_UNREAD), "{:?}", r.warnings);
+}
+
+/// Read without the layers (a graphic style library), a style list after an art style section with
+/// an unbalanced `(` is never reached, and one naming only undefined styles yields none: both are
+/// reported as unread. A list that yields a style, an empty list and no list are not.
+#[test]
+fn a_style_library_whose_list_yields_no_style_is_reported() {
+    let read = |body: &str| graphic_styles(stream(body).as_bytes(), false, &mut obj::Names::default());
+    let red = |name: &str| fill_style(name, "0 0 0 0 1 0 0 Xa\n");
+    for (case, body) in [
+        ("unbalanced", styles_and_list(&[red("Red(")], &["Red"])),
+        ("inline begin after an error", styles_and_list(&[red("Red(")], &["Red"]).replace("%AI9_BeginArtStyleList", "Np %AI9_BeginArtStyleList")),
+        ("undefined", styles_and_list(&[red("Red")], &["Blue"])),
+    ] {
+        let (styles, _, unread) = read(&body);
+        assert!(styles.is_empty() && unread, "{case}: {styles:?}");
+    }
+    let (styles, _, unread) = read(&styles_and_list(&[red("Red")], &["Red"]));
+    assert!(styles.len() == 1 && !unread, "{styles:?}");
+    let art = layer(&format!("{RED}{}f", rect_path(10.0, 10.0, 30.0, 30.0)));
+    for (case, body) in [
+        ("empty list", styles_and_list(&[red("Red")], &[])),
+        ("no list", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("Red"))),
+        ("style named like the marker", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("BeginArtStyleList"))),
+        ("style named like the comment", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("%AI9_BeginArtStyleList"))),
+        ("style named like the comment with trailing space", format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", red("%AI9_BeginArtStyleList "))),
+        ("unbalanced before an empty list", styles_and_list(&[red("Red(")], &[])),
+        (
+            "unbalanced before an empty list with an inline end marker",
+            styles_and_list(&[red("Red(")], &[]).replace("%AI9_EndArtStyleList", "(\\( % ignored) Np %AI9_EndArtStyleList"),
+        ),
+    ] {
+        let (styles, _, unread) = read(&body);
+        assert!(styles.is_empty() && !unread, "{case}: {styles:?}");
+        let data = crate::AiLayers::decoded(Ok(stream(&format!("{art}{body}")).into_bytes()));
+        let (_, warnings, _) = crate::layered_ai_from(data, Document::new(200.0, 100.0), vec![], false, false, 1.0, NameEncoding::default());
+        assert!(!warnings.iter().any(|w| w == read::STYLES_UNREAD), "{case}: {warnings:?}");
+    }
+}
+
 #[test]
 fn an_object_with_a_feather_style_comes_in_with_a_live_effect() {
     let feather_style = "%AI9_BeginArtStyles\n\
@@ -7964,7 +8071,7 @@ fn each_pathfinder_operation_on_a_group_draws_as_vectorcraft_draws_it() {
         // The same squares in a group made in VectorCraft, with the effect of that operation.
         let square = |m: &Arc<Node>| {
             let bounds = m.geometric_bounds().unwrap();
-            Arc::new(Node::path(m.id, vectorcraft_geom::shapes::rectangle(bounds), vectorcraft_doc::Appearance::basic(fill(m), Paint::None, 0.0)))
+            Arc::new(Node::path(m.id, craft_geom::shapes::rectangle(bounds), vectorcraft_doc::Appearance::basic(fill(m), Paint::None, 0.0)))
         };
         let mut own = Node::group(a[0].id, members.iter().map(square).collect());
         own.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: params.clone(), visible: true });
@@ -9158,7 +9265,7 @@ fn a_top_object_envelope_opens_live_with_its_outline() {
     bp.curve_to((120.0, 80.0), (80.0, 80.0), (40.0, 80.0));
     bp.curve_to((40.0, 60.0), (40.0, 40.0), (40.0, 20.0));
     bp.close_path();
-    let want = EnvelopeKind::TopObject { path: vectorcraft_geom::PathData::from_bezpath(&bp), corners: None };
+    let want = EnvelopeKind::TopObject { path: craft_geom::PathData::from_bezpath(&bp), corners: None };
     let r = read_ok(&layer(&envelope_of(&shape, ENVELOPE_KEYS, &envelope_content(), 3, &drawn_content(&want))));
     let a = art(&r.doc);
     assert_eq!(a.len(), 1, "{a:#?}");
@@ -9213,7 +9320,7 @@ fn a_top_object_whose_top_is_one_curve_split_in_thirds_opens_live() {
     bp.line_to((160.0, 80.0));
     bp.line_to((40.0, 80.0));
     bp.close_path();
-    let one_curve = EnvelopeKind::TopObject { path: vectorcraft_geom::PathData::from_bezpath(&bp), corners: Some([0, 1, 2, 3]) };
+    let one_curve = EnvelopeKind::TopObject { path: craft_geom::PathData::from_bezpath(&bp), corners: Some([0, 1, 2, 3]) };
     let src = Rect::new(40.0, 20.0, 160.0, 80.0);
     let bars = [Rect::new(40.0, 20.0, 70.0, 80.0), Rect::new(130.0, 20.0, 160.0, 80.0)];
     let content: String = bars.iter().map(|b| format!("{RED}{}f\n", rect_path(b.x0, b.y0, b.x1, b.y1))).collect();
@@ -9492,7 +9599,7 @@ fn an_envelope_whose_contents_are_edited_opens_live_in_edit_contents() {
     bp.curve_to((120.0, 80.0), (80.0, 80.0), (40.0, 80.0));
     bp.curve_to((40.0, 60.0), (40.0, 40.0), (40.0, 20.0));
     bp.close_path();
-    let want = EnvelopeKind::TopObject { path: vectorcraft_geom::PathData::from_bezpath(&bp), corners: None };
+    let want = EnvelopeKind::TopObject { path: craft_geom::PathData::from_bezpath(&bp), corners: None };
     let keys = ENVELOPE_KEYS.replace("0 /Bool (AIDeformEditModeKey)", "1 /Bool (AIDeformEditModeKey)");
     let body = envelope_parts(&envelope_content(), &keys, &format!("0 g\n{mesh}"), 3, &drawn_content(&want));
     let r = read_ok(&layer(&body));
@@ -9532,7 +9639,7 @@ fn an_envelope_in_edit_contents_whose_mesh_stayed_behind_opens_live_on_its_drawn
     bp.curve_to((120.0, 80.0), (80.0, 80.0), (40.0, 80.0));
     bp.curve_to((40.0, 60.0), (40.0, 40.0), (40.0, 20.0));
     bp.close_path();
-    let shaped = |a: Affine| EnvelopeKind::TopObject { path: vectorcraft_geom::PathData::from_bezpath(&(a * bp.clone())), corners: None };
+    let shaped = |a: Affine| EnvelopeKind::TopObject { path: craft_geom::PathData::from_bezpath(&(a * bp.clone())), corners: None };
     let keys = ENVELOPE_KEYS.replace("0 /Bool (AIDeformEditModeKey)", "1 /Bool (AIDeformEditModeKey)");
     // The contents and the drawn art lie 30 points right and 15 down of where the mesh in the
     // dictionary draws them.
@@ -10256,7 +10363,7 @@ fn opacity_mask_art_without_its_own_paint_takes_the_paint_before_its_dictionary(
     assert!(f.overprint && s.overprint);
     assert_eq!((s.width, s.cap, s.join, s.miter_limit), (2.0, LineCap::Round, LineJoin::Round, 4.0));
     assert_eq!(s.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)), Some((vec![3.0, 1.0], 0.0)));
-    assert_eq!(rule(&a[0]), Some(vectorcraft_geom::FillRule::EvenOdd));
+    assert_eq!(rule(&a[0]), Some(craft_geom::FillRule::EvenOdd));
     assert_eq!(fill_layer(&m.art), Some(f));
     assert_eq!(stroke_layer(&m.art), Some(s));
     assert_eq!(rule(&m.art), rule(&a[0]));
@@ -10952,7 +11059,7 @@ fn moving_a_blends_key_moves_its_steps() {
     let before = middle(children);
     let mut keys = children.clone();
     let mut moved = (*keys[1]).clone();
-    moved.transform(vectorcraft_geom::Affine::translate((0.0, 40.0)), true);
+    moved.transform(craft_geom::Affine::translate((0.0, 40.0)), true);
     keys[1] = Arc::new(moved);
     let after = middle(&keys);
     assert!((after - before - 20.0).abs() < 1.0, "the steps follow: {before} -> {after}");
@@ -11687,13 +11794,13 @@ fn a_brushs_frame_leaves_the_groups_own_state() {
     let square = Rect::new(0.0, 0.0, 4.0, 4.0);
     let paint = FillLayer::new(Paint::solid(Color::BLACK));
     let ap = Appearance { items: vec![AppearanceItem::Fill(paint)], effects: vec![], contents_index: None };
-    let dot = Node::path(NodeId(2), vectorcraft_geom::shapes::rectangle(square), ap);
-    let frame = Node::path(NodeId(1), vectorcraft_geom::shapes::rectangle(square), Default::default());
+    let dot = Node::path(NodeId(2), craft_geom::shapes::rectangle(square), ap);
+    let frame = Node::path(NodeId(1), craft_geom::shapes::rectangle(square), Default::default());
     let group = Node::group(NodeId(3), vec![Arc::new(frame), Arc::new(dot)]);
     assert!(matches!(super::brush::without_frame(group.clone()).kind, NodeKind::Path { .. }), "a plain group is its one object");
     // A closed path through the four corners across the square, not along its sides, isn't a frame.
     let corners = [Point::new(0.0, 0.0), Point::new(4.0, 4.0), Point::new(4.0, 0.0), Point::new(0.0, 4.0)];
-    let crossing = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&corners, true));
+    let crossing = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
     let bowtie = Node::path(NodeId(4), crossing, Default::default());
     let dot = group.children().and_then(|c| c.last().cloned()).unwrap();
     let crossed = Node::group(NodeId(5), vec![Arc::new(bowtie), dot]);
@@ -11702,7 +11809,7 @@ fn a_brushs_frame_leaves_the_groups_own_state() {
     let sides = [Point::new(0.0, 0.0), Point::new(4.0, 0.0), Point::new(4.0, 4.0), Point::new(0.0, 4.0)];
     let around = [sides.as_slice(), &sides[..1]].concat();
     for (why, anchors, frame) in [("three sides", sides.as_slice(), false), ("back to the first corner", around.as_slice(), true)] {
-        let open = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(anchors, false));
+        let open = craft_geom::PathData::single(craft_geom::SubPath::polyline(anchors, false));
         let dot = group.children().and_then(|c| c.last().cloned()).unwrap();
         let g = Node::group(NodeId(6), vec![Arc::new(Node::path(NodeId(7), open, Default::default())), dot]);
         let left = if frame { None } else { Some(2) };
@@ -11755,7 +11862,7 @@ fn a_brushs_frame_at_the_arts_bounds_draws_the_same_without_it() {
         let bounds = art.geometric_bounds().unwrap();
         assert_eq!((bounds.width(), bounds.height()), (4.0, 4.0), "{name}");
         assert!(matches!(art.kind, NodeKind::Path { .. }), "{name}: the frame left out: {art:#?}");
-        let frame = Node::path(vectorcraft_doc::NodeId(90), vectorcraft_geom::shapes::rectangle(bounds), Default::default());
+        let frame = Node::path(vectorcraft_doc::NodeId(90), craft_geom::shapes::rectangle(bounds), Default::default());
         let framed_art = Node::group(vectorcraft_doc::NodeId(91), vec![Arc::new(frame), Arc::new(art)]);
         let kind = match &read.kind {
             BrushKind::Scatter(s) => BrushKind::Scatter(Scatter { art: framed_art, ..s.clone() }),

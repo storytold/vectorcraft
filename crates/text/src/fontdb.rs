@@ -27,6 +27,7 @@ mod dirs;
 mod face;
 mod glyph_pen;
 mod gsub;
+mod host;
 mod installed;
 mod lookup;
 mod names;
@@ -46,12 +47,14 @@ use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
 pub use composite::{CompositeCoverage, LentCompositeFonts};
 use craft::font_catalog::Catalog;
-#[cfg(test)]
-pub(crate) use dirs::sfnt_of;
 pub use dirs::{
-    PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_user_font_dirs, set_user_font_dirs_confined, system_font_dirs,
-    user_font_dirs,
+    PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
+    set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
 };
+#[cfg(test)]
+pub(crate) use dirs::{sfnt_of, uses_font_service};
+#[cfg(feature = "bundled-fonts")]
+pub(crate) use face::INTER_REGULAR;
 use face::Instances;
 pub(crate) use face::PathAlignHeights;
 pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};
@@ -59,6 +62,7 @@ pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};
 pub(crate) use face::{MAX_LIVE_INSTANCES, MAX_OUTLINE_VISITS, outline_glyphs_read};
 pub(crate) use glyph_pen::FlipPen;
 pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, Substitution, SubstitutionKind};
+pub use host::{FaceRequest, HostIndexError, Refusal, Settled};
 pub use installed::{InstalledFace, UnloadedFile};
 #[cfg(not(target_arch = "wasm32"))]
 use names::SysFallback;
@@ -94,17 +98,16 @@ pub const MAX_FILE_FACES: usize = 4096;
 /// Process-wide font database.
 pub struct FontDb {
     faces: RwLock<Vec<Arc<FontFace>>>,
+    bundled: std::sync::OnceLock<()>,
     outlines: Mutex<HashMap<(u32, u32), Arc<BezPath>>>,
     /// [`FontDb::glyph_image`]'s answers per (face, glyph), misses too.
     images: Mutex<GlyphImages>,
     colours: Mutex<GlyphColours>,
     /// The installed fonts: the system font scan's faces, found by any of their names
     /// ([`FontDb::catalog`]). Lookups by family name wait for its first scan, so what they find
-    /// never depends on what ran before them. The bundled faces join it on the first call of
-    /// [`FontDb::catalog`], so its faces are read through that call.
+    /// never depends on what ran before them. The first lookup registers the bundled faces,
+    /// read from the binary in place.
     catalog: Arc<Catalog>,
-    /// The bundled faces were added to [`Self::catalog`].
-    bundled_cataloged: std::sync::Once,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
     pub(super) file_faces: RwLock<FileFaces>,
@@ -134,6 +137,11 @@ pub struct FontDb {
     /// The lookups of the custom character sets of the composite fonts held or lent, each built
     /// when first used.
     custom_classes: Mutex<composite::CustomClasses>,
+    /// The font indexes a host gave and the faces of them type asked for (RFC-0034, [`host`]).
+    host: Mutex<host::HostFonts>,
+    /// Whether a host's indexes list any family: layout asks nothing of the host, and takes no
+    /// lock for it, until one does.
+    host_families_given: std::sync::atomic::AtomicBool,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -382,7 +390,7 @@ mod race_tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
         let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![dir])));
         // Only the catalog knows Inter (the bundled faces are dropped).
-        db.faces.write().unwrap().retain(|f| f.family != "Inter");
+        db.write_faces().retain(|f| f.family != "Inter");
         let threads: Vec<_> = (0..8).map(|_| std::thread::spawn(move || db.face("Inter", "Regular").map(|f| f.family.clone()))).collect();
         for t in threads {
             assert_eq!(t.join().unwrap().as_deref(), Some("Inter"));
@@ -399,14 +407,26 @@ mod bundled_catalog_tests {
     }
 
     #[test]
-    fn the_bundled_fonts_join_the_catalog_when_it_is_first_read() {
+    fn the_first_font_lookup_registers_the_bundled_faces() {
         let db = FontDb::with_font_dirs(Vec::new());
-        assert!(!db.read_faces().is_empty(), "the database draws with its bundled faces from the start");
-        assert_eq!(bundled_in_catalog(&db.catalog), 0, "making the database copies no bundled font into the catalog");
+        assert_eq!(bundled_in_catalog(&db.catalog), 0, "creating the database does not inspect bundled fonts");
+        assert!(!db.read_faces().is_empty(), "the first drawing lookup sees the bundled faces");
+        let added = bundled_in_catalog(&db.catalog);
+        assert!(added > 0, "the drawing lookup also registers the bundled faces for font pickers");
+        // The catalog reads each bundled face from the bytes in the binary, not from a copy.
+        let embedded: Vec<*const u8> = super::face::BUNDLED.iter().map(|b| b.as_ptr()).collect();
+        for face in db.catalog.faces().iter().filter(|f| f.source == craft::font_catalog::Source::Bundled) {
+            let data = db.catalog.face_data(face).expect("a bundled face's bytes");
+            let ptr = data.bytes().as_ptr();
+            assert!(
+                embedded.contains(&ptr) || crate::craft_fonts::document_fonts().iter().any(|f| f.bytes.as_ptr() == ptr),
+                "{} {} is read from a copy of its font file",
+                face.family,
+                face.style
+            );
+        }
         // A lookup that only the catalog answers finds a bundled face.
         assert_eq!(db.by_postscript_name("SourceSans3-Bold"), Some(("Source Sans 3".to_string(), "Bold".to_string())));
-        let added = bundled_in_catalog(&db.catalog);
-        assert!(added > 0, "the first read of the catalog adds the bundled fonts");
         assert!(db.catalog().families().iter().any(|f| f == "Inter"), "font pickers list a bundled family");
         assert_eq!(bundled_in_catalog(db.catalog()), added, "later reads add them no second time");
     }

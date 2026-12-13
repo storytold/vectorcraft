@@ -101,6 +101,40 @@ fn every_view_saves_as_itself() {
     }
 }
 
+#[test]
+fn library_menu_views_survive_redraw_and_reopening() {
+    let mut app = app();
+    let ctx = context();
+    let panel = panel_of(app.run("window.swatchLibrary", json!({"library": "pastels"})).unwrap());
+    let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
+    for (view, label) in View::ALL.into_iter().rev() {
+        let command = menu_entries(&app, &panel)
+            .into_iter()
+            .find_map(|row| match row {
+                MenuEntry::Row { command, label: name, .. } if name == label => Some(command),
+                _ => None,
+            })
+            .expect("library view menu row");
+        app.run(&command.id, command.params).unwrap();
+        draw_frame(&mut app, &ctx, &draw, vec![]);
+        draw_frame(&mut app, &ctx, &draw, vec![]);
+        assert_eq!(settings(&app.ui, "swatches", "pastels").unwrap().view, Some(view), "{label}");
+        if matches!(view, View::SmallThumb | View::MediumThumb) {
+            app.run("window.panel.close", json!({"panel": panel})).unwrap();
+            assert!(!is_open(&app.ui, &panel));
+            let reopened = panel_of(app.run("window.swatchLibrary", json!({"library": "pastels"})).unwrap());
+            assert_eq!(reopened, panel);
+            // A fresh context excludes browser state cached before the close.
+            let reopened_ctx = context();
+            draw_frame(&mut app, &reopened_ctx, &draw, vec![]);
+            assert_eq!(settings(&app.ui, "swatches", "pastels").unwrap().view, Some(view), "{label} after reopening");
+            let state_id = egui::Id::unique(("library-panel-state", &panel));
+            let browser = reopened_ctx.data(|d| d.get_temp::<PresetState<LibraryKey>>(state_id)).expect("the reopened Pastels browser drew");
+            assert_eq!(saved_view(browser.view, browser.zoom), view, "{label} in the reopened browser");
+        }
+    }
+}
+
 fn undo_len(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -912,4 +946,36 @@ fn library_panel_builds_its_rows_once_per_library_and_language() {
     assert_eq!(row_builds() - before, 2, "a new UI language builds the rows again, once");
     let painted = crate::tests_labels::shapes_text(&out);
     assert!(painted.lines().any(|l| l == "Argile 1"), "the rebuilt rows are in the new language: {painted}");
+}
+
+#[test]
+fn a_stable_swatch_library_does_not_prepare_flat_rows_again() {
+    use vectorcraft_color::{Color, Swatch, SwatchGroup};
+
+    let groups: Vec<_> = (0..20)
+        .map(|group| SwatchGroup {
+            name: format!("Group {group}"),
+            swatches: (0..500)
+                .map(|index| Swatch { name: format!("Swatch {group}-{index}"), paint: Paint::solid(Color::BLACK), global: false, spot: false })
+                .collect(),
+        })
+        .collect();
+    let data = json!({"format": "vcswatches", "version": 1, "name": "Many swatches", "groups": groups}).to_string();
+    let mut app = app();
+    let loaded = app.run("swatch.library.load", json!({"name": "Many swatches.vcswatches", "data": data})).unwrap();
+    assert_eq!(loaded["count"], 10_000);
+    app.run("window.swatchLibrary", json!({"library": loaded["library"]})).unwrap();
+    let panel = shown(&app);
+    app.run("ui.libraryPanel", json!({"panel": panel, "view": "smallList"})).unwrap();
+    let ctx = context();
+    let draw = |app: &mut VectorcraftApp, ui: &mut Ui| show(app, ui, &panel);
+    draw_frame(&mut app, &ctx, &draw, vec![]);
+    let prepared = SwatchLibraries::prepared_rows();
+    assert!(prepared >= 10_020);
+
+    for _ in 0..3 {
+        draw_frame(&mut app, &ctx, &draw, vec![]);
+    }
+
+    assert_eq!(SwatchLibraries::prepared_rows() - prepared, 0);
 }

@@ -1,10 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use craft_geom::Shape as _;
 use serde_json::json;
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Shape as _;
 
-use super::super::outline::OVERLAY_MAX_ANCHORS;
+use super::super::outline::{OVERLAY_MAX_ANCHORS, OVERLAY_MAX_EDIT_ANCHORS};
 use super::*;
 
 fn id_of(made: &serde_json::Value) -> NodeId {
@@ -34,7 +34,7 @@ fn scene() -> (VectorcraftApp, NodeId) {
 }
 
 /// The outlines as (colour, path boxes, key box, revision), for comparing before and after a change.
-type Seen = Vec<(Color32, Vec<vectorcraft_geom::Rect>, Option<vectorcraft_geom::Rect>, u64)>;
+type Seen = Vec<(Color32, Vec<craft_geom::Rect>, Option<craft_geom::Rect>, u64)>;
 
 fn seen(app: &VectorcraftApp) -> Seen {
     let st = app.session.active().unwrap();
@@ -152,6 +152,55 @@ fn only_the_chosen_anchors_of_a_partial_selection_are_selected() {
     assert_eq!(marks(&app).selection.anchors, vec![KnotRef::new(0, 2)], "partial: the chosen anchor");
 }
 
+#[test]
+fn selected_segments_render_endpoint_markers_without_overlay_anchor_selection() {
+    let (mut app, curve) = scene();
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    app.session.active_mut().unwrap().selection.segments.insert(curve, [(0, 0), (0, 2)].into_iter().collect());
+
+    let anchors = marks(&app);
+    assert_eq!(anchors.selection.segment, Some(KnotRef::new(0, 0)));
+    assert!(anchors.selection.anchors.is_empty(), "the canvas overlay remains segment-only");
+    assert_eq!(anchors.plain.len(), 1, "only endpoint markers are added without handles");
+    let marked = &anchors.plain[0];
+    assert_eq!(
+        marked.color,
+        Some(Srgba::from(c32(app.session.active().unwrap().doc.layer_color(curve)))),
+        "endpoint markers retain the selected path's layer color"
+    );
+    let NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(curve).unwrap().kind else { panic!("a path") };
+    let expected = [path.subpaths[0].anchors[0].p, path.subpaths[0].anchors[1].p, path.subpaths[0].anchors[2].p, path.subpaths[0].anchors[3].p];
+    let actual: Vec<_> = marked.subpaths.iter().map(|subpath| subpath.knots[0].anchor).collect();
+    assert_eq!(actual, expected, "all selected segments' endpoints are marked");
+    assert_eq!(
+        anchors.plain_selection.others,
+        vec![(curve.0, (0..4).map(|subpath| KnotRef::new(subpath, 0)).collect())],
+        "the visual-only markers identify every selected segment endpoint"
+    );
+}
+
+#[test]
+fn clicking_a_segment_selects_its_endpoint_anchors_in_the_document() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let at = app.canvas_view().unwrap().to_screen(Point::new(180.0, 65.0));
+    let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+    canvas_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    canvas_frame(&mut app, &ctx, vec![button(true)]);
+    canvas_frame(&mut app, &ctx, vec![button(false)]);
+
+    let st = app.session.active().unwrap();
+    assert!(st.selection.segments.get(&curve).is_some_and(|segments| segments.len() == 1 && segments.contains(&(0, 2))));
+    assert_eq!(st.selection.partial(curve).unwrap().iter().copied().collect::<Vec<_>>(), vec![(0, 2), (0, 3)]);
+    let overlay = marks(&app);
+    assert_eq!(overlay.selection.segment, Some(KnotRef::new(0, 2)));
+    assert!(overlay.selection.anchors.is_empty(), "the overlay represents the click as a segment selection");
+}
+
 /// The instance's outline comes from its symbol's art, which is not part of the instance's node.
 #[test]
 fn an_edit_of_a_symbol_outlines_its_instance_again() {
@@ -189,11 +238,7 @@ fn a_selected_clip_group_shows_its_clipping_path_not_its_hidden_art() {
         app.select_tool(tool);
         app.run("select.set", json!({"ids": [group.0]})).unwrap();
         let shown = seen(&app);
-        assert_eq!(
-            shown.iter().map(|o| o.1.clone()).collect::<Vec<_>>(),
-            vec![vec![vectorcraft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)]],
-            "{tool}"
-        );
+        assert_eq!(shown.iter().map(|o| o.1.clone()).collect::<Vec<_>>(), vec![vec![craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)]], "{tool}");
     }
 }
 
@@ -202,7 +247,7 @@ fn the_art_a_clip_group_clips_shows_whole_when_picked() {
     let (mut app, _, wide) = clip_group();
     app.select_tool("groupSelection");
     app.run("select.set", json!({"ids": [wide.0]})).unwrap();
-    assert_eq!(seen(&app)[0].1, vec![vectorcraft_geom::Rect::new(0.0, 0.0, 300.0, 300.0)]);
+    assert_eq!(seen(&app)[0].1, vec![craft_geom::Rect::new(0.0, 0.0, 300.0, 300.0)]);
 }
 
 #[test]
@@ -216,11 +261,7 @@ fn a_clip_group_over_a_huge_path_shows_its_clipping_path() {
     let group = id_of(&app.run("object.clippingMask.make", json!({})).unwrap());
     app.select_tool("selection");
     app.run("select.set", json!({"ids": [group.0]})).unwrap();
-    assert_eq!(
-        seen(&app)[0].1,
-        vec![vectorcraft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)],
-        "the square's outline, not the bounds of the huge art"
-    );
+    assert_eq!(seen(&app)[0].1, vec![craft_geom::Rect::new(100.0, 100.0, 200.0, 200.0)], "the square's outline, not the bounds of the huge art");
     assert_eq!(shown_paths(&marks(&app)).iter().map(|p| p.anchor_count()).sum::<usize>(), 4, "and its four anchors");
 }
 
@@ -241,6 +282,22 @@ fn a_huge_selection_shows_its_bounds_instead_of_every_outline() {
     let st = app.session.active().unwrap();
     assert!(outlines(&app, st)[0].paths[0].elements().len() > 200, "a path of few points is outlined whole");
     assert_eq!(shown_paths(&marks(&app)).len(), 1);
+}
+
+/// Anchors and handles cost far more to draw than outlines: a selection with too many points for them keeps its
+/// outlines but marks no anchors, under the Direct Selection tool too (#10697).
+#[test]
+fn a_selection_with_too_many_points_to_mark_keeps_its_outlines() {
+    let mut app = blank();
+    let points = |n: usize| (0..n).map(|i| format!("L{} {}", 20.0 + 360.0 * i as f64 / n as f64, 100 + (i % 2) * 50)).collect::<String>();
+    app.select_tool("directSelection");
+    app.run("path.create", json!({"d": format!("M20 20 {} Z", points(OVERLAY_MAX_EDIT_ANCHORS + 10))})).unwrap();
+    let st = app.session.active().unwrap();
+    assert!(outlines(&app, st)[0].paths[0].elements().len() > OVERLAY_MAX_EDIT_ANCHORS, "the whole outline, not the bounds");
+    assert!(shown_paths(&marks(&app)).is_empty(), "no anchors");
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("path.create", json!({"d": format!("M20 20 {} Z", points(OVERLAY_MAX_EDIT_ANCHORS - 10))})).unwrap();
+    assert_eq!(shown_paths(&marks(&app)).len(), 1, "fewer points mark their anchors");
 }
 
 #[test]
@@ -338,7 +395,7 @@ fn a_selected_linked_image_is_crossed_and_an_embedded_one_is_not() {
         let key = outlines(&app, st).into_iter().find_map(|o| o.key).unwrap();
         assert_eq!(key.elements(), frame_of(corners(&app, id)).as_slice(), "the key object's outline of {id:?}");
         assert_eq!(
-            outline_of(st, id, ViewHides::default()).unwrap().path.elements(),
+            outline_of(&app.canvas.hover_outline, st, id, ViewHides::default()).unwrap().path.elements(),
             frame_of(corners(&app, id)).as_slice(),
             "the hover outline of {id:?}"
         );
@@ -355,7 +412,7 @@ fn the_overlay_limit_counts_crossing_lines_only_where_they_are_drawn() {
             key: "k".into(),
             width: 10,
             height: 10,
-            xf: vectorcraft_geom::Affine::IDENTITY,
+            xf: craft_geom::Affine::IDENTITY,
             link,
             placement: Default::default(),
             pixels: None,
@@ -396,7 +453,7 @@ fn a_selected_group_leaves_its_hidden_members_unmarked() {
         let st = app.session.active().unwrap();
         let outlined: Vec<Vec<PathEl>> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.elements().to_vec()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(st, group, ViewHides::of(app)).map(|h| h.path.elements().to_vec());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.elements().to_vec());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app, &[]);
@@ -427,9 +484,9 @@ fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
     let shown = |app: &mut VectorcraftApp| {
         app.run("select.set", json!({"ids": [group.0]})).unwrap();
         let st = app.session.active().unwrap();
-        let outlined: Vec<vectorcraft_geom::Rect> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.bounding_box()).collect();
+        let outlined: Vec<craft_geom::Rect> = outlines(app, st).into_iter().flat_map(|o| o.paths).map(|p| p.bounding_box()).collect();
         let anchored = shown_paths(&marks(app)).iter().map(|p| p.anchor_count()).collect::<Vec<_>>();
-        let hovered = outline_of(st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
+        let hovered = outline_of(&app.canvas.hover_outline, st, group, ViewHides::of(app)).map(|h| h.path.bounding_box());
         (outlined, anchored, hovered)
     };
     let both = shown(&mut app);
@@ -450,11 +507,11 @@ fn a_selected_group_leaves_out_its_guides_while_guides_are_hidden() {
 #[test]
 fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
     use super::super::outline::{node_outline, too_many_anchors, too_many_marks};
+    use craft_geom::SubPath;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, LayerColor, Node};
-    use vectorcraft_geom::SubPath;
-    let rect = |id: u64, r: vectorcraft_geom::Rect| Node::path(NodeId(id), vectorcraft_geom::shapes::rectangle(r), Appearance::default());
-    let path = Arc::new(rect(2, vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
+    let rect = |id: u64, r: craft_geom::Rect| Node::path(NodeId(id), craft_geom::shapes::rectangle(r), Appearance::default());
+    let path = Arc::new(rect(2, craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)));
     let points: Vec<Point> = (0..=OVERLAY_MAX_ANCHORS).map(|i| Point::new(i as f64, 0.0)).collect();
     let mut many = Node::path(NodeId(3), PathData::single(SubPath::polyline(&points, false)), Appearance::default());
     let mut template = Node::layer(NodeId(4), "Template", LayerColor::Preset(1));
@@ -487,7 +544,7 @@ fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
     }
     assert!(wrong.is_empty(), "the marks count only what the view draws: {wrong:?}");
     // A compound path made into a guide draws every path, so each stays outlined while the guides are hidden.
-    let guide_rect = |id: u64, r: vectorcraft_geom::Rect| {
+    let guide_rect = |id: u64, r: craft_geom::Rect| {
         let mut n = rect(id, r);
         if let NodeKind::Path { guide, .. } = &mut n.kind {
             *guide = true;
@@ -498,10 +555,10 @@ fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
         NodeId(7),
         NodeKind::Compound {
             children: vec![
-                guide_rect(8, vectorcraft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)),
-                guide_rect(9, vectorcraft_geom::Rect::new(30.0, 30.0, 70.0, 70.0)),
+                guide_rect(8, craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)),
+                guide_rect(9, craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0)),
             ],
-            rule: vectorcraft_geom::FillRule::EvenOdd,
+            rule: craft_geom::FillRule::EvenOdd,
         },
     );
     let contours = |hides| node_outline(&compound, &symbols, hides).elements().iter().filter(|e| matches!(e, PathEl::MoveTo(_))).count();
@@ -513,16 +570,12 @@ fn the_marks_leave_out_template_layers_and_guides_the_view_hides() {
 #[test]
 fn the_overlay_limit_leaves_out_hidden_members() {
     use super::super::outline::{too_many_anchors, too_many_marks};
+    use craft_geom::SubPath;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, LayerColor, Node};
-    use vectorcraft_geom::SubPath;
     let points: Vec<Point> = (0..=OVERLAY_MAX_ANCHORS).map(|i| Point::new(i as f64, 0.0)).collect();
     let many = Arc::new(Node::path(NodeId(2), PathData::single(SubPath::polyline(&points, false)), Appearance::default()));
-    let few = Arc::new(Node::path(
-        NodeId(3),
-        vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)),
-        Appearance::default(),
-    ));
+    let few = Arc::new(Node::path(NodeId(3), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default()));
     let mut wrong = vec![];
     for visible in [true, false] {
         let mut member = (*many).clone();
@@ -665,6 +718,38 @@ fn hovered(app: &VectorcraftApp, still: bool) -> bool {
 }
 
 #[test]
+fn the_hover_outline_is_rebuilt_only_when_its_source_changes() {
+    let cache = HoverOutlineCache::default();
+    let key = |doc, object, templates_hidden, guides_hidden| HoverOutlineKey { doc, object, templates_hidden, guides_hidden };
+    let builds = std::cell::Cell::new(0);
+    let build = || {
+        builds.set(builds.get() + 1);
+        Some(Hovered { path: BezPath::new(), color: Color32::WHITE })
+    };
+
+    for changed in [
+        ((1, 1), NodeId(2), false, false),
+        ((1, 1), NodeId(3), false, false),
+        ((1, 2), NodeId(3), false, false),
+        ((2, 2), NodeId(3), false, false),
+        ((2, 2), NodeId(3), true, false),
+        ((2, 2), NodeId(3), true, true),
+    ] {
+        let (doc, object, templates, guides) = changed;
+        let before = builds.get();
+        assert!(cache.resolve(key(doc, object, templates, guides), build).is_some());
+        assert!(cache.resolve(key(doc, object, templates, guides), build).is_some());
+        assert_eq!(builds.get(), before + 1, "staying over the same object reuses its outline");
+    }
+
+    let excluded = key((3, 2), NodeId(3), false, false);
+    assert!(cache.resolve(excluded, || None).is_none());
+    assert!(cache.resolve(key((3, 2), NodeId(3), false, false), build).is_none(), "a skipped outline is also reused");
+    cache.clear();
+    assert!(cache.resolve(key((3, 2), NodeId(3), false, false), build).is_some(), "leaving the canvas releases the kept outline");
+}
+
+#[test]
 fn hover_outlines_the_object_under_the_pointer_unless_something_hides_it() {
     let mut app = hover_scene();
     assert!(hovered(&app, true));
@@ -692,19 +777,19 @@ const NO_KEYS: Mods = Mods { shift: false, alt: false, cmd: false, ctrl: false, 
 
 /// The box of the hover outline at `at` with `held` keys down, as the canvas finds it: the tool whose marks show
 /// (with Cmd, the selection tool a press there borrows), then that tool's outline.
-fn outline_box(app: &mut VectorcraftApp, at: Point, held: Mods) -> Option<vectorcraft_geom::Rect> {
+fn outline_box(app: &mut VectorcraftApp, at: Point, held: Mods) -> Option<craft_geom::Rect> {
     let view = app.view_info();
     let tool = app.session.hover_tool_at(Some(at), &held, view);
-    hover_target(app, tool, at, held, 1.0, true).map(|h| h.path.bounding_box())
+    hover_target(app, tool, at, held, 1.0, true).map(|(h, _)| h.path.bounding_box())
 }
 
 /// Whether two boxes agree to within a point.
-fn same_box(a: Option<vectorcraft_geom::Rect>, b: vectorcraft_geom::Rect) -> bool {
+fn same_box(a: Option<craft_geom::Rect>, b: craft_geom::Rect) -> bool {
     a.is_some_and(|a| (a.x0 - b.x0).abs() < 1.0 && (a.y0 - b.y0).abs() < 1.0 && (a.x1 - b.x1).abs() < 1.0 && (a.y1 - b.y1).abs() < 1.0)
 }
 
-fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> vectorcraft_geom::Rect {
-    vectorcraft_geom::Rect::new(x0, y0, x1, y1)
+fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> craft_geom::Rect {
+    craft_geom::Rect::new(x0, y0, x1, y1)
 }
 
 /// A rectangle filled with `color`, its id.
@@ -841,6 +926,124 @@ fn eyedropper_hover_outline_is_the_object_the_click_acts_on() {
     assert_ne!(fill(&app, front), fill(&app, target));
 }
 
+/// With a pick armed for a stop of the gradient the Shape Builder paints with, the Eyedropper's hover object is the
+/// object a click samples into that stop, and none once a preview shows no stop, since the click then switches back
+/// to the Shape Builder without sampling. The preview changes neither the document nor the selected stop.
+#[test]
+fn eyedropper_hover_object_follows_the_stop_a_preview_shows() {
+    let mut app = blank();
+    let source = filled(&mut app, 100.0, 100.0, 100.0, 100.0, "#ff0000");
+    app.select_tool("shapeBuilder");
+    app.run("paint.editGradient", json!({"stroke": false, "kind": "linear"})).unwrap();
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    app.select_tool("eyedropper");
+    app.session.set_tool_option("stop", &json!("shapeBuilder"));
+    let over = Point::new(150.0, 150.0);
+    let hovered = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        hover_object_at(app, over, NO_KEYS, view).map(|t| t.id)
+    };
+    app.session.begin_interaction("Gradient").unwrap();
+    assert_eq!(hovered(&mut app), Some(source), "the click samples the rectangle into the stop");
+    assert!(app.session.preview_stop(None));
+    assert_eq!(app.session.selected_stop(), Some(1), "the selected stop stays");
+    assert_eq!(hovered(&mut app), None, "with no stop shown the click switches back");
+}
+
+thread_local! {
+    /// How many times the canvas looked for a tool's hover object ([`hover_object_at`]).
+    pub(super) static HOVERS_FOUND: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Two horizontal lines, 100 points apart, none selected, with the Type tool chosen: the upper line and the lower one.
+fn two_lines() -> (VectorcraftApp, NodeId, NodeId) {
+    let mut app = blank();
+    let mut line = |y: u32| id_of(&app.run("path.create", json!({"d": format!("M100 {y} L300 {y}")})).unwrap());
+    let ids = (line(100), line(200));
+    app.run("select.none", json!({})).unwrap();
+    app.select_tool("type");
+    (app, ids.0, ids.1)
+}
+
+/// The Type tools outline the path their click would use whatever Smart Guides, Object Highlighting and the snapping
+/// options say, also when it is selected and while the view moves, with an arrow to the pointer's side when the type
+/// goes along it. The outline follows the tool the keys held switch to, and choosing another tool.
+#[test]
+fn type_tools_outline_the_path_the_click_uses_without_smart_guides() {
+    let (mut app, upper, _) = two_lines();
+    app.ui.view.smart_guides = false;
+    app.ui.view.snap_to_grid = true;
+    app.session.prefs.object_highlighting = false;
+    let shown = |app: &mut VectorcraftApp, at: (f64, f64), held: Mods| {
+        let view = app.view_info();
+        let tool = app.session.hover_tool_at(Some(at.into()), &held, view);
+        let (h, arrow) = hover_target(app, tool, at.into(), held, 1.0, false)?;
+        Some((h.path.bounding_box(), arrow.map(|a| a.bounding_box().center().y)))
+    };
+    let (above, below) = ((200.0, 98.0), (200.0, 102.0));
+    for selected in [false, true] {
+        app.run("select.set", json!({"ids": if selected { vec![upper.0] } else { vec![] }})).unwrap();
+        let (outline, arrow) = shown(&mut app, above, NO_KEYS).expect("the upper line");
+        assert!(same_box(Some(outline), rect(100.0, 100.0, 300.0, 100.0)), "{outline:?}");
+        assert!(arrow.unwrap() < 100.0, "the arrow points up");
+        assert!(shown(&mut app, below, NO_KEYS).unwrap().1.unwrap() > 100.0, "the arrow points down");
+    }
+    let (outline, _) = shown(&mut app, (200.0, 198.0), NO_KEYS).expect("the lower line");
+    assert!(same_box(Some(outline), rect(100.0, 200.0, 300.0, 200.0)), "{outline:?}");
+    assert!(shown(&mut app, (200.0, 150.0), NO_KEYS).is_none(), "the click there makes point type");
+    assert!(shown(&mut app, above, held(false, false, false, true)).is_none(), "Space pans the view");
+    // Area Type has no use for an open path; Alt makes it Type on a Path, and choosing that tool does too.
+    app.select_tool("areaType");
+    assert!(shown(&mut app, above, NO_KEYS).is_none());
+    assert!(shown(&mut app, above, held(false, true, false, false)).is_some());
+    assert!(shown(&mut app, above, NO_KEYS).is_none());
+    app.select_tool("typeOnPath");
+    assert!(shown(&mut app, above, NO_KEYS).is_some(), "the tool changed and the pointer did not move");
+}
+
+/// On the canvas, the outline shows with the pointer near a path, is found once while the pointer rests and again after
+/// an edit, and goes when the pointer leaves the path or the canvas.
+#[test]
+fn the_type_hover_outline_follows_the_pointer_and_the_document() {
+    let (mut app, upper, _) = two_lines();
+    let ctx = crate::testing::ui_context();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let color = c32(app.session.active().unwrap().doc.layer_color(upper));
+    // How many lines a frame paints in the layer's color.
+    let lines = |out: &egui::FullOutput| {
+        let shapes = crate::tests::labels::flat_painted_shapes(&out.shapes);
+        let drawn = |s: &egui::Shape| match s {
+            egui::Shape::Path(p) => p.stroke.color == egui::epaint::ColorMode::Solid(color),
+            egui::Shape::LineSegment { stroke, .. } => stroke.color == color,
+            _ => false,
+        };
+        shapes.iter().filter(|s| drawn(s)).count()
+    };
+    let hover = |app: &mut VectorcraftApp, at: (f64, f64)| {
+        let at = app.canvas_view().unwrap().to_screen(at.into());
+        canvas_frame(app, &ctx, vec![egui::Event::PointerMoved(at)]);
+        lines(&canvas_frame(app, &ctx, vec![]))
+    };
+    assert_eq!(hover(&mut app, (200.0, 150.0)), 0, "away from the paths");
+    assert!(hover(&mut app, (200.0, 98.0)) > 0, "near the upper line");
+    let found = |app: &mut VectorcraftApp| {
+        let before = HOVERS_FOUND.with(std::cell::Cell::get);
+        for _ in 0..5 {
+            canvas_frame(app, &ctx, vec![]);
+        }
+        HOVERS_FOUND.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(found(&mut app), 0, "the pointer rests");
+    app.session.prefs.type_selection_by_path_only ^= true;
+    assert_eq!(found(&mut app), 1, "what a click hits changed");
+    app.run("object.hide", json!({"ids": [upper.0]})).unwrap();
+    assert_eq!(found(&mut app), 1, "the document changed");
+    assert_eq!(lines(&canvas_frame(&mut app, &ctx, vec![])), 0, "the path under the pointer is hidden");
+    assert!(hover(&mut app, (200.0, 198.0)) > 0, "near the lower line");
+    canvas_frame(&mut app, &ctx, vec![egui::Event::PointerGone]);
+    assert_eq!(lines(&canvas_frame(&mut app, &ctx, vec![])), 0, "the pointer left the canvas");
+}
+
 #[test]
 fn a_group_of_too_many_paths_has_no_hover_outline_and_a_key_outline_of_its_bounds() {
     let mut app = blank();
@@ -883,6 +1086,229 @@ fn anchor_size_scales_anchors_and_handles() {
     assert_eq!((large.anchor_size, large.handles), (Some(ANCHOR_AT_DEFAULT_SIZE + 4.0), HandleStyle::Large));
     assert_eq!(options(99, "solid").anchor_size, Some(ANCHOR_AT_DEFAULT_SIZE + 4.0), "Size stays within 1–7");
     assert_eq!(options(3, "solid").handles, HandleStyle::Solid);
+}
+
+/// The anchor squares and the handle-end dots `mark_shapes` draws for the marks of `app`'s selection under `look`,
+/// each mark's fill and edge as two shapes, on a canvas of `rect` in a view that shows the document's points unchanged.
+/// Each mark must have a larger halo behind it; the returned shapes contain its fill and edge.
+fn squares_and_dots_in(app: &VectorcraftApp, look: &MarkLook, rect: Rect) -> (Vec<egui::epaint::RectShape>, Vec<egui::epaint::CircleShape>) {
+    let anchors = marks(app);
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0));
+    let view = CanvasView::new(screen, Point::new(500.0, 500.0), 1.0);
+    let mut shapes = Vec::new();
+    for set in mark_sets(&anchors) {
+        mark_shapes(&mut shapes, &set, &view, rect, look, None);
+    }
+    let square_edges: Vec<_> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Rect(r) if r.stroke.width > 0.0 => Some(r.rect),
+            _ => None,
+        })
+        .collect();
+    let dot_edges: Vec<_> = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Circle(c) if c.stroke.width > 0.0 => Some((c.center, c.radius)),
+            _ => None,
+        })
+        .collect();
+    for edge in &square_edges {
+        assert!(
+            shapes
+                .iter()
+                .any(|s| matches!(s, Shape::Rect(r) if r.fill == look.halo && r.stroke == Stroke::NONE && r.rect == edge.expand(look.halo_width)))
+        );
+    }
+    for (center, radius) in &dot_edges {
+        assert!(
+            shapes.iter().any(
+                |s| matches!(s, Shape::Circle(c) if c.fill == look.halo && c.stroke == Stroke::NONE && c.center == *center && (c.radius - radius - look.thin - look.halo_width).abs() < 1e-5)
+            )
+        );
+    }
+    let squares = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Rect(r) if square_edges.contains(&r.rect) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    let dots = shapes
+        .iter()
+        .filter_map(|s| match s {
+            Shape::Circle(c) if dot_edges.contains(&(c.center, c.radius)) => Some(*c),
+            _ => None,
+        })
+        .collect();
+    (squares, dots)
+}
+
+/// Halos extend by the requested width beyond the tessellated mark, for joined and separate fill/stroke shapes.
+#[test]
+fn anchor_and_handle_halos_have_the_requested_width_outside_the_stroke() {
+    let (mut app, _) = scene();
+    app.select_tool("directSelection");
+    let anchors = marks(&app);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1000.0));
+    let view = CanvasView::new(screen, Point::new(500.0, 500.0), 1.0);
+    for thin in [0.0, 2.0] {
+        for width in [0.0, 1.5] {
+            let look = MarkLook { thin, halo_width: width, halo: Color32::RED, ..mark_look(20.0) };
+            for joins in [None, Joins::of(1.0, &egui::epaint::TessellationOptions::default(), 1.0)] {
+                let mut shapes = Vec::new();
+                for set in mark_sets(&anchors) {
+                    mark_shapes(&mut shapes, &set, &view, screen, &look, joins);
+                }
+                let (mut squares, mut circles) = (0, 0);
+                // Disable feathering and pixel snapping to measure the geometric painted boundary.
+                let options = egui::epaint::TessellationOptions { feathering: false, round_rects_to_pixels: false, ..Default::default() };
+                let bounds = |shapes: &[Shape]| {
+                    let mut tessellator = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new());
+                    let mut mesh = egui::Mesh::default();
+                    for shape in shapes {
+                        tessellator.tessellate_shape(shape.clone(), &mut mesh);
+                    }
+                    assert!(!mesh.is_empty(), "the measured shape paints geometry");
+                    mesh.calc_bounds()
+                };
+                for (i, pair) in shapes.windows(2).enumerate() {
+                    let (kind, stroke) = match (&pair[0], &pair[1]) {
+                        (Shape::Rect(halo), Shape::Rect(mark)) if halo.fill == look.halo => {
+                            squares += 1;
+                            ("square", mark.stroke)
+                        }
+                        (Shape::Circle(halo), Shape::Circle(mark)) if halo.fill == look.halo => {
+                            circles += 1;
+                            ("circle", mark.stroke)
+                        }
+                        _ => continue,
+                    };
+                    // Without joined painting the next shape supplies the mark's separate stroke.
+                    let end = i + if stroke == Stroke::NONE && thin > 0.0 { 3 } else { 2 };
+                    let expected = bounds(&shapes[i + 1..end]).expand(width);
+                    let halo = bounds(&shapes[i..i + 1]);
+                    assert!(
+                        (halo.min - expected.min).length() < 1e-4 && (halo.max - expected.max).length() < 1e-4,
+                        "the {kind} halo extends beyond the tessellated stroke: {thin}, {width}: {halo:?} vs {expected:?}"
+                    );
+                }
+                assert!(squares > 0 && circles > 0, "both anchors and handle ends were checked");
+            }
+        }
+    }
+}
+
+/// [`squares_and_dots_in`] on a canvas of the whole view.
+fn squares_and_dots(app: &VectorcraftApp, look: &MarkLook) -> (Vec<egui::epaint::RectShape>, Vec<egui::epaint::CircleShape>) {
+    squares_and_dots_in(app, look, Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0)))
+}
+
+/// A look with the theme's handle ends 6 and 8 pt across, a 1 pt white halo, and `reach`.
+fn mark_look(reach: f32) -> MarkLook {
+    MarkLook {
+        line: Color32::BLACK,
+        fill: Color32::WHITE,
+        edge: Color32::BLACK,
+        halo: Color32::WHITE,
+        halo_width: 1.0,
+        anchor: 6.0,
+        large: 8.0,
+        thin: 1.0,
+        medium: 2.0,
+        thick: 3.0,
+        reach,
+    }
+}
+
+// The handle end of another path's selected anchor that lies off the canvas still draws while its dot, sized with the
+// anchors, reaches onto it: at Size 7 a Large end is 12 pt across, so its center 7 pt left of the canvas is within its
+// half side, edge and feathered point of it, though not within the theme's large handle end's. Its halo ring reaches
+// one point further, so a center 8.5 pt off still draws. The same holds for the edited path's own handle end.
+#[test]
+fn another_paths_large_handle_end_just_off_the_canvas_draws() {
+    let (mut app, curve) = scene();
+    app.session.prefs.anchor_size = 7;
+    app.session.prefs.handle_style = "large".into();
+    app.session.prefs.show_handles_multiple_anchors = true;
+    app.select_tool("directSelection");
+    let other = id_of(&app.run("path.create", json!({"d": "M300 300 C330 300 360 330 360 360"})).unwrap());
+    app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    app.run("select.anchors", json!({"id": other.0, "anchors": [[0, 0]], "mode": "add"})).unwrap();
+    let look = mark_look(2.0);
+    let ends_at = |dots: &[egui::epaint::CircleShape]| dots.iter().filter(|d| d.center == egui::pos2(330.0, 300.0)).count();
+    let (_, all) = squares_and_dots(&app, &look);
+    assert!(ends_at(&all) > 0, "on the whole canvas, the other path's out handle end at (330, 300) draws");
+    let (_, beside) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(337.0, 200.0), egui::pos2(600.0, 400.0)));
+    assert_eq!(ends_at(&beside), ends_at(&all), "7 pt off the canvas, the end still reaches onto it");
+    let (_, ring) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(338.5, 200.0), egui::pos2(600.0, 400.0)));
+    assert_eq!(ends_at(&ring), ends_at(&all), "8.5 pt off the canvas, the end's halo still reaches onto it");
+    let (_, far) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(345.0, 200.0), egui::pos2(600.0, 400.0)));
+    assert_eq!(ends_at(&far), 0, "15 pt off the canvas, it does not");
+
+    app.run("select.anchors", json!({"id": other.0, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    let (_, all) = squares_and_dots(&app, &look);
+    assert!(ends_at(&all) > 0, "on the whole canvas, the edited path's out handle end at (330, 300) draws");
+    let (_, beside) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(337.0, 200.0), egui::pos2(600.0, 400.0)));
+    assert_eq!(ends_at(&beside), ends_at(&all), "7 pt off the canvas, the edited path's end still reaches onto it");
+    let (_, ring) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(338.5, 200.0), egui::pos2(600.0, 400.0)));
+    assert_eq!(ends_at(&ring), ends_at(&all), "8.5 pt off the canvas, the edited path's halo still reaches onto it");
+    let (_, far) = squares_and_dots_in(&app, &look, Rect::from_min_max(egui::pos2(345.0, 200.0), egui::pos2(600.0, 400.0)));
+    assert_eq!(ends_at(&far), 0, "15 pt off the canvas, the edited path's end does not");
+}
+
+// Selection & Anchor Display › Size sizes the direction handles' ends with the anchors: a Solid or Hollow end is as
+// wide as an anchor square at every Size, and a Large end is bigger than the anchors as the theme's large handle end is
+// than its small one. Solid and Large ends are solid dots in the color of the path's selected anchors, Hollow ends
+// take the look's fill as the unselected anchors do.
+#[test]
+fn handle_ends_follow_the_anchor_size_and_the_handle_style() {
+    let (mut app, curve) = scene();
+    let look = mark_look(20.0);
+    app.session.prefs.show_handles_multiple_anchors = true;
+    let mut draw = |size: u32, style: &str| {
+        app.session.prefs.anchor_size = size;
+        app.session.prefs.handle_style = style.into();
+        app.select_tool("directSelection");
+        app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1], [0, 2]], "mode": "set"})).unwrap();
+        squares_and_dots(&app, &look)
+    };
+    let filled = |fill: Color32| fill != Color32::TRANSPARENT;
+    let mut widths = Vec::new();
+    for size in [1, 3, 7] {
+        for style in ["solid", "hollow", "large"] {
+            let (squares, dots) = draw(size, style);
+            assert!(!squares.is_empty() && !dots.is_empty(), "Size {size}, {style}: anchors and handle ends are drawn");
+            let anchor = squares[0].rect.width();
+            assert!(squares.iter().all(|s| s.rect.width() == anchor && s.rect.height() == anchor), "Size {size}, {style}: one anchor side");
+            let end = dots[0].radius * 2.0;
+            assert!(dots.iter().all(|d| d.radius * 2.0 == end), "Size {size}, {style}: one handle end side");
+            if style == "large" {
+                assert!(end > anchor, "Size {size}: Large handle ends are bigger than the anchors ({end} and {anchor})");
+                assert!((end / anchor - look.large / look.anchor).abs() < 1e-5, "Size {size}: Large ends grow with the anchors");
+            } else {
+                assert_eq!(end, anchor, "Size {size}, {style}: handle ends are as wide as the anchors");
+            }
+            let selected: Vec<Color32> = squares.iter().map(|s| s.fill).filter(|f| filled(*f) && *f != look.fill).collect();
+            assert!(!selected.is_empty(), "Size {size}, {style}: the selected anchors are drawn filled");
+            let ends: Vec<Color32> = dots.iter().map(|d| d.fill).filter(|f| filled(*f)).collect();
+            let want = if style == "hollow" { look.fill } else { selected[0] };
+            assert!(!ends.is_empty() && ends.iter().all(|f| *f == want), "Size {size}, {style}: handle ends filled {ends:?}, wanted {want:?}");
+            widths.push((size, style, end));
+        }
+    }
+    for style in ["solid", "hollow", "large"] {
+        let at = |size: u32| widths.iter().find(|w| w.0 == size && w.1 == style).map(|w| w.2).unwrap_or_default();
+        assert!(at(1) < at(3) && at(3) < at(7), "{style}: handle ends grow with Size ({}, {}, {})", at(1), at(3), at(7));
+    }
+}
+
+// A theme whose small handle end is 0 gives Large ends the anchor's side instead of an infinite one.
+#[test]
+fn large_handle_ends_keep_the_anchor_side_when_the_theme_gives_no_small_end() {
+    assert_eq!(handle_end_side(HandleStyle::Large, 5.0, 0.0, 8.0), 5.0);
+    assert_eq!(handle_end_side(HandleStyle::Large, 5.0, -2.0, 8.0), 5.0, "a negative small end counts as none");
+    assert_eq!(handle_end_side(HandleStyle::Large, 5.0, 4.0, 8.0), 10.0, "with a small end, Large grows with the theme's ratio");
 }
 
 /// Anchors are a point smaller under the selection tools that move objects than under the tools that edit anchors,
@@ -1014,7 +1440,48 @@ fn canvas_shapes(app: &mut VectorcraftApp, ctx: &egui::Context, overlay: bool) -
     let out = canvas_frame(app, ctx, vec![]);
     OVERLAY_MARKS.with(|on| on.set(false));
     RAW_MARKS.with(|on| on.set(false));
-    crate::tests::labels::flat_painted_shapes(&out.shapes)
+    // A placeholder that was never filled paints nothing.
+    crate::tests::labels::flat_painted_shapes(&out.shapes).into_iter().filter(|shape| !matches!(shape, egui::Shape::Noop)).collect()
+}
+
+/// `marks` with each run of shapes that `overlay` paints as one kept mesh replaced by that run tessellated into one
+/// mesh, as `Draw::kept_mesh` tessellates it: the context's options, no font atlas discs and no clip. A run ends where
+/// its mesh reaches the vertex count of the overlay's mesh at the same place; anything else is left as it was. Also
+/// returns how many runs of more than one shape became a mesh.
+fn kept_like(overlay: &[egui::Shape], marks: Vec<egui::Shape>, ctx: &egui::Context) -> (Vec<egui::Shape>, usize) {
+    let options = ctx.tessellation_options(|options| *options);
+    let mut marks = marks.into_iter().peekable();
+    let mut out = Vec::new();
+    let mut runs = 0;
+    for shape in overlay {
+        // A mesh both frames paint is compared as it is.
+        let both = matches!(marks.peek(), Some(egui::Shape::Mesh(_)));
+        let egui::Shape::Mesh(kept) = shape else {
+            out.extend(marks.next());
+            continue;
+        };
+        if both {
+            out.extend(marks.next());
+            continue;
+        }
+        let mut tessellator = egui::epaint::Tessellator::new(ctx.pixels_per_point(), options, [1, 1], Vec::new());
+        let mut mesh = egui::Mesh::default();
+        let mut run = Vec::new();
+        while mesh.vertices.len() < kept.vertices.len()
+            && let Some(next) = marks.next()
+        {
+            run.push(next.clone());
+            tessellator.tessellate_shape(next, &mut mesh);
+        }
+        if mesh.vertices.len() == kept.vertices.len() {
+            runs += usize::from(run.len() > 1);
+            out.push(egui::Shape::Mesh(std::sync::Arc::new(mesh)));
+        } else {
+            out.extend(run);
+        }
+    }
+    out.extend(marks);
+    (out, runs)
 }
 
 /// A canvas app with one curve, the task bar off and every frame drawn on this thread.
@@ -1026,41 +1493,86 @@ fn canvas_app() -> (VectorcraftApp, NodeId) {
     (app, curve)
 }
 
-// The anchor marks paint the shapes `BezierOverlay` paints for the same marks: under the Selection tool, Direct
-// Selection with a partial selection, a selected segment and the Curvature tool, with handles shown for one anchor or
-// for every selected anchor, each handle style, and the Path Options color and thickness on paths without a color.
+// Apart from halos measured from each mark's outer edge, anchor marks paint the shapes `BezierOverlay` paints:
+// under Selection, Direct Selection with a partial selection, a selected segment and Curvature, with handles shown
+// for one or every selected anchor, and the Path Options color and thickness on paths without a color.
 #[test]
 fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
     let (mut app, curve) = scene();
     let ctx = crate::testing::ui_context();
-    let compare = |app: &mut VectorcraftApp, case: &str, change: &dyn Fn(&mut Anchors)| {
+    let compare = |app: &mut VectorcraftApp, case: &str, extra_marks: usize, change: &dyn Fn(&mut Anchors)| {
         canvas_frame(app, &ctx, vec![]);
         if let Some(marks) = app.canvas.selection_marks.as_mut() {
             change(&mut marks.anchors);
         }
         let overlay = canvas_shapes(app, &ctx, true);
-        let marks = canvas_shapes(app, &ctx, false);
-        assert!(overlay.len() > 20, "{case}: the overlay painted the marks ({} shapes)", overlay.len());
-        let differs = overlay.iter().zip(&marks).position(|(a, b)| a != b);
-        assert!(
-            overlay == marks,
-            "{case}: {} shapes from the overlay, {} from the marks, first difference at {differs:?}",
-            overlay.len(),
-            marks.len()
-        );
+        // The pinned overlay sizes halos as if strokes were centered. Check the corrected outer-edge extents,
+        // then express only those halos in its old dimensions for the exact comparison of the remaining geometry.
+        let mut raw = canvas_shapes(app, &ctx, false);
+        let marks = app.canvas.selection_marks.as_ref().unwrap();
+        let key = marks.mesh.borrow().as_ref().unwrap().key;
+        let look = key.look;
+        // A Rect's computed center can round differently for different sides. Rebuild each reference halo from
+        // the original screen point, before rectangle construction and pixel rounding, as the overlay does.
+        let mut square_halos = Vec::new();
+        for set in mark_sets(&marks.anchors) {
+            let side = mark_sides(set.options, &look)[0];
+            for knot in set.paths.iter().flat_map(|path| &path.subpaths).flat_map(|sub| &sub.knots) {
+                let at = key.view.to_screen(knot.anchor);
+                let square = |side| Rect::from_center_size(at, egui::Vec2::splat(side));
+                square_halos.push((square(side), square(side + 2.0 * look.halo_width), square(side + look.thin + 2.0 * look.halo_width)));
+            }
+        }
+        let mut halos = 0;
+        for i in 0..raw.len().saturating_sub(1) {
+            let (before, after) = raw.split_at_mut(i + 1);
+            match (&mut before[i], &after[0]) {
+                (Shape::Rect(halo), Shape::Rect(mark)) if halo.fill == look.halo && halo.stroke == Stroke::NONE && mark.stroke.width > 0.0 => {
+                    if let Some((_, correct, legacy)) = square_halos.iter().find(|(square, _, _)| *square == mark.rect) {
+                        assert_eq!(halo.rect, *correct, "{case}: a halo outside an inside square stroke");
+                        halo.rect = *legacy;
+                        halos += 1;
+                    }
+                }
+                (Shape::Circle(halo), Shape::Circle(mark))
+                    if halo.fill == look.halo && halo.stroke == Stroke::NONE && mark.stroke.width > 0.0 && halo.center == mark.center =>
+                {
+                    assert!((halo.radius - mark.radius - mark.stroke.width - look.halo_width).abs() < 1e-5, "{case}: a halo outside a circle stroke");
+                    halo.radius = (2.0 * mark.radius + look.thin + 2.0 * look.halo_width) / 2.0;
+                    halos += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(halos > 0, "{case}: compared corrected halos");
+        // The overlay paints its anchors and handles as one kept mesh, the marks paint them one shape at a time.
+        let (marks, runs) = kept_like(&overlay, raw, &ctx);
+        assert!(runs > 0, "{case}: the overlay painted the marks as a kept mesh ({} shapes)", overlay.len());
+        let mut remaining = marks;
+        for shape in &overlay {
+            let Some(index) = remaining.iter().position(|mark| mark == shape) else {
+                panic!("{case}: the marks did not paint an overlay shape");
+            };
+            let _ = remaining.remove(index);
+        }
+        assert_eq!(remaining.len(), extra_marks, "{case}: unexpected extra selection marks");
     };
     let same = |_: &mut Anchors| {};
     app.select_tool("selection");
-    compare(&mut app, "the Selection tool", &same);
-    for (multiple, style) in [(true, "solid"), (false, "hollow"), (true, "large")] {
+    compare(&mut app, "the Selection tool", 0, &same);
+    // The overlay at the pinned craft-libs draws every handle end at the theme's small handle end and fills it white
+    // under every handle style, where the marks size the ends with the anchors and fill Solid and Large ends with the
+    // path's color (`handle_ends_follow_the_anchor_size_and_the_handle_style`). So the two are compared with Hollow
+    // handles at Size 4, where the anchors are as wide as the theme's small handle end (6 pt in both size sets).
+    for (multiple, style) in [(true, "hollow"), (false, "hollow")] {
         app.session.prefs.show_handles_multiple_anchors = multiple;
         app.session.prefs.handle_style = style.into();
-        app.session.prefs.anchor_size = 5;
+        app.session.prefs.anchor_size = 4;
         app.select_tool("directSelection");
         app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1], [0, 2]], "mode": "set"})).unwrap();
-        compare(&mut app, &format!("Direct Selection, multiple {multiple}, {style}"), &same);
+        compare(&mut app, &format!("Direct Selection, multiple {multiple}, {style}"), 0, &same);
         app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 2]], "mode": "set"})).unwrap();
-        compare(&mut app, &format!("one anchor, multiple {multiple}, {style}"), &same);
+        compare(&mut app, &format!("one anchor, multiple {multiple}, {style}"), 0, &same);
     }
     // A segment selected in place keeps the revision, so the kept marks are dropped to build them again.
     let pick_segment = |app: &mut VectorcraftApp| {
@@ -1068,10 +1580,10 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
         app.canvas.selection_marks = None;
     };
     pick_segment(&mut app);
-    compare(&mut app, "a selected segment", &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
+    compare(&mut app, "a selected segment", 0, &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
     app.session.active_mut().unwrap().selection.segments.clear();
     app.run("select.all", json!({})).unwrap();
-    compare(&mut app, "every handle", &|anchors| anchors.handles = HandlesShown::All);
+    compare(&mut app, "every handle", 0, &|anchors| anchors.handles = HandlesShown::All);
     let options = |anchors: &mut Anchors| {
         anchors.options.color = Some([10, 200, 30]);
         anchors.options.thickness = Some(3.0);
@@ -1079,20 +1591,210 @@ fn the_anchor_marks_paint_what_the_bezier_overlay_paints() {
             path.color = None;
         }
     };
-    compare(&mut app, "the Path Options color and thickness", &options);
+    compare(&mut app, "the Path Options color and thickness", 0, &options);
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     app.select_tool("directSelection");
     pick_segment(&mut app);
-    compare(&mut app, "a selected segment with a thickness", &options);
-    compare(&mut app, "paths without a color", &|anchors| {
+    for style in ["hollow", "solid"] {
+        app.session.prefs.handle_style = style.into();
+        compare(&mut app, &format!("a selected segment with {style} markers and a thickness"), 0, &options);
+    }
+    app.session.prefs.handle_style = "solid".into();
+    canvas_frame(&mut app, &ctx, vec![]);
+    let layer_color = Srgba::from(c32(app.session.active().unwrap().doc.layer_color(curve)));
+    if let Some(marks) = app.canvas.selection_marks.as_mut() {
+        marks.anchors.options.color = Some([10, 200, 30]);
+        marks.anchors.options.thickness = Some(3.0);
+        for path in &mut marks.anchors.paths {
+            path.color = None;
+        }
+        for path in &mut marks.anchors.plain {
+            path.color = Some(layer_color);
+        }
+    }
+    let painted = canvas_shapes(&mut app, &ctx, false);
+    let marker_color = egui::Color32::from(layer_color);
+    let endpoints: Vec<_> = app.session.active().unwrap().doc.node(curve).unwrap().path_data().unwrap().subpaths[0]
+        .anchors
+        .iter()
+        .skip(1)
+        .take(2)
+        .map(|anchor| anchor.p)
+        .collect();
+    for (index, point) in [1, 2].into_iter().zip(endpoints) {
+        let at = app.canvas_view().unwrap().to_screen(point);
+        assert!(
+            painted.iter().any(|shape| matches!(
+                shape,
+                egui::Shape::Rect(rect) if rect.fill == marker_color && rect.rect.center().distance(at) < 1.0
+            )),
+            "a filled endpoint marker uses the layer color at anchor {index}"
+        );
+    }
+    app.session.active_mut().unwrap().selection.segments.clear();
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    app.session.prefs.handle_style = "hollow".into();
+    compare(&mut app, "paths without a color", 0, &|anchors| {
         for path in anchors.paths.iter_mut().chain(&mut anchors.plain) {
             path.color = None;
         }
     });
     app.session.active_mut().unwrap().selection.segments.clear();
+    // Another path's selected anchors far off the canvas: their handles, ends and lines both off it, are left out.
+    let far = id_of(&app.run("path.create", json!({"d": "M-3000 -3000 C-2900 -3100 -2800 -3100 -2700 -3000"})).unwrap());
+    app.run("select.anchors", json!({"id": curve.0, "anchors": [[0, 1]], "mode": "set"})).unwrap();
+    app.run("select.anchors", json!({"id": far.0, "anchors": [[0, 0], [0, 1]], "mode": "add"})).unwrap();
+    compare(&mut app, "handles of another path off the canvas", 0, &|anchors| {
+        assert!(
+            anchors.selection.others.iter().any(|(key, knots)| !knots.is_empty() && anchors.paths.iter().any(|p| p.key == *key)),
+            "another path's anchors are selected"
+        );
+    });
     app.run("select.set", json!({"ids": [curve.0]})).unwrap();
     app.select_tool("curvature");
-    compare(&mut app, "the Curvature tool", &same);
+    compare(&mut app, "the Curvature tool", 0, &same);
+}
+
+/// How many stroked lines in `shapes` reach further than four line widths and a point from their own points, as the
+/// frame tessellates them: a corner drawn as a miter spike.
+fn spikes(shapes: &[egui::Shape], ctx: &egui::Context) -> usize {
+    let options = ctx.tessellation_options(|options| *options);
+    let spiked = |shape: &egui::Shape| {
+        let egui::Shape::Path(path) = shape else { return false };
+        if path.stroke.width <= 0.0 || path.points.is_empty() {
+            return false;
+        }
+        let mut tessellator = egui::epaint::Tessellator::new(ctx.pixels_per_point(), options, [1, 1], Vec::new());
+        let mut mesh = egui::Mesh::default();
+        tessellator.tessellate_shape(shape.clone(), &mut mesh);
+        let reach = Rect::from_points(&path.points).expand(4.0 * path.stroke.width + 1.0);
+        mesh.vertices.iter().any(|vertex| !reach.contains(vertex.pos))
+    };
+    shapes.iter().filter(|shape| spiked(shape)).count()
+}
+
+// A closed path with a corner that turns back almost on itself (0.09°) is outlined without a spike: under the
+// Selection tool, with Direct Selection, with a segment selected, and with a path thickness set on the anchors layer.
+#[test]
+fn a_corner_that_turns_back_draws_no_spike_when_selected() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    let sliver = id_of(&app.run("path.create", json!({"d": "M100 100 L300 100 L100 100.3 Z"})).unwrap());
+    let ctx = crate::testing::ui_context();
+    let check = |app: &mut VectorcraftApp, case: &str, change: &dyn Fn(&mut Anchors)| {
+        canvas_frame(app, &ctx, vec![]);
+        if let Some(marks) = app.canvas.selection_marks.as_mut() {
+            change(&mut marks.anchors);
+        }
+        let shapes = canvas_shapes(app, &ctx, false);
+        assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Path(_))), "{case}: the outline is drawn");
+        assert_eq!(spikes(&shapes, &ctx), 0, "{case}: no line reaches past its corners");
+    };
+    let same = |_: &mut Anchors| {};
+    app.run("select.set", json!({"ids": [sliver.0]})).unwrap();
+    app.select_tool("selection");
+    check(&mut app, "the Selection tool", &same);
+    app.select_tool("directSelection");
+    check(&mut app, "Direct Selection", &same);
+    app.session.active_mut().unwrap().selection.segments.insert(sliver, [(0, 0)].into_iter().collect());
+    app.canvas.selection_marks = None;
+    check(&mut app, "a selected segment", &|anchors| assert!(anchors.selection.segment.is_some(), "a segment is selected"));
+    app.session.active_mut().unwrap().selection.segments.clear();
+    app.canvas.selection_marks = None;
+    check(&mut app, "a path thickness", &|anchors| anchors.options.thickness = Some(3.0));
+}
+
+// Each selected path is stroked once, by the selection's outline: the anchors layer draws no second line over it.
+#[test]
+fn a_selected_path_is_outlined_once() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    // A triangle, so the bounding box does not trace it too.
+    let triangle = id_of(&app.run("path.create", json!({"d": "M100 100 L200 100 L150 200 Z"})).unwrap());
+    app.run("select.set", json!({"ids": [triangle.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for tool in ["selection", "directSelection"] {
+        app.select_tool(tool);
+        let shapes = canvas_shapes(&mut app, &ctx, false);
+        let view = app.canvas_view().unwrap();
+        let corners = [(100.0, 100.0), (200.0, 100.0), (150.0, 200.0)].map(|(x, y)| view.to_screen(Point::new(x, y)));
+        let traces = |shape: &&egui::Shape| {
+            let egui::Shape::Path(path) = shape else { return false };
+            path.stroke.width > 0.0 && corners.iter().all(|corner| path.points.iter().any(|p| p.distance(*corner) < 0.5))
+        };
+        assert_eq!(shapes.iter().filter(traces).count(), 1, "{tool}: one line traces the triangle");
+    }
+}
+
+/// The widths of the lines among `shapes` that pass within half a point of every corner in `corners`.
+fn widths_tracing(shapes: &[egui::Shape], corners: &[egui::Pos2]) -> Vec<f32> {
+    shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Path(path) if corners.iter().all(|corner| path.points.iter().any(|p| p.distance(*corner) < 0.5)) => Some(path.stroke.width),
+            _ => None,
+        })
+        .filter(|width| *width > 0.0)
+        .collect()
+}
+
+fn widest(widths: &[f32]) -> f32 {
+    widths.iter().copied().fold(0.0, f32::max)
+}
+
+// With two objects selected, the key object (`select.key`) is drawn with a line at least twice as heavy as the line
+// around the other selected object, so the key can be told apart from the rest of the selection (#11168).
+#[test]
+fn the_key_object_is_outlined_at_least_twice_as_heavy_as_the_other_selected_object() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    // Triangles, so the bounding box does not trace them.
+    let plain = [(40.0, 60.0), (140.0, 60.0), (90.0, 160.0)];
+    let keyed = [(220.0, 60.0), (320.0, 60.0), (270.0, 160.0)];
+    let d = |c: [(f64, f64); 3]| format!("M{} {} L{} {} L{} {} Z", c[0].0, c[0].1, c[1].0, c[1].1, c[2].0, c[2].1);
+    let a = id_of(&app.run("path.create", json!({"d": d(plain)})).unwrap());
+    let b = id_of(&app.run("path.create", json!({"d": d(keyed)})).unwrap());
+    app.run("select.set", json!({"ids": [a.0, b.0]})).unwrap();
+    app.run("select.key", json!({"id": b.0})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    let shapes = canvas_shapes(&mut app, &ctx, false);
+    let view = app.canvas_view().unwrap();
+    let screen = |c: [(f64, f64); 3]| c.map(|(x, y)| view.to_screen(Point::new(x, y)));
+    let (line, key) = (widths_tracing(&shapes, &screen(plain)), widths_tracing(&shapes, &screen(keyed)));
+    assert!(!line.is_empty() && !key.is_empty(), "both objects are outlined: {line:?} {key:?}");
+    assert!(widest(&key) >= 2.0 * widest(&line), "the key line is {key:?} wide over a selection line {line:?} wide");
+}
+
+// A key anchor (Align to Key Anchor) is framed with a line at least twice as heavy as the selection's line around its
+// path, as heavy as a key object's outline.
+#[test]
+fn the_key_anchor_frame_is_at_least_twice_as_heavy_as_the_selection_line() {
+    let mut app = blank();
+    app.ui.task_bar = false;
+    app.canvas.worker_started = true;
+    let corners = [(100.0, 40.0), (200.0, 60.0), (150.0, 160.0)];
+    let id = id_of(&app.run("path.create", json!({"d": "M100 40 L200 60 L150 160 Z"})).unwrap());
+    app.select_tool("directSelection");
+    app.run("select.anchors", json!({"id": id.0, "anchors": [[0, 0], [0, 2]], "mode": "set"})).unwrap();
+    app.run("select.key", json!({"id": id.0, "anchor": [0, 2]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let shapes = canvas_shapes(&mut app, &ctx, false);
+    let view = app.canvas_view().unwrap();
+    let line = widths_tracing(&shapes, &corners.map(|(x, y)| view.to_screen(Point::new(x, y))));
+    let anchor = view.to_screen(Point::new(150.0, 160.0));
+    let frames: Vec<f32> = shapes
+        .iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(rect) if rect.stroke.width > 0.0 && rect.rect.center().distance(anchor) < 0.5 => Some(rect.stroke.width),
+            _ => None,
+        })
+        .collect();
+    assert!(!line.is_empty() && !frames.is_empty(), "the path is outlined and the key anchor framed: {line:?} {frames:?}");
+    assert!(widest(&frames) >= 2.0 * widest(&line), "the key anchor's frame is {frames:?} wide over a selection line {line:?} wide");
 }
 
 // The canvas tessellates the anchor marks once and paints the kept mesh while nothing they show changes: frames that
@@ -1124,7 +1826,7 @@ fn an_idle_frame_tessellates_no_anchor_marks() {
 
 /// What a press-drag and Tab presses did: the curve's bounds, its selected anchors, and the focused accessibility node
 /// after each Tab.
-type Reached = (vectorcraft_geom::Rect, Vec<(usize, usize)>, Vec<Option<String>>);
+type Reached = (craft_geom::Rect, Vec<(usize, usize)>, Vec<Option<String>>);
 
 /// What the canvas does with a press-drag from the curve's third anchor under `tool`, then Tab presses.
 fn press_and_tab(tool: &str, overlay: bool) -> Reached {
@@ -1180,7 +1882,7 @@ thread_local! {
 }
 
 /// The marks the canvas drew last, for comparing with what the builders give now.
-fn kept(app: &VectorcraftApp) -> (Vec<Vec<vectorcraft_geom::Rect>>, usize) {
+fn kept(app: &VectorcraftApp) -> (Vec<Vec<craft_geom::Rect>>, usize) {
     let marks = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
     let boxes = marks.outlines.iter().map(|o| o.paths.iter().map(|p| p.bounding_box()).collect()).collect();
     (boxes, all_selected(&marks.anchors.selection) + all_selected(&marks.anchors.plain_selection))
@@ -1282,4 +1984,276 @@ fn a_move_of_the_selection_moves_its_marks_without_building_them() {
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(frames(&mut app, 3), 1, "an undo");
     assert!(kept_marks_are_current(&app), "after an undo");
+}
+
+/// The mesh of the anchor marks the canvas keeps.
+fn kept_mesh(app: &VectorcraftApp) -> Arc<egui::Mesh> {
+    let marks = app.canvas.selection_marks.as_ref().expect("the canvas drew the selection's marks");
+    let kept = marks.mesh.borrow();
+    Arc::clone(&kept.as_ref().expect("the canvas kept the anchor marks' mesh").mesh)
+}
+
+// A drag of the selection moves the kept mesh of its anchor marks instead of tessellating them again: steps of whole
+// pixels tessellate nothing and leave the mesh a new tessellation gives, a new revision of the same marks keeps it, and
+// a step of part of a pixel or one that takes the marks past the canvas's edge tessellates them once.
+#[test]
+fn a_drag_of_the_selection_moves_the_anchor_marks_mesh_without_tessellating_it() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MESHES_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            canvas_frame(app, &ctx, vec![]);
+        }
+        MESHES_BUILT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(frames(&mut app, 2), 1, "the first frame tessellates the marks");
+    // A document distance that is `px` physical pixels across on screen.
+    let pixels = |app: &VectorcraftApp, px: f64| px / (app.canvas_view().unwrap().zoom * f64::from(ctx.pixels_per_point()));
+    let step = |app: &mut VectorcraftApp, dx: f64| {
+        app.session.preview("object.transform", &json!({"matrix": [1, 0, 0, 1, dx, 0], "copy": false})).unwrap();
+    };
+
+    let layer = app.session.active().unwrap().doc.layers[0].id;
+    app.run("layer.setCurrent", json!({"id": layer.0})).unwrap();
+    assert_eq!(frames(&mut app, 2), 0, "a new revision of the same document and selection");
+
+    // The kept mesh matches the one marks built now tessellate; the kept marks go back afterwards, so the drag
+    // goes on moving them.
+    let matches_new = |app: &mut VectorcraftApp, case: &str| {
+        let moved = kept_mesh(app);
+        let kept = app.canvas.selection_marks.take();
+        canvas_frame(app, &ctx, vec![]);
+        let fresh = kept_mesh(app);
+        app.canvas.selection_marks = kept;
+        assert!(!fresh.vertices.is_empty(), "{case}: the marks drew something");
+        assert_eq!(moved.indices, fresh.indices, "{case}: the moved mesh has the triangles of a new one");
+        assert_eq!(moved.vertices.len(), fresh.vertices.len(), "{case}");
+        for (a, b) in moved.vertices.iter().zip(&fresh.vertices) {
+            assert_eq!(a.color, b.color, "{case}");
+            assert!((a.pos - b.pos).length() < 1e-3, "{case}: a moved vertex at {:?}, a new one at {:?}", a.pos, b.pos);
+        }
+    };
+
+    app.session.begin_interaction("Move").unwrap();
+    let built = MARKS_BUILT.with(std::cell::Cell::get);
+    for px in [3.0, 10.0, -4.0] {
+        let dx = pixels(&app, px);
+        step(&mut app, dx);
+        assert_eq!(frames(&mut app, 2), 0, "a drag's step to {px} pixels");
+    }
+    assert_eq!(MARKS_BUILT.with(std::cell::Cell::get), built, "the drag moved the kept marks");
+    matches_new(&mut app, "after whole pixels");
+
+    let built = MARKS_BUILT.with(std::cell::Cell::get);
+    let dx = pixels(&app, -4.5);
+    step(&mut app, dx);
+    assert_eq!(frames(&mut app, 2), 1, "a step to part of a pixel");
+    let dx = pixels(&app, -3.5);
+    step(&mut app, dx);
+    assert_eq!(frames(&mut app, 2), 0, "a whole pixel from the marks tessellated at part of one");
+    assert_eq!(MARKS_BUILT.with(std::cell::Cell::get), built, "the drag moved the kept marks");
+    matches_new(&mut app, "after part of a pixel and a whole one");
+    // Whole pixels from the last step.
+    let dx = pixels(&app, 1996.5);
+    step(&mut app, dx);
+    assert_eq!(frames(&mut app, 2), 1, "a step past the canvas's edge");
+    app.session.commit_interaction().unwrap();
+}
+
+// At a zoom whose screen positions `f32` cannot hold exactly, a drag of whole pixels still moves the kept mesh, and the
+// moved mesh is the one a new tessellation gives, also after a step whose `f32` screen positions move by a little more
+// or less than the whole pixels.
+#[test]
+fn a_drag_at_an_uneven_zoom_moves_the_anchor_marks_mesh_without_tessellating_it() {
+    let (mut app, curve) = canvas_app();
+    app.select_tool("selection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let ctx = crate::testing::ui_context();
+    let frames = |app: &mut VectorcraftApp, n: usize| {
+        let before = MESHES_BUILT.with(std::cell::Cell::get);
+        for _ in 0..n {
+            canvas_frame(app, &ctx, vec![]);
+        }
+        MESHES_BUILT.with(std::cell::Cell::get) - before
+    };
+    assert_eq!(frames(&mut app, 2), 1, "the first frame tessellates the marks");
+    app.view_mut().unwrap().zoom = 0.915_404_040_404_040_4;
+    assert_eq!(frames(&mut app, 2), 1, "the new zoom tessellates the marks");
+    let per_pixel = 1.0 / (app.canvas_view().unwrap().zoom * f64::from(ctx.pixels_per_point()));
+    let ppp = f64::from(ctx.pixels_per_point());
+    // A whole-pixel step after which the first anchor's `f32` screen position has moved by a little more or less than
+    // those pixels.
+    let first = {
+        let view = app.canvas_view().unwrap().affine();
+        view * knot_points(&app.canvas.selection_marks.as_ref().unwrap().anchors).next().unwrap()
+    };
+    // Within one binade the `f32` values are evenly spaced and every whole-pixel step is exact, so the step takes the
+    // anchor into the next one.
+    let across = (1..=1000)
+        .map(f64::from)
+        .find(|px| {
+            let (from, to) = (first.x as f32, (first.x + px / ppp) as f32);
+            to < 700.0 && (f64::from(to) - f64::from(from)) * ppp != *px
+        })
+        .unwrap_or_else(|| panic!("a step that f32 cannot move exactly from {first:?} at {ppp} pixels per point"));
+    app.session.begin_interaction("Move").unwrap();
+    for (dx, dy) in [(3.0, 0.0), (across, 0.0), (-4.0, 11.0)] {
+        let matrix = [1.0, 0.0, 0.0, 1.0, dx * per_pixel, dy * per_pixel];
+        app.session.preview("object.transform", &json!({"matrix": matrix, "copy": false})).unwrap();
+        assert_eq!(frames(&mut app, 2), 0, "a drag's step to ({dx}, {dy}) pixels");
+    }
+    let moved = kept_mesh(&app);
+    app.canvas.selection_marks = None;
+    canvas_frame(&mut app, &ctx, vec![]);
+    let fresh = kept_mesh(&app);
+    assert!(!fresh.vertices.is_empty(), "the marks drew something");
+    assert_eq!(moved.indices, fresh.indices, "the moved mesh has the triangles of a new one");
+    assert_eq!(moved.vertices.len(), fresh.vertices.len());
+    for (a, b) in moved.vertices.iter().zip(&fresh.vertices) {
+        assert_eq!(a.color, b.color);
+        assert!((a.pos - b.pos).length() < 1e-3, "a moved vertex at {:?}, a new one at {:?}", a.pos, b.pos);
+    }
+    app.session.commit_interaction().unwrap();
+}
+
+// A move of whole pixels keeps the mesh when every point's `f32` screen position moves by those whole pixels within
+// the rounding of `f32`: at x = 255.7 the screen position before a one-pixel move is 255.69999695 and after it
+// 256.70001221, 1.0000153 pixels on, and its squares still round one pixel on. At x = 255.999991 the position goes from
+// 255.99998 to 257.0, but the marks' squares would round to other pixels than the moved mesh's.
+#[test]
+fn a_whole_pixel_move_keeps_the_mesh_only_when_the_screen_positions_move_by_whole_pixels() {
+    let by = Vec2::new(1.0, 0.0);
+    let options = PathOptionsSettings::default();
+    assert!(kept_at_one_pixel_per_point().translate(by, [Point::new(255.5, 10.0)], &options), "a point whose screen position moves one whole pixel");
+    let mut rounded = kept_at_one_pixel_per_point();
+    assert!(
+        rounded.translate(by, [Point::new(255.5, 10.0), Point::new(255.7, 10.0)], &options),
+        "a point whose f32 screen position moves 1.0000153 pixels"
+    );
+    assert_eq!(rounded.moved, [1.0, 0.0], "the kept move");
+    let mut off = kept_at_one_pixel_per_point();
+    assert!(!off.translate(by, [Point::new(255.5, 10.0), Point::new(255.999_991, 10.0)], &options), "a point whose squares round two pixels on");
+    assert_eq!(off.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+}
+
+// The halo square under a mark is 8 points wide here (a 5-point anchor and a 1.5-point halo on each
+// side), so its edges sit a whole number of points from the center while the 5-point marks' edges sit half a point
+// off. At x = 255.49999 the screen position goes from 255.49998 to 256.5: the marks' squares still round one pixel
+// on, but the halo's left edge goes from 251.49998 to 252.5 and rounds two pixels on, so the mesh is tessellated again.
+#[test]
+fn a_whole_pixel_move_keeps_the_mesh_only_when_the_halo_squares_move_by_whole_pixels() {
+    let by = Vec2::new(1.0, 0.0);
+    let options = PathOptionsSettings::default();
+    let mut halo = kept_at_one_pixel_per_point();
+    assert!(
+        !halo.translate(by, [Point::new(252.0 - f64::from(2.0_f32.powi(-16)), 10.0)], &options),
+        "a point whose halo square rounds two pixels on"
+    );
+    halo = kept_at_one_pixel_per_point();
+    halo.key.look.halo_width = 1.5;
+    assert!(!halo.translate(by, [Point::new(255.499_99, 10.0)], &options), "a point whose halo square rounds two pixels on");
+    assert_eq!(halo.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+}
+
+/// A kept mesh of no marks at one physical pixel per point, with the document's coordinates on screen unchanged.
+fn kept_at_one_pixel_per_point() -> KeptMesh {
+    let screen = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(1000.0, 1000.0));
+    let look = MarkLook {
+        line: Color32::BLACK,
+        fill: Color32::WHITE,
+        edge: Color32::BLACK,
+        halo: Color32::WHITE,
+        halo_width: 1.0,
+        anchor: 5.0,
+        large: 7.0,
+        thin: 1.0,
+        medium: 2.0,
+        thick: 3.0,
+        reach: 20.0,
+    };
+    KeptMesh {
+        key: MeshKey {
+            marks: 0,
+            view: CanvasView::new(screen, Point::new(500.0, 500.0), 1.0),
+            rect: screen,
+            clip: screen,
+            pixels_per_point: 1.0,
+            options: egui::epaint::TessellationOptions::default(),
+            look,
+            joins: Joins::of(1.0, &egui::epaint::TessellationOptions::default(), 1.0),
+        },
+        mesh: Arc::new(egui::Mesh::default()),
+        moved: [0.0; 2],
+    }
+}
+
+// A point whose `f32` screen position moves by exactly one pixel can still put a square's edge on other pixels: an
+// anchor at x = 252.99998 moves to 253.99998, but its 5 pt square's right edge goes from 255.49998 to 256.5, which
+// round to 255 and 257, so the moved mesh's edge at 256 is not the one a new tessellation draws. A 6 pt square there
+// has edges that round one pixel on while its `f32` width grows from 6 to 6.0000153, which moves the mesh unless the
+// width crosses the tessellator's threshold for drawing the square's edge as a fill of the whole square.
+#[test]
+fn a_whole_pixel_move_keeps_the_mesh_only_when_every_square_edge_rounds_by_those_pixels() {
+    let by = Vec2::new(1.0, 0.0);
+    let options = PathOptionsSettings::default();
+    // The `f32` just under 253: 252.99998474121094.
+    let center = f64::from(253.0_f32 - 2.0_f32.powi(-16));
+    let mut kept = kept_at_one_pixel_per_point();
+    assert!(!kept.translate(by, [Point::new(center, 10.0)], &options), "a right edge that rounds two pixels on");
+    assert_eq!(kept.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+    assert!(kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "edges on whole pixels");
+    // Near the origin a move is whole within the rounding noise: an anchor at x = 2.9999998 (the `f32` just under 3)
+    // moved to 4 keeps its square's width, but the left edge goes from 0.4999998 to 1.5, which round to 0 and 2.
+    let near = f64::from(3.0_f32 - 2.0_f32.powi(-22));
+    let step = Vec2::new(4.0 - near, 0.0);
+    assert!(!kept_at_one_pixel_per_point().translate(step, [Point::new(near, 10.0)], &options), "a left edge that rounds two pixels on");
+    // Anchors and handle ends 6 pt across.
+    let mut six = kept_at_one_pixel_per_point();
+    six.key.look.anchor = 6.0;
+    assert!(six.translate(by, [Point::new(center, 10.0)], &options), "a square whose width changes by its rounding");
+    // The 8 pt halo around a 6 pt square can cross a rounding boundary the mark does not.
+    let mut six = kept_at_one_pixel_per_point();
+    six.key.look.anchor = 6.0;
+    let over = 251.5 - f64::from(2.0_f32.powi(-16));
+    assert!(!six.translate(by, [Point::new(over, 10.0)], &options), "a halo square whose edge does not round one pixel on");
+    assert_eq!(six.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+    // With a 1.5 pt ring on each side, their halo squares are 9 pt across: the 6 pt square plus the ring. An anchor at
+    // x = 3.0000002 (the `f32` just over 3) moves to 4 in `f32`; the 6 pt squares' edges round one pixel on, but the halo
+    // square's left edge goes from -1.4999998 to -0.5, which round to -1 and -1.
+    let over = f64::from(3.0_f32 + 2.0_f32.powi(-22));
+    let mut six = kept_at_one_pixel_per_point();
+    six.key.look.anchor = 6.0;
+    six.key.look.halo_width = 1.5;
+    assert!(!six.translate(by, [Point::new(over, 10.0)], &options), "a halo square whose edge does not round one pixel on");
+    assert_eq!(six.moved, [0.0; 2], "the refused move leaves the mesh where it was");
+    // A 7 pt square at x = 253.6493 is 6.9999847 wide in `f32`, and 7 wide two pixels to the left. An edge 3.249995 pt
+    // wide covers a square up to 2 × 3.249995 + 0.5 × 1 = 6.99999 pt across, so the moved square is drawn another way.
+    let at = Point::new(f64::from(253.649_3_f32), 10.0);
+    let mut covered = kept_at_one_pixel_per_point();
+    covered.key.look.anchor = 7.0;
+    assert!(covered.translate(Vec2::new(-2.0, 0.0), [at], &options), "a 7 pt square with a thin edge");
+    let mut covered = kept_at_one_pixel_per_point();
+    covered.key.look.anchor = 7.0;
+    covered.key.look.thin = 3.249_995;
+    assert!(!covered.translate(Vec2::new(-2.0, 0.0), [at], &options), "a square whose edge stops covering it");
+}
+
+// The tessellator draws a filled square no wider than twice its feathering as a line and rounds it another way, so a
+// square that small is tessellated again after any move.
+#[test]
+#[allow(clippy::field_reassign_with_default)] // `PathOptionsSettings` is non-exhaustive: no struct literal outside its crate
+fn a_move_tessellates_the_marks_again_when_a_square_is_drawn_as_a_line() {
+    let by = Vec2::new(1.0, 0.0);
+    let mut options = PathOptionsSettings::default();
+    options.anchor_size = Some(2.0);
+    assert!(!kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "a 2 pt anchor at 1 pixel per point");
+    // The `f32` just over 2 passes the check on the side, but the square built at x = 252.5 spans 251.5 to 253.5 in
+    // `f32`, 2 pixels wide, so the tessellator draws it as a line.
+    options.anchor_size = Some(f32::from_bits(2.0_f32.to_bits() + 1));
+    assert!(!kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "a square built 2 pixels wide");
+    options.anchor_size = Some(3.0);
+    assert!(kept_at_one_pixel_per_point().translate(by, [Point::new(252.5, 10.0)], &options), "a 3 pt anchor");
 }

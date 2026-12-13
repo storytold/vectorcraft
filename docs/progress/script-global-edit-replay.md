@@ -1,0 +1,1 @@
+`path.setAnchors` deselects the anchors, segments and key anchor a path no longer has, so an action that plays a script's point changes again leaves the same selection and, with Global Edit on, changes the same members as the script did. It refuses new geometry past the canvas limits whether or not the path stays selected. Headline numbers unchanged.

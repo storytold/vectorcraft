@@ -16,7 +16,7 @@ fn rect(s: &mut Session, x: f64, y: f64) -> NodeId {
     NodeId(s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 40, "height": 20})).unwrap()["id"].as_u64().unwrap())
 }
 
-fn bounds(s: &Session, id: NodeId) -> vectorcraft_geom::Rect {
+fn bounds(s: &Session, id: NodeId) -> craft_geom::Rect {
     s.doc().unwrap().doc.bounds_of(&[id], false).unwrap()
 }
 
@@ -75,6 +75,36 @@ fn one_object_aligns_to_a_horizontal_key_guide() {
     // `to` still wins.
     s.execute("object.align", &json!({"horizontal": "left", "to": "artboard"})).unwrap();
     assert!(bounds(&s, a).x0.abs() < 1e-6);
+}
+
+#[test]
+fn an_angled_key_guide_is_refused_by_align_and_distribute() {
+    let mut s = session();
+    let ids = [rect(&mut s, 100.0, 100.0), rect(&mut s, 200.0, 250.0), rect(&mut s, 500.0, 120.0)];
+    s.execute("guide.add", &json!({"vertical": false, "pos": 300})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0]})).unwrap();
+    s.execute("object.rotate", &json!({"angle": 30})).unwrap();
+    s.execute("select.set", &json!({"ids": ids.map(|id| id.0)})).unwrap();
+    s.execute("guide.select", &json!({"indexes": [0], "toggle": true})).unwrap();
+    s.execute("select.key", &json!({"guide": 0})).unwrap();
+    let before = ids.map(|id| bounds(&s, id));
+    for (cmd, p) in [
+        ("object.align", json!({"horizontal": "left"})),
+        ("object.distribute", json!({"horizontal": "left", "spacing": 10})),
+        ("object.distributeSpacing", json!({"spacing": 10})),
+    ] {
+        let err = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(err.contains("angled"), "{cmd}: {err}");
+    }
+    assert_eq!(ids.map(|id| bounds(&s, id)), before, "nothing moved");
+
+    s.execute("object.distribute", &json!({"horizontal": "left"})).unwrap();
+    assert_eq!(lefts(&s, &ids), [100.0, 300.0, 500.0]);
+    s.execute("object.distributeSpacing", &json!({"axis": "vertical", "to": "key"})).unwrap();
+    assert_eq!(ids.map(|id| bounds(&s, id).y0), [100.0, 250.0, 175.0]);
+
+    s.execute("object.align", &json!({"horizontal": "left", "to": "artboard"})).unwrap();
+    assert!(bounds(&s, ids[0]).x0.abs() < 1e-6);
 }
 
 #[test]

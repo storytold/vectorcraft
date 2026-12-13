@@ -6,12 +6,12 @@
 //! polygons, stars, spirals and 3D boxes are stored in the object's `vc-shape-tools` attribute
 //! entry (left out of SVG export) while keeping standard `LiveShape` variants synced.
 
+use craft_geom::corners::cut_corners;
+use craft_geom::shapes::{self, CornerKind, EllipseMode};
+use craft_geom::{Affine, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeKind};
-use vectorcraft_geom::corners::cut_corners;
-use vectorcraft_geom::shapes::{self, CornerKind, EllipseMode};
-use vectorcraft_geom::{Affine, PathData, Point, Rect, Vec2};
 
 use crate::guides::{DrawSnap, Leave};
 use crate::shape::{box_params, space_moves, turned_box};
@@ -485,7 +485,7 @@ impl Box3dTool {
             "polygon" | "star" => {
                 let d = p - start;
                 let r = d.hypot().max(0.01);
-                let rot = if m.shift { vectorcraft_geom::constrain_rotation(base).unwrap_or(0.0) } else { (d.atan2().to_degrees() + 90.0) % 360.0 };
+                let rot = if m.shift { craft_geom::constrain_rotation(base).unwrap_or(0.0) } else { (d.atan2().to_degrees() + 90.0) % 360.0 };
                 let is_star = self.shape == "star" || self.poly_is_star;
                 let count = if is_star { self.points } else { self.sides };
                 let mut v = if is_star {
@@ -588,7 +588,7 @@ impl Tool for Box3dTool {
             PointerKind::Drag => {
                 let Some(mut s) = self.start else { return vec![] };
                 let radial = matches!(self.shape, "polygon" | "star" | "spiral");
-                let leave = (!radial).then(|| Leave::diagonal(s, ev.mods.shift && vectorcraft_geom::constrain_axes(cx.constrain_angle).is_none()));
+                let leave = (!radial).then(|| Leave::diagonal(s, ev.mods.shift && craft_geom::constrain_axes(cx.constrain_angle).is_none()));
                 let pos = self.snap.drag(cx, ev.pos, leave.as_ref());
                 let ev = &PointerEvent { pos, ..*ev };
                 space_moves(&mut s, &mut self.last, ev, self.began);

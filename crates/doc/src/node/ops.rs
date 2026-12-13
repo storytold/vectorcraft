@@ -227,6 +227,16 @@ impl Node {
         }
     }
 
+    /// The path whose anchors the anchor tools edit, in document space: a path's, or the path of
+    /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt).
+    pub fn anchor_path(&self) -> Option<std::borrow::Cow<'_, PathData>> {
+        match &self.kind {
+            NodeKind::Path { path, .. } => Some(std::borrow::Cow::Borrowed(path)),
+            NodeKind::Text(t) if self.extras().perspective.is_none() => t.type_path().map(std::borrow::Cow::Owned),
+            _ => None,
+        }
+    }
+
     pub fn path_data_mut(&mut self) -> Option<&mut PathData> {
         match &mut self.kind {
             NodeKind::Path { path, .. } => Some(path),
@@ -235,23 +245,27 @@ impl Node {
     }
 
     /// The path a path's or compound path's own strokes follow (a compound's members' together).
-    pub fn stroke_path(&self) -> Option<vectorcraft_geom::BezPath> {
+    pub fn stroke_path(&self) -> Option<craft_geom::BezPath> {
         match &self.kind {
             NodeKind::Path { path, .. } => Some(path.to_bezpath()),
-            NodeKind::Compound { children, .. } => {
-                // Sized up front: grown by doubling, the path of a compound path of hundreds of
-                // thousands of anchors is copied into ever larger buffers, up to tens of MB, on
-                // every call.
-                let subpaths = || children.iter().filter_map(|c| c.path_data()).flat_map(|pd| &pd.subpaths);
-                let elements = subpaths().filter(|sp| !sp.anchors.is_empty()).map(|sp| 1 + sp.segment_count() + usize::from(sp.closed)).sum();
-                let mut bp = vectorcraft_geom::BezPath::from_vec(Vec::with_capacity(elements));
-                subpaths().for_each(|sp| sp.to_bezpath_into(&mut bp));
-                Some(bp)
-            }
+            NodeKind::Compound { children, .. } => Some(presized_bezpath(children.iter().filter_map(|c| c.path_data()))),
             _ => None,
         }
     }
+}
 
+/// Build one [`craft_geom::BezPath`] from `paths`, pre-allocating its element buffer up front.
+pub(crate) fn presized_bezpath<'a>(paths: impl Iterator<Item = &'a PathData> + Clone) -> craft_geom::BezPath {
+    // Sized up front: grown by doubling, the path of a compound path of hundreds of thousands of
+    // anchors is copied into ever larger buffers, up to tens of MB, on every call.
+    let subpaths = || paths.clone().flat_map(|pd| &pd.subpaths);
+    let elements = subpaths().filter(|sp| !sp.anchors.is_empty()).map(|sp| 1 + sp.segment_count() + usize::from(sp.closed)).sum();
+    let mut bp = craft_geom::BezPath::from_vec(Vec::with_capacity(elements));
+    subpaths().for_each(|sp| sp.to_bezpath_into(&mut bp));
+    bp
+}
+
+impl Node {
     /// A quick box round everything the object can paint, for culling clicks: paths and compound
     /// paths grow their geometric bounds by the farthest their strokes can reach from any path
     /// ([`Appearance::outset`]) instead of measuring along their shape. A clip group's or a
@@ -295,21 +309,19 @@ impl Node {
                 children
                     .iter()
                     .skip(usize::from(self.extras().shaper.is_some()))
-                    .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.reach(symbols)))
+                    .fold(None, |acc, c| craft_geom::union_opt(acc, c.reach(symbols)))
                     .map(|b| b.inflate(o, o))
             }
-            NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.reach(symbols))),
+            NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.reach(symbols))),
             // The frame and each shape the image's own fills and strokes paint.
             NodeKind::Image(_) => self.with_own_paint(self.geometric(symbols), symbols),
             // Keys and steps placed on a spine, turned to it with Align to Path, can reach past the
             // keys and the spine.
-            NodeKind::Blend { children, spec } => {
-                vectorcraft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols))
-            }
+            NodeKind::Blend { children, spec } => craft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols)),
             // The live geometry effects of a clipping path can move or grow the region it clips to
             // past its plain shape ([`crate::hit::set_clip_region`]).
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
-                vectorcraft_geom::union_opt(self.visual(symbols), children.first().and_then(|c| crate::hit::reshaped_clip_box(c)))
+                craft_geom::union_opt(self.visual(symbols), children.first().and_then(|c| crate::hit::reshaped_clip_box(c)))
             }
             // The live geometry effects of the clipping paths in the art can draw it past its box,
             // and the box takes in each shape the art paints with the geometry effects of the
@@ -335,7 +347,7 @@ impl Node {
                     map.map_or_else(|| xf.transform_rect_bbox(all), |m| m.placement_bounds(all)).inflate(grow, grow)
                 };
                 let o = self.appearance.outset();
-                self.with_own_paint(vectorcraft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
+                self.with_own_paint(craft_geom::union_opt(self.visual(symbols), self.projected(Some(placed)).map(|b| b.inflate(o, o))), symbols)
             }
             _ => self.visual(symbols),
         }
@@ -347,7 +359,7 @@ impl Node {
     fn with_own_paint(&self, start: Option<Rect>, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
         crate::hit::image_paint(symbols.map(SymbolBoxes::document), self).iter().fold(start, |acc, (bp, _, item)| {
             let o = if let crate::AppearanceItem::Stroke(s) = item { s.reach() } else { 0.0 };
-            vectorcraft_geom::union_opt(acc, (!bp.elements().is_empty()).then(|| bp.bounding_box().inflate(o, o)))
+            craft_geom::union_opt(acc, (!bp.elements().is_empty()).then(|| bp.bounding_box().inflate(o, o)))
         })
     }
 
@@ -396,17 +408,17 @@ impl Node {
     /// The box of [`Node::geometric_bounds`], or of [`Node::geometric_bounds_with`] when `symbols`
     /// is given.
     pub(crate) fn geometric(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
-        let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.geometric(symbols)));
+        let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric(symbols)));
         match &self.kind {
             NodeKind::Path { path, .. } => path.bounds(),
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                children.first().and_then(|c| c.geometric(symbols))
+                children.first().and_then(|c| c.clip_box(symbols))
             }
             NodeKind::Layer { .. } | NodeKind::Group { .. } | NodeKind::Compound { .. } => self
                 .editing_children()
                 .iter()
                 .filter(|c| c.visible || !matches!(self.kind, NodeKind::Layer { .. }))
-                .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.geometric(symbols))),
+                .fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric(symbols))),
             NodeKind::Text(t) => self.projected(t.bounds()),
             // A distorted image is bounded by its corners.
             NodeKind::Image(_) if self.is_distorted_image() => {
@@ -417,7 +429,7 @@ impl Node {
                 let art = symbols.and_then(|s| s.art(symbol)).map_or(SYMBOL_SQUARE, |a| a.geometric);
                 self.projected(Some(xf.transform_rect_bbox(art)))
             }
-            NodeKind::Blend { children, spec } => vectorcraft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
+            NodeKind::Blend { children, spec } => craft_geom::union_opt(union(children), spec.spine.as_ref().and_then(|s| s.bounds())),
             NodeKind::Envelope { content, kind, frame, options, .. } => crate::live::envelope_bounds(content, kind, **frame, *options),
             NodeKind::Mesh(m) => m.bounds(),
             // Each copy is measured where the repeat draws it: `RepeatSpec::transforms` lays the
@@ -437,7 +449,7 @@ impl Node {
     fn drawn(&self, symbols: Option<&SymbolBoxes>, dots: bool) -> Option<Rect> {
         match &self.kind {
             NodeKind::Path { path, .. } => path.drawn_bounds(dots),
-            NodeKind::Compound { .. } => self.editing_children().iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.drawn(symbols, dots))),
+            NodeKind::Compound { .. } => self.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.drawn(symbols, dots))),
             _ => self.geometric(symbols),
         }
     }
@@ -470,7 +482,7 @@ impl Node {
     pub fn visual_of_members(&self, members: impl Iterator<Item = Option<Rect>>) -> Option<Rect> {
         // The container's own strokes paint around its members.
         let o = self.appearance.outset();
-        members.fold(None, vectorcraft_geom::union_opt).map(|b| b.inflate(o, o))
+        members.fold(None, craft_geom::union_opt).map(|b| b.inflate(o, o))
     }
 
     /// The visual box of a group or layer without a clipping path, from its
@@ -488,7 +500,7 @@ impl Node {
         let stroked = self.appearance.painted_strokes().next().is_some();
         members.fold(None, |acc, (c, b)| {
             let own = if stroked { c.strokes_of_container(&self.appearance, Some(b), symbols) } else { None };
-            vectorcraft_geom::union_opt(vectorcraft_geom::union_opt(acc, b), own)
+            craft_geom::union_opt(craft_geom::union_opt(acc, b), own)
         })
     }
 
@@ -512,10 +524,9 @@ impl Node {
         }
         match &self.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.stroked_by(appearance, symbols),
-            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if !self.is_compound_shape() => self
-                .editing_children()
-                .iter()
-                .fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.strokes_of_container(appearance, None, symbols))),
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } if !self.is_compound_shape() => {
+                self.editing_children().iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.strokes_of_container(appearance, None, symbols)))
+            }
             NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => None,
             _ => {
                 let o = appearance.outset();
@@ -533,6 +544,27 @@ impl Node {
         Some(appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
     }
 
+    /// The geometric box of the art this object clips as the clipping path of a clip group: its
+    /// geometric box, or for a group that clips by its members' overlap
+    /// ([`crate::NodeExtras::clip_intersect`]) the box of the region where its visible members
+    /// overlap, measured when the engine has registered how ([`crate::hit::set_clip_region`]), else
+    /// the box all of its visible members' boxes share; `None` when they share none.
+    fn clip_box(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
+        if !matches!(self.kind, NodeKind::Group { clip: false, .. }) || !self.extras().clip_intersect {
+            return self.geometric(symbols);
+        }
+        if let Some(measured) = crate::hit::overlap_clip_box(self) {
+            return measured;
+        }
+        let mut boxes = self.children()?.iter().filter(|c| c.visible).map(|c| c.geometric(symbols));
+        let first = boxes.next()??;
+        boxes.try_fold(first, |acc, b| {
+            let b = b?;
+            let shared = Rect::new(acc.x0.max(b.x0), acc.y0.max(b.y0), acc.x1.min(b.x1), acc.y1.min(b.y1));
+            (shared.x0 <= shared.x1 && shared.y0 <= shared.y1).then_some(shared)
+        })
+    }
+
     /// The box of [`Node::visual_bounds`], or of [`Node::visual_bounds_with`] when `symbols` is
     /// given.
     pub(crate) fn visual(&self, symbols: Option<&SymbolBoxes>) -> Option<Rect> {
@@ -543,17 +575,17 @@ impl Node {
                 if matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_)) || clip.extras().clip_pieces {
                     clip.visual(symbols)
                 } else {
-                    clip.geometric(symbols)
+                    clip.clip_box(symbols)
                 }
             }
-            NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.visual(symbols))),
+            NodeKind::Intertwine { children } => children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols))),
             NodeKind::Layer { .. } | NodeKind::Group { .. } => {
                 self.visual_of_measured_members(self.editing_children().iter().map(|c| (c.as_ref(), c.visual(symbols))), symbols)
             }
             NodeKind::Blend { children, spec } => {
-                let b = children.iter().fold(None, |acc, c| vectorcraft_geom::union_opt(acc, c.visual(symbols)));
+                let b = children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.visual(symbols)));
                 let o = crate::live::max_outset(children, symbols);
-                vectorcraft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
+                craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
             NodeKind::Envelope { content, .. } | NodeKind::Repeat(RepeatSpec { source: content, .. }) => {
                 let o = crate::live::max_outset(content, symbols);
@@ -612,9 +644,13 @@ impl Node {
     }
 
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
-    /// end point, and the place a generator's art is drawn again at, with what `sc` scales.
+    /// end point, the place a generator's art is drawn again at, with what `sc` scales, and the axes
+    /// a graph's art is drawn square to.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
+        if let Some(graph) = &mut e.graph {
+            graph.angle = crate::orient::transformed_angle(graph.angle, a);
+        }
         if let Some(dimension) = &mut e.dimension {
             dimension.transform(a);
         }
@@ -814,12 +850,24 @@ impl Node {
     }
 
     /// Fix this node's unplaced gradients to their fit on its current bounds (before a transform
-    /// or warp that refitting wouldn't reproduce). Descendants pin their own when transformed.
+    /// or warp that refitting wouldn't reproduce). Type and symbol instances in perspective fit
+    /// them to their flat bounds, as their art is drawn flat and then projected. Descendants pin
+    /// their own when transformed.
     pub fn pin_gradients(&mut self) {
         if self.appearance.has_unplaced_gradient()
-            && let Some(b) = self.geometric_bounds()
+            && let Some(b) = self.flat_geometric_bounds()
         {
             self.appearance.pin_gradients(b);
+        }
+    }
+
+    /// [`Node::geometric_bounds`], with type and symbol instances measured flat, before any
+    /// projection they are drawn through.
+    fn flat_geometric_bounds(&self) -> Option<Rect> {
+        match &self.kind {
+            NodeKind::Text(t) => t.bounds(),
+            NodeKind::SymbolInstance { xf, .. } => Some(xf.transform_rect_bbox(SYMBOL_SQUARE)),
+            _ => self.geometric_bounds(),
         }
     }
 
@@ -992,10 +1040,11 @@ impl Node {
     }
 
     /// Call `f` on the position (along the axis it crosses) of each ruler guide of this layer and
-    /// of its sublayers, with whether the guide is vertical. Only layers that hold one are copied.
+    /// of its sublayers, with whether the guide is vertical (an angled guide's position is its
+    /// distance from the origin, [`crate::Guide::angle`]). Only layers that hold one are copied.
     pub fn map_ruler_guide_positions(&mut self, f: &mut impl FnMut(bool, &mut f64)) {
         if let Some(held) = held_guides(self, &Self::is_ruler_guide) {
-            map_held(self, held, f);
+            map_held(self, held, &mut |vertical, pos, _| f(*vertical, pos));
         }
     }
 
@@ -1016,6 +1065,15 @@ impl Node {
     pub fn set_clips(&mut self, on: bool) {
         if let NodeKind::Group { clip, .. } | NodeKind::Layer { clip, .. } = &mut self.kind {
             *clip = on;
+            // Keep kind-specific marks consistent with native-file deserialization.
+            let overlap = !on && matches!(self.kind, NodeKind::Group { .. });
+            let wrapper = on && matches!(self.kind, NodeKind::Group { .. });
+            if self.extras().clip_intersect && !overlap {
+                self.extras_mut().clip_intersect = false;
+            }
+            if self.extras().clip_wrapper && !wrapper {
+                self.extras_mut().clip_wrapper = false;
+            }
         }
     }
 
@@ -1080,17 +1138,17 @@ pub(crate) fn strip_held(layer: &mut Node, held: HeldGuides) {
     });
 }
 
-/// Call `f` (whether it is vertical, its position) on each ruler guide of `layer` and of its
-/// sublayers that [`held_guides`] found (`held`), in the order they lie in. Only the sublayers
-/// holding one, and the guides, are copied, and only those sublayers are visited.
-pub(crate) fn map_held(layer: &mut Node, held: HeldGuides, f: &mut impl FnMut(bool, &mut f64)) {
+/// Call `f` (whether it is vertical, its position, its angle) on each ruler guide of `layer` and
+/// of its sublayers that [`held_guides`] found (`held`), in the order they lie in. Only the
+/// sublayers holding one, and the guides, are copied, and only those sublayers are visited.
+pub(crate) fn map_held(layer: &mut Node, held: HeldGuides, f: &mut impl FnMut(&mut bool, &mut f64, &mut f64)) {
     let Some(ch) = layer.children_mut() else { return };
     for (i, inner) in held.0 {
         let Some(c) = ch.get_mut(i) else { continue };
         if !inner.0.is_empty() {
             map_held(Arc::make_mut(c), inner, f);
-        } else if let NodeKind::RulerGuide { vertical, pos, .. } = &mut Arc::make_mut(c).kind {
-            f(*vertical, pos);
+        } else if let NodeKind::RulerGuide { vertical, pos, angle, .. } = &mut Arc::make_mut(c).kind {
+            f(vertical, pos, angle);
         }
     }
 }
@@ -1111,8 +1169,8 @@ impl Node {
 impl Node {
     /// Whether this object shows any transparency, itself or anything inside it: object, fill or
     /// stroke opacity below 100%, a blend mode, an opacity mask, effects, transparent gradient
-    /// stops (characters' fills and strokes included) or a colorized image. Hidden objects show
-    /// none.
+    /// stops (characters' fills and strokes included) or a colorized image that is not opaque
+    /// ([`Self::colorize_opaque`]). Hidden objects show none.
     pub fn shows_transparency(&self) -> bool {
         self.shows_transparency_with(&|_| true)
     }
@@ -1136,13 +1194,19 @@ impl Node {
         self.opacity < 1.0
             || self.blend != BlendMode::Normal
             || self.extras().mask.as_ref().is_some_and(|m| !m.disabled)
-            || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && colorize(self))
+            || matches!(&self.kind, NodeKind::Mesh(m) if m.points.iter().any(|p| p.opacity < 1.0))
+            || (matches!(self.kind, NodeKind::Image(_)) && self.extras().colorize.is_some() && !self.colorize_opaque() && colorize(self))
             || effects(&self.appearance.effects)
             || self
                 .appearance
                 .items
                 .iter()
-                .any(|i| i.visible() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint()) || effects(i.effects())))
+                .any(|i| {
+                    i.visible()
+                        && ((!i.paint().is_none() && (i.opacity() < 1.0 || i.blend() != BlendMode::Normal || see_through(i.paint())))
+                            // Symbol instances pass row effects to their art even without a row paint.
+                            || ((!i.paint().is_none() || matches!(self.kind, NodeKind::SymbolInstance { .. })) && effects(i.effects())))
+                })
             // Characters' own fills and strokes, which draw with the object.
             || matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| see_through(&r.style.fill) || (r.style.stroke_width > 0.0 && see_through(&r.style.stroke))))
     }
@@ -1171,6 +1235,6 @@ impl Node {
     /// everywhere for objects without them, such as type, whose boxes stand in).
     pub fn contains_fn(&self) -> impl Fn(Point) -> bool + use<> {
         let shapes = self.clip_shapes(None);
-        move |p| shapes.is_empty() || shapes.iter().any(|(bp, rule)| vectorcraft_geom::hit::fill_contains(bp, *rule, p))
+        move |p| shapes.is_empty() || shapes.iter().any(|(bp, rule)| craft_geom::hit::fill_contains(bp, *rule, p))
     }
 }

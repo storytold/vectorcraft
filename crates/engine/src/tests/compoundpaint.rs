@@ -1,8 +1,9 @@
 //! Fill and stroke given to a path of a compound path paint the compound path (#3692): the
-//! compound holds the paint, so a member's own appearance is never drawn.
+//! compound holds the paint, so a member's own appearance is never drawn. The proxies and the Stroke
+//! panel show the compound's paint for a member (#11855), and the paint a member keeps is not shown.
 
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::Knockout;
 
 use crate::*;
@@ -87,6 +88,465 @@ fn a_group_with_a_compound_still_paints_the_compound_once() {
     assert_eq!(paint(&s, compound, true), solid("#000000"));
     assert_eq!(paint(&s, compound, false), solid("#ff0000"));
     assert_eq!(paint(&s, loose, false), solid("#ff0000"));
+}
+
+/// Gives `id`, a member of a compound, a `color` fill and a `color` stroke of `weight` pt of its own, which
+/// are never drawn: an imported file can keep them.
+fn give_unused_paint(s: &mut Session, id: NodeId, color: &str, weight: f64) {
+    let paint = Paint::solid(Color::from_hex(color).unwrap());
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let ap = &mut d.node_mut(id).unwrap().appearance;
+    ap.set_fill(paint.clone());
+    ap.set_stroke(paint);
+    ap.stroke_mut().unwrap().width = weight;
+}
+
+/// The hex of the fill and of the stroke the proxies show, and the weight the Stroke panel shows.
+fn shown(s: &Session) -> (String, String, f64) {
+    let (fill, stroke) = s.proxy_paints();
+    (fill.color().unwrap().to_hex(), stroke.color().unwrap().to_hex(), s.shown_stroke().unwrap().width)
+}
+
+/// A compound made by `make` of two rectangles with unused paints that differ, painted red with a blue
+/// 5 pt stroke → (compound, members, a loose rectangle).
+fn compound_with_unused_paint(make: &str) -> (Session, NodeId, [NodeId; 2], NodeId) {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let members = [rect(&mut s, 0.0), rect(&mut s, 10.0)];
+    let loose = rect(&mut s, 100.0);
+    run(&mut s, "select.set", json!({"ids": [members[0].0, members[1].0]}));
+    let compound = NodeId(run(&mut s, make, json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [compound.0]}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff", "ids": [compound.0]}));
+    run(&mut s, "stroke.set", json!({"weight": 5, "ids": [compound.0]}));
+    give_unused_paint(&mut s, members[0], "#00ff00", 2.975);
+    give_unused_paint(&mut s, members[1], "#ffff00", 9.0);
+    (s, compound, members, loose)
+}
+
+const COMPOUNDS: [&str; 2] = ["object.compoundPath.make", "object.compoundShape.make"];
+
+/// #11855: the proxies and the Stroke panel show the compound's paints for a selected member, for both
+/// and for the compound itself, and they are not mixed, though the members' unused paints differ.
+#[test]
+fn the_paints_of_a_compound_show_for_its_members() {
+    for make in COMPOUNDS {
+        let (mut s, compound, [a, b], loose) = compound_with_unused_paint(make);
+        for ids in [vec![a], vec![a, b], vec![compound], vec![compound, b]] {
+            run(&mut s, "select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
+            assert_eq!(shown(&s), ("#ff0000".into(), "#0000ff".into(), 5.0), "{make} {ids:?}");
+            assert_eq!(s.proxy_mixed(), (false, false), "{make} {ids:?}");
+            assert!(!s.active().unwrap().stroke_mixed().weight, "{make} {ids:?}");
+            assert_eq!((s.paint.fill.color().unwrap().to_hex(), s.paint.stroke_width), ("#ff0000".into(), 5.0), "{make} {ids:?}: new art");
+        }
+        run(&mut s, "select.set", json!({"ids": [a.0, loose.0]}));
+        assert_eq!(s.proxy_mixed(), (true, true), "{make}: the loose path's paints differ");
+        assert!(s.active().unwrap().stroke_mixed().weight, "{make}");
+        // Each command's result shows at once.
+        run(&mut s, "select.set", json!({"ids": [b.0]}));
+        run(&mut s, "paint.setFill", json!({"color": "#00ffff"}));
+        run(&mut s, "stroke.set", json!({"weight": 7}));
+        assert_eq!(shown(&s), ("#00ffff".into(), "#0000ff".into(), 7.0), "{make}");
+        assert_eq!(paint(&s, b, true), solid("#ffff00"), "{make}: the member's own paint is left alone");
+    }
+}
+
+/// Inverting a selected or given member recolors its compound once and leaves every member's
+/// own appearance unchanged, including groups and Live Paint groups inside a compound shape.
+#[test]
+fn inverting_compound_members_recolors_only_the_compound() {
+    for (make, nested) in [
+        ("object.compoundPath.make", None),
+        ("object.compoundShape.make", None),
+        ("object.compoundShape.make", Some("object.group")),
+        ("object.compoundShape.make", Some("livePaint.make")),
+    ] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+        let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 100.0));
+        let member = if let Some(nested) = nested {
+            run(&mut s, "select.set", json!({"ids": [a.0]}));
+            NodeId(run(&mut s, nested, json!({}))["id"].as_u64().unwrap())
+        } else {
+            a
+        };
+        run(&mut s, "select.set", json!({"ids": [member.0, b.0]}));
+        let compound = NodeId(run(&mut s, make, json!({}))["id"].as_u64().unwrap());
+        run(&mut s, "paint.setStroke", json!({"color": "#0000ff", "ids": [compound.0]}));
+        give_unused_paint(&mut s, member, "#00ff00", 2.0);
+        give_unused_paint(&mut s, b, "#ffff00", 9.0);
+        let appearances = |s: &Session| {
+            let mut own = vec![];
+            s.doc().unwrap().doc.node(compound).unwrap().walk(&mut |n| {
+                if n.id != compound {
+                    own.push((n.id, n.appearance.clone()));
+                }
+            });
+            own
+        };
+        let before = appearances(&s);
+        s.fill_active = true;
+        for given in [false, true] {
+            for ids in [vec![member.0], vec![member.0, b.0]] {
+                run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [compound.0]}));
+                run(&mut s, "select.set", json!({"ids": ids}));
+                assert_eq!(s.appearance_item(), None);
+                let params = if given { json!({"ids": ids}) } else { json!({}) };
+                run(&mut s, "paint.invert", params);
+                assert_eq!(paint(&s, compound, true), solid("#00ffff"), "{make} {nested:?} {given} {ids:?}");
+                let (fill, stroke) = s.proxy_paints();
+                assert_eq!(fill.color().unwrap().to_hex(), "#00ffff");
+                assert_eq!(stroke.color().unwrap().to_hex(), "#0000ff");
+                assert_eq!(appearances(&s), before, "every member keeps its own appearance");
+            }
+        }
+    }
+}
+
+/// A member that leaves the selection takes out only its own share of the compound's paints: the other
+/// member is still compared with the loose path.
+#[test]
+fn a_member_taken_out_of_the_selection_leaves_the_other_members_paints() {
+    for make in COMPOUNDS {
+        let (mut s, _, [a, b], loose) = compound_with_unused_paint(make);
+        let loose_weight = s.doc().unwrap().doc.node(loose).unwrap().appearance.stroke().unwrap().width;
+        run(&mut s, "select.set", json!({"ids": [a.0, b.0, loose.0]}));
+        (s.paint.fill, s.paint.stroke_width) = (Paint::None, 0.5);
+        run(&mut s, "select.toggle", json!({"id": a.0}));
+        assert_eq!((s.paint.fill.clone(), s.paint.stroke_width), (Paint::None, 0.5), "{make}: b and the loose path differ");
+        run(&mut s, "select.toggle", json!({"id": b.0}));
+        assert_eq!(s.paint.stroke_width, loose_weight, "{make}: the loose path alone");
+        run(&mut s, "select.toggle", json!({"id": loose.0}));
+        run(&mut s, "select.add", json!({"ids": [a.0]}));
+        assert_eq!(s.paint.stroke_width, 5.0, "{make}: the compound's weight");
+    }
+}
+
+/// With New Art Has Basic Appearance off, new art takes the appearance that draws a selected member.
+#[test]
+fn new_art_takes_the_compounds_appearance_for_a_member() {
+    for make in COMPOUNDS {
+        let (mut s, compound, [a, _], _) = compound_with_unused_paint(make);
+        run(&mut s, "object.setProps", json!({"ids": [compound.0], "opacity": 50}));
+        run(&mut s, "appearance.setNewArtBasic", json!({"on": false}));
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        run(&mut s, "select.none", json!({}));
+        let new = rect(&mut s, 150.0);
+        assert_eq!(paint(&s, new, true), solid("#ff0000"), "{make}");
+        let n = s.doc().unwrap().doc.node(new).unwrap();
+        assert_eq!((n.appearance.stroke().unwrap().width, n.opacity), (5.0, 0.5), "{make}");
+        // A compound without fills and strokes draws nothing, whatever its members keep.
+        for _ in 0..2 {
+            run(&mut s, "appearance.removeItem", json!({"ids": [compound.0], "index": 0}));
+        }
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        run(&mut s, "select.none", json!({}));
+        let bare = rect(&mut s, 160.0);
+        let n = s.doc().unwrap().doc.node(bare).unwrap();
+        assert!(n.appearance.fill_paint().is_none() && n.appearance.stroke_paint().is_none(), "{make}: {:?}", n.appearance);
+    }
+}
+
+/// The contrast is measured with the color that draws a selected member, the compound's.
+#[test]
+fn contrast_measures_the_compounds_color_for_a_member() {
+    for make in COMPOUNDS {
+        let (mut s, compound, [a, b], loose) = compound_with_unused_paint(make);
+        s.fill_active = true;
+        let red = run(&mut s, "color.contrast", json!({"color": "#ff0000", "against": "#ffffff"}));
+        run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+        assert_eq!(run(&mut s, "color.contrast", json!({"against": "#ffffff"}))["ratio"], red["ratio"], "{make}");
+        // Beside art of the same color at another opacity a shown member counts, as its compound, and a hidden one does not.
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [loose.0]}));
+        run(&mut s, "object.setProps", json!({"ids": [compound.0], "opacity": 50}));
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(a).unwrap().visible = false;
+        s.doc_mut().unwrap().selection.set([loose, b]);
+        let e = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap_err().to_string();
+        assert!(e.contains("colors differ"), "{make}: {e}");
+        s.doc_mut().unwrap().selection.set([loose, a]);
+        assert_eq!(run(&mut s, "color.contrast", json!({"against": "#ffffff"}))["ratio"], red["ratio"], "{make}");
+    }
+}
+
+/// With a selected path of a compound, "below" is the art under the whole compound, not the compound's
+/// own fill.
+#[test]
+fn contrast_below_a_member_hides_its_compound() {
+    for make in COMPOUNDS {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+        // Two paths that do not overlap, so the center of each is inside the compound's fill.
+        let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 60.0));
+        run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+        run(&mut s, make, json!({}));
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        s.fill_active = true;
+        let on_white = run(&mut s, "color.contrast", json!({"color": "#ff0000", "against": "#ffffff"}));
+        for id in [a, b] {
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            assert_eq!(run(&mut s, "color.contrast", json!({"against": "below"}))["ratio"], on_white["ratio"], "{make} {id:?}");
+        }
+    }
+}
+
+/// The drawing owner sets the selection's place in the stack, including nested compounds and
+/// picked symbol members. Later artwork must still block the background read.
+#[test]
+fn contrast_below_a_compound_member_rejects_art_above_its_owner() {
+    for make in COMPOUNDS {
+        for nested in [false, true] {
+            for picked in [false, true] {
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+                let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 60.0));
+                run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+                let mut owner = NodeId(run(&mut s, make, json!({}))["id"].as_u64().unwrap());
+                // Compound paths are picked whole; compound shapes expose their members.
+                let mut path = if make == "object.compoundPath.make" { vec![] } else { vec![0] };
+                if nested {
+                    let c = rect(&mut s, 110.0);
+                    run(&mut s, "select.set", json!({"ids": [owner.0, c.0]}));
+                    owner = NodeId(run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+                    path.insert(0, 0);
+                }
+                run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [owner.0]}));
+                let instance = picked.then(|| {
+                    // A later symbol sibling forces coverage to render the private symbol copy.
+                    let distant = rect(&mut s, 160.0);
+                    path.insert(0, 0);
+                    let r = run(&mut s, "symbol.new", json!({"name": "Compounds", "ids": [owner.0, distant.0], "type": "dynamic"}));
+                    NodeId(r["id"].as_u64().unwrap())
+                });
+                let later = rect(&mut s, 160.0);
+                run(&mut s, "paint.setFill", json!({"color": "#000000", "ids": [later.0]}));
+                run(&mut s, "select.set", json!({"ids": [instance.unwrap_or(a).0]}));
+                if let Some(instance) = instance {
+                    let doc = &s.active().unwrap().doc;
+                    assert!(vectorcraft_doc::hit::symbol_part_outline(doc, doc.node(instance).unwrap(), &path).is_some(), "a valid symbol pick");
+                    s.active_mut().unwrap().selection.symbol_part = Some(vectorcraft_doc::SymbolPart { instance, path });
+                }
+                let selection = s.active().unwrap().selection.clone();
+                let original = s.active().unwrap().doc.clone();
+                let r = run(&mut s, "color.contrast", json!({"color": "#ff0000", "against": "below"}));
+                assert_eq!(r["against"], "#ffffff", "{make} nested={nested} picked={picked}: the compound does not cover itself");
+                assert!(std::sync::Arc::ptr_eq(&original, &s.active().unwrap().doc), "sampling preserves the document");
+                run(&mut s, "select.set", json!({"ids": [later.0]}));
+                let bounds = if picked && !nested && make == "object.compoundShape.make" {
+                    json!({"x": 15, "y": 15, "width": 10, "height": 10, "reference": 0})
+                } else {
+                    json!({"x": 0, "y": 0, "width": 200, "height": 100, "reference": 0})
+                };
+                run(&mut s, "object.setBounds", bounds);
+                s.active_mut().unwrap().selection = selection;
+                let result = s.execute("color.contrast", &json!({"color": "#ff0000", "against": "below"}));
+                assert!(result.is_err(), "{make} nested={nested} picked={picked}: overlapping art must block the read: {result:?}");
+                let e = result.unwrap_err().to_string();
+                assert!(e.contains("art above the selection"), "{make} nested={nested} picked={picked}: {e}");
+                assert!(s.execute("color.contrast", &json!({"color": "#ff0000", "against": "#ffffff"})).is_ok());
+                if picked {
+                    // Move the overlap into the instance, above the compound owner.
+                    let doc = std::sync::Arc::make_mut(&mut s.active_mut().unwrap().doc);
+                    let mut overlap = doc.node(later).unwrap().clone();
+                    overlap.id = doc.alloc_id();
+                    doc.node_mut(later).unwrap().visible = false;
+                    let art = &mut doc.symbols.iter_mut().find(|sym| sym.name == "Compounds").unwrap().art;
+                    let from = overlap.geometric_bounds().unwrap();
+                    let to = art.geometric_bounds().unwrap();
+                    let xf = craft_geom::Affine::translate(to.center().to_vec2())
+                        * craft_geom::Affine::scale_non_uniform(to.width() / from.width(), to.height() / from.height())
+                        * craft_geom::Affine::translate(-from.center().to_vec2());
+                    overlap.transform(xf, false);
+                    std::sync::Arc::make_mut(art).children_mut().unwrap()[1] = std::sync::Arc::new(overlap);
+                    let e = s.execute("color.contrast", &json!({"color": "#ff0000"})).unwrap_err().to_string();
+                    assert!(e.contains("art above the selection"), "later symbol art still covers the compound: {e}");
+                }
+            }
+        }
+    }
+}
+
+/// The outermost compound shape draws everything in it, so a path in a compound path or a group in the
+/// compound shape, and that group, take and show the compound shape's paints.
+#[test]
+fn nested_objects_in_a_compound_shape_take_and_show_its_paint() {
+    for nested in ["object.compoundPath.make", "object.group"] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+        let (a, b, c) = (rect(&mut s, 0.0), rect(&mut s, 10.0), rect(&mut s, 20.0));
+        run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+        let inner = NodeId(run(&mut s, nested, json!({}))["id"].as_u64().unwrap());
+        run(&mut s, "appearance.addStroke", json!({"ids": [inner.0]}));
+        run(&mut s, "select.set", json!({"ids": [inner.0, c.0]}));
+        let shape = NodeId(run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+        give_unused_paint(&mut s, a, "#00ff00", 2.975);
+        let own = |s: &Session| [a, b, inner].map(|id| s.doc().unwrap().doc.node(id).unwrap().appearance.clone());
+        let before = own(&s);
+        for (id, weight) in [(a, 6.0), (inner, 7.0)] {
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+            run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+            run(&mut s, "stroke.set", json!({ "weight": weight }));
+            assert_eq!(shown(&s), ("#ff0000".into(), "#0000ff".into(), weight), "{nested} {id:?}");
+            assert_eq!(paint(&s, shape, true), solid("#ff0000"), "{nested} {id:?}");
+            assert_eq!(s.doc().unwrap().doc.node(shape).unwrap().appearance.stroke().unwrap().width, weight, "{nested} {id:?}");
+            assert_eq!(own(&s), before, "{nested} {id:?}: nothing in the compound shape changes");
+        }
+    }
+}
+
+/// Paint edits of a group's contents preserve the enclosing compound shape's appearance.
+#[test]
+fn painting_group_contents_in_a_compound_shape_leaves_the_shape_alone() {
+    for given in [false, true] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+        let (a, b, c) = (rect(&mut s, 0.0), rect(&mut s, 10.0), rect(&mut s, 100.0));
+        let group = NodeId(run(&mut s, "object.group", json!({"ids": [a.0, b.0]}))["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [group.0, c.0]}));
+        let shape = NodeId(run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [group.0]}));
+        let appearances = |s: &Session| [shape, group, c].map(|id| s.doc().unwrap().doc.node(id).unwrap().appearance.clone());
+        let before = appearances(&s);
+        for (cmd, mut p) in [
+            ("paint.setFill", json!({"color": "#ff0000"})),
+            ("stroke.set", json!({"weight": 7})),
+            ("paint.invert", json!({"stroke": false})),
+            ("paint.editGradient", json!({"stroke": false, "kind": "radial"})),
+            ("paint.setGradientGeom", json!({"stroke": false, "start": [0, 0], "end": [80, 0]})),
+        ] {
+            p["target"] = json!("contents");
+            if given {
+                p["ids"] = json!([group.0]);
+            }
+            let members_before = [a, b].map(|id| s.doc().unwrap().doc.node(id).unwrap().appearance.clone());
+            run(&mut s, cmd, p);
+            for (id, was) in [a, b].into_iter().zip(members_before) {
+                let n = s.doc().unwrap().doc.node(id).unwrap();
+                assert_ne!(n.appearance, was, "{cmd} edits each member, given: {given}");
+                match cmd {
+                    "paint.setFill" => assert_eq!(paint(&s, id, true), solid("#ff0000")),
+                    "stroke.set" => assert_eq!(n.appearance.stroke().unwrap().width, 7.0),
+                    "paint.invert" => assert_eq!(paint(&s, id, true), solid("#00ffff")),
+                    "paint.editGradient" => {
+                        assert!(
+                            matches!(n.appearance.fill_paint(), Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Radial)
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            if cmd == "paint.invert" {
+                assert_eq!(s.last_solid.to_hex(), "#00ffff", "the remembered paint comes from the edited members");
+            }
+            assert_eq!(appearances(&s), before, "{cmd} preserves the shape, group and sibling, given: {given}");
+        }
+    }
+}
+
+/// The Eyedropper picks up the compound's appearance from one of its members, and a pick from a selected
+/// member changes nothing.
+#[test]
+fn a_member_gives_the_eyedropper_its_compounds_appearance() {
+    for make in COMPOUNDS {
+        let (mut s, compound, [a, _], loose) = compound_with_unused_paint(make);
+        run(&mut s, "select.set", json!({"ids": [loose.0]}));
+        run(&mut s, "appearance.copyFrom", json!({"source": a.0}));
+        assert_eq!((paint(&s, loose, true), paint(&s, loose, false)), (solid("#ff0000"), solid("#0000ff")), "{make}");
+        let before = s.doc().unwrap().doc.node(compound).unwrap().clone();
+        run(&mut s, "select.set", json!({"ids": [a.0]}));
+        run(&mut s, "appearance.copyFrom", json!({"source": a.0}));
+        assert_eq!(*s.doc().unwrap().doc.node(compound).unwrap(), before, "{make}");
+    }
+}
+
+/// Clearing a group's contents preserves the enclosing compound shape's appearance and transparency.
+#[test]
+fn clearing_group_contents_in_a_compound_shape_leaves_the_shape_alone() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let (a, b, c) = (rect(&mut s, 0.0), rect(&mut s, 10.0), rect(&mut s, 100.0));
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let group = NodeId(run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "appearance.addStroke", json!({"ids": [group.0]}));
+    run(&mut s, "select.set", json!({"ids": [group.0, c.0]}));
+    let shape = NodeId(run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.setFill", json!({"color": "#ff0000", "ids": [shape.0]}));
+    run(&mut s, "object.setProps", json!({"ids": [shape.0], "opacity": 50, "blend": "multiply"}));
+    give_unused_paint(&mut s, a, "#00ff00", 2.0);
+    give_unused_paint(&mut s, b, "#ffff00", 9.0);
+    let appearances = |s: &Session| [shape, group, c].map(|id| s.doc().unwrap().doc.node(id).unwrap().appearance.clone());
+    let before = appearances(&s);
+    let before_transparency = transparency(&s, shape);
+
+    // A path in the group is edited alone, then the group's contents.
+    run(&mut s, "appearance.clear", json!({"ids": [a.0], "target": "contents"}));
+    assert_eq!((paint(&s, a, true), paint(&s, b, true)), (None, solid("#ffff00")));
+    assert_eq!(appearances(&s), before);
+    run(&mut s, "appearance.clear", json!({"ids": [group.0], "target": "contents"}));
+
+    for id in [a, b] {
+        assert_eq!(paint(&s, id, true), None, "the member's fill is cleared");
+        assert_eq!(paint(&s, id, false), None, "the member's stroke is cleared");
+    }
+    assert_eq!(appearances(&s), before, "the shape, group and sibling keep their appearances");
+    assert_eq!(transparency(&s, shape), before_transparency);
+}
+
+/// Selecting every member reads a compound's stroke alignment geometry only once.
+#[test]
+fn stroke_mixed_reads_compound_geometry_once_for_all_selected_members() {
+    for count in [8, 32] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+        let members: Vec<_> = (0..count).map(|i| rect(&mut s, f64::from(i))).collect();
+        run(&mut s, "select.set", json!({"ids": members.iter().map(|id| id.0).collect::<Vec<_>>()}));
+        run(&mut s, "object.compoundPath.make", json!({}));
+        let mut reads = vec![];
+        for ids in [&members[..1], &members[..]] {
+            run(&mut s, "select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
+            crate::cmd::ENCLOSURE_NODES_READ.with(|c| c.set(0));
+            assert!(s.active().unwrap().stroke_mixed().can_align);
+            reads.push(crate::cmd::ENCLOSURE_NODES_READ.with(std::cell::Cell::get));
+        }
+        assert!(reads[0] >= members.len(), "the alignment check visits the compound's members");
+        assert_eq!(reads[1], reads[0], "selecting all {count} members does no extra geometry work");
+    }
+}
+
+/// A face and its Live Paint group in a compound shape take and show the compound shape's fill.
+#[test]
+fn a_live_paint_face_and_group_in_a_compound_shape_take_and_show_its_fill() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 200, "height": 100}));
+    let (a, b) = (rect(&mut s, 0.0), rect(&mut s, 100.0));
+    let live = NodeId(run(&mut s, "livePaint.make", json!({"ids": [a.0]}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [live.0, b.0]}));
+    let shape = NodeId(run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap());
+    let face = vectorcraft_tools::builder::faces(s.doc().unwrap().doc.node(live).unwrap())[0].id;
+    let own = |s: &Session| [live, face].map(|id| s.doc().unwrap().doc.node(id).unwrap().appearance.clone());
+    let before = own(&s);
+    for (id, color) in [(face, "#ff0000"), (live, "#0000ff")] {
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "paint.setFill", json!({"color": color}));
+        assert_eq!(paint(&s, shape, true), solid(color));
+        assert_eq!(s.proxy_paints().0.color().unwrap().to_hex(), color);
+        assert_eq!(own(&s), before, "the group and face keep their own appearances");
+    }
+    // The face selected first shows the compound shape's fill, though its group is selected too.
+    let loose = rect(&mut s, 150.0);
+    run(&mut s, "paint.setFill", json!({"color": "#00ff00", "ids": [loose.0]}));
+    run(&mut s, "select.set", json!({"ids": [face.0, loose.0, live.0]}));
+    assert_eq!(s.proxy_paints().0.color().unwrap().to_hex(), "#0000ff");
+    // The reversed Eyedropper gives the clicked object what the group is drawn with.
+    run(&mut s, "select.set", json!({"ids": [live.0]}));
+    run(&mut s, "appearance.copyFrom", json!({"source": loose.0, "reverse": true}));
+    assert_eq!(paint(&s, loose, true), solid("#0000ff"));
+    // An edit of the Live Paint group's contents stays in it and leaves its hidden source path alone.
+    let source = s.doc().unwrap().doc.node(a).unwrap().appearance.clone();
+    run(&mut s, "appearance.clear", json!({"ids": [live.0], "target": "contents"}));
+    assert_eq!(paint(&s, face, true), None);
+    assert_eq!(paint(&s, shape, true), solid("#0000ff"));
+    assert_eq!(s.doc().unwrap().doc.node(a).unwrap().appearance, source);
 }
 
 /// The opacity, blend mode, Isolate Blending, Knockout Group and Knockout Shape of `id`.

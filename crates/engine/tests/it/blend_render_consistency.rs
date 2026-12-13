@@ -2,10 +2,10 @@
 
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde_json::json;
 use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Affine;
 use vectorcraft_render::{Changed, RenderOptions, Rendered, Renderer, view_pixels};
 
 const WIDTH: u32 = 720;

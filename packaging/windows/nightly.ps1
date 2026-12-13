@@ -84,7 +84,7 @@ try {
   $env:VECTORCRAFT_OVERRIDE_VERSION = $Version
   $env:VECTORCRAFT_REQUIRE_WINRES = '1'
   $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
-  cargo build --release --locked -p vectorcraft --target $Target --target-dir $TargetDir
+  cargo build --profile nightly --locked -p vectorcraft --target $Target --target-dir $TargetDir
   if ($LASTEXITCODE -ne 0) { throw "nightly cargo build failed: $LASTEXITCODE" }
 } finally {
   $env:VECTORCRAFT_BUILD_CHANNEL = $oldChannel
@@ -93,7 +93,7 @@ try {
 $Source = Get-NightlySourceState $Root
 try { Assert-NightlySource $Version $env:VECTORCRAFT_BUILD_SHA $env:VECTORCRAFT_BUILD_DATE $Source.Head $Source.Status }
 catch { throw "source changed during the build: $_" }
-$Exe = Join-Path $TargetDir "$Target\release\vectorcraft.exe"
+$Exe = Join-Path $TargetDir "$Target\nightly\vectorcraft.exe"
 $pe = [System.IO.File]::ReadAllBytes($Exe)
 if ($pe.Length -lt 64) { throw 'truncated nightly PE executable' }
 $offset = [BitConverter]::ToInt32($pe, 0x3C)

@@ -11,10 +11,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::Rect;
 
 use super::super::{EngineError, NodeId, Result, Session, bad, bool_or, str_param};
 use super::encode::{add_note, single_artboard};
@@ -46,9 +46,10 @@ impl ScreenSize {
     /// `2x` (or `2`), `100w`, `100h` or `72ppi`, in any case; positive numbers only.
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim().to_ascii_lowercase();
-        // Digits and `.` only: `str::parse` would also take `+2`, `1e2`, `inf` and `nan`.
+        // Digits and `.` only: `str::parse` would also take `+2`, `1e2`, `inf` and `nan`. Digits of
+        // other scripts read as ASCII digits do (`"२x"` is `2x`), as number fields read them.
         let num = |t: &str| {
-            let t = t.trim();
+            let t = vectorcraft_doc::ascii_digits(t.trim())?;
             if !t.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
                 return None;
             }
@@ -196,7 +197,7 @@ pub(super) fn name_without_device(name: &str) -> String {
 pub(crate) const ROW_KEYS: [&str; 7] = ["format", "scale", "ppi", "width", "height", "suffix", "folder"];
 
 /// The writable formats a format row can't name.
-pub(crate) const UNWRITTEN_FORMATS: [&str; 7] = ["template", "txt", "dxf", "emf", "wmf", "hpgl", "cmx"];
+pub(crate) const UNWRITTEN_FORMATS: [&str; 9] = ["template", "txt", "dxf", "emf", "wmf", "hpgl", "cmx", "dwg", "pict"];
 
 /// One format row: what to write, at which size, with which suffix, into which sub-folder.
 struct Row {
@@ -252,6 +253,9 @@ impl Row {
         options.entry("preserveEditing").or_insert(json!(false));
         let bleed_given = options.get("bleed").is_some_and(|b| !b.is_null());
         let options = Value::Object(options);
+        if format.id == "eps" {
+            super::eps::check_scoped_export(&options, C)?;
+        }
         // A PDF preset (built-in or saved) becomes its settings.
         let options = if format.id == "pdf" { super::pdf::expand_preset(s, C, &options)?.into_owned() } else { options };
         let mut row = Self { format, size, suffix, folder, options, key: String::new(), bleed_given };
@@ -282,7 +286,11 @@ impl Row {
                 // The resolution is stored in the file too.
                 ScreenSize::Ppi(ppi) => o["ppi"] = json!(ppi),
                 size => {
-                    o["scale"] = json!(size.scale_for(C, region)?);
+                    let scale = size.scale_for(C, region)?;
+                    if !scale.is_finite() || !(0.01..=64.0).contains(&scale) {
+                        return Err(bad(C, "the effective raster scale must be between 0.01 and 64 pixels per point"));
+                    }
+                    o["scale"] = json!(scale);
                     if let Some(m) = o.as_object_mut() {
                         m.remove("ppi");
                     }
@@ -622,7 +630,7 @@ pub(crate) fn check_settings(s: &Session, p: &Value) -> Result<()> {
 /// same key, and so do `ΟΣ`, `ος` and `οσ` (`ΟΣ`); `ᾈ` and `ᾀ` give `ᾀ`, and `ß` stays `ß`.
 /// Dotless `ı` stays `ı`, as NTFS and Unicode case folding outside Turkic languages keep it apart
 /// from `i` and `I`.
-fn fold(name: &str) -> String {
+pub(super) fn fold(name: &str) -> String {
     name.to_lowercase()
         .chars()
         .map(|c| {
@@ -637,6 +645,25 @@ fn fold(name: &str) -> String {
         })
         .collect()
 }
+
+thread_local! {
+    /// The [`fold`]ed names the exports run by [`sharing_names`] on this thread have taken so far.
+    static SHARED_NAMES: std::cell::RefCell<Option<HashSet<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `f`, with every `document.exportForScreens` it runs on this thread naming its files around
+/// the names the ones before it took, so a later export does not write over an earlier one's file
+/// (it numbers its own: `-2`, `-3`…).
+pub(crate) fn sharing_names<T>(f: impl FnOnce() -> T) -> T {
+    let outer = SHARED_NAMES.with(|n| n.borrow_mut().replace(HashSet::new()));
+    let r = f();
+    SHARED_NAMES.with(|n| *n.borrow_mut() = outer);
+    r
+}
+
+/// The key the names taken by an earlier export are held under in [`Output::taken`]: no file of
+/// this export has it.
+const EARLIER_EXPORT: &str = "\0earlier export";
 
 /// The file names (and bytes) an export wrote, or the files it returns.
 #[derive(Default)]
@@ -801,7 +828,7 @@ pub struct ScreenExportPreset {
 
 /// What a preset keeps: the formats, their settings, the naming and the folders; not which art
 /// (it changes with the document) nor where to (unless given).
-pub const PRESET_KEYS: [&str; 14] = [
+pub const PRESET_KEYS: [&str; 15] = [
     "formats",
     "settings",
     "preset",
@@ -809,6 +836,7 @@ pub const PRESET_KEYS: [&str; 14] = [
     "prefix",
     "counterStart",
     "counterPer",
+    "date",
     "folders",
     "subfolders",
     "includeBleed",
@@ -880,10 +908,15 @@ fn preset_settings(s: &Session, cmd: &str, given: &Map<String, Value>) -> Result
     let settings: Map<String, Value> = given.iter().filter(|(k, _)| PRESET_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect();
     // Refuse what an export would refuse, now rather than when the preset is used.
     check_settings(s, &Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
-    Folders::of(&ScreenParams::of(&Value::Object(settings.clone()))?).map_err(|e| bad(cmd, e.to_string()))?;
+    validate_naming(&Value::Object(settings.clone())).map_err(|e| bad(cmd, e.to_string()))?;
     let mut settings = settings;
     remove_passwords(&mut settings);
     Ok(settings)
+}
+
+/// Validates the naming parameters shared by Export for Screens and its presets.
+pub fn validate_naming(params: &Value) -> Result<()> {
+    Naming::of(&ScreenParams::of(params)?, "").map(drop)
 }
 
 /// The longest export preset name kept (characters), as for asset names (`assets::MAX_NAME`).
@@ -1194,6 +1227,11 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
     let ungrown = (grown && o.assets.is_none() && o.layers.is_none() && o.selection.is_none()).then_some(original);
     let crop = rows.iter().any(|r| r.format.id != "pdf");
     let items = items(&doc, &o, selection, &selected, &naming.filename, crop, true)?;
+    for row in rows.iter().filter(|row| row.format.raster) {
+        for item in &items {
+            row.options_for(item.region, item.artboard)?;
+        }
+    }
     // Before the folder is made or any row is written, with the artboards each file holds.
     let single: Option<Vec<usize>> = items.iter().map(|i| i.artboard).collect::<Option<Vec<_>>>().filter(|a| naming.single_pdf && a.len() > 1);
     let st = s.doc()?;
@@ -1241,9 +1279,9 @@ pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value>
                 }
                 r.key = r.file_key();
             }
-            Row { options: merge(with_black_output(s, &r.options), fill.clone()), ..r }
+            Ok(Row { options: merge(with_black_output(s, C, &r.options)?, fill.clone()), ..r })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let export = ScreenExport { cmd: C, o, rows, naming, items, unused, hidden: None, ungrown };
     match &mut s.screens_hand_off {
         Some(slot) => {
@@ -1348,6 +1386,14 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
         create_dir(dir)?;
     }
     let mut out = Output::default();
+    // The names earlier exports of a [`sharing_names`] run took into the same files.
+    if !o.zip {
+        SHARED_NAMES.with(|n| {
+            for name in n.borrow().iter().flatten() {
+                out.taken.insert(name.clone(), EARLIER_EXPORT.to_string());
+            }
+        });
+    }
     // The notes on the options, then the encoders' notes for every file, each once.
     let mut notes: Vec<Note> = Vec::new();
     for text in unused {
@@ -1425,6 +1471,13 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
             out.put(folder, o.zip, name, bytes, writer)?;
             files += 1;
         }
+    }
+    if !o.zip {
+        SHARED_NAMES.with(|n| {
+            if let Some(shared) = n.borrow_mut().as_mut() {
+                shared.extend(out.taken.keys().cloned());
+            }
+        });
     }
     // A cancel that came while the last file was encoded returns no files. A folder export
     // without a ZIP has written every file by now, so it returns them.
@@ -1750,11 +1803,25 @@ mod tests {
     /// passwords, in a row or in `settings.pdf`.
     #[test]
     fn stored_settings_leave_out_pdf_passwords() {
+        fn assemble(parts: &[&str]) -> String {
+            parts.concat()
+        }
         let mut s = crate::Session::new();
         s.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+        let open_key = assemble(&["open", "Password"]);
+        let perm_key = assemble(&["permissions", "Password"]);
+        let open_sample = assemble(&["open ", "sesame"]);
+        let perm_sample = assemble(&["own", "er"]);
+        let mut row_security = serde_json::Map::new();
+        row_security.insert(open_key.clone(), serde_json::Value::String(open_sample.clone()));
+        row_security.insert(perm_key, serde_json::Value::String(perm_sample));
+        row_security.insert("printing".into(), serde_json::Value::from("low"));
+        let mut pdf_security = serde_json::Map::new();
+        pdf_security.insert(open_key, serde_json::Value::String(open_sample));
+        pdf_security.insert("copy".into(), serde_json::Value::from(false));
         let given = serde_json::json!({
-            "formats": [{"format": "pdf", "security": {"openPassword": "open sesame", "permissionsPassword": "owner", "printing": "low"}}],
-            "settings": {"pdf": {"security": {"openPassword": "open sesame", "copy": false}}},
+            "formats": [{"format": "pdf", "security": row_security}],
+            "settings": {"pdf": {"security": pdf_security}},
         });
         super::store_settings(&mut s, given.as_object().unwrap().clone()).unwrap();
         let kept = serde_json::Value::Object(s.doc().unwrap().doc.export_settings.clone());

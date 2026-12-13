@@ -2,7 +2,10 @@
 //! Document Health Check on the selection, or the document while nothing is selected, lists what it
 //! found, and shows or fixes the issues picked in the list (Fix All: every issue listed), each fix
 //! one undo step. Below, the add-on's one-click tools open their options as their menu items do,
-//! and its text tools, which the panel can hide, act on the selected type.
+//! and its text tools, which the panel can hide, act on the selected type. Release All
+//! Containers… opens its own dialog ([`release`]).
+
+pub mod release;
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection};
 use craft::keymap::Mods;
@@ -98,7 +101,7 @@ fn modified(id: &str, mut p: Value, held: Mods) -> Value {
 pub fn menu() -> Vec<Node> {
     let mut items = vec![cp("Document Health Check", "window.panel", json!({ "panel": ID })), Sep];
     items.extend(tools().into_iter().map(|(label, id, p)| cp(label, id, p)));
-    items.extend([Sep, c("Fix All Issues", "addon.cleanup.fix"), Sep]);
+    items.extend([c("Release All Containers…", release::COMMAND), Sep, c("Fix All Issues", "addon.cleanup.fix"), Sep]);
     let by = |b: &str| json!({ "by": b });
     let align = |a: &str| json!({ "align": a });
     items.extend([
@@ -308,7 +311,7 @@ fn text_tools(ui: &mut Ui, selected: bool, editing: bool, action: &mut Option<Ac
         if let Some(h) = heading {
             Text::new(tl!(h).to_string()).show(ui);
         }
-        Row::new().show(ui, |ui, _| {
+        Row::new().wrap(true).show(ui, |ui, _| {
             for (label, tip, id, p) in buttons.clone() {
                 button(ui, label, tip, id, p);
             }
@@ -361,7 +364,7 @@ fn results(ui: &mut Ui, r: &mut Results, action: &mut Option<Action>) {
     if !r.status.is_empty() {
         Text::new(r.status.clone()).show(ui);
     }
-    Row::new().show(ui, |ui, _| {
+    Row::new().wrap(true).show(ui, |ui, _| {
         let picked = r.picked_kinds();
         let show = push(ui, tl!("Show"), picked.len() == 1, None).is_some();
         if show && let [kind] = picked.as_slice() {

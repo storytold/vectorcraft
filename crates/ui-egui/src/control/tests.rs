@@ -648,14 +648,273 @@ fn dialog_set_with_an_action_answers_the_same_dialog() {
     }
     let r = request(&mut app, json!({"fields": [{"field": "text", "value": "b"}], "action": "confirm"}));
     assert_eq!(r["ok"], true, "{r}");
+    // The reply is `{dialog, result}`: the dialog as the set left it, and the reply to confirm.
+    assert_eq!(r["result"]["dialog"]["id"], id.value().to_string(), "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["text"], "b", "{r}");
+    assert_eq!(r["result"].get("result"), Some(&Value::Null), "{r}");
     let Some(DialogResult::Ok(answer)) = taken(&app, id) else { panic!("confirmed in the same request") };
     assert_eq!(answer.fields.text("text"), Some("b"), "the answer holds the field set with it");
     let id = open(&mut app);
     let r = request(&mut app, json!({"fields": [{"field": "text", "value": "c"}], "action": "cancel"}));
     assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["text"], "c", "{r}");
+    assert_eq!(r["result"].get("result"), Some(&Value::Null), "{r}");
+    assert!(matches!(taken(&app, id), Some(DialogResult::Cancel)), "canceled in the same request");
+    // A dialog named by its id as a number replies with that dialog too, with an `action` and without one.
+    let id = open(&mut app);
+    let r = request(&mut app, json!({"dialog": id.value(), "field": "text", "value": "d"}));
+    assert_eq!(r["result"]["id"], id.value().to_string(), "{r}");
+    let r = request(&mut app, json!({"dialog": id.value(), "field": "text", "value": "e", "action": "cancel"}));
+    assert_eq!(r["result"]["dialog"]["id"], id.value().to_string(), "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["text"], "e", "{r}");
     assert!(matches!(taken(&app, id), Some(DialogResult::Cancel)), "canceled in the same request");
     let r = request(&mut app, json!({"fields": [], "action": "confirm"}));
     assert_eq!(r["ok"], false, "no dialog open: {r}");
+}
+
+/// While a dialog whose held OK the app accepted waits for the next pass to close it, `ui.dialog.set {action}` treats
+/// it as automation does: `"top"` names the dialog under it, Preferences takes a request for the top dialog when no
+/// other hosted dialog is open, and an answer to its parent is refused before any field of the parent is set.
+#[test]
+fn dialog_set_with_an_action_skips_a_dialog_whose_ok_was_accepted() {
+    use craft::ui::dialog::{DialogId, DialogResult};
+    use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind};
+
+    let mut app = VectorcraftApp::new(Session::new(), Services::default());
+    let ctx = crate::testing::ui_context();
+    app.ui_ctx = Some(ctx.clone());
+    let note = |key: &'static str, held: bool| {
+        let dialog = HostedParamDialog::new(&ctx, key, DialogFields::from_pairs([("text", "a")]), move |_| {
+            ParamDialog::new(key, "Note", vec![Param::new("text", "Text:", ParamKind::text(""))])
+        });
+        if held { dialog.held_ok() } else { dialog }
+    };
+    let text = |app: &VectorcraftApp, id: DialogId| {
+        app.dialogs().expect("a window").with(|h| h.get_by_id::<HostedParamDialog>(id).and_then(|d| d.fields().text("text").map(str::to_owned)))
+    };
+    let request = |app: &mut VectorcraftApp, params: Value| {
+        let (req, _) = ControlRequest::new("ui.dialog.set", params);
+        let Reply::Done(r) = handle(app, &ctx, &req) else { panic!("expected immediate reply") };
+        r
+    };
+    // The app accepts the held OK of `over`; the host closes it at its next run.
+    let accept = |app: &mut VectorcraftApp, over: DialogId| {
+        app.dialogs().expect("a window").with(|h| {
+            assert!(craft::automation::dialogs::dialog_method(h, &ctx, "ui.dialog.confirm", &json!({"dialog": over.value()})).is_some());
+            let held = h.get_dyn_mut(over).and_then(|d| d.downcast_mut::<HostedParamDialog>()).expect("the held dialog is open");
+            assert!(held.take_ok().is_some(), "OK filed the answer for the app");
+            held.answer_ok(Ok(()));
+        });
+    };
+
+    let under = app.dialogs().expect("a window").with(|h| h.open(note("under", false)));
+    let over = app.dialogs().expect("a window").with(|h| h.open(note("over", true)));
+    accept(&mut app, over);
+    for dialog in [json!(over.value()), json!(over.value().to_string())] {
+        let r = request(&mut app, json!({"dialog": dialog, "field": "text", "value": "b"}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(text(&app, over).as_deref(), Some("a"), "the unreachable dialog keeps its fields");
+    }
+    let r = request(&mut app, json!({"dialog": "top", "fields": [{"field": "text", "value": "b"}], "action": "cancel"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["id"], under.value().to_string(), "`top` is the dialog under the accepted one: {r}");
+    assert!(app.dialogs().expect("a window").with(|h| matches!(h.take_by_id::<HostedParamDialog>(under), Some(DialogResult::Cancel))));
+    assert_eq!(text(&app, over).as_deref(), Some("a"), "the accepted dialog keeps its fields");
+    // With only the accepted dialog left, Preferences takes a request for the top dialog.
+    crate::prefs_dialog::open(&mut app, None);
+    let r = request(&mut app, json!({"field": "__search", "value": "grid"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(crate::prefs_dialog::fields(&app).map(|f| f["__search"].clone()), Some(json!("grid")), "{r}");
+    let r = request(&mut app, json!({"dialog": "preferences", "fields": [], "action": "cancel"}));
+    assert_eq!(r["ok"], true, "{r}");
+
+    let parent = app.dialogs().expect("a window").with(|h| h.open(note("parent", false)));
+    let child = app.dialogs().expect("a window").with(|h| h.open_child(note("child", true), parent));
+    accept(&mut app, child);
+    for action in ["cancel", "confirm"] {
+        let r = request(&mut app, json!({"dialog": parent.value(), "fields": [{"field": "text", "value": "c"}], "action": action}));
+        assert_eq!(r["ok"], false, "{action}: {r}");
+        assert_eq!(text(&app, parent).as_deref(), Some("a"), "{action}: the refused answer sets no field");
+    }
+}
+
+/// A confirm of a dialog that holds its OK replies with the app's answer, through both ways of confirming:
+/// `ui.dialog.confirm` gets the refusal of a color adjustment confirmed in another document than the one it
+/// opened in, and `ui.dialog.set {action: "confirm"}` in its own document gets the acceptance. While the
+/// window is hidden, the request asks for the pass that pumps the dialogs, and the reply waits for it.
+#[test]
+fn a_held_confirm_replies_with_the_apps_answer() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        ids.push(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
+        app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    }
+    let fill = |app: &VectorcraftApp, id: u64| {
+        let node = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        node.appearance.fill_paint().color().unwrap().to_hex()
+    };
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    app.dialogs()
+        .unwrap()
+        .with(|h| h.set_json_field(&ctx, craft::ui::dialog::dialog_id(crate::dialogs::color_balance::KIND), "r", json!(20)))
+        .unwrap();
+    app.run("document.activate", json!({"index": 1})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    let refused = json!({"ok": false, "error": "This adjustment can only apply to the document where it was opened."});
+    assert_eq!(reply.try_recv().ok(), Some(refused), "the confirm replies with the app's refusal");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo, "the other document is not adjusted");
+    assert_eq!(fill(&app, ids[1]), "#808080");
+
+    app.run("document.activate", json!({"index": 0})).unwrap();
+    let hidden = || {
+        let mut raw = egui::RawInput::default();
+        raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { minimized: Some(true), ..Default::default() });
+        raw
+    };
+    let (req, reply) = ControlRequest::new("ui.dialog.set", json!({"fields": [], "action": "confirm"}));
+    tx.send(req).unwrap();
+    // A hidden window runs only the app's logic until it is asked to paint.
+    let out = crate::testing::part_frame(&mut app, &ctx, hidden(), |app, ui| app.tick(ui.ctx()));
+    assert!(reply.try_recv().is_err(), "the reply waits for the app's answer");
+    let commands = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(&[][..], |v| v.commands.as_slice());
+    assert!(commands.contains(&egui::ViewportCommand::RequestPaintWhileHidden), "the held OK asks for a pass: {commands:?}");
+    crate::testing::app_frame(&mut app, &ctx, hidden());
+    let r = reply.try_recv().expect("the confirm replies once the app accepts it");
+    assert_eq!(r["ok"], true, "{r}");
+    // A set with an `action` replies `{dialog, result}` once the app has answered too.
+    assert_eq!(r["result"]["dialog"]["key"], crate::dialogs::color_balance::KIND, "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["r"].as_f64(), Some(20.0), "{r}");
+    assert_eq!(r["result"].get("result"), Some(&Value::Null), "{r}");
+    assert_eq!(fill(&app, ids[0]), "#b38080", "the adjustment applies in its own document");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+}
+
+/// A held confirm whose dialog closes before the app answers its OK replies with an error, and a second confirm
+/// sent while the first waits is refused without answering the first.
+#[test]
+fn a_held_confirm_answers_when_its_dialog_closes_first() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    // A pass that runs only the app's logic answers the control requests, but not the held OK.
+    let logic = |app: &mut VectorcraftApp, method: &str| {
+        let (req, reply) = ControlRequest::new(method, json!({}));
+        tx.send(req).unwrap();
+        crate::testing::part_frame(app, &ctx, egui::RawInput::default(), |app, ui| app.tick(ui.ctx()));
+        reply
+    };
+    let first = logic(&mut app, "ui.dialog.confirm");
+    assert!(first.try_recv().is_err(), "the reply waits for the app's answer");
+    let second = logic(&mut app, "ui.dialog.confirm");
+    let r = second.try_recv().expect("a second confirm replies at once");
+    assert_eq!(r["ok"], false, "a second confirm while the first waits is refused: {r}");
+    assert!(first.try_recv().is_err(), "the first confirm still waits");
+    let cancel = logic(&mut app, "ui.dialog.cancel");
+    assert_eq!(cancel.try_recv().ok().map(|r| r["ok"].clone()), Some(json!(true)));
+    let closed = json!({"ok": false, "error": "the dialog closed while its OK waited for the app's answer"});
+    assert_eq!(first.try_recv().ok(), Some(closed), "the first confirm replies that the dialog closed");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+}
+
+/// Under a read root, a confirm's reply held on a dialog's OK shows a library the request could not read by the id
+/// `ui.inspect` shows for it, even when the library is no longer in use once the app answers.
+#[test]
+fn a_held_confirm_hides_a_library_hidden_when_it_was_sent() {
+    let root = crate::tests_folder::Folder::new("held-before-root");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+    let path = std::env::temp_dir().join("vc-held-before").join("b.svg").to_string_lossy().into_owned();
+    let id = format!("loaded/{path}");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx).with_automation_roots(roots));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.ui.color_guide_limit = id.clone();
+    crate::dialogs::action_set_options::open_new(&mut app);
+    let dialog = craft::ui::dialog::dialog_id("actionSetOptions");
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "name", json!(format!("from {id}")))).unwrap();
+    let (req, reply) = ControlRequest::new("ui.dialog.set", json!({"fields": [], "action": "confirm"}));
+    tx.send(req).unwrap();
+    // A pass that runs only the app's logic answers the request, but not the held OK.
+    crate::testing::part_frame(&mut app, &ctx, egui::RawInput::default(), |app, ui| app.tick(ui.ctx()));
+    assert!(reply.try_recv().is_err(), "the reply waits for the app's answer");
+    app.ui.color_guide_limit.clear();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    let r = reply.try_recv().expect("the confirm replies once the app accepts it");
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["dialog"]["fields"]["name"], "from loaded/b.svg", "{r}");
+    assert!(app.held_confirms.is_empty(), "no confirm waits");
+}
+
+/// Once the app accepts a dialog's held OK, the dialog closes at the next pass. Until then `ui.inspect` does not list
+/// it, and a `ui.dialog.confirm` or `ui.dialog.cancel` of it, as `"top"` or by id, is refused instead of answering it
+/// again, and Reset does not reach it: the adjustment applies once. While no other hosted dialog is open, a `"top"` set
+/// with an answer finds no dialog, and a `"top"` request reaches the Simplify and Smooth sliders and Preferences.
+#[test]
+fn an_accepted_held_ok_leaves_its_dialog_out_of_automation() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()).with_control(rx));
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let rect = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    app.run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    crate::dialogs::color_balance::open(&mut app);
+    let dialog = craft::ui::dialog::dialog_id(crate::dialogs::color_balance::KIND);
+    app.dialogs().unwrap().with(|h| h.set_json_field(&ctx, dialog, "r", json!(20))).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    let request = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let (req, _) = ControlRequest::new(method, params);
+        let Reply::Done(r) = handle(app, &ctx, &req) else { panic!("expected immediate reply") };
+        r
+    };
+    // The pass's dialog pump answers the held OK after the shell has run the dialogs, and the confirm replies in that
+    // pass; the dialog closes at the next pass. One egui pass per frame keeps the frame from running that next pass.
+    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+    let (req, reply) = ControlRequest::new("ui.dialog.confirm", json!({}));
+    tx.send(req).unwrap();
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    assert_eq!(reply.try_recv().ok().map(|r| r["ok"].clone()), Some(json!(true)), "the confirm replies once the app accepts it");
+    let accepted = app.dialogs().unwrap().with(|h| h.held_state(dialog));
+    assert_eq!(accepted, Some(craft::ui::dialog::HeldOk::Accepted), "the app accepted the held OK");
+
+    let r = request(&mut app, "ui.inspect", json!({}));
+    let listed: Vec<Value> = r["result"]["dialogs"].as_array().unwrap().iter().map(|d| d["key"].clone()).collect();
+    assert!(!listed.contains(&json!(crate::dialogs::color_balance::KIND)), "the accepted dialog is not listed: {listed:?}");
+    for (method, named) in [("ui.dialog.confirm", json!("top")), ("ui.dialog.cancel", json!("top")), ("ui.dialog.cancel", json!(dialog.value()))] {
+        let r = request(&mut app, method, json!({"dialog": named}));
+        assert_eq!(r["ok"], false, "{method} {named}: {r}");
+    }
+    let reset = app.run("ui.dialogReset", json!({}));
+    assert!(reset.is_err(), "Reset does not reach the accepted dialog: {reset:?}");
+    // A set with an answer as `"top"` finds no open dialog instead of naming the accepted one.
+    let r = request(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "r", "value": 5, "action": "confirm"}));
+    assert_eq!(r["error"], json!("no hosted dialog is open"), "{r}");
+    // With no other hosted dialog open, `"top"` names the Simplify or Smooth slider.
+    for kind in [crate::dialogs::simplify_slider::StripKind::Simplify, crate::dialogs::simplify_slider::StripKind::Smooth] {
+        crate::dialogs::simplify_slider::open(&mut app, kind);
+        let r = request(&mut app, "ui.dialog.cancel", json!({"dialog": "top"}));
+        assert_eq!(r["ok"], true, "{kind:?}: {r}");
+        assert!(app.object_dialogs.strip.is_none(), "{kind:?}: the slider closed");
+    }
+    // With no other hosted dialog open, `"top"` names Preferences.
+    crate::prefs_dialog::open(&mut app, None);
+    let r = request(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "__search", "value": "grid"}));
+    assert_eq!(r["ok"], true, "{r}");
+    crate::testing::app_frame(&mut app, &ctx, egui::RawInput::default());
+    assert!(app.dialogs().unwrap().with(|h| h.stack().is_empty()), "the dialog closed with the accepted answer");
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo + 1, "the adjustment applies once");
+    let node = app.session.doc().unwrap().doc.node(vectorcraft_doc::NodeId(rect)).unwrap().clone();
+    assert_eq!(node.appearance.fill_paint().color().unwrap().to_hex(), "#b38080");
 }
 
 /// #1004: `ui.render` (the MCP `screenshot` of a connected app) renders the artboard asked
@@ -993,7 +1252,7 @@ fn held_cmd_click(then: &str) {
     app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
     app.view_mut().unwrap().artboard = 0;
     let view = app.view_info();
-    let at = |kind, x, mods| PointerEvent { kind, pos: vectorcraft_geom::Point::new(x, 10.0), mods, pressure: 1.0, backquote: false, pen: None };
+    let at = |kind, x, mods| PointerEvent { kind, pos: craft_geom::Point::new(x, 10.0), mods, pressure: 1.0, backquote: false, pen: None };
     crate::canvas::dispatch(&mut app, &at(PointerKind::Move, 15.0, Mods::default()), view);
     app.session.tool_poll(view, true).unwrap();
     crate::canvas::dispatch(&mut app, &at(PointerKind::Down, 15.0, Mods::default()), view);
@@ -1040,14 +1299,8 @@ fn menu_dialogs_open_after_a_merge_on_another_thread() {
         app.run("select.all", json!({})).unwrap();
         app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
         let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
+        let at =
+            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
         crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
         app.session.tool_poll(view, true).unwrap();
         crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
@@ -1092,14 +1345,8 @@ fn panels_that_redraw_apply_a_merge_on_another_thread_first() {
         app.run("select.all", json!({})).unwrap();
         app.run("tool.select", json!({"tool": "shapeBuilder"})).unwrap();
         let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
+        let at =
+            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
         crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
         app.session.tool_poll(view, true).unwrap();
         crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
@@ -1133,14 +1380,8 @@ fn save_and_close_apply_a_merge_on_another_thread_first() {
         // As if just saved: only the merge modifies it.
         app.session.doc_mut().unwrap().mark_saved();
         let view = app.view_info();
-        let at = |kind| PointerEvent {
-            kind,
-            pos: vectorcraft_geom::Point::new(15.0, 10.0),
-            mods: Mods::default(),
-            pressure: 1.0,
-            backquote: false,
-            pen: None,
-        };
+        let at =
+            |kind| PointerEvent { kind, pos: craft_geom::Point::new(15.0, 10.0), mods: Mods::default(), pressure: 1.0, backquote: false, pen: None };
         crate::canvas::dispatch(&mut app, &at(PointerKind::Move), view);
         app.session.tool_poll(view, true).unwrap();
         crate::canvas::dispatch(&mut app, &at(PointerKind::Down), view);
@@ -1174,4 +1415,35 @@ fn the_command_list_shows_this_platforms_default_shortcut() {
     }
     assert_eq!(crate::shortcut_editor::ui_command_default("tool.selectLastSelection", "Cmd+~", craft::keymap::Platform::Mac), "");
     assert_eq!(crate::shortcut_editor::ui_command_default("view.zoomIn", "Cmd+=", craft::keymap::Platform::Mac), "Cmd+=");
+}
+
+/// `ui.render` draws with the canvas's renderer, but as a PNG export draws: every stack of
+/// colorized images whole, even right after a canvas frame that left a stack for a later frame
+/// (its budget for making stacks' pixels is the canvas frame's alone).
+#[test]
+fn render_draws_every_stacks_pixels_after_a_canvas_frame_past_its_budget() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    app.session.add_document(crate::testing::two_stacks(), None);
+    // The canvas draws on this thread, with room for the lower stack's pixels (two 400-pixel
+    // squares) a frame, not for both stacks'.
+    app.canvas.worker_started = true;
+    crate::canvas::TEST_STACK_BUDGET.with(|b| b.set(400 * 400 * 2));
+    let ctx = crate::testing::ui_context();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
+    let _ = crate::testing::app_frame(&mut app, &ctx, raw);
+    crate::canvas::TEST_STACK_BUDGET.with(|b| b.set(vectorcraft_render::STACK_WORK_BUDGET));
+    assert!(app.canvas.renderer.stats.stacks_deferred > 0, "the canvas frame left a stack for later");
+    // At a scale of its own, so neither stack's pixels are made yet.
+    let (req, reply) = ControlRequest::new("ui.render", json!({"scale": 0.5}));
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    let r = reply.try_recv().unwrap();
+    assert_eq!(app.canvas.renderer.stats.stacks_deferred, 0, "ui.render makes every stack's pixels: {r}");
+    let got = vectorcraft_format::base64_decode(r["result"]["pngBase64"].as_str().unwrap()).unwrap();
+    let doc = app.session.active().unwrap().doc.clone();
+    let opts = vectorcraft_render::encode::RasterExportOptions { background: Some([255; 3]), ..Default::default() }
+        .render_options(vectorcraft_render::encode::RasterFormat::Png);
+    let want = vectorcraft_render::Renderer::new().render_region_with(&doc, doc.artboards[0].rect, 0.5, &opts).to_png().unwrap();
+    assert!(got == want, "ui.render draws as a renderer with no budget does");
 }

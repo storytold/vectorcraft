@@ -1,5 +1,5 @@
-//! Desktop printer transport. VectorCraft composes every page and copy before submission;
-//! craft-print owns discovery and spooling.
+//! Desktop printer transport. VectorCraft composes the sheets; craft-print owns discovery and spooling.
+//! CUPS jobs leave repeated copies to the queue. Windows and direct-PDF jobs embed every copy.
 use std::process::Command;
 use vectorcraft_ui_egui::print::{Paper, Papers, PrintJob, PrintService, Printer};
 
@@ -33,6 +33,9 @@ impl PrintService for SystemPrint {
         // paper. craft-print turns each sheet to its own orientation on Windows.
         !cfg!(target_os = "macos")
     }
+    fn makes_copies(&self) -> bool {
+        queue_makes_copies(cfg!(windows))
+    }
     fn has_setup(&self) -> bool {
         true
     }
@@ -45,6 +48,11 @@ impl PrintService for SystemPrint {
     fn papers(&mut self, printer: &str, fresh: bool) -> Papers {
         self.papers.poll(printer, fresh, std::time::Instant::now(), |printer| installed_papers(&printer))
     }
+}
+
+/// Windows jobs embed every copy; CUPS queues make the copies.
+fn queue_makes_copies(windows: bool) -> bool {
+    !windows
 }
 
 /// A paper-size read that waits for the worker before it.
@@ -422,12 +430,19 @@ mod system {
         }
         craft::print::submit(job.pdf, &settings(job)).map_err(|e| e.to_string())
     }
-    /// The spooler's settings for `job`. Copies, layout, marks and colour management are already in the PDF. Preserve
-    /// its physical sheet size and the queue's duplex default without printing copies twice. The driver's paper
-    /// keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
+    /// The spooler's settings for `job`. Layout, marks and color management are already in the PDF. Preserve
+    /// its physical sheet size and the queue's duplex default. The queue makes the copies `job` leaves out of the
+    /// PDF. The driver's paper keyword goes to CUPS as `media`, so the queue feeds the paper the job was laid out for.
     pub(crate) fn settings(job: &PrintJob) -> craft::print::Job {
         let options = job.paper.map(|paper| ("media".to_string(), paper.to_string())).into_iter().collect();
-        craft::print::Job { printer: job.printer.map(str::to_string), title: job.title.into(), options, ..Default::default() }
+        craft::print::Job {
+            printer: job.printer.map(str::to_string),
+            copies: job.copies,
+            collate: job.collate,
+            title: job.title.into(),
+            options,
+            ..Default::default()
+        }
     }
     #[cfg(windows)]
     pub(crate) fn setup_command(printer: Option<&str>, default_printer: Option<&str>) -> Command {
@@ -459,20 +474,81 @@ mod system {
         #[cfg(target_os = "macos")]
         {
             let _ = printer;
-            Command::new("open")
-                .arg("x-apple.systempreferences:com.apple.Print-Scan-Settings.extension")
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+            let mut open = Command::new("open");
+            open.arg("x-apple.systempreferences:com.apple.Print-Scan-Settings.extension");
+            start_first([open]).map(drop).map_err(|e| e.to_string())
         }
         #[cfg(not(any(windows, target_os = "macos")))]
         {
-            if Command::new("system-config-printer").spawn().is_ok() {
-                return Ok(());
-            }
-            let url = printer.map_or_else(|| "http://localhost:631/printers/".to_string(), |p| format!("http://localhost:631/printers/{p}"));
-            Command::new("xdg-open").arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+            start_first(setup_commands(printer)).map(drop).map_err(|e| e.to_string())
         }
+    }
+
+    /// The commands [`setup`] tries in order on Linux and the BSDs: the printer settings app, then the
+    /// CUPS web page for `printer` (or the printer list) in the browser.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub(super) fn setup_commands(printer: Option<&str>) -> [Command; 2] {
+        let url = printer.map_or_else(|| "http://localhost:631/printers/".to_string(), |p| format!("http://localhost:631/printers/{p}"));
+        let mut open = Command::new("xdg-open");
+        open.arg(url);
+        [Command::new("system-config-printer"), open]
+    }
+
+    /// Starts the first of `commands` that starts, through [`crate::host_services::spawn_detached`], so
+    /// it is reaped when it ends. Returns the last error when none starts.
+    #[cfg(not(windows))]
+    pub(super) fn start_first(commands: impl IntoIterator<Item = Command>) -> std::io::Result<Option<crate::host_services::Reaper>> {
+        let mut last = std::io::Error::other("no command to start");
+        for mut c in commands {
+            match crate::host_services::spawn_detached(&mut c) {
+                Ok(reaper) => return Ok(reaper),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+}
+
+/// Linux keeps `/proc/<pid>` in state `Z` for a process that ended until its parent waits for it.
+#[cfg(all(test, target_os = "linux"))]
+mod setup_tests {
+    use super::system::{setup_commands, start_first};
+    use std::process::Command;
+
+    #[test]
+    fn printer_setup_tries_the_settings_app_then_the_cups_page() {
+        let [app, page] = setup_commands(Some("Office Laser"));
+        assert_eq!(app.get_program(), "system-config-printer");
+        assert_eq!(app.get_args().count(), 0);
+        assert_eq!(page.get_program(), "xdg-open");
+        assert_eq!(page.get_args().collect::<Vec<_>>(), ["http://localhost:631/printers/Office Laser"]);
+        let [_, list] = setup_commands(None);
+        assert_eq!(list.get_args().collect::<Vec<_>>(), ["http://localhost:631/printers/"]);
+    }
+
+    #[test]
+    fn the_settings_fallback_is_reaped_once_it_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let mut fallback = Command::new("sh");
+        fallback.arg("-c").arg("echo $$ > \"$1\"; exit 3").arg("sh").arg(&pid_file);
+        let reaper = start_first([Command::new("vectorcraft-no-such-program"), fallback]).unwrap().expect("a reaper on Linux");
+        let status = reaper.join().unwrap().unwrap();
+        assert_eq!(status.code(), Some(3), "the fallback ran after the missing program");
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid = pid.trim();
+        assert!(!pid.is_empty(), "the process wrote its pid");
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| s.rsplit_once(") ").and_then(|(_, rest)| rest.split(' ').next().map(str::to_string)));
+        assert_ne!(state.as_deref(), Some("Z"), "process {pid} is still a zombie");
+    }
+
+    #[test]
+    fn with_no_command_starting_the_last_error_is_returned() {
+        // A missing program fails with NotFound; a directory fails with PermissionDenied.
+        let err = start_first([Command::new("vectorcraft-no-such-program"), Command::new("/")]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
     }
 }
 
@@ -809,7 +885,92 @@ mod job_settings_tests {
     use vectorcraft_ui_egui::print::PrintJob;
 
     fn job(paper: Option<&str>) -> PrintJob<'_> {
-        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", paper, direct_pdf: false }
+        PrintJob { printer: Some("Card"), title: "Badge", pdf: b"%PDF", copies: 1, collate: true, paper, direct_pdf: false }
+    }
+
+    fn pdf_field<'a>(bytes: &'a mut [u8], open: &str, close: &str) -> &'a mut [u8] {
+        let mut matches = bytes.windows(open.len()).enumerate().filter_map(|(at, w)| (w == open.as_bytes()).then_some(at));
+        let start = matches.next().unwrap_or_else(|| panic!("missing PDF field {open}")) + open.len();
+        assert!(matches.next().is_none(), "duplicate PDF field {open}");
+        let len = bytes[start..]
+            .windows(close.len())
+            .position(|w| w == close.as_bytes())
+            .unwrap_or_else(|| panic!("missing closing delimiter for PDF field {open}"));
+        &mut bytes[start..start + len]
+    }
+
+    fn set_pdf_export_time(bytes: &mut [u8], second: u8) {
+        let mut info_date = *b"20000101000000Z";
+        info_date[13] = second;
+        let mut xmp_date = *b"2000-01-01T00:00:00+00:00";
+        xmp_date[18] = second;
+        let mut instance_id = *b"AAAAAAAAAAAAAAAAAAAAAA==";
+        instance_id[0] = second;
+        for (open, close, value) in [
+            ("/CreationDate(D:", ")", info_date.as_slice()),
+            ("/ModDate(D:", ")", info_date.as_slice()),
+            ("<xmp:CreateDate>", "</xmp:CreateDate>", xmp_date.as_slice()),
+            ("<xmp:ModifyDate>", "</xmp:ModifyDate>", xmp_date.as_slice()),
+            ("<xmpMM:InstanceID>", "</xmpMM:InstanceID>", instance_id.as_slice()),
+            ("<xmpMM:DocumentID>", "</xmpMM:DocumentID>", instance_id.as_slice()),
+            ("/ID[(", ")(", instance_id.as_slice()),
+        ] {
+            let field = pdf_field(bytes, open, close);
+            assert_eq!(field.len(), value.len(), "PDF field {open} must keep its byte length");
+            field.copy_from_slice(value);
+        }
+        // Default print output has no PDF/X MetadataDate or provenance history dates.
+        for absent in ["<xmp:MetadataDate>", "<stEvt:when>"] {
+            assert!(!bytes.windows(absent.len()).any(|w| w == absent.as_bytes()), "normalize the new PDF date field {absent}");
+        }
+        // krilla hashes the Info dates into the instance ID. With no author in this fixture,
+        // the document ID uses that hash too. Both appear in XMP and the trailer's /ID array.
+        let ids = pdf_field(bytes, "/ID[", "]");
+        let field = pdf_field(ids, ")(", ")");
+        assert_eq!(field.len(), instance_id.len(), "the trailer instance ID must keep its byte length");
+        field.copy_from_slice(&instance_id);
+    }
+
+    #[test]
+    fn system_copy_policy_preserves_the_requested_output() {
+        use vectorcraft_ui_egui::print::PrintService as _;
+        let mut session = vectorcraft_engine::Session::new();
+        session.execute("file.new", &serde_json::json!({"width": 100, "height": 100})).unwrap();
+        session.execute("shape.rectangle", &serde_json::json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap();
+        assert_eq!(super::SystemPrint::default().makes_copies(), super::queue_makes_copies(cfg!(windows)));
+        for windows in [false, true] {
+            let params = serde_json::json!({"settings": {"copies": 3}, "spoolerCopies": super::queue_makes_copies(windows)});
+            let reply = session.execute("file.print", &params).unwrap();
+            let copies = if windows { 3 } else { 1 };
+            let expected = session.execute("file.print", &serde_json::json!({"settings": {"copies": copies}})).unwrap();
+            let pdf = |reply: &serde_json::Value| vectorcraft_format::base64_decode(reply["dataBase64"].as_str().unwrap()).unwrap();
+            let mut actual = pdf(&reply);
+            let mut expected = pdf(&expected);
+            // Exercise different export times without relying on the clock or process environment.
+            set_pdf_export_time(&mut actual, b'0');
+            set_pdf_export_time(&mut expected, b'1');
+            assert_ne!(actual, expected, "the comparison must tolerate different creation dates");
+            set_pdf_export_time(&mut expected, b'0');
+            assert_eq!(actual, expected, "platform policy preserves all requested copies and their content");
+            let actual = vectorcraft_pdf::info(&actual, None).unwrap();
+            assert_eq!(actual.pages.len(), copies);
+            assert_eq!(reply["pages"], 3);
+            assert_eq!(reply.get("copies").is_none(), windows);
+            let params = serde_json::json!({"settings": {"copies": 3}, "spoolerCopies": super::queue_makes_copies(windows), "maxPages": 2});
+            let refused = session.execute("file.print", &params).unwrap();
+            assert_eq!(refused, serde_json::json!({"pages": 3, "format": "pdf"}));
+        }
+    }
+
+    #[test]
+    fn the_print_queue_makes_the_copies() {
+        for (collate, option) in [(true, "collate=true"), (false, "collate=false")] {
+            let sent = settings(&PrintJob { copies: 148, collate, ..job(None) });
+            assert_eq!((sent.copies, sent.collate), (148, collate));
+            let args = craft::print::lp_args(&sent);
+            assert!(args.windows(2).any(|w| w == ["-n", "148"]), "{args:?}");
+            assert!(args.windows(2).any(|w| w == ["-o", option]), "{args:?}");
+        }
     }
 
     #[test]

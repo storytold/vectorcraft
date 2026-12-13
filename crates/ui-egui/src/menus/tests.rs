@@ -164,6 +164,66 @@ fn snapping_menu_clicks_toggle_view_state_and_painted_checkmarks() {
     assert_eq!(menu.toggled("Pixel Snapping Options…"), None);
 }
 
+#[test]
+fn type_menu_offers_only_conversions_that_apply_to_selected_text() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+
+    const TO_AREA: &str = "Convert To Area Type";
+    const TO_POINT: &str = "Convert To Point Type";
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let point = app.run("text.create", json!({"x": 20, "y": 40, "text": "Point type"})).unwrap()["id"].clone();
+    let area = app.run("text.create", json!({"x": 20, "y": 100, "text": "Area type", "area": {"width": 120, "height": 60}})).unwrap()["id"].clone();
+    let rectangle = app.run("shape.rectangle", json!({"x": 160, "y": 40, "width": 40, "height": 40})).unwrap()["id"].clone();
+
+    app.run("select.set", json!({"ids": [point.clone()]})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click_menu_item(TO_AREA);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_POINT));
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    menu.click_menu_item(TO_POINT);
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [point.clone(), area]})).unwrap();
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(menu.menu_item_enabled(TO_POINT));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": []})).unwrap();
+    menu.click("Type");
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [rectangle.clone()]})).unwrap();
+    menu.click("Type");
+    assert!(!menu.shows_role(TO_AREA, Role::MENU_ITEM));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+    menu.click("Type");
+
+    menu.app().run("select.set", json!({"ids": [rectangle, point]})).unwrap();
+    let group = menu.app().run("object.group", json!({})).unwrap()["id"].clone();
+    menu.app().run("select.set", json!({"ids": [group]})).unwrap();
+    menu.click("Type");
+    assert!(menu.menu_item_enabled(TO_AREA));
+    assert!(!menu.shows_role(TO_POINT, Role::MENU_ITEM));
+}
+
 /// The Window menu keeps one check column: the labels of checked and unchecked panels, of plain
 /// commands and of submenus all start at the same x.
 #[test]
@@ -757,6 +817,77 @@ fn names_in_menus_are_not_interface_labels() {
     }
 }
 
+/// Effect menu rows follow the same target as effect application, including layer targeting.
+#[test]
+fn effect_menu_follows_the_appearance_target() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.last_effect = Some(("blur.gaussian".into(), json!({})));
+
+    let states = |app: &VectorcraftApp| {
+        let rows = menu_entries(app);
+        let is_on = |command, effect: Option<&str>| {
+            rows.iter()
+                .find(|row| row.command.as_deref() == Some(command) && effect.is_none_or(|id| row.params["effect"] == id))
+                .expect("a top-level Effect menu entry")
+                .enabled
+        };
+        [
+            is_on("effect.apply", Some("addon.color.invert")),
+            is_on("effect.dialog", Some("blur.gaussian")),
+            is_on("effect.applyLast", None),
+            is_on("effect.last", None),
+        ]
+    };
+    assert_eq!(states(&app), [false; 4], "an empty selection has no effect target");
+
+    let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
+    app.run("layer.target", json!({"id": layer})).unwrap();
+    assert!(app.session.doc().unwrap().selection.objects.is_empty(), "the target is a layer without selected objects");
+    assert_eq!(states(&app), [true; 4], "targeting a layer makes the effects available");
+
+    let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [art]})).unwrap();
+    assert_eq!(states(&app), [true; 4], "ordinary artwork can take effects");
+}
+
+/// A layer target cannot supply Map Art surfaces, from either an effect row or Last Effect.
+#[test]
+fn map_art_dialogs_require_selected_artwork() {
+    for effect in [vectorcraft_effects::CLASSIC_EXTRUDE, vectorcraft_effects::CLASSIC_REVOLVE] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+        app.last_effect = Some((effect.into(), json!({})));
+        let dialog_on = |app: &VectorcraftApp| {
+            menu_entries(app).iter().find(|row| row.command.as_deref() == Some("effect.dialog") && row.params["effect"] == effect).unwrap().enabled
+        };
+        assert!(!dialog_on(&app), "no document supplies surfaces");
+        assert!(!enabled(&app, "effect.last"));
+        let error = app.run("effect.last", json!({})).unwrap_err();
+        assert!(error.contains("Select artwork"), "a request without a document explains the missing artwork: {error}");
+
+        app.run("file.new", json!({})).unwrap();
+        let layer = app.run("layer.new", json!({"name": "Empty target"})).unwrap()["id"].clone();
+        app.run("layer.target", json!({"id": layer})).unwrap();
+        assert!(!dialog_on(&app), "a layer target has no selected surface source");
+        assert!(!enabled(&app, "effect.last"), "Last Effect opens the same dialog");
+        assert!(enabled(&app, "effect.applyLast"), "applying stored settings needs no surface controls");
+        for (command, params) in [("effect.dialog", json!({"effect": effect})), ("effect.last", json!({}))] {
+            let error = app.run(command, params).unwrap_err();
+            assert!(error.contains("Select artwork"), "direct requests explain the missing surface source: {error}");
+            assert!(app.three_d_dialog.is_none(), "a refused request opens no dialog");
+        }
+
+        let art = app.run("shape.rectangle", json!({"x": 12, "y": 15, "width": 40, "height": 25})).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [art]})).unwrap();
+        assert!(dialog_on(&app), "selected artwork supplies surfaces");
+        assert!(enabled(&app, "effect.last"));
+        app.run("effect.dialog", json!({"effect": effect})).unwrap();
+        assert!(app.three_d_dialog.is_some());
+        app.run("effect.last", json!({})).unwrap();
+        assert!(app.three_d_dialog.is_some());
+    }
+}
+
 #[test]
 fn last_effect_dialog_and_view_toggles() {
     let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
@@ -1106,7 +1237,7 @@ fn saved_views_store_and_restore_the_view() {
     {
         let v = app.view_mut().unwrap();
         v.zoom = 3.0;
-        v.center = vectorcraft_geom::Point::new(120.0, 80.0);
+        v.center = craft_geom::Point::new(120.0, 80.0);
     }
     app.run("view.saved.new", json!({"name": "Detail"})).unwrap();
     assert!(enabled(&app, "view.goto1") && !enabled(&app, "view.goto2"));
@@ -1176,7 +1307,7 @@ fn every_saved_view_is_listed_at_the_bottom_of_the_view_menu() {
     for i in 1..=25 {
         {
             let v = app.view_mut().unwrap();
-            (v.zoom, v.center, v.rotation) = (i as f64 / 4.0, vectorcraft_geom::Point::new(10.0 * i as f64, -5.0 * i as f64), i as f64);
+            (v.zoom, v.center, v.rotation) = (i as f64 / 4.0, craft_geom::Point::new(10.0 * i as f64, -5.0 * i as f64), i as f64);
         }
         invoke(&mut app, "view.saved.new", json!({}));
         answer_open(&mut app, json!({}), true);
@@ -1195,7 +1326,7 @@ fn every_saved_view_is_listed_at_the_bottom_of_the_view_menu() {
     answer_open(&mut app, json!({}), false);
     {
         let v = app.view_mut().unwrap();
-        (v.zoom, v.center, v.rotation) = (1.0, vectorcraft_geom::Point::new(0.0, 0.0), 0.0);
+        (v.zoom, v.center, v.rotation) = (1.0, craft_geom::Point::new(0.0, 0.0), 0.0);
     }
     assert_eq!(app.run("view.goto25", json!({})).unwrap()["name"], "View 25");
     let v = app.view().unwrap();
@@ -1229,6 +1360,30 @@ fn app_with_a_rectangle() -> VectorcraftApp {
     app.run("file.new", json!({})).unwrap();
     app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10})).unwrap();
     app
+}
+
+#[test]
+fn graph_menu_requires_a_live_graph_and_explicit_ids_still_work() {
+    let mut app = app_with_a_rectangle();
+    let rectangle = app.session.active().unwrap().selection.objects[0];
+    let commands = ["graph.setData", "graph.setType", "graph.column", "graph.marker"];
+    assert!(commands.iter().all(|id| !enabled(&app, id)));
+    assert!(enabled(&app, "graph.design"));
+
+    let graph = app.run("graph.create", json!({"type": "column", "x": 100, "y": 100, "width": 200, "height": 120})).unwrap();
+    let graph = vectorcraft_doc::NodeId(graph["id"].as_u64().unwrap());
+    let state = app.session.active().unwrap();
+    let member = state.doc.node(graph).unwrap().children().unwrap()[0].id;
+    assert!(commands.iter().all(|id| enabled(&app, id)));
+    app.run("select.set", json!({"ids": [member.0]})).unwrap();
+    assert!(commands.iter().all(|id| enabled(&app, id)));
+    app.run("select.none", json!({})).unwrap();
+    assert!(commands.iter().all(|id| !enabled(&app, id)));
+
+    app.run("select.set", json!({"ids": [rectangle.0]})).unwrap();
+    let data = app.session.execute("graph.setData", &json!({"id": graph.0})).unwrap();
+    assert!(data["csv"].is_string());
+    assert_eq!(app.session.active().unwrap().selection.objects, [rectangle]);
 }
 
 /// The in-window Edit menu draws Undo and Redo with the step's name, as the History panel lists it.
@@ -1525,7 +1680,7 @@ fn zoom_to_selection_centres_the_selection() {
     assert_eq!(center(&app), start, "off: the view's centre stays");
     app.run("prefs.set", json!({"key": "zoomToSelection", "value": true})).unwrap();
     app.run("view.zoomOut", json!({})).unwrap();
-    assert_eq!(center(&app), vectorcraft_geom::Point::new(30.0, 30.0), "on: the selection's centre");
+    assert_eq!(center(&app), craft_geom::Point::new(30.0, 30.0), "on: the selection's centre");
 }
 
 /// Preferences › Type › Number of Recent Fonts (#394): Type › Recent Fonts lists that many.
@@ -1542,6 +1697,46 @@ fn number_of_recent_fonts_sets_how_many_are_listed() {
     }
     assert_eq!(dynamic_label(&app, "type.recentFont2", "Recent Font"), "Font 2");
     assert!(app.run("type.recentFont3", json!({})).is_err(), "past the count");
+}
+
+/// Type › Recent Fonts shows one row per font used, however many Preferences › Type › Number of Recent Fonts allows,
+/// and a disabled "No Recent Fonts" row while no font has been used. With no document open, the fonts stay listed,
+/// dimmed.
+#[test]
+fn recent_fonts_lists_only_the_fonts_used() {
+    use crate::tests::panel_harness::Panel;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    fn open(menu: &mut Panel) {
+        menu.click("Type");
+        menu.click("Recent Fonts");
+    }
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    open(&mut menu);
+    assert_eq!(menu.count_named("—"), 0, "no empty slots");
+    assert!(!menu.menu_item_enabled(slots::NO_RECENT_FONTS));
+    menu.click("Type");
+
+    menu.app().ui.recent_fonts = vec!["Font A".into(), "Font B".into()];
+    menu.app().run("prefs.set", json!({"key": "recentFontsCount", "value": 10})).unwrap();
+    open(&mut menu);
+    assert_eq!(menu.count_named("—"), 0, "no empty slots past the fonts used");
+    assert!(!menu.shows(slots::NO_RECENT_FONTS));
+    assert!(menu.menu_item_enabled("Font A") && menu.menu_item_enabled("Font B"));
+    menu.click("Type");
+
+    menu.app().run("file.close", json!({})).unwrap();
+    open(&mut menu);
+    assert!(!menu.menu_item_enabled("Font A") && !menu.menu_item_enabled("Font B"), "listed, dimmed");
+    assert_eq!(menu.count_named("—"), 0);
+    assert!(!menu.shows(slots::NO_RECENT_FONTS));
 }
 
 #[test]
@@ -1648,6 +1843,38 @@ fn plugin_lists_show_a_disabled_row_when_nothing_is_installed() {
     craft::menu::tidy(&mut empty);
     assert!(submenu(&empty, "Open With").is_some_and(|o| row(o, crate::dialogs::plugin::NO_IMPORTERS)), "{empty:?}");
     assert!(row(&empty, crate::dialogs::plugin::NO_FILTERS), "{empty:?}");
+}
+
+/// #11179: Object › Plug-ins has no Enclosing Lasso or Polygonal Lasso submenu, and no menu item
+/// selects either tool. Both tools stay in the Lasso tool's group, in the command palette and
+/// selectable with `tool.select`. Smart Pen keeps its submenu.
+#[test]
+fn plugins_menu_has_no_lasso_tool_submenus() {
+    fn selects(nodes: &[Node], tool: &str) -> bool {
+        nodes.iter().any(|n| match n {
+            Node::Item(it) => it.command.id == "tool.select" && it.command.params["tool"] == tool,
+            Node::Submenu { children, .. } => selects(children, tool),
+            _ => false,
+        })
+    }
+    let object = menu_nodes("Object");
+    let plugins = submenu_nodes(&object, "Plug-ins").expect("Object › Plug-ins is in the bar");
+    for label in ["Enclosing Lasso", "Polygonal Lasso"] {
+        assert!(submenu_nodes(plugins, label).is_none(), "{label} has no submenu");
+    }
+    assert!(submenu_nodes(plugins, "Smart Pen").is_some(), "Smart Pen keeps its submenu");
+
+    let all: Vec<Node> = menu_tree().into_iter().flat_map(|(_, children)| children).collect();
+    let palette = crate::palette::items();
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    for id in [vectorcraft_tools::addons::enclosing_lasso::ID, vectorcraft_tools::addons::polygonal_lasso::ID] {
+        assert!(!selects(&all, id), "no menu item selects {id}");
+        assert_eq!(vectorcraft_tools::catalog::group_of(id), vectorcraft_tools::catalog::group_of("lasso"), "{id} is in the Lasso group");
+        assert!(palette.iter().any(|(_, p)| *p == format!("tool:{id}")), "the palette lists {id}");
+        app.run("tool.select", json!({"tool": id})).unwrap();
+        assert_eq!(app.session.tool_id(), id);
+    }
 }
 
 /// #543: Object › Image Trace › Make and Make and Expand trace with the Default preset at once,
@@ -1930,6 +2157,26 @@ fn selection_tools_toggle_propagates_a_failed_valid_choice() {
     assert_eq!(failures, vec![Err(failure.to_string()), Err(failure.to_string())], "both failed valid choices must reach the command caller");
 }
 
+#[test]
+fn join_menu_follows_the_paths_the_action_can_join() {
+    let mut app = app_with_a_rectangle();
+    let context_has_join = |app: &VectorcraftApp| context_entries(app).iter().any(|entry| entry.command.as_deref() == Some("path.join"));
+    assert!(!enabled(&app, "path.join"), "Object › Path dims Join for a closed shape");
+    assert!(!context_has_join(&app), "the canvas menu omits Join for a closed shape");
+    let rectangle = app.session.active().unwrap().selection.objects[0];
+    let line = app.run("path.create", json!({"d": "M100 20 L160 45 L120 90"})).unwrap();
+    assert!(enabled(&app, "path.join"));
+    assert!(context_has_join(&app));
+
+    app.run("select.set", json!({"ids": [rectangle.0, line["id"]]})).unwrap();
+    app.run("object.compoundPath.make", json!({})).unwrap();
+    assert!(enabled(&app, "path.join"), "the compound has an open member path");
+    assert!(context_has_join(&app), "the canvas also offers Join on the compound");
+    invoke(&mut app, "path.join", json!({}));
+    assert!(!enabled(&app, "path.join"), "the open member path is now closed");
+    assert!(!context_has_join(&app));
+}
+
 /// #8363: while Trim View is on, View › Guides › Show/Hide Guides and View › Show/Hide Grid are
 /// greyed out (in the menu bar, on their keys and in the canvas context menu, where they stay
 /// listed), refuse to run and leave the choices they keep alone; turning it off brings them back.
@@ -1960,7 +2207,10 @@ fn trim_view_greys_out_show_guides_and_show_grid() {
         assert!(app.run(id, json!({})).is_err(), "{id} does not run while Trim View is on");
     }
     assert!(app.ui.view.guides && app.ui.view.grid, "the choices stay as they were");
-    assert_eq!((checked(&app, "view.grid", &Value::Null), dynamic_label(&app, "view.guides", "Show Guides").as_str()), (Some(true), "Hide Guides"));
+    assert_eq!(
+        (dynamic_label(&app, "view.grid", "Show Grid").as_str(), dynamic_label(&app, "view.guides", "Show Guides").as_str()),
+        ("Hide Grid", "Hide Guides")
+    );
 
     app.run("view.trimView", json!({})).unwrap();
     for id in ["view.guides", "view.grid"] {
@@ -1968,4 +2218,224 @@ fn trim_view_greys_out_show_guides_and_show_grid() {
     }
     app.run("view.guides", json!({})).unwrap();
     assert!(!app.ui.view.guides);
+}
+
+/// The View menu rows whose label names what they do (Hide Rulers and Show Rulers, Hide Grid and Show Grid, Preview and
+/// Outline) draw no check mark in either state, while Smart Guides, which keeps one label, shows a check that is on or
+/// off.
+#[test]
+fn show_and_hide_rows_draw_no_check_mark() {
+    use crate::tests::panel_harness::Panel;
+    use craft::behavior::Mixed;
+
+    fn draw(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+        model::refresh(app, ui.ctx());
+        craft::menu::MenuBarUi::new(&app.menus.laid).show(ui);
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.run("file.new", json!({})).unwrap();
+    app.ui.view.rulers = true;
+    app.ui.view.grid = true;
+    app.ui.view.smart_guides = true;
+    app.run("view.outline", json!({})).unwrap();
+    let mut menu = Panel::new(app, draw);
+    menu.click("View");
+    for label in ["Hide Grid", "Preview"] {
+        assert!(menu.shows(label), "{label} in {:?}", menu.texts());
+        assert_eq!(menu.toggled(label), None, "{label} draws no check mark");
+    }
+    assert_eq!(menu.toggled("Smart Guides"), Some(Mixed::Same(true)), "a row with one label keeps its check");
+    menu.click("Rulers");
+    assert!(menu.shows("Hide Rulers"), "{:?}", menu.texts());
+    assert_eq!(menu.toggled("Hide Rulers"), None, "Hide Rulers draws no check mark");
+    menu.click_menu_item("Hide Rulers");
+    assert!(!menu.app().ui.view.rulers, "the row hides the rulers");
+    menu.app().ui.view.grid = false;
+    menu.app().ui.view.smart_guides = false;
+    menu.app().run("view.outline", json!({})).unwrap();
+    menu.click("View");
+    for label in ["Show Grid", "Outline"] {
+        assert!(menu.shows(label), "{label} in {:?}", menu.texts());
+        assert_eq!(menu.toggled(label), None, "{label} draws no check mark");
+    }
+    assert_eq!(menu.toggled("Smart Guides"), Some(Mixed::Same(false)), "a row with one label shows it is off");
+    menu.click("Rulers");
+    assert!(menu.shows("Show Rulers"), "{:?}", menu.texts());
+    assert_eq!(menu.toggled("Show Rulers"), None, "Show Rulers draws no check mark");
+}
+
+/// File › Use Profile Defaults lists every New Document profile, in New Document's order, and is grayed out without a
+/// document. Clicking a profile gives the open document that profile's default fill and stroke: here the shipped
+/// Print profile puts back the white fill and 1 pt black stroke that the document's Default Graphic Style had before
+/// it was redefined.
+#[test]
+fn use_profile_defaults_lists_the_profiles_and_gives_the_document_their_fill_and_stroke() {
+    use crate::tests::panel_harness::Panel;
+
+    const MENU: &str = USE_PROFILE_DEFAULTS;
+    const ID: &str = "file.newProfiles.applyDefaults";
+    const STYLE: &str = "Default Graphic Style";
+    let draw = draw_use_profile_defaults;
+
+    let file = menu_nodes("File");
+    let rows: Vec<(String, String, Value)> = command_rows(submenu_nodes(&file, MENU).unwrap_or_default())
+        .into_iter()
+        .map(|(label, id, params)| (label.to_string(), id.to_string(), params.clone()))
+        .collect();
+    let expected: Vec<(String, String, Value)> =
+        vectorcraft_engine::cmd::newdoc::profile_names().map(|name| (name.to_string(), ID.to_string(), json!({ "name": name }))).collect();
+    assert!(!expected.is_empty());
+    assert_eq!(rows, expected);
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    assert!(!enabled(&app, ID), "grayed out without a document");
+    app.run("file.new", json!({"colorMode": "rgb"})).unwrap();
+    let style = |app: &VectorcraftApp| app.session.active().and_then(|st| st.doc.graphic_style(STYLE).map(|g| g.appearance.clone()));
+    let paint = |app: &VectorcraftApp| (app.session.paint.fill.clone(), app.session.paint.stroke.clone(), app.session.paint.stroke_width);
+    let (shipped_style, shipped_paint) = (style(&app), paint(&app));
+    assert!(shipped_style.is_some());
+    // The document's Default Graphic Style redefined as no fill and a 0.25 pt stroke.
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"none": true})).unwrap();
+    app.run("stroke.set", json!({"weight": 0.25})).unwrap();
+    app.run("graphicStyle.redefine", json!({"name": STYLE})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.default", json!({})).unwrap();
+    assert_ne!(style(&app), shipped_style);
+    assert_ne!(paint(&app), shipped_paint);
+    assert!(enabled(&app, ID));
+
+    let mut menu = Panel::new(app, draw);
+    menu.click(MENU);
+    assert!(menu.menu_item_enabled("Print"));
+    menu.click_menu_item("Print");
+    let app = menu.app();
+    assert_eq!(style(&app), shipped_style, "the shipped Print profile's Default Graphic Style");
+    assert_eq!(paint(&app), shipped_paint, "new art starts with the shipped fill and stroke");
+}
+
+/// File › Use Profile Defaults.
+const USE_PROFILE_DEFAULTS: &str = "Use Profile Defaults";
+
+/// The real File › Use Profile Defaults rows, drawn as a menu of their own so each row has one name.
+fn draw_use_profile_defaults(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    model::refresh(app, ui.ctx());
+    let file = app.menus.bar.menus.iter().find(|m| m.title == "File").unwrap();
+    let items = submenu_nodes(&file.children, USE_PROFILE_DEFAULTS).unwrap().to_vec();
+    let bar = craft::tracked::Tracked::new(craft::menu::MenuBar::new(vec![craft::menu::Menu::new(USE_PROFILE_DEFAULTS, items)]));
+    craft::menu::MenuBarUi::new(&bar).show(ui);
+}
+
+fn write_print_profile_with_broken_color_profile(app: &mut VectorcraftApp, dir: &std::path::Path) -> String {
+    let saved = app.session.execute("file.saveCopy", &json!({"compress": false})).unwrap();
+    let bytes = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let mut file: Value = serde_json::from_slice(&bytes).unwrap();
+    let broken = format!("Profile RGB broken 8350 {}", std::process::id());
+    file["profiles"] = json!({ broken.clone(): {"mime": "application/vnd.iccprofile", "data": "AAAA"} });
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join("Print.vectorcraft"), serde_json::to_vec(&file).unwrap()).unwrap();
+    broken
+}
+
+/// A color profile in the profile's file that can't be used is named in the status bar after File › Use Profile
+/// Defaults, as New Document names it, and a later profile without warnings clears it.
+#[test]
+fn use_profile_defaults_says_what_the_profile_could_not_bring() {
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let root = vectorcraft_testkit::TempDir::new("menu-use-profile-defaults");
+    let dir = root.join("profiles");
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.attach_new_doc_profiles(dir.clone());
+    app.run("file.new", json!({"profile": null})).unwrap();
+    let broken = write_print_profile_with_broken_color_profile(&mut app, &dir);
+    app.ui.status.clear();
+
+    let mut menu = Panel::new(app, draw_use_profile_defaults);
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Print");
+    let status = menu.app().ui.status.clone();
+    assert!(status.contains(&broken), "the status bar names the color profile: {status:?}");
+    // A profile that brings everything clears the earlier warning.
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Web");
+    let status = menu.app().ui.status.clone();
+    assert!(!status.contains(&broken), "the earlier warning is cleared: {status:?}");
+    assert!(status.is_empty());
+
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Print");
+    menu.app().ui.status = "Find Font warning".to_string();
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Web");
+    assert_eq!(menu.app().ui.status, "Find Font warning");
+}
+
+/// Playing a recorded Use Profile Defaults step shows the name of an unusable color profile in the status bar.
+/// Choosing Web from the File menu clears that warning.
+#[test]
+fn playing_recorded_profile_defaults_shows_the_profile_warning() {
+    use crate::panels::actions::{PLAY_ACTION, START_RECORDING, STOP_RECORDING};
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let root = vectorcraft_testkit::TempDir::new("recorded-use-profile-defaults");
+    let dir = root.join("profiles");
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.attach_new_doc_profiles(dir.clone());
+    app.run("file.new", json!({"profile": null})).unwrap();
+    let recording = app.run(START_RECORDING, json!({})).unwrap();
+
+    let mut menu = Panel::new(app, draw_use_profile_defaults);
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Print");
+    let mut app = menu.app();
+    app.run(STOP_RECORDING, json!({})).unwrap();
+    let broken = write_print_profile_with_broken_color_profile(&mut app, &dir);
+    app.status("");
+    app.run(PLAY_ACTION, json!({"action": recording["name"]})).unwrap();
+    assert!(app.ui.status.contains(&broken), "the status bar names the color profile: {:?}", app.ui.status);
+    drop(app);
+
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Web");
+    let status = menu.app().ui.status.clone();
+    assert!(status.is_empty(), "the status bar still shows {status:?}");
+}
+
+/// File › Use Profile Defaults › Print shows an error when the Print profile's file contains invalid bytes. A later Web
+/// click without warnings clears the error if it is still shown and preserves a status set in the meantime.
+#[test]
+fn use_profile_defaults_clears_a_previous_error_after_a_successful_retry() {
+    use crate::tests::panel_harness::Panel;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let root = vectorcraft_testkit::TempDir::new("menu-use-profile-defaults-retry");
+    let dir = root.join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Print.vectorcraft"), b"invalid document").unwrap();
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    app.session.attach_new_doc_profiles(dir);
+    app.run("file.new", json!({"profile": null})).unwrap();
+
+    let mut menu = Panel::new(app, draw_use_profile_defaults);
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Print");
+    let status = menu.app().ui.status.clone();
+    assert!(status.contains("the Print profile can't be read"), "the status bar shows the Print error: {status:?}");
+
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Web");
+    assert!(menu.app().ui.status.is_empty());
+
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Print");
+    assert_eq!(menu.app().ui.status, status);
+    menu.app().ui.status = "Find Font warning".to_string();
+    menu.click(USE_PROFILE_DEFAULTS);
+    menu.click_menu_item("Web");
+    assert_eq!(menu.app().ui.status, "Find Font warning");
 }

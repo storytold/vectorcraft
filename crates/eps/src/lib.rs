@@ -27,6 +27,7 @@
 //! - `tiff`: the TIFF preview.
 //! - `import`: the PostScript interpreter.
 //! - `print`: print jobs as PostScript files ([`print()`]), their pages drawn by `scene`.
+//! - `ppd`: PostScript Printer Description files ([`parse_ppd`]): page sizes and imageable areas.
 //! - `legacy_ai`: legacy `.ai` files of version 7 ([`export_legacy_ai`]), with their layers and groups.
 //! - `ai_editing`: the editing copy of the art a PDF-compatible `.ai` file carries
 //!   ([`export_ai_editing`], [`ai_private_data`]).
@@ -44,24 +45,28 @@ mod gradient_key;
 mod import;
 mod latin;
 mod legacy_ai;
+mod ppd;
 mod print;
 mod ps;
 mod scene;
 mod tiff;
 
-pub use ai_editing::{AiEditingOptions, AiEditingOutput, CREATOR_VERSION, export_ai_editing, private_data as ai_private_data};
+pub use ai_editing::{
+    AiEditingOptions, AiEditingOutput, CREATOR_VERSION, EpsEditingData, eps_editing_data, export_ai_editing, private_data as ai_private_data,
+};
 #[cfg(any(test, feature = "work-count"))]
 pub use import::blend_work;
 pub use import::{
-    AiLayers, Imported, NameEncoding, POSTSCRIPT_ERRORS, ai_alone, ai_alone_decoded, ai_alone_on_page, ai_alone_on_page_decoded, ai_alone_with,
-    ai_layers_alone, ai_layers_alone_decoded, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, family_style, import, import_ai,
-    import_names, import_trusting, import_with, is_loss, layered_ai, layered_ai_from, page,
+    AiLayers, Imported, NameEncoding, POSTSCRIPT_ERRORS, STYLES_UNREAD, ai_alone, ai_alone_decoded, ai_alone_on_page, ai_alone_on_page_decoded,
+    ai_alone_with, ai_layers_alone, ai_layers_alone_decoded, ai_opened_artboard, ai_opened_artboard_decoded, decode_ai_private, family_style, import,
+    import_ai, import_names, import_trusting, import_with, is_loss, layered_ai, layered_ai_from, page,
 };
 pub use legacy_ai::{HiddenObjects, LegacyAiOptions, LegacyAiOutput, export_legacy_ai, writes_image_mask};
-pub use print::{PrintFonts, PrintJob, PrintPage, print};
+pub use ppd::{MAX_PPD_BYTES, Ppd, PpdPageSize, parse_ppd};
+pub use print::{DataFormat, PrintFonts, PrintJob, PrintPage, print};
 
+use craft_geom::{Point, Rect};
 use vectorcraft_doc::Document;
-use vectorcraft_geom::{Point, Rect};
 
 #[cfg(any(test, feature = "work-count"))]
 std::thread_local! {
@@ -209,6 +214,8 @@ pub struct EpsOptions {
     pub created: Option<i64>,
     /// The native document the file carries, for reopening it as it was.
     pub native: Option<Vec<u8>>,
+    /// The optional editing copy for other applications.
+    pub editing: Option<EpsEditingData>,
 }
 
 /// A written file.
@@ -320,7 +327,11 @@ fn document(o: &EpsOptions, setup: &str, body: &str, custom: &[(String, [f32; 4]
     comments(&mut s, &o.title, o.created, o.level, custom);
     let _ = writeln!(s, "%%BoundingBox: {} {} {} {}", bb[0], bb[1], bb[2], bb[3]);
     let _ = writeln!(s, "%%HiResBoundingBox: {} {} {} {}", ps::num(hi[0]), ps::num(hi[1]), ps::num(hi[2]), ps::num(hi[3]));
-    s.push_str("%%Pages: 1\n%%EndComments\n");
+    s.push_str("%%Pages: 1\n");
+    if o.editing.is_some() {
+        let _ = writeln!(s, "%%AI8_CreatorVersion: {CREATOR_VERSION}\n%AI9_PrintingDataBegin");
+    }
+    s.push_str("%%EndComments\n");
     if let Some(png) = thumb {
         data_section(&mut s, THUMBNAIL, png);
     }
@@ -341,6 +352,10 @@ fn document(o: &EpsOptions, setup: &str, body: &str, custom: &[(String, [f32; 4]
         data_section(&mut s, NATIVE, &ps::deflate(native));
     }
     s.push_str("%%EOF\n");
+    if let Some(editing) = &o.editing {
+        s.push_str("%AI9_PrintingDataEnd\n");
+        s.push_str(&editing.0);
+    }
     s
 }
 
@@ -402,6 +417,19 @@ pub fn native(bytes: &[u8]) -> Option<Vec<u8>> {
 pub fn has_native(bytes: &[u8]) -> bool {
     let marker = format!("{BEGIN_DATA}{NATIVE}");
     sections(bytes).is_some_and(|(ps, _)| ps.windows(marker.len()).any(|w| w == marker.as_bytes()))
+}
+
+/// Whether an EPS we wrote carries an additional editing section after its printing program.
+pub fn has_editable_eps_data(bytes: &[u8]) -> bool {
+    sections(bytes).is_some_and(|(ps, _)| {
+        let mut lines = ps.split(|byte| *byte == b'\n').map(|line| line.strip_suffix(b"\r").unwrap_or(line));
+        let mut printing_end = false;
+        lines.any(|line| {
+            let found = printing_end && line == b"%AI9_PrivateDataBegin";
+            printing_end = line == b"%AI9_PrintingDataEnd";
+            found
+        })
+    })
 }
 
 /// The PNG thumbnail an EPS file written by [`export`] carries, if any.

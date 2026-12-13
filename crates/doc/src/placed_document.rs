@@ -21,8 +21,8 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use craft_geom::{Affine, PathData, Rect, SubPath};
 use serde::{Deserialize, Serialize};
-use vectorcraft_geom::{Affine, PathData, Rect, SubPath};
 
 use vectorcraft_color::{Color, Paint};
 
@@ -104,9 +104,9 @@ impl PlacedDocument {
     }
 
     /// The four corners of the box in the document.
-    pub fn corners(&self) -> [vectorcraft_geom::Point; 4] {
+    pub fn corners(&self) -> [craft_geom::Point; 4] {
         let r = self.natural();
-        [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| self.xf * vectorcraft_geom::Point::new(x, y))
+        [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|(x, y)| self.xf * craft_geom::Point::new(x, y))
     }
 
     /// The box in the document (axis-aligned).
@@ -443,6 +443,16 @@ struct Cache {
 
 static CACHE: std::sync::LazyLock<Mutex<Cache>> = std::sync::LazyLock::new(Default::default);
 
+/// How many times a read has been kept in the cache or let go from it ([`reads_revision`]).
+static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A number that changes whenever a file or preview read is kept in the cache or let go from it,
+/// so that [`read_cached`] and [`PlacedDocument::art`] can give art they did not give before: what
+/// is measured from placed documents' art is measured again once it changes.
+pub fn reads_revision() -> u64 {
+    READS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn cache() -> MutexGuard<'static, Cache> {
     // A panic while the cache was held leaves it whole (entries are only inserted and removed).
     CACHE.lock().unwrap_or_else(PoisonError::into_inner)
@@ -462,6 +472,7 @@ impl Cache {
     }
 
     fn insert(&mut self, e: Arc<ReadDocument>) {
+        READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.clock += 1;
         self.entries.insert((e.key.clone(), e.preview), Entry { e, used: self.clock });
         // The least recently used go while over both limits.
@@ -471,6 +482,13 @@ impl Cache {
             if let Some(x) = self.entries.remove(&k) {
                 total = total.saturating_sub(x.e.bytes.len());
             }
+        }
+    }
+
+    /// Let go of the read of `key` (its preview's when `preview`).
+    fn remove(&mut self, key: &str, preview: bool) {
+        if self.entries.remove(&(key.to_string(), preview)).is_some() {
+            READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -572,7 +590,7 @@ pub(crate) fn each_mut(n: &mut Node, f: &mut impl FnMut(&mut Node)) {
 
 /// `n`'s references to images, symbols, patterns and placed files prefixed with `prefix`. Colours
 /// keep their swatch links (a spot colour stays a plate, one with the parent's spot of that name).
-fn rename(n: &mut Node, prefix: &str) {
+pub fn rename(n: &mut Node, prefix: &str) {
     let paint = |p: &mut Paint| {
         if let Paint::Pattern { pattern, .. } = p {
             *pattern = format!("{prefix}{pattern}");
@@ -644,7 +662,7 @@ impl Document {
             if full.and_then(|b| read(&p, &b)).is_none() {
                 // A full read cached for another caller (one allowed to read the file) must not
                 // stand in for the one refused or not tried here: the preview shows instead.
-                cache().entries.remove(&(p.key.clone(), false));
+                cache().remove(&p.key, false);
                 let preview = if blob.is_proxy() { Some(blob.bytes.clone()) } else { blob.proxy.clone() };
                 if let Some(bytes) = preview {
                     read_preview(&p, &bytes);
@@ -658,7 +676,8 @@ impl Document {
             let inner = std::iter::once(&e.art)
                 .chain(e.doc.symbols.iter().map(|s| &s.art))
                 .chain(e.doc.graph_designs.iter().map(|g| &g.art))
-                .chain(e.doc.patterns.iter().flat_map(|p| &p.art));
+                .chain(e.doc.patterns.iter().flat_map(|p| &p.art))
+                .chain(e.doc.mounted_art.iter().map(|(n, _)| n));
             for root in inner.filter(|_| reads < MAX_PLACED_READS) {
                 walk_all(root, &mut |n| {
                     if let NodeKind::PlacedDocument(q) = &n.kind {
@@ -711,7 +730,7 @@ fn add_resources(d: &mut Document, src: &Document, prefix: &str) {
     for (k, b) in &src.images {
         d.images.entry(format!("{prefix}{k}")).or_insert_with(|| b.clone());
     }
-    for w in &src.swatches {
+    for w in src.swatches_iter() {
         if d.swatch(&w.name).is_none() {
             d.swatches.push(w.clone());
         }
@@ -905,5 +924,26 @@ mod tests {
         let NodeKind::PlacedDocument(p) = &n.kind else { panic!("not a placed document") };
         let art = p.art(n);
         assert_eq!(art.first().and_then(Node::geometric_bounds), Some(Rect::new(10.0, 10.0, 90.0, 50.0)));
+    }
+
+    /// Letting go of a cached read changes [`reads_revision`] as keeping one does: the art the
+    /// placed document shows changes either way.
+    #[test]
+    fn letting_go_of_a_cached_read_changes_the_reads_revision() {
+        set_loader(stub_loader);
+        let mut d = Document::new(200.0, 200.0);
+        d.images.insert("let-go-1".into(), ImageBlob::new("application/json", b"leaf".to_vec()));
+        let layer = d.layers[0].id;
+        let p = placed("let-go-1");
+        d.insert(Some(layer), 0, Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone())))).unwrap();
+        let before = reads_revision();
+        let _read = d.with_placed_art();
+        assert!(read_cached(&p).is_some(), "the file is read");
+        assert_ne!(reads_revision(), before, "keeping the read changes the revision");
+        let kept = reads_revision();
+        // An open check can't read the file: the full read is let go, and no preview is stored.
+        let _checked = with_previews(|| d.with_placed_art().into_owned());
+        assert!(read_cached(&p).is_none(), "the read is let go");
+        assert_ne!(reads_revision(), kept, "letting it go changes the revision");
     }
 }

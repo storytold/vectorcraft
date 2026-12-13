@@ -1,4 +1,4 @@
-use vectorcraft_geom::{Anchor, SubPath};
+use craft_geom::{Anchor, SubPath};
 
 use super::*;
 

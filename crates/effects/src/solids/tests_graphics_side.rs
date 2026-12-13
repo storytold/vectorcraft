@@ -1,9 +1,9 @@
 //! Graphics on Extrude & Bevel's side: its walls and bevels unrolled flat.
 
+use craft_geom::shapes;
 use serde_json::json;
 use vectorcraft_doc::color::Color;
 use vectorcraft_doc::{StrokeLayer, Symbol};
-use vectorcraft_geom::shapes;
 
 use super::super::{EXTRUDE, graphic_frame, graphic_side_size, solid_art_in, validate_three_d_in};
 use super::*;

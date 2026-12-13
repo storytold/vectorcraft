@@ -38,7 +38,9 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
         let size = text.runs.iter().map(|r| r.style.size).fold(0.0, f64::max);
         match &mut text.kind {
             TextKind::Area { frame } => {
-                *frame = path.clone();
+                // The object's path is on the page; turned area type keeps its frame in its own
+                // (turned) space.
+                *frame = path.transformed(text.xf.inverse());
                 *region = path.bounds();
             }
             TextKind::OnPath { path: on, .. } => {
@@ -59,7 +61,7 @@ pub(super) fn make_slots(
     to_doc: Affine,
     warn: &mut Vec<String>,
 ) -> Vec<Option<Made>> {
-    let (mut taller, mut deeper, mut tabs_left_out, mut kinsoku_left_out) = (0, 0, false, false);
+    let (mut taller, mut deeper, mut tabs_left_out, mut kinsoku_left_out, mut mojikumi_left_out) = (0, 0, false, false, false);
     let made = infos
         .iter()
         .enumerate()
@@ -69,6 +71,7 @@ pub(super) fn make_slots(
             let node = story.node(NodeId(0), info.frame, t, to_doc)?;
             tabs_left_out |= story.tabs_left_out();
             kinsoku_left_out |= story.kinsoku_sets_left_out();
+            mojikumi_left_out |= story.mojikumi_sets_left_out();
             let (mut node, region) = placed(info, story, node, t, to_doc);
             if let NodeKind::Text(text) = &mut node.kind
                 && story.fit_first_line(text)
@@ -98,6 +101,9 @@ pub(super) fn make_slots(
     }
     if kinsoku_left_out {
         warn.push(crate::import::ate::KINSOKU_SETS_LEFT_OUT.into());
+    }
+    if mojikumi_left_out {
+        warn.push(crate::import::ate::MOJIKUMI_SETS_LEFT_OUT.into());
     }
     made
 }
@@ -737,5 +743,26 @@ mod tests {
         let mut few = WordChecks(one_word_everywhere);
         assert_eq!(has_made_words(&present, &content, &spelled, &mut few), Some(true));
         assert!(one_word_everywhere - few.0 < one_word_everywhere / 2, "{} searches", one_word_everywhere - few.0);
+    }
+
+    /// The object's own path frames turned area type where the path is on the page: the frame is
+    /// kept in the type's turned space.
+    #[test]
+    fn an_object_s_path_frames_turned_area_type_where_the_path_is() {
+        // GUARDS: the path replaced the frame as it is on the page, and the type's turn then turned
+        // it a second time.
+        let mut node = text(1, "Turned");
+        let NodeKind::Text(t) = &mut node.kind else { panic!("type") };
+        t.xf = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)) };
+        let on_page = craft_geom::shapes::rectangle(Rect::new(50.0, 20.0, 150.0, 220.0));
+        let info = SlotInfo { story: Some(0), frame: 0, shown: true, art_path: Some(on_page.clone()), look: None, group: None };
+        let mut region = None;
+        frame_text_from_art(&info, &mut node, &mut region);
+        let NodeKind::Text(t) = &node.kind else { panic!("type") };
+        let (drawn, want) = (t.bounds().unwrap(), on_page.bounds().unwrap());
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(near(drawn.x0, want.x0) && near(drawn.y0, want.y0) && near(drawn.x1, want.x1) && near(drawn.y1, want.y1), "{drawn:?} {want:?}");
+        assert_eq!(region, Some(want));
     }
 }

@@ -2,10 +2,10 @@
 //! toggles (Show Transparency Grid); the Character panel's Snap to Glyph options; the Pixel
 //! Snapping Options.
 
+use craft_geom::Point;
 use serde_json::{Value, json};
 use vectorcraft_apischema::{Bound, Param, ParamSchema, Type, Writes};
 use vectorcraft_doc::SavedView;
-use vectorcraft_geom::Point;
 
 use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, f64_req, finite_numbers, has_doc, str_param, switch_or};
 

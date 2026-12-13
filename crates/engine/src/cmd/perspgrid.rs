@@ -10,10 +10,10 @@
 //! the grid: they toggle without an undo step, as Show Grid does. So is the point Automatic Plane
 //! Positioning holds the active plane through (`perspective.plane.infer`).
 
+use craft_geom::{Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
-use vectorcraft_geom::{Point, Rect, Vec2};
 use vectorcraft_tools::distort::perspective::Plane;
 use vectorcraft_tools::distort::perspective::define::{BUILTINS, LETTER, first_artboard, is_builtin};
 use vectorcraft_tools::distort::perspective::infer::{HIT_PX, InferSource};

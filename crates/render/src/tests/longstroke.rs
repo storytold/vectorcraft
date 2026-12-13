@@ -1,9 +1,9 @@
 //! A long stroke without a width profile is outlined in and around the view only (`crop_line`,
 //! and for dashes `dash_kept`), and draws the same pixels as when it is outlined whole.
 
+use craft_geom::{PathData, Point, Vec2};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, LineCap, LineJoin, Node, StrokeLayer, WidthProfile};
-use vectorcraft_geom::{PathData, Point, Vec2};
 
 use crate::renderer::{CROP_STROKES, crop_line};
 use crate::*;

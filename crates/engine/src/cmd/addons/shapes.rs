@@ -11,9 +11,9 @@ mod tests;
 
 use std::ops::RangeInclusive;
 
+use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, NodeId, NodeKind};
-use vectorcraft_geom::{Affine, FillRule, Point, Rect, shapes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::super::create::insert_look;
@@ -98,14 +98,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Configure Shape",
             [],
             None,
-            "{ids?, radius?: pt (0 or more; fitted to half each rectangle's shorter side), radii?: [tl,tr,br,bl] (each 0 or more), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar?, spokeRatio?: 0.01 to 1, rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool} an omitted or null value keeps each shape's setting → {updated}",
+            "{ids?, radius?: pt (0 or more; fitted to half each rectangle's shorter side), radii?: [tl,tr,br,bl] (each 0 or more), startAngle?, endAngle?: degrees (as addon.shapes.rectangle, ellipse, polygon and star take them: an ellipse's counter-clockwise from 3 o'clock, the others' clockwise along the outline), arcMode?: whole|pie|chord|arc, sides?: a whole number 3 to 1000, isStar?, spokeRatio?: 0.01 to 1, rounded?, randomized?: -10 to 10, turns?: 0.01 to 1024, divergence?: 0 to 1000, innerRadius?: 0 to 0.999, angleX?, angleY?: degrees (as addon.shapes.box3d: positive tips the top, or turns the right side, away from you), angleZ?: degrees clockwise in the page, parallelX?, parallelY?, parallelZ?, reset?: bool} an omitted value keeps each shape's setting; a change to a shape's anchor layout drops its key anchor, selected anchors and segments → {updated}",
             has_selection,
             configure
         ),
     ]
 }
 
-/// The number `p` gives for `key`, or `default` when `p` leaves it out or gives null. A number
+/// The number `p` gives for `key`, or `default` when `p` leaves it out. A number
 /// outside `range` is an error that names `key` and the range.
 fn ranged(p: &Value, key: &str, default: f64, range: &RangeInclusive<f64>, cmd: &str) -> Result<f64> {
     let x = number_or(p, key, default, cmd)?;
@@ -116,8 +116,8 @@ fn ranged(p: &Value, key: &str, default: f64, range: &RangeInclusive<f64>, cmd: 
     Ok(x)
 }
 
-/// The number of sides or points `p` gives for `key`, or `default` when `p` leaves it out or gives
-/// null. A fraction or a number outside [`COUNTS`] is an error.
+/// The number of sides or points `p` gives for `key`, or `default` when `p` leaves it out.
+/// A fraction or a number outside [`COUNTS`] is an error.
 fn count(p: &Value, key: &str, default: u32, cmd: &str) -> Result<u32> {
     let x = number_or(p, key, f64::from(default), cmd)?;
     if x.fract() != 0.0 || !COUNTS.contains(&x) {
@@ -132,7 +132,7 @@ fn size(p: &Value, key: &str, cmd: &str) -> Result<f64> {
     not_negative(f64_req(p, key, cmd)?, key, cmd)
 }
 
-/// The size `p` gives for `key`, or `default` when `p` leaves it out or gives null.
+/// The size `p` gives for `key`, or `default` when `p` leaves it out.
 fn size_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
     not_negative(number_or(p, key, default, cmd)?, key, cmd)
 }
@@ -144,12 +144,12 @@ fn not_negative(x: f64, key: &str, cmd: &str) -> Result<f64> {
     Ok(x)
 }
 
-/// The four corner radii `p` gives as `radii` ([tl, tr, br, bl]), or `None` when `p` leaves it out
-/// or gives null. Anything but four numbers that are not negative is an error.
+/// The four corner radii `p` gives as `radii` ([tl, tr, br, bl]), or `None` when `p` leaves it out.
+/// Anything but four numbers that are not negative is an error.
 fn radii_param(p: &Value, cmd: &str) -> Result<Option<[f64; 4]>> {
     let key = "radii";
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, key) {
+        None => Ok(None),
         Some(v) => {
             let four = v.as_array().filter(|a| a.len() == 4).and_then(|a| {
                 let mut out = [0.0; 4];
@@ -163,12 +163,12 @@ fn radii_param(p: &Value, cmd: &str) -> Result<Option<[f64; 4]>> {
     }
 }
 
-/// The mode `p` gives as `arcMode`, or `None` when `p` leaves it out or gives null. Any other
+/// The mode `p` gives as `arcMode`, or `None` when `p` leaves it out. Any other
 /// value than one of [`ARC_MODES`] (or `slice` or `open`) is an error.
 fn arc_mode(p: &Value, cmd: &str) -> Result<Option<shapes::EllipseMode>> {
     let key = "arcMode";
-    match p.get(key) {
-        None | Some(Value::Null) => Ok(None),
+    match crate::cmd::given(p, key) {
+        None => Ok(None),
         Some(v) => v.as_str().and_then(parse_mode).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` must be one of {}", ARC_MODES.join(", ")))),
     }
 }
@@ -194,7 +194,7 @@ fn rect_xf(r: Rect, rot: f64) -> Affine {
     if rot == 0.0 || !rot.is_finite() {
         Affine::translate(r.origin().to_vec2())
     } else {
-        Affine::translate(r.center().to_vec2()) * vectorcraft_geom::rotate_deg(rot) * Affine::translate((-r.width() / 2.0, -r.height() / 2.0))
+        Affine::translate(r.center().to_vec2()) * craft_geom::rotate_deg(rot) * Affine::translate((-r.width() / 2.0, -r.height() / 2.0))
     }
 }
 
@@ -253,7 +253,7 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
     let rounded = ranged(p, "rounded", 0.0, &ROUNDING, c)?;
     let randomized = ranged(p, "randomized", 0.0, &ROUNDING, c)?;
     let (pie, arc_mode) = parse_arc_params(p, c)?;
-    let xf = Affine::translate(center.to_vec2()) * vectorcraft_geom::rotate_deg(rot);
+    let xf = Affine::translate(center.to_vec2()) * craft_geom::rotate_deg(rot);
     let live = LiveShape::Polygon { radius: r, sides, xf, radii: vec![], kinds: vec![], radii_relative: false };
     let cs = CustomShape::Polygon {
         radius: r,
@@ -283,7 +283,7 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
     let rounded = ranged(p, "rounded", 0.0, &ROUNDING, c)?;
     let randomized = ranged(p, "randomized", 0.0, &ROUNDING, c)?;
     let (pie, arc_mode) = parse_arc_params(p, c)?;
-    let xf = Affine::translate(center.to_vec2()) * vectorcraft_geom::rotate_deg(rot);
+    let xf = Affine::translate(center.to_vec2()) * craft_geom::rotate_deg(rot);
     let ratio = if r1 > 1e-9 { (r2 / r1).clamp(*SPOKE_RATIO.start(), *SPOKE_RATIO.end()) } else { 0.5 };
     let cs = CustomShape::Polygon {
         radius: r1,
@@ -378,7 +378,7 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
     let spiral_hint = p.get("turns").is_some() || p.get("divergence").is_some() || p.get("innerRadius").is_some();
     // The shapes the params change, worked out first so that a call that changes nothing records
     // no undo step.
-    let changes: Vec<(NodeId, CustomShape)> = {
+    let changes: Vec<(NodeId, CustomShape, bool)> = {
         let doc = &s.doc()?.doc;
         ids.into_iter()
             .filter_map(|id| {
@@ -386,23 +386,117 @@ fn configure(s: &mut Session, p: &Value) -> Result<Value> {
                 let before = CustomShape::read_for_update(n, spiral_hint)?;
                 let mut cs = before.clone();
                 let stored = CustomShape::read(n).is_some();
-                (apply_shape_params(&mut cs, p, reset) && (cs != before || !stored)).then_some((id, cs))
+                let changed = apply_shape_params(&mut cs, p, reset) && (cs != before || !stored);
+                changed.then(|| {
+                    let relaid = relaid(n, &before, &cs);
+                    (id, cs, relaid)
+                })
             })
             .collect()
     };
     if changes.is_empty() {
         return Ok(json!({ "updated": 0 }));
     }
-    let updated = s.edit("Live Shape", |d, _| {
+    let updated = s.edit("Live Shape", |d, sel| {
         let mut count = 0usize;
-        for (id, cs) in &changes {
+        for (id, cs, relaid) in &changes {
             let Some(n) = d.node_mut(*id) else { continue };
             cs.write_to_node(n);
+            // Anchors and segments selected on the old layout would name others on a new one, or none.
+            if *relaid {
+                sel.select_path_whole(*id);
+            }
             count += 1;
         }
         Ok(count)
     })?;
     Ok(json!({ "updated": updated }))
+}
+
+/// Whether an edit changes the anchor layout. Equal outlines keep it. Otherwise, only stored
+/// shapes whose current anchors match the stored outline in order, within a size-relative 1e-6,
+/// and with matching new anchor counts keep it: rectangles with the same drawn corner cuts and
+/// effective arc cut; polygons with the same side count, star status, corner-cut mode, source-corner layout and effective arc cut;
+/// ellipses with the same mode and effective pie angles (dormant on whole ellipses);
+/// spirals with the same turns and direction.
+fn relaid(n: &vectorcraft_doc::Node, old: &CustomShape, new: &CustomShape) -> bool {
+    let Some(old_path) = n.path_data() else { return true };
+    let new_path = new.to_path();
+    if *old_path == new_path {
+        return false;
+    }
+    if n.live_shape().is_none()
+        && !n.extras().attrs.as_deref().is_some_and(|a| a.data.iter().any(|(k, _)| k == vectorcraft_tools::addons::box3d::KEY))
+    {
+        return true;
+    }
+    let counts = |path: &craft_geom::PathData| path.subpaths.iter().map(|sp| sp.anchors.len()).collect::<Vec<_>>();
+    let stored_path = old.to_path();
+    let tolerance = stored_path.bounds().map_or(0.0, |b| b.width().hypot(b.height()) * 1e-6);
+    if counts(old_path) != counts(&stored_path)
+        || !old_path.anchors().zip(stored_path.anchors()).all(|((_, _, a), (_, _, b))| a.p.distance(b.p) <= tolerance)
+    {
+        return true;
+    }
+    let cut = |w: f64, h: f64, radii: &[f64; 4], relative: bool| {
+        let base = shapes::rectangle(Rect::new(0.0, 0.0, w, h));
+        let resolved = vectorcraft_doc::corners::resolve_stored_radii(&base, radii, relative);
+        craft_geom::corners::cut_corners(&base, &resolved, &[]).1
+    };
+    let whole = |pie: &(f64, f64), mode: &shapes::EllipseMode| {
+        let span = (pie.1 - pie.0).rem_euclid(360.0);
+        *mode == shapes::EllipseMode::Whole
+            || !(pie.0.is_finite() && pie.1.is_finite())
+            || (*mode != shapes::EllipseMode::Arc && (span < 1e-9 || 360.0 - span < 1e-9))
+    };
+    let ellipse_pie = |pie: &(f64, f64), mode: &shapes::EllipseMode| {
+        let span = (pie.1 - pie.0).rem_euclid(360.0);
+        (!whole(pie, mode)).then_some((pie.0.rem_euclid(360.0), if span.min(360.0 - span) < 1e-9 { 360.0 } else { span }))
+    };
+    // Whole outline cuts, including open full turns, ignore the start angle.
+    let outline_pie = |pie: &(f64, f64), mode: &shapes::EllipseMode| {
+        let span = (pie.1 - pie.0).rem_euclid(360.0);
+        if span.min(360.0 - span) < 1e-9 { None } else { ellipse_pie(pie, mode) }
+    };
+    let same_cut = |pie, mode, pie2, mode2| mode == mode2 && super::super::object::same_pie_angles(outline_pie(pie, mode), outline_pie(pie2, mode2));
+    let same = match (old, new) {
+        (
+            CustomShape::Rectangle { w, h, radii, radii_relative, pie, arc_mode, .. },
+            CustomShape::Rectangle { w: w2, h: h2, radii: radii2, radii_relative: relative2, pie: pie2, arc_mode: arc_mode2, .. },
+        ) => cut(*w, *h, radii, *radii_relative) == cut(*w2, *h2, radii2, *relative2) && same_cut(pie, arc_mode, pie2, arc_mode2),
+        (CustomShape::Ellipse { pie, arc_mode, .. }, CustomShape::Ellipse { pie: pie2, arc_mode: arc_mode2, .. }) => {
+            arc_mode == arc_mode2 && super::super::object::same_pie_angles(ellipse_pie(pie, arc_mode), ellipse_pie(pie2, arc_mode2))
+        }
+        (
+            CustomShape::Polygon { sides, spoke_ratio, rounded, pie, arc_mode, .. },
+            CustomShape::Polygon { sides: sides2, spoke_ratio: spoke_ratio2, rounded: rounded2, pie: pie2, arc_mode: arc_mode2, .. },
+        ) => {
+            // Configured rounding suppresses stored Live Corner cuts, even when an arc leaves
+            // the same number of anchors. Compare that mode before trusting the old indices.
+            (sides, spoke_ratio.is_some(), rounded.abs() < 1e-9) == (sides2, spoke_ratio2.is_some(), rounded2.abs() < 1e-9)
+                && polygon_corner_sources(old) == polygon_corner_sources(new)
+                && same_cut(pie, arc_mode, pie2, arc_mode2)
+        }
+        (CustomShape::Spiral { turns, clockwise, .. }, CustomShape::Spiral { turns: turns2, clockwise: clockwise2, .. }) => {
+            (turns, clockwise) == (turns2, clockwise2)
+        }
+        _ => false,
+    };
+    !same || counts(old_path) != counts(&new_path)
+}
+
+/// Source corners of the configured polygon before its outline is sliced. Rebuild the raw
+/// outline with the same rounding, randomization and transform used by `CustomShape::to_path`.
+fn polygon_corner_sources(shape: &CustomShape) -> Vec<Vec<usize>> {
+    let mut raw = shape.clone();
+    let CustomShape::Polygon { radii, pie, arc_mode, .. } = &mut raw else { return vec![] };
+    radii.clear();
+    *pie = (0.0, 360.0);
+    *arc_mode = shapes::EllipseMode::Whole;
+    let outline = raw.to_path();
+    let CustomShape::Polygon { radii, kinds, radii_relative, rounded, .. } = shape else { return vec![] };
+    let resolved = if rounded.abs() < 1e-9 { vectorcraft_doc::corners::resolve_stored_radii(&outline, radii, *radii_relative) } else { vec![] };
+    craft_geom::corners::cut_corners(&outline, &resolved, kinds).1
 }
 
 /// Error unless every bounded value `p` gives is in its range, before any shape changes.

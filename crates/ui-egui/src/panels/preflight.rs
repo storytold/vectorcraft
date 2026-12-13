@@ -244,11 +244,18 @@ fn finding_row<'r>(key: u64, finding: &Value, words: &FindingsWords, pending: &'
     }
 }
 
+/// The Output choices in `lang`. "Screen" is looked up in its `preflight-output` row alone and is
+/// shown in English without one: the plain "Screen" row names the blend mode in several catalogs.
+fn output_names(lang: crate::i18n::Lang) -> [&'static str; 3] {
+    let screen = crate::i18n::tr_ctx_row(lang, "preflight-output", "Screen").unwrap_or("Screen");
+    [crate::i18n::tr(lang, "PDF"), crate::i18n::tr(lang, "Print"), screen]
+}
+
 /// The Output, Minimum PPI, Active Artboard Only and Recheck controls; true when Recheck was pressed.
 fn options(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     let current = app.ui.preflight_panel.options.clone();
     let outputs: Vec<Entry<usize>> =
-        [tl!("PDF"), tl!("Print"), tl!("Screen")].into_iter().enumerate().map(|(i, name)| Entry::new(i, name.to_owned())).collect();
+        output_names(crate::i18n::current()).into_iter().enumerate().map(|(i, name)| Entry::new(i, name.to_owned())).collect();
     let (mut output, mut ppi, mut active_only, mut force) = (None, None, None, false);
     FieldGroup::new(tl!("Preflight Options").to_owned()).show(ui, |ui, _| {
         Field::new(tl!("Output:").to_owned()).show(ui, |ui, _| {

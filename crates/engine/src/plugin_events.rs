@@ -68,6 +68,53 @@ type Recipient = (String, String, u64);
 #[cfg(test)]
 std::thread_local! {
     pub(crate) static RECIPIENT_IDENTITIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many [`EventPluginsHeld`] this thread holds.
+    static EVENT_PLUGINS_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The thread whose test has events plug-ins installed in the process-wide registry, if any.
+#[cfg(test)]
+static EVENT_PLUGINS_OWNER: std::sync::Mutex<Option<std::thread::ThreadId>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static EVENT_PLUGINS_FREED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Held by a test that installs events plug-ins in the process-wide registry. Every such plug-in
+/// reacts to every session's changes and spends handlers of every session's frame budget
+/// ([`MAX_FRAME_HANDLERS`]), so when tests run as threads of one process, another test's plug-ins
+/// would take the handlers a test counts on. A thread waits while another thread holds one; the
+/// guards one thread holds count as one, until the last of them is dropped.
+#[cfg(test)]
+pub(crate) struct EventPluginsHeld {
+    /// Dropped on the thread that made it.
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(test)]
+pub(crate) fn hold_event_plugins() -> EventPluginsHeld {
+    if EVENT_PLUGINS_HELD.with(std::cell::Cell::get) == 0 {
+        let me = std::thread::current().id();
+        let mut owner = EVENT_PLUGINS_OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while owner.is_some_and(|t| t != me) {
+            owner = EVENT_PLUGINS_FREED.wait(owner).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *owner = Some(me);
+    }
+    EVENT_PLUGINS_HELD.with(|n| n.set(n.get() + 1));
+    EventPluginsHeld { _thread: std::marker::PhantomData }
+}
+
+#[cfg(test)]
+impl Drop for EventPluginsHeld {
+    fn drop(&mut self) {
+        let last = EVENT_PLUGINS_HELD.with(|n| {
+            n.set(n.get() - 1);
+            n.get() == 0
+        });
+        if last {
+            *EVENT_PLUGINS_OWNER.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            EVENT_PLUGINS_FREED.notify_all();
+        }
+    }
 }
 
 /// The recipient `p` is.
@@ -836,6 +883,7 @@ mod tests {
         use serde_json::json;
         use vectorcraft_plugins::wat as tpl;
         let id = "test.events.nested";
+        let _held = hold_event_plugins();
         let mut s = Session::new();
         s.execute("file.new", &json!({})).unwrap();
         s.allow_plugin_grants_from_requests();

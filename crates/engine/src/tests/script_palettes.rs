@@ -219,7 +219,7 @@ fn a_handler_keeps_the_file_grants_of_the_script_that_showed_the_palette() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("picked")).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap());
     let data = base.join("picked/data.txt");
     std::fs::write(&data, "hello").unwrap();
     let path = serde_json::to_string(&data.to_string_lossy()).unwrap();
@@ -426,7 +426,7 @@ fn a_handler_keeps_the_file_access_scope_of_the_request_that_gave_its_event() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("other")).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap());
     std::fs::write(base.join("main/data.txt"), "hello").unwrap();
     let main = base.join("main/main.jsx");
     let path = serde_json::to_string(&base.join("main/data.txt").to_string_lossy()).unwrap();
@@ -560,6 +560,32 @@ fn a_waiting_click_on_a_button_a_handler_disabled_is_dropped() {
     assert!(s.script_palette_start().expect("the first click starts its run").is_ok());
     assert_eq!(pump(&mut s).unwrap().unwrap()["log"], json!(["off"]));
     assert!(s.script_palette_start().is_none(), "the click on the button the handler disabled does not run");
+    assert_eq!(s.script_palette_events_waiting(), 0);
+}
+
+#[test]
+fn a_line_of_clicks_that_can_no_longer_run_does_not_settle_the_open_edit() {
+    let mut s = one_doc();
+    run_in_app(
+        &mut s,
+        "#targetengine switches\nvar p = new Window('palette'); var off = p.add('button', undefined, 'Off'); \
+         var go = p.add('button', undefined, 'Go'); off.onClick = function () { go.enabled = false; vc.log('off'); }; \
+         go.onClick = function () { vc.log('go'); }; p.show();",
+    );
+    let id = only_palette(&s);
+    assert_eq!(run(&mut s, "confirm('Go?');").unwrap()["running"], true);
+    assert!(pump(&mut s).is_none());
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+    assert_eq!(s.script_palette_event(id, UiEvent::Click(2)), Ok(Waiting::Added));
+    assert!(s.script_answer(DialogAnswer::Confirm(true)));
+    pump(&mut s).unwrap().unwrap();
+    assert!(s.script_palette_start().expect("the first click starts its run").is_ok());
+    assert_eq!(pump(&mut s).unwrap().unwrap()["log"], json!(["off"]));
+    // Settling would fail here, so a start that tries to settle gives an error.
+    SETTLE_FAILS.with(|f| f.set(true));
+    let started = s.script_palette_start();
+    SETTLE_FAILS.with(|f| f.set(false));
+    assert!(started.is_none(), "the stale click does not settle the open edit: {:?}", started.map(|r| r.map_err(|e| e.to_string())));
     assert_eq!(s.script_palette_events_waiting(), 0);
 }
 
@@ -835,7 +861,7 @@ fn a_handler_s_error_keeps_its_file_when_a_palette_getter_throws_after_it() {
     let base = std::env::temp_dir().join(format!("vc-script-palette-place-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap());
     let first = base.join("first.jsx");
     std::fs::write(
         &first,

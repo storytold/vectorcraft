@@ -7,11 +7,11 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use vectorcraft_color::cms::PROCESS_PLATES;
-use vectorcraft_geom::PathData;
 
 use crate::ImageBlob;
-use crate::cmyk::{Inks, MAX_CMYK_PIXELS};
+use crate::cmyk::Inks;
 
 /// Most plates a separated image holds.
 pub const MAX_PLATES: usize = 64;
@@ -21,6 +21,9 @@ const MAX_DIRECTORIES: usize = MAX_PLATES + 1;
 pub const MAX_NAME: usize = 255;
 /// Most ink amounts the plates of one image hold together (512 MB).
 pub const MAX_SAMPLES: u64 = 1 << 29;
+/// Most pixels a separated image has: its composite takes four bytes a pixel (256 MB) besides
+/// its plates.
+pub const MAX_PIXELS: u64 = 1 << 26;
 /// How a plate's ImageDescription starts.
 const MARK: &str = "VectorCraft plate ";
 
@@ -84,7 +87,7 @@ impl Separated {
     /// `plates` as a `width` × `height` image; `None` when there are none or more than
     /// [`MAX_PLATES`], two have the same name, a name is empty or longer than [`MAX_NAME`], a plate
     /// doesn't hold that many pixels, an equivalent isn't within 0..1, or the image is empty, has
-    /// more than [`MAX_CMYK_PIXELS`], or its plates together hold more than [`MAX_SAMPLES`]
+    /// more than [`MAX_PIXELS`], or its plates together hold more than [`MAX_SAMPLES`]
     /// ([`Self::fits`]). A process plate's equivalent is its own ink.
     pub fn new(width: u32, height: u32, mut plates: Vec<InkPlate>) -> Option<Self> {
         let n = u64::from(width) * u64::from(height);
@@ -111,11 +114,11 @@ impl Separated {
     }
 
     /// May an image of `width` × `height` pixels hold `plates` plates? Not when it is empty, has
-    /// more than [`MAX_CMYK_PIXELS`], has no plate or more than [`MAX_PLATES`], or the plates
+    /// more than [`MAX_PIXELS`], has no plate or more than [`MAX_PLATES`], or the plates
     /// together would hold more than [`MAX_SAMPLES`].
     pub fn fits(width: u32, height: u32, plates: usize) -> bool {
         let n = u64::from(width) * u64::from(height);
-        n > 0 && n <= MAX_CMYK_PIXELS && (1..=MAX_PLATES).contains(&plates) && n * plates as u64 <= MAX_SAMPLES
+        n > 0 && n <= MAX_PIXELS && (1..=MAX_PLATES).contains(&plates) && n * plates as u64 <= MAX_SAMPLES
     }
 
     /// The plates of spot inks.
@@ -454,7 +457,7 @@ mod tests {
     #[test]
     fn the_tiff_keeps_the_clipping_path_beside_the_plate_files() {
         let s = two();
-        let clip = vectorcraft_geom::shapes::rectangle(vectorcraft_geom::Rect::new(0.0, 0.0, 1.5, 1.0));
+        let clip = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 1.5, 1.0));
         let files = [PlateFile { name: "a.C".into(), size: 1, modified: 2 }];
         let b = ImageBlob::separated_tiff_clipped(&s, None, &files, Some(&clip)).unwrap();
         assert_eq!(b.separated_clip(), Some(clip.clone()));
@@ -528,6 +531,6 @@ mod tests {
         assert!(Separated::new(1, 1, many).is_none(), "too many plates");
         assert!(Separated::fits(1 << 13, 1 << 13, 8), "512 MB of ink amounts");
         assert!(!Separated::fits(1 << 13, 1 << 13, 9), "more than 512 MB together");
-        assert!(!Separated::fits(1 << 14, 1 << 13, 1), "more pixels than a CMYK image is decoded with");
+        assert!(!Separated::fits(1 << 14, 1 << 13, 1), "more pixels than a separated image has");
     }
 }

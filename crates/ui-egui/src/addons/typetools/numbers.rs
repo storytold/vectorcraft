@@ -19,7 +19,7 @@ const SEEDS: u64 = 1_000_000;
 const MAX_VALUE: f64 = 1e12;
 
 /// How the dialog's values reach the command.
-pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None };
+pub(crate) static SPEC: Spec = Spec { command: COMMAND, params, found: None, pin_opening_artboard: false };
 
 /// The command's parameters from the dialog's fields.
 pub(crate) fn params(fields: &DialogFields) -> Value {

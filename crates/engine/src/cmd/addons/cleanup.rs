@@ -1,17 +1,18 @@
 //! Artwork Cleanup (`addon.cleanup.*`), a built-in add-on: Simplify Anchors (Keep Shape), the
-//! Document Health Check (check, show and fix the issues it finds), Deep Ungroup and Rejoin Path
-//! Pieces, and its text tools ([`text`]). Its panel and its submenu, Object › Plug-ins › Artwork
-//! Cleanup, are the UI's.
+//! Document Health Check (check, show and fix the issues it finds), Deep Ungroup, Release All
+//! Containers ([`release`]) and Rejoin Path Pieces, and its text tools ([`text`]). Its panel and
+//! its submenu, Object › Plug-ins › Artwork Cleanup, are the UI's.
 
 mod checks;
+mod release;
 #[cfg(test)]
 mod tests;
 mod text;
 
+use craft_geom::{PathData, SubPath};
+use craft_pathops::addons as po;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{Document, LockedArtboards, Node, NodeId, NodeKind};
-use vectorcraft_geom::{PathData, SubPath};
-use vectorcraft_pathops::addons as po;
+use vectorcraft_doc::{AnchorRef, Document, LockedArtboards, Node, NodeId, NodeKind};
 
 use self::checks::{Kind, MAX_OBJECTS, Outcome, Scope, set_path};
 use super::super::edit::selected_roots;
@@ -64,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fix All Issues",
             ["Object", "Plug-ins", "Artwork Cleanup"],
             None,
-            "{scope?: \"selection\"|\"document\", kinds?: [kind…] (default: all; see addon.cleanup.check)} fix the issues addon.cleanup.check finds, in up to three rounds while a round still finds some (a fix can leave issues for another kind), as one undo step: what is empty, unpainted, invisible, duplicated or off the artboards goes, anchors merge, snap or go, tiny handles retract, paths close and needless groups, compound paths and clipping groups give way to their contents → {scope, total, fixed: {kind: count}}",
+            "{scope?: \"selection\"|\"document\", kinds?: [kind…] (default: all; see addon.cleanup.check)} fix the issues addon.cleanup.check finds, in up to three rounds while a round still finds some (a fix can leave issues for another kind), as one undo step: what is empty, unpainted, invisible, duplicated or off the artboards goes, anchors merge, snap or go, tiny handles retract, paths close and needless groups, compound paths and clipping groups give way to their contents. An error, with nothing fixed, when the fixes would delete the artboard an open Create Font Sheet dialog uses → {scope, total, fixed: {kind: count}}",
             has_doc,
             fix
         ),
@@ -87,6 +88,7 @@ pub fn specs() -> Vec<CommandSpec> {
             rejoin
         ),
     ];
+    v.extend(release::specs());
     v.extend(text::specs());
     v
 }
@@ -133,29 +135,46 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let protect = switch_or(p, "protectCorners", false, C)?;
     let roots = checked_ids_or_selection(s, p, C)?;
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let d = &st.doc;
     let ids = paths_under(d, &roots, named(p));
     let paths: Vec<(NodeId, &PathData)> = ids.iter().filter_map(|id| Some((*id, d.node(*id)?.path_data()?))).collect();
     let before: usize = paths.iter().map(|(_, p)| p.anchor_count()).sum();
     if before > MAX_ANCHORS {
         return Err(EngineError::Other("Simplify Anchors: the paths have too many anchors to simplify at once".into()));
     }
-    let changed: Vec<(NodeId, PathData)> = paths
+    let changed: Vec<(NodeId, PathData, Option<AnchorRef>)> = paths
         .iter()
         .filter_map(|(id, path)| {
-            let np = po::simplify_keep_shape(path, tolerance * po::PT_PER_TOLERANCE, protect);
-            (np != **path).then_some((*id, np))
+            let mut key = st.selection.key_anchor.filter(|(k, _)| k == id).map(|(_, r)| r);
+            let subs = path
+                .subpaths
+                .iter()
+                .enumerate()
+                .map(|(si, sp)| {
+                    let (out, origin) = po::keep_shape::simplify_keep_shape_with_origin(sp, tolerance * po::PT_PER_TOLERANCE, protect);
+                    if let Some((sub, ai)) = key
+                        && sub == si
+                    {
+                        key = origin.iter().position(|&old| old == ai).map(|i| (si, i));
+                    }
+                    out
+                })
+                .collect();
+            let np = PathData::new(subs);
+            (np != **path).then_some((*id, np, key))
         })
         .collect();
-    let removed: usize = changed.iter().filter_map(|(id, np)| Some(d.node(*id)?.path_data()?.anchor_count().saturating_sub(np.anchor_count()))).sum();
+    let removed: usize =
+        changed.iter().filter_map(|(id, np, _)| Some(d.node(*id)?.path_data()?.anchor_count().saturating_sub(np.anchor_count()))).sum();
     let after = before.saturating_sub(removed);
     // When no anchor can go, the document and its undo history stay as they are.
     if !changed.is_empty() {
         s.edit("Simplify Anchors (Keep Shape)", |d, sel| {
-            for (id, np) in changed {
-                // The anchors left are new ones: the path is selected whole.
+            for (id, np, key) in changed {
                 sel.anchors.remove(&id);
                 sel.segments.remove(&id);
+                sel.renumber_key_anchor(id, |_| key);
                 set_path(d, id, np);
             }
             Ok(())
@@ -260,6 +279,13 @@ fn fix(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // With nothing to fix, the document and its undo history stay as they are.
     if total > 0 {
+        if let Some(guard) = &s.artboard_deletion_guard {
+            let st = s.doc()?;
+            let protected = |doc: &Document| doc.artboards.iter().any(|a| a.id == guard.artboard);
+            if (st.uid, st.reverts) == guard.document && protected(&st.doc) && !protected(&d) {
+                return Err(EngineError::Other(guard.message.clone()));
+            }
+        }
         sel.prune(&d);
         s.edit("Fix Issues", |doc, selection| {
             *doc = d;

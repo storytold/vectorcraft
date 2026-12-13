@@ -25,7 +25,8 @@ use std::rc::Rc;
 use serde_json::{Map, Value, json};
 use vectorcraft_js::{Data, HostError, HostMember};
 
-use super::{Host, Link, command, current, refused_to_scripts};
+use super::{Host, Link, command_value, current, refused_to_scripts};
+use crate::cmd::fileio::save_without_file;
 
 /// The most actions a run's request may carry.
 pub const MAX_ACTIONS: usize = 4096;
@@ -258,8 +259,9 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         h.charge_call(16 + s.id.len() as u64 + s.bytes)?;
         // Saved steps run as they run in the Actions panel: keys their commands no longer read are
         // passed over.
-        // A document whose active artboard the script chose uses that choice, not the one the run
-        // started with, nor the Artboard tool's selection from the start of the run.
+        // A document whose active artboard the script chose, or whose artboards the script added or
+        // removed, uses its active artboard by id, not the index the run started with, nor the
+        // Artboard tool's selection from the start of the run.
         let chosen = h.session.borrow().active().and_then(|st| {
             h.dom.chosen_artboards.borrow().iter().find(|(uid, reverts)| *uid == st.uid && *reverts == st.reverts)?;
             Some((st.uid, super::dom::active_artboard(st)))
@@ -272,8 +274,13 @@ fn do_script(h: &Host, a: &[Data]) -> std::result::Result<Data, HostError> {
         let start = Start { active, picks, batch: s.artboard };
         let params = on_active_artboard(&h.session.borrow(), &start, &s.id, &s.params);
         let outer = h.session.borrow_mut().set_replaying(true);
-        let r = command(h, &s.id, &params);
+        // A save step that writes no file fails, as when the panel plays the action.
+        let r = command_value(h, &s.id, &params).and_then(|(_, reply)| match save_without_file(&s.id, &reply) {
+            Some(reason) => Err(HostError::Error(reason.to_string())),
+            None => Ok(()),
+        });
         h.session.borrow_mut().set_replaying(outer);
+        super::dom::forget_removed(h)?;
         if let Err(e) = r {
             let named = |m: String| format!("action step {} of “{}” (`{}`) failed: {m}", s.place, shown(&p.name), shown(&s.id));
             return Err(match e {

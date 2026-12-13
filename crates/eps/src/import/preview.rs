@@ -2,8 +2,8 @@
 //! PostScript can't be: a TIFF image or a Windows metafile behind the binary header, or an EPSI
 //! bitmap in comments, stretched over the page.
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Affine, Rect};
 
 /// A preview's document and how the user is told about it.
 pub(super) struct Preview {

@@ -33,7 +33,7 @@ const FLOOD_LAYER: &str = "Flood Fill";
 /// The color the Flood Fill Artboards dialog opens with when the current fill is not a solid color.
 const GRAY: [f32; 3] = [0.5, 0.5, 0.5];
 
-static FLOOD_SPEC: Spec = Spec { command: FLOOD_FILL, params: flood_params, found: None };
+static FLOOD_SPEC: Spec = Spec { command: FLOOD_FILL, params: flood_params, found: None, pin_opening_artboard: false };
 
 /// Object › Plug-ins › Document Tools.
 pub fn menu() -> Vec<Node> {

@@ -744,6 +744,23 @@ fn delete_removes_the_point() {
     assert!(app.run("ui.widthPointEdit", json!({"id": id, "index": 9})).is_err());
 }
 
+const CONTROL_DELETE: &str = r#"ui.dialog.set {field: "choice", value: "delete"}"#;
+
+/// The Delete requests docs/control-protocol.md gives for Width Point Edit, sent as an agent sends them, remove
+/// the point.
+#[test]
+fn the_documented_delete_removes_the_point() {
+    crate::testing::assert_documented("docs/control-protocol.md", include_str!("../../../../../docs/control-protocol.md"), &[CONTROL_DELETE]);
+    let (mut app, id) = app();
+    app.run("ui.widthPointEdit", json!({"id": id, "index": 1})).unwrap();
+    for (method, params) in [("ui.dialog.set", json!({"field": "choice", "value": "delete"})), ("ui.dialog.confirm", json!({}))] {
+        let r = crate::testing::control_reply(&mut app, method, params.clone());
+        assert_eq!(r["ok"], true, "{method} {params} is refused: {r}");
+    }
+    assert_eq!(points(&app, id).len(), 2, "the documented Delete removes the width point");
+    assert!(!is_open(&app));
+}
+
 fn creation_app() -> (VectorcraftApp, u64) {
     let (mut app, id) = app();
     app.run("stroke.set", json!({"ids": [id], "profile": "uniform"})).unwrap();

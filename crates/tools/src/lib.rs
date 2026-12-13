@@ -42,6 +42,7 @@ pub mod repeat_grid;
 pub mod repeat_radial;
 pub mod rulerguide;
 pub mod select;
+pub mod select_by_path;
 pub mod settings;
 pub mod shape;
 pub mod shaperwidget;
@@ -55,11 +56,11 @@ pub mod trace_split;
 pub mod typewidget;
 pub mod xform;
 
+use craft_geom::{BezPath, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{Document, NodeId, Selection, Unit};
-use vectorcraft_geom::{BezPath, Point, Rect, Vec2};
 
 pub use catalog::{TOOL_GROUPS, ToolInfo, tool_info};
 
@@ -68,8 +69,12 @@ mod cursor;
 mod input;
 mod readout;
 
-pub use context::{GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, nudge_step, ordinary_isolation};
+pub use context::{
+    DEFAULT_THEME_HANDLE_SIDE, GlyphSnap, MarqueeMode, PaintDefaults, PixelOp, PixelSnap, ScreenFrame, ToolContext, box_handle_side, in_isolation,
+    nudge_step, ordinary_isolation,
+};
 pub use cursor::Cursor;
+pub(crate) use input::PressCmd;
 pub use input::{Action, Mods, PenPose, PointerEvent, PointerKind, ToolKey};
 pub use readout::Readout;
 
@@ -115,6 +120,8 @@ pub enum Overlay {
     Swatch { p: Point, color: [u8; 4], selected: bool },
     /// A hairline in a translucent colour (perspective gridlines), RGBA.
     GridLine { a: Point, b: Point, color: [u8; 4] },
+    /// A short dotted guide on a gridline that a drawing or edit has reached.
+    GridSnapGuide { a: Point, b: Point, color: [u8; 3] },
     /// Hover text for the disc of `radius` (document units) around `center`: while the pointer
     /// rests there and nothing is being dragged, the UI shows `text`, an English UI string it
     /// translates, as a tooltip. Nothing is drawn for it.
@@ -129,10 +136,22 @@ pub enum SurroundingUnit {
     Chars,
 }
 
+/// What a click would act on ([`Tool::hover_object`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HoverTarget {
+    /// The object: what the Eyedropper reads or changes, or the path a Type tool uses.
+    pub id: NodeId,
+    /// An arrow (document units) from the path to the side of it that new type along it takes; None
+    /// when the click sets no type along a path.
+    pub arrow: Option<BezPath>,
+}
+
 /// A tool state machine.
 pub trait Tool: Send {
     fn id(&self) -> &'static str;
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action>;
+    /// Cmd/Ctrl was released during the current press.
+    fn pointer_cmd_released(&mut self) {}
     fn key(&mut self, _cx: &ToolContext, _key: ToolKey, _mods: Mods) -> Vec<Action> {
         vec![]
     }
@@ -174,6 +193,10 @@ pub trait Tool: Send {
     /// Is an interaction in progress (drag, open pen path)?
     fn busy(&self) -> bool {
         false
+    }
+    /// Can releasing the held press edit the document?
+    fn edits_on_release(&self) -> bool {
+        true
     }
     /// Is a drag moving, scaling or rotating the selection (the canvas then hides the bounding box,
     /// so only the art is seen going with the pointer, except during a handle resize, and during a
@@ -273,10 +296,11 @@ pub trait Tool: Send {
     fn wants_rehover(&self) -> bool {
         false
     }
-    /// The object a click at `p` with `mods` would act on, which Smart Guides › Object
-    /// Highlighting outlines while the pointer rests there (the Eyedropper's source). None when a
-    /// click there acts on no object, or the tool does not name one.
-    fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<NodeId> {
+    /// The object a click at `p` with `mods` would act on, which the canvas outlines while the
+    /// pointer is there: the Eyedropper's source, as Smart Guides › Object Highlighting says, and
+    /// the path a Type tool would set type in or along, whatever it says. None when a click there
+    /// acts on no object, or the tool does not name one.
+    fn hover_object(&self, _cx: &ToolContext, _p: Point, _mods: Mods) -> Option<HoverTarget> {
         None
     }
     /// Does a press at `p` with Cmd/Ctrl and `mods` held stay with the tool, instead of going to
@@ -379,6 +403,7 @@ pub trait Tool: Send {
 pub fn create(id: &str) -> Box<dyn Tool> {
     match id {
         "selection" => Box::new(select::SelectionTool::default()),
+        select_by_path::ID => Box::new(select_by_path::SelectByPathTool::default()),
         "directSelection" => Box::new(direct::DirectSelectionTool::new(false)),
         "groupSelection" => Box::new(direct::DirectSelectionTool::new(true)),
         "pen" => Box::new(pen::PenTool::default()),
@@ -443,8 +468,8 @@ pub(crate) fn json_ids(ids: &[NodeId]) -> Value {
 #[cfg(test)]
 pub(crate) mod testutil {
     use super::*;
+    use craft_geom::shapes;
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::shapes;
 
     pub fn doc_with_rect() -> (Document, NodeId) {
         let mut d = Document::new(500.0, 500.0);
@@ -479,11 +504,34 @@ pub(crate) mod testutil {
             radii: [0.0; 4],
             kinds: Default::default(),
             radii_relative: false,
-            xf: vectorcraft_geom::Affine::translate((100.0, 100.0)),
+            xf: craft_geom::Affine::translate((100.0, 100.0)),
         };
         let mut d = Document::new(500.0, 500.0);
         let (l, id) = (d.layers[0].id, d.alloc_id());
         let mut n = Node::path(id, shape.to_path(), Appearance::default());
+        if let NodeKind::Path { live: slot, .. } = &mut n.kind {
+            *slot = Some(Box::new(shape));
+        }
+        d.insert(Some(l), 0, n).unwrap();
+        (d, id)
+    }
+
+    /// A live three-sided polygon drawn about (200, 200) with radius 60, first vertex straight up:
+    /// its vertices are at (200, 140) and (200 ± 51.96, 230), so its bounding box's centre is
+    /// (200, 185), 15 pt above the point the polygon was drawn about.
+    pub fn doc_with_live_triangle() -> (Document, NodeId) {
+        use vectorcraft_doc::{LiveShape, NodeKind};
+        let shape = LiveShape::Polygon {
+            radius: 60.0,
+            sides: 3,
+            xf: craft_geom::Affine::translate((200.0, 200.0)),
+            radii: vec![],
+            kinds: vec![],
+            radii_relative: false,
+        };
+        let mut d = Document::new(500.0, 500.0);
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        let mut n = Node::path(id, shape.to_path(), Appearance::default_art());
         if let NodeKind::Path { live: slot, .. } = &mut n.kind {
             *slot = Some(Box::new(shape));
         }
@@ -515,14 +563,14 @@ pub(crate) mod testutil {
     /// inside the clipping path's own shape and outside the moved region: the document, the clip
     /// group and the art.
     pub fn doc_with_moved_clip_region() -> (Document, NodeId, NodeId) {
-        fn moved(clip: &Node) -> Option<Option<(vectorcraft_geom::BezPath, vectorcraft_geom::FillRule)>> {
+        fn moved(clip: &Node) -> Option<Option<(craft_geom::BezPath, craft_geom::FillRule)>> {
             let mut moves = false;
             clip.walk(&mut |n| moves |= n.appearance.effects.iter().any(|e| e.visible && e.id == "test.move"));
             if !moves {
                 return None;
             }
             Some(vectorcraft_doc::hit::clip_regions(clip).into_iter().next().map(|(mut bp, rule)| {
-                bp.apply_affine(vectorcraft_geom::Affine::translate((100.0, 0.0)));
+                bp.apply_affine(craft_geom::Affine::translate((100.0, 0.0)));
                 (bp, rule)
             }))
         }
@@ -583,9 +631,9 @@ pub(crate) mod testutil {
         let l = d.layers[0].id;
         let id = d.alloc_id();
         let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "Path type", Default::default());
-        let path = vectorcraft_geom::PathData::from_bezpath(&vectorcraft_geom::BezPath::from_vec(vec![
-            vectorcraft_geom::PathEl::MoveTo(Point::new(100.0, 300.0)),
-            vectorcraft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+        let path = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+            craft_geom::PathEl::MoveTo(Point::new(100.0, 300.0)),
+            craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
         ]));
         t.kind = vectorcraft_doc::TextKind::OnPath { path, start: 0.2, end: None };
         d.insert(Some(l), 1, Node::new(id, vectorcraft_doc::NodeKind::Text(Box::new(t)))).unwrap();
@@ -651,6 +699,7 @@ pub(crate) mod testutil {
             doc: d,
             ruler_origin: d.ruler_origin_for(0),
             revision: (0, 0),
+            deferred_text_preview: false,
             selection: s,
             zoom: 1.0,
             marquee_mode: MarqueeMode::Touching,
@@ -659,7 +708,9 @@ pub(crate) mod testutil {
             outline: false,
             smart_guides: true,
             guides: true,
+            guides_visible: true,
             snap_to_grid: false,
+            force_snap_to_grid: true,
             show_bbox: true,
             snap_to_pixel: false,
             pixel_snap: crate::PixelSnap::default(),
@@ -691,6 +742,7 @@ pub(crate) mod testutil {
             auto_add_delete: true,
             selection_tolerance: 3.0,
             anchor_size: 3,
+            theme_handle_side: DEFAULT_THEME_HANDLE_SIDE,
             path_only: false,
             unfilled_interiors: false,
             type_path_only: false,
@@ -757,8 +809,7 @@ mod cursor_tests {
         create(id).cursor(&cx(d, &s, &paint), p, Mods::default())
     }
 
-    /// Each of these tools has a cursor of its own (borrowing the crosshair until it's drawn), and
-    /// Use Precise Cursors turns it into the crosshair.
+    /// Each of these tools has a cursor of its own, and Use Precise Cursors turns it into the crosshair.
     #[test]
     fn drawing_tools_show_their_own_cursor() {
         let (d, rect) = doc_with_rect();
@@ -800,25 +851,16 @@ mod cursor_tests {
         ] {
             assert_eq!(cursor_of(id), c, "{id}");
             assert_eq!(c.precise(), Cursor::Crosshair, "{id}");
-            // The Blob Brush's and the Eraser's dot is drawn: their tip outline goes round it. The
-            // Live Paint Bucket's bucket and the Knife's knife are drawn.
-            let stand_in = match id {
-                "mesh" => Some(Cursor::PenAdd),
-                "blobBrush" | "eraser" | "livePaintBucket" | "knife" | addons::trim::ID => None,
-                _ => Some(Cursor::Crosshair),
-            };
-            assert_eq!(c.stand_in(), stand_in, "{id}");
         }
-        // Away from a selected path the Pencil shows its new-path cursor, drawn with a star; its
-        // own cursor, for drawing and for a selected path under the pointer, borrows the crosshair.
+        // Away from a selected path the Pencil shows its new-path cursor, drawn with a star.
         assert_eq!(cursor_at("pencil", &d, away), Cursor::PencilNew);
         // Its badged cursors too: Use Precise Cursors shows the plain crosshair.
         for c in [Cursor::PencilNew, Cursor::PencilClose, Cursor::PencilStraight, Cursor::PencilContinue, Cursor::PaintbrushClose] {
             assert_eq!(c.precise(), Cursor::Crosshair, "{c:?}");
         }
-        assert_eq!(Cursor::PencilNew.stand_in(), None);
         assert_eq!(Cursor::Pencil.precise(), Cursor::Crosshair);
-        assert_eq!(Cursor::Pencil.stand_in(), Some(Cursor::Crosshair));
+        // The Objects on Path tool over a path it can attach to: a badged crosshair otherwise.
+        assert_eq!(Cursor::ObjectsOnPath.precise(), Cursor::Crosshair);
     }
 
     #[test]
@@ -829,7 +871,6 @@ mod cursor_tests {
             assert_eq!(cursor_at(id, &d, away), Cursor::TypeVertical, "{id}");
         }
         assert_eq!(cursor_at("type", &d, away), Cursor::Text);
-        assert_eq!(Cursor::TypeVertical.stand_in(), Some(Cursor::Text));
     }
 
     #[test]
@@ -837,7 +878,16 @@ mod cursor_tests {
         let (d, _) = doc_with_rect();
         assert_eq!(cursor_at("scissors", &d, Point::new(100.0, 150.0)), Cursor::Scissors, "over a segment");
         assert_eq!(cursor_at("scissors", &d, Point::new(400.0, 400.0)), Cursor::ScissorsNotAllowed, "away from paths");
-        assert_eq!(Cursor::ScissorsNotAllowed.stand_in(), Some(Cursor::NotAllowed));
+        // An open path cannot be cut at its end, so its end shows the not-allowed cursor.
+        let mut d = d;
+        let line = craft_geom::PathData::from_bezpath(&craft_geom::BezPath::from_vec(vec![
+            craft_geom::PathEl::MoveTo(Point::new(300.0, 300.0)),
+            craft_geom::PathEl::LineTo(Point::new(400.0, 300.0)),
+        ]));
+        let id = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 1, vectorcraft_doc::Node::path(id, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+        assert_eq!(cursor_at("scissors", &d, Point::new(300.0, 300.0)), Cursor::ScissorsNotAllowed, "an open path's end");
+        assert_eq!(cursor_at("scissors", &d, Point::new(350.0, 300.0)), Cursor::Scissors, "inside an open path");
         assert_eq!(Cursor::ScissorsNotAllowed.precise(), Cursor::ScissorsNotAllowed, "nothing to aim at");
     }
 }

@@ -275,6 +275,16 @@ fn two_glyphs_for_one_character_both_survive_import() {
     close(&glyph_ink(db, &imported), "imported");
 }
 
+/// The line kept as outlines for its other glyph of `a` is Latin type: the warning names the glyph
+/// conflict, not a script whose letters join, and is one of the warnings on outlines (which a `.ai`
+/// read from its layers drops when no outlines are left).
+#[test]
+fn a_line_kept_as_outlines_for_another_glyph_names_the_glyph_conflict() {
+    let warnings = import(&two_glyphs_pdf()).warnings;
+    assert!(warnings.iter().any(|w| w == CONFLICTING_GLYPHS_NOTE && is_outlines_note(w)), "{warnings:?}");
+    assert!(warnings.iter().all(|w| !is_outlines_note(w) || w == CONFLICTING_GLYPHS_NOTE), "{warnings:?}");
+}
+
 /// The license flags (OS/2 `fsType`) of the font a PDF carries go with the font the document keeps:
 /// a restricted font (0x0002) still draws its type, and a PDF saved from the document draws that
 /// type as outlines with the license warning instead of embedding the font again.

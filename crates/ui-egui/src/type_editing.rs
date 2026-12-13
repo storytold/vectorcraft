@@ -208,7 +208,7 @@ impl TypeEditorCommand {
 /// goes when the text that came with it is other than its key's own (Alt+G typing ğ on a Turkish layout), so that text
 /// is typed as it came, as production typed what the layout typed; with its key's own text or none it types its
 /// character. An input method's text after the press is typed whatever the press binds.
-pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &mut egui::RawInput, mut removed: impl FnMut(usize)) {
     let platform = crate::keymap::platform();
     let host = WindowHost::of(ctx);
     if platform.is_mac() || !app.session.tool_wants_text() || raw.viewport_id != host.key_window() || !host.typing() {
@@ -238,8 +238,14 @@ pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &
             })
         })
         .collect();
-    let mut dropped = dropped.into_iter();
-    raw.events.retain(|_| !dropped.next().unwrap_or(false));
+    let mut dropped = dropped.into_iter().enumerate();
+    raw.events.retain(|_| {
+        if let Some((index, true)) = dropped.next() {
+            removed(index);
+            return false;
+        }
+        true
+    });
 }
 
 /// End an IME composition outside the IME (a click away, the editor losing the keys): the marked text stays as typed.
@@ -496,7 +502,8 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) -> Option<egui::
     let (a, b) = app.session.tool_ime_caret(view)?;
     let target = app.session.tool_ime_target(view)?;
     let canvas_view = app.canvas_view()?;
-    let caret = Rect::from_two_pos(canvas_view.to_screen(a), canvas_view.to_screen(b)).expand2(egui::vec2(1.0, 0.0));
+    // At a quarter turn, and in vertical type, the caret is horizontal. Its editor still needs positive area to take focus.
+    let caret = Rect::from_two_pos(canvas_view.to_screen(a), canvas_view.to_screen(b)).expand(1.0);
     let out = TypeEditor::new(app, caret, ui.ctx().clone()).id_salt(target).show_at(ui, caret);
     // Typing goes to the edit that starts, as a click on the part would take the keys.
     if out.unfocused_start {

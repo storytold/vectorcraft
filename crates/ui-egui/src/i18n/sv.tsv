@@ -2504,6 +2504,9 @@ font-technology	Variable	Variabla
 	No document open	Inget dokument är öppet
 	No document open.	Inget dokument är öppet.
 	No filter plug-ins installed	Inga filterplugins är installerade
+	No panel plug-ins installed	Inga panelplugins är installerade
+	This plug-in is no longer installed.	Det här pluginet är inte längre installerat.
+	The file is larger than 4 MiB, the most a plug-in panel is given.	Filen är större än 4 MiB, det mesta en pluginpanel får.
 	No fonts are available.	Inga typsnitt är tillgängliga.
 	No gradient swatches	Inga gradientfärgrutor
 	No graphic styles	Inga grafikstilar
@@ -2819,6 +2822,8 @@ font-technology	Variable	Variabla
 	Append adds the default set after the current sets instead.	Lägg till lägger i stället till standarduppsättningen efter de aktuella uppsättningarna.
 	Append	Lägg till
 	Plug-in Info	Information om plugin
+	Plug-in Panel	Pluginpanel
+	Plug-in Panel Event	Händelse i pluginpanel
 	Plug-ins	Plugins
 	Plug-in…	Plugin…
 	Point Sample	Punktsampling
@@ -6883,6 +6888,8 @@ arrowhead	Feather	Fjäder
 	⚠ {chord} was already used by {names} — it has been removed there.	Obs! {chord} användes redan av {names} – det har tagits bort där.
 @id	file.close	Stäng
 @id	pathfinder.add	Addera
+@id	object.pathfinder.outline	Kontur
+@id	pathfinder.outline	Kontur
 @msg	give corners of the path: anchors between two straight sides	ange hörn på banan: ankarpunkter mellan två raka sidor
 @msg	this kind of brush has no options dialog yet	den här typen av pensel har ingen dialogruta för alternativ än
 @plural	{n} PR|{n} PRs	{n} PR|{n} PR:er
@@ -7776,7 +7783,7 @@ axis	Y Axis	Y-axel
 	Polar Grid Tool Options	Alternativ för verktyget för polärt rutnät
 	Fill Line	Fyll linje
 	Pathfinder Options	Alternativ för banfinnare
-	Divide and Outline Will Remove Unpainted Artwork	Dela upp och Konturvy tar bort omålat bildmaterial
+	Divide and Outline Will Remove Unpainted Artwork	Dela upp och Kontur tar bort omålat bildmaterial
 @msg	precision must be from 0.001 to 10 pt	precision måste vara från 0,001 till 10 pt
 @msg	`pathfinder` must be an object	`pathfinder` måste vara ett objekt
 	Add to Brushes	Lägg till i penslar

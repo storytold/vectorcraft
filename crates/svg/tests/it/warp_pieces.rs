@@ -1,10 +1,10 @@
 //! The pieces a raster mesh warp cuts an image into overlap their neighbors: in SVG a partly
 //! transparent image keeps its own alpha where they do, and the pieces share one copy of the image.
 
+use craft_geom::{Affine, Point};
 use craft_svg::tree::draw::resvg;
 use vectorcraft_doc::live::mesh_warp_image;
 use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Affine, Point};
 use vectorcraft_svg::{ExportOptions, export_full};
 
 /// A 100 × 100 pt page holding a 4 × 4 px red image at half alpha over (10, 10)–(90, 90), pushed

@@ -78,9 +78,14 @@ impl FileAsks {
         self.automated
     }
 
+    /// A file picker continuation has not consumed its answer yet.
+    pub(crate) fn waiting_for_pick(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
     /// A file dialog or a replace question is waiting to answer.
     pub(crate) fn asking(&self) -> bool {
-        !self.waiting.is_empty() || !self.replacing.is_empty()
+        self.waiting_for_pick() || !self.replacing.is_empty()
     }
 
     /// Whether the newest open replace question goes on confined to automation roots, and whether
@@ -379,8 +384,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
     {
         let all: Vec<String> = r.files.iter().chain(&r.allowed).cloned().collect();
         crate::io::save::allow_replacing(app, &all);
-        let ReplaceFiles { scope, automated, command, params, .. } = r;
-        let result = scope.run(|| as_automated(app, automated, |app| app.run(&command, params)));
+        let ReplaceFiles { scope, automated, then, .. } = r;
+        let result = scope.run(|| as_automated(app, automated, then));
         report(app, result);
     }
 }

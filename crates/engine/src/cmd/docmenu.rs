@@ -5,9 +5,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::Vec2;
 use serde_json::{Value, json};
 use vectorcraft_doc::{CharStyle, Guide, Node, NodeId, NodeKind, SavedSelection, Selection, TextKind};
-use vectorcraft_geom::Vec2;
 
 use super::edit::selected_roots;
 use super::panelcmds::artboard_at;
@@ -202,7 +202,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Guide",
             [],
             None,
-            "{vertical: bool, pos: pt (x for vertical, y for horizontal), artboard?: index (0-based whole number; an artboard guide: it runs across that artboard only and moves, is copied and is deleted with it; default, or null, a canvas guide, across the whole canvas), layer?: id (the layer it is on, shown, hidden, locked and deleted with it; default the current layer)} → {index}",
+            "{vertical: bool, pos: pt (x for vertical, y for horizontal), artboard?: index (0-based whole number; an artboard guide: it runs across that artboard only and moves, is copied and is deleted with it; default: a canvas guide, across the whole canvas), layer?: id (the layer it is on, shown, hidden, locked and deleted with it; default the current layer)} → {index}",
             has_doc,
             guide_add
         ),
@@ -211,7 +211,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Guides",
             [],
             None,
-            "{} → [{index, id (its node, which `layer.setProps` hides or locks on its own), vertical, pos, selected, artboard?: index (an artboard guide's), layer?: id (the layer it is on), hidden, locked (its own visibility and lock), shown, editable (it and its layer shown and unlocked)}…] the ruler guides",
+            "{} → [{index, id (its node, which `layer.setProps` hides or locks on its own), vertical, pos, angle?: deg (an angled guide's, counter-clockwise from horizontal; its pos is its line's distance from the page origin, measured square to the line), selected, artboard?: index (an artboard guide's), layer?: id (the layer it is on), hidden, locked (its own visibility and lock), shown, editable (it and its layer shown and unlocked)}…] the ruler guides",
             has_doc,
             guide_list
         ),
@@ -238,7 +238,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Guide",
             [],
             None,
-            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides (vertical ones by dx, horizontal ones by dy); copy leaves them and selects the moved copies",
+            "{index, pos: pt} | {dx?, dy?: pt, copy?: bool, interpolate?: bool (with art selected too: as object.move's)} put ruler guide `index` at `pos`, or move the selected guides (vertical ones by dx, horizontal ones by dy, angled ones by the part of the move square to their line); copy leaves them and selects the moved copies",
             guides_unlocked,
             guide_move
         ),
@@ -754,7 +754,7 @@ fn release_guides(s: &mut Session, p: &Value) -> Result<Value> {
         for &(_, parent, a, b) in &lines {
             let id = d.alloc_id();
             let look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::None, 0.0);
-            d.insert(parent, usize::MAX, Node::path(id, vectorcraft_geom::shapes::line(a, b), look))?;
+            d.insert(parent, usize::MAX, Node::path(id, craft_geom::shapes::line(a, b), look))?;
             made.push(id);
         }
         d.retain_guides(sel, |g| !lines.iter().any(|l| Some(l.0) == g.id));
@@ -824,6 +824,9 @@ fn guide_list(s: &mut Session, _: &Value) -> Result<Value> {
     let row = |(i, g): (usize, &Guide)| {
         let selected = g.id.is_some_and(|id| st.selection.guides.contains(&id));
         let mut r = json!({ "index": i, "vertical": g.vertical, "pos": g.pos, "selected": selected });
+        if let Some(angle) = g.slant() {
+            r["angle"] = json!(angle);
+        }
         if let Some(id) = g.id {
             r["id"] = json!(id.0);
         }
@@ -990,14 +993,7 @@ pub(crate) fn guide_move(s: &mut Session, p: &Value) -> Result<Value> {
     switch_or(p, "interpolate", false, "guide.move")?;
     if !s.doc()?.selection.is_empty() {
         let ids = super::edit::selected_roots(s)?;
-        return super::object::apply_transform(
-            s,
-            if copy { "Copy Guide" } else { "Move Guide" },
-            ids,
-            vectorcraft_geom::Affine::translate((dx, dy)),
-            p,
-            true,
-        );
+        return super::object::apply_move(s, if copy { "Copy Guide" } else { "Move Guide" }, ids, (dx, dy), p);
     }
     s.edit(if copy { "Copy Guide" } else { "Move Guide" }, |d, sel| {
         let mut copies = vec![];

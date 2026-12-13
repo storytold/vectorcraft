@@ -118,11 +118,11 @@ fn hovering_a_corner_widget_highlights_its_corner() {
     app.session.execute("object.setLiveShape", &json!({"id": id, "radius": 20})).unwrap();
     let color = layer(&app, id);
     let zoom = app.view_info().zoom;
-    let bounds = |cut: &vectorcraft_geom::BezPath| {
-        let b = vectorcraft_geom::Shape::bounding_box(cut);
+    let bounds = |cut: &craft_geom::BezPath| {
+        let b = craft_geom::Shape::bounding_box(cut);
         [b.x0, b.y0, b.x1, b.y1].map(|v| (v * 1e6).round() / 1e6)
     };
-    let mut top_left = vectorcraft_geom::Point::ZERO;
+    let mut top_left = craft_geom::Point::ZERO;
     for tool in ["directSelection", "selection", "rectangle"] {
         app.select_tool(tool);
         let st = app.session.active().unwrap();
@@ -131,11 +131,11 @@ fn hovering_a_corner_widget_highlights_its_corner() {
         let (got, cut) = corner_hover(&app, tool, zoom, Some(top_left), false).unwrap_or_else(|| panic!("{tool}: over the widget"));
         assert_eq!(got, color, "{tool}");
         assert_eq!(bounds(&cut), [100.0, 100.0, 120.0, 120.0], "{tool}: the top-left arc");
-        let near = top_left + vectorcraft_geom::Vec2::new(3.0 / zoom, -3.0 / zoom);
+        let near = top_left + craft_geom::Vec2::new(3.0 / zoom, -3.0 / zoom);
         assert!(corner_hover(&app, tool, zoom, Some(near), false).is_some(), "{tool}: within reach");
-        let far = top_left + vectorcraft_geom::Vec2::new(7.0 / zoom, 0.0);
+        let far = top_left + craft_geom::Vec2::new(7.0 / zoom, 0.0);
         assert!(corner_hover(&app, tool, zoom, Some(far), false).is_none(), "{tool}: past a press's reach");
-        assert!(corner_hover(&app, tool, zoom, Some(vectorcraft_geom::Point::new(150.0, 150.0)), false).is_none(), "{tool}: away from the widgets");
+        assert!(corner_hover(&app, tool, zoom, Some(craft_geom::Point::new(150.0, 150.0)), false).is_none(), "{tool}: away from the widgets");
         assert!(corner_hover(&app, tool, zoom, None, false).is_none(), "{tool}: off the canvas");
         assert!(corner_hover(&app, tool, zoom, Some(top_left), true).is_none(), "{tool}: a button down");
         let inward = (top_left.x + 8.0, top_left.y + 8.0);

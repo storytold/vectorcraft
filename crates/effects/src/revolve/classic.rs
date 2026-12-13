@@ -52,10 +52,10 @@ pub(crate) fn validate(p: &Value) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use craft_geom::{BezPath, PathData};
     use serde_json::json;
     use vectorcraft_doc::color::{Color, Paint};
     use vectorcraft_doc::{Appearance, AppearanceItem, Node, NodeId};
-    use vectorcraft_geom::{BezPath, PathData};
 
     use super::*;
 

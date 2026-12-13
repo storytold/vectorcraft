@@ -1,7 +1,7 @@
+use craft_geom::{BezPath, shapes};
 use serde_json::json;
 use vectorcraft_doc::Symbol;
 use vectorcraft_doc::color::Color;
-use vectorcraft_geom::{BezPath, shapes};
 
 use super::*;
 use crate::solids::three_d_params_as;

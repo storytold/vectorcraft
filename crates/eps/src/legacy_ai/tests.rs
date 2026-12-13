@@ -2,9 +2,9 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, AnchorKind, FillRule, PathData, Rect, shapes};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, ImageBlob, ImageObject, Node, NodeKind};
-use vectorcraft_geom::{Affine, AnchorKind, FillRule, PathData, Rect, shapes};
 
 use super::*;
 
@@ -125,8 +125,8 @@ fn conic_gradients_are_written_as_wedges_clipped_to_the_shape() {
     let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
     let mut g = GradientPaint::new(Gradient::new(GradientKind::Conic, stops));
     g.geom = Some(vectorcraft_color::GradientGeom {
-        start: vectorcraft_geom::Point::new(100.0, 50.0),
-        end: vectorcraft_geom::Point::new(140.0, 30.0),
+        start: craft_geom::Point::new(100.0, 50.0),
+        end: craft_geom::Point::new(140.0, 30.0),
         aspect: -0.7,
         focal: None,
     });
@@ -155,12 +155,7 @@ fn spread_gradients_are_written_with_their_stops_repeated() {
     let linear = |spread| {
         let mut g = GradientPaint::new(Gradient { spread, repeats: 3, ..Gradient::new(GradientKind::Linear, stops.clone()) });
         // Across the shape: three runs.
-        g.geom = Some(GradientGeom {
-            start: vectorcraft_geom::Point::new(20.0, 50.0),
-            end: vectorcraft_geom::Point::new(180.0, 50.0),
-            aspect: 1.0,
-            focal: None,
-        });
+        g.geom = Some(GradientGeom { start: craft_geom::Point::new(20.0, 50.0), end: craft_geom::Point::new(180.0, 50.0), aspect: 1.0, focal: None });
         g.swatch = Some("Bands".into());
         Paint::Gradient(Box::new(g))
     };
@@ -184,12 +179,7 @@ fn spread_gradients_are_written_with_their_stops_repeated() {
         }
     }
     let mut g = GradientPaint::new(Gradient { spread: GradientSpread::Reflect, repeats: 3, ..Gradient::new(GradientKind::Conic, stops) });
-    g.geom = Some(GradientGeom {
-        start: vectorcraft_geom::Point::new(100.0, 50.0),
-        end: vectorcraft_geom::Point::new(140.0, 30.0),
-        aspect: 1.0,
-        focal: None,
-    });
+    g.geom = Some(GradientGeom { start: craft_geom::Point::new(100.0, 50.0), end: craft_geom::Point::new(140.0, 30.0), aspect: 1.0, focal: None });
     let mut doc = Document::new(200.0, 100.0);
     let n = shape(&mut doc, shapes::ellipse(Rect::new(20.0, 10.0, 180.0, 90.0)), Paint::Gradient(Box::new(g)), Paint::None);
     let l = doc.layers[0].id;
@@ -206,12 +196,7 @@ fn many_repeats_are_written_within_the_stops_the_reader_reads() {
     let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
     // A run of 0.4 pt across a shape 160 pt wide: 400 runs.
     let mut g = GradientPaint::new(Gradient { spread: GradientSpread::Repeat, repeats: 100, ..Gradient::new(GradientKind::Linear, stops) });
-    g.geom = Some(GradientGeom {
-        start: vectorcraft_geom::Point::new(20.0, 50.0),
-        end: vectorcraft_geom::Point::new(60.0, 50.0),
-        aspect: 1.0,
-        focal: None,
-    });
+    g.geom = Some(GradientGeom { start: craft_geom::Point::new(20.0, 50.0), end: craft_geom::Point::new(60.0, 50.0), aspect: 1.0, focal: None });
     let mut doc = Document::new(200.0, 100.0);
     let n = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), Paint::Gradient(Box::new(g)), Paint::None);
     let l = doc.layers[0].id;
@@ -355,8 +340,8 @@ fn far_runs_keep_their_places() {
     let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
     let mut g = GradientPaint::new(Gradient { spread: GradientSpread::Repeat, ..Gradient::new(GradientKind::Radial, stops) });
     // Runs 0.25 pt apart, the shape 480 runs and more from the center.
-    let c = vectorcraft_geom::Point::new(-100.0, 50.0);
-    g.geom = Some(GradientGeom { start: c, end: c + vectorcraft_geom::Vec2::new(0.25, 0.0), aspect: 1.0, focal: None });
+    let c = craft_geom::Point::new(-100.0, 50.0);
+    g.geom = Some(GradientGeom { start: c, end: c + craft_geom::Vec2::new(0.25, 0.0), aspect: 1.0, focal: None });
     let bounds = Rect::new(20.0, 10.0, 180.0, 90.0);
     let padded = g.gradient.padded_within(&g.geom.unwrap(), bounds, crate::import::MAX_GRADIENT_STOPS).unwrap();
     let mut doc = Document::new(200.0, 100.0);
@@ -380,8 +365,8 @@ fn diamond_gradients_are_written_as_four_linear_gradients_clipped_to_the_shape()
     let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
     let mut g = GradientPaint::new(Gradient::new(GradientKind::Diamond, stops));
     g.geom = Some(vectorcraft_color::GradientGeom {
-        start: vectorcraft_geom::Point::new(100.0, 50.0),
-        end: vectorcraft_geom::Point::new(140.0, 30.0),
+        start: craft_geom::Point::new(100.0, 50.0),
+        end: craft_geom::Point::new(140.0, 30.0),
         aspect: 0.7,
         focal: None,
     });
@@ -409,8 +394,8 @@ fn a_spread_diamond_repeats_in_each_quadrant() {
     let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
     let mut g = GradientPaint::new(Gradient { spread: GradientSpread::Repeat, repeats: 3, ..Gradient::new(GradientKind::Diamond, stops) });
     g.geom = Some(vectorcraft_color::GradientGeom {
-        start: vectorcraft_geom::Point::new(100.0, 50.0),
-        end: vectorcraft_geom::Point::new(140.0, 30.0),
+        start: craft_geom::Point::new(100.0, 50.0),
+        end: craft_geom::Point::new(140.0, 30.0),
         aspect: 0.7,
         focal: None,
     });
@@ -520,7 +505,8 @@ fn as_printed(doc: &Document, o: &LegacyAiOptions) -> Document {
 
 /// The legacy `.ai` `bytes` run as a PostScript program (VectorCraft's PostScript reader, with the
 /// file's prolog) draws as `doc`, written with options `o` (its first artboard the file's), prints
-/// ([`as_printed`]): the same art in the same places, in the same colours.
+/// ([`as_printed`]): the same art in the same places, in the same colours. Both are drawn in the
+/// color mode the program's page opens in, since a CMYK document draws its colors as inks.
 fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let text = String::from_utf8_lossy(bytes);
     let nums = |key: &str| -> Vec<f64> {
@@ -533,10 +519,11 @@ fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
     let board = doc.artboards[0].rect;
     let there = Rect::new(board.x0 + llx, board.y0 + top - ury, board.x0 + urx, board.y0 + top - lly);
     let scale = 300.0 / (urx - llx).max(ury - lly).max(1.0);
-    let want = vectorcraft_render::Renderer::new().render_region(&as_printed(doc, o), there, scale, true);
+    let mut printed = as_printed(doc, o);
     let drew = match crate::import_with(bytes, false) {
         Ok(page) => {
             assert!(!page.preview, "read as its program");
+            printed.color_mode = page.document.color_mode;
             vectorcraft_render::Renderer::new().render_region(&page.document, Rect::new(0.0, 0.0, urx - llx, ury - lly), scale, true)
         }
         // A page that marks nothing (type alone): blank.
@@ -545,6 +532,7 @@ fn prints_as(bytes: &[u8], doc: &Document, o: &LegacyAiOptions) {
         }
         Err(e) => panic!("the file doesn't run as PostScript: {e}"),
     };
+    let want = vectorcraft_render::Renderer::new().render_region(&printed, there, scale, true);
     assert_eq!((drew.width, drew.height), (want.width, want.height));
     let differ = drew
         .pixels
@@ -709,7 +697,7 @@ fn picture(doc: &mut Document, r: Rect) -> Node {
 fn a_distorted_image_nested_as_deep_as_the_limit_is_written_as_its_nearest_placement() {
     let mut doc = Document::new(200.0, 100.0);
     let mut art = picture(&mut doc, Rect::new(10.0, 10.0, 90.0, 90.0));
-    art.set_image_corners([(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y))).unwrap();
+    art.set_image_corners([(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| craft_geom::Point::new(x, y))).unwrap();
     for i in 0..8 {
         let name = format!("S{i}");
         doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
@@ -728,7 +716,7 @@ fn a_distorted_image_nested_as_deep_as_the_limit_is_written_as_its_nearest_place
 fn a_distorted_image_on_a_layer_is_written_as_its_pieces() {
     let mut doc = Document::new(200.0, 100.0);
     let mut art = picture(&mut doc, Rect::new(10.0, 10.0, 90.0, 90.0));
-    art.set_image_corners([(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y))).unwrap();
+    art.set_image_corners([(40.0, 10.0), (60.0, 10.0), (90.0, 90.0), (10.0, 90.0)].map(|(x, y)| craft_geom::Point::new(x, y))).unwrap();
     doc.insert(doc.default_layer(), usize::MAX, art).unwrap();
     let out = write(&doc);
     assert!(out.warnings.iter().any(|w| w == LIVE), "{:?}", out.warnings);
@@ -939,7 +927,7 @@ fn the_pieces_of_a_warped_image_are_written_as_the_parts_they_show() {
         pixels: None,
     };
     let photo = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(im.clone())));
-    let bend = |p: vectorcraft_geom::Point| vectorcraft_geom::Point::new(p.x, p.y + 12.0 * ((p.x - 20.0) / 128.0 * std::f64::consts::PI).sin());
+    let bend = |p: craft_geom::Point| craft_geom::Point::new(p.x, p.y + 12.0 * ((p.x - 20.0) / 128.0 * std::f64::consts::PI).sin());
     let warped = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &bend, 10, false, false);
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), usize::MAX, warped).unwrap();
@@ -1136,7 +1124,7 @@ fn the_pieces_of_a_colorized_warped_image_work_out_its_coverage_once() {
     for (gray, x) in [(checks, 10.0), (ramp, 210.0)] {
         let photo = colorized_image(&mut doc, (16, 16), gray, &paint, (x, 10.0));
         let NodeKind::Image(im) = &photo.kind else { panic!("{:?}", photo.kind) };
-        let bend = move |p: vectorcraft_geom::Point| vectorcraft_geom::Point::new(p.x, p.y + 8.0 * ((p.x - x) / 160.0 * std::f64::consts::PI).sin());
+        let bend = move |p: craft_geom::Point| craft_geom::Point::new(p.x, p.y + 8.0 * ((p.x - x) / 160.0 * std::f64::consts::PI).sin());
         let warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &bend, 4, false, false);
         doc.insert(Some(layer), usize::MAX, warped).unwrap();
     }
@@ -1175,6 +1163,71 @@ fn image_masks_are_for_images_the_writer_draws_as_they_are() {
     assert!(!writes_image_mask(&doc, &big));
 }
 
+/// An opaque colorized image of black and white pixels is no image mask: it is written with its
+/// color over white in its pixels, which is how it draws, so no transparency warning comes with it.
+#[test]
+fn an_opaque_colorized_image_is_written_over_white() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.layers.clear();
+    let layer = doc.add_layer(Some("Art"));
+    let paint = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let mut n = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    assert!(!writes_image_mask(&doc, &n));
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let xi = images[0].iter().find(|l| l.ends_with(" XI")).copied().unwrap_or_default();
+    assert!(xi.ends_with(" 0 0 2 1 2 1 8 3 0 0 0 0 XI"), "{xi}");
+    let data: Vec<&str> = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    assert_eq!(data.concat(), "FF0000FFFFFF");
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+/// An opaque colorized image in a CMYK color writes a midtone as the color at that tint, its inks
+/// scaled before the conversion to RGB, and paper for its white pixel.
+#[test]
+fn an_opaque_cmyk_image_tints_inks_before_rgb_conversion() {
+    let mut doc = Document::new(200.0, 100.0);
+    let color = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let mut n = colorized_image(&mut doc, (2, 1), vec![128, 255], &Paint::solid(color), (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, n).unwrap();
+    let out = write(&doc);
+    let text = String::from_utf8(out.bytes).unwrap();
+    let images = rasters(&text);
+    assert_eq!(images.len(), 1);
+    let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+    let samples: Vec<u8> =
+        hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect();
+    let expected = color.tinted(127.0 / 255.0).to_rgb().map(|v| (v * 255.0).round() as u8);
+    assert_eq!(samples.len(), 6);
+    let close = (0..3).all(|c| samples[c].abs_diff(expected[c]) <= 1);
+    assert!(close, "{samples:?}, expected {expected:?}");
+    assert_eq!(samples[3..], [255; 3]);
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+}
+
+/// An opaque colorized image in a spot color is written in RGB, so the export warns that the
+/// spot color is left out.
+#[test]
+fn an_opaque_colorized_image_in_a_spot_color_warns_that_the_ink_is_left_out() {
+    let mut doc = Document::new(200.0, 100.0);
+    doc.layers.clear();
+    let layer = doc.add_layer(Some("Art"));
+    let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
+    doc.swatches.push(vectorcraft_color::Swatch { name: "Spot Red".into(), paint: Paint::solid(red), global: true, spot: true });
+    let paint = Paint::Solid { color: red, swatch: Some("Spot Red".into()), tint: 1.0 };
+    let mut n = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (10.0, 10.0));
+    n.extras_mut().colorize_opaque = true;
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = write(&doc);
+    assert_eq!(out.warnings, [IMAGE_INK]);
+}
+
 #[test]
 fn a_gradient_fill_and_its_stroke_are_one_object() {
     let mut doc = Document::new(100.0, 100.0);
@@ -1184,10 +1237,10 @@ fn a_gradient_fill_and_its_stroke_are_one_object() {
     );
     let mut paint = GradientPaint::new(g);
     paint.geom = Some(vectorcraft_color::GradientGeom {
-        start: vectorcraft_geom::Point::new(30.0, 30.0),
-        end: vectorcraft_geom::Point::new(50.0, 30.0),
+        start: craft_geom::Point::new(30.0, 30.0),
+        end: craft_geom::Point::new(50.0, 30.0),
         aspect: 1.0,
-        focal: Some(vectorcraft_geom::Point::new(35.0, 30.0)),
+        focal: Some(craft_geom::Point::new(35.0, 30.0)),
     });
     let n = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 50.0)), Paint::Gradient(Box::new(paint)), red());
     let layer = doc.layers[0].id;
@@ -1320,10 +1373,10 @@ fn radials() -> Document {
     let window = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(clipped)], clip: true });
     let stroked = shape(&mut doc, shapes::rectangle(Rect::new(200.0, 220.0, 240.0, 260.0)), Paint::None, radial());
     let geom = vectorcraft_color::GradientGeom {
-        start: vectorcraft_geom::Point::new(300.0, 240.0),
-        end: vectorcraft_geom::Point::new(320.0, 240.0),
+        start: craft_geom::Point::new(300.0, 240.0),
+        end: craft_geom::Point::new(320.0, 240.0),
         aspect: 2.0,
-        focal: Some(vectorcraft_geom::Point::new(300.0, 210.0)),
+        focal: Some(craft_geom::Point::new(300.0, 210.0)),
     };
     let off_center =
         shape(&mut doc, shapes::rectangle(Rect::new(260.0, 220.0, 340.0, 260.0)), white_to_navy(GradientKind::Radial, Some(geom)), Paint::None);
@@ -1395,7 +1448,7 @@ fn radial_gradients_have_their_highlight() {
     let kinds = |k: GradientKind| found.iter().filter(|g| g.gradient.kind == k).count();
     // Seven radial objects (a compound path's members carry its fill too) and the linear square.
     assert!(kinds(GradientKind::Radial) >= 7 && kinds(GradientKind::Linear) == 1, "{found:#?}");
-    let near = |a: vectorcraft_geom::Point, x: f64, y: f64| (a.x - x).abs() < 1e-3 && (a.y - y).abs() < 1e-3;
+    let near = |a: craft_geom::Point, x: f64, y: f64| (a.x - x).abs() < 1e-3 && (a.y - y).abs() < 1e-3;
     for g in &found {
         let [white, navy] = g.gradient.stops.as_slice() else { panic!("{g:?}") };
         assert_eq!((white.offset, navy.offset, white.color), (0.0, 1.0, Color::rgb(1.0, 1.0, 1.0)), "{g:?}");
@@ -1977,6 +2030,59 @@ fn losses_are_warned() {
     assert!(matches!(&last.kind, NodeKind::Group { children, .. } if children.len() == 1), "{:?}", last.kind);
 }
 
+/// Fills, strokes, objects and layers at opacity 0 draw nothing, and the format has no opacity:
+/// none of them is painted (a path's own fill and stroke, an object in a group, the opaque art of
+/// a group at opacity 0, a layer's art), the opaque square beside them is, and the file prints as
+/// the canvas draws the document ([`write`] runs it).
+#[test]
+fn art_at_opacity_0_is_not_painted() {
+    let green = || Paint::solid(Color::rgb(0.0, 1.0, 0.0));
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let square = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 40.0, 40.0)), red(), Paint::None);
+    let mut items = shape(&mut doc, shapes::rectangle(Rect::new(60.0, 10.0, 90.0, 40.0)), green(), green());
+    for item in &mut items.appearance.items {
+        match item {
+            AppearanceItem::Fill(f) => f.opacity = 0.0,
+            AppearanceItem::Stroke(s) => s.opacity = 0.0,
+        }
+    }
+    let mut object = shape(&mut doc, shapes::rectangle(Rect::new(110.0, 10.0, 140.0, 40.0)), green(), Paint::None);
+    object.opacity = 0.0;
+    let group = Node::group(doc.alloc_id(), vec![Arc::new(object)]);
+    let opaque = shape(&mut doc, shapes::rectangle(Rect::new(10.0, 50.0, 40.0, 80.0)), green(), Paint::None);
+    let mut clear_group = Node::group(doc.alloc_id(), vec![Arc::new(opaque)]);
+    clear_group.opacity = 0.0;
+    for n in [square, items, group, clear_group] {
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let clear = doc.add_layer(Some("Clear"));
+    let on_clear = shape(&mut doc, shapes::rectangle(Rect::new(160.0, 10.0, 190.0, 40.0)), green(), Paint::None);
+    doc.insert(Some(clear), usize::MAX, on_clear).unwrap();
+    if let Some(l) = doc.layers.iter_mut().find(|l| l.id == clear) {
+        Arc::make_mut(l).opacity = 0.0;
+    }
+    let text = String::from_utf8(write(&doc).bytes).unwrap();
+    assert!(text.contains("1 0 0 Xa\n"), "the opaque square is painted: {text}");
+    assert!(!text.contains("0 1 0 Xa") && !text.contains("0 1 0 XA"), "nothing at opacity 0 is painted: {text}");
+}
+
+/// A paint that isn't a color is written as a color, not black: a gradient as its stops' average
+/// color, a pattern and a gradient without stops as a middle gray.
+#[test]
+fn paints_that_are_not_colors_are_written_as_their_nearest_colors() {
+    let doc = Document::new(100.0, 100.0);
+    let w = Writer::new(&doc, Affine::IDENTITY, &LegacyAiOptions::default());
+    let gradient = |stops| w.ink(&Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+    let purple = gradient(vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))]);
+    assert!(
+        matches!(purple, encoding::Ink::Rgb(_, [r, g, b]) if (r - 0.5).abs() < 0.01 && g < 0.01 && (b - 0.5).abs() < 0.01),
+        "red and blue stops average to purple: {purple:?}"
+    );
+    assert_eq!(gradient(vec![]), encoding::Ink::Gray(0.5));
+    assert_eq!(w.ink(&Paint::Pattern { pattern: "none".into(), xf: Affine::IDENTITY }), encoding::Ink::Gray(0.5));
+}
+
 #[test]
 fn several_fills_and_odd_strokes_become_objects() {
     let mut doc = Document::new(100.0, 100.0);
@@ -2059,15 +2165,15 @@ fn typed() -> Document {
     use vectorcraft_doc::{Justify, ParaStyle, TextKind, TextObject, TextRun};
     let mut doc = Document::new(300.0, 200.0);
     let layer = doc.layers[0].id;
-    let mut point = TextObject::point(vectorcraft_geom::Point::new(20.0, 40.0), "Héllo €5\nWorld", style(18.0, red()));
+    let mut point = TextObject::point(craft_geom::Point::new(20.0, 40.0), "Héllo €5\nWorld", style(18.0, red()));
     point.runs.push(TextRun::new(" again", style(12.0, Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)))));
     point.set_paragraph_styles(vec![ParaStyle::default(), ParaStyle { justify: Justify::Center, ..ParaStyle::default() }]);
-    let mut area = TextObject::point(vectorcraft_geom::Point::ZERO, "Area type flows in its frame", style(10.0, Paint::solid(Color::BLACK)));
+    let mut area = TextObject::point(craft_geom::Point::ZERO, "Area type flows in its frame", style(10.0, Paint::solid(Color::BLACK)));
     area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)) };
     area.xf = Affine::translate((20.0, 80.0));
-    let mut on_path = TextObject::point(vectorcraft_geom::Point::ZERO, "Along a path", style(12.0, Paint::solid(Color::gray(0.5))));
+    let mut on_path = TextObject::point(craft_geom::Point::ZERO, "Along a path", style(12.0, Paint::solid(Color::gray(0.5))));
     let mut line = PathData::new(vec![]);
-    line.subpaths.push(vectorcraft_geom::SubPath::polyline(&[(150.0, 150.0).into(), (250.0, 150.0).into(), (250.0, 190.0).into()], false));
+    line.subpaths.push(craft_geom::SubPath::polyline(&[(150.0, 150.0).into(), (250.0, 150.0).into(), (250.0, 190.0).into()], false));
     on_path.kind = TextKind::OnPath { path: line, start: 0.25, end: None };
     on_path.xf = Affine::IDENTITY;
     for t in [point, area, on_path] {
@@ -2138,7 +2244,7 @@ fn insert_aki_is_warned_as_left_out_of_text() {
         let mut st = style(20.0, red());
         st.aki_left = aki;
         st.aki_right = aki;
-        let t = vectorcraft_doc::TextObject::point(vectorcraft_geom::Point::new(20.0, 40.0), "HH", st);
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 40.0), "HH", st);
         let mut doc = Document::new(300.0, 200.0);
         let layer = doc.layers[0].id;
         let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
@@ -2166,11 +2272,11 @@ fn vertical_roman_and_tate_chu_yoko_are_written_and_read_back() {
     let both = vectorcraft_doc::CharStyle { tate_chu_yoko: true, standard_vertical_roman: true, ..plain.clone() };
     let mut doc = Document::new(300.0, 200.0);
     let layer = doc.layers[0].id;
-    let mut marked = TextObject::point(vectorcraft_geom::Point::new(20.0, 40.0), "A", plain.clone());
+    let mut marked = TextObject::point(craft_geom::Point::new(20.0, 40.0), "A", plain.clone());
     for (text, st) in [("12", &tcy), ("b", &roman), ("c", &both), ("34", &tcy)] {
         marked.runs.push(TextRun::new(text, st.clone()));
     }
-    let next = TextObject::point(vectorcraft_geom::Point::new(20.0, 80.0), "D", plain.clone());
+    let next = TextObject::point(craft_geom::Point::new(20.0, 80.0), "D", plain.clone());
     for t in [marked, next] {
         let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
         doc.insert(Some(layer), usize::MAX, n).unwrap();
@@ -2215,12 +2321,12 @@ fn type_on_a_path_alignment_and_end_bracket_are_warned_as_left_out() {
     use vectorcraft_doc::{PathAlign, TextKind, TextObject};
     let along = |closed: bool| {
         let pts = [(150.0, 150.0).into(), (250.0, 150.0).into(), (250.0, 190.0).into()];
-        PathData::new(vec![vectorcraft_geom::SubPath::polyline(&pts, closed)])
+        PathData::new(vec![craft_geom::SubPath::polyline(&pts, closed)])
     };
     let warned = |edit: &dyn Fn(&mut TextObject)| {
         let mut doc = Document::new(300.0, 200.0);
         let layer = doc.layers[0].id;
-        let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "Along", style(12.0, Paint::solid(Color::BLACK)));
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Along", style(12.0, Paint::solid(Color::BLACK)));
         t.kind = TextKind::OnPath { path: along(false), start: 0.25, end: None };
         t.xf = Affine::IDENTITY;
         edit(&mut t);
@@ -2250,7 +2356,7 @@ fn type_on_a_path_alignment_and_end_bracket_are_warned_as_left_out() {
     let written = |start: f64| {
         let mut doc = Document::new(300.0, 200.0);
         let layer = doc.layers[0].id;
-        let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "Along", style(12.0, Paint::solid(Color::BLACK)));
+        let mut t = TextObject::point(craft_geom::Point::ZERO, "Along", style(12.0, Paint::solid(Color::BLACK)));
         t.kind = TextKind::OnPath { path: along(false), start, end: None };
         t.xf = Affine::IDENTITY;
         let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
@@ -2262,7 +2368,7 @@ fn type_on_a_path_alignment_and_end_bracket_are_warned_as_left_out() {
     let two = |first_closed: bool| {
         let mut path = along(first_closed);
         let pts = [(150.0, 100.0).into(), (250.0, 100.0).into()];
-        path.subpaths.push(vectorcraft_geom::SubPath::polyline(&pts, false));
+        path.subpaths.push(craft_geom::SubPath::polyline(&pts, false));
         path
     };
     assert!(warned(&|t| t.kind = TextKind::OnPath { path: two(true), start: 0.25, end: None }));
@@ -2296,7 +2402,7 @@ fn optical_kerning_margins_widths_and_extra_frames_are_warned_as_left_out() {
     assert!(warned(&|t| t.fractional_widths = false));
     let square = |x: f64| {
         let pts = [(x, 10.0).into(), (x + 80.0, 10.0).into(), (x + 80.0, 90.0).into(), (x, 90.0).into()];
-        vectorcraft_geom::SubPath::polyline(&pts, true)
+        craft_geom::SubPath::polyline(&pts, true)
     };
     assert!(!warned(&|t| t.kind = TextKind::Area { frame: PathData::new(vec![square(10.0)]) }));
     assert!(warned(&|t| t.kind = TextKind::Area { frame: PathData::new(vec![square(10.0), square(120.0)]) }));
@@ -2311,7 +2417,7 @@ fn manual_kerning_and_soft_hyphens_are_written_and_read_back() {
     let plain = style(12.0, Paint::solid(Color::BLACK));
     let kerned = CharStyle { kerning: Some(-80.0), ..plain.clone() };
     let before = CharStyle { kerning_before: 40.0, ..plain.clone() };
-    let mut t = TextObject::point(vectorcraft_geom::Point::new(20.0, 40.0), "AV", kerned.clone());
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "AV", kerned.clone());
     for (text, st) in [("A co\u{ad}op\n", &plain), ("W", &before), ("ord", &plain), ("d\u{ad}", &kerned)] {
         t.runs.push(TextRun::new(text, st.clone()));
     }
@@ -2349,7 +2455,7 @@ fn manual_kerning_of_zero_is_written_and_read_back() {
     use vectorcraft_doc::{CharStyle, TextObject, TextRun};
     let plain = style(12.0, Paint::solid(Color::BLACK));
     let zero = CharStyle { kerning: Some(0.0), ..plain.clone() };
-    let mut t = TextObject::point(vectorcraft_geom::Point::new(20.0, 40.0), "AV", zero);
+    let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "AV", zero);
     t.runs.push(TextRun::new("To", plain));
     let mut doc = Document::new(300.0, 200.0);
     let layer = doc.layers[0].id;
@@ -2422,12 +2528,12 @@ fn dynamic_text_with_a_font_height_reference_is_written_at_its_drawn_size() {
     use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
     let db = vectorcraft_text::FontDb::global();
     db.add_font(height_font(true).unwrap());
-    let mut t = TextObject::point(vectorcraft_geom::Point::ZERO, "HE", style(1000.0, red()));
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "HE", style(1000.0, red()));
     let st = &mut t.runs[0].style;
     st.font_family = HEIGHT_FAMILY.into();
     st.font_height_reference = vectorcraft_doc::FontHeightReference::CapHeight;
     let mut line = PathData::new(vec![]);
-    line.subpaths.push(vectorcraft_geom::SubPath::polyline(&[(0.0, 2000.0).into(), (100_000.0, 2000.0).into()], false));
+    line.subpaths.push(craft_geom::SubPath::polyline(&[(0.0, 2000.0).into(), (100_000.0, 2000.0).into()], false));
     t.kind = TextKind::OnPath { path: line, start: 0.0, end: None };
     t.xf = Affine::IDENTITY;
     t.dynamic_text = true;
@@ -2485,8 +2591,8 @@ fn bulleted_and_numbered_lists_are_warned_as_left_out() {
 /// A closed path whose anchors' kinds differ from what their handles suggest: a corner with
 /// handles in line, a smooth point with handles that aren't, a smooth point without handles and a
 /// corner.
-fn mixed_kinds() -> vectorcraft_geom::SubPath {
-    use vectorcraft_geom::{Anchor, Point, SubPath};
+fn mixed_kinds() -> craft_geom::SubPath {
+    use craft_geom::{Anchor, Point, SubPath};
     let at = |p: (f64, f64), h_in: (f64, f64), h_out: (f64, f64), kind| Anchor {
         p: Point::from(p),
         h_in: Point::from(h_in),
@@ -2527,11 +2633,11 @@ fn text_paths_keep_their_anchor_kinds() {
     use vectorcraft_doc::{TextKind, TextObject};
     let mut doc = Document::new(300.0, 200.0);
     let layer = doc.layers[0].id;
-    let mut area = TextObject::point(vectorcraft_geom::Point::ZERO, "Area", style(10.0, Paint::solid(Color::BLACK)));
+    let mut area = TextObject::point(craft_geom::Point::ZERO, "Area", style(10.0, Paint::solid(Color::BLACK)));
     area.kind = TextKind::Area { frame: PathData::new(vec![mixed_kinds()]) };
     let mut along = mixed_kinds();
     along.closed = false;
-    let mut on_path = TextObject::point(vectorcraft_geom::Point::ZERO, "Along", style(10.0, Paint::solid(Color::BLACK)));
+    let mut on_path = TextObject::point(craft_geom::Point::ZERO, "Along", style(10.0, Paint::solid(Color::BLACK)));
     on_path.kind = TextKind::OnPath { path: PathData::new(vec![along.clone()]), start: 0.0, end: None };
     for t in [area, on_path] {
         let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
@@ -2568,7 +2674,7 @@ fn type_reads_back_as_text() {
     assert!((point.runs[1].style.size - 12.0).abs() < 1e-6);
     assert_eq!(point.para_at(0).justify, Justify::Left);
     assert_eq!(point.para_at(1).justify, Justify::Center);
-    let origin = point.xf * vectorcraft_geom::Point::ZERO;
+    let origin = point.xf * craft_geom::Point::ZERO;
     assert!((origin.x - 20.0).abs() < 1e-3 && (origin.y - 40.0).abs() < 1e-3, "{:?}", point.xf);
     // Area type: its frame where it was.
     let (_, area) = &found[1];
@@ -2591,7 +2697,7 @@ fn shrunk_area_type_is_written_at_the_size_it_draws_at() {
     use vectorcraft_doc::{TextKind, TextObject, TextRun};
     let mut doc = Document::new(300.0, 200.0);
     let layer = doc.layers[0].id;
-    let mut area = TextObject::point(vectorcraft_geom::Point::ZERO, "Area type that is too long ", style(14.0, Paint::solid(Color::BLACK)));
+    let mut area = TextObject::point(craft_geom::Point::ZERO, "Area type that is too long ", style(14.0, Paint::solid(Color::BLACK)));
     let raised = vectorcraft_doc::CharStyle { baseline_shift: 3.0, leading: Some(20.0), ..style(14.0, red()) };
     area.runs.push(TextRun::new("for its frame shrinks", raised));
     area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0)) };
@@ -2617,7 +2723,7 @@ fn type_8_bit_text_cant_hold_and_type_asked_for_as_outlines_are_outlines() {
     use vectorcraft_doc::TextObject;
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
-    let t = TextObject::point(vectorcraft_geom::Point::new(10.0, 50.0), "Ωmega 日本", style(12.0, red()));
+    let t = TextObject::point(craft_geom::Point::new(10.0, 50.0), "Ωmega 日本", style(12.0, red()));
     let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
     doc.insert(Some(layer), usize::MAX, n).unwrap();
     let out = write(&doc);
@@ -2638,7 +2744,7 @@ fn type_8_bit_text_cant_hold_and_type_asked_for_as_outlines_are_outlines() {
 fn type_with_rotated_characters_is_outlines_that_keep_the_rotation() {
     use vectorcraft_doc::{CharStyle, TextKind, TextObject, TextRun};
     let typed = |turn: f64, area: bool| {
-        let mut t = TextObject::point(vectorcraft_geom::Point::new(20.0, 80.0), "HE", style(30.0, red()));
+        let mut t = TextObject::point(craft_geom::Point::new(20.0, 80.0), "HE", style(30.0, red()));
         let turned = CharStyle { rotation: turn, baseline_shift: 4.0, h_scale: 120.0, v_scale: 80.0, ..style(30.0, red()) };
         t.runs.push(TextRun::new("L", turned));
         t.runs.push(TextRun::new("TH", style(30.0, red())));
@@ -2705,7 +2811,7 @@ fn type_with_ruby_is_outlines_with_the_reading() {
     let typed = |ruby: bool| {
         let mut doc = Document::new(200.0, 100.0);
         let layer = doc.layers[0].id;
-        let mut t = TextObject::point(vectorcraft_geom::Point::new(10.0, 60.0), "AB", style(30.0, red()));
+        let mut t = TextObject::point(craft_geom::Point::new(10.0, 60.0), "AB", style(30.0, red()));
         if ruby {
             t.ruby = vec![RubySpan::new(0, 2, "xyz")];
         }
@@ -2816,7 +2922,7 @@ fn colour_bitmap_glyphs_of_outlined_type_are_images() {
     let mut doc = Document::new(200.0, 100.0);
     let st = CharStyle { font_family: colour_bitmap_family(false).into(), size: 32.0, ..CharStyle::default() };
     // Cyrillic, which 8-bit text can't hold: the type is written as outlines.
-    let t = TextObject::point(vectorcraft_geom::Point::new(20.0, 60.0), &format!("{COLOUR_CHAR}\u{416}"), st);
+    let t = TextObject::point(craft_geom::Point::new(20.0, 60.0), &format!("{COLOUR_CHAR}\u{416}"), st);
     let l = doc.layers[0].id;
     let id = doc.alloc_id();
     doc.insert(Some(l), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
@@ -2834,7 +2940,7 @@ fn colr_glyphs_of_outlined_type_are_vector_art() {
     let mut doc = Document::new(200.0, 100.0);
     let st = CharStyle { font_family: colr_family(false).into(), size: 32.0, ..CharStyle::default() };
     // Cyrillic, which 8-bit text can't hold: the type is written as outlines.
-    let t = TextObject::point(vectorcraft_geom::Point::new(20.0, 60.0), &format!("{COLOUR_CHAR}\u{416}"), st);
+    let t = TextObject::point(craft_geom::Point::new(20.0, 60.0), &format!("{COLOUR_CHAR}\u{416}"), st);
     let l = doc.layers[0].id;
     let id = doc.alloc_id();
     doc.insert(Some(l), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
@@ -2915,5 +3021,85 @@ fn graphs_the_records_cant_keep_are_written_as_their_art() {
             count
         };
         assert_eq!(paths(&read.document), paths(&doc), "{what}: the graph's art is kept");
+    }
+}
+
+/// Source alpha is scanned once per warped source, including after a failed source.
+#[test]
+fn opaque_warped_images_cache_alpha_and_reset_for_the_next_source() {
+    // GUARDS: each opaque warped piece rescanned all source pixels for transparency.
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    let paint = Paint::solid(Color::gray(1.0));
+    for (index, alpha) in [255, 96, 255].into_iter().enumerate() {
+        let mut photo = colorized_image(&mut doc, (16, 16), vec![0; 256], &paint, (10.0, 10.0));
+        photo.extras_mut().colorize_opaque = true;
+        if let NodeKind::Image(im) = &mut photo.kind {
+            im.key = format!("source-{index}");
+        }
+        let NodeKind::Image(im) = &photo.kind else { panic!("image") };
+        let mut png = vec![];
+        image::GrayAlphaImage::from_raw(16, 16, [0, alpha].repeat(256))
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        doc.images.insert(im.key.clone(), ImageBlob::png(png));
+        let warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+        doc.insert(Some(layer), usize::MAX, warped).unwrap();
+        if alpha == 96 {
+            let broken = colorized_image(&mut doc, (2, 1), vec![0, 255], &paint, (200.0, 10.0));
+            let NodeKind::Image(im) = &broken.kind else { panic!("image") };
+            doc.images.insert(im.key.clone(), ImageBlob::png(vec![1, 2, 3]));
+            doc.insert(Some(layer), usize::MAX, broken).unwrap();
+        }
+    }
+    super::writer::ALPHA_RUNS.with(|n| n.set(0));
+    let out = write(&doc);
+    assert_eq!(super::writer::ALPHA_RUNS.with(std::cell::Cell::get), 3, "one scan per consecutive source");
+    assert_eq!(out.warnings, [IMAGE_ALPHA, UNDECODED], "the broken source is reported and later sources still export");
+    assert!(rasters(std::str::from_utf8(&out.bytes).unwrap()).len() > 3, "each source has multiple pieces");
+}
+
+/// Flattening an opaque tint over white matches explicit RGB pixels of that tint and alpha.
+#[test]
+fn opaque_tint_alpha_flattens_after_rgb_conversion() {
+    // GUARDS: multiplying darkness by alpha before conversion changes nonlinear tint colors.
+    let color = Color::cmyk(0.5, 0.0, 0.0, 0.5);
+    let samples = |doc: &Document| {
+        let text = String::from_utf8(write(doc).bytes).unwrap();
+        let images = rasters(&text);
+        assert_eq!(images.len(), 1);
+        let hex: String = images[0].iter().filter_map(|l| l.strip_prefix('%')).filter(|l| l.bytes().all(|b| b.is_ascii_hexdigit())).collect();
+        hex.as_bytes().as_chunks::<2>().0.iter().map(|s| u8::from_str_radix(std::str::from_utf8(s).unwrap(), 16).unwrap()).collect::<Vec<_>>()
+    };
+    for alpha in [0, 96, 255] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut node = colorized_image(&mut doc, (2, 1), vec![0, 128], &Paint::solid(color), (10.0, 10.0));
+        let NodeKind::Image(im) = &node.kind else { panic!("image") };
+        let key = im.key.clone();
+        let mut png = Vec::new();
+        image::GrayAlphaImage::from_raw(2, 1, vec![0, alpha, 128, alpha])
+            .unwrap()
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        doc.images.insert(key.clone(), ImageBlob::png(png));
+        node.extras_mut().colorize_opaque = true;
+        let id = node.id;
+        doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let actual = samples(&doc);
+        let rgba: Vec<_> = [255u8, 127]
+            .into_iter()
+            .flat_map(|dark| {
+                let [r, g, b] = color.tinted(f32::from(dark) / 255.0).to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                [r, g, b, alpha]
+            })
+            .collect();
+        let mut png = Vec::new();
+        image::RgbaImage::from_raw(2, 1, rgba).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        doc.images.insert(key, ImageBlob::png(png));
+        doc.node_mut(id).unwrap().extras_mut().colorize = None;
+        let expected = samples(&doc);
+        assert_eq!(actual.len(), 6);
+        assert_eq!(actual, expected, "alpha {alpha}: tint pixels must flatten like explicit color pixels");
     }
 }

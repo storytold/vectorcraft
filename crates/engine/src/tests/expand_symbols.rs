@@ -1,9 +1,9 @@
 //! Object › Expand on symbol instances: a selected instance without effects becomes its art, as
 //! Break Link to Symbol places it, in one undo step. The instances that art holds stay instances.
 
+use craft_geom::Rect;
 use serde_json::json;
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -216,7 +216,7 @@ fn an_instance_with_an_opacity_mask_keeps_it_on_its_art() {
     s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
     let masked = square_symbol(&mut s, "Square");
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    let art = Node::path(doc.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 60.0, 60.0)), Default::default());
+    let art = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 60.0, 60.0)), Default::default());
     let mask = Box::new(vectorcraft_doc::OpacityMask::new(art, true));
     doc.node_mut(masked).unwrap().extras_mut().mask = Some(mask.clone());
     s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();

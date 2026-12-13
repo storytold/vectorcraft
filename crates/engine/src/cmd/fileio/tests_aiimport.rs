@@ -36,7 +36,7 @@ fn check_sample(s: &Session) {
     let doc = &s.doc().unwrap().doc;
     assert_eq!(names(&doc.layers), ["Art", "Hidden"]);
     assert_eq!(doc.artboards.len(), 1);
-    assert_eq!(doc.artboards[0].rect, vectorcraft_geom::Rect::new(0.0, 0.0, 200.0, 100.0));
+    assert_eq!(doc.artboards[0].rect, craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0));
     let art = doc.layers[0].children().unwrap();
     assert_eq!(names(art), ["Pair", "Ring", "Window"]);
     let pair = art[0].children().unwrap();
@@ -210,7 +210,7 @@ fn a_restored_ai_file_opens_on_the_artboard_active_when_saved() {
     let first = doc.artboards[0].clone();
     for (i, id) in [(1.0, 7), (2.0, 9)] {
         let x0 = i * 150.0;
-        doc.artboards.push(vectorcraft_doc::Artboard { id, rect: vectorcraft_geom::Rect::new(x0, 0.0, x0 + 100.0, 100.0), ..first.clone() });
+        doc.artboards.push(vectorcraft_doc::Artboard { id, rect: craft_geom::Rect::new(x0, 0.0, x0 + 100.0, 100.0), ..first.clone() });
     }
     let mut s = Session::new();
     // The view's artboard, one the document doesn't have, none, and the first.
@@ -627,6 +627,28 @@ fn a_graphic_style_library_in_a_ai_file_without_layers_loads_its_styles() {
     assert_eq!(styles, [("Red", 1), ("Green", 2), ("Blue", 3), ("Red outline", 4)], "{r}");
 }
 
+/// Other Library… on a `.ai` whose style list names styles none of which can be read (its art style
+/// section has an unbalanced `(`) is refused with the reader's note, and nothing is listed; the file
+/// still opens, with the default graphic styles and the note.
+#[test]
+fn a_ai_style_library_whose_styles_cant_be_read_is_refused() {
+    let style = "/KnownStyle :\n(Red( /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n\
+         /BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 O\n0 0 0 0 1 0 0 Xa\n0 1 Xd\n/Def ;\n (FillStyle) ,\n; /Dict ;\n /Part ,\n;\n";
+    let styles = format!("%AI9_BeginArtStyles\n{style}%AI9_EndArtStyles\n%AI9_BeginArtStyleList\n(Red)\n%AI9_EndArtStyleList\n");
+    let file = ai::ai(&compressed(ai::editing_data(200.0, 100.0, &styles).as_bytes()), "1 0 0 rg 10 50 30 40 re f");
+    let mut s = Session::new();
+    let p = json!({"dataBase64": vectorcraft_format::base64_encode(&file), "name": "broken.ai"});
+    let e = s.execute("graphicStyle.loadLibrary", &p).unwrap_err().to_string();
+    assert!(e.contains("`broken.ai`") && e.contains(vectorcraft_eps::STYLES_UNREAD), "{e}");
+    let list = s.execute("graphicStyle.libraries", &json!({})).unwrap();
+    assert!(list["libraries"].as_array().unwrap().iter().all(|l| l["category"] != "loaded"), "{list}");
+    let r = open(&mut s, "broken.ai", &file, json!({})).unwrap();
+    let defaults: Vec<String> = vectorcraft_doc::Document::new(1.0, 1.0).graphic_styles.iter().map(|g| g.name.clone()).collect();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.graphic_styles.iter().map(|g| g.name.clone()).collect::<Vec<_>>(), defaults, "{r}");
+    assert!(r.to_string().contains(vectorcraft_eps::STYLES_UNREAD), "{r}");
+}
+
 /// A `.ai` graphic style library's styles that paint with one of the file's gradients by name (a
 /// fill style's, and the fill or stroke of a style of one paint) load with that gradient at the
 /// style's angle, fitted to the bounds of each object the style is applied to; one naming a gradient
@@ -890,6 +912,40 @@ fn a_pdf_saved_with_the_editing_data_opens_from_it() {
     assert_ne!(names(layers), ["Art"]);
 }
 
+#[test]
+fn bounding_box_import_keeps_editable_pasteboard_art() {
+    let art = format!("0 g\n{}f\n{}f\n", ai::rect(20.0, 28.0, 60.0, 60.0), ai::rect(220.0, 28.0, 245.0, 60.0));
+    let data = ai::editing_data_in([20.0, 28.0, 245.0, 60.0], [0.0, 0.0, 200.0, 100.0], &ai::layer("Art", &art));
+    let file = ai::ai(&compressed(data.as_bytes()), "0 g 20 28 40 32 re f");
+    let mut s = Session::new();
+    let expected_crop = kurbo::Rect::new(20.0, 40.0, 60.0, 72.0);
+    let expected_art = kurbo::Rect::new(20.0, 40.0, 245.0, 72.0);
+
+    open(&mut s, "pasteboard.ai", &file, json!({})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards[0].rect, kurbo::Rect::new(0.0, 0.0, 200.0, 100.0));
+    assert_eq!(doc.art_bounds().unwrap(), expected_art);
+
+    let r = open(&mut s, "pasteboard.ai", &file, json!({"cropTo": "bounding"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(names(&doc.layers), ["Art"], "{r}");
+    assert_eq!(doc.artboards[0].rect, expected_crop);
+    assert_eq!(doc.art_bounds().unwrap(), expected_art);
+
+    open(&mut s, "pasteboard.ai", &file, json!({"cropTo": "bounding", "editingData": false})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards[0].rect, expected_crop);
+    assert_eq!(doc.art_bounds().unwrap(), expected_crop);
+
+    let stale = ai::editing_data_in([20.0, 28.0, 245.0, 60.0], [0.0, 0.0, 180.0, 100.0], &ai::layer("Stale", &art));
+    let file = ai::ai(&compressed(stale.as_bytes()), "0 g 20 28 40 32 re f");
+    let r = open(&mut s, "mismatched.ai", &file, json!({"cropTo": "bounding"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_ne!(names(&doc.layers), ["Stale"], "{r}");
+    assert_eq!(doc.artboards[0].rect, expected_crop);
+    assert_eq!(doc.art_bounds().unwrap(), expected_crop);
+}
+
 /// Art crossing the page's edge opens whole from a PDF's editing data, without the note that the
 /// PDF's art was clipped to the page; without the editing data it is clipped, with the note.
 #[test]
@@ -972,6 +1028,7 @@ fn a_file_whose_pdf_part_cant_be_read_opens_from_its_editing_data() {
         assert_eq!(r["format"], json!(&name[4..]), "{name}: {r}");
         assert_eq!(r["warnings"], json!([unread_pdf_part(&e)]), "{name}: {r}");
         check_sample(&s);
+        assert!(!s.active().unwrap().opened_from_pdf_content, "{name}: read from its editing data");
         assert!(load(name, &file).unwrap().editing_data, "{name}");
         for p in [json!({"pages": "1"}), json!({"layers": false})] {
             assert_eq!(open(&mut s, name, &file, p.clone()).unwrap_err().to_string(), e, "{name}: {p}");
@@ -1005,7 +1062,7 @@ fn the_error_says_why_the_editing_data_couldnt_be_read() {
 fn a_file_whose_pdf_part_cant_be_read_opens_at_its_size_in_points() {
     let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &format!("0 1 1 0 1 0 0 Xa\n{}f\n", ai::rect(20.0, 20.0, 60.0, 50.0))));
     let file = ai::ai_with_entries_and_content(&compressed(data.as_bytes()), "1 0 0 rg 20 20 40 30 re f", "/UserUnit 10", REFUSED_CONTENT);
-    let near = |r: vectorcraft_geom::Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01);
+    let near = |r: craft_geom::Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01);
     let mut s = Session::new();
     let r = open(&mut s, "large.ai", &file, json!({})).unwrap();
     assert!(r["warnings"][0].as_str().unwrap().starts_with("the PDF part couldn't be read ("), "{r}");
@@ -1039,10 +1096,14 @@ fn a_file_whose_pdf_part_cant_be_read_outlines_its_type_when_asked() {
     let mut s = Session::new();
     let r = open(&mut s, name, &file, json!({})).unwrap();
     assert_eq!(texts_and_paths(&s).0, 1, "by default the editing data's type is type: {r}");
-    let r = open(&mut s, name, &file, json!({"textAs": "outlines"})).unwrap();
+    let r = open(&mut s, "recovered.pdf", &file, json!({"textAsDefault": "outlines"})).unwrap();
+    assert_eq!(texts_and_paths(&s).0, 1, "the PDF default does not outline recovered editing data: {r}");
+    assert_eq!(s.active().unwrap().opened_text_as, vectorcraft_pdf::TextAs::Text);
+    let r = open(&mut s, "recovered.pdf", &file, json!({"textAs": "outlines", "textAsDefault": "text"})).unwrap();
     let (texts, paths) = texts_and_paths(&s);
     assert_eq!(texts, 0, "no type left: {r}");
     assert!(paths > 0, "the outlines are there: {r}");
+    assert_eq!(s.active().unwrap().opened_text_as, vectorcraft_pdf::TextAs::Outlines);
 }
 
 /// An image whose data is cut short in the editing data of a file whose PDF part can't be read is
@@ -1264,9 +1325,12 @@ const PLACEHOLDER: &str = "BT /F1 12 Tf 10 50 Td (Saved without its PDF part) Tj
 #[test]
 fn an_ai_file_saved_without_its_pdf_part_opens_from_its_editing_data() {
     let mut s = Session::new();
-    let r = open(&mut s, "art.ai", &ai::ai(&compressed(&ai::sample_data()), PLACEHOLDER), json!({})).unwrap();
-    assert_eq!(r["format"], json!("ai"), "{r}");
-    check_sample(&s);
+    let file = ai::ai(&compressed(&ai::sample_data()), PLACEHOLDER);
+    for options in [json!({}), json!({"cropTo": "crop"})] {
+        let r = open(&mut s, "art.ai", &file, options).unwrap();
+        assert_eq!(r["format"], json!("ai"), "{r}");
+        check_sample(&s);
+    }
     // Its editing data damaged: it says so (the placeholder isn't the art).
     let e = open(&mut s, "damaged.ai", &ai::ai(b"%AI12_CompressedData not zlib", PLACEHOLDER), json!({})).unwrap_err().to_string();
     assert!(e.contains("without PDF compatibility") && e.contains("zlib"), "{e}");
@@ -1395,8 +1459,7 @@ fn link_pages_refuses_an_ai_file_saved_without_its_pdf_part() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `document.open` with `linkPages` opens a PDF-compatible `.ai` asked for its crop box on its trim
-/// box, as it opens as art, showing its bleed box round the artboard, which is the document's bleed.
+/// Linked pages default to the trim box with the bleed and honor an explicit Crop Box.
 #[test]
 fn link_pages_open_an_ai_file_on_its_trim_box_with_its_bleed() {
     let d = std::env::temp_dir().join(format!("vc-ailinkpagestrim-{}", std::process::id()));
@@ -1415,7 +1478,14 @@ fn link_pages_open_an_ai_file_on_its_trim_box_with_its_bleed() {
     let placed = doc.layers[0].children().unwrap()[0].clone();
     let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("{:?}", placed.kind) };
     assert_eq!((p.width, p.height, p.page_box), (192.0, 96.0, vectorcraft_doc::PageBox::Bleed));
-    assert_eq!(p.xf.translation(), vectorcraft_geom::Vec2::new(-6.0, -8.0), "the trim box on the artboard");
+    assert_eq!(p.xf.translation(), craft_geom::Vec2::new(-6.0, -8.0), "the trim box on the artboard");
+
+    s.execute("document.open", &json!({"path": path, "linkPages": true, "cropTo": "crop"})).unwrap();
+    let cropped = &s.doc().unwrap().doc;
+    assert!(cropped.artboards[0].rect.width() > board.width());
+    let placed = &cropped.layers[0].children().unwrap()[0];
+    let NodeKind::PlacedDocument(p) = &placed.kind else { panic!("{:?}", placed.kind) };
+    assert_eq!(p.page_box, vectorcraft_doc::PageBox::Crop);
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1514,16 +1584,55 @@ fn an_ai_file_whose_pdf_part_is_cropped_to_its_art_opens_from_its_layers() {
     let data = ai::editing_data_in([100.0, 50.0, 300.0, 150.0], [0.0, 0.0, 400.0, 200.0], &art);
     let page = "1 0 0 rg 0 0 80 100 re f 120 0 80 100 re f";
     let mut s = Session::new();
-    let r = open(&mut s, "cropped.ai", &ai::ai(&compressed(data.as_bytes()), page), json!({})).unwrap();
+    let file = ai::ai(&compressed(data.as_bytes()), page);
+    let r = open(&mut s, "cropped.ai", &file, json!({})).unwrap();
     assert!(!r["warnings"].to_string().contains("weren't read"), "{r}");
     let doc = &s.doc().unwrap().doc;
     assert_eq!(names(&doc.layers), ["Art"]);
     assert_eq!(doc.artboards.len(), 1);
-    assert_eq!(doc.artboards[0].rect, vectorcraft_geom::Rect::new(0.0, 0.0, 400.0, 200.0), "the file's artboard, not its page");
+    assert_eq!(doc.artboards[0].rect, craft_geom::Rect::new(0.0, 0.0, 400.0, 200.0), "the file's artboard, not its page");
     let bars = doc.layers[0].children().unwrap();
     assert_eq!(bars.len(), 2);
     let b = bars[0].geometric_bounds().unwrap();
     assert!((b.x0 - 100.0).abs() < 0.01 && (b.y0 - 50.0).abs() < 0.01, "where the artboard has it: {b:?}");
+
+    open(&mut s, "cropped.ai", &file, json!({"cropTo": "crop"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.artboards.len(), 1);
+    assert_eq!(doc.artboards[0].rect, craft_geom::Rect::new(0.0, 0.0, 200.0, 100.0), "the explicit Crop Box uses the PDF page");
+}
+
+#[test]
+fn an_explicit_crop_box_keeps_native_layers_when_the_artboard_matches() {
+    let mut s = Session::new();
+    let file = ai::ai(&compressed(&ai::sample_data()), ai::page_pdf());
+    open(&mut s, "art.ai", &file, json!({"cropTo": "crop", "editingData": "always"})).unwrap();
+    check_sample(&s);
+}
+
+#[test]
+fn an_explicit_crop_box_keeps_editable_artboards_with_a_different_page_layout() {
+    let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
+    doc.artboards[0].name = "Top".into();
+    doc.artboards.push(vectorcraft_doc::Artboard {
+        id: 7,
+        name: "Bottom".into(),
+        rect: craft_geom::Rect::new(0.0, 150.0, 100.0, 250.0),
+        ..doc.artboards[0].clone()
+    });
+    let mut s = Session::new();
+    s.add_document(doc, None);
+    for y in [20, 170] {
+        s.execute("shape.rectangle", &json!({"x": 20, "y": y, "width": 60, "height": 60})).unwrap();
+    }
+    let saved = s.execute("document.save", &json!({"format": "ai"})).unwrap();
+    let file = vectorcraft_format::base64_decode(saved["dataBase64"].as_str().unwrap()).unwrap();
+    let opts = LoadOptions { explicit_crop_box: true, trust_editing_data: true, ..Default::default() };
+    let loaded = load_with("stacked.ai", &file, &opts).unwrap();
+    assert!(loaded.editing_data, "the matching pages keep their native editing data");
+    let boards = &loaded.doc.artboards;
+    assert_eq!(boards.iter().map(|board| board.name.as_str()).collect::<Vec<_>>(), ["Top", "Bottom"]);
+    assert!(boards[1].rect.y0 >= boards[0].rect.y1 && boards[1].rect.x0 == boards[0].rect.x0);
 }
 
 #[test]
@@ -1797,7 +1906,7 @@ fn fit_to_artwork_bounds_leaves_out_the_hidden_art_and_guides_the_editing_data_h
     assert!(!kids[1].visible && matches!(kids[2].kind, NodeKind::Path { guide: true, .. }));
     s.execute("artboard.fitToArt", &json!({})).unwrap();
     // The square, 50 to 90 down the 100-point page.
-    assert_eq!(s.doc().unwrap().doc.artboards[0].rect, vectorcraft_geom::Rect::new(10.0, 50.0, 50.0, 90.0));
+    assert_eq!(s.doc().unwrap().doc.artboards[0].rect, craft_geom::Rect::new(10.0, 50.0, 50.0, 90.0));
 }
 
 #[test]
@@ -2131,7 +2240,7 @@ fn type_from_the_page_opens_with_a_note_on_the_characters_it_has_only_as_outline
 fn an_ai_file_with_a_user_unit_opens_at_its_size_in_points() {
     let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &format!("0 1 1 0 1 0 0 Xa\n{}f\n", ai::rect(20.0, 20.0, 60.0, 50.0))));
     let file = ai::ai_with(&compressed(data.as_bytes()), "1 0 0 rg 20 20 40 30 re f", "/UserUnit 10");
-    let near = |r: vectorcraft_geom::Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01);
+    let near = |r: craft_geom::Rect, want: [f64; 4]| [r.x0, r.y0, r.x1, r.y1].iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01);
     let mut s = Session::new();
     for (params, layers) in [(json!({}), ["Art"]), (json!({"editingData": false}), ["Page 1"])] {
         let r = open(&mut s, "large.ai", &file, params.clone()).unwrap();

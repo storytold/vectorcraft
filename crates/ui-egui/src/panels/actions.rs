@@ -60,7 +60,7 @@ pub use playback::{
 };
 pub(crate) use playback::{KnownCommands, add_script_actions, has_stop, is_ui_step, shown_text, step_place, stop_params, unknown_commands};
 pub use recording::{START_RECORDING, STOP_RECORDING, record, stop};
-pub(crate) use recording::{after_journaled_edit, after_recorded_command, before_recorded_command};
+pub(crate) use recording::{WriteSnapshot, WrittenStep, after_journaled_edit, after_recorded_command, before_recorded_command};
 
 /// The error a canceled file dialog reports; it is not worth a status line.
 const CANCELLED: &str = "cancelled";
@@ -223,10 +223,16 @@ fn play_selected(app: &mut VectorcraftApp, action: usize) -> Result<(), String> 
     run(app, PLAY_AT, json!({ "set": set, "action": at }))
 }
 
-/// Begin Recording records into the selected action, after its selected step; with no action it
-/// records a new one.
+/// Begin Recording records into the selected action, after its selected step. With no action
+/// (Create New Action, or Begin Recording with nothing selected) it opens New Action, whose Record
+/// makes the action and records into it; with no sets it records a new action in a new Set 1.
 fn begin_recording(app: &mut VectorcraftApp, into: Option<usize>) -> Result<(), String> {
-    let Some(action) = into else { return run(app, START_RECORDING, json!({})) };
+    let Some(action) = into else {
+        if app.ui.actions.sets().is_empty() {
+            return run(app, START_RECORDING, json!({}));
+        }
+        return command(app, ActionsPanelCommands::NewAction);
+    };
     let (set, at) = located(&app.ui.actions, action)?;
     let mut params = json!({ "set": set, "action": at });
     if let Some(ActionSelection::Step(selected, step)) = app.ui.actions_panel.selected

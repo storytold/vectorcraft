@@ -2,9 +2,9 @@
 //! count as similar, and edits made to one of them reaching the others in proportion, as one undo
 //! step. Behaviour: <https://helpx.adobe.com/illustrator/desktop/manage-objects/edit-objects/edit-similar-objects.html>.
 
+use craft_geom::{Affine, PathData, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{Affine, PathData, Point, Rect};
 
 use crate::*;
 
@@ -380,7 +380,7 @@ fn the_canvas_highlights_similar_objects_before_the_start_with_the_selection_too
 fn every_frame_shares_the_kept_outlines_instead_of_copying_each_one() {
     use std::sync::Arc;
     use vectorcraft_tools::Overlay;
-    let outlines = |s: &mut Session| -> Vec<(Arc<[vectorcraft_geom::BezPath]>, u64)> {
+    let outlines = |s: &mut Session| -> Vec<(Arc<[craft_geom::BezPath]>, u64)> {
         s.overlays(ViewInfo::default())
             .into_iter()
             .filter_map(|o| if let Overlay::Outlines { paths, revision, .. } = o { Some((paths, revision)) } else { None })
@@ -1084,7 +1084,7 @@ fn an_object_added_to_the_group_is_added_to_the_others() {
     let added = s
         .edit("add", |d, _| {
             let id = d.alloc_id();
-            let path = vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 80.0, 10.0, 90.0));
+            let path = craft_geom::shapes::rectangle(Rect::new(0.0, 80.0, 10.0, 90.0));
             d.insert(Some(g), usize::MAX, Node::path(id, path, vectorcraft_doc::Appearance::default_art()))
                 .map_err(|e| EngineError::Other(e.to_string()))
         })
@@ -1107,7 +1107,7 @@ fn global_edit_takes_at_most_max_members() {
             for i in 0..MAX_MEMBERS + 5 {
                 let (x, y) = ((i % 70) as f64 * 10.0, (i / 70 % 50) as f64 * 10.0);
                 let id = d.alloc_id();
-                let path = vectorcraft_geom::shapes::rectangle(Rect::new(x, y, x + 8.0, y + 8.0));
+                let path = craft_geom::shapes::rectangle(Rect::new(x, y, x + 8.0, y + 8.0));
                 d.insert(layer, usize::MAX, Node::path(id, path, vectorcraft_doc::Appearance::default_art()))
                     .map_err(|e| EngineError::Other(e.to_string()))?;
                 first.get_or_insert(id);

@@ -12,12 +12,33 @@ fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
 }
 
-/// A session with a 400 × 200 document that takes `grant` from requests.
-fn session() -> Session {
+/// A session that holds [`crate::plugin_events::hold_event_plugins`] while it lives.
+struct Held {
+    s: Session,
+    _held: crate::plugin_events::EventPluginsHeld,
+}
+
+impl std::ops::Deref for Held {
+    type Target = Session;
+    fn deref(&self) -> &Session {
+        &self.s
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Session {
+        &mut self.s
+    }
+}
+
+/// A session with a 400 × 200 document that takes `grant` from requests. The plug-ins its test
+/// installs are the only events plug-ins installed while it lives.
+fn session() -> Held {
+    let held = crate::plugin_events::hold_event_plugins();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 200})).unwrap();
     s.allow_plugin_grants_from_requests();
-    s
+    Held { s, _held: held }
 }
 
 fn rect(s: &mut Session, x: f64) -> NodeId {

@@ -1,6 +1,6 @@
+use craft_geom::{Affine, Point, Rect};
 use serde_json::json;
 use vectorcraft_doc::Effect;
-use vectorcraft_geom::{Affine, Point, Rect};
 
 use super::*;
 use crate::pixel::Channels;
@@ -14,7 +14,7 @@ fn space(w: usize, h: usize, px: f64, line: f64) -> PixelSpace {
         to_doc: Affine::scale(px),
         px,
         center: Point::new(wd / 2.0, hd / 2.0),
-        size: vectorcraft_geom::Vec2::new(wd, hd),
+        size: craft_geom::Vec2::new(wd, hd),
         channels: Channels::Rgb,
         line,
         extent: 0.5 * wd.hypot(hd),

@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 
 use super::texture::luma;
 

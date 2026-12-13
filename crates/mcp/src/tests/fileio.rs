@@ -81,7 +81,9 @@ fn export_tool_lists_engine_formats_and_options() {
             "hpgl",
             "tga",
             "psd",
-            "cmx"
+            "cmx",
+            "pict",
+            "dwg"
         ])
     );
     for k in ["artboard", "range", "options"] {

@@ -2,15 +2,52 @@
 //! paint read from the document and sent back through a command arrives unchanged.
 
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Freeform, FreeformPoint, GradientPaint, GradientStop};
+use vectorcraft_color::{Color, Freeform, FreeformPoint, GradientPaint, GradientStop, Paint};
+use vectorcraft_doc::Document;
 
-/// A colour as a `color` param in its own model: `[r,g,b]`, `{c,m,y,k}`, `{gray}` or `{l,a,b}`.
+/// A color as a `color` param in its own model: `[r,g,b]`, `{c,m,y,k}`, `{gray}` or `{l,a,b}`.
+/// CMYK colors with any component above one and Gray values above one use percentages, matching
+/// the command reader. Scale in f64 so the largest finite stored component stays finite here.
 pub fn color_json(c: &Color) -> Value {
     match *c {
         Color::Rgb { r, g, b } => json!([r, g, b]),
-        Color::Cmyk { c, m, y, k } => json!({"c": c, "m": m, "y": y, "k": k}),
-        Color::Gray { k } => json!({"gray": k}),
+        Color::Cmyk { c, m, y, k } => {
+            let scale = if [c, m, y, k].iter().any(|v| *v > 1.0) { 100.0 } else { 1.0 };
+            json!({"c": f64::from(c) * scale, "m": f64::from(m) * scale, "y": f64::from(y) * scale, "k": f64::from(k) * scale})
+        }
+        Color::Gray { k } => json!({"gray": f64::from(k) * if k > 1.0 { 100.0 } else { 1.0 }}),
         Color::Lab { l, a, b } => json!({"l": l, "a": a, "b": b}),
+    }
+}
+
+/// Add solid `paint` to the `params` of a command that colors gradient mesh points: the `swatch`
+/// of `doc` it is linked to and its `tint` %, or its `color` as it is when it has no link or shows
+/// a materially different color than the swatch. Component rounding is accepted in the same
+/// color model. Adds nothing for any other paint.
+pub fn add_point_paint(params: &mut Value, doc: &Document, paint: &Paint) {
+    let Paint::Solid { color, swatch, tint } = paint else { return };
+    // Interpolation can round a component differently from recomputing its tint.
+    // Compare in the stored model so a conversion cannot hide a different ink mix.
+    let close = |a: f32, b: f32| a.is_finite() && b.is_finite() && (a - b).abs() <= 4.0 * f32::EPSILON * a.abs().max(b.abs()).max(1.0);
+    let same_color = |other: Color| match (*color, other) {
+        (Color::Rgb { r, g, b }, Color::Rgb { r: x, g: y, b: z }) => close(r, x) && close(g, y) && close(b, z),
+        (Color::Cmyk { c, m, y, k }, Color::Cmyk { c: a, m: b, y: d, k: e }) => close(c, a) && close(m, b) && close(y, d) && close(k, e),
+        (Color::Gray { k }, Color::Gray { k: x }) => close(k, x),
+        (Color::Lab { l, a, b }, Color::Lab { l: x, a: y, b: z }) => close(l, x) && close(a, y) && close(b, z),
+        _ => false,
+    };
+    match swatch.as_deref().filter(|name| {
+        matches!(doc.tint_paint(name, *tint), Some(Paint::Solid { color, swatch: Some(link), tint: t })
+            if link == *name && t == *tint && same_color(color))
+    }) {
+        Some(name) => {
+            params["swatch"] = json!(name);
+            params["tint"] = json!(f64::from(*tint) * 100.0);
+        }
+        None => {
+            params["color"] = color_json(color);
+            params["keepModel"] = json!(true);
+        }
     }
 }
 
@@ -92,8 +129,46 @@ pub fn gradient_params(g: &GradientPaint) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use craft_geom::Point;
     use vectorcraft_color::{Gradient, GradientGeom, GradientKind};
-    use vectorcraft_geom::Point;
+
+    /// Reusing interpolated paint retains local links despite component rounding.
+    #[test]
+    fn point_paint_keeps_rounding_sized_differences_only() {
+        use vectorcraft_color::Swatch;
+        for base in [Color::cmyk(0.3, 0.5, 1.0, 0.0), Color::rgb(0.3, 0.5, 1.0), Color::gray(0.3), Color::lab(60.0, -20.0, 40.0)] {
+            let mut doc = Document::new(100.0, 100.0);
+            doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(base), global: true, spot: false });
+            let mut mesh = vectorcraft_doc::GradientMesh::for_path_painted(
+                &craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)),
+                1,
+                1,
+                &doc.tint_paint("Ink", 0.37).unwrap(),
+                vectorcraft_doc::live::MeshAppearance::Flat,
+                0.0,
+            )
+            .unwrap();
+            for i in [1, 3] {
+                mesh.points[i].set_paint(&doc.tint_paint("Ink", 0.8).unwrap());
+            }
+            let sampled = mesh.paint_at(0, 0, 0.5, 0.5).0;
+            let Paint::Solid { tint, .. } = sampled else { panic!("a solid mesh paint") };
+            let mut params = json!({});
+            add_point_paint(&mut params, &doc, &sampled);
+            assert_eq!(params["swatch"], "Ink", "{sampled:?}");
+            assert!(params.get("color").is_none());
+            for color in [Color::BLACK, base.tinted(0.1), Color::rgb(f32::NAN, 0.0, 0.0), Color::cmyk(f32::INFINITY, 0.0, 0.0, 0.0)] {
+                let mut params = json!({});
+                add_point_paint(&mut params, &doc, &Paint::Solid { color, swatch: Some("Ink".into()), tint });
+                assert!(params.get("swatch").is_none(), "a different color cannot attach to a local swatch");
+                assert!(params.get("color").is_some());
+            }
+            doc.swatches.clear();
+            let mut params = json!({});
+            add_point_paint(&mut params, &doc, &sampled);
+            assert!(params.get("swatch").is_none(), "a missing swatch cannot become a link");
+        }
+    }
 
     #[test]
     fn gradient_params_carry_placement_only_when_placed() {

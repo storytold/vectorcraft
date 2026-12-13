@@ -585,6 +585,7 @@ fn the_sample_draws_color_glyphs_in_their_colors() {
     colr.size = 300.0;
     f.custom = vec![CustomCharSet { name: "Color".into(), characters: COLOUR_CHAR.to_string(), part: colr }];
     let img = sample::draw(&f, 36.0, 120.0, (900, 160), 1.0, egui::Color32::BLACK);
+    let img = vectorcraft_render::Rendered { width: img.width, height: img.height, pixels: bytemuck::cast_slice::<u32, u8>(&img.pixels).to_vec() };
     let red = (0..img.height).flat_map(|y| (0..img.width).map(move |x| (x, y))).any(|(x, y)| {
         let p = img.pixel(x, y);
         p[0] > 200 && p[1] < 60 && p[2] < 60 && p[3] > 200

@@ -15,11 +15,11 @@ use std::collections::BTreeSet;
 use std::hint::black_box;
 use std::time::Instant;
 
+use craft_geom::Rect;
 use serde_json::json;
 use vectorcraft_color::Color;
 use vectorcraft_doc::{Document, NodeId, Selection};
 use vectorcraft_engine::Session;
-use vectorcraft_geom::Rect;
 use vectorcraft_testkit::fixtures::DocBuilder;
 
 type Items = Vec<(NodeId, BTreeSet<(usize, usize)>)>;

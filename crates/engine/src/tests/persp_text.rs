@@ -2,9 +2,9 @@
 //! attachment bookkeeping (copy, paste, duplicate, Selection-tool moves, release) and drawing in
 //! perspective (flare, spiral, polar grid, click-to-size dialogs).
 
+use craft_geom::{Point, Rect};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::{Point, Rect};
 use vectorcraft_tools::Mods;
 use vectorcraft_tools::distort::perspective::{self as persp, Plane};
 
@@ -123,16 +123,16 @@ fn moving_type_whose_projection_would_overflow_is_refused() {
     // corner: a document can hold it (its entries are finite, and its w row is already 1) and the
     // type draws, but its product with a scale by 2 in perspective overflows, since its move,
     // 0.9·k·q, is larger than any point it draws.
-    let step = grid(&s).transform_map(Plane::Right, 0.0, vectorcraft_geom::Affine::scale(2.0), 0.0).unwrap();
+    let step = grid(&s).transform_map(Plane::Right, 0.0, craft_geom::Affine::scale(2.0), 0.0).unwrap();
     let q = flat.origin();
     let scaled = |e: i32| {
         let k = 2f64.powf(f64::from(e) / 16.0);
-        vectorcraft_geom::Homography([[k, 0.0, -0.9 * k * q.x], [0.0, k, -0.9 * k * q.y], [0.0, 0.0, 1.0]])
+        craft_geom::Homography([[k, 0.0, -0.9 * k * q.x], [0.0, k, -0.9 * k * q.y], [0.0, 0.0, 1.0]])
     };
-    let finite = |m: &vectorcraft_geom::Homography| m.to_array().iter().all(|v| v.is_finite());
-    let draws = |m: &vectorcraft_geom::Homography| {
+    let finite = |m: &craft_geom::Homography| m.to_array().iter().all(|v| v.is_finite());
+    let draws = |m: &craft_geom::Homography| {
         let drawn = m.map_rect_bbox(flat);
-        drawn.is_some_and(|b| step.map_rect_bbox(b).is_some()) && vectorcraft_geom::Homography::from_array(m.to_array()) == Some(*m)
+        drawn.is_some_and(|b| step.map_rect_bbox(b).is_some()) && craft_geom::Homography::from_array(m.to_array()) == Some(*m)
     };
     let e = (0..16 * 1024).find(|e| draws(&scaled(*e)) && !finite(&step.then_after(&scaled(*e)))).unwrap_or_else(|| panic!("{step:?} {flat:?}"));
     let big = scaled(e);
@@ -144,7 +144,7 @@ fn moving_type_whose_projection_would_overflow_is_refused() {
     let before = (node(&s, id), undo_len(&s));
     assert!(s.execute("perspective.transform", &json!({"ids": [id.0], "matrix": [2, 0, 0, 2, 0, 0]})).is_err());
     assert_eq!((node(&s, id), undo_len(&s)), before, "the document is unchanged");
-    let stored = node(&s, id).extras().perspective.as_deref().and_then(|p| p.projection).unwrap();
+    let stored: [f64; 9] = node(&s, id).extras().perspective.as_deref().and_then(|p| p.projection).unwrap();
     assert!(stored.iter().all(|v| v.is_finite()));
 }
 
@@ -187,13 +187,13 @@ fn edit_text_whose_flat_view_would_overflow_is_refused() {
     // drawn overflows.
     let scaled = |e: i32| {
         let k = 2f64.powf(f64::from(e) / 16.0);
-        vectorcraft_geom::Homography([[4.0 * k, 0.0, 0.0], [0.0, 4.0 * k, 0.0], [0.0, 0.0, 1.0]])
+        craft_geom::Homography([[4.0 * k, 0.0, 0.0], [0.0, 4.0 * k, 0.0], [0.0, 0.0, 1.0]])
     };
-    let overflows = |m: &vectorcraft_geom::Homography| {
+    let overflows = |m: &craft_geom::Homography| {
         let Some(drawn) = m.map_rect_bbox(flat) else { return false };
-        let shift = vectorcraft_geom::Affine::translate(drawn.center() - flat.center());
-        let moved = m.then_after(&vectorcraft_geom::Homography::from_affine(shift.inverse()));
-        vectorcraft_geom::Homography::from_array(m.to_array()) == Some(*m) && moved.to_array().iter().any(|v| !v.is_finite())
+        let shift = craft_geom::Affine::translate(drawn.center() - flat.center());
+        let moved = m.then_after(&craft_geom::Homography::from_affine(shift.inverse()));
+        craft_geom::Homography::from_array(m.to_array()) == Some(*m) && moved.to_array().iter().any(|v| !v.is_finite())
     };
     let e = (0..16 * 1024).find(|e| overflows(&scaled(*e))).unwrap_or_else(|| panic!("{flat:?}"));
     let mut doc = s.doc().unwrap().doc.clone();

@@ -301,3 +301,17 @@ fn preflight_panel_rechecks_missing_files_on_its_timer_and_on_request() {
     panel.click("Recheck");
     assert!(panel.shows(&missing), "Recheck notices a newly missing file before the timer");
 }
+
+/// The Screen output never shows the blend mode's translation of the plain "Screen" row: it shows
+/// its own `preflight-output` row, or English without one.
+#[test]
+fn screen_output_does_not_borrow_the_blend_mode_translation() {
+    use crate::i18n::{Lang, LangExt as _, tr, tr_ctx_row};
+    let de = Lang::from_code("de").unwrap();
+    assert_ne!(tr(de, "Screen"), "Screen", "the test language translates the plain row");
+    for lang in Lang::all() {
+        let shown = output_names(lang)[2];
+        assert_eq!(shown, tr_ctx_row(lang, "preflight-output", "Screen").unwrap_or("Screen"), "{lang:?}");
+    }
+    assert_ne!(output_names(de)[2], tr(de, "Screen"));
+}

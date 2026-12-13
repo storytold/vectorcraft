@@ -87,7 +87,7 @@ fn try_apply_at(app: &mut VectorcraftApp, st: &Converter, reference: usize) -> R
 }
 
 /// The selection's bounding box.
-fn bounds(app: &mut VectorcraftApp) -> vectorcraft_geom::Rect {
+fn bounds(app: &mut VectorcraftApp) -> craft_geom::Rect {
     app.selection_box().unwrap().rect
 }
 
@@ -154,7 +154,7 @@ fn apply_keeps_a_symbol_instances_registration_point() {
     app.run("select.set", json!({"ids": [id]})).unwrap();
     app.run("prefs.set", json!({"key": "useRegistrationPointForSymbol", "value": true})).unwrap();
     apply_at(&mut app, &Converter { points: Some(160.0), side: Side::Width, ..Converter::default() }, 4);
-    assert_eq!(bounds(&mut app), vectorcraft_geom::Rect::new(100.0, 50.0, 260.0, 90.0));
+    assert_eq!(bounds(&mut app), craft_geom::Rect::new(100.0, 50.0, 260.0, 90.0));
 }
 
 /// The size From Selection read belongs to the selection it was read from: after the selection

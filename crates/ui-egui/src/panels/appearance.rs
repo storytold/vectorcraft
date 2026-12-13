@@ -52,8 +52,10 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId
 
 use super::stroke::{self, WeightTarget};
 // PLAN: hub-w2 declares `mod effect_params` private to `dialogs`; Appearance's inline editor (ef.C3: "built one way for the dialog, the gallery catalog and Appearance A3") needs `pub(crate) mod effect_params`.
+use crate::dialogs::effect::{params_of_rows, take_warp_style};
 use crate::dialogs::effect_params::{EffectCx, effect_params, stored_params};
-use crate::dialogs::form::{fields_of, json_of};
+use crate::dialogs::form::fields_of;
+use crate::dialogs::raster_effects;
 use crate::panel_drag::PanelDrag;
 use crate::{VectorcraftApp, paint_preview};
 
@@ -196,8 +198,32 @@ pub(crate) struct AppearancePanel {
     pub(crate) popup_row: Option<RowKey>,
     /// The fill/stroke row whose swatch shows the document's swatches.
     pub(crate) swatches_for: Option<RowKey>,
+    /// Reveal the current swatch on the next opening, without pinning subsequent scrolling.
+    reveal_swatch: bool,
     /// The row whose context menu the list last asked for.
     pub(crate) menu: Option<RowKey>,
+    /// The Rasterize effect whose inline editor has Other picked as its Resolution.
+    pub(crate) other_resolution: Option<OtherResolution>,
+    /// The text and document that opened the Characters row's swatches.
+    characters_swatch_target: Option<Painted>,
+}
+
+/// A Rasterize effect whose inline editor has Other picked as its Resolution. The effect stores a
+/// resolution, not that choice, and a resolution a preset names would show as the preset again. This
+/// is panel state, not saved, and one slot. Other lasts while each list the panel builds includes
+/// that row's editor for the same document, selected objects and effect id and values; an edit made
+/// in the editor renews it. A list built without it (the editor closed, other objects selected,
+/// another effect or other values in the row) ends it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OtherResolution {
+    /// The document's `uid`.
+    doc: u64,
+    /// The selected objects whose rows the panel lists.
+    subjects: Vec<NodeId>,
+    /// The effect's row.
+    row: RowKey,
+    /// The effect's id and values when Other was picked or the editor last edited it.
+    effect: (String, Value),
 }
 
 /// The selected row of `node` (the first selected object): a selected effect row while that
@@ -449,12 +475,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let can = has && (sel.editable() || dragged);
     let can_delete = can || (has && sel.deletable());
     let body = ui.max_rect();
-    let copy = craft::ui::runtime::pointer::frame(ui.ctx()).mods.alt;
+    let copy = craft::ui::runtime::pointer::mods(ui.ctx()).alt;
     let pass = RefCell::new(Pass::default());
     let footer = RefCell::new(None);
+    let shown_target = stroke::target_key(&stroke::edit_target(app, ui.ctx()));
     let shared: &VectorcraftApp = app;
     let cx = RowCx {
         app: shared,
+        shown_target,
         node: node.as_deref(),
         new_art: &new_art,
         mix,
@@ -473,6 +501,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     );
     let pass = pass.into_inner();
     if let Some(list) = shown.inner {
+        // Other lasts only while the list includes its editor: this list was built without it. (A pass
+        // that only sizes the panel builds no list.)
+        if !pass.other_shown {
+            app.ui.appearance_panel.other_resolution = None;
+        }
         let opener = list.response.clone();
         apply_list(app, node.as_deref(), &order, mix, selection, list);
         if let (Some(key), Some(n)) = (app.ui.appearance_panel.menu, node.as_deref()) {
@@ -510,8 +543,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             Menu::new(tl!("Add New Effect")).opened_by(opener, Trigger::Click).show(ui, |ui, _| fx_menu(app, ui));
         }
     }
-    show_swatch_popup(app, ui, &pass.swatches);
-    show_row_popup(app, ui, &pass.links, body);
+    // A floating window or a flyout measures its body in a pass that draws no rows. With no swatch or link to hang
+    // from there, the popovers would close, so they run only in the pass that draws the rows.
+    if !ui.is_sizing_pass() {
+        show_swatch_popup(app, ui, &pass.swatches);
+        show_row_popup(app, ui, &pass.links, body);
+    }
 }
 
 /// The object row's name: the selection's kind ("Path", "Layer"…), or "No Selection"; a linked
@@ -714,8 +751,20 @@ fn apply_parts(app: &mut VectorcraftApp, node: Option<&Node>, acts: Vec<Act>) {
             Act::Link(key) => follow_link(app, node, key),
             Act::Swatch(key, painted, shift) => swatch_pressed(app, key, painted, shift),
             Act::Weight(target, out) => stroke::apply_weight(app, &out, target),
-            Act::Params(item, k, params) => {
-                app.run("effect.setParams", aligned(app, json!({"item": item, "index": k, "params": params}))).ok();
+            Act::Params(item, k, params, style) => {
+                let mut p = json!({"item": item, "index": k, "params": params});
+                if let Some(style) = style {
+                    p["warpStyle"] = json!(style);
+                }
+                app.run("effect.setParams", aligned(app, p)).ok();
+            }
+            Act::OtherResolution(row, other) => {
+                // The effect as the edit of this pass left it; another choice ends only this row's Other.
+                if other {
+                    app.ui.appearance_panel.other_resolution = other_resolution(app, row);
+                } else if app.ui.appearance_panel.other_resolution.as_ref().is_some_and(|held| held.row == row) {
+                    app.ui.appearance_panel.other_resolution = None;
+                }
             }
             Act::Dialog(item, k, effect) => {
                 app.run("effect.dialog", aligned(app, json!({"effect": effect, "index": k, "item": item}))).ok();
@@ -732,8 +781,12 @@ enum Act {
     Swatch(RowKey, Painted, bool),
     /// The stroke weight field's output.
     Weight(WeightTarget, Box<NumberOutput>),
-    /// The inline editor of effect `k` of list `item` changed these parameters.
-    Params(Option<usize>, usize, serde_json::Map<String, Value>),
+    /// The inline editor of effect `k` of list `item` changed these parameters, and chose this Warp
+    /// style.
+    Params(Option<usize>, usize, serde_json::Map<String, Value>, Option<String>),
+    /// An edit in the inline editor of this row's Rasterize effect left Other as its Resolution, or
+    /// another choice.
+    OtherResolution(RowKey, bool),
     /// The inline editor of effect `k` of list `item` asks for the effect's dialog.
     Dialog(Option<usize>, usize, String),
 }
@@ -744,13 +797,17 @@ struct Pass {
     acts: Vec<Act>,
     /// The name links shown, by row: a row's popover hangs from its link.
     links: Vec<(RowKey, egui::Response)>,
-    /// The swatches shown, by row, with what they paint: the swatch popover hangs from its swatch.
-    swatches: Vec<(RowKey, Painted, egui::Response)>,
+    /// The swatches shown, by row, with what they paint and the swatch their paint comes from: the swatch popover
+    /// hangs from its swatch and shows that swatch chosen.
+    swatches: Vec<(RowKey, Painted, Option<String>, egui::Response)>,
+    /// The list built the editor [`AppearancePanel::other_resolution`] names, with Other.
+    other_shown: bool,
 }
 
 /// What a row reads to build itself.
 struct RowCx<'a> {
     app: &'a VectorcraftApp,
+    shown_target: u64,
     node: Option<&'a Node>,
     new_art: &'a Appearance,
     mix: Option<&'a Mixed>,
@@ -860,42 +917,50 @@ fn item_row<'r>(cx: &'r RowCx<'_>, key: RowKey, i: usize) -> ListRow<'r> {
     }
     if let Some(st) = stroke_layer {
         let target = if new_art { WeightTarget::Shown } else { WeightTarget::Item(i) };
+        let field =
+            if new_art { row_weight(cx.app, Some(st.width), &cx.shown_target) } else { row_weight(cx.app, Some(st.width), &(cx.shown_target, i)) };
         let pass = cx.pass;
-        row = row.trailing_field(row_weight(cx.app, Some(st.width)), move |out| pass.borrow_mut().acts.push(Act::Weight(target, Box::new(out))));
+        row = row.trailing_field(field, move |out| pass.borrow_mut().acts.push(Act::Weight(target, Box::new(out))));
     } else {
-        row = row.trailing_space(row_weight(cx.app, None));
+        row = row.trailing_space(row_weight(cx.app, None, &()));
     }
     let painted = if new_art { Painted::NewArt { fill } } else { Painted::Item(i) };
-    let pass = cx.pass;
-    row.trailing_field(paint_swatch(it.is_fill(), it.paint()), move |out: SwatchOutput| {
+    let well = paint_swatch(crate::i18n::fmt(tl!("{row} swatch"), &[("row", name)]), it.paint())
+        .tooltip(tl!("Click to choose a swatch, Shift-click to mix a colour"));
+    let current = current_swatch(cx.app, it.paint());
+    row.trailing_field(well, swatch_output(cx.pass, key, painted, current))
+}
+
+/// The swatch of the active document that `paint` comes from. Every row looks it up, since a click opens the row's
+/// swatches only after the rows of that pass are built.
+fn current_swatch(app: &VectorcraftApp, paint: &Paint) -> Option<String> {
+    super::swatches::swatch_of(&app.session.active()?.doc, paint)
+}
+
+fn swatch_output(pass: &RefCell<Pass>, key: RowKey, painted: Painted, current: Option<String>) -> impl FnOnce(SwatchOutput) + '_ {
+    move |out| {
         let mut pass = pass.borrow_mut();
         if let Some(activation) = out.activation {
             pass.acts.push(Act::Swatch(key, painted, activation.mods.shift));
         }
-        pass.swatches.push((key, painted, out.response));
-    })
+        pass.swatches.push((key, painted, current, out.response));
+    }
 }
 
-/// The well of a fill (`fill`) or stroke row, named for it: `paint` as its face, its colour (a solid paint's) as its
-/// value. The well is a small control, so it stands inside its control-high row and the wells of neighboring rows do
-/// not touch.
-fn paint_swatch(fill: bool, paint: &Paint) -> Swatch {
+/// The well shows the paint as its face and the solid colour as its accessible value.
+fn paint_swatch(label: impl Into<Label>, paint: &Paint) -> Swatch {
     let color = paint.color().map_or(Srgba::BLACK, |c| {
         let [r, g, b] = c.to_rgb();
         Srgba::rgb(r, g, b)
     });
-    let row = if fill { tl!("Fill") } else { tl!("Stroke") };
-    Swatch::new(crate::i18n::fmt(tl!("{row} swatch"), &[("row", row)]), color)
-        .face(paint_preview::rect_face(paint))
-        .size(ControlSize::Sm)
-        .tooltip(tl!("Click to choose a swatch, Shift-click to mix a colour"))
+    Swatch::new(label, color).face(paint_preview::rect_face(paint)).size(ControlSize::Sm)
 }
 
 /// The weight field of a stroke row, or the room it takes in a fill row: the Stroke panel's field as a small control,
 /// as the row's swatch is, without the presets list (a step still stops at each preset), so the row's label shows
 /// whole in the narrowest group.
-fn row_weight(app: &VectorcraftApp, weight: Option<f64>) -> NumberField<'static> {
-    stroke::steps_weight(app, weight).size(ControlSize::Sm)
+fn row_weight(app: &VectorcraftApp, weight: Option<f64>, target: &impl egui::AsIdSalt) -> NumberField<'static> {
+    stroke::steps_weight(app, weight, target).size(ControlSize::Sm)
 }
 
 /// A stroke row's notes after the weight: its brush and "Dashed".
@@ -959,11 +1024,16 @@ fn contents_row<'r>(cx: &'r RowCx<'_>) -> ListRow<'r> {
     let mut row = ListRow::new(label.clone()).toggle(ToggleCell::eye(EYE, true));
     if characters {
         row = row.cell_field(NAME, crate::panels::option_link(label).tooltip(tl!("Click to edit")), link_output(cx.pass, RowKey::Contents));
-        // The characters' stroke closes the row, their fill before it.
-        for stroke in [true, false] {
-            let paint = n.proxy_paint_only(stroke, None).cloned().unwrap_or(Paint::None);
-            let chip = Picture::painter(Label::Empty, ThumbAspect::SQUARE, move |painter, rect| paint_preview::paint_rect(painter, rect, &paint));
-            row = row.trailing_field(chip, |_| {});
+        // The characters' stroke stays a preview. The fill opens the document's swatches.
+        let stroke = n.proxy_paint_only(true, None).cloned().unwrap_or(Paint::None);
+        let preview = Picture::painter(Label::Empty, ThumbAspect::SQUARE, move |painter, rect| paint_preview::paint_rect(painter, rect, &stroke));
+        row = row.trailing_field(preview, |_| {});
+        if let Some(st) = cx.app.session.active() {
+            let fill = n.proxy_paint_only(false, None).unwrap_or(&Paint::None);
+            let target = Painted::CharactersFill { document: (st.uid, st.reverts), node: n.id };
+            let well = paint_swatch(tl!("Characters fill swatch"), fill).tooltip(tl!("Click to choose a swatch"));
+            let current = current_swatch(cx.app, fill);
+            row = row.trailing_field(well, swatch_output(cx.pass, RowKey::Contents, target, current));
         }
     }
     match n.kind {
@@ -988,31 +1058,31 @@ fn effect_row<'r>(cx: &'r RowCx<'_>, key: RowKey, item: &mut ItemCx<'_, 'r, RowK
         .trailing_icon(fx_icon(), Label::Empty)
         .tooltip(tl!("Double-click to edit"));
     if cx.open.contains(&key) {
-        item.detail(effect_editor(cx.app, cx.pass, list, k, e));
+        item.detail(effect_editor(cx.app, cx.pass, key, list, k, e));
     }
     row
 }
 
-/// The inline editor of effect `k` of list `item`: the rows of the effect's dialog over its
-/// current values ([`editor_params`]), or "No options". Each edit sends the parameters it changed
-/// through `effect.setParams`; Free Distort's Edit… opens its dialog, where its corners are
-/// dragged.
-fn effect_editor<'r>(app: &VectorcraftApp, pass: &'r RefCell<Pass>, item: Option<usize>, k: usize, e: &Effect) -> impl FnOnce(&mut Ui) + 'r {
-    let values = editor_params(e);
+/// The inline editor of effect `k` of list `item`, in row `key`: the rows of the effect's dialog
+/// over its current values ([`editor_params`]), or "No options". Each edit sends the parameters it
+/// changed ([`editor_edit`]) through `effect.setParams`; Free Distort's Edit… opens its dialog,
+/// where its corners are dragged.
+fn effect_editor<'r>(
+    app: &VectorcraftApp,
+    pass: &'r RefCell<Pass>,
+    key: RowKey,
+    item: Option<usize>,
+    k: usize,
+    e: &Effect,
+) -> impl FnOnce(&mut Ui) + 'r {
+    let mut values = editor_params(e);
+    let rasterize = e.id == vectorcraft_effects::RASTERIZE;
+    // Other stays picked for the effect it was picked for.
+    if rasterize && app.ui.appearance_panel.other_resolution.as_ref().is_some_and(|other| other_resolution(app, key).as_ref() == Some(other)) {
+        pass.borrow_mut().other_shown = raster_effects::keep_other(&mut values);
+    }
     let free_distort = e.id == crate::dialogs::free_distort::FREE_DISTORT;
-    let params: Vec<Param> = if free_distort || values.is_empty() {
-        vec![]
-    } else {
-        // The rows a plug-in shows depend on its values: the first list reads them, the second
-        // shows them.
-        let effect = EffectCx::new(app, &e.id, true);
-        let opening = fields_of(&effect_params(&effect, &DialogFields::new()), &values);
-        let mut rows = effect_params(&effect, &opening);
-        // Load Texture… loads its file in the effect's dialog: the editor shows the parameters.
-        rows.retain(|row| row.key != "texturePath");
-        // An effect with no rows of its own (a plug-in since removed) shows its values as they are.
-        if rows.is_empty() { stored_params(&effect, &values) } else { rows }
-    };
+    let params = editor_rows(app, e, &values);
     let fields = fields_of(&params, &values);
     // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
     let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
@@ -1034,15 +1104,62 @@ fn effect_editor<'r>(app: &VectorcraftApp, pass: &'r RefCell<Pass>, item: Option
             return;
         }
         let out = ParamRows::new(name, &params, Bind::given(fields.clone())).show(ui);
-        let before = json_of(&params, &fields);
         for event in out.events.iter() {
             let (EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) = event else { continue };
-            let changed: serde_json::Map<String, Value> = json_of(&params, after).into_iter().filter(|(key, v)| before.get(key) != Some(v)).collect();
-            if !changed.is_empty() {
-                pass.borrow_mut().acts.push(Act::Params(item, k, changed));
+            let (changed, style) = editor_edit(&id, &params, &fields, after);
+            if !changed.is_empty() || style.is_some() {
+                pass.borrow_mut().acts.push(Act::Params(item, k, changed, style));
+            }
+            if rasterize {
+                pass.borrow_mut().acts.push(Act::OtherResolution(key, raster_effects::is_other(after)));
             }
         }
     }
+}
+
+/// The rows of the inline editor of effect `e` over `values` ([`editor_params`]): those of its dialog,
+/// and none for Free Distort or an effect without values.
+fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String, Value>) -> Vec<Param> {
+    if e.id == crate::dialogs::free_distort::FREE_DISTORT || values.is_empty() {
+        return vec![];
+    }
+    // The rows a plug-in shows depend on its values: the first list reads them, the second
+    // shows them.
+    let effect = EffectCx::new(app, &e.id, true);
+    let opening = fields_of(&effect_params(&effect, &DialogFields::new()), values);
+    let mut rows = effect_params(&effect, &opening);
+    // Load Texture… loads its file in the effect's dialog: the editor shows the parameters.
+    if crate::dialogs::effect_params::loads_texture(&e.id) {
+        rows.retain(|row| row.key != "texturePath");
+    }
+    // An effect with no rows of its own (a plug-in since removed) shows its values as they are.
+    if rows.is_empty() { stored_params(&effect, values) } else { rows }
+}
+
+/// What the inline editor of effect `id` sends for `rows` edited from `before` to `after`: the
+/// parameters whose value changed, as the effect takes them, and the Warp style the user chose. A
+/// field of a dialog's rows that the effect does not store goes the way its dialog sends it:
+/// Rasterize's resolution preset as its resolution ([`params_of_rows`]), where a preset and the
+/// Resolution field write one resolution as different numbers, which is no change; a Warp's Style as
+/// `warpStyle` ([`take_warp_style`]).
+fn editor_edit(id: &str, rows: &[Param], before: &DialogFields, after: &DialogFields) -> (serde_json::Map<String, Value>, Option<String>) {
+    let rasterize = id == vectorcraft_effects::RASTERIZE;
+    let same = |a: &Value, b: &Value| a == b || (rasterize && a.as_f64().zip(b.as_f64()).is_some_and(|(x, y)| x == y));
+    let held = params_of_rows(id, rows, before);
+    let mut changed: serde_json::Map<String, Value> =
+        params_of_rows(id, rows, after).into_iter().filter(|(key, v)| !held.get(key).is_some_and(|h| same(h, v))).collect();
+    let style = take_warp_style(id, after, &mut changed);
+    (changed, style)
+}
+
+/// The Rasterize effect in effect row `row` of the selection (of its first object, whose rows the
+/// panel lists), as [`AppearancePanel::other_resolution`] holds it.
+fn other_resolution(app: &VectorcraftApp, row: RowKey) -> Option<OtherResolution> {
+    let (item, k) = row.effect()?;
+    let n = first_subject(app)?;
+    let e = n.appearance.effects_at(item)?.get(k)?;
+    let st = app.session.active()?;
+    Some(OtherResolution { doc: st.uid, subjects: st.selection.subjects().to_vec(), row, effect: (e.id.clone(), e.params.clone()) })
 }
 
 /// The rows of the list, in order: the object row, the note of a mixed selection, then the stack
@@ -1316,14 +1433,21 @@ fn edit_effect(app: &mut VectorcraftApp, n: &Node, key: RowKey) {
 }
 
 /// A row's name link was clicked: the row is selected and the panel that edits it opens as its
-/// popover (an effect edits itself); new art's Fill:/Stroke: first makes that paint of the next
-/// object the one the Color panel edits.
+/// popover (an effect edits itself; a fill with a gradient opens the Gradient panel on its stops); new art's
+/// Fill:/Stroke: first makes that paint of the next object the one the Color panel edits.
 fn follow_link(app: &mut VectorcraftApp, node: Option<&Node>, key: RowKey) {
     match key {
         RowKey::Item(i) => {
             select_row(app, Sel::Item(i));
-            let stroke = node.and_then(|n| n.appearance.items.get(i)).is_some_and(|it| !it.is_fill());
-            open_row_popup(app, if stroke { "stroke" } else { "color" }, key);
+            let item = node.and_then(|n| n.appearance.items.get(i));
+            let stroke = item.is_some_and(|it| !it.is_fill());
+            let gradient = item.is_some_and(|it| matches!(it.paint(), Paint::Gradient(_)));
+            let panel = match (stroke, gradient) {
+                (true, _) => "stroke",
+                (false, true) => "gradient",
+                (false, false) => "color",
+            };
+            open_row_popup(app, panel, key);
         }
         RowKey::ItemOpacity(_) | RowKey::Opacity => {
             select_row(app, key.sel());
@@ -1351,12 +1475,22 @@ fn follow_link(app: &mut VectorcraftApp, node: Option<&Node>, key: RowKey) {
 /// new art making that paint the one the Color panel edits); a plain click shows or hides the
 /// document's swatches.
 fn swatch_pressed(app: &mut VectorcraftApp, key: RowKey, painted: Painted, shift: bool) {
-    if !shift {
-        let panel = &mut app.ui.appearance_panel;
-        panel.swatches_for = (panel.swatches_for != Some(key)).then_some(key);
-        return;
-    }
     match painted {
+        Painted::CharactersFill { .. } => {
+            select_row(app, Sel::Contents);
+            // A second click still opens the same swatches, including when used as a double-click.
+            let panel = &mut app.ui.appearance_panel;
+            panel.reveal_swatch = panel.swatches_for != Some(key) || panel.characters_swatch_target != Some(painted);
+            panel.swatches_for = Some(key);
+            panel.characters_swatch_target = Some(painted);
+            return;
+        }
+        _ if !shift => {
+            let panel = &mut app.ui.appearance_panel;
+            panel.swatches_for = (panel.swatches_for != Some(key)).then_some(key);
+            panel.reveal_swatch = panel.swatches_for.is_some();
+            return;
+        }
         Painted::Item(i) => select_row(app, Sel::Item(i)),
         Painted::NewArt { fill } => {
             app.run("paint.toggleActive", json!({ "fill": fill })).ok();
@@ -1402,16 +1536,23 @@ fn show_row_popup(app: &mut VectorcraftApp, ui: &mut Ui, links: &[(RowKey, egui:
     }
 }
 
-/// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint); a pick
-/// or a press outside puts them away, as does the row leaving the view.
-fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, egui::Response)]) {
-    let Some(row) = app.ui.appearance_panel.swatches_for else { return };
-    let Some((_, target, opener)) = swatches.iter().find(|(key, ..)| *key == row) else {
+/// The swatches a row's swatch shows (`swatches`: the swatches shown, with what they paint and the swatch their paint
+/// comes from), with that swatch chosen; a pick or a press outside puts them away, as does the row leaving the view.
+fn show_swatch_popup(app: &mut VectorcraftApp, ui: &mut Ui, swatches: &[(RowKey, Painted, Option<String>, egui::Response)]) {
+    let panel = &mut app.ui.appearance_panel;
+    let Some(row) = panel.swatches_for else { return };
+    let Some((_, target, current, opener)) = swatches.iter().find(|(key, target, _, _)| {
+        *key == row && (!matches!(target, Painted::CharactersFill { .. }) || panel.characters_swatch_target == Some(*target))
+    }) else {
         app.ui.appearance_panel.swatches_for = None;
         return;
     };
+    let reveal = std::mem::take(&mut panel.reveal_swatch);
     let mut open = true;
-    let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open)).opened_by(opener).show(ui, |ui, _| swatch_picker(app, ui, *target)).inner;
+    let picked = Popover::new(tl!("Swatches"), Bind::bound(&mut open))
+        .opened_by(opener)
+        .show(ui, |ui, _| swatch_picker(app, ui, *target, current.as_deref(), reveal))
+        .inner;
     if !open || picked == Some(true) {
         app.ui.appearance_panel.swatches_for = None;
     }
@@ -1424,24 +1565,27 @@ fn has_options(id: &str) -> bool {
 }
 
 /// The values the inline editor lists: the effect's own values over its defaults, with earlier keys
-/// in their current form (Scribble's one `variation` as its Path Overlap and Spacing variations).
+/// in their current form (Scribble's one `variation` as its Path Overlap and Spacing variations)
+/// and, as its dialog shows it, Rasterize's resolution as its preset.
 fn editor_params(e: &Effect) -> serde_json::Map<String, Value> {
     let mut values = match vectorcraft_effects::merged_params(&e.id, &e.params) {
         Value::Object(m) => m,
         _ => serde_json::Map::new(),
     };
     if e.id == vectorcraft_effects::addons::halftone::HALFTONE {
-        crate::dialogs::halftone::canonical_style(&mut values);
+        crate::dialogs::halftone::canonical_choices(&mut values);
+    } else if e.id == vectorcraft_effects::RASTERIZE {
+        raster_effects::preset_of(&mut values);
     }
     values
 }
 
-/// The paint a fill/stroke row's swatch sets: of the selection's fill/stroke row `index`, or, with
-/// nothing selected, the next object drawn's top fill (`fill`) or stroke.
+/// The paint a swatch sets. A Characters popover belongs to the text and document that opened it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Painted {
     Item(usize),
     NewArt { fill: bool },
+    CharactersFill { document: (u64, u64), node: NodeId },
 }
 
 /// The swatches of one version of a document: the swatch picker's presets.
@@ -1458,9 +1602,9 @@ fn doc_swatches(doc: &Document) -> impl Iterator<Item = (&String, &Paint)> {
     doc.swatches.iter().chain(doc.swatch_groups.iter().flat_map(|g| &g.swatches)).map(|s| (&s.name, &s.paint))
 }
 
-/// The document's swatches (its own, then its groups') as chips; a pick paints `target`. Whether a
-/// swatch was picked.
-fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted) -> bool {
+/// The document's swatches (its own, then its groups') as chips, with `current` (the swatch the target's paint comes
+/// from) chosen and revealed when `reveal` requests it; a pick paints `target`. Whether a swatch was picked.
+fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current: Option<&str>, reveal: bool) -> bool {
     // The source borrows the document until it drops, before the pick runs its command.
     let (name, none) = {
         let Some(st) = app.session.active() else { return false };
@@ -1472,13 +1616,18 @@ fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted) -> bool
                 .collect()
         });
         let source = PresetSource::new(DocSwatches { uid: st.uid, revision: st.revision, doc: &st.doc }, fns);
-        let out = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)
+        let chosen = current.map(str::to_owned).map_or_else(Selection::default, Selection::single);
+        let mut browser = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)
+            .selection(Bind::given(chosen))
             .tiles(PresetTiles::Chips)
             .view_lock(PresetView::Grid)
             .row_menu(PresetRowMenu::Off)
             .columns(SWATCH_COLUMNS)
-            .max_rows(SWATCH_ROWS)
-            .show(ui);
+            .max_rows(SWATCH_ROWS);
+        if let Some(name) = current.filter(|_| reveal) {
+            browser = browser.reveal(name.to_owned());
+        }
+        let out = browser.show(ui);
         let picked = out.events.into_iter().find_map(|event| match event {
             PresetEvent::Select { key, .. } | PresetEvent::Activate { key, .. } => Some(key),
             _ => None,
@@ -1493,6 +1642,14 @@ fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted) -> bool
         // With nothing selected these set up the next object drawn.
         Painted::NewArt { fill: true } => ("paint.setFill", json!({})),
         Painted::NewArt { fill: false } => ("paint.setStroke", json!({})),
+        Painted::CharactersFill { node, .. } => {
+            let params = if super::character::text_editing(app).is_some_and(|(id, start, end)| id == node && start != end) {
+                json!({"target": "contents"})
+            } else {
+                json!({"target": "contents", "id": node.0})
+            };
+            ("paint.setFill", params)
+        }
     };
     if let (Some(p), Some(extra)) = (params.as_object_mut(), paint.as_object()) {
         p.extend(extra.clone());

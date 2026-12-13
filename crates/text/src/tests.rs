@@ -1,7 +1,7 @@
 use super::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Shape};
 use vectorcraft_doc::{CharStyle, Justify, TextKind, TextRun};
-use vectorcraft_geom::PathData;
 
 mod aki;
 mod alternates;
@@ -2643,6 +2643,34 @@ fn thai_lines_break_between_words() {
     assert!(lines.iter().all(|s| s.chars().next().is_some_and(|c| !mark(c))), "a line starts with a mark: {lines:?}");
 }
 
+/// Lao is written without spaces between words too: area type breaks its lines between words,
+/// never inside a word nor before a vowel or tone mark.
+#[test]
+fn lao_lines_break_between_words() {
+    let text = "ສະບາຍດີ ພາສາລາວ";
+    let l = layout(db(), &area(text, style(12.0), Rect::new(0.0, 0.0, 40.0, 2000.0), Justify::Left));
+    let lines: Vec<&str> = l.lines.iter().map(|ln| &text[ln.start..ln.end]).collect();
+    assert!(lines.len() >= 3, "{lines:?}");
+    // Its words: ສະບາຍ ດີ, ພາສາ ລາວ ("hello", as "well" and "good"; "the Lao language").
+    let words = ["ສະບາຍ", "ດີ ", "ພາສາ", "ລາວ"];
+    let ends: Vec<usize> = words
+        .iter()
+        .scan(0, |at, w| {
+            *at += w.len();
+            Some(*at)
+        })
+        .collect();
+    assert_eq!(ends.last(), Some(&text.len()));
+    for ln in &l.lines {
+        assert!(ends.contains(&ln.end), "a line ends inside a word: {lines:?}");
+    }
+    for w in l.lines.windows(2) {
+        assert_eq!(w[0].end, w[1].start, "lines tile the text");
+    }
+    let mark = |c: char| matches!(c, '\u{0EB1}' | '\u{0EB4}'..='\u{0EBC}' | '\u{0EC8}'..='\u{0ECE}');
+    assert!(lines.iter().all(|s| s.chars().next().is_some_and(|c| !mark(c))), "a line starts with a mark: {lines:?}");
+}
+
 /// The desktop's dictionaries keep loanwords whole that a smaller model splits: โปรแกรม
 /// ("program").
 #[test]
@@ -3011,4 +3039,39 @@ fn no_break_keeps_marked_words_on_one_line() {
     let kept = layout(db(), &area("hello world", marked, frame, Justify::Left));
     assert_eq!(kept.lines.len(), 1, "the marked words stay together");
     assert_eq!(kept.lines[0].end, "hello world".len());
+}
+
+/// Font aliases keep version and variation settings; changing fonts clears them and any glyph choice.
+#[test]
+fn inserted_font_preserves_settings_only_for_the_same_face() {
+    use crate::test_fonts::{VARIABLE_FAMILY, variable_font};
+    let db = FontDb::global();
+    db.add_font(variable_font().expect("the test font builds"));
+    let original = CharStyle {
+        font_family: VARIABLE_FAMILY.into(),
+        font_style: "Regular".into(),
+        font_version: Some("Version 1".into()),
+        font_axes: [("wght".into(), 650.0)].into(),
+        glyph_alternate: Some(vectorcraft_doc::GlyphChoice { ch: 'a', gid: 1, font: "VaritestSans-Regular".into(), version: "Version 1".into() }),
+        size: 27.0,
+        tracking: 45.0,
+        ..Default::default()
+    };
+    let mut same = original.clone();
+    same.glyph_alternate = None;
+    for family in [VARIABLE_FAMILY.to_uppercase(), "VaritestSans-Regular".into()] {
+        assert_eq!(edit::with_insert_font(original.clone(), family, "Regular".into()), same);
+    }
+    let composite = "Insertion Composite 11735";
+    db.set_composite_font(&vectorcraft_doc::CompositeFont::new(composite, VARIABLE_FAMILY, "Regular"));
+    for (source, family) in [
+        (original.clone(), FALLBACK_FAMILY),
+        (CharStyle { font_family: FALLBACK_FAMILY.into(), ..original.clone() }, "Unavailable Insertion Font 11735"),
+        (CharStyle { font_family: composite.into(), ..original.clone() }, VARIABLE_FAMILY),
+    ] {
+        let expected =
+            CharStyle { font_family: family.into(), font_version: None, font_axes: Default::default(), glyph_alternate: None, ..source.clone() };
+        assert_eq!(edit::with_insert_font(source, family.into(), "Regular".into()), expected);
+    }
+    db.remove_composite_font(composite);
 }

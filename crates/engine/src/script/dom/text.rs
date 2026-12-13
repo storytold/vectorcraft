@@ -243,8 +243,9 @@ fn set_index(state: &TextState, frames: &mut HashMap<(u64, u64), Log>, key: (u64
         total -= l.index.table_bytes();
         l.index = Rc::new(index);
     }
+    let budget = index_budget();
     for (k, l) in frames.iter_mut() {
-        if total <= INDEX_BUDGET {
+        if total <= budget {
             break;
         }
         if *k != key && !l.index.is_bare() {
@@ -253,6 +254,15 @@ fn set_index(state: &TextState, frames: &mut HashMap<(u64, u64), Log>, key: (u64
         }
     }
     state.table_bytes.set(total);
+}
+
+/// [`INDEX_BUDGET`], or in tests the bytes a test set.
+fn index_budget() -> usize {
+    #[cfg(test)]
+    if let Some(n) = crate::script::TEST_INDEX_BUDGET.with(std::cell::Cell::get) {
+        return n;
+    }
+    INDEX_BUDGET
 }
 
 fn text_of(st: &DocState, id: NodeId) -> Option<&TextObject> {
@@ -306,8 +316,18 @@ fn observe(h: &Host, st: &DocState, id: NodeId) -> std::result::Result<(Rc<Index
             Some(t.plain_text())
         }
     };
-    // Tables given up under the budget are made again from the text the log keeps.
-    let fresh = fresh.or_else(|| frames.get(&key).filter(|l| l.index.is_bare()).map(|l| l.index.text.clone()));
+    // Tables given up under the budget are made again from the text the log keeps, and the run is
+    // charged for the text it reads again.
+    let fresh = match fresh {
+        Some(text) => Some(text),
+        None => match frames.get(&key).filter(|l| l.index.is_bare()) {
+            Some(l) => {
+                h.charge_call(l.index.text.len() as u64)?;
+                Some(l.index.text.clone())
+            }
+            None => None,
+        },
+    };
     if let Some(text) = fresh {
         set_index(&h.dom.text, &mut frames, key, Index::new(text));
     }
@@ -1539,7 +1559,8 @@ fn frames_path_text(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// `removeAll()`: deletes every type object the collection lists in one command; a hidden or
-/// locked one, or one on a locked artboard, stops it first, as `PageItems.removeAll()` does.
+/// locked one, or one on a locked artboard, stops it first, as `PageItems.removeAll()` does, and
+/// so does an image the deletion would leave first in an ordinary group named as a tracing.
 fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
     let (doc, c) = frames_scope(h, a)?;
     let (ids, refused, on_locked, released, tracing) = with_doc(h, doc, |_, st| {
@@ -1563,7 +1584,7 @@ fn frames_remove_all(h: &Host, a: &[Data]) -> Answer {
         let list = on_locked.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
         return Err(HostError::Error(format!("{ON_LOCKED_ARTBOARD}: {list}")));
     }
-    // A clip group named as a tracing, released with an image left first, would become one.
+    // A group named as a tracing, cleared or released with an image left first, would become one.
     if tracing {
         return Err(HostError::Error(super::NOT_A_TRACING.into()));
     }

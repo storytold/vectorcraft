@@ -1,7 +1,7 @@
 use serde_json::json;
 
 use super::*;
-use vectorcraft_geom::Point;
+use craft_geom::Point;
 use vectorcraft_tools::{PointerEvent, PointerKind, ToolKey};
 
 mod actionset;
@@ -48,6 +48,7 @@ mod containers;
 mod css;
 mod curvature_circle;
 mod cut;
+mod cutjob;
 mod dashalign;
 pub(super) mod dcs;
 mod delete_keeps_joined;
@@ -56,6 +57,7 @@ mod docsetup;
 mod document_close;
 mod document_move;
 mod double_click_adds_anchor;
+mod drag_tool_switch;
 mod draw2;
 mod dynamic_symbols;
 mod dynamic_text;
@@ -65,6 +67,7 @@ mod emptytype;
 mod envelope;
 mod envelope_distort;
 mod envelope_edit;
+mod escape_during_drag;
 pub(super) mod expand;
 mod expand_symbols;
 mod eyedropper;
@@ -95,7 +98,9 @@ mod interactivity;
 mod interpolate_handles;
 mod intertwine;
 mod isolation_removed;
+mod isolation_scope;
 mod journal;
+mod keep_handle_angles;
 mod keyanchor;
 mod keyguide;
 mod knockout;
@@ -163,6 +168,7 @@ mod prefs_roots;
 mod previewbounds;
 mod print;
 mod printadvanced;
+mod printppd;
 mod printpresets;
 mod printpreview;
 mod printps;
@@ -188,7 +194,9 @@ mod script_dom;
 mod script_dom_defaults;
 mod script_dom_images;
 mod script_dom_paths;
+mod script_dom_perspective;
 mod script_dom_prefs;
+mod script_dom_resources;
 mod script_dom_tracing;
 mod script_dom_transform;
 mod script_engines;
@@ -201,6 +209,7 @@ mod script_print;
 mod script_raster_capture;
 mod script_run;
 mod script_save_open;
+mod script_screens;
 mod script_scriptui;
 mod script_styles;
 mod script_tags;
@@ -256,6 +265,7 @@ mod typearea;
 mod typeglyphbounds;
 mod typescale;
 mod typeundo;
+mod undo_during_drag;
 mod units;
 mod variables;
 mod warp_images;
@@ -831,10 +841,12 @@ fn align_without_a_direction_is_refused() {
     s.execute("edit.undo", &json!({})).unwrap();
     let stacks = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
     let before = stacks(&s);
-    for p in [json!({}), json!({"align": "left"}), json!({"to": "artboard"}), json!({"horizontal": null, "vertical": null})] {
+    for p in [json!({}), json!({"align": "left"}), json!({"to": "artboard"})] {
         let e = s.execute("object.align", &p).expect_err(&p.to_string());
         assert_eq!(e.to_string(), "invalid parameters for `object.align`: give horizontal or vertical", "{p}");
     }
+    let error = s.execute("object.align", &json!({"horizontal": null, "vertical": null})).unwrap_err().to_string();
+    assert!(error.contains("horizontal"), "{error}");
     assert_eq!(stacks(&s), before, "no undo step, and the redo step is kept");
     assert_eq!(s.doc().unwrap().doc.node(b).unwrap().geometric_bounds().unwrap().x0, 50.0, "nothing moved");
 }
@@ -858,13 +870,14 @@ fn align_and_distribute_refuse_a_boolean_given_as_text() {
         ("object.align", json!({"horizontal": "left", "patterns": "true"})),
         ("object.distribute", json!({"horizontal": "left", "patterns": "false"})),
         ("object.distributeSpacing", json!({"axis": "horizontal", "spacing": 5, "patterns": 1})),
+        ("object.align", json!({"horizontal": "left", "patterns": null})),
     ];
     for (cmd, p) in calls {
         let r = s.execute(cmd, &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == "`patterns` must be true or false"), "{cmd} {p}: {r:?}");
         assert_eq!(state(&s), before, "{cmd} {p}");
     }
-    s.execute("object.align", &json!({"horizontal": "left", "patterns": null})).unwrap();
+    s.execute("object.align", &json!({"horizontal": "left"})).unwrap();
     s.execute("object.distribute", &json!({"vertical": "top", "patterns": false})).unwrap();
     s.execute("object.distributeSpacing", &json!({"axis": "vertical", "patterns": true})).unwrap();
     assert_eq!(state(&s).1, [0.0, 0.0]);
@@ -872,7 +885,7 @@ fn align_and_distribute_refuse_a_boolean_given_as_text() {
 
 /// Align, Distribute and Distribute Spacing to an artboard refuse an `artboard` given as text or as
 /// another value that is not a number, naming the key: nothing moves and no undo step is recorded.
-/// A null is read as the key left out.
+/// A null is refused too, and a key left out uses the active artboard.
 #[test]
 fn align_and_distribute_refuse_an_artboard_given_as_text() {
     let mut s = session();
@@ -884,11 +897,12 @@ fn align_and_distribute_refuse_an_artboard_given_as_text() {
         ("object.align", json!({"horizontal": "right", "to": "artboard", "artboard": "0"})),
         ("object.distribute", json!({"horizontal": "left", "to": "artboard", "artboard": [0]})),
         ("object.distributeSpacing", json!({"axis": "horizontal", "to": "artboard", "artboard": true})),
+        ("object.align", json!({"horizontal": "right", "to": "artboard", "artboard": null})),
     ]
     .map(|(cmd, p)| not_a_number(cmd, p, "artboard"));
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("object.align", &json!({"horizontal": "right", "to": "artboard", "artboard": null})).unwrap();
+    s.execute("object.align", &json!({"horizontal": "right", "to": "artboard"})).unwrap();
     let right = |id: NodeId| s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap().x1;
     assert_eq!([right(a), right(b), right(c)], [s.doc().unwrap().doc.artboards[0].rect.x1; 3]);
 }
@@ -930,9 +944,10 @@ fn align_and_distribute_reject_bad_params_without_changing_state() {
     }
     assert_eq!(bounds(&s), before, "nothing moved");
     assert_eq!(s.doc().unwrap().history.undo.len(), undo, "no undo step");
-    s.execute("object.align", &json!({"horizontal": null, "vertical": "top", "to": null, "bounds": null})).unwrap();
+    assert!(s.execute("object.align", &json!({"vertical": "top", "bounds": null})).is_err());
+    s.execute("object.align", &json!({"vertical": "top"})).unwrap();
     assert!(bounds(&s).iter().all(|b| b.y0 == 0.0), "aligned to the top");
-    s.execute("object.distributeSpacing", &json!({"axis": null, "spacing": null})).unwrap();
+    s.execute("object.distributeSpacing", &json!({})).unwrap();
     assert_eq!(bounds(&s).iter().map(|b| b.x0).collect::<Vec<_>>(), [0.0, 100.0, 200.0], "equal horizontal gaps");
 }
 
@@ -1086,7 +1101,11 @@ fn distribute_with_a_spacing_spaces_the_objects_from_the_key_object() {
         s.select(|_, sel| sel.key = Some(ids[1])).unwrap();
         for (line, at) in lines.into_iter().zip([[140.0, 150.0, 160.0], [160.0, 150.0, 170.0], [180.0, 150.0, 180.0]]) {
             for to in [json!("key"), json!("artboard"), json!(null)] {
-                s.execute("object.distribute", &json!({axis: line, "spacing": 10, "to": to})).unwrap();
+                let mut params = json!({axis: line, "spacing": 10});
+                if !to.is_null() {
+                    params["to"] = to.clone();
+                }
+                s.execute("object.distribute", &params).unwrap();
                 assert_eq!(starts(&s, &ids, vertical), at, "{axis} {line} to {to}: 10 pt from the key");
                 s.execute("edit.undo", &json!({})).unwrap();
             }
@@ -1351,10 +1370,18 @@ fn a_transform_that_moves_nothing_records_no_undo_step() {
     for (id, p) in calls {
         assert_eq!(s.execute(id, &p).unwrap(), json!({"ids": [a.0]}), "{id} {p}");
         assert_eq!(history(&s), before, "{id} {p}");
-        // The journal adds the frame a scale acted in, so a replay acts in the same one.
+        // The journal adds the scale frame, the rotation pivot and the guide box and guide line defaults for
+        // every transform except Move and Nudge, so replaying on another selection keeps those options.
         let mut recorded = p;
+        if !matches!(id, "object.move" | "object.nudge") {
+            recorded["guideBox"] = json!(true);
+            recorded["guideLines"] = json!(true);
+        }
         if id == "object.scale" {
             recorded["basis"] = json!("box");
+        }
+        if id == "object.rotate" {
+            recorded["pivot"] = json!("shape");
         }
         assert_eq!(s.journal.last().unwrap(), &(id.to_string(), recorded));
     }
@@ -1498,14 +1525,16 @@ fn a_string_for_an_optional_transform_number_is_an_error() {
         assert_eq!(history(&s), before, "{cmd} {p}");
         assert_eq!(bounds(&s), box0, "{cmd} {p}");
     }
-    // Numbers (and null, as when the key is left out) still work.
-    s.execute("object.setBounds", &json!({"width": 60, "height": null})).unwrap();
+    // A null is refused too; numbers and a key left out still work.
+    assert!(s.execute("object.setBounds", &json!({"width": 60, "height": null})).is_err());
+    assert_eq!(bounds(&s), box0);
+    s.execute("object.setBounds", &json!({"width": 60})).unwrap();
     assert!((bounds(&s).width() - 60.0).abs() < 1e-9);
 }
 
 /// A transform option given as text or as another value that is not true or false (`"false"`, 1)
 /// is an error naming the key, with Scale Strokes & Effects on. The object, its stroke and its undo
-/// history stay as they were, and no copy is made. False and null still work: `object.scale` with
+/// history stay as they were, and no copy is made. So is a null. False still works: `object.scale` with
 /// `strokes: false` scales the object and leaves its stroke width as it is.
 #[test]
 fn a_boolean_given_as_text_for_a_transform_is_an_error() {
@@ -1530,6 +1559,7 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
         ("object.rotate", json!({"angle": 45, "absolute": "true"}), "absolute"),
         ("object.scale", json!({"sx": 200, "strokes": "false"}), "strokes"),
         ("object.scale", json!({"sx": 200, "corners": [true]}), "corners"),
+        ("object.scale", json!({"sx": 200, "corners": null}), "corners"),
         ("object.reflect", json!({"patterns": "true"}), "patterns"),
         ("object.shear", json!({"angle": 10, "typeAreas": 1}), "typeAreas"),
         ("object.transformAgain", json!({"copy": "true"}), "copy"),
@@ -1542,7 +1572,7 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
         assert!(matches!(&r, Err(EngineError::BadParams { cmd: c, msg }) if c == cmd && *msg == want), "{cmd} {p}: {r:?}");
         assert_eq!(state(&s), before, "{cmd} {p}");
     }
-    s.execute("object.scale", &json!({"sx": 200, "strokes": false, "corners": null, "copy": false})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "strokes": false, "copy": false})).unwrap();
     let (b, w) = (bounds(&s), s.doc().unwrap().doc.node(a).unwrap().appearance.stroke_width());
     assert_eq!((b.width(), w), (100.0, before.2));
 }
@@ -1550,7 +1580,8 @@ fn a_boolean_given_as_text_for_a_transform_is_an_error() {
 /// Object Properties' opacity, Live Shape Properties' corner radius and polygon sides, and the
 /// Transform panel's reference point given as text or as another value that is not a number are an
 /// error naming the key, and so is Live Shape Properties' relative rounding given as anything but
-/// true or false; the objects and the undo history stay as they were. Numbers and null still work.
+/// true or false; the objects and the undo history stay as they were. A null is refused the same
+/// way, and numbers still work.
 #[test]
 fn object_properties_live_shapes_and_bounds_refuse_a_number_or_boolean_given_as_text() {
     let mut s = session();
@@ -1562,6 +1593,7 @@ fn object_properties_live_shapes_and_bounds_refuse_a_number_or_boolean_given_as_
         ("object.setLiveShape", json!({"ids": [a.0], "radius": "5"}), "radius"),
         ("object.setLiveShape", json!({"ids": [poly.0], "sides": "8"}), "sides"),
         ("object.setBounds", json!({"width": 40, "reference": "0"}), "reference"),
+        ("object.setBounds", json!({"width": 40, "reference": 0, "x": null}), "x"),
     ]
     .map(|(cmd, p, key)| not_a_number(cmd, p, key))
     .to_vec();
@@ -1569,14 +1601,13 @@ fn object_properties_live_shapes_and_bounds_refuse_a_number_or_boolean_given_as_
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
     s.execute("object.setProps", &json!({"id": a.0, "opacity": 50})).unwrap();
-    s.execute("object.setBounds", &json!({"width": 40, "reference": 0, "x": null})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 40, "reference": 0})).unwrap();
     let n = s.doc().unwrap().doc.node(a).unwrap().clone();
-    assert_eq!((n.opacity, n.geometric_bounds().unwrap()), (0.5, vectorcraft_geom::Rect::new(0.0, 0.0, 40.0, 20.0)));
+    assert_eq!((n.opacity, n.geometric_bounds().unwrap()), (0.5, craft_geom::Rect::new(0.0, 0.0, 40.0, 20.0)));
 }
 
 /// The shape tools' commands and the Pen's `path.create` refuse a number or an on/off option given
-/// as text or as another value of the wrong kind, naming the key, and draw nothing; null is read as
-/// the key left out.
+/// as text or as another value of the wrong kind, null included, naming the key, and draw nothing.
 #[test]
 fn shape_commands_refuse_a_number_or_boolean_given_as_text() {
     let mut s = session();
@@ -1606,6 +1637,8 @@ fn shape_commands_refuse_a_number_or_boolean_given_as_text() {
         ("shape.flare", with(&flare, "ringSeed", json!("7")), "ringSeed"),
         ("shape.spiral", with(&spiral, "decay", json!("80")), "decay"),
         ("shape.spiral", with(&spiral, "segments", json!("10")), "segments"),
+        ("shape.star", with(&star, "radius2", json!(null)), "radius2"),
+        ("shape.flare", with(&flare, "x2", json!(null)), "x2"),
     ]
     .into_iter()
     .map(|(cmd, p, key)| not_a_number(cmd, p, key))
@@ -1620,22 +1653,22 @@ fn shape_commands_refuse_a_number_or_boolean_given_as_text() {
     );
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    s.execute("shape.star", &json!({"cx": 100, "cy": 100, "radius1": 20, "radius2": null, "points": null, "rotation": null})).unwrap();
-    s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "diameter": 50, "x2": null, "seed": 7})).unwrap();
+    s.execute("shape.star", &json!({"cx": 100, "cy": 100, "radius1": 20})).unwrap();
+    s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "diameter": 50, "seed": 7})).unwrap();
     s.execute("shape.arc", &json!({"x1": 0, "y1": 0, "x2": 50, "y2": 50, "closed": false})).unwrap();
 }
 
-/// `path.create` given path data (`d`) refuses a `closed` other than true, false or null, as it does
-/// with `anchors`, and draws nothing; with true, false or null it draws the path data, which alone
-/// decides whether the path is closed.
+/// `path.create` given path data (`d`) refuses a `closed` other than true or false, as it does with
+/// `anchors`, and draws nothing; with true or false it draws the path data, which alone decides
+/// whether the path is closed.
 #[test]
 fn path_create_with_path_data_refuses_closed_given_as_text() {
     let mut s = session();
     let d = "M0 0 L10 0 L10 10";
-    let calls = [json!("true"), json!(1), json!([true])].map(|v| not_a_switch("path.create", json!({"d": d, "closed": v}), "closed"));
+    let calls = [json!("true"), json!(1), json!([true]), json!(null)].map(|v| not_a_switch("path.create", json!({"d": d, "closed": v}), "closed"));
     let wrong = not_refused(&mut s, &calls);
     assert!(wrong.is_empty(), "not refused: {wrong:#?}");
-    for closed in [json!(true), json!(false), json!(null)] {
+    for closed in [json!(true), json!(false)] {
         let id = NodeId(s.execute("path.create", &json!({"d": d, "closed": closed})).unwrap()["id"].as_u64().unwrap());
         let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
         assert_eq!((path.subpaths.len(), path.anchor_count(), path.is_closed()), (1, 3, false), "closed: {closed}");
@@ -1939,7 +1972,8 @@ fn object_properties_already_set_record_no_undo_step() {
 
 /// Object Properties refuses `visible`, `locked`, `isolate` or `knockoutShape` given as text or as
 /// another value that is not true or false, naming the key, and leaves the object and the undo
-/// history as they were. True and false still set the value, and null leaves it as it is.
+/// history as they were; so is a null. True and false still set the value, and a key left out
+/// leaves it as it is.
 #[test]
 fn object_properties_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -1952,6 +1986,7 @@ fn object_properties_refuse_a_boolean_given_as_text() {
     for (key, p) in [
         ("visible", json!({"id": a.0, "visible": "false"})),
         ("locked", json!({"id": a.0, "locked": "true"})),
+        ("locked", json!({"id": a.0, "locked": null})),
         ("isolate", json!({"id": a.0, "opacity": 50, "isolate": 1})),
         ("knockoutShape", json!({"id": a.0, "knockoutShape": [true]})),
     ] {
@@ -1960,7 +1995,7 @@ fn object_properties_refuse_a_boolean_given_as_text() {
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{p}: {r:?}");
         assert_eq!((history(&s), props(&s)), before, "{p}");
     }
-    s.execute("object.setProps", &json!({"id": a.0, "visible": false, "locked": null, "isolate": true, "knockoutShape": null})).unwrap();
+    s.execute("object.setProps", &json!({"id": a.0, "visible": false, "isolate": true})).unwrap();
     assert_eq!(props(&s), (false, false, true, false));
 }
 
@@ -2089,7 +2124,7 @@ fn pen_click_on_a_selected_path_adds_an_anchor_unless_disabled() {
 /// Pen interactions exercised through the real preview/commit and undo machinery.
 mod pen_interactions {
     use super::*;
-    use vectorcraft_geom::{AnchorKind, PathData, Point};
+    use craft_geom::{AnchorKind, PathData, Point};
     use vectorcraft_tools::{Cursor, Mods};
 
     fn gesture(s: &mut Session, pts: &[(f64, f64)], mods: Mods, v: ViewInfo) {
@@ -2240,7 +2275,7 @@ mod pen_interactions {
         let moved = path(&s, id);
         let last = moved.subpaths[0].anchors[1];
         assert_eq!(last.h_in, before.subpaths[0].anchors[1].h_in);
-        assert_eq!(last.h_out, last.p + vectorcraft_geom::constrain_angle(Point::new(243.0, 353.0) - last.p, 45.0));
+        assert_eq!(last.h_out, last.p + craft_geom::constrain_angle(Point::new(243.0, 353.0) - last.p, 45.0));
         assert_eq!(moved.to_bezpath(), before.to_bezpath());
         assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "all previews are one undo step");
         s.execute("edit.undo", &json!({})).unwrap();
@@ -2289,7 +2324,7 @@ mod pen_interactions {
         let a = extended.subpaths[0].anchors[2];
         assert_eq!(a.p, Point::new(320.0, 450.0));
         assert_eq!(a.h_in, Point::new(290.0, 430.0), "Alt freezes the incoming handle and Space translates it");
-        assert_eq!(a.h_out, a.p + vectorcraft_geom::constrain_angle(Point::new(380.0, 490.0) - a.p, 45.0));
+        assert_eq!(a.h_out, a.p + craft_geom::constrain_angle(Point::new(380.0, 490.0) - a.p, 45.0));
         assert_eq!(a.kind, AnchorKind::Corner);
         assert!(!s.in_interaction());
         assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
@@ -2454,8 +2489,8 @@ fn direct_selection_moves_one_anchor() {
     s.pointer(&PointerEvent::new(PointerKind::Drag, 90.0, 90.0), v).unwrap();
     s.pointer(&PointerEvent::new(PointerKind::Up, 90.0, 90.0), v).unwrap();
     let p = s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().clone();
-    assert_eq!(p.subpaths[0].anchors[0].p, vectorcraft_geom::Point::new(90.0, 90.0));
-    assert_eq!(p.subpaths[0].anchors[1].p, vectorcraft_geom::Point::new(200.0, 100.0));
+    assert_eq!(p.subpaths[0].anchors[0].p, craft_geom::Point::new(90.0, 90.0));
+    assert_eq!(p.subpaths[0].anchors[1].p, craft_geom::Point::new(200.0, 100.0));
 }
 
 /// #1816: with Snap to Grid on, a dragged anchor lands on the grid's subdivisions, not on whole
@@ -2475,7 +2510,7 @@ fn direct_selection_snaps_anchors_to_the_grid() {
     let p = s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().clone();
     let moved = p.subpaths[0].anchors[0].p;
     assert!(on_grid(moved.x) && on_grid(moved.y), "anchor at {moved:?}, grid step {step}");
-    assert_eq!(p.subpaths[0].anchors[1].p, vectorcraft_geom::Point::new(201.0, 101.0));
+    assert_eq!(p.subpaths[0].anchors[1].p, craft_geom::Point::new(201.0, 101.0));
 }
 
 /// #2054: with Snap to Grid on, a bounding-box handle dragged with the Selection tool or the Free
@@ -2579,7 +2614,7 @@ fn direct_selection_drags_segments() {
     drag(&mut s, (200.0, 125.0), (200.0, 85.0));
     let sp = s.doc().unwrap().doc.node(arch).unwrap().path_data().unwrap().subpaths[0].clone();
     let (a, b) = (sp.anchors[0], sp.anchors[1]);
-    assert_eq!((a.p, b.p), (vectorcraft_geom::Point::new(100.0, 200.0), vectorcraft_geom::Point::new(300.0, 200.0)), "the anchors stay");
+    assert_eq!((a.p, b.p), (craft_geom::Point::new(100.0, 200.0), craft_geom::Point::new(300.0, 200.0)), "the anchors stay");
     assert!(a.h_out.y < 100.0 && b.h_in.y < 100.0, "the curve bent up: {a:?} {b:?}");
     assert_eq!(steps(&s), before + 1);
     // The square's top edge, 40 up: its two anchors move, the bottom two stay.
@@ -3420,7 +3455,7 @@ fn flare_tool_two_step_gesture_is_one_undo() {
 /// center and the rings as they are.
 #[test]
 fn flare_rotation_turns_only_the_rays() {
-    use vectorcraft_geom::Affine;
+    use craft_geom::Affine;
     let mut s = session();
     let parts = |s: &mut Session, rotation: f64| {
         let p = json!({"cx": 200, "cy": 200, "diameter": 60, "rays": 9, "rings": 4, "x2": 400, "y2": 300, "seed": 3, "rotation": rotation});
@@ -3533,8 +3568,8 @@ fn flare_counts_are_whole_numbers() {
     assert!(s.execute("shape.flare", &json!({"cx": 100, "cy": 100, "rays": 2.5})).is_err());
 }
 
-/// `shape.flare` given only one of `x2` and `y2`, the other left out or null, refuses the call
-/// naming the missing one, draws nothing and adds no undo step.
+/// `shape.flare` given only one of `x2` and `y2`, the other left out, refuses the call naming the
+/// missing one, draws nothing and adds no undo step. A null one is refused as not a number.
 #[test]
 fn flare_requires_both_endpoint_coordinates() {
     let mut s = session();
@@ -3543,37 +3578,30 @@ fn flare_requires_both_endpoint_coordinates() {
         (st.doc.node_count(), st.history.undo.len(), st.history.redo.len())
     };
     let before = state(&s);
-    for (p, key) in [
-        (json!({"cx": 100, "cy": 100, "x2": 300}), "y2"),
-        (json!({"cx": 100, "cy": 100, "x2": 300, "y2": null}), "y2"),
-        (json!({"cx": 100, "cy": 100, "y2": 300}), "x2"),
-        (json!({"cx": 100, "cy": 100, "x2": null, "y2": 300}), "x2"),
+    for (p, msg) in [
+        (json!({"cx": 100, "cy": 100, "x2": 300}), "missing number `y2`"),
+        (json!({"cx": 100, "cy": 100, "x2": 300, "y2": null}), "`y2` must be a number, not null"),
+        (json!({"cx": 100, "cy": 100, "y2": 300}), "missing number `x2`"),
+        (json!({"cx": 100, "cy": 100, "x2": null, "y2": 300}), "`x2` must be a number, not null"),
     ] {
         let err = s.execute("shape.flare", &p).expect_err(&p.to_string()).to_string();
-        assert_eq!(err, format!("invalid parameters for `shape.flare`: missing number `{key}`"), "{p}");
+        assert_eq!(err, format!("invalid parameters for `shape.flare`: {msg}"), "{p}");
         assert_eq!(state(&s), before, "{p}");
     }
 }
 
-/// `shape.flare` with neither `x2` nor `y2` (left out or null) places the rings' end point from
-/// `pathLength` and `direction`; with both it uses them.
+/// `shape.flare` with neither `x2` nor `y2` places the rings' end point from `pathLength` and
+/// `direction`; with both it uses them.
 #[test]
-fn flare_omitted_or_null_endpoint_coordinates_use_path_fallback() {
+fn flare_omitted_endpoint_coordinates_use_path_fallback() {
     let mut s = session();
     let mut end = |p: serde_json::Value| {
         let id = NodeId(s.execute("shape.flare", &p).unwrap()["id"].as_u64().unwrap());
         let spec = flare_settings(&s.doc().unwrap().doc, id).expect("a flare");
         Point::new(spec.params["x2"].as_f64().unwrap(), spec.params["y2"].as_f64().unwrap())
     };
-    for p in [
-        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0}),
-        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "x2": null}),
-        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "y2": null}),
-        json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "x2": null, "y2": null}),
-    ] {
-        let e = end(p.clone());
-        assert!((e.x - 300.0).abs() < 1e-9 && (e.y - 100.0).abs() < 1e-9, "{p}: {e:?}");
-    }
+    let e = end(json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0}));
+    assert!((e.x - 300.0).abs() < 1e-9 && (e.y - 100.0).abs() < 1e-9, "{e:?}");
     assert_eq!(end(json!({"cx": 100, "cy": 100, "pathLength": 200, "direction": 0, "x2": 40, "y2": 70})), Point::new(40.0, 70.0));
 }
 
@@ -3777,7 +3805,7 @@ fn ellipse_anchors_draw_that_many_anchors_on_the_ellipse() {
         assert!(sp.closed, "{n}");
         assert_eq!(sp.anchors.len() as u64, n);
         for a in &sp.anchors {
-            assert_eq!(a.kind, vectorcraft_geom::AnchorKind::Smooth, "{n}");
+            assert_eq!(a.kind, craft_geom::AnchorKind::Smooth, "{n}");
             let on = ((a.p.x - c.x) / rx).powi(2) + ((a.p.y - c.y) / ry).powi(2);
             assert!((on - 1.0).abs() < 0.01, "{n}: {:?} is off the ellipse ({on})", a.p);
         }
@@ -3886,7 +3914,7 @@ fn reshape_open_path(s: &mut Session, anchors: Value) -> NodeId {
 }
 
 /// The anchors of the path's first subpath.
-fn reshape_anchors(s: &Session, id: NodeId) -> Vec<vectorcraft_geom::Anchor> {
+fn reshape_anchors(s: &Session, id: NodeId) -> Vec<craft_geom::Anchor> {
     s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].anchors.to_vec()
 }
 
@@ -3908,12 +3936,13 @@ fn reshape_of_an_end_stretches_an_open_path_to_its_other_end() {
     s.execute("path.reshape", &json!({"id": id.0, "x": 300.0, "y": 80.0, "dx": 20.0, "dy": 50.0})).unwrap();
     let after = reshape_anchors(&s, id);
     assert_eq!(after.len(), 6);
-    let moved: Vec<vectorcraft_geom::Vec2> = after.iter().zip(&before).map(|(a, b)| a.p - b.p).collect();
-    assert_eq!(moved[0], vectorcraft_geom::Vec2::ZERO, "the other end stays in place: {moved:?}");
+    let moved: Vec<craft_geom::Vec2> = after.iter().zip(&before).map(|(a, b)| a.p - b.p).collect();
+    assert_eq!(moved[0], craft_geom::Vec2::ZERO, "the other end stays in place: {moved:?}");
     for (i, m) in moved.iter().enumerate() {
         let share = reshape_share(i as f64 / 5.0);
         assert!((m.x - 20.0 * share).abs() < 1e-9 && (m.y - 50.0 * share).abs() < 1e-9, "anchor {i} takes {share} of the drag: {moved:?}");
     }
+    assert_eq!(moved.len(), 6, "{moved:?}");
     assert!(moved.windows(2).all(|w| w[0].y < w[1].y), "each anchor moves less than the one after it: {moved:?}");
     // The path has no handles, and gets none.
     assert!(after.iter().all(|a| a.h_in == a.p && a.h_out == a.p), "{after:?}");
@@ -4021,7 +4050,7 @@ fn reshape_keeps_smooth_anchors_on_both_sides_of_the_grabbed_one_in_line() {
     let before = reshape_anchors(&s, id);
     s.execute("path.reshape", &json!({"id": id.0, "x": 250.0, "y": 0.0, "dx": 35.0, "dy": -80.0})).unwrap();
     let a = reshape_anchors(&s, id);
-    let drag = vectorcraft_geom::Vec2::new(35.0, -80.0);
+    let drag = craft_geom::Vec2::new(35.0, -80.0);
     assert_eq!((a[2].p - before[2].p, a[2].h_in - before[2].h_in, a[2].h_out - before[2].h_out), (drag, drag, drag));
     for i in [1, 3] {
         let (to_in, to_out) = (a[i].h_in - a[i].p, a[i].h_out - a[i].p);
@@ -4107,7 +4136,7 @@ fn reshape_of_a_closed_path_selected_whole_moves_all_of_it() {
     s.execute("path.reshape", &json!({"id": r.0, "x": 0.0, "y": 0.0, "dx": 15.0, "dy": -40.0, "focal": []})).unwrap();
     let after = s.doc().unwrap().doc.node(r).unwrap().path_data().unwrap().clone();
     assert_eq!(after.anchor_count(), before.anchor_count(), "a grab on an anchor adds none");
-    let drag = vectorcraft_geom::Vec2::new(15.0, -40.0);
+    let drag = craft_geom::Vec2::new(15.0, -40.0);
     for ((_, _, a), (_, _, b)) in after.anchors().zip(before.anchors()) {
         assert_eq!((a.p - b.p, a.h_in - b.h_in, a.h_out - b.h_out), (drag, drag, drag), "{after:?}");
     }
@@ -4438,7 +4467,7 @@ fn reshape_tool_shift_drag_from_an_anchor_that_is_not_highlighted_moves_only_it(
 fn reshape_tool_click_on_a_curved_segment_highlights_the_anchor_it_adds() {
     // Points on the curve from 0 to 300, away from its anchors, each clicked from off it on a
     // new copy of the path.
-    let c = vectorcraft_geom::CubicBez::new(Point::new(0.0, 0.0), Point::new(40.0, -90.0), Point::new(230.0, 110.0), Point::new(300.0, 0.0));
+    let c = craft_geom::CubicBez::new(Point::new(0.0, 0.0), Point::new(40.0, -90.0), Point::new(230.0, 110.0), Point::new(300.0, 0.0));
     for k in 1..60 {
         let t = 0.05 + 0.015 * f64::from(k);
         for off in [(0.3, -0.2), (-2.1, 1.7), (2.6, 2.2)] {
@@ -4454,7 +4483,7 @@ fn reshape_tool_click_on_a_curved_segment_highlights_the_anchor_it_adds() {
             );
             s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
             s.select_tool("reshape", ViewInfo::default()).unwrap();
-            let q = vectorcraft_geom::ParamCurve::eval(&c, t);
+            let q = craft_geom::ParamCurve::eval(&c, t);
             reshape_gesture(&mut s, (q.x + off.0, q.y + off.1), (q.x + off.0, q.y + off.1), false);
             let a = reshape_anchors(&s, id);
             assert_eq!(a.len(), 4, "t {t}, {off:?}");
@@ -4492,7 +4521,7 @@ fn graph_tool_drag_creates_a_graph_and_asks_for_data() {
     assert_eq!(st.history.undo.len(), undo_before + 1);
     let g = st.doc.node(st.selection.objects[0]).unwrap();
     assert_eq!(g.extras().graph.as_ref().unwrap().kind, vectorcraft_doc::GraphKind::Pie);
-    assert_eq!(g.extras().graph.as_ref().unwrap().rect, vectorcraft_geom::Rect::new(100.0, 100.0, 300.0, 250.0));
+    assert_eq!(g.extras().graph.as_ref().unwrap().rect, craft_geom::Rect::new(100.0, 100.0, 300.0, 250.0));
 }
 
 #[test]
@@ -4549,7 +4578,7 @@ fn object_mosaic_tiles_follow_the_image_colours() {
 /// tiles as it resizes the image's bounds, and spacing is measured at the mean length of the image's sides.
 #[test]
 fn object_mosaic_tiles_of_a_distorted_image_follow_its_corners() {
-    use vectorcraft_geom::Point;
+    use craft_geom::Point;
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
     s.execute("paint.setFill", &json!({"color": "#ff0000", "ids": [a.0]})).unwrap();
@@ -4644,17 +4673,18 @@ fn object_mosaic_refuses_a_size_or_spacing_given_as_text() {
         (json!({"columns": 2, "height": "50 pt"}), "`height` must be a number, not \"50 pt\""),
         (json!({"spacingX": "4"}), "`spacingX` must be a number, not \"4\""),
         (json!({"spacingY": [4]}), "`spacingY` must be a number, not [4]"),
+        (json!({"spacingX": null}), "`spacingX` must be a number, not null"),
     ] {
         let r = s.execute("object.createObjectMosaic", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");
         assert_eq!(undo(&s), before, "{p}");
     }
-    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "width": 200, "spacingX": null})).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "width": 200})).unwrap();
     assert_eq!(r["tiles"], json!(2));
 }
 
 /// Gray or Delete Raster given as text or as another value that is not true or false is an error naming the key. No
-/// mosaic is made and the image stays. True and null still work.
+/// mosaic is made and the image stays; so is a null. True still works.
 #[test]
 fn object_mosaic_refuses_a_boolean_given_as_text() {
     let mut s = session();
@@ -4670,12 +4700,13 @@ fn object_mosaic_refuses_a_boolean_given_as_text() {
         (json!({"columns": 2, "gray": 1}), "`gray` must be true or false"),
         (json!({"deleteRaster": "false"}), "`deleteRaster` must be true or false"),
         (json!({"deleteRaster": [true]}), "`deleteRaster` must be true or false"),
+        (json!({"deleteRaster": null}), "`deleteRaster` must be true or false"),
     ] {
         let r = s.execute("object.createObjectMosaic", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");
         assert_eq!((undo(&s), images(&s)), before, "{p}");
     }
-    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "gray": true, "deleteRaster": null})).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "gray": true})).unwrap();
     assert_eq!((r["tiles"].clone(), images(&s)), (json!(2), 1));
 }
 
@@ -4788,12 +4819,13 @@ fn object_mosaic_refuses_a_bad_ratio_side_size_or_switch() {
         (json!({"useRatio": "true"}), "`useRatio` must be one of \"width\", \"height\", true, false or null"),
         (json!({"useRatio": 1}), "`useRatio` must be one of \"width\", \"height\", true, false or null"),
         (json!({"percentages": 1}), "`percentages` must be true or false"),
+        (json!({"percentages": null}), "`percentages` must be true or false"),
     ] {
         let r = s.execute("object.createObjectMosaic", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");
         assert_eq!(undo(&s), before, "{p}");
     }
-    let r = s.execute("object.createObjectMosaic", &json!({"constrain": null, "useRatio": null, "percentages": null})).unwrap();
+    let r = s.execute("object.createObjectMosaic", &json!({"constrain": null, "useRatio": null})).unwrap();
     assert_eq!(r["tiles"], json!(100));
 }
 
@@ -5138,20 +5170,22 @@ fn malformed_ids_are_refused_by_commands_that_default_to_the_selection() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// An omitted or null `id` still means the selection, and an object id names that object.
-/// `effect.apply` with the effect given as `id` (its older key) still applies it to the selection,
-/// as one undo step.
+/// An omitted `id` still means the selection, a null one is refused, and an object id names that
+/// object. `effect.apply` with the effect given as `id` (its older key) still applies it to the
+/// selection, as one undo step.
 #[test]
 fn an_omitted_id_still_means_the_selection_and_effect_apply_takes_an_effect_as_id() {
     let mut s = session();
     let a = rect(&mut s, 100.0, 100.0, 80.0, 60.0);
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
-    for p in [json!({}), json!({"id": null}), json!({"id": a.0})] {
+    for p in [json!({}), json!({"id": a.0})] {
         assert_eq!(s.execute("layer.locate", &p).unwrap()["id"], a.0, "{p}");
     }
-    for p in [json!({"unnamed": true}), json!({"id": null, "unnamed": true}), json!({"id": a.0, "unnamed": true})] {
+    for p in [json!({"unnamed": true}), json!({"id": a.0, "unnamed": true})] {
         assert_eq!(s.execute("css.export", &p).unwrap()["rules"], 1, "{p}");
     }
+    assert!(s.execute("layer.locate", &json!({"id": null})).is_err());
+    assert!(s.execute("css.export", &json!({"id": null, "unnamed": true})).is_err());
     let undo = s.doc().unwrap().history.undo.len();
     let r = s.execute("effect.apply", &json!({"id": "stylize.dropShadow"})).unwrap();
     assert_eq!(r["ids"], json!([a.0]));
@@ -5282,6 +5316,27 @@ fn path_commands_reject_bad_anchors_before_modifying_geometry() {
     assert_eq!(s.doc().unwrap().history.undo.len(), history);
     s.execute("path.setAnchors", &json!({"id": a.0, "subpaths": [{"anchors": [{"x": 0, "y": 0}, {"x": 30, "y": 40}], "closed": false}]})).unwrap();
     assert_eq!(s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().anchor_count(), 2);
+}
+
+/// `path.setAnchors` refuses points past the canvas whether the path is selected, unselected, or
+/// selected only by anchors that the new points no longer have.
+#[test]
+fn set_anchors_refuses_points_past_the_canvas_on_any_path() {
+    let far = json!([{"anchors": [{"x": 0, "y": 0}, {"x": 5.0e6, "y": 0}], "closed": false}]);
+    for selection in ["none", "whole", "lost anchor"] {
+        let mut s = session();
+        let a = rect(&mut s, 10.0, 20.0, 50.0, 30.0);
+        match selection {
+            "none" => s.execute("select.none", &json!({})).unwrap(),
+            "lost anchor" => s.execute("select.anchors", &json!({"id": a.0, "anchors": [[0, 3]], "mode": "set"})).unwrap(),
+            _ => Value::Null,
+        };
+        let points = s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().subpaths.clone();
+        let history = s.doc().unwrap().history.undo.len();
+        assert!(s.execute("path.setAnchors", &json!({"id": a.0, "subpaths": far})).is_err(), "{selection}");
+        assert_eq!(s.doc().unwrap().doc.node(a).unwrap().path_data().unwrap().subpaths, points, "{selection}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), history, "{selection}");
+    }
 }
 
 /// #1163: `file.list` lists a folder's files and folders by name, held to the automation read root

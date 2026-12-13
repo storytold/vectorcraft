@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
     Appearance, AppearanceItem, CharStyle, Dash, Document, FillLayer, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeId, NodeKind, StrokeAlign,
     StrokeLayer, TextKind, TextObject,
 };
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_svg::{ExportOptions, ObjectIds, SizeUnit, Styling, export, import, import_with_report};
 
 fn doc_with(nodes: Vec<Node>) -> Document {
@@ -433,7 +433,7 @@ fn scaled_text_roundtrips_at_the_size_it_draws() {
 #[test]
 fn text_on_path_roundtrip() {
     let mut d = Document::new(200.0, 200.0);
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     let mut t = TextObject::point(Point::new(0.0, 0.0), "On a curve", CharStyle { size: 14.0, ..CharStyle::default() });
@@ -454,12 +454,12 @@ fn text_on_path_roundtrip() {
 /// end of its span, wrapped on a closed path. It reads back drawn where it was.
 #[test]
 fn aligned_text_on_path_anchors_within_its_span() {
+    use craft_geom::Shape;
     use vectorcraft_doc::Justify;
-    use vectorcraft_geom::Shape;
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
-    let circle = vectorcraft_geom::kurbo::Circle::new((100.0, 100.0), 60.0).to_path(0.01);
+    let circle = craft_geom::kurbo::Circle::new((100.0, 100.0), 60.0).to_path(0.01);
     let drawn = |t: &TextObject| t.xf.transform_rect_bbox(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
     for (path, start, justify, offset) in [
         (&curve, 0.25, Justify::Center, "62.5%"),
@@ -488,7 +488,7 @@ fn aligned_text_on_path_anchors_within_its_span() {
 /// reads back starting there, with the same characters drawn.
 #[test]
 fn text_on_an_open_path_starting_before_it_round_trips() {
-    let mut line = vectorcraft_geom::BezPath::new();
+    let mut line = craft_geom::BezPath::new();
     line.move_to((0.0, 100.0));
     line.line_to((200.0, 100.0));
     let mut d = Document::new(200.0, 200.0);
@@ -513,7 +513,7 @@ fn text_on_an_open_path_starting_before_it_round_trips() {
 /// outlines (#429).
 #[test]
 fn text_on_path_options_svg_cannot_express_are_outlined() {
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     for set in [0, 1, 2] {
@@ -538,7 +538,7 @@ fn text_on_path_options_svg_cannot_express_are_outlined() {
 #[test]
 fn text_on_path_effects_svg_cannot_express_are_outlined() {
     use vectorcraft_doc::PathEffect;
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     for effect in PathEffect::ALL {
@@ -565,7 +565,7 @@ fn text_on_path_effects_svg_cannot_express_are_outlined() {
 #[test]
 fn text_outlined_for_svg_keeps_an_accessible_name() {
     use vectorcraft_doc::PathEffect;
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     let style = || CharStyle { size: 14.0, ..CharStyle::default() };
@@ -623,7 +623,7 @@ fn text_outlined_for_svg_keeps_an_accessible_name() {
 /// hang, it stays a `<textPath>`.
 #[test]
 fn text_on_path_with_hanging_punctuation_is_outlined() {
-    let mut curve = vectorcraft_geom::BezPath::new();
+    let mut curve = craft_geom::BezPath::new();
     curve.move_to((20.0, 150.0));
     curve.curve_to((60.0, 40.0), (140.0, 40.0), (180.0, 150.0));
     for (text, optical, roman, live) in [

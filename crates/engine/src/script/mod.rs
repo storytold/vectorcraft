@@ -485,6 +485,7 @@ fn engine_heap() -> usize {
 
 /// The state a script changes that a rollback puts back.
 struct World {
+    swatch_renames: crate::swatch_state::Notifications,
     docs: Vec<DocState>,
     active: Option<usize>,
     paint: PaintDefaults,
@@ -501,6 +502,9 @@ struct World {
     pending_paint: Option<crate::Paint>,
     choices: Choices,
     journal: Journal,
+    /// The Concept to Vector jobs, and the number of the first job made after the run started.
+    concept_jobs: std::collections::VecDeque<cmd::conceptvector::Job>,
+    concept_from: u64,
     /// The preferences when the run started.
     start_prefs: crate::Prefs,
     /// The Caps Lock state when the run started.
@@ -521,6 +525,7 @@ struct Choices {
     select_similar: &'static str,
     recent_urls: Vec<String>,
     gradient_stop: Option<(usize, cmd::gradient::StopOwner)>,
+    gradient_mid: Option<(usize, cmd::gradient::StopOwner)>,
     freeform_point: Option<(usize, cmd::gradient::StopOwner)>,
     active_appearance_item: Option<cmd::appearance::ActiveItem>,
     envelope_defaults: Option<(vectorcraft_doc::live::EnvelopeOptions, f64)>,
@@ -537,6 +542,7 @@ impl Choices {
             select_similar: s.select_similar,
             recent_urls: s.recent_urls.clone(),
             gradient_stop: s.gradient_stop,
+            gradient_mid: s.gradient_mid,
             freeform_point: s.freeform_point,
             active_appearance_item: s.active_appearance_item.clone(),
             envelope_defaults: s.envelope_defaults,
@@ -552,6 +558,7 @@ impl Choices {
         s.select_similar = self.select_similar;
         s.recent_urls = self.recent_urls;
         s.gradient_stop = self.gradient_stop;
+        s.gradient_mid = self.gradient_mid;
         s.freeform_point = self.freeform_point;
         s.active_appearance_item = self.active_appearance_item;
         s.envelope_defaults = self.envelope_defaults;
@@ -567,6 +574,7 @@ impl Choices {
         swap(&mut self.select_similar, &mut s.select_similar);
         swap(&mut self.recent_urls, &mut s.recent_urls);
         swap(&mut self.gradient_stop, &mut s.gradient_stop);
+        swap(&mut self.gradient_mid, &mut s.gradient_mid);
         swap(&mut self.freeform_point, &mut s.freeform_point);
         swap(&mut self.active_appearance_item, &mut s.active_appearance_item);
         swap(&mut self.envelope_defaults, &mut s.envelope_defaults);
@@ -613,8 +621,10 @@ impl World {
         for st in &mut docs {
             st.history.undo.clear();
             st.history.redo.clear();
+            st.history.start_swatch_prefix();
         }
         Self {
+            swatch_renames: s.swatch_renames.working(),
             docs,
             active: s.active,
             paint: s.paint.clone(),
@@ -631,6 +641,8 @@ impl World {
             pending_paint: s.pending_paint.clone(),
             choices: Choices::of(s),
             journal: Journal::default(),
+            concept_jobs: s.concept_jobs_snapshot(),
+            concept_from: s.next_concept_job(),
             start_prefs: s.prefs.clone(),
             start_caps_lock: s.caps_lock,
         }
@@ -639,6 +651,7 @@ impl World {
     /// Exchanges this state with the session's.
     fn swap(&mut self, s: &mut Session) {
         use std::mem::swap;
+        swap(&mut self.swatch_renames, &mut s.swatch_renames);
         swap(&mut self.docs, &mut s.docs);
         swap(&mut self.active, &mut s.active);
         swap(&mut self.paint, &mut s.paint);
@@ -655,6 +668,7 @@ impl World {
         swap(&mut self.pending_paint, &mut s.pending_paint);
         self.choices.swap(s);
         swap(&mut self.journal, &mut s.journal);
+        s.swap_concept_jobs(&mut self.concept_jobs);
     }
 }
 
@@ -680,6 +694,7 @@ struct SavedDoc {
 /// What one command may need to put back when it fails inside a run: the state of [`World`] the
 /// command can reach.
 pub(crate) struct Savepoint {
+    swatch_renames: crate::swatch_state::Notifications,
     docs: Vec<SavedDoc>,
     active: Option<usize>,
     paint: PaintDefaults,
@@ -696,6 +711,7 @@ pub(crate) struct Savepoint {
     pending_paint: Option<crate::Paint>,
     choices: Choices,
     journal: usize,
+    concept_jobs: std::collections::VecDeque<cmd::conceptvector::Job>,
     /// The plug-in events queued before the command ([`Session::plugin_events_mark`]).
     plugin_events: u64,
 }
@@ -717,6 +733,7 @@ impl Savepoint {
             })
             .collect();
         Self {
+            swatch_renames: s.swatch_renames.clone(),
             docs,
             active: s.active,
             paint: s.paint.clone(),
@@ -732,6 +749,7 @@ impl Savepoint {
             pending_paint: s.pending_paint.clone(),
             choices: Choices::of(s),
             journal: s.journal.len(),
+            concept_jobs: s.concept_jobs_snapshot(),
             plugin_events: s.plugin_events_mark(),
         }
     }
@@ -768,6 +786,7 @@ impl Savepoint {
             };
             docs.push(state);
         }
+        s.swatch_renames = self.swatch_renames;
         s.docs = docs;
         s.active = self.active;
         s.paint = self.paint;
@@ -787,6 +806,7 @@ impl Savepoint {
         s.pending_paint = self.pending_paint;
         self.choices.put(s);
         s.journal.truncate(self.journal);
+        s.restore_concept_jobs(self.concept_jobs);
         // The documents the command opened are closed again: plug-ins are not told of them.
         s.forget_plugin_opens_since(self.plugin_events);
         s.sync_front_profiles();
@@ -818,6 +838,10 @@ struct Host {
     /// A command ran a Copy or Cut ([`Session::copies`]), also inside a batch or an action, and
     /// the run kept it.
     copied: Cell<bool>,
+    /// The SVG of what the run's last kept Copy or Cut put on the clipboard would name a linked
+    /// image's file outside the read roots the run came in ([`Session::clipboard_svg_refused`]),
+    /// decided when the Copy or Cut ran.
+    copy_svg_refused: Cell<bool>,
     /// The run's number in its session, and the script's name, which its console lines carry.
     run: u64,
     name: Arc<str>,
@@ -1406,7 +1430,7 @@ fn note_ids(s: &mut Session) {
 /// it, for a result that cannot cross to the script.
 fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value, u64, u64, Option<Savepoint>)> {
     raise_ids(s);
-    s.script_style_trail = StyleTrail::start(s);
+    s.script_style_trail = StyleTrail::start(s, dom::holds_resources(host));
     let mutating = waits_for_tool_edit(id);
     // Inside an object-model call's own savepoint ([`dom`]), that savepoint puts a failure back. A
     // query that fills the clipboard (`clipboard.importSvg`) takes one too, for the clipboard.
@@ -1439,6 +1463,8 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
     match r {
         Ok(v) => {
             note_ids(s);
+            // A command that is not a batch, such as `edit.undo`, notes the resources it removed too.
+            note_resources(s);
             let (mut objects, mut bytes) = (0, 0);
             for st in &s.docs {
                 match before.iter().find(|(uid, ..)| *uid == st.uid) {
@@ -1458,7 +1484,7 @@ fn step(s: &mut Session, host: &Host, id: &str, params: &Value) -> Result<(Value
             Ok((v, objects, bytes, save))
         }
         Err(e) => {
-            s.script_style_trail = StyleTrail::default();
+            s.script_style_trail = StyleTrail { resources_scanned: s.script_style_trail.resources_scanned, ..Default::default() };
             if let Some(save) = save
                 && !save.restore(s)
             {
@@ -1477,13 +1503,17 @@ fn vc_run(host: &Rc<Host>, args: Vec<Data>) -> std::result::Result<Data, HostErr
     let id = id.clone();
     let params = match args.get(1) {
         None | Some(Data::Undefined) => json!({}),
+        // The interpreter leaves out a property set to `undefined` at every depth (`read_plain` in
+        // vectorcraft-js), so the command takes its default; an explicit `null` stays null.
         Some(d @ Data::Object(_)) => to_json(d),
         Some(_) => return Err(HostError::Type(PARAMS_NOT_OBJECT.to_string())),
     };
     let bytes = args.iter().map(data_size).sum();
     host.charge_call(bytes)?;
     bump(&host.counts.vc_run);
-    command(host, &id, &params)
+    let r = command(host, &id, &params);
+    dom::forget_removed(host)?;
+    r
 }
 
 /// Runs command `id` for the script as `vc.run` does, its call already charged: it joins the run's
@@ -1515,6 +1545,12 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
         let mut s = session.borrow_mut();
         (s.copies, step(&mut s, host, id, params))
     };
+    // The resource names a failed command's steps compared are still charged, before its error is
+    // given.
+    if r.is_err() {
+        dom::keep_scanned(host);
+        dom::charge_scanned(host)?;
+    }
     // Only commands that exist are timed, so the table holds at most one row per command.
     if let (Some(started), Some(spec)) = (started, crate::find_command(id)) {
         let nanos = started.elapsed().as_nanos();
@@ -1555,6 +1591,9 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
     // A Copy or Cut counts for the run only once what it put on the clipboard is kept.
     if s.copies != copies {
         host.copied.set(true);
+        // The run's slices run in the scope `script.run` came in, so its read roots are in force
+        // here; the desktop app offers the clipboard to other apps after the run, outside them.
+        host.copy_svg_refused.set(s.clipboard_svg_refused());
     }
     drop(s);
     dom::after_command(host, before);
@@ -1565,8 +1604,11 @@ fn command_crossing(host: &Host, id: &str, params: &Value, cross: bool) -> std::
         dom::after_kept_command(host);
         seen?;
     } else {
+        dom::keep_scanned(host);
         session.borrow_mut().script_style_trail = StyleTrail::default();
     }
+    // The resource names the command's steps compared are charged whoever ran it.
+    dom::charge_scanned(host)?;
     crossed.map(|data| (data, value))
 }
 
@@ -1577,19 +1619,28 @@ pub(crate) type StyleLists =
 /// What the steps of a command a script runs did to the documents' style lists
 /// ([`note_style_lists`]): each open document's lists as the last step left them, the styles a step
 /// removed or renamed (a document's uid, whether it is a paragraph style, and the name), and the
-/// documents a step reverted.
-#[derive(Default)]
+/// documents a step reverted. It also holds each open document as the last step left it, and the
+/// swatches, symbols, graphic styles and brushes a step removed or renamed.
+#[derive(Clone, Default)]
 pub(crate) struct StyleTrail {
     lists: Vec<StyleLists>,
     pub(crate) gone: std::collections::HashSet<(u64, bool, String)>,
     pub(crate) reverted: Vec<u64>,
+    /// Whether the run holds resource objects, so that the steps note what they remove.
+    watch_resources: bool,
+    docs: Vec<(u64, Arc<crate::Document>)>,
+    pub(in crate::script) resources_gone: std::collections::HashSet<(u64, dom::ResourceKind, String)>,
+    /// The resource names the steps compared, charged to the run with the check that follows.
+    pub(crate) resources_scanned: u64,
 }
 
 impl StyleTrail {
-    /// A trail that starts from the documents' style lists now.
-    fn start(s: &Session) -> Self {
+    /// A trail that starts from the documents' style lists now, and from the documents themselves
+    /// when `watch_resources`.
+    fn start(s: &Session, watch_resources: bool) -> Self {
         let lists = s.docs.iter().map(|st| (st.uid, st.reverts, st.doc.char_styles.clone(), st.doc.para_styles.clone())).collect();
-        StyleTrail { lists, ..Default::default() }
+        let docs = if watch_resources { s.docs.iter().map(|st| (st.uid, st.doc.clone())).collect() } else { Vec::new() };
+        StyleTrail { lists, docs, watch_resources, ..Default::default() }
     }
 }
 
@@ -1622,6 +1673,32 @@ pub(crate) fn note_style_lists(s: &mut Session) {
             }
         }
         *last = (st.uid, st.reverts, c.clone(), p.clone());
+    }
+    note_resources(s);
+}
+
+/// After a step of a batch a script runs, and after each command it runs: notes the swatches,
+/// symbols, styles and brushes the documents no longer have, when the run holds objects for them
+/// ([`dom::after_kept_command`]). A document the trail already compared is not compared again.
+fn note_resources(s: &mut Session) {
+    let trail = &mut s.script_style_trail;
+    if !trail.watch_resources {
+        return;
+    }
+    trail.docs.retain(|(uid, _)| s.docs.iter().any(|d| d.uid == *uid));
+    for st in &s.docs {
+        let Some(last) = trail.docs.iter_mut().find(|(uid, _)| *uid == st.uid) else {
+            trail.docs.push((st.uid, st.doc.clone()));
+            continue;
+        };
+        if !Arc::ptr_eq(&last.1, &st.doc) {
+            let (gone, scanned) = dom::resources_gone(&last.1, &st.doc);
+            trail.resources_scanned = trail.resources_scanned.saturating_add(scanned);
+            for (kind, name) in gone {
+                trail.resources_gone.insert((st.uid, kind, name));
+            }
+            last.1 = st.doc.clone();
+        }
     }
 }
 
@@ -2451,6 +2528,7 @@ impl Session {
             log_bytes: Cell::new(0),
             written: RefCell::new(Written::default()),
             copied: Cell::new(false),
+            copy_svg_refused: Cell::new(false),
             run: self.script_runs,
             name: console::line_name(&name),
             console: RefCell::default(),
@@ -2644,11 +2722,10 @@ impl Session {
                     RunError { kind: RunErrorKind::Limit(kind), message: format!("limit reached: {kind:?}"), line: 0, column: 0, authored: false };
                 return Some(self.script_failed(job, &e));
             }
-            // One more allowance may still leave the growth past it: the person is asked again
-            // while they may be, and past that the run ends unkept.
-            if let Err(HostError::Abort(message)) = job.host.charge_growth(0, 0) {
-                let e = RunError { kind: RunErrorKind::Limit(LimitKind::Host), message, line: 0, column: 0, authored: false };
-                return Some(self.script_failed(job, &e));
+            // What the script added must fit the allowance the last answer gave: past it, the
+            // person is asked again, as a running script is at its next charge.
+            if let Err(e) = job.host.charge_growth(0, 0) {
+                return Some(self.script_failed(job, &end_flush_error(e)));
             }
             if job.host.waiting.get() {
                 JOBS.with(|jobs| jobs.borrow_mut().insert(key.id, job));
@@ -2682,14 +2759,24 @@ impl Session {
                 self.script_key = Some(key);
                 None
             }
-            // The point changes written as the script ended went past the growth allowance.
-            Ok(Ok(Progress::Done(_))) if job.host.waiting.get() => {
-                job.finished = true;
-                JOBS.with(|jobs| jobs.borrow_mut().insert(key.id, job));
-                self.script_key = Some(key);
-                None
+            Ok(Ok(Progress::Done(_))) => {
+                // What the script added must fit the allowance the last answer gave, which one
+                // answer can leave short of what the script had already added.
+                if !job.host.waiting.get()
+                    && let Err(e) = job.host.charge_growth(0, 0)
+                {
+                    return Some(self.script_failed(job, &end_flush_error(e)));
+                }
+                // The point changes written as the script ended, or what it added before, went past
+                // the growth allowance.
+                if job.host.waiting.get() {
+                    job.finished = true;
+                    JOBS.with(|jobs| jobs.borrow_mut().insert(key.id, job));
+                    self.script_key = Some(key);
+                    return None;
+                }
+                Some(self.script_ended(job))
             }
-            Ok(Ok(Progress::Done(_))) => Some(self.script_ended(job)),
         }
     }
 
@@ -2750,6 +2837,9 @@ impl Session {
         }
         note_ids(self);
         raise_ids(self);
+        // The selected gradient stop, midpoint and freeform point before the run: Undo of the run's step puts them back.
+        let c = &job.world.choices;
+        let gradient_marks = cmd::gradient::GradientMarks::new(c.gradient_stop, c.gradient_mid, c.freeform_point);
         let mut start = std::mem::take(&mut job.world.docs);
         for st in &self.docs {
             let changed = start.iter().find(|b| b.uid == st.uid).is_none_or(|b| !st.same_content(&b.doc));
@@ -2760,6 +2850,8 @@ impl Session {
                 return self.script_failed(job, &e);
             }
         }
+        let notifications = std::mem::replace(&mut self.swatch_renames, std::mem::take(&mut job.world.swatch_renames));
+        self.swatch_renames.append(notifications);
         let mut changed_names = Vec::new();
         for st in &mut self.docs {
             let Some(b) = start.iter_mut().find(|b| b.uid == st.uid) else {
@@ -2769,11 +2861,29 @@ impl Session {
                 changed_names.push(st.title());
                 continue;
             };
-            let changed = !st.same_content(&b.doc);
+            // The perspective grid's view state changes without an undo step, as it does outside a
+            // run, when no command in the run recorded an undo step of its own on the working copy.
+            // The working copy starts with no undo steps (`World::working`), so any step it holds now
+            // was recorded in the run.
+            let recorded = !st.history.undo.is_empty();
+            let changed = !st.same_content(&b.doc) && (recorded || !cmd::distortcmds::only_grid_view_changed(&st.doc, &b.doc));
+            let mut swatch_edits = st.history.take_swatch_prefix();
+            swatch_edits.extend(st.history.undo.iter_mut().flat_map(|e| std::mem::take(&mut e.swatch_edits)));
+            // Only retained edits count: a row edit the script undid must not restore a row.
+            let row_remaps = st.history.undo.iter().fold(0u64, |n, e| n.saturating_add(e.appearance_item_remaps));
             st.history = std::mem::take(&mut b.history);
             st.recovery.clone_from(&b.recovery);
             if changed {
-                st.push_undo(STEP_LABEL.to_string(), b.doc.clone(), Arc::new(b.selection.clone()));
+                st.push_undo(STEP_LABEL.to_string(), st.saved_from(&b.doc), Arc::new(b.selection.clone()), Some(gradient_marks));
+                if let Some(e) = st.history.undo.last_mut() {
+                    e.swatch_edits.extend(swatch_edits);
+                    e.recost_paints();
+                    if row_remaps > 0 {
+                        e.appearance_item = Some(c.active_appearance_item.clone());
+                        e.appearance_item_changed = true;
+                        e.appearance_item_remaps = row_remaps;
+                    }
+                }
                 changed_names.push(st.title());
             }
             if changed || st.revision != b.revision {
@@ -2785,6 +2895,9 @@ impl Session {
         for st in start.iter().filter(|b| !job.start_uids.contains(&b.uid)) {
             self.docs.push(st.clone());
         }
+        // So do the Concept to Vector jobs the app made while the run went on.
+        let others = std::mem::take(&mut job.world.concept_jobs);
+        self.merge_concept_jobs(others, job.world.concept_from);
         // A document the script closed is gone now, with its recovery copy.
         for b in start.iter().filter(|b| job.start_uids.contains(&b.uid) && !self.docs.iter().any(|d| d.uid == b.uid)) {
             cmd::recovery::forget_closed(self, b);
@@ -2823,6 +2936,9 @@ impl Session {
             && let Some(o) = report.as_object_mut()
         {
             o.insert("copied".into(), json!(true));
+            if host.copy_svg_refused.get() {
+                o.insert("copySvgRefused".into(), json!(true));
+            }
         }
         // The jobs it prepared for a printer wait for the frontend now that its changes are kept.
         let prints = host.dom.take_prints();
@@ -3188,6 +3304,14 @@ thread_local! {
     pub(crate) static TEST_GROWTH_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
     /// Tests: the data a run may pass to and from commands in place of [`MAX_BRIDGE_BYTES`].
     pub(crate) static TEST_BRIDGE_BYTES: Cell<Option<u64>> = const { Cell::new(None) };
+    /// Tests: the bytes the offset tables of the text frames' indexes may hold in a run, in place
+    /// of 64 MiB.
+    pub(crate) static TEST_INDEX_BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Tests: the swatch, symbol, style and brush objects a run may hold, in place of 100,000.
+    pub(crate) static TEST_MAX_SLOTS: Cell<Option<usize>> = const { Cell::new(None) };
+    /// Tests: how many times the object model worked out where the points of each subpath of a
+    /// path start.
+    pub(crate) static LAYOUTS_BUILT: Cell<u64> = const { Cell::new(0) };
     /// Tests: the heap of a named engine in place of [`ENGINE_HEAP_BYTES`].
     pub(crate) static TEST_ENGINE_HEAP: Cell<Option<usize>> = const { Cell::new(None) };
     /// Tests: the bytes of source maps a named engine keeps, in place of [`KEPT_MAP_BYTES`].
@@ -3198,4 +3322,135 @@ thread_local! {
     pub(crate) static TEST_ELAPSED: Cell<Option<std::time::Duration>> = const { Cell::new(None) };
     /// Tests: runs have no clock, as in a wasm build.
     pub(crate) static TEST_NO_CLOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    use crate::swatch_state::SwatchEdit;
+
+    /// A failed branch must put the set-aside redo back without changing trimmed edits.
+    #[test]
+    fn script_swatch_prefix_survives_savepoint_restore_and_redo() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#336699", "global": true})).unwrap();
+        s.doc_mut().unwrap().history.limit = crate::History::MIN_STEPS;
+        let mut original = World::working(&s);
+        original.swap(&mut s);
+        s.execute("swatch.edit", &json!({"name": "Ink", "newName": "Middle"})).unwrap();
+        for x in 0..16 {
+            let save = Savepoint::take(&mut s, "shape.rectangle");
+            s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": 1, "height": 1})).unwrap();
+            save.keep(&mut s);
+            let history = &s.doc().unwrap().history;
+            assert!(history.undo.len() <= history.limit);
+        }
+        let prefix = s.doc().unwrap().history.clone().take_swatch_prefix();
+        assert_eq!(prefix, vec![SwatchEdit::Rename { from: "Ink".into(), to: "Middle".into() }]);
+        s.execute("swatch.edit", &json!({"name": "Middle", "newName": "Final"})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        let bytes_before_failure = s.doc().unwrap().history.bytes();
+        let save = Savepoint::take(&mut s, "swatch.edit");
+        s.execute("swatch.edit", &json!({"name": "Middle", "newName": "Wrong"})).unwrap();
+        assert!(!s.doc().unwrap().history.set_aside.as_ref().unwrap().is_empty());
+        assert!(save.restore(&mut s));
+        assert_eq!(s.doc().unwrap().history.bytes(), bytes_before_failure);
+        assert_eq!(s.doc().unwrap().history.clone().take_swatch_prefix(), prefix);
+        assert!(s.doc().unwrap().doc.swatch("Middle").is_some());
+        s.take_swatch_renames();
+        s.execute("edit.redo", &json!({})).unwrap();
+        let renames = s.take_swatch_renames();
+        assert_eq!(renames.iter().map(|(_, from, to)| (from.as_str(), to.as_str())).collect::<Vec<_>>(), vec![("Middle", "Final")]);
+        assert_eq!(s.doc().unwrap().history.clone().take_swatch_prefix(), prefix);
+        let save = Savepoint::take(&mut s, "file.close");
+        let saved_bytes = save.docs[0].whole.as_ref().unwrap().bytes();
+        s.execute("file.close", &json!({})).unwrap();
+        assert!(s.doc().is_err());
+        assert!(save.restore(&mut s));
+        assert_eq!(s.doc().unwrap().history.bytes(), saved_bytes);
+        assert_eq!(s.doc().unwrap().history.clone().take_swatch_prefix(), prefix);
+    }
+
+    #[test]
+    fn consecutive_scripts_account_for_swatch_history_bytes() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#336699", "global": true})).unwrap();
+        s.doc_mut().unwrap().history.limit = crate::History::MIN_STEPS;
+        s.script_frames = true;
+        for (from, to) in [("Ink", "Middle"), ("Middle", "Final")] {
+            let source = format!(
+                "vc.run('swatch.edit', {{name:'{from}', newName:'{to}'}}); \
+                 for (var i=0; i<600; i++) {{ vc.run('shape.rectangle', {{x:i,y:0,width:1,height:1}}); }}"
+            );
+            assert_eq!(s.execute("script.run", &json!({"source": source})).unwrap()["running"], true);
+            JOBS.with(|jobs| {
+                let jobs = jobs.borrow();
+                let job = jobs.get(&s.script_key.as_ref().unwrap().id).unwrap();
+                let history = &job.world.docs[0].history;
+                assert_eq!(history.bytes(), 0, "each working history starts empty");
+            });
+            let mut trimmed = false;
+            loop {
+                let done = s.script_pump();
+                JOBS.with(|jobs| {
+                    if let Some(key) = &s.script_key
+                        && let Some(job) = jobs.borrow().get(&key.id)
+                    {
+                        let history = &job.world.docs[0].history;
+                        trimmed |= !history.clone().take_swatch_prefix().is_empty();
+                    }
+                });
+                if let Some(result) = done {
+                    assert_eq!(result.unwrap()["ok"], true);
+                    break;
+                }
+            }
+            assert!(trimmed, "each script trims its rename into the prefix before consolidation");
+            let history = &s.doc().unwrap().history;
+            assert!(history.clone().take_swatch_prefix().is_empty());
+            assert_eq!(history.bytes(), history.undo.iter().chain(&history.redo).map(|e| e.bytes).sum::<usize>());
+        }
+        assert!(s.doc().unwrap().doc.swatch("Final").is_some());
+    }
+
+    #[test]
+    fn script_swatch_history_keeps_limits_while_steps_expire() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({})).unwrap();
+        s.execute("swatch.new", &json!({"name": "Ink", "color": "#336699", "global": true})).unwrap();
+        let limit = crate::History::MIN_STEPS;
+        let budget = 1;
+        s.doc_mut().unwrap().history.limit = limit;
+        s.doc_mut().unwrap().history.byte_budget = budget;
+        s.script_frames = true;
+        let source = "vc.run('swatch.edit', {name:'Ink', newName:'Final'}); \
+            for (var i=0; i<600; i++) { vc.run('shape.rectangle', {x:i,y:0,width:1,height:1}); }";
+        assert_eq!(s.execute("script.run", &json!({"source": source})).unwrap()["running"], true);
+        let mut observed = false;
+        loop {
+            let done = s.script_pump();
+            JOBS.with(|jobs| {
+                for job in jobs.borrow().values() {
+                    for st in &job.world.docs {
+                        observed |= !st.history.undo.is_empty();
+                        assert!(st.history.undo.len() <= limit, "working history kept {} steps with limit {limit}", st.history.undo.len());
+                        assert_eq!(st.history.limit, limit);
+                        assert_eq!(st.history.byte_budget, budget);
+                    }
+                }
+            });
+            if let Some(result) = done {
+                assert_eq!(result.unwrap()["ok"], true);
+                break;
+            }
+        }
+        assert!(observed, "inspect the working history before consolidation");
+        s.take_swatch_renames();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.take_swatch_renames().iter().map(|(_, from, to)| (from.as_str(), to.as_str())).collect::<Vec<_>>(), vec![("Final", "Ink")]);
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(s.take_swatch_renames().iter().map(|(_, from, to)| (from.as_str(), to.as_str())).collect::<Vec<_>>(), vec![("Ink", "Final")]);
+    }
 }

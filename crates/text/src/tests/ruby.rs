@@ -2,9 +2,9 @@
 //! growth, overhang/squeeze, splitting over a line break, and the byte ranges following edits.
 
 use crate::*;
+use craft_geom::PathData;
 use kurbo::{Affine, Point, Rect, Shape};
 use vectorcraft_doc::{CharStyle, RubyAlign, RubyPosition, RubySpan, TextKind};
-use vectorcraft_geom::PathData;
 
 fn db() -> &'static FontDb {
     FontDb::global()

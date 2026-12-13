@@ -16,8 +16,8 @@ use std::sync::{Arc, RwLock};
 use craft::cms::Profile;
 use craft::color_ui::display::{DisplayTransform, check_monitor};
 use craft::color_ui::ui::ProfileWords;
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
-use vectorcraft_geom::{Affine, Point, Rect};
 
 // `ProfileWords::english` is a `WordSet` method.
 use craft::i18n::WordSet as _;

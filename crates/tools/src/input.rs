@@ -56,6 +56,40 @@ fn one() -> f32 {
     1.0
 }
 
+/// Whether the Cmd/Ctrl held during a selection tool's drag was already down at the press: in the
+/// press itself, or as the press that lent the tool for one gesture (`lentByCmd`), whose Cmd/Ctrl
+/// the session takes off the press while the drags after it still carry it. Only a Cmd/Ctrl pressed
+/// after the press suspends snapping; once the press's Cmd/Ctrl is let go, pressing it again does.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct PressCmd {
+    /// The session lent the tool for this gesture by Cmd/Ctrl, which is still held.
+    pub(crate) lent: bool,
+    /// Cmd/Ctrl has been held since the press.
+    held: bool,
+}
+
+impl PressCmd {
+    /// Follow `ev`: a press notes whether Cmd/Ctrl is down for it, and any other event without
+    /// Cmd/Ctrl forgets it.
+    pub(crate) fn note(&mut self, ev: &PointerEvent) {
+        if ev.kind == PointerKind::Down {
+            self.held = ev.mods.cmd || self.lent;
+        } else if !ev.mods.cmd {
+            self.release();
+        }
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.lent = false;
+        self.held = false;
+    }
+
+    /// Whether a drag with `mods` goes without snapping: Cmd/Ctrl is down, pressed after the press.
+    pub(crate) fn suspends_snapping(&self, mods: Mods) -> bool {
+        mods.cmd && !self.held
+    }
+}
+
 /// How a pen is held, as far as it reads it. Tilt is in degrees, each −90..90 as Pointer Events
 /// give it, in document axes: `[x, y]`, x positive when the pen leans to the right and y positive
 /// when it leans down the page. Rotation is the barrel's, in degrees clockwise (0..360). The wheel

@@ -281,7 +281,7 @@ fn focus_false_keeps_the_active_proxy() {
 /// `paint.setFill` and `paint.setStroke` refuse a `fill`, `stroke`, `focus` or `none` given as text or
 /// as another value that is not true or false. The object, the defaults for new art, the proxy in
 /// front and the undo history stay as they were, with the object selected and with nothing selected.
-/// Null is read as the key left out.
+/// A null is refused too.
 #[test]
 fn proxy_commands_refuse_a_boolean_given_as_text() {
     let mut s = session();
@@ -311,9 +311,10 @@ fn proxy_commands_refuse_a_boolean_given_as_text() {
         }
     }
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-    let r = s.execute("paint.toggleActive", &json!({"fill": null})).unwrap();
-    assert_eq!(r["fillActive"], json!(false), "a null `fill` swaps the proxy in front");
-    s.execute("paint.setFill", &json!({"color": "#0000ff", "none": null, "focus": null})).unwrap();
+    assert!(s.execute("paint.toggleActive", &json!({"fill": null})).is_err(), "a null `fill` is refused");
+    let r = s.execute("paint.toggleActive", &json!({})).unwrap();
+    assert_eq!(r["fillActive"], json!(false), "`fill` left out swaps the proxy in front");
+    s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
     assert_eq!((node(&s, id).appearance.fill_paint().color().unwrap().to_hex(), s.fill_active), ("#0000ff".to_string(), true));
 }
 
@@ -341,7 +342,7 @@ fn the_commands_that_take_a_paint_refuse_a_none_given_as_text() {
         assert!(refused(&r), "{cmd} {p}: {r:?}");
         assert_eq!(state(&s), before, "{cmd} {p}");
     }
-    let r = s.execute("livePaint.fill", &json!({"ids": [id.0], "point": [20, 30], "color": "#ff0000", "none": null})).unwrap();
+    let r = s.execute("livePaint.fill", &json!({"ids": [id.0], "point": [20, 30], "color": "#ff0000"})).unwrap();
     let g = NodeId(r["group"].as_u64().unwrap());
     let before = state(&s);
     let r = s.execute("livePaint.strokeEdge", &json!({"group": g.0, "point": [10, 30], "none": "true"}));

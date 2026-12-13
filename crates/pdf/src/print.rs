@@ -119,6 +119,8 @@ pub struct PageSummary {
     /// down (the first is where `transform` puts it).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<[f64; 4]>,
+    /// The imageable area on the page, `[x0, y0, x1, y1]`: inside the margin, or the PPD's.
+    pub imageable: [f64; 4],
 }
 
 /// What a job prints, without printing it.
@@ -198,6 +200,15 @@ pub fn printed_document<'a>(doc: &'a Document, set: &PrintSettings) -> Cow<'a, D
     composite_overprints(&mut d, set);
     separation_overprint_black(&mut d, set);
     Cow::Owned(d)
+}
+
+/// The plate of ink `ink` in a separation of `doc` with `set`, as the printed page draws it: the
+/// document as it prints ([`printed_document`]), every color the gray of that ink's coverage.
+/// The caller must render raster effects first, as for [`printed_document`], and render the
+/// returned document with character overprints enabled.
+pub fn plate_document(doc: &Document, set: &PrintSettings, ink: &str) -> Document {
+    let printed = printed_document(doc, set);
+    Separator::new(&printed, set, false).plate(ink)
 }
 
 /// Output › Overprint Black in separations: every fill and stroke of solid 100% process black or
@@ -443,6 +454,18 @@ pub fn print_regions(doc: &Document, set: &PrintSettings) -> Result<Vec<(Option<
     layout::regions(&printed_document(doc, set), set)
 }
 
+/// The scale `set` prints the region `r` of `printed` (a document as [`printed_document`] gives
+/// it, `r` one of [`print_regions`]) at on paper (1 = 100%): its horizontal and vertical scales,
+/// with Fit to Page worked out for that region. `None` when it prints on no page.
+pub fn print_region_scale(printed: &Document, set: &PrintSettings, r: kurbo::Rect) -> Option<(f64, f64)> {
+    layout::region_scale(printed, set, r)
+}
+
+/// Is there art that prints in `r` of `printed`, a document as [`printed_document`] gives it?
+pub fn prints_art_in(printed: &Document, r: kurbo::Rect) -> bool {
+    layout::has_art(printed, r)
+}
+
 impl<'a> Job<'a> {
     fn new(doc: &'a Document, set: &PrintSettings, postscript: bool) -> Result<Self, PdfError> {
         set.check()?;
@@ -533,6 +556,7 @@ pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfE
                 area: [l.area.x0, l.area.y0, l.area.x1, l.area.y1],
                 trim: [l.page_trim.x0, l.page_trim.y0, l.page_trim.x1, l.page_trim.y1],
                 copies: l.copies.iter().map(|m| l.view.transform_rect_bbox(l.trim + *m)).map(|r| [r.x0, r.y0, r.x1, r.y1]).collect(),
+                imageable: [l.imageable.x0, l.imageable.y0, l.imageable.x1, l.imageable.y1],
             })
         })
         .collect();

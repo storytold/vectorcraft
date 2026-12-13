@@ -23,6 +23,33 @@ use crate::VectorcraftApp;
 /// The room every panel is drawn in: narrow like a docked panel, tall enough for its last section.
 pub(crate) const ROOM: Vec2 = vec2(300.0, 1600.0);
 
+/// The roles of controls, which [`Panel::unannounced`] expects a name on even while they are disabled and declare no
+/// action.
+const CONTROLS: [Role; 18] = [
+    Role::BUTTON,
+    Role::CHECK_BOX,
+    Role::RADIO_BUTTON,
+    Role::SWITCH,
+    Role::LINK,
+    Role::SLIDER,
+    Role::SPIN_BUTTON,
+    Role::TEXT_INPUT,
+    Role::MULTILINE_TEXT_INPUT,
+    Role::COMBO_BOX,
+    Role::COLOR_WELL,
+    Role::SCROLL_BAR,
+    Role::TAB,
+    Role::LIST_BOX_OPTION,
+    Role::MENU_ITEM,
+    Role::MENU_ITEM_CHECK_BOX,
+    Role::MENU_ITEM_RADIO,
+    Role::TREE_ITEM,
+];
+
+/// The roles of controls that hold a value, which [`Panel::unannounced`] expects them to report.
+const VALUED: [Role; 7] =
+    [Role::SLIDER, Role::SPIN_BUTTON, Role::TEXT_INPUT, Role::MULTILINE_TEXT_INPUT, Role::COMBO_BOX, Role::COLOR_WELL, Role::SCROLL_BAR];
+
 /// One panel (or a few drawn together) over an app, driven by accessible names.
 pub(crate) struct Panel {
     fixture: Fixture,
@@ -32,6 +59,11 @@ pub(crate) struct Panel {
 impl Panel {
     /// Draws `draw` over `app` and settles its first frames.
     pub(crate) fn new(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
+        Self::showing(app, draw)
+    }
+
+    /// [`Panel::new`] for a `draw` that holds its own values, such as the id of the panel it shows.
+    pub(crate) fn showing(app: VectorcraftApp, mut draw: impl FnMut(&mut VectorcraftApp, &mut Ui) + 'static) -> Self {
         let app = Rc::new(RefCell::new(app));
         let shown = Rc::clone(&app);
         let mut fixture = Fixture::new(move |ui| draw(&mut shown.borrow_mut(), ui));
@@ -217,6 +249,23 @@ impl Panel {
         self.after();
     }
 
+    /// Presses at `pos` in the next frame without a preceding hover frame and keeps the button down until [`Panel::release`].
+    pub(crate) fn press_at_next_frame(&mut self, pos: Pos2) {
+        self.frame_with(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+    }
+
+    /// Clicks at `pos` with a primary press and release in the next frame, without a preceding hover frame.
+    pub(crate) fn click_at_next_frame(&mut self, pos: Pos2) {
+        self.frame_with(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ]);
+    }
+
     /// Presses on the control named `name` and keeps the button down until [`Panel::release`].
     pub(crate) fn press(&mut self, name: &str) {
         let target = self.find_aimed(name);
@@ -281,10 +330,72 @@ impl Panel {
         self.after();
     }
 
+    /// A screen reader's action `kind` on the control of `role` named `name`.
+    pub(crate) fn access_role(&mut self, name: &str, role: Role, kind: craft::ui::testing::focus::AccessActionKind) {
+        self.frame();
+        let target = self.look_role(name, role);
+        self.take_input();
+        self.fixture.access(kind, &target);
+        self.after();
+    }
+
+    /// A screen reader's `ScrollIntoView` on the control named `name`: the scroll areas that hold it scroll it into view.
+    pub(crate) fn reveal(&mut self, name: &str) {
+        self.frame();
+        let target = self.look(name);
+        self.take_input();
+        self.fixture.access(craft::ui::testing::focus::AccessActionKind::ScrollIntoView, &target);
+        self.after();
+    }
+
+    /// Whether the control named `name` offers a screen reader its context menu (AccessKit `ShowContextMenu`).
+    pub(crate) fn offers_context_menu(&mut self, name: &str) -> bool {
+        let target = self.find(name);
+        let id = egui::accesskit::NodeId(target.node.raw());
+        let tree = self.fixture.tree();
+        tree.update().nodes.iter().any(|(node, n)| *node == id && n.supports_action(egui::accesskit::Action::ShowContextMenu))
+    }
+
+    /// A screen reader's `ShowContextMenu` on the control named `name`.
+    pub(crate) fn show_context_menu(&mut self, name: &str) {
+        let target = self.find(name);
+        let request = egui::accesskit::ActionRequest {
+            action: egui::accesskit::Action::ShowContextMenu,
+            target_tree: egui::accesskit::TreeId::ROOT,
+            target_node: egui::accesskit::NodeId(target.node.raw()),
+            data: None,
+        };
+        self.frame_with(vec![Event::AccessKitActionRequest(request)]);
+        self.after();
+    }
+
     /// Turns the wheel by `dy` points over `at`.
     pub(crate) fn scroll_at(&mut self, at: Pos2, dy: f32) {
         self.frame_with(vec![Event::PointerMoved(at)]);
         self.frame_with(vec![craft::ui::testing::pointer::wheel(dy)]);
+        self.after();
+    }
+
+    /// Clicks the number field named `name`, then turns the wheel over it by `notches`, one a frame (up positive). The
+    /// wheel gesture stays open until [`Panel::end_wheel`].
+    pub(crate) fn wheel_field(&mut self, name: &str, notches: i32) {
+        self.click_role(name, Role::SPIN_BUTTON);
+        self.wheel_on(name, notches);
+    }
+
+    /// Goes on turning the wheel over the number field named `name`, as [`Panel::wheel_field`] does, without a click.
+    pub(crate) fn wheel_on(&mut self, name: &str, notches: i32) {
+        let at = self.aim(name, self.look_role(name, Role::SPIN_BUTTON)).center();
+        for _ in 0..notches.abs() {
+            self.frame_with(vec![Event::PointerMoved(at), craft::ui::testing::pointer::wheel_lines(notches.signum() as f32)]);
+        }
+        self.after();
+    }
+
+    /// Lets the gap that ends a wheel gesture pass.
+    pub(crate) fn end_wheel(&mut self) {
+        self.advance(craft::behavior::GESTURE_GAP * 2.0);
+        self.after();
         self.after();
     }
 
@@ -329,6 +440,12 @@ impl Panel {
         self.after();
     }
 
+    /// Two clicks at `pos`, where no control needs to be, close enough in time to be a double click.
+    pub(crate) fn double_click_at(&mut self, pos: Pos2) {
+        self.fixture.click_at(pos).click_at(pos);
+        self.after();
+    }
+
     /// A right click on the control named `name`.
     pub(crate) fn secondary_click(&mut self, name: &str) {
         let at = self.find_aimed(name).center();
@@ -357,6 +474,11 @@ impl Panel {
     /// Lets `seconds` pass.
     pub(crate) fn advance(&mut self, seconds: f64) {
         self.fixture.advance(seconds);
+    }
+
+    /// How many nodes the latest frame shows named `name`.
+    pub(crate) fn count_named(&self, name: &str) -> usize {
+        self.names().iter().filter(|n| *n == name).count()
     }
 
     /// Whether the latest frame shows a control named `name`.
@@ -402,6 +524,12 @@ impl Panel {
         !self.fixture.tree().is_disabled_key(self.look(name).node)
     }
 
+    /// Whether the control of `role` named `name` takes input, where nodes of other roles share the name (a field's
+    /// caption).
+    pub(crate) fn enabled_role(&self, name: &str, role: craft::ui::contract::Role) -> bool {
+        !self.fixture.tree().is_disabled_key(self.look_role(name, role).node)
+    }
+
     /// Where the control named `name` is.
     pub(crate) fn rect(&self, name: &str) -> Rect {
         self.look(name).rect
@@ -422,9 +550,20 @@ impl Panel {
         (shapes, images)
     }
 
+    /// One frame with no input; the shapes it painted, nested shapes flattened, each with the clip it paints under.
+    pub(crate) fn clipped_shapes(&mut self) -> Vec<(Rect, egui::Shape)> {
+        self.take_input();
+        self.fixture.frame_clipped_shapes()
+    }
+
     /// The runs of text the latest frame painted, with their rects.
     pub(crate) fn texts(&self) -> Vec<(String, Rect)> {
         self.fixture.texts().iter().map(|t| (t.text.clone(), t.rect)).collect()
+    }
+
+    /// The runs of text the latest frame painted cut short to fit, by their full text.
+    pub(crate) fn elided_texts(&self) -> Vec<String> {
+        self.fixture.texts().iter().filter(|t| t.elided).map(|t| t.text.clone()).collect()
     }
 
     /// Where the latest frame painted `text` as a whole run.
@@ -432,9 +571,35 @@ impl Panel {
         self.texts().into_iter().filter(|(t, _)| t == text).map(|(_, r)| r).collect()
     }
 
+    /// The bounds, clip rectangle and elision state of each run matching the full source `text` in the latest frame.
+    pub(crate) fn painted_runs(&self, text: &str) -> Vec<(Rect, Rect, bool)> {
+        self.fixture.texts().iter().filter(|t| t.text == text).map(|t| (t.rect, t.clip, t.elided)).collect()
+    }
+
+    /// The full texts of the runs the latest frame painted cut, with an ellipsis.
+    pub(crate) fn cut_texts(&self) -> Vec<String> {
+        self.fixture.texts().iter().filter(|t| t.elided).map(|t| t.text.clone()).collect()
+    }
+
     /// The clip rects the latest frame painted `text` under, one for each whole run.
     pub(crate) fn painted_clips(&self, text: &str) -> Vec<Rect> {
         self.fixture.texts().iter().filter(|t| t.text == text).map(|t| t.clip).collect()
+    }
+
+    /// Whether the latest frame painted `text` cut short with an ellipsis in any of its runs.
+    pub(crate) fn elided(&self, text: &str) -> bool {
+        self.fixture.texts().iter().any(|t| t.text == text && t.elided)
+    }
+
+    /// Asserts that the latest frame painted each of `labels`, every run of it whole (not cut to an ellipsis) and
+    /// within `width` from the left edge of the room.
+    pub(crate) fn assert_whole(&self, labels: &[&str], width: f32) {
+        for label in labels {
+            let runs: Vec<_> = self.fixture.texts().iter().filter(|t| t.text == *label).map(|t| (t.rect, t.elided)).collect();
+            assert!(!runs.is_empty(), "{label:?} is painted: {:?}", self.texts());
+            assert!(runs.iter().all(|(_, elided)| !elided), "{label:?} is painted whole, not cut to an ellipsis: {runs:?}");
+            assert!(runs.iter().all(|(r, _)| r.right() <= width + 0.5), "{label:?} is painted within {width} pt: {runs:?}");
+        }
     }
 
     /// Where the control of `role` named `name` is, where nodes of other roles share the name.
@@ -442,9 +607,26 @@ impl Panel {
         self.look_role(name, role).rect
     }
 
+    /// The bounds the platform tree gives the control of `role` named `name` in the latest frame, cut by every clip above
+    /// it, or `None` when the tree has no bounds for it.
+    pub(crate) fn seen_rect_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<Rect> {
+        self.fixture.platform_tree().bounds_of(self.look_role(name, role).node)
+    }
+
     /// The pointer-only part of a named control of `role`, such as a side label's filled reset dot.
     pub(crate) fn part_rect_role(&self, name: &str, role: Role, part: impl Into<PartRef>) -> Option<Rect> {
         part_rect_of_node(self.ctx(), self.look_role(name, role).node.into(), part.into())
+    }
+
+    /// Where the control of `role` reporting `value` is, for an unnamed part such as a color well.
+    pub(crate) fn rect_role_with_value(&self, role: Role, value: &str) -> Rect {
+        let tree = self.fixture.tree();
+        self.fixture
+            .by_role(role)
+            .into_iter()
+            .find(|target| tree.value_of(target.node) == Some(value))
+            .unwrap_or_else(|| panic!("no {role:?} with value {value:?}"))
+            .rect
     }
 
     /// The value text of the control named `name`.
@@ -456,6 +638,11 @@ impl Panel {
     /// beside its number box).
     pub(crate) fn value_role(&self, name: &str, role: craft::ui::contract::Role) -> Option<String> {
         self.fixture.tree().value_of(self.look_role(name, role).node).map(str::to_owned)
+    }
+
+    /// The numeric value, range and step that the control of `role` named `name` reports to screen readers.
+    pub(crate) fn numeric_role(&self, name: &str, role: Role) -> Option<craft::ui::contract::Numeric> {
+        self.fixture.tree().numeric_of(self.look_role(name, role).node)
     }
 
     /// Whether a label named `name` has exactly `value`, where a field's static label may share its name and role.
@@ -488,6 +675,41 @@ impl Panel {
         tree.keys().into_iter().any(|key| tree.value_of(key).is_some_and(&matches))
     }
 
+    /// Lists the role and rect of each control in the latest frame that a screen reader cannot announce in full.
+    /// This includes controls shown to assistive technology without a name, including disabled controls, and fields,
+    /// sliders, steppers, combo boxes, color wells, and scroll bars without a text or numeric value.
+    pub(crate) fn unannounced(&self) -> Vec<String> {
+        use craft::ui::testing::access::{is_interactive, name};
+        let tree = self.fixture.tree();
+        let mut found = Vec::new();
+        for key in tree.keys() {
+            let role = tree.role_of(key);
+            let control = is_interactive(tree, key) || role.is_some_and(|role| CONTROLS.contains(&role));
+            if tree.is_hidden(key) || !control {
+                continue;
+            }
+            let rect = tree.bounds_of(key);
+            let Some(name) = name(tree, key) else {
+                found.push(format!("{role:?} at {rect:?} has no name"));
+                continue;
+            };
+            let valued = role.is_some_and(|role| VALUED.contains(&role));
+            if valued
+                && tree.value_of(key).is_none()
+                && !tree.update().nodes.iter().any(|(id, node)| id.0 == key.raw() && node.numeric_value().is_some())
+            {
+                found.push(format!("{role:?} {name:?} at {rect:?} has no value"));
+            }
+        }
+        found
+    }
+
+    /// How many interactive nodes the latest frame shows to assistive technology.
+    pub(crate) fn controls(&self) -> usize {
+        let tree = self.fixture.tree();
+        tree.keys().into_iter().filter(|key| !tree.is_hidden(*key) && craft::ui::testing::access::is_interactive(tree, *key)).count()
+    }
+
     /// The toggle state of the control named `name`.
     // PLAN: assumed the facade re-exports the behavior crate's `Mixed` as `craft::behavior::Mixed`.
     pub(crate) fn toggled(&self, name: &str) -> Option<craft::behavior::Mixed<bool>> {
@@ -508,6 +730,11 @@ impl Panel {
     /// Whether the control named `name` has the focus.
     pub(crate) fn focused(&self, name: &str) -> bool {
         self.fixture.tree().focused_key() == self.look(name).node
+    }
+
+    /// Whether the control of `role` named `name` has the focus, where nodes of other roles share the name.
+    pub(crate) fn focused_role(&self, name: &str, role: Role) -> bool {
+        self.fixture.tree().focused_key() == self.look_role(name, role).node
     }
 
     /// Whether the row or item named `name` reports itself selected.
@@ -536,29 +763,72 @@ pub(crate) struct Shown {
     pub(crate) body: Rect,
     /// The name and rect of every named node in the body.
     pub(crate) nodes: Vec<(String, Rect)>,
+    /// The name and rect of every named button, check box, radio button, switch and image in the body, in the order
+    /// of `nodes`: the kinds of control that [`Shown::cut_off`] expects at the same width in a narrow panel.
+    own_width: Vec<(String, Rect)>,
     /// Each catalog string asked for, with the text the panel's language shows for it.
     names: Vec<(String, String)>,
 }
 
 impl Shown {
+    /// The text the panel's language shows for `name` (a catalog string asked for).
+    fn shown<'a>(&'a self, name: &'a str) -> &'a str {
+        self.names.iter().find(|(asked, _)| asked == name).map_or(name, |(_, shown)| shown.as_str())
+    }
+
     /// The rects of the nodes named `name` (a catalog string asked for).
     pub(crate) fn rects(&self, name: &str) -> Vec<Rect> {
-        let shown = self.names.iter().find(|(asked, _)| asked == name).map_or(name, |(_, shown)| shown.as_str());
+        let shown = self.shown(name);
         let found: Vec<Rect> = self.nodes.iter().filter(|(label, _)| label == shown).map(|(_, r)| *r).collect();
         assert!(!found.is_empty(), "the panel shows no {shown:?}");
         found
     }
 
-    /// The nodes of `nodes` that reach past either side of the body, each with its rect.
+    /// The nodes of `nodes` that reach past either side of the body or that a full row left less than half a point
+    /// wide, each with its rect. A row lays out a control it has no room for at its own right edge, inside the body,
+    /// with no width.
     pub(crate) fn past(&self, nodes: impl IntoIterator<Item = (String, Rect)>) -> Vec<String> {
-        let outside = |r: &Rect| r.left() < self.body.left() - 0.5 || r.right() > self.body.right() + 0.5;
-        nodes.into_iter().filter(|(_, r)| outside(r)).map(|(name, r)| format!("{name} at {r:?}")).collect()
+        nodes.into_iter().filter(|(_, r)| self.outside(r)).map(|(name, r)| format!("{name} at {r:?}")).collect()
     }
 
-    /// The nodes named each of `names` (catalog strings asked for) that reach past either side of the body, each with
-    /// its rect.
+    /// Whether `r` reaches past either side of the body or is less than half a point wide.
+    fn outside(&self, r: &Rect) -> bool {
+        r.left() < self.body.left() - 0.5 || r.right() > self.body.right() + 0.5 || r.width() < 0.5
+    }
+
+    /// The nodes named each of `names` (catalog strings asked for) that reach past either side of the body or that a
+    /// full row left less than half a point wide, each with its rect.
     pub(crate) fn past_named(&self, names: &[&str]) -> Vec<String> {
         self.past(names.iter().flat_map(|name| self.rects(name).into_iter().map(|r| ((*name).to_owned(), r))))
+    }
+
+    /// The nodes named each of `names` that this panel cuts off, each with its rect: the nodes [`Shown::past_named`]
+    /// lists, and the buttons, check boxes, radio buttons, switches and images more than half a point narrower than in
+    /// `wide`, the same panel shown with room to spare. A row that runs out of room squeezes the controls at its end; a field or a list may
+    /// narrow to fit, so only buttons, check boxes, radio buttons, switches and images are compared. Controls that
+    /// share a name are compared narrowest with narrowest, and a name shown on a different number of them than in
+    /// `wide` is listed with both counts instead of a rect.
+    pub(crate) fn cut_off(&self, wide: &Shown, names: &[&str]) -> Vec<String> {
+        let mut cut = self.past_named(names);
+        for name in names {
+            let widths = |shown: &Shown| {
+                let mut rects: Vec<Rect> = shown.own_width.iter().filter(|(label, _)| label == shown.shown(name)).map(|(_, r)| *r).collect();
+                rects.sort_by(|a, b| a.width().total_cmp(&b.width()));
+                rects
+            };
+            let (here, there) = (widths(self), widths(wide));
+            if here.len() != there.len() {
+                cut.push(format!("{name} shown {} times, {} with room to spare", here.len(), there.len()));
+                continue;
+            }
+            cut.extend(
+                here.iter()
+                    .zip(&there)
+                    .filter(|(r, full)| !self.outside(r) && r.width() < full.width() - 0.5)
+                    .map(|(r, full)| format!("{name} at {r:?}, {} pt wide with room to spare", full.width())),
+            );
+        }
+        cut
     }
 
     /// The vertical middles of the nodes named `names`, in order.
@@ -600,7 +870,7 @@ pub(crate) fn floated(mut app: VectorcraftApp, panel: &str, lang: &str, place: P
         while let Some(id) = todo.pop() {
             let Some(node) = by_id.get(&id) else { continue };
             if let (Some(label), Some(r)) = (node.label(), rect(node)) {
-                found.push((label.to_owned(), r));
+                found.push((label.to_owned(), r, node.role()));
             }
             todo.extend(node.children().iter().copied());
         }
@@ -610,15 +880,18 @@ pub(crate) fn floated(mut app: VectorcraftApp, panel: &str, lang: &str, place: P
     let found = match place {
         Place::Docked => {
             assert!(!names.is_empty(), "a docked panel is found by the names it shows");
-            bodies.find(|(_, named)| names.iter().all(|(_, shown)| named.iter().any(|(label, _)| label == shown)))
+            bodies.find(|(_, named)| names.iter().all(|(_, shown)| named.iter().any(|(label, _, _)| label == shown)))
         }
         Place::Floating(_) => bodies.find(|(r, _)| (r.left() - AT).abs() < 1.0),
     };
-    let (body, nodes) = found.unwrap_or_else(|| panic!("no {panel} panel at {place:?} in {lang}"));
+    let (body, named) = found.unwrap_or_else(|| panic!("no {panel} panel at {place:?} in {lang}"));
     if let Place::Floating(width) = place {
         assert!(body.width() <= width + 1.0, "{panel}'s body {body:?} is wider than the {width} the float asked for");
     }
-    Shown { body, nodes, names }
+    let keeps_width = |role: &Role| matches!(role, Role::Button | Role::CheckBox | Role::RadioButton | Role::Switch | Role::Image);
+    let own_width = named.iter().filter(|(_, _, role)| keeps_width(role)).map(|(label, r, _)| (label.clone(), *r)).collect();
+    let nodes = named.into_iter().map(|(label, r, _)| (label, r)).collect();
+    Shown { body, nodes, own_width, names }
 }
 
 #[cfg(test)]
@@ -630,7 +903,7 @@ mod tests {
     use egui::{Pos2, Rect, Ui, vec2};
     use vectorcraft_engine::Session;
 
-    use super::{Panel, ROOM};
+    use super::{Panel, ROOM, Shown};
     use crate::VectorcraftApp;
 
     /// A button at the top of the room and one a room's height below it, past the bottom of the window.
@@ -661,5 +934,63 @@ mod tests {
             let expected = format!("\"Below\" at {below:?} has its center outside the window {window:?}");
             assert!(message.starts_with(&expected), "{driver} fails naming the control, its rect and the window: {message}");
         }
+    }
+
+    /// A panel `right` points wide whose rows end at `row_end`: a field on a line of its own that spans the row, and
+    /// below it the 26 pt buttons `buttons`, 32 pt apart from x 100, that a row of that width squeezes as it runs out
+    /// of room.
+    fn rows(right: f32, row_end: f32, buttons: &[&str]) -> Shown {
+        let at = |x: f32| Rect::from_min_max(Pos2::new(x.min(row_end), 40.0), Pos2::new((x + 26.0).min(row_end), 66.0));
+        let buttons: Vec<(String, Rect)> = buttons.iter().zip(0u8..).map(|(name, i)| ((*name).to_owned(), at(100.0 + f32::from(i) * 32.0))).collect();
+        let mut nodes = vec![("Field".to_owned(), Rect::from_min_max(Pos2::new(10.0, 0.0), Pos2::new(row_end, 26.0)))];
+        nodes.extend(buttons.iter().cloned());
+        Shown { body: Rect::from_min_max(Pos2::ZERO, Pos2::new(right, 900.0)), nodes, own_width: buttons, names: Vec::new() }
+    }
+
+    /// The control names of `lines` ([`Shown::past_named`] or [`Shown::cut_off`] lines), sorted.
+    fn named(lines: &[String]) -> Vec<String> {
+        let mut names: Vec<String> = lines.iter().filter_map(|line| line.split(" at ").next()?.split(" shown ").next()).map(str::to_owned).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_narrow_panel_cuts_off_the_buttons_a_full_row_squeezes_but_not_a_narrowed_field() {
+        let names = ["Field", "First", "Second", "Third"];
+        let (wide, narrow) = (rows(600.0, 590.0, &names[1..]), rows(150.0, 140.0, &names[1..]));
+        // Second is squeezed to 8 pt and Third to no width, both inside the body; the field narrows to fit. Third,
+        // both past the row and narrower, is listed once.
+        let cut = narrow.cut_off(&wide, &names);
+        assert_eq!(named(&cut), ["Second", "Third"], "{cut:?}");
+        let past = narrow.past_named(&names);
+        assert_eq!(named(&past), ["Third"], "past_named lists the control with no width: {past:?}");
+        assert!(wide.cut_off(&wide, &names).is_empty(), "a panel with room cuts nothing off");
+    }
+
+    #[test]
+    fn controls_that_share_a_name_are_compared_narrowest_first_and_by_count() {
+        // Two Same buttons, the second squeezed to 8 pt: listed once, whichever comes first.
+        let (wide, narrow) = (rows(600.0, 590.0, &["Same", "Same"]), rows(150.0, 140.0, &["Same", "Same"]));
+        let mut swapped = rows(150.0, 140.0, &["Same", "Same"]);
+        swapped.own_width.reverse();
+        for shown in [&narrow, &swapped] {
+            let cut = shown.cut_off(&wide, &["Same"]);
+            assert_eq!(cut.len(), 1, "{cut:?}");
+            assert!(cut[0].starts_with("Same at") && cut[0].contains("26 pt wide"), "{cut:?}");
+        }
+        // Same buttons 26 and 40 pt wide, listed in the other order, are not cut off.
+        let uneven = || {
+            let mut shown = rows(600.0, 590.0, &["Same", "Same"]);
+            shown.own_width[1].1.max.x = shown.own_width[1].1.min.x + 40.0;
+            shown
+        };
+        let mut reordered = uneven();
+        reordered.own_width.reverse();
+        assert!(reordered.cut_off(&uneven(), &["Same"]).is_empty(), "the same widths in another order are not cut off");
+        // A panel that shows one Same where the wide one shows two lists the name.
+        let one = rows(600.0, 590.0, &["Same"]);
+        let counted = one.cut_off(&wide, &["Same"]);
+        assert_eq!(counted, ["Same shown 1 times, 2 with room to spare"]);
+        assert_eq!(named(&counted), ["Same"]);
     }
 }

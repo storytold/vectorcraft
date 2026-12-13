@@ -327,11 +327,11 @@ impl ActionRunner for Runner<'_> {
 
 /// Runs `steps`, whose places in the action are `rows`, in order as one `command.batch` named
 /// `label`, which is one undo step → their results. A step that fails ends the batch with its
-/// error, which names the step's place in the action ([`step_error`]), and the batch changes
-/// nothing.
+/// error, which names the step's place in the action ([`step_error`]). The batch rolls back
+/// document changes. Files written by earlier steps stay on disk.
 fn run_batch(app: &mut VectorcraftApp, label: &str, rows: &[usize], steps: &[ActionStep]) -> Result<Vec<Value>, String> {
     let commands: Vec<Value> = steps.iter().map(|s| json!({"command": s.command, "params": s.params})).collect();
-    let r = match app.replay("command.batch", json!({"label": label, "commands": commands})) {
+    let r = match app.replay("command.batch", json!({"label": label, "commands": commands, "requireSavePath": true})) {
         Ok(r) => r,
         Err(e) => {
             // The batch numbers its steps from 0 within this run of them, not within the action.
@@ -482,9 +482,10 @@ fn hold_at_stop(app: &mut VectorcraftApp, mut playing: Playing, params: Value) {
     show_stop_message(app);
 }
 
-/// Opens the message box of the stop the playback waits at, once, when no other dialog is open.
+/// Opens the message box of the stop the playback waits at, once, when no other dialog or popup is
+/// open. A panel in an icon column's flyout does not count ([`VectorcraftApp::dialog_has_keys`]).
 fn show_stop_message(app: &mut VectorcraftApp) {
-    if app.any_dialog_open() {
+    if app.dialog_has_keys() {
         return;
     }
     let Some(playing) = app.ui.action_playing.as_mut() else { return };

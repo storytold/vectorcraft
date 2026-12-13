@@ -2,8 +2,8 @@
 //! unpainted, paint given to it later shows (its fill behind the clipped art, its stroke over it
 //! and unclipped) on the canvas, in SVG and in PDF, and Release and Ungroup keep it.
 
+use craft_geom::Affine;
 use serde_json::json;
-use vectorcraft_geom::Affine;
 use vectorcraft_render::{RenderOptions, Renderer};
 
 use crate::*;

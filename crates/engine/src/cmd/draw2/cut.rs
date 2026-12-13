@@ -1,16 +1,19 @@
 use super::common::{
     PenRecord, SIZE_VARIATIONS, SIZES, Sample, center_strokes, dist_to_polyline, fill_targets, has_fill, has_painted_ancestor_stroke,
-    has_painted_stroke, ids_json, path_mut, path_of, points_param, poly_bounds, pressure_region, ranged, replace_with_pieces, samples_param,
-    set_geometry, sibling_with, size_profile, target_paths, usize_opt,
+    has_painted_stroke, ids_json, path_mut, path_of, points_param, poly_bounds, pressure_region, ranged, replace_cut_pieces, samples_param,
+    sibling_with, size_profile, target_paths, usize_opt,
 };
 use super::{
     Anchor, AnchorKind, Beside, BezPath, BoolOp, Cap, Document, EngineError, FillRule, Join, NodeId, NodeKind, Paint, ParamCurve, PathData, Point,
     Rect, Result, Session, SubPath, Value, Vec2, bad, eraser_area, eraser_tip, f64_or, fill_contains, json, number_or, object_param, po,
 };
-use kurbo::{CubicBez, Line, PathSeg};
+use kurbo::{CubicBez, Line, ParamCurveExtrema, PathSeg};
 use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::StrokeLayer;
-use vectorcraft_tools::draw2::MIN_BRUSH_SIZE;
+use vectorcraft_tools::draw2::{ERASER_MAX_FIT_TOLERANCE, MIN_BRUSH_SIZE, MIN_FIT_TOLERANCE};
+
+/// Longer sweeps keep the sampled cutter and avoid doing an additional whole-gesture fit.
+const MAX_ERASER_FIT_SAMPLES: usize = 1024;
 
 /// Split a filled path into connected pieces (each outer contour with its holes).
 pub(in super::super) fn components(pd: &PathData) -> Vec<PathData> {
@@ -46,26 +49,78 @@ pub(in super::super) fn components(pd: &PathData) -> Vec<PathData> {
     groups.into_iter().map(PathData::new).collect()
 }
 
+/// The even steps in t needed for neighboring samples to be at most `step` pt apart, clamped
+/// to 24 through 4096, and whether that upper limit prevents meeting the requested spacing.
+fn sample_count(c: CubicBez, step: f64) -> (usize, bool) {
+    const K: usize = 24;
+    const MAX_SAMPLES: usize = 4096;
+    // The curve moves at most 3 times its longest control-polygon edge per unit of t, so with
+    // n samples, neighboring samples are at most 3 · edge / n apart.
+    let edge = (c.p1 - c.p0).hypot().max((c.p2 - c.p1).hypot()).max((c.p3 - c.p2).hypot());
+    let wanted = (3.0 * edge / step).ceil();
+    if wanted.is_finite() && wanted > K as f64 { ((wanted as usize).min(MAX_SAMPLES), wanted > MAX_SAMPLES as f64) } else { (K, false) }
+}
+
+/// The parameters strictly inside `c` where it crosses `edges`, and halfway between neighboring
+/// crossings (and between each end and the crossing next to it), so a stretch of `c` inside the
+/// area the edges outline is sampled however long `c` is.
+fn crossings(c: CubicBez, edges: &[Line]) -> Vec<f64> {
+    let xs = [c.p0.x, c.p1.x, c.p2.x, c.p3.x];
+    let ys = [c.p0.y, c.p1.y, c.p2.y, c.p3.y];
+    let (x0, x1) = (xs.iter().copied().fold(f64::INFINITY, f64::min), xs.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    let (y0, y1) = (ys.iter().copied().fold(f64::INFINITY, f64::min), ys.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    // The curve lies within its control points' bounds, so an edge outside them does not cross it.
+    let mut ts: Vec<f64> = edges
+        .iter()
+        .filter(|e| e.p0.x.min(e.p1.x) <= x1 && e.p0.x.max(e.p1.x) >= x0 && e.p0.y.min(e.p1.y) <= y1 && e.p0.y.max(e.p1.y) >= y0)
+        .flat_map(|e| PathSeg::Cubic(c).intersect_line(*e))
+        .map(|x| x.segment_t)
+        .filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0)
+        .collect();
+    ts.sort_by(f64::total_cmp);
+    let mids: Vec<f64> = [0.0].iter().chain(&ts).zip(ts.iter().chain(&[1.0])).map(|(a, b)| 0.5 * (a + b)).collect();
+    ts.extend(mids);
+    ts
+}
+
+/// How closely [`outline_edges`] follows an area's outline for a cut sampled every `step` pt: a
+/// quarter of the step, from 0.0001 to 0.1 pt.
+fn edge_tolerance(step: f64) -> f64 {
+    (step / 4.0).clamp(1e-4, 0.1)
+}
+
+/// The straight edges of `area`'s outline, flattened to within `tolerance` pt.
+fn outline_edges(area: &BezPath, tolerance: f64) -> Vec<Line> {
+    let (mut edges, mut start, mut last) = (vec![], Point::ZERO, Point::ZERO);
+    kurbo::flatten(area, tolerance, |el| match el {
+        kurbo::PathEl::MoveTo(p) => (start, last) = (p, p),
+        kurbo::PathEl::LineTo(p) => {
+            edges.push(Line::new(last, p));
+            last = p;
+        }
+        kurbo::PathEl::ClosePath => {
+            edges.push(Line::new(last, start));
+            last = start;
+        }
+        _ => {}
+    });
+    edges
+}
+
 /// The pieces of `sp` where `remove(point)` is false. `None` when nothing is removed. Each segment
-/// is sampled at least every `step` pt (and at least 24 times), so a removed stretch at least
-/// `step` long is found, and also at the parameters `extra` gives for it.
+/// uses 24 through 4096 even samples, aiming for spacing no greater than `step` pt, plus the
+/// parameters supplied by `extra`.
 fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &dyn Fn(CubicBez) -> Vec<f64>) -> Option<Vec<SubPath>> {
     let nseg = sp.segment_count();
     if nseg == 0 {
         return sp.anchors.first().filter(|a| remove(a.p)).map(|_| vec![]);
     }
-    const K: usize = 24;
-    const MAX_SAMPLES: usize = 4096;
     let mut runs: Vec<Vec<(usize, f64, f64)>> = vec![];
     let mut cur: Vec<(usize, f64, f64)> = vec![];
     let mut any = false;
     for i in 0..nseg {
         let c = sp.segment(i);
-        // The curve moves at most 3 times its longest control-polygon edge per unit of t, so with
-        // n samples, neighboring samples are at most 3 · edge / n apart.
-        let edge = (c.p1 - c.p0).hypot().max((c.p2 - c.p1).hypot()).max((c.p3 - c.p2).hypot());
-        let wanted = (3.0 * edge / step).ceil();
-        let samples = if wanted.is_finite() && wanted > K as f64 { (wanted as usize).min(MAX_SAMPLES) } else { K };
+        let (samples, _) = sample_count(c, step);
         let mut ts: Vec<f64> = (1..=samples).map(|k| k as f64 / samples as f64).collect();
         let more = extra(c);
         if !more.is_empty() {
@@ -128,7 +183,13 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
     }
     let out = runs
         .iter()
-        .filter(|r| r.len() > 1 || r[0].2 - r[0].1 > 1e-4)
+        // A piece within one segment is kept when it spans more than 0.0001 of the segment's t, or
+        // when its control polygon is longer than 0.001 pt (a piece of a very long segment).
+        .filter(|r| {
+            let (i, t0, t1) = r[0];
+            let c = sp.segment(i).subsegment(t0..t1);
+            r.len() > 1 || t1 - t0 > 1e-4 || (c.p1 - c.p0).hypot() + (c.p2 - c.p1).hypot() + (c.p3 - c.p2).hypot() > 1e-3
+        })
         .map(|r| {
             let mut anchors: Vec<Anchor> = vec![];
             for &(i, t0, t1) in r {
@@ -150,11 +211,18 @@ fn cut_subpath(sp: &SubPath, step: f64, remove: &dyn Fn(Point) -> bool, extra: &
     Some(out)
 }
 
-/// Erase from an outline path (open or closed) where `remove` holds, sampling each segment at least
-/// every `step` pt (`f64::INFINITY` for the fixed sampling). Returns the new geometry per output
+/// Erase from an outline path (open or closed) where `remove` holds, aiming to sample every `step`
+/// pt with 24 through 4096 steps (`f64::INFINITY` for 24). Returns the new geometry per output
 /// object (one object per piece when the path had a single subpath), or None if unchanged.
 pub(in super::super) fn erase_outline(pd: &PathData, step: f64, remove: &dyn Fn(Point) -> bool) -> Option<Vec<PathData>> {
     erase_outline_at(pd, step, remove, &|_| vec![])
+}
+
+/// [`erase_outline`] for a predicate that changes at the boundary described by `edges`, whether
+/// removing inside or outside it. Segments exceeding the sampling limit also use crossings and
+/// their midpoints. Curved boundaries are approximated by the caller's flattened edges.
+pub(in super::super) fn erase_outline_within(pd: &PathData, step: f64, remove: &dyn Fn(Point) -> bool, edges: &[Line]) -> Option<Vec<PathData>> {
+    erase_outline_at(pd, step, remove, &|c| if sample_count(c, step).1 { crossings(c, edges) } else { vec![] })
 }
 
 /// [`erase_outline`], also sampling each segment at the parameters `extra` gives for it.
@@ -267,36 +335,32 @@ pub(super) fn knife(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let strip = po::outline_stroke(&PathData::single(SubPath::polyline(&pts, false)), KNIFE_GAP, Cap::Butt, Join::Round, 4.0);
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
-    for (id, pd, rule) in fill_targets(&st.doc, &st.selection, poly_bounds(&pts, 1.0), false)? {
+    for (id, pd, rule) in fill_targets(st, poly_bounds(&pts, 1.0), false)? {
         if !pd.is_closed() {
             continue;
         }
+        let strip = scoped_cutter(&st.doc, id, &strip);
         let pieces = components(&po::boolean(&pd, rule, &strip, FillRule::NonZero, BoolOp::Difference));
         if pieces.len() >= 2 {
             plan.push((id, pieces));
         }
     }
-    if plan.is_empty() {
-        return Ok(json!({ "ids": [] }));
-    }
-    let ids = s.edit("Knife", |d, sel| {
-        let mut all = vec![];
-        let mut cut = Beside::replacing(d, &plan.iter().map(|(id, _)| *id).collect::<Vec<_>>());
-        for (id, pieces) in plan {
-            all.extend(replace_with_pieces(d, &mut cut, id, pieces)?);
-        }
-        cut.finish(d)?;
-        sel.set(all.iter().copied());
-        Ok(all)
-    })?;
-    Ok(ids_json(&ids))
+    apply_plan(s, "Knife", plan)
 }
 
 pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.eraseRegion";
+    let fidelity = p
+        .get("fidelity")
+        .filter(|v| !v.is_null())
+        .map(|_| ranged(p, "fidelity", MIN_FIT_TOLERANCE, (MIN_FIT_TOLERANCE, ERASER_MAX_FIT_TOLERANCE), C))
+        .transpose()?;
     if let Some(rect) = p.get("rect").filter(|v| !v.is_null()) {
         if p.get("points").is_some_and(|v| !v.is_null()) {
             return Err(bad(C, "give `points` or `rect`, not both"));
+        }
+        if fidelity.is_some() {
+            return Err(bad(C, "`fidelity` applies to `points`, not `rect`"));
         }
         return erase_rect(s, marquee_param(rect, C)?);
     }
@@ -317,7 +381,7 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
     let pressure = if vary[2].0 == Variation::Pressure { size_profile(p, &samples, C)? } else { None };
     let pts: Vec<Point> = samples.into_iter().map(|s| s.pt).collect();
     let r = size / 2.0;
-    // The tip's short axis (its narrowest with Pressure): an open path is sampled at least every half of it.
+    // The tip's short axis (its narrowest with Pressure) sets the desired open-path sample spacing.
     let narrowest = pressure.as_ref().map_or(size, |(_, v)| vectorcraft_tools::draw2::pressure_size(size, *v, 0.0));
     let short = narrowest * roundness / 100.0;
     let st = s.doc()?;
@@ -334,36 +398,235 @@ pub(super) fn erase_region(s: &mut Session, p: &Value) -> Result<Value> {
         (None, _) => None,
     };
     let reach = pressure.as_ref().map_or(r, |(_, v)| (size + v) / 2.0);
-    let region = pressed.clone().unwrap_or_else(|| eraser_area(&pts, size, angle, roundness));
+    let mut target_area = poly_bounds(&pts, reach);
+    let fitted = fidelity
+        .filter(|_| vary.iter().all(|(mode, variation)| *mode == Variation::Fixed || *variation == 0.0))
+        .and_then(|tol| fit_eraser_spine(&pts, tol.min(short / 64.0), squash))
+        .map(|spine| po::outline_stroke(&spine, size, Cap::Round, Join::Round, 4.0))
+        .filter(|cutter| !cutter.is_empty())
+        .map(|cutter| cutter.transformed(stretch));
+    // A fitted path can curve outside its samples' bounds.
+    if let Some(bounds) = fitted.as_ref().and_then(PathData::control_bounds) {
+        target_area = target_area.union(bounds);
+    }
+    let sampled_region = pressed.clone().unwrap_or_else(|| eraser_area(&pts, size, angle, roundness));
     let outline = pressed.map(|pd| pd.to_bezpath());
     let under = |q: Point| match &outline {
         Some(bp) => fill_contains(bp, FillRule::NonZero, q),
         None => dist_to_polyline(&round, squash * q) <= r,
     };
+    let tolerance = edge_tolerance(short / 2.0);
+    let edges = match &outline {
+        Some(bp) => outline_edges(bp, tolerance),
+        // Open paths use the sampled gesture's predicate, so their crossings must use it too.
+        None => outline_edges(&sampled_region.to_bezpath(), tolerance),
+    };
+    let region = fitted.unwrap_or(sampled_region);
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
-    for (id, pd, rule) in fill_targets(&st.doc, &st.selection, poly_bounds(&pts, reach), true)? {
-        if erase_as_area(&st.doc, id, &pd) {
-            let pd = eraser_fill_operand(pd);
-            if po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
-                continue;
-            }
-            plan.push((id, components(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Difference))));
-        } else if let Some(pieces) = erase_outline(&pd, short / 2.0, &under) {
+    for (id, pd, rule) in fill_targets(st, target_area, true)? {
+        if let Some(pieces) = erase_target(&st.doc, id, &pd, rule, &region, &|pd| erase_outline_within(pd, short / 2.0, &under, &edges)) {
             plan.push((id, pieces));
         }
     }
     apply_plan(s, "Eraser", plan)
 }
 
+/// A compact cutter spine for a smooth forward sweep. Sharp turns and loops stay sampled.
+fn fit_eraser_spine(pts: &[Point], fidelity: f64, squash: craft_geom::Affine) -> Option<PathData> {
+    if !(3..=MAX_ERASER_FIT_SAMPLES).contains(&pts.len()) {
+        return None;
+    }
+    let [first, .., last] = pts else {
+        return None;
+    };
+    let axis = squash * *last - squash * *first;
+    // A forward-only sweep in the circular tip's space avoids fitting paths that loop back.
+    if pts.windows(2).any(|w| (squash * w[1] - squash * w[0]).dot(axis) <= 0.0) {
+        return None;
+    }
+    let corner = 30_f64.to_radians().cos();
+    let sharp_turn = |w: &[Point]| {
+        let (a, b) = (w[1] - w[0], w[2] - w[1]);
+        a.dot(b) < a.hypot() * b.hypot() * corner
+    };
+    if pts.windows(3).any(sharp_turn) {
+        return None;
+    }
+    let sampled = PathData::single(SubPath::polyline(pts, false));
+    let fitted = po::simplify(&sampled, fidelity);
+    // A stroke with no substantial reduction keeps its sampled geometry.
+    if fitted.anchor_count() >= sampled.anchor_count() / 2 {
+        return None;
+    }
+    let fitted = fitted.transformed(squash);
+    // Ordered projections of all controls keep the fitted curve moving forward too.
+    let forward = fitted.subpaths.iter().all(|sp| {
+        (0..sp.segment_count()).all(|i| {
+            let c = sp.segment(i);
+            (c.p3 - c.p0).dot(axis) > 0.0 && [c.p1 - c.p0, c.p2 - c.p1, c.p3 - c.p2].iter().all(|step| step.dot(axis) >= 0.0)
+        })
+    });
+    forward.then_some(fitted)
+}
+
 /// Whether the target is erased as filled area rather than as an open outline.
-fn erase_as_area(doc: &Document, id: NodeId, pd: &PathData) -> bool {
-    // An unaggregated compound member keeps the outline route: its own appearance does not
-    // paint it. Eligible fill-only compounds were collected as one parent target above.
-    let compound_member =
-        doc.parent_of(id).and_then(|parent| doc.node(parent)).is_some_and(|parent| matches!(parent.kind, NodeKind::Compound { .. }));
-    let filled_open =
-        !compound_member && !has_painted_ancestor_stroke(doc, id) && doc.node(id).is_some_and(|node| has_fill(node) && !has_painted_stroke(node));
-    pd.is_closed() || filled_open
+fn erase_as_area(doc: &Document, id: NodeId, pd: &PathData, rule: FillRule) -> bool {
+    if pd.is_closed() {
+        return true;
+    }
+    if has_painted_ancestor_stroke(doc, id) {
+        return false;
+    }
+    // A compound path's member is painted by the compound path; a painted stroke there keeps
+    // the outline route.
+    let compound = doc.parent_of(id).and_then(|parent| doc.node(parent)).filter(|n| matches!(n.kind, NodeKind::Compound { .. }));
+    if let Some(compound) = compound {
+        return has_fill(compound) && !has_painted_stroke(compound);
+    }
+    // A stroked open path is cut as an outline when one of its subpaths encloses no area (a
+    // straight line, say), or when the combined fill cancels: area subtraction cannot cut those strokes.
+    let encloses = |sp: &SubPath| po::area(&eraser_fill_operand(PathData::single(sp.clone())), rule) > 1e-6;
+    doc.node(id).is_some_and(|node| {
+        has_fill(node) && (!has_painted_stroke(node) || (pd.subpaths.iter().all(encloses) && po::area(&eraser_fill_operand(pd.clone()), rule) > 1e-6))
+    })
+}
+
+/// The pieces of target `id` (geometry `pd`, fill rule `rule`) outside the Eraser's `region`,
+/// or `None` when nothing is erased. An area target loses `region`'s area. If the target has a
+/// painted stroke, a piece stays open along the longest straight run of an implicit closing edge
+/// unless an explicit segment overlaps that edge by more than the chord tolerance.
+/// Other targets are cut by `outline`.
+fn erase_target(
+    doc: &Document,
+    id: NodeId,
+    pd: &PathData,
+    rule: FillRule,
+    region: &PathData,
+    outline: &dyn Fn(&PathData) -> Option<Vec<PathData>>,
+) -> Option<Vec<PathData>> {
+    if !erase_as_area(doc, id, pd, rule) {
+        return outline(pd);
+    }
+    let region = &scoped_cutter(doc, id, region);
+    erase_filled_area(pd, rule, region, || if doc.node(id).is_some_and(has_painted_stroke) { closing_chords(pd) } else { vec![] })
+}
+
+/// Defer the closing-edge scan until the cutter actually removes fill.
+fn erase_filled_area(pd: &PathData, rule: FillRule, region: &PathData, chords: impl FnOnce() -> Vec<Line>) -> Option<Vec<PathData>> {
+    let operand = eraser_fill_operand(pd.clone());
+    // As on closed paths, a region that takes no fill erases nothing, even where it reaches the stroke.
+    if po::area(&po::boolean(&operand, rule, region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
+        return None;
+    }
+    let chords = chords();
+    let mut pieces = components(&po::boolean(&operand, rule, region, FillRule::NonZero, BoolOp::Difference));
+    if !chords.is_empty() {
+        for sp in pieces.iter_mut().flat_map(|piece| piece.subpaths.iter_mut()) {
+            open_along_chords(sp, &chords);
+        }
+    }
+    Some(pieces)
+}
+
+/// How far a point may lie from a closing edge and still count as on it.
+fn chord_tolerance(chord: &Line) -> f64 {
+    1e-4_f64.max((chord.p1 - chord.p0).hypot() * 1e-9)
+}
+
+/// Whether `point` lies within `tolerance` of `chord`, or of its whole line without `clamp_to_ends`.
+fn on_chord(point: Point, chord: &Line, tolerance: f64, clamp_to_ends: bool) -> bool {
+    let along = chord.p1 - chord.p0;
+    let t = (point - chord.p0).dot(along) / along.hypot2();
+    let t = if clamp_to_ends { t.clamp(0.0, 1.0) } else { t };
+    (point - chord.p0.lerp(chord.p1, t)).hypot() <= tolerance
+}
+
+/// The straight edges that close the fill of `pd`'s open subpaths, leaving out any edge that an
+/// explicit segment of `pd` overlaps by more than the chord tolerance (that segment is stroked).
+fn closing_chords(pd: &PathData) -> Vec<Line> {
+    pd.subpaths
+        .iter()
+        .filter(|sp| !sp.closed)
+        .filter_map(|sp| Some(Line::new(sp.anchors.last()?.p, sp.anchors.first()?.p)))
+        .filter(|chord| chord.p0 != chord.p1)
+        .filter(|chord| {
+            let tolerance = chord_tolerance(chord);
+            let along = chord.p1 - chord.p0;
+            let length = along.hypot();
+            let project = |point: Point| Point::new((point - chord.p0).dot(along) / length, 0.0);
+            !pd.subpaths.iter().any(|sp| {
+                (0..sp.segment_count()).any(|i| {
+                    let segment = sp.segment(i);
+                    let points = [segment.p0, segment.p1, segment.p2, segment.p3];
+                    if !points.into_iter().all(|q| on_chord(q, chord, tolerance, false)) {
+                        return false;
+                    }
+                    let [a, b, c, d] = points.map(project);
+                    let bounds = CubicBez::new(a, b, c, d).bounding_box();
+                    bounds.x1.min(length) - bounds.x0.max(0.0) > tolerance
+                })
+            })
+        })
+        .collect()
+}
+
+/// Open `sp` along its longest run of segments on a single implicit closing chord in `chords`.
+/// The fill closes along that run. `closing_chords` excludes chords that overlap explicit segments.
+fn open_along_chords(sp: &mut SubPath, chords: &[Line]) {
+    let n = sp.anchors.len();
+    if !sp.closed || n < 2 {
+        return;
+    }
+    let matches_chord = |i: usize, chord: &Line, tolerance: f64| {
+        let segment = sp.segment(i);
+        [segment.p0, segment.p1, segment.p2, segment.p3].into_iter().all(|q| on_chord(q, chord, tolerance, true))
+    };
+    // The longest run of segments on one chord: a run that turns onto another chord ends there.
+    let mut best = (0, 0);
+    for chord in chords {
+        let tolerance = chord_tolerance(chord);
+        let marked: Vec<bool> = (0..n).map(|i| matches_chord(i, chord, tolerance)).collect();
+        // A contour that lies wholly on one chord encloses no area.
+        let Some(gap) = marked.iter().position(|&m| !m) else {
+            return;
+        };
+        // Walking once round from a segment off the chord ends every run inside the walk.
+        let mut run = (0, 0);
+        for k in 1..=n {
+            let i = (gap + k) % n;
+            if marked[i] {
+                run = if run.1 == 0 { (i, 1) } else { (run.0, run.1 + 1) };
+                if run.1 > best.1 {
+                    best = run;
+                }
+            } else {
+                run = (0, 0);
+            }
+        }
+    }
+    let (start, len) = best;
+    if len == 0 {
+        return;
+    }
+    // From the anchor that ends the run, forward to the anchor that starts it.
+    let mut anchors: Vec<Anchor> = (0..=n - len).map(|k| sp.anchors[(start + len + k) % n]).collect();
+    if let Some(first) = anchors.first_mut() {
+        first.h_in = first.p;
+    }
+    if let Some(last) = anchors.last_mut() {
+        last.h_out = last.p;
+    }
+    sp.anchors = anchors.into();
+    sp.closed = false;
+}
+
+/// A scoped compound member must only lose area that the whole compound paints. In particular,
+/// removing area inside an even-odd hole would otherwise turn that hole back into filled art.
+fn scoped_cutter(doc: &Document, id: NodeId, cutter: &PathData) -> PathData {
+    let parent = doc.parent_of(id).and_then(|p| doc.node(p));
+    let Some(NodeKind::Compound { children, rule }) = parent.map(|p| &p.kind) else { return cutter.clone() };
+    let whole = PathData::new(children.iter().filter_map(|c| c.path_data()).flat_map(|p| eraser_fill_operand(p.clone()).subpaths).collect());
+    po::boolean(&whole, *rule, cutter, FillRule::NonZero, BoolOp::Intersect)
 }
 
 /// Close only Eraser's temporary fill operand, preserving an open path's straight closing edge.
@@ -399,37 +662,21 @@ fn marquee_param(v: &Value, cmd: &str) -> Result<Rect> {
 }
 
 /// `path.eraseRegion` with a marquee: everything inside `r` is erased from the paths (selected, or
-/// all). Closed paths and fill-only open paths lose the rectangle's area; other open paths are cut where they cross its edges.
+/// all). Closed paths and filled open paths lose the rectangle's area; other open paths are cut where they cross its edges.
 fn erase_rect(s: &mut Session, r: Rect) -> Result<Value> {
     let region =
         PathData::single(SubPath::polyline(&[Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)], true));
     let inside = |q: Point| q.x >= r.x0 && q.x <= r.x1 && q.y >= r.y0 && q.y <= r.y1;
-    // An open path is sampled at least every half of the rectangle's shorter side, and also where
+    // An open path aims for samples every half of the rectangle's shorter side, and also where
     // each segment crosses the rectangle's edges and halfway between those crossings, so a stretch
     // inside the rectangle is found however long the segment is.
     let step = r.width().min(r.height()) / 2.0;
     let corners = [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)];
-    let crossings = |c: CubicBez| {
-        let mut ts: Vec<f64> = (0..4)
-            .flat_map(|k| PathSeg::Cubic(c).intersect_line(Line::new(corners[k], corners[(k + 1) % 4])))
-            .map(|x| x.segment_t)
-            .filter(|t| t.is_finite() && *t > 0.0 && *t < 1.0)
-            .collect();
-        ts.sort_by(f64::total_cmp);
-        let mids: Vec<f64> = [0.0].iter().chain(&ts).zip(ts.iter().chain(&[1.0])).map(|(a, b)| 0.5 * (a + b)).collect();
-        ts.extend(mids);
-        ts
-    };
+    let edges: Vec<Line> = (0..4).map(|k| Line::new(corners[k], corners[(k + 1) % 4])).collect();
     let st = s.doc()?;
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
-    for (id, pd, rule) in fill_targets(&st.doc, &st.selection, r, true)? {
-        if erase_as_area(&st.doc, id, &pd) {
-            let pd = eraser_fill_operand(pd);
-            if po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
-                continue;
-            }
-            plan.push((id, components(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Difference))));
-        } else if let Some(pieces) = erase_outline_at(&pd, step, &inside, &crossings) {
+    for (id, pd, rule) in fill_targets(st, r, true)? {
+        if let Some(pieces) = erase_target(&st.doc, id, &pd, rule, &region, &|pd| erase_outline_at(pd, step, &inside, &|c| crossings(c, &edges))) {
             plan.push((id, pieces));
         }
     }
@@ -515,22 +762,18 @@ fn erase_varied(s: &mut Session, samples: &[Sample], tip: [f64; 3], vary: [(Vari
     let region =
         po::try_unite_all(&areas.iter().map(|a| (a, FillRule::NonZero)).collect::<Vec<_>>()).map_err(|e| EngineError::Other(e.to_string()))?;
     let bp = region.to_bezpath();
-    // The narrowest the tip gets across: an open path is sampled at least every half of it.
+    // The narrowest tip width sets the desired open-path sample spacing.
     let low = |i: usize| match vary[i] {
         (Variation::Fixed, _) => tip[i],
         (_, v) => tip[i] - v,
     };
     let short = low(2).max(MIN_BRUSH_SIZE) * low(1).clamp(1.0, 100.0) / 100.0;
+    let edges = outline_edges(&bp, edge_tolerance(short / 2.0));
     let reach = (size + sv) / 2.0;
     let mut plan: Vec<(NodeId, Vec<PathData>)> = vec![];
-    for (id, pd, rule) in fill_targets(&st.doc, &st.selection, poly_bounds(&pts, reach), true)? {
-        if erase_as_area(&st.doc, id, &pd) {
-            let pd = eraser_fill_operand(pd);
-            if po::area(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Intersect), FillRule::NonZero) <= 1e-6 {
-                continue;
-            }
-            plan.push((id, components(&po::boolean(&pd, rule, &region, FillRule::NonZero, BoolOp::Difference))));
-        } else if let Some(pieces) = erase_outline(&pd, short / 2.0, &|q| fill_contains(&bp, FillRule::NonZero, q)) {
+    for (id, pd, rule) in fill_targets(st, poly_bounds(&pts, reach), true)? {
+        let under = |q| fill_contains(&bp, FillRule::NonZero, q);
+        if let Some(pieces) = erase_target(&st.doc, id, &pd, rule, &region, &|pd| erase_outline_within(pd, short / 2.0, &under, &edges)) {
             plan.push((id, pieces));
         }
     }
@@ -541,6 +784,9 @@ fn apply_plan(s: &mut Session, label: &str, plan: Vec<(NodeId, Vec<PathData>)>) 
     if plan.is_empty() {
         return Ok(json!({ "ids": [] }));
     }
+    // Only replacing the isolated root can create siblings outside it. Rebuilding nested live
+    // artwork may retire returned ids while its enclosing isolated container remains valid.
+    let cuts_isolated_root = s.doc()?.isolation.is_some_and(|root| plan.iter().any(|(id, _)| *id == root));
     let ids = s.edit(label, |d, sel| {
         // Measure every original painting owner before any geometry or appearance changes.
         // This includes a Compound above a Path Eraser target and containers above live art.
@@ -563,20 +809,16 @@ fn apply_plan(s: &mut Session, label: &str, plan: Vec<(NodeId, Vec<PathData>)>) 
         let mut all = vec![];
         let mut cut = Beside::replacing(d, &plan.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         for (id, pieces) in plan {
-            let clipping_path = d.position(id).is_some_and(|(parent, i, _)| i == 0 && parent.and_then(|p| d.node(p)).is_some_and(|p| p.clips()));
-            if clipping_path {
-                // Keep every clipping contour in its original first child slot. An empty mask
-                // must also stay there so the clipped artwork cannot become the new mask.
-                set_geometry(d, id, PathData::new(pieces.into_iter().flat_map(|p| p.subpaths).collect()))?;
-                all.push(id);
-            } else {
-                all.extend(replace_with_pieces(d, &mut cut, id, pieces)?);
-            }
+            all.extend(replace_cut_pieces(d, &mut cut, id, pieces)?);
         }
         cut.finish(d)?;
         sel.set(all.iter().copied());
         Ok(all)
     })?;
+    let st = s.doc()?;
+    if cuts_isolated_root && ids.iter().any(|id| !vectorcraft_tools::in_isolation(&st.doc, st.isolation, *id)) {
+        s.doc_mut()?.end_edit_isolation();
+    }
     Ok(ids_json(&ids))
 }
 
@@ -588,12 +830,51 @@ pub(super) fn erase_segments(s: &mut Session, p: &Value) -> Result<Value> {
     let pts = points_param(p, "points", C)?;
     let w = ranged(p, "width", 8.0, PATH_ERASER_WIDTHS, C)?;
     let st = s.doc()?;
+    // The band's outline: the drag stroked at the band's width with round ends.
+    let mut spine = pts.clone();
+    if let [only] = spine[..] {
+        spine.push(only + Vec2::new(0.01, 0.0));
+    }
+    let band = po::outline_stroke(&PathData::single(SubPath::polyline(&spine, false)), w, Cap::Round, Join::Round, 4.0);
+    let edges = outline_edges(&band.to_bezpath(), edge_tolerance(w / 2.0));
     let mut plan = vec![];
-    for id in target_paths(&st.doc, &st.selection, poly_bounds(&pts, w)) {
+    for id in target_paths(st, &st.selection, poly_bounds(&pts, w)) {
         let (pd, _) = path_of(&st.doc, id)?;
-        if let Some(pieces) = erase_outline(&pd, w / 2.0, &|q| dist_to_polyline(&pts, q) <= w / 2.0) {
+        if let Some(pieces) = erase_outline_within(&pd, w / 2.0, &|q| dist_to_polyline(&pts, q) <= w / 2.0, &edges) {
             plan.push((id, pieces));
         }
     }
     apply_plan(s, "Path Eraser", plan)
+}
+
+#[cfg(test)]
+mod eraser_area_tests {
+    use super::{FillRule, PathData, Point, SubPath, closing_chords, erase_filled_area};
+
+    #[test]
+    fn eraser_collects_closing_chords_only_when_fill_is_removed() {
+        let rectangle = |x: f64, closed| {
+            PathData::single(SubPath::polyline(
+                &[Point::new(x, 100.0), Point::new(x + 100.0, 100.0), Point::new(x + 100.0, 200.0), Point::new(x, 200.0)],
+                closed,
+            ))
+        };
+        let mut pd = rectangle(100.0, false);
+        pd.subpaths.extend(rectangle(300.0, false).subpaths);
+        // The cutter is within the overall bounds but in the gap between contours.
+        assert!(erase_filled_area(&pd, FillRule::NonZero, &rectangle(200.0, true), || panic!("a miss must skip the chord scan")).is_none());
+        let calls = std::cell::Cell::new(0);
+        let hit = erase_filled_area(&pd, FillRule::NonZero, &rectangle(150.0, true), || {
+            calls.set(calls.get() + 1);
+            closing_chords(&pd)
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(hit.iter().flat_map(|p| &p.subpaths).any(|sp| !sp.closed));
+        let all = PathData::single(SubPath::polyline(
+            &[Point::new(50.0, 50.0), Point::new(450.0, 50.0), Point::new(450.0, 250.0), Point::new(50.0, 250.0)],
+            true,
+        ));
+        assert!(erase_filled_area(&pd, FillRule::NonZero, &all, Vec::new).unwrap().is_empty(), "full coverage removes every piece");
+    }
 }

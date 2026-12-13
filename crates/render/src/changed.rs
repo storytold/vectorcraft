@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Rect};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
-use vectorcraft_geom::{Affine, Rect};
 
 use crate::placed_document::{LayerMode, enter_layer};
 
@@ -73,7 +73,7 @@ fn add_placed(symbols: &SymbolBoxes, n: &Node, files: &HashSet<String>, area: &m
                 add_placed(symbols, c, files, area);
             }
         }
-        _ if shows(n, files) => *area = vectorcraft_geom::union_opt(*area, crate::brush_fx::cull_bounds(symbols, n)),
+        _ if shows(n, files) => *area = craft_geom::union_opt(*area, crate::brush_fx::cull_bounds(symbols, n)),
         _ => {}
     }
 }
@@ -96,6 +96,8 @@ impl crate::Renderer {
     /// renderer draws copies of the objects (`proof::prepare`), so they are measured afresh and
     /// nothing is held.
     pub fn changed(&mut self, old: &Document, new: &Document, opts: &crate::RenderOptions) -> Changed {
+        // What is measured here is held to be drawn with `opts`.
+        self.draft_three_d(opts.three_d_draft);
         // Trim View clips each draw when blending reaches the page and clips one composited
         // layer otherwise. Changing modes can change unchanged art at an artboard edge.
         if opts.trim && !old.artboards.is_empty() {
@@ -125,6 +127,8 @@ impl crate::Renderer {
         self.measured.clear();
         self.measured_bytes = 0;
         self.pass_bounds.clear();
+        self.pass_pieces.clear();
+        self.pass_result_art.clear();
         self.three_d_bounds.retain(|_, e| e.0.strong_count() > 0);
         self.three_d_kept = self.three_d_bounds.len();
     }
@@ -175,7 +179,15 @@ struct Diff<'a, 'r> {
 impl Diff<'_, '_> {
     /// Members in the same order compare one by one. Members added, removed or restacked count
     /// before and after, except those that kept their place unchanged.
-    fn children(&mut self, old: &[Arc<Node>], new: &[Arc<Node>]) {
+    fn children(&mut self, mut old: &[Arc<Node>], mut new: &[Arc<Node>]) {
+        if old.len() >= 1024 && old.len() == new.len() {
+            // On wide layers the unchanged ends already agree in order and draw identically.
+            let same_node = |(a, b)| Arc::ptr_eq(a, b);
+            let Some(first) = old.iter().zip(new).position(|pair| !same_node(pair)) else { return };
+            let suffix = old[first..].iter().zip(&new[first..]).rev().take_while(|&pair| same_node(pair)).count();
+            let end = old.len() - suffix;
+            (old, new) = (&old[first..end], &new[first..end]);
+        }
         if old.len() == new.len() && old.iter().zip(new).all(|(a, b)| a.id == b.id) {
             for (a, b) in old.iter().zip(new) {
                 self.node(a, b);
@@ -225,7 +237,7 @@ impl Diff<'_, '_> {
             } else {
                 // The object's box before and after holds every pixel that changed too, and so
                 // does where the two overlap.
-                let whole = vectorcraft_geom::union_opt(self.bounds(Side::Old, old), self.bounds(Side::New, new));
+                let whole = craft_geom::union_opt(self.bounds(Side::Old, old), self.bounds(Side::New, new));
                 self.add(area.zip(whole).map(|(a, w)| a.intersect(w)));
             }
         } else {
@@ -279,7 +291,7 @@ impl Diff<'_, '_> {
     }
 
     fn add(&mut self, r: Option<Rect>) {
-        self.area = vectorcraft_geom::union_opt(self.area, r);
+        self.area = craft_geom::union_opt(self.area, r);
     }
 }
 
@@ -290,11 +302,15 @@ enum Side {
     New,
 }
 
-/// The members of a group or layer whose members draw each on their own: no clipping mask, and no
-/// effects of its own.
+/// The members of a group or layer whose members draw each on their own: no clipping mask, no
+/// effects of its own and no Pathfinder effect.
 fn members(n: &Node) -> Option<&[Arc<Node>]> {
     match &n.kind {
-        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !crate::fx::has_object_fx(n) => Some(children),
+        NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }
+            if !crate::fx::has_object_fx(n) && !crate::effects::has_pathfinder(n) =>
+        {
+            Some(children)
+        }
         _ => None,
     }
 }
@@ -349,7 +365,7 @@ fn moved_anchors(old: &Node, new: &Node) -> Option<(Option<Rect>, usize, usize)>
                 match (&x.kind, &y.kind) {
                     (NodeKind::Path { path: p, .. }, NodeKind::Path { path: q, .. }) if same_but_anchors(x, y) => {
                         let (a, m, n) = moved_in(p, q)?;
-                        (area, moved, anchors) = (vectorcraft_geom::union_opt(area, a), moved + m, anchors + n);
+                        (area, moved, anchors) = (craft_geom::union_opt(area, a), moved + m, anchors + n);
                     }
                     _ => return None,
                 }
@@ -430,7 +446,7 @@ fn local_paint(n: &Node) -> bool {
 /// the line that closes the fill of an open subpath at a moved end, in both (`None` when none
 /// moved), how many moved and how many anchors `b` has. None when one of those coordinates is not
 /// finite or larger in size than [`MOVED_LIMIT`].
-fn moved_in(a: &vectorcraft_geom::PathData, b: &vectorcraft_geom::PathData) -> Option<(Option<Rect>, usize, usize)> {
+fn moved_in(a: &craft_geom::PathData, b: &craft_geom::PathData) -> Option<(Option<Rect>, usize, usize)> {
     let (mut area, mut moved, mut anchors): (Option<Rect>, usize, usize) = (None, 0, 0);
     for (x, y) in a.subpaths.iter().zip(&b.subpaths) {
         let n = x.anchors.len();

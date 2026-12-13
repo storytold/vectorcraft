@@ -22,7 +22,9 @@
 //!
 //! A path is checked, then opened: a process that can change the folders in between (swapping in
 //! a link) can still win that race. The roots keep an agent to the files it was given; they don't
-//! guard against other programs on the computer.
+//! guard against other programs on the computer. Plug-in files are also checked once open, by the
+//! real path the system gives the open file on Linux, Android and Apple platforms
+//! ([`check_read_real`]).
 //!
 //! [`ScriptScope`] holds the folders a running script's own files (its includes and `$.evalFile`)
 //! are read from, and the places its `File` and `Folder` objects read and write, inside the roots.
@@ -161,6 +163,13 @@ impl AutomationRoots {
     pub(crate) fn contains(&self, other: &Self) -> bool {
         let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
         within(&self.read, &other.read) && within(&self.write, &other.write)
+    }
+
+    /// Whether these roots and `other` let the same files be read: each read root of either lies
+    /// inside a read root of the other.
+    pub(crate) fn same_reads(&self, other: &Self) -> bool {
+        let within = |mine: &[Root], theirs: &[Root]| theirs.iter().all(|o| mine.iter().any(|r| inside(&o.resolved, &r.resolved)));
+        within(&self.read, &other.read) && within(&other.read, &self.read)
     }
 
     /// The roots for people: `read A, B; write C` (`none` for a kind without any).
@@ -329,6 +338,23 @@ impl ScopeHandle {
     /// from the gate in both or in neither.
     pub fn same(&self, other: &Self) -> bool {
         self.2 == other.2 && self.covers(other) && other.covers(self)
+    }
+
+    /// Whether this scope and `other` let the same files be read: the same script gates, reads
+    /// exempt from them in both or in neither, and read roots that each lie inside the other's
+    /// ([`AutomationRoots::same_reads`]). Write roots are not compared.
+    pub fn same_reads(&self, other: &Self) -> bool {
+        let gates = match (&self.1, &other.1) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let roots = match (self.roots(), other.roots()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(&a, &b) || a.same_reads(&b),
+            _ => false,
+        };
+        gates && self.2 == other.2 && roots
     }
 
     /// Run `f` in the captured scope.
@@ -530,6 +556,17 @@ pub fn check_read(path: &str) -> Result<(), String> {
     check_gate(path, Access::Read)
 }
 
+/// [`check_read`] for `real`, the real path of a file opened already, as the system names the open
+/// file: it is compared as it is, and not looked up again.
+#[cfg(unix)]
+pub(crate) fn check_read_real(real: &Path) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check_real(real, Access::Read))?;
+    if GATE_READS_EXEMPT.with(std::cell::Cell::get) {
+        return Ok(());
+    }
+    GATE.with(|g| g.borrow().clone()).map_or(Ok(()), |g| g.check_real(real, Access::Read))
+}
+
 /// Is `path`, under a read root, written as an absolute path of another platform: outside Windows, one
 /// that starts with a drive (`C:`) or a `\`? [`check_read`] reads it as a name in the working folder.
 pub fn written_elsewhere(path: &str) -> bool {
@@ -609,6 +646,7 @@ pub(crate) fn check_write_real(real: &Path) -> Result<(), String> {
 
 /// Whether a write here is checked: roots are in force, a script's command runs, or a write guard
 /// is in force ([`with_write_guard`]).
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn writes_checked() -> bool {
     current().is_some() || in_script_command() || WRITE_GUARD.with(|g| g.borrow().is_some())
 }
@@ -640,7 +678,7 @@ pub(crate) fn finish_recording_writes(succeeded: bool) -> Vec<String> {
 
 /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
 /// existing folder's links followed and the rest appended.
-fn resolve(path: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve(path: &str) -> Result<PathBuf, String> {
     if path.is_empty() {
         return Err("automation path rejected: path is empty".into());
     }
@@ -1483,6 +1521,27 @@ mod tests {
     }
 
     #[test]
+    fn no_roots_refuse_every_path() {
+        let (base, roots) = folders("no-roots");
+        let file = s(base.join("in/a.svg"));
+        let none = AutomationRoots::none();
+        assert_eq!(none.describe(), "read none; write none");
+        confine(Some(&none), || {
+            assert!(check_read(&file).unwrap_err().contains("read authority is absent"));
+            assert!(check_write(&s(base.join("out/x.png"))).unwrap_err().contains("write authority is absent"));
+            assert_eq!(unconfined(|| check_read(&file)), Ok(()), "the app's own folders");
+        });
+        // Inside roots in force, a path in them is refused too.
+        confine(Some(&roots), || {
+            assert_eq!(check_read(&file), Ok(()));
+            assert!(confine(Some(&none), || check_read(&file)).is_err());
+            assert_eq!(check_read(&file), Ok(()), "restored after the inner scope");
+        });
+        assert_eq!(check_read(&file), Ok(()));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn links_are_followed_before_comparing() {
         let (base, roots) = folders("links");
         #[cfg(unix)]
@@ -1679,6 +1738,35 @@ mod tests {
         let chained = gate("out").followed_by(Arc::new(gate("outside")));
         assert_eq!(chained.check_real(&inside, Access::Write), denied(&inside), "the chained gate refuses it");
         assert_eq!(chained.check_real(&outside, Access::Write), denied(&outside), "the first gate refuses it");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A read of an opened file's real path passes only inside the read roots and the running
+    /// command's script gate; a read the gate exempts still needs the roots.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_of_a_real_path_passes_the_roots_and_the_gate() {
+        let (base, roots) = folders("read-real");
+        let base = std::fs::canonicalize(&base).unwrap();
+        let (inside, sub, outside) = (base.join("in/a.svg"), base.join("in/sub/b.svg"), base.join("outside/secret.svg"));
+        assert_eq!(check_read_real(&outside), Ok(()), "nothing is checked without roots or a gate");
+        let confined = |f: &dyn Fn() -> Result<(), String>| confine(Some(&roots), f);
+        assert_eq!(confined(&|| check_read_real(&inside)), Ok(()));
+        assert!(confined(&|| check_read_real(&outside)).is_err(), "outside the read root");
+        let gate = ScriptGate {
+            read: ScriptScope::of_folder(&base.join("in/sub")),
+            write: ScriptScope::default(),
+            documents: vec![],
+            held: vec![],
+            linked: LinkedFiles::default(),
+            also: None,
+        };
+        let gated = |path: &Path| confine(Some(&roots), || with_script_gate(gate.clone(), || check_read_real(path)));
+        assert_eq!(gated(&sub), Ok(()));
+        assert_eq!(gated(&inside), Err(format!("Script file access denied: {}", inside.display())), "outside the gate's folder");
+        let exempt = |path: &Path| confine(Some(&roots), || with_script_gate(gate.clone(), || app_folder_read(|| check_read_real(path))));
+        assert_eq!(exempt(&inside), Ok(()), "an app-folder read skips the gate");
+        assert!(exempt(&outside).is_err(), "but not the roots");
         let _ = std::fs::remove_dir_all(base);
     }
 }
