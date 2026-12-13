@@ -57,6 +57,23 @@ fn preview_cuts_repeated_ids_once() {
 }
 
 #[test]
+fn dry_run_keeps_a_path_named_alongside_its_live_ancestor() {
+    let mut s = session();
+    let path = id_of(&s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 72, "height": 54})).unwrap());
+    let envelope = id_of(&s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 20})).unwrap());
+    let only_path = s.execute("cut.dryRun", &json!({"ids": [path]})).unwrap();
+    for ids in [[envelope, path], [path, envelope]] {
+        let job = s.execute("cut.dryRun", &json!({"ids": ids})).unwrap();
+        assert_eq!(job["pathCount"], 1);
+        assert_eq!(job["transcript"], only_path["transcript"]);
+        assert_eq!(job["bytes"], only_path["bytes"]);
+        let warnings = job["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{job}");
+        assert!(warnings[0].as_str().unwrap().contains("envelopes"), "{job}");
+    }
+}
+
+#[test]
 fn preview_warns_when_only_a_path_inside_a_clip_group_is_requested() {
     let mut s = session();
     let path = line(&mut s, &[(0.0, 0.0), (72.0, 0.0)]);
@@ -398,6 +415,134 @@ fn marked_page(s: &mut Session) -> (u64, Value) {
     let r = id_of(&s.execute("shape.rectangle", &json!({"x": pt(50.0), "y": pt(60.0), "width": pt(10.0), "height": pt(10.0)})).unwrap());
     let marks = s.execute("cut.marks", &json!({})).unwrap();
     (r, marks)
+}
+
+#[test]
+fn roland_marks_created_by_the_command_are_read_back_by_cut_preview() {
+    for (system, language) in [("roland-3", "cammGx24"), ("roland-4", "cammGxPro")] {
+        let mut s = session();
+        let r = id_of(&s.execute("shape.rectangle", &json!({"x": pt(50.0), "y": pt(60.0), "width": pt(10.0), "height": pt(10.0)})).unwrap());
+        s.execute("cut.marks", &json!({"system": system})).unwrap();
+        let preview = s.execute("cut.preview", &json!({"ids": [r]})).unwrap();
+        assert_eq!(preview["registration"]["system"], system);
+        assert_eq!(preview["language"], language);
+        assert_eq!(preview["pathCount"], 1, "registration marks must stay out of the job");
+        let (ox, oy) = point(&preview["registration"]["origin"]);
+        assert!((ox - 10.0).abs() < 1e-3 && (oy - (600.0 * 25.4 / 72.0 - 10.0)).abs() < 1e-3);
+        let document = point(&preview["paths"][0][0]);
+        let media = point(&preview["mediaPaths"][0][0]);
+        assert!((document.0 - pt(media.0 + ox)).abs() < 0.01 && (document.1 - pt(media.1 + oy)).abs() < 0.01);
+        assert!(s.execute("cut.preview", &json!({"ids": [r], "language": language})).is_ok());
+        for wrong in ["hpgl", "silhouetteCameo4", if language == "cammGx24" { "cammGxPro" } else { "cammGx24" }] {
+            assert!(s.execute("cut.preview", &json!({"ids": [r], "language": wrong})).is_err(), "{system}, {wrong}");
+        }
+    }
+}
+
+#[test]
+fn registration_corners_reject_handles_on_either_side() {
+    for which in ["in", "out"] {
+        let mut s = session();
+        let (r, marks) = marked_page(&mut s);
+        let params = json!({"ids": [r]});
+        assert!(s.execute("cut.preview", &params).is_ok());
+        s.execute("layer.setProps", &json!({"id": marks["layer"], "locked": false})).unwrap();
+        let id = ids_of(&marks)[1];
+        let anchor = s.doc().unwrap().doc.node(NodeId(id)).unwrap().anchor_path().unwrap().subpaths[0].anchors[1];
+        s.execute(
+            "path.setHandle",
+            &json!({"id": id, "anchor": 1, "which": which, "x": anchor.p.x - pt(1.0), "y": anchor.p.y + pt(1.0), "independent": true}),
+        )
+        .unwrap();
+        let error = s.execute("cut.preview", &params).unwrap_err().to_string();
+        assert!(error.contains("without handles"), "{error}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.execute("cut.preview", &params).is_ok());
+    }
+}
+
+#[test]
+fn registration_duplicate_closing_anchors_are_only_accepted_for_straight_squares() {
+    for system in ["silhouette", "roland-3", "roland-4"] {
+        let mut s = session();
+        let (r, _) = marked_page(&mut s);
+        let marks = s.execute("cut.marks", &json!({"system": system})).unwrap();
+        let params = json!({"ids": [r]});
+        assert!(s.execute("cut.preview", &params).is_ok());
+        s.execute("layer.setProps", &json!({"id": marks["layer"], "locked": false})).unwrap();
+        let id = ids_of(&marks)[0];
+        let path = s.doc().unwrap().doc.node(NodeId(id)).unwrap().anchor_path().unwrap();
+        let mut anchors: Vec<Value> = path.subpaths[0]
+            .anchors
+            .iter()
+            .map(|a| json!({"x": a.p.x, "y": a.p.y, "in": [a.h_in.x, a.h_in.y], "out": [a.h_out.x, a.h_out.y]}))
+            .collect();
+        anchors.push(json!({"x": anchors[0]["x"], "y": anchors[0]["y"]}));
+        s.execute("path.setAnchors", &json!({"id": id, "subpaths": [{"closed": true, "anchors": anchors}]})).unwrap();
+        if system == "silhouette" {
+            assert!(s.execute("cut.preview", &params).is_ok(), "a straight square may repeat its first anchor");
+        } else {
+            let error = s.execute("cut.preview", &params).unwrap_err().to_string();
+            assert!(error.contains("four anchors"), "{error}");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.execute("cut.preview", &params).is_ok());
+    }
+}
+
+#[test]
+fn registration_circles_validate_anchor_order_and_both_handles() {
+    let mut s = session();
+    let (r, _) = marked_page(&mut s);
+    let marks = s.execute("cut.marks", &json!({"system": "roland-3"})).unwrap();
+    s.execute("layer.setProps", &json!({"id": marks["layer"], "locked": false})).unwrap();
+    let id = ids_of(&marks)[0];
+    let path = s.doc().unwrap().doc.node(NodeId(id)).unwrap().anchor_path().unwrap();
+    let original = path.subpaths[0].anchors.contiguous().as_ref().to_vec();
+    for reverse in [false, true] {
+        for start in 0..4 {
+            let mut anchors: Vec<Value> = (0..4)
+                .map(|i| {
+                    let a = original[if reverse { (start + 4 - i) % 4 } else { (start + i) % 4 }];
+                    let (incoming, outgoing) = if reverse { (a.h_out, a.h_in) } else { (a.h_in, a.h_out) };
+                    json!({"x": a.p.x, "y": a.p.y, "in": [incoming.x, incoming.y], "out": [outgoing.x, outgoing.y]})
+                })
+                .collect();
+            s.execute("path.setAnchors", &json!({"id": id, "subpaths": [{"closed": true, "anchors": anchors}]})).unwrap();
+            assert!(s.execute("cut.preview", &json!({"ids": [r]})).is_ok());
+            anchors.swap(1, 2);
+            s.execute("path.setAnchors", &json!({"id": id, "subpaths": [{"closed": true, "anchors": anchors}]})).unwrap();
+            assert!(s.execute("cut.preview", &json!({"ids": [r]})).is_err());
+        }
+    }
+    for which in ["in", "out"] {
+        let anchors: Vec<Value> =
+            original.iter().map(|a| json!({"x": a.p.x, "y": a.p.y, "in": [a.h_in.x, a.h_in.y], "out": [a.h_out.x, a.h_out.y]})).collect();
+        s.execute("path.setAnchors", &json!({"id": id, "subpaths": [{"closed": true, "anchors": anchors}]})).unwrap();
+        let a = original[0];
+        s.execute("path.setHandle", &json!({"id": id, "anchor": 0, "which": which, "x": a.p.x, "y": a.p.y, "independent": true})).unwrap();
+        assert!(s.execute("cut.preview", &json!({"ids": [r]})).is_err());
+    }
+}
+
+#[test]
+fn registration_circle_bounds_include_the_full_radius_in_document_points() {
+    for system in ["roland-3", "roland-4"] {
+        for (dx, dy) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+            let mut s = session();
+            let (r, _) = marked_page(&mut s);
+            let marks = s.execute("cut.marks", &json!({"system": system, "margin": 0.25})).unwrap();
+            let params = json!({"ids": [r]});
+            assert!(s.execute("cut.preview", &params).is_ok());
+            s.execute("layer.setProps", &json!({"id": marks["layer"], "locked": false})).unwrap();
+            s.execute("select.set", &json!({"ids": ids_of(&marks)})).unwrap();
+            s.execute("object.move", &json!({"dx": pt(dx), "dy": pt(dy)})).unwrap();
+            let error = s.execute("cut.preview", &params).unwrap_err().to_string();
+            assert!(error.contains("do not lie on one artboard"), "{system}, {dx}, {dy}: {error}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(s.execute("cut.preview", &params).is_ok());
+        }
+    }
 }
 
 #[test]

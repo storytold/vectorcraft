@@ -24,7 +24,9 @@
 //!
 //! A print-and-cut job ([`PrintAndCut`]) cuts the art where it lies on the printed page instead of
 //! laying it out, and measures from the page's [registration marks](marks): the job carries the
-//! marks, and the Silhouette program has the machine search for them before it cuts.
+//! marks, and the Silhouette program has the machine search for them before it cuts. The CAMM-GL
+//! III program for the Roland GX cutters asks for the search in a PJL header instead; its mark
+//! positions and origin have not been checked on a machine, and the plan says so in a warning.
 //!
 //! [`gcc`] has the commands that write a GCC cutter's panel settings and the queries that read
 //! them, its model name and its media size back, with the parsers of the replies.
@@ -86,6 +88,8 @@ pub const GPGL_CONDITIONS: u8 = 8;
 /// How far a laid-out point may lie outside the media before the layout is refused, mm: what
 /// rounding leaves of a point placed on the edge.
 const EDGE_SLACK_MM: f64 = 1e-6;
+/// The warning of a print-and-cut job with the Roland GX circles.
+pub const ROLAND_MARKS_UNVERIFIED: &str = "print and cut on the Roland GX cutters has not been tried on a machine: the circle positions and the point the cut is measured from are not confirmed";
 
 /// Why a cut job was refused. Nothing is planned or encoded from a refused job.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -222,7 +226,8 @@ pub enum Language {
     /// The GP-GL dialect of Silhouette cutters, 0.05 mm steps, with its setup preamble.
     Silhouette(Generation),
     /// CAMM-GL III for Roland's GX cutters (`IN`, `PA`, `PU`, `PD`, `!PG`), 40 units to the
-    /// millimeter, y up, one command per CR LF line.
+    /// millimeter, y up, one command per CR LF line; with registration marks, in a PJL header and
+    /// trailer.
     Camm(Camm),
 }
 
@@ -376,7 +381,8 @@ pub struct Plan {
     /// The widest the machine cuts across, when narrower than the media it loads ([`Limits::cut_width_mm`]).
     pub cut_width_mm: Option<f64>,
     /// The registration marks of a print-and-cut job. Its toolpaths and bounds are measured from
-    /// the first mark, as the machine measures them once it has found the marks.
+    /// the marks' origin ([`Marks::origin_mm`]), as the machine measures them once it has found the
+    /// marks.
     pub marks: Option<Marks>,
     /// What was left out or done only in part.
     pub warnings: Vec<String>,
@@ -389,12 +395,14 @@ impl Plan {
     /// top-left corner, less the job's origin offsets, which craft-plotter adds to every point. In a
     /// print-and-cut job the Silhouette dialect's origin is the first registration mark, which the
     /// machine measures from once it has found the marks. CAMM-GL III's origin is the point on the
-    /// media's left edge level with the lowest point the cut reaches.
+    /// media's left edge level with the lowest point the cut reaches, or the mark origin
+    /// for a job with registration marks.
     pub fn opening_move(&self, language: Language) -> Option<[(f64, f64); 2]> {
         let first = *self.toolpaths.iter().find_map(|p| p.first())?;
         let job = &self.job;
         let origin = match language {
             Language::Hpgl | Language::Dmpl => (0.0, self.y_up_bottom_mm()),
+            Language::Camm(_) if self.marks.is_some() => (0.0, 0.0),
             Language::Camm(_) => (0.0, self.bounds_mm[3]),
             Language::Gpgl | Language::Silhouette(_) => (-job.origin_right_mm, -job.origin_down_mm),
         };
@@ -503,7 +511,7 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
     match marks {
         None => check_media(&bounds_mm, &limits)?,
         Some(marks) => {
-            // The toolpaths are measured from the first mark: on the page they lie that far on.
+            // The toolpaths are measured from the marks' origin: on the page they lie that far on.
             let (ox, oy) = marks.origin_mm();
             let on_page = [x0 + ox, y0 + oy, x1 + ox, y1 + oy];
             let inside = marks.inside();
@@ -518,9 +526,12 @@ pub fn plan(nodes: &[&Node], options: &Options) -> Result<Plan, Error> {
             if matches!(options.language, Language::Silhouette(_)) {
                 check_mark_region(&marks, limits.media_width_mm, limits.media_length_mm)?;
             }
+            if marks.system().is_roland() {
+                warnings.push(ROLAND_MARKS_UNVERIFIED.to_string());
+            }
         }
     }
-    // A print-and-cut job's toolpaths are measured from the first mark; the document sees them
+    // A print-and-cut job's toolpaths are measured from the marks' origin; the document sees them
     // where they lie on the page.
     let to_document = match marks {
         None => placed.to_document,
@@ -599,15 +610,18 @@ fn on_page(paths: &[Vec<kurbo::Point>], page: &PrintAndCut) -> Result<layout::Pl
 /// where the plan has no media size.
 ///
 /// With registration marks, the region also reaches the printed marks, and the program searches for
-/// them after the setup ([`wait_at_byte`]).
+/// them after the setup ([`wait_at_byte`]). CAMM-GL III with the Roland circles asks for the search
+/// in its PJL header ([`camm_gl3`]).
 ///
 /// An error when a coordinate, rounded to the language's units, falls outside the media. A
-/// print-and-cut plan is refused in HP-GL, DMPL and plain GP-GL, which have no command that makes
-/// the machine search for the marks.
+/// print-and-cut plan is refused in a language that does not search for its marks
+/// ([`MarkSystem::searched_in`]): HP-GL, DMPL and plain GP-GL for every system.
 pub fn program(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
-    if plan.marks.is_some() && !matches!(plan.language, Language::Silhouette(_)) {
+    if let Some(marks) = plan.marks.filter(|m| !m.system().searched_in(plan.language)) {
         return Err(Error::Invalid(format!(
-            "registration marks need a Silhouette language: {} has no command that searches for the marks",
+            "{} registration marks need {}: {} does not search for them",
+            marks.system().id(),
+            marks.system().needs(),
             plan.language.name()
         )));
     }
@@ -763,9 +777,9 @@ fn check_mark_region(m: &Marks, media_width_mm: Option<f64>, media_length_mm: Op
 /// DMPL job use. Each coordinate is multiplied by the units to the millimeter and rounded, as the
 /// writers do. GP-GL and the Silhouette dialect add the job's origin offsets to every point first,
 /// as craft-plotter writes them; HP-GL and DMPL measure from the bottom edge instead. CAMM-GL III
-/// compares the cut's rounded height with the media's top edge, both measured up from the cut's
-/// bottom and rounded as [`camm_gl3`] rounds them, and with the media's length. A print-and-cut plan's
-/// coordinates are rounded from the first mark, then placed on the page.
+/// without marks compares the cut's rounded height with the media's top edge, both measured up from
+/// the cut's bottom and rounded as [`camm_gl3`] rounds them, and with the media's length. A print-and-cut plan's
+/// coordinates are rounded from the marks' origin, then placed on the page.
 fn check_rounded(plan: &Plan) -> Result<(), Error> {
     let per_mm = plan.language.units_per_mm();
     let q = |mm: f64| (mm * per_mm).round() / per_mm;
@@ -784,7 +798,8 @@ fn check_rounded(plan: &Plan) -> Result<(), Error> {
             Some(from) => (from - plan.y_up_units(y0, per_mm) / per_mm, from - plan.y_up_units(y1, per_mm) / per_mm),
             None => (y0, y1),
         },
-        // CAMM-GL III always measures up from the cut's own bottom edge: the top fits when its
+        Language::Camm(_) if plan.marks.is_some() => (-q(-y0), -q(-y1)),
+        // Unmarked CAMM-GL III measures up from the cut's own bottom edge: the top fits when its
         // rounded height is no more than the media's top edge rounded the same way, and the rounded
         // height is checked against the media's length too.
         Language::Camm(_) => (q(y1) - q(y1 - y0), y1.max(q(y1 - y0))),
@@ -825,22 +840,44 @@ fn hpgl(plan: &Plan) -> Result<(Program, Vec<String>), Error> {
 
 /// The plan's toolpaths as CAMM-GL III for a Roland GX cutter: `IN;` and `PA;`, then `PUx,y;` to
 /// each path's start and `PDx,y;` to each further point, then `PU;` and `!PG;`, each command on
-/// its own CR LF line, 40 units to the millimeter. A program for the GX-300 to GX-640 starts with
-/// 64 semicolons. `x` is measured from the media's left edge and `y` up from the lowest point the
-/// cut reaches, so the cut starts at the origin set on the machine. No speed, force or blade offset
+/// its own CR LF line, 40 units to the millimeter. Without marks, a program for the GX-300 to
+/// GX-640 starts with 64 semicolons. `x` is then measured from the media's left edge and `y` up from
+/// the lowest point the cut reaches, so the cut starts at the origin set on the machine. No speed, force or blade offset
 /// is written: they are set on the machine's panel.
+///
+/// With the Roland circles ([`MarkSystem::RolandThree`] or [`MarkSystem::RolandFour`]) the program
+/// is wrapped in PJL with CR LF line endings: `ESC E` and `ESC %-12345X@PJL RESET`,
+/// `@PJL DO CROPMARK 0,0,W,L,N;` with the distances between circle centers in device units
+/// and the number of marks, then `@PJL ENTER LANGUAGE = CAMMGL3`,
+/// then the program, then `ESC %-12345X@PJL RESET` and `@PJL ENTER LANGUAGE = RESET`. `x` and `y`
+/// are then measured right and up from [`Marks::origin_mm`], the bottom-left corner of the square
+/// around the bottom-left circle.
 fn camm_gl3(plan: &Plan, camm: Camm) -> Program {
     use craft_plotter::{Command, Framing};
+    const UEL: &str = "\x1b%-12345X@PJL RESET";
     // Framing::Newline ends each command with LF; the CR makes each line end in CR LF.
     let line = |command: String| Command::Raw(format!("{command}\r"));
-    let bottom = plan.bounds_mm[3];
+    let marks = plan.marks.filter(|m| m.system().is_roland());
+    // With marks the toolpaths are already measured from the marks' origin, `y` down.
+    let bottom = if marks.is_some() { 0.0 } else { plan.bounds_mm[3] };
     let unit = |mm: f64| (mm * craft_plotter::hpgl::UNITS_PER_MM).round() as i64;
     let at = |&(x, y): &(f64, f64)| format!("{},{}", unit(x), unit(bottom - y));
-    let start = match camm {
-        Camm::Gx24 => "IN;".to_string(),
-        Camm::GxPro => format!("{}IN;", ";".repeat(64)),
+    let padding = match camm {
+        Camm::Gx24 => String::new(),
+        Camm::GxPro => ";".repeat(64),
     };
-    let mut commands = vec![line(start), line("PA;".into())];
+    let mut commands = Vec::new();
+    match marks {
+        Some(m) => {
+            let count = m.system().count();
+            commands.push(line(format!("\x1bE{UEL}")));
+            commands.push(line(format!("@PJL DO CROPMARK 0,0,{},{},{count};", unit(m.width_mm()), unit(m.length_mm()))));
+            commands.push(line("@PJL ENTER LANGUAGE = CAMMGL3".into()));
+            commands.push(line("IN;".into()));
+        }
+        None => commands.push(line(format!("{padding}IN;"))),
+    }
+    commands.push(line("PA;".into()));
     for path in &plan.toolpaths {
         let Some((first, rest)) = path.split_first() else { continue };
         commands.push(line(format!("PU{};", at(first))));
@@ -848,6 +885,10 @@ fn camm_gl3(plan: &Plan, camm: Camm) -> Program {
     }
     commands.push(line("PU;".into()));
     commands.push(line("!PG;".into()));
+    if marks.is_some() {
+        commands.push(line(UEL.into()));
+        commands.push(line("@PJL ENTER LANGUAGE = RESET".into()));
+    }
     Program { commands, framing: Framing::Newline, ..Program::default() }
 }
 
