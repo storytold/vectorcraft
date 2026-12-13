@@ -9228,6 +9228,17 @@ diamond or freeform gradient or a mesh meet. Knockout groups do not exempt sharp
 rasterization. Painted clipping groups and layers also stay in the image. Hard endpoint jumps with
 different padding colors and spread gradients whose runs or stops exceed the output limits also stay in the image.
 A region whose composited colors do not change along the gradient becomes a flat color.
+A placed document without a visible fill or stroke of its own flattens as the art it shows. Placements with their own
+visible fill or stroke stay single objects for flattening and are rasterized when affected. Subject to the raster/vector
+balance, solid paths become regions, eligible gradients stay gradient-filled as above, and other complex parts become an image. An affected group clipped by a filled or
+stroked path is rasterized to preserve that paint and its clipping boundary. With `balance: 0`
+and `clipComplexRegions: false`, the whole affected group is rasterized, including solid paths. Object and paint
+transparency inside placed art, including symbols, pattern tiles, and outlined brush strokes, counts. Default flattening
+and preview do not count image pixel alpha alone, so a placed
+page containing only a semi-transparent image stays linked and has no affected art in preview. PDF/X-1a and PDF/X-3
+output also count image pixel alpha. Spot and global swatches that its regions link to
+join the document, and a color whose swatch the document defines differently is unlinked. A placed document that
+overlaps no transparency stays linked.
 The image leaves out the part of such art that the clipping path of a clip group or clipping layer hides, so art under
 the hidden part of a cropped picture stays as it is. Transparent art that such a clipping path hides entirely is
 removed. A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside

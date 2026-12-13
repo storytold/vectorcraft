@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 
-use super::analysis::{Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach};
+use super::analysis::{Scratch, finite, flatten_groups, has_effects, masked, outlined_text, overlapping, painted, reach, shows_transparent_tiles};
 use super::compose::{Builder, CLEAR, Composer, Elem, Fill, Kind, PlacedRamp, Px, WHITE, smooth_region};
 use super::options::FlattenOptions;
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob, ImageObject, Inks,
-    Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, composite, effects, isolated_doc, leaves, outline_strokes,
-    planes_cmyk, po, separate, shape_node, shapes, unique_key,
+    Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, EngineError, FillLayer, FillRule, ImageBlob,
+    ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
+    outline_strokes, planes_cmyk, po, separate, shape_node, shapes, unique_key,
 };
 
 // ---------- plan ----------
@@ -20,6 +20,8 @@ pub(super) struct Plan {
     pub(super) work: Vec<Kept>,
     /// The objects with transparency of their own.
     pub(super) transparent: Vec<NodeId>,
+    /// The swatches of placed documents' files that the document has none of the name of.
+    swatches: Vec<Swatch>,
 }
 
 /// One group of overlapping objects with transparency and what replaces it.
@@ -105,24 +107,37 @@ struct Raster {
 }
 
 /// The flattening of `roots` with `o`; `render` renders the images (the preview only needs where
-/// they go). Fails only when an image can't be encoded.
+/// they go). Fails on cancellation or when an image can't be encoded.
 pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render: bool) -> Result<Plan> {
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
+    let tmp = crate::cmd::links::with_brush_art(&tmp).into_owned();
     // Geometry effects first: what is left on the art are raster effects.
     let baked = effects::bake_document(&tmp).unwrap_or(tmp);
     let art: Vec<Node> = baked.layers[0].children().into_iter().flatten().map(|a| (**a).clone()).collect();
-    let mut sc = Scratch { brushes: vectorcraft_brush::library(&baked), doc: baked.clone() };
+    let mut resources = baked.clone();
+    // Mounted resource definitions are not destination swatches. Resolve only definitions
+    // linked by output regions, after all placements have been inspected.
+    resources.swatches = src.swatches.clone();
+    resources.swatch_groups = src.swatch_groups.clone();
+    let mut sc = Scratch::new(resources, o.clone());
+    sc.alias_swatches = true;
     let plain: Vec<Node> = art.iter().map(|n| sc.plain(n)).collect();
+    sc.prepare_patterns();
+    sc.refresh_image_alpha();
+    let o = &sc.o;
     // Each object as its clip groups and clipping layers show it.
     let clipped: Vec<Node> = plain.iter().zip(roots).map(|(n, id)| clipped_by_ancestors(src, *id, n, None)).collect();
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
-    let see_through: Vec<bool> = plain.iter().map(|n| o.shows_transparency(&baked, n) || o.draws_see_through_image(n)).collect();
+    // Baking the art placed documents show can have added images.
+    let see_through: Vec<bool> =
+        plain.iter().map(|n| o.shows_transparency(&sc.doc, n) || o.draws_see_through_image(n) || shows_transparent_tiles(&sc.doc, n, o)).collect();
     let cmyk = src.color_mode == ColorMode::Cmyk;
     let mut out = Plan {
         flat: vec![],
         kept: vec![],
         work: vec![],
         transparent: roots.iter().zip(&see_through).filter(|(_, t)| **t).map(|(id, _)| *id).collect(),
+        swatches: vec![],
     };
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
@@ -203,6 +218,16 @@ pub(super) fn plan(src: &Document, roots: &[NodeId], o: &FlattenOptions, render:
             _ => None,
         };
         out.flat.push(Flat { roots: ids, regions, area, raster, lines });
+    }
+    let mut resolved = std::collections::BTreeMap::new();
+    for flat in &mut out.flat {
+        for (_, fill) in &mut flat.regions {
+            fill.paint.map_links(&mut |_, link, _| {
+                let Some(key) = link.as_ref().filter(|key| sc.placed_swatches.contains_key(*key)) else { return false };
+                *link = resolve_placed_swatch(key, src, &sc.placed_swatches, &mut out.swatches, &mut resolved);
+                true
+            });
+        }
     }
     out.work = out.kept.iter().map(|id| Kept::of(src, *id, o)).collect();
     Ok(out)
@@ -869,7 +894,7 @@ fn split(
 /// again, or over nothing with Preserve Alpha. The image and
 /// its `clip` reach a pixel further. An opaque image in a CMYK document holds the art's ink
 /// amounts (a CMYK TIFF), so its CMYK colours keep their numbers (#2160); other images are PNGs.
-/// Fails when the image can't be encoded.
+/// Fails on cancellation or when the image can't be encoded.
 fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Option<PathData>, o: &FlattenOptions) -> Result<Raster> {
     let scale = raster_scale(rect, ppi);
     let px = 1.0 / scale;
@@ -908,15 +933,43 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, clip: Optio
         }
     } else if !o.preserve_alpha || !o.anti_alias {
         // The art's coverage: drawn opaque, so only its own edges (and soft effects) are partial.
+        let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
+        let mut coverage_doc = doc.clone();
+        let mut scratch = None;
         let cover: Vec<Node> = art
             .iter()
             .map(|n| {
                 let mut c = n.clone();
+                expand_see_through(doc, &mut scratch, &mut c);
                 opaque(&mut c);
                 c
             })
             .collect();
-        let cover = r.render_region(&isolated_doc(doc, cover), region, scale, false);
+        if let Some(sc) = scratch {
+            // Take prepared resources once, after all roots have shared the expansion budget.
+            coverage_doc.images = sc.doc.images;
+            coverage_doc.patterns = sc.doc.patterns;
+        }
+        if !coverage_doc.patterns.is_empty() {
+            // Retained tiles are resources, outside the root walk above. Prepare their art
+            // before removing opacity, including symbols and placements inside each tile.
+            let mut sc = Scratch::new(coverage_doc, FlattenOptions::default());
+            sc.prepare_patterns();
+            for p in &mut sc.doc.patterns {
+                for n in &mut p.art {
+                    opaque(Arc::make_mut(n));
+                }
+            }
+            coverage_doc = sc.doc;
+        }
+        #[cfg(test)]
+        COVERAGE_HOOK.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        let cover = r.render_region(&isolated_doc(&coverage_doc, cover), region, scale, false);
+        vectorcraft_doc::cancel::check()?;
         for (px, c) in img.pixels.as_chunks_mut::<4>().0.iter_mut().zip(cover.pixels.as_chunks::<4>().0) {
             let k = c[3];
             let k2 = if o.anti_alias || k == 0 || k == 255 {
@@ -964,14 +1017,81 @@ fn raster_scale(rect: Rect, ppi: f64) -> f64 {
     scale.min((f64::from(vectorcraft_render::MAX_RASTER_SIDE) - 4.0) / rect.width().max(rect.height()).max(1.0))
 }
 
-/// `n` at full opacity with Normal blending throughout (objects, fills and strokes).
+/// The placed documents and symbol instances of `n`, art of `doc`, whose art shows transparency
+/// replaced by that art, for [`opaque`].
+fn expand_see_through(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node) {
+    expand_coverage(doc, scratch, n, false);
+}
+
+fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, preserve_strokes: bool) {
+    if !n.visible {
+        return;
+    }
+    // Each placement supplies its fonts while exposing the art that opaque() must reach.
+    // Live parents keep control of when their strokes and effects are evaluated.
+    let group = match &n.kind {
+        NodeKind::Text(_) => {
+            if let Some(outline) = outlined_text(n) {
+                *n = outline;
+            }
+            return;
+        }
+        NodeKind::PlacedDocument(_) | NodeKind::SymbolInstance { .. } => {
+            let sc = scratch.get_or_insert_with(|| Scratch::new(doc.clone(), FlattenOptions::default()));
+            Some(sc.prepared_art(n, preserve_strokes))
+        }
+        _ => {
+            let preserve_strokes = preserve_strokes || vectorcraft_doc::live::is_drawn_live(n);
+            let clips = n.clips();
+            for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+                expand_coverage(doc, scratch, Arc::make_mut(c), preserve_strokes || (clips && i == 0));
+            }
+            return;
+        }
+    };
+    let Some(g) = group else { return };
+    if g.shows_transparency() || scratch.as_ref().is_some_and(|sc| shows_transparent_tiles(&sc.doc, &g, &sc.o)) {
+        *n = g;
+    }
+}
+
+/// Remove partial opacity for coverage. Fully transparent art stays invisible; a gradient or
+/// mesh that draws has all its stops or points normalized together, including zero-valued ones.
 pub(super) fn opaque(n: &mut Node) {
+    if !n.visible || n.opacity <= 0.0 {
+        return;
+    }
     n.opacity = 1.0;
     n.blend = BlendMode::Normal;
+    if let NodeKind::Mesh(mesh) = &mut n.kind
+        && mesh.points.iter().any(|p| p.opacity > 0.0)
+    {
+        for p in &mut mesh.points {
+            p.opacity = 1.0;
+        }
+    }
     for i in &mut n.appearance.items {
+        if i.opacity() <= 0.0 {
+            continue;
+        }
         match i {
             AppearanceItem::Fill(f) => (f.opacity, f.blend) = (1.0, BlendMode::Normal),
             AppearanceItem::Stroke(s) => (s.opacity, s.blend) = (1.0, BlendMode::Normal),
+        }
+        if let Paint::Gradient(g) = i.paint_mut() {
+            let points = g.freeform.as_ref().filter(|f| g.gradient.kind == vectorcraft_color::GradientKind::Freeform && !f.points.is_empty());
+            let draws = points.map_or_else(|| g.gradient.stops.iter().any(|s| s.opacity > 0.0), |f| f.points.iter().any(|p| p.opacity > 0.0));
+            if !draws {
+                continue;
+            }
+            for stop in &mut g.gradient.stops {
+                stop.opacity = 1.0;
+            }
+            if let Some(freeform) = &mut g.freeform {
+                for point in &mut freeform.points {
+                    point.opacity = 1.0;
+                }
+            }
         }
     }
     if let Some(ch) = n.children_mut() {
@@ -984,9 +1104,10 @@ pub(super) fn opaque(n: &mut Node) {
 /// Whether `doc` has pattern fills whose image tiles need transparency flattening with `o`
 /// ([`expand_transparent_tile_images`]).
 pub(crate) fn has_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> bool {
-    let keys = o.no_transparency.clone().unwrap_or_default();
+    let empty = BTreeSet::new();
+    let keys = o.no_transparency.as_ref().unwrap_or(&empty);
     let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
-    !doc.patterns.is_empty() && crate::cmd::expand::has_transparent_image_patterns(doc, &keys, &colorize)
+    !doc.patterns.is_empty() && crate::cmd::expand::has_transparent_image_patterns(doc, keys, &colorize)
 }
 
 /// Expand pattern fills whose image tiles need transparency flattening.
@@ -994,14 +1115,15 @@ pub(crate) fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions)
     if !has_transparent_tile_images(doc, o) {
         return Ok(None);
     }
-    let keys = o.no_transparency.clone().unwrap_or_default();
+    let empty = BTreeSet::new();
+    let keys = o.no_transparency.as_ref().unwrap_or(&empty);
     let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
     let mut d = doc.clone();
     let layers: Vec<NodeId> =
         d.layers.iter().filter(|l| l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })).map(|l| l.id).collect();
     let mut changed = 0;
     for id in layers {
-        changed += crate::cmd::expand::expand_transparent_image_patterns(&mut d, id, &keys, &colorize)?;
+        changed += crate::cmd::expand::expand_transparent_image_patterns(&mut d, id, keys, &colorize)?;
     }
     Ok((changed > 0).then_some(d))
 }
@@ -1033,6 +1155,22 @@ fn has_layer_container_transparency(n: &Node) -> bool {
     !n.has_default_transparency() || n.children().into_iter().flatten().any(|c| c.is_layer() && has_layer_container_transparency(c))
 }
 
+/// Whether the art that the placed documents of `doc` show has transparency that `o` flattens.
+pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) -> bool {
+    let doc = crate::cmd::links::with_brush_art(doc);
+    if !doc.has_placed() {
+        return false;
+    }
+    let shown = doc.with_placed_art().into_owned();
+    let mut sc = Scratch::new(shown.clone(), o.clone());
+    let plain: Vec<Node> = shown.layers.iter().map(|l| sc.prepared_art(l, false)).collect();
+    sc.prepare_patterns();
+    sc.refresh_image_alpha();
+    plain
+        .iter()
+        .any(|plain| sc.o.shows_transparency(&sc.doc, plain) || sc.o.draws_see_through_image(plain) || shows_transparent_tiles(&sc.doc, plain, &sc.o))
+}
+
 /// [`flatten_document`] for `doc` whose pattern tile images were expanded already
 /// ([`expand_transparent_tile_images`]).
 #[cfg(test)]
@@ -1059,7 +1197,8 @@ fn flatten_expanded_with(doc: &Document, o: &FlattenOptions, gradients: &mut boo
     let needs_flatten = outlining
         || doc.layers.iter().any(|l| {
             (o.no_transparency.is_some() && has_layer_container_transparency(l)) || o.shows_transparency(doc, l) || o.draws_see_through_image(l)
-        });
+        })
+        || placed_art_shows_transparency(doc, o);
     if !needs_flatten {
         return Ok(None);
     }
@@ -1203,6 +1342,7 @@ pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan
     let one_pass = separate(d, &plan.flat.iter().flat_map(|f| f.roots.iter().copied()).collect::<Vec<_>>());
     // A sublayer that becomes flat art gives its ruler guides to the layer that held it.
     let guides = held_guides(d, plan.flat.iter().flat_map(|f| f.roots.iter().copied()));
+    lend_swatches(d, &plan);
     for f in plan.flat {
         // A group always has objects.
         let Some(top) = place_of(d, &f.roots) else { continue };
@@ -1276,6 +1416,89 @@ pub(super) fn apply(d: &mut Document, sel: &mut vectorcraft_doc::Selection, plan
     ids.sort_by_key(|id| d.index_path(*id));
     sel.set(ids.iter().copied());
     Ok((ids, vector, rasterized))
+}
+
+/// Resolve dependencies before comparing definitions with the destination. An explicit work
+/// stack bounds traversal to the source definitions, including cycles, without recursive calls.
+fn resolve_placed_swatch(
+    key: &str,
+    src: &Document,
+    placed: &std::collections::BTreeMap<String, Swatch>,
+    chosen: &mut Vec<Swatch>,
+    resolved: &mut std::collections::BTreeMap<String, Option<String>>,
+) -> Option<String> {
+    let mut work = vec![(key.to_owned(), None)];
+    let mut added = vec![];
+    while let Some((key, checkpoint)) = work.pop() {
+        let Some((chosen_len, added_len)) = checkpoint else {
+            if resolved.contains_key(&key) {
+                continue;
+            }
+            // A back edge keeps its cached color without retaining a cyclic link.
+            resolved.insert(key.clone(), None);
+            added.push(key.clone());
+            if let Some(w) = placed.get(&key) {
+                work.push((key, Some((chosen.len(), added.len()))));
+                let mut paint = w.paint.clone();
+                paint.map_links(&mut |_, link, _| {
+                    if let Some(dependency) = link.as_ref().filter(|name| placed.contains_key(*name)) {
+                        work.push((dependency.clone(), None));
+                    }
+                    false
+                });
+            }
+            continue;
+        };
+        let Some(mut w) = placed.get(&key).cloned() else { continue };
+        w.paint.map_links(&mut |_, link, _| {
+            if let Some(target) = link.as_ref().and_then(|name| resolved.get(name)) {
+                *link = target.clone();
+                true
+            } else {
+                false
+            }
+        });
+        let existing = src.swatch(&w.name).or_else(|| chosen.iter().find(|ours| ours.name == w.name));
+        let name = if existing.is_some_and(|ours| ours != &w) {
+            // Nothing retained reaches newly discovered dependencies through this rejected
+            // definition. They must not decide conflicts for later output regions.
+            chosen.truncate(chosen_len);
+            for dependency in added.drain(added_len..) {
+                resolved.remove(&dependency);
+            }
+            None
+        } else {
+            let name = w.name.clone();
+            if existing.is_none() {
+                chosen.push(w);
+            }
+            Some(name)
+        };
+        resolved.insert(key, name);
+    }
+    resolved.get(key).cloned().flatten()
+}
+
+/// Adds to `d` the swatches of `plan` that its regions' colors link to, and those that these link
+/// to in turn.
+fn lend_swatches(d: &mut Document, plan: &Plan) {
+    if plan.swatches.is_empty() {
+        return;
+    }
+    let mut linked: BTreeSet<String> = BTreeSet::new();
+    let mut paints: Vec<Paint> = plan.flat.iter().flat_map(|f| &f.regions).map(|(_, f)| f.paint.clone()).collect();
+    while let Some(mut paint) = paints.pop() {
+        paint.map_links(&mut |_, link, _| {
+            if let Some(name) = link
+                && linked.insert(name.clone())
+                && let Some(w) = plan.swatches.iter().find(|w| w.name == *name)
+            {
+                paints.push(w.paint.clone());
+            }
+            false
+        });
+    }
+    d.swatches.extend(plan.swatches.iter().filter(|w| linked.contains(&w.name)).cloned());
 }
 
 /// The object of `roots` (in paint order) whose place their flattened group takes: the topmost one
@@ -1481,11 +1704,378 @@ fn drop_overprints(n: &mut Node) {
 }
 
 #[cfg(test)]
+thread_local! {
+    static COVERAGE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
     use crate::Session;
+
+    #[test]
+    fn flatten_swatch_dependencies_respect_other_retained_sources() {
+        let source = Document::new(10.0, 10.0);
+        let base = |color| Swatch { name: "Base".into(), paint: Paint::solid(color), global: true, spot: true };
+        let tint = |key: &str| Swatch {
+            name: "Tint".into(),
+            paint: Paint::Solid { color: Color::BLACK, swatch: Some(key.into()), tint: 0.5 },
+            global: true,
+            spot: false,
+        };
+        for same in [false, true] {
+            let placed = std::collections::BTreeMap::from([
+                ("a/base".into(), base(Color::BLACK)),
+                ("b/base".into(), base(if same { Color::BLACK } else { Color::WHITE })),
+                ("a/tint".into(), tint("a/base")),
+                ("b/tint".into(), tint("b/base")),
+                ("rejected/tint".into(), tint("rejected/hidden")),
+                ("rejected/hidden".into(), Swatch { name: "Hidden".into(), ..base(Color::BLACK) }),
+                ("retained/hidden".into(), Swatch { name: "Hidden".into(), ..base(Color::WHITE) }),
+            ]);
+            let mut chosen = vec![];
+            let mut resolved = Default::default();
+            assert_eq!(resolve_placed_swatch("a/tint", &source, &placed, &mut chosen, &mut resolved).as_deref(), Some("Tint"));
+            assert_eq!(resolve_placed_swatch("b/tint", &source, &placed, &mut chosen, &mut resolved).as_deref(), same.then_some("Tint"));
+            assert!(resolve_placed_swatch("rejected/tint", &source, &placed, &mut chosen, &mut resolved).is_none());
+            assert_eq!(chosen.len(), 2, "a second source cannot displace retained definitions");
+            assert_eq!(chosen.iter().find(|w| w.name == "Base"), Some(&base(Color::BLACK)));
+            assert_eq!(chosen.iter().find(|w| w.name == "Tint"), Some(&tint("Base")));
+            assert_eq!(resolve_placed_swatch("retained/hidden", &source, &placed, &mut chosen, &mut resolved).as_deref(), Some("Hidden"));
+            assert_eq!(chosen.iter().find(|w| w.name == "Hidden").map(|w| &w.paint), Some(&Paint::solid(Color::WHITE)));
+            assert_eq!(resolve_placed_swatch("a/tint", &source, &placed, &mut chosen, &mut resolved).as_deref(), Some("Tint"));
+        }
+    }
+
+    #[test]
+    fn flatten_coverage_preserves_zero_paint_and_normalizes_partial_paint() {
+        use vectorcraft_color::freeform::{Freeform, FreeformPoint};
+        use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+        let d = Document::new(100.0, 100.0);
+        let rect = Rect::new(10.0, 10.0, 90.0, 90.0);
+        for kind in ["node", "fill", "stroke", "stops", "freeform", "mesh", "empty freeform", "hidden"] {
+            for partial in [false, true] {
+                let opacity = if partial { 0.25 } else { 0.0 };
+                let mut n = Node::path(NodeId(900), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+                let mut at = (50, 50);
+                match kind {
+                    "node" => n.opacity = opacity,
+                    "hidden" => {
+                        n.visible = false;
+                        n.opacity = opacity;
+                    }
+                    "fill" => {
+                        if let AppearanceItem::Fill(f) = &mut n.appearance.items[0] {
+                            f.opacity = opacity;
+                        }
+                    }
+                    "stroke" => {
+                        n.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 20.0).into();
+                        n.appearance.stroke_mut().unwrap().opacity = opacity;
+                        at = (50, 10);
+                    }
+                    "mesh" => {
+                        let mut points: Vec<_> = vectorcraft_doc::live::grid_points(rect, 1, 1)
+                            .into_iter()
+                            .map(|p| vectorcraft_doc::MeshPoint::new(p, Color::BLACK, opacity, Default::default()))
+                            .collect();
+                        points[0].opacity = 0.0;
+                        n.kind = NodeKind::Mesh(vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points });
+                        n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+                    }
+                    _ => {
+                        let mut g = GradientPaint::new(Gradient::default());
+                        for stop in &mut g.gradient.stops {
+                            stop.color = Color::BLACK;
+                            stop.opacity = opacity;
+                        }
+                        if kind == "stops" {
+                            g.gradient.stops[0].opacity = 0.0;
+                        } else {
+                            g.gradient.kind = GradientKind::Freeform;
+                            g.freeform = Some(Freeform::default());
+                            if kind == "freeform" {
+                                for stop in &mut g.gradient.stops {
+                                    stop.opacity = 0.0;
+                                }
+                                g.freeform.as_mut().unwrap().points = vec![
+                                    FreeformPoint { at: craft_geom::Point::new(20.0, 50.0), color: Color::BLACK, opacity: 0.0, spread: 1.0 },
+                                    FreeformPoint { at: craft_geom::Point::new(80.0, 50.0), color: Color::BLACK, opacity, spread: 1.0 },
+                                ];
+                            }
+                        }
+                        n.appearance = Appearance::basic(Paint::Gradient(Box::new(g)), Paint::None, 0.0).into();
+                    }
+                }
+                opaque(&mut n);
+                let image =
+                    vectorcraft_render::Renderer::new().render_region(&isolated_doc(&d, vec![n]), Rect::new(0.0, 0.0, 100.0, 100.0), 1.0, false);
+                assert_eq!(image.pixel(at.0, at.1)[3], if partial && kind != "hidden" { 255 } else { 0 }, "{kind}, partial {partial}");
+            }
+        }
+    }
+
+    #[test]
+    fn flatten_coverage_cancellation_rejects_partial_raster() {
+        use vectorcraft_doc::cancel::{CancelToken, scope};
+        let d = Document::new(10.0, 10.0);
+        let mut n = Node::path(
+            NodeId(900),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        n.opacity = 0.25;
+        for cancel in [false, true] {
+            let token = CancelToken::new();
+            if cancel {
+                let token = token.clone();
+                COVERAGE_HOOK.with(|hook| *hook.borrow_mut() = Some(Box::new(move || token.cancel())));
+            }
+            let result = scope(&token, None, || {
+                render_raster(
+                    &d,
+                    std::slice::from_ref(&n),
+                    Rect::new(0.0, 0.0, 10.0, 10.0),
+                    72.0,
+                    None,
+                    &FlattenOptions { preserve_alpha: true, anti_alias: false, ..Default::default() },
+                )
+            });
+            assert_eq!(result.is_err(), cancel);
+            if let Err(error) = result {
+                assert!(error.to_string().contains("cancelled"));
+            }
+        }
+        assert!(render_raster(&d, &[n], Rect::new(0.0, 0.0, 10.0, 10.0), 72.0, None, &Default::default()).is_ok());
+    }
+
+    #[test]
+    fn flatten_coverage_keeps_live_appearance_inside_symbols() {
+        let mut d = Document::new(60.0, 30.0);
+        let children = [10.0, 40.0]
+            .map(|x| {
+                let mut n = Node::path(
+                    d.alloc_id(),
+                    shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)),
+                    Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+                );
+                n.opacity = 0.25;
+                Arc::new(n)
+            })
+            .to_vec();
+        let mut live = Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Default::default() });
+        live.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 8.0).into();
+        live.opacity = 0.5;
+        let mut expected = live.clone();
+        opaque(&mut expected);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Live".into(), art: Arc::new(live), dynamic: false });
+        let mut actual = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Live".into(), xf: Default::default() });
+        expand_see_through(&d, &mut None, &mut actual);
+        opaque(&mut actual);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let region = Rect::new(0.0, 0.0, 60.0, 30.0);
+        let want = renderer.render_region(&isolated_doc(&d, vec![expected]), region, 1.0, false);
+        let got = renderer.render_region(&isolated_doc(&d, vec![actual]), region, 1.0, false);
+        assert!(got.pixels == want.pixels, "coverage keeps the live object's own painted area");
+    }
+
+    #[test]
+    fn flatten_coverage_keeps_envelope_appearance_inside_symbols() {
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+
+        for distort in [false, true] {
+            for outer_symbol in [false, true] {
+                let mut d = Document::new(80.0, 60.0);
+                let mut shape = Node::path(
+                    d.alloc_id(),
+                    shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 40.0)),
+                    Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 8.0),
+                );
+                shape.opacity = 0.25;
+                let envelope = |id, content| {
+                    Node::new(
+                        id,
+                        NodeKind::Envelope {
+                            content: vec![Arc::new(content)],
+                            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 60.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+                            fidelity: 50.0,
+                            editing: false,
+                            options: EnvelopeOptions { distort_appearance: distort, ..Default::default() },
+                            frame: Box::default(),
+                        },
+                    )
+                };
+                let mut expected = envelope(d.alloc_id(), shape.clone());
+                opaque(&mut expected);
+                let art = if outer_symbol { envelope(d.alloc_id(), shape) } else { shape };
+                d.symbols.push(vectorcraft_doc::Symbol { name: "Envelope".into(), art: Arc::new(art), dynamic: false });
+                let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Envelope".into(), xf: Default::default() });
+                let mut actual = if outer_symbol { symbol } else { envelope(d.alloc_id(), symbol) };
+                expand_see_through(&d, &mut None, &mut actual);
+                opaque(&mut actual);
+                let mut renderer = vectorcraft_render::Renderer::new();
+                let region = Rect::new(0.0, 0.0, 80.0, 60.0);
+                let want = renderer.render_region(&isolated_doc(&d, vec![expected]), region, 1.0, false);
+                let got = renderer.render_region(&isolated_doc(&d, vec![actual]), region, 1.0, false);
+                assert!(got.pixels == want.pixels, "coverage keeps stroke distortion: {distort}, outer symbol: {outer_symbol}");
+            }
+        }
+    }
+
+    #[test]
+    fn flatten_coverage_keeps_clip_geometry_independent_of_its_stroke() {
+        for wrapped in [false, true] {
+            for compound in [false, true] {
+                for brushed in [false, true] {
+                    let mut d = Document::new(30.0, 30.0);
+                    let mut gradient = vectorcraft_color::Gradient::default();
+                    for stop in &mut gradient.stops {
+                        stop.opacity = 0.0;
+                    }
+                    let stroke = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(gradient)));
+                    let mut look = Appearance::basic(Paint::None, stroke, 20.0);
+                    if brushed {
+                        look.stroke_mut().unwrap().brush = Some("Ignored clip brush".into());
+                    }
+                    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 20.0, 20.0)), look.clone());
+                    if compound {
+                        clip = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![Arc::new(clip)], rule: FillRule::NonZero });
+                        clip.appearance = look.into();
+                    }
+                    clip.opacity = 0.25;
+                    let mut paint = Node::path(
+                        d.alloc_id(),
+                        shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)),
+                        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+                    );
+                    paint.opacity = 0.25;
+                    let art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(paint)], clip: true });
+                    let mut expected = art.clone();
+                    opaque(&mut expected);
+                    let mut actual = if wrapped {
+                        d.symbols.push(vectorcraft_doc::Symbol { name: "Clip".into(), art: Arc::new(art), dynamic: false });
+                        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clip".into(), xf: Default::default() })
+                    } else {
+                        art
+                    };
+                    expand_see_through(&d, &mut None, &mut actual);
+                    opaque(&mut actual);
+                    let mut renderer = vectorcraft_render::Renderer::new();
+                    let region = Rect::new(0.0, 0.0, 30.0, 30.0);
+                    let want = renderer.render_region(&isolated_doc(&d, vec![expected]), region, 1.0, false);
+                    let got = renderer.render_region(&isolated_doc(&d, vec![actual]), region, 1.0, false);
+                    assert_eq!(want.pixel(15, 15)[3], 255);
+                    assert_eq!(want.pixel(5, 15)[3], 0);
+                    assert!(
+                        got.pixels == want.pixels,
+                        "clip stroke must not enlarge the clip: wrapped {wrapped}, compound {compound}, brushed {brushed}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flatten_coverage_defers_placed_effects_until_paint_is_opaque() {
+        use crate::tests_links::{Folder, session, write};
+
+        let dir = Folder::new("flatten-coverage-effect-order");
+        let path = dir.file("source.vectorcraft");
+        let mut source = Document::new(20.0, 20.0);
+        let mut shape = Node::path(
+            source.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 2.0),
+        );
+        shape.appearance.fill_mut().unwrap().opacity = 0.25;
+        shape.appearance.stroke_mut().unwrap().opacity = 0.25;
+        shape.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "threeD.extrude".into(),
+            params: json!({"render": {"mode": "rendered", "quality": "low"}}),
+            visible: true,
+        });
+        source.insert(Some(source.layers[0].id), 0, shape).unwrap();
+        write(&path, &vectorcraft_format::save_file(&source));
+        let mut s = session();
+        let placed = s.execute("file.place", &json!({"path": path, "at": [10, 10]})).unwrap();
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        let doc = s.doc().unwrap().doc.with_placed_art().into_owned();
+        let mut actual = doc.node(id).unwrap().clone();
+        let mut expected = vectorcraft_doc::live::expanded_group(&actual, None);
+        opaque(&mut expected);
+        expand_see_through(&doc, &mut None, &mut actual);
+        opaque(&mut actual);
+        let region = Rect::new(-30.0, -30.0, 70.0, 70.0);
+        let mut renderer = vectorcraft_render::Renderer::new();
+        let want = renderer.render_region(&isolated_doc(&doc, vec![expected]), region, 1.0, false);
+        let got = renderer.render_region(&isolated_doc(&doc, vec![actual]), region, 1.0, false);
+        assert!(want.pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "the effect paints visible art");
+        assert!(got.pixels == want.pixels, "coverage evaluates the effect with opaque source paint");
+    }
+
+    #[test]
+    fn flatten_coverage_keeps_placed_knockout_and_soft_effects() {
+        use crate::tests_links::{Folder, session, write};
+
+        let dir = Folder::new("flatten-coverage-knockout");
+        let path = dir.file("source.vectorcraft");
+        let mut source = Document::new(20.0, 20.0);
+        let mut shape = Node::path(
+            source.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        shape.opacity = 0.25;
+        shape.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+        source.insert(Some(source.layers[0].id), 0, shape).unwrap();
+        write(&path, &vectorcraft_format::save_file(&source));
+        let mut s = session();
+        let placed = s.execute("file.place", &json!({"path": path, "at": [10, 10]})).unwrap();
+        let id = NodeId(placed["ids"][0].as_u64().unwrap());
+        let doc = s.doc().unwrap().doc.with_placed_art().into_owned();
+        for knockout in [Knockout::On, Knockout::Neutral, Knockout::Off] {
+            let mut n = doc.node(id).unwrap().clone();
+            n.knockout = knockout;
+            let mut scratch = None;
+            expand_see_through(&doc, &mut scratch, &mut n);
+            assert!(n.is_container(), "translucent source art is exposed");
+            assert_eq!(n.knockout, knockout, "coverage keeps the placement's compositing boundary");
+            opaque(&mut n);
+            let image =
+                vectorcraft_render::Renderer::new().render_region(&isolated_doc(&doc, vec![n]), Rect::new(-5.0, -5.0, 25.0, 25.0), 1.0, false);
+            assert_eq!(image.pixel(15, 15)[3], 255, "the source interior is opaque");
+            assert!((1..255).contains(&image.pixel(5, 15)[3]), "soft edges remain partial");
+        }
+    }
+
+    #[test]
+    fn flatten_coverage_constructs_one_lazy_scratch_for_all_instances() {
+        use super::super::analysis::SCRATCH_CONSTRUCTIONS;
+
+        let mut d = Document::new(10.0, 10.0);
+        let mut shape = Node::path(
+            d.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        );
+        shape.opacity = 0.5;
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Leaf".into(), art: Arc::new(shape.clone()), dynamic: false });
+        let render = |art: &[Node]| {
+            let before = SCRATCH_CONSTRUCTIONS.with(std::cell::Cell::get);
+            render_raster(&d, art, Rect::new(0.0, 0.0, 10.0, 10.0), 72.0, None, &FlattenOptions::default()).unwrap();
+            SCRATCH_CONSTRUCTIONS.with(std::cell::Cell::get) - before
+        };
+        assert_eq!(render(&[shape]), 0, "ordinary art does not construct a scratch");
+        let instances: Vec<_> =
+            (0..4).map(|_| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Leaf".into(), xf: Default::default() })).collect();
+        // Exercise roots and children together in the same coverage pass.
+        let group = Node::group(d.alloc_id(), instances[1..].iter().cloned().map(Arc::new).collect());
+        let before = SCRATCH_CONSTRUCTIONS.with(std::cell::Cell::get);
+        render_raster(&d, &[instances[0].clone(), group], Rect::new(0.0, 0.0, 10.0, 10.0), 72.0, None, &FlattenOptions::default()).unwrap();
+        assert_eq!(SCRATCH_CONSTRUCTIONS.with(std::cell::Cell::get) - before, 1, "all instances share one scratch");
+    }
 
     #[test]
     fn a_flattened_sublayer_gives_its_ruler_guides_to_its_layer() {
