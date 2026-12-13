@@ -227,7 +227,8 @@ impl LoadOptions {
 
     /// The PDF import options: `pages` resolved against the file's page count. A PDF or PDF-compatible
     /// `.ai` with Illustrator private data opens on its trim boxes by default, with the bleed
-    /// around them. A VectorCraft PDF or an explicit crop-box request uses its crop box.
+    /// around them. A PDF with the VectorCraft attachment and PDF-form editing data uses
+    /// its crop box, as does an explicit crop-box request.
     fn import_options(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> Result<ImportOptions> {
         let pages = match &self.pages {
             None => None,
@@ -246,7 +247,11 @@ impl LoadOptions {
     }
 
     fn page_crop(&self, opened: &vectorcraft_pdf::Opened, editor_document: bool) -> CropTo {
-        if !self.explicit_crop_box && self.crop == CropTo::Crop && opened.has_illustrator_data() && (editor_document || !opened.has_editing_file()) {
+        if !self.explicit_crop_box
+            && self.crop == CropTo::Crop
+            && opened.has_illustrator_data()
+            && (editor_document || !opened.has_editing_file() || opened.has_ai_private_data())
+        {
             CropTo::Trim
         } else {
             self.crop
