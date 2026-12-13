@@ -879,6 +879,10 @@ impl DocState {
                 e.appearance_item_remaps = e.appearance_item_remaps.saturating_add(u64::from(changed));
             }
             self.effect_step = effect;
+            if let Some(e) = self.history.undo.last_mut() {
+                e.swatch_edits.extend(it.swatch_edits);
+                e.recost_paints();
+            }
             if let Some(paints) = it.color_mode_paints
                 && let Some(e) = self.history.undo.last_mut()
             {
@@ -890,6 +894,15 @@ impl DocState {
                 self.history.trim();
             }
             self.revision += 1;
+        }
+    }
+    /// Add committed identity edits to the interaction or the step that owns the edit.
+    pub(crate) fn record_swatch_edits(&mut self, edits: &[crate::swatch_state::SwatchEdit]) {
+        if let Some(it) = &mut self.interaction {
+            it.swatch_edits.extend_from_slice(edits);
+        } else if let Some(e) = self.history.undo.last_mut() {
+            e.swatch_edits.extend_from_slice(edits);
+            e.recost_paints();
         }
     }
     /// Record an undo step: `doc` and `selection` as they were before an edit (the document now is

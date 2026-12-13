@@ -216,11 +216,16 @@ pub(crate) fn global_edit_options(app: &mut VectorcraftApp, ui: &mut Ui) {
             if let Some(all) = option_check(ui, tl!("All Artboards"), o.artboards.is_none()) {
                 changes.push(json!({ "artboards": if all { "all" } else { "1" } }));
             }
-            if let Some(range) = &o.artboards {
-                let typed = Field::new(tl!("Range:")).show(ui, |ui, _| TextField::new(tl!("Range:"), Bind::given(range.clone())).show(ui)).inner;
-                if let Some(range) = typed.and_then(|t| t.events.committed().cloned()) {
-                    changes.push(json!({ "artboards": range }));
-                }
+            // The Range row is always shown, and unavailable while All Artboards is on, so the options below it stay
+            // where they are when All Artboards changes.
+            let range = o.artboards.clone().unwrap_or_default();
+            let typed = Field::new(tl!("Range:"))
+                .show(ui, |ui, _| TextField::new(tl!("Range:"), Bind::given(range.clone())).enabled(o.artboards.is_some()).show(ui))
+                .inner;
+            if o.artboards.is_some()
+                && let Some(range) = typed.and_then(|t| t.events.committed().cloned())
+            {
+                changes.push(json!({ "artboards": range }));
             }
             if let Some(on) = option_check(ui, tl!("Include Objects On Canvas"), o.include_canvas) {
                 changes.push(json!({ "includeCanvas": on }));
