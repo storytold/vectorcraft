@@ -1,5 +1,6 @@
-//! Retype's search of the installed fonts off the UI thread. Type › Retype and the Retype panel's
-//! Find Matching Fonts read installed font files that nothing has loaded yet, which can take
+//! Retype's image tracing and search of the installed fonts off the UI thread. Type › Retype
+//! traces selected images, and it and the Retype panel's Find Matching Fonts read installed font
+//! files that nothing has loaded yet, which can take
 //! seconds. Asked for by the user, the search is prepared at once, so bad params and a selection
 //! with nothing to match fail before anything runs, and runs on a thread of its own ([`start`]):
 //! the status bar shows it, and after the progress window's delay
@@ -33,13 +34,13 @@ pub struct Running {
     token: CancelToken,
     /// The Retype panel started it, and lists what its command finds.
     from_panel: bool,
-    /// Files read so far and in all (0 in all until the files are listed).
+    /// Trace stages or font files processed and total (0 while the total is unknown).
     steps: Arc<[AtomicU64; 2]>,
     done: Receiver<Result<RetypeFound, String>>,
 }
 
 impl Running {
-    /// The share of the files read, once they are listed.
+    /// The fraction of the current tracing or font-search stage completed.
     fn fraction(&self) -> Option<f32> {
         let [done, total] = &*self.steps;
         let (done, total) = (done.load(Ordering::Relaxed), total.load(Ordering::Relaxed));
@@ -62,9 +63,9 @@ pub fn available(app: &VectorcraftApp) -> bool {
 }
 
 /// Runs `command` (`type.retype`, or `type.retypeFonts` for the Retype panel when `from_panel`)
-/// with params `p`, searching the installed fonts on a thread of its own → `{background: true,
-/// status}`. Where no thread can run it, or no installed font needs reading, at once (what the
-/// command, or for the panel `retype.find`, returns). Unless its params are bad, it stops the
+/// with params `p`, tracing images and searching installed fonts on a thread of its own → `{background: true,
+/// status}`. Where no thread can run it, or no image needs tracing and no installed font needs
+/// reading, at once (what the command, or for the panel `retype.find`, returns). Unless its params are bad, it stops the
 /// search before it.
 pub fn start(app: &mut VectorcraftApp, command: &str, p: Value, from_panel: bool) -> Result<Value, String> {
     let at_once = |app: &mut VectorcraftApp, p: Value| {
@@ -180,7 +181,8 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Result<RetypeFound,
         app.status("Retype finished, but the document or its selection changed meanwhile: run it again");
         return;
     }
-    // The command compares the faces found without reading the installed fonts again.
+    // The command reuses the traced pieces and compares the faces found without tracing images
+    // or reading the installed fonts again.
     found.hand_in(&mut app.session);
     let result = if r.from_panel { crate::panels::retype::search(app, r.run.params()) } else { app.run(r.run.command(), r.run.params().clone()) };
     // A command that failed before it took the faces found leaves them for no later command.
@@ -190,7 +192,8 @@ fn finish(app: &mut VectorcraftApp, r: Running, done: Option<Result<RetypeFound,
     }
 }
 
-/// The progress window's Cancel (also Esc): the search stops before its next file and changes
+/// The progress window's Cancel (also Esc): tracing stops at its next stage, or font search
+/// before its next file, and changes
 /// nothing → `{cancelled: n}`.
 pub fn cancel(app: &mut VectorcraftApp) -> Value {
     let n = app.retype_runs.running.as_ref().filter(|r| !r.token.is_cancelled()).map_or(0, |r| {
@@ -224,7 +227,14 @@ pub(crate) fn shown(app: &VectorcraftApp) -> Option<export_progress::Shown> {
     let r = app.retype_runs.running.as_ref().filter(|r| !r.token.is_cancelled())?;
     Some(export_progress::Shown {
         title: format!("{}…", crate::i18n::msg(LABEL)),
-        step: tl!("Reading the installed fonts…").to_string(),
+        step: if r.run.traces_only() {
+            tl!("Tracing images…")
+        } else if r.run.traces_images() {
+            tl!("Tracing images and comparing fonts…")
+        } else {
+            tl!("Reading the installed fonts…")
+        }
+        .to_string(),
         fraction: r.fraction(),
         counts: None,
         queued: None,
