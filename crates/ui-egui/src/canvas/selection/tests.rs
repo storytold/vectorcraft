@@ -1088,6 +1088,31 @@ fn anchor_size_scales_anchors_and_handles() {
     assert_eq!(options(3, "solid").handles, HandleStyle::Solid);
 }
 
+#[test]
+fn anchor_marks_skip_invisible_outlines_and_keep_the_selected_segment() {
+    let (mut app, curve) = scene();
+    app.select_tool("directSelection");
+    app.run("select.set", json!({"ids": [curve.0]})).unwrap();
+    let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 1000.0));
+    let view = CanvasView::new(rect, Point::new(500.0, 500.0), 1.0);
+    let look = mark_look(20.0);
+    let shapes = |app: &VectorcraftApp| {
+        let anchors = marks(app);
+        let mut shapes = Vec::new();
+        for set in mark_sets(&anchors) {
+            mark_shapes(&mut shapes, &set, &view, rect, &look, None);
+        }
+        shapes
+    };
+
+    let selected_path = shapes(&app);
+    assert!(selected_path.iter().any(|shape| matches!(shape, Shape::Rect(_) | Shape::Circle(_))));
+    assert!(selected_path.iter().all(|shape| !matches!(shape, Shape::Path(path) if path.stroke.width <= 0.0)));
+
+    app.session.active_mut().unwrap().selection.segments.insert(curve, [(0, 0)].into_iter().collect());
+    assert!(shapes(&app).iter().any(|shape| matches!(shape, Shape::Path(path) if path.stroke.width == look.thick)));
+}
+
 /// The anchor squares and the handle-end dots `mark_shapes` draws for the marks of `app`'s selection under `look`,
 /// each mark's fill and edge as two shapes, on a canvas of `rect` in a view that shows the document's points unchanged.
 /// Each mark must have a larger halo behind it; the returned shapes contain its fill and edge.
