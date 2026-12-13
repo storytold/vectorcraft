@@ -880,10 +880,8 @@ fn date_time_now() -> (String, u64) {
 /// it are translated.
 pub(crate) fn status_message(app: &VectorcraftApp) -> String {
     let status = app.ui.status.as_str();
-    if let Some((base, error)) = &app.ui.status_reveal_error
-        && status.strip_prefix(base).and_then(|tail| tail.strip_prefix(" (")).and_then(|tail| tail.strip_suffix(')')) == Some(error.as_str())
-    {
-        return crate::i18n::msg_with_reveal_error(base, error);
+    if let Some(shown) = reveal_status(&app.ui, status) {
+        return shown;
     }
     if let Some((original, notice)) = &app.ui.status_plugin_event
         && original == status
@@ -899,8 +897,11 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         };
         return format!("{}: {text}", notice.name);
     }
-    if app.ui.status_notes.as_ref().is_some_and(|(original, _)| original == status)
-        && let Some(Some(note)) = app.ui.status_startup_note_text.first()
+    if !app.ui.status_startup_note_text.is_empty()
+        && let Some((original, notes)) = &app.ui.status_notes
+        && original == status
+        && let Some(index) = notes.iter().position(|note| note == status)
+        && let Some(Some(note)) = app.ui.status_startup_note_text.get(index)
     {
         return note.localized(crate::i18n::current(), status);
     }
@@ -917,6 +918,12 @@ pub(crate) fn status_message(app: &VectorcraftApp) -> String {
         return crate::i18n::msg_keeping(before, kept, after);
     }
     crate::i18n::msg(status)
+}
+
+fn reveal_status(ui: &crate::state::UiState, status: &str) -> Option<String> {
+    let (base, error) = ui.status_reveal_error.as_ref()?;
+    let tail = status.strip_prefix(base)?.strip_prefix(" (")?.strip_suffix(')')?;
+    (tail == error.as_str()).then(|| crate::i18n::msg_with_reveal_error(base, error))
 }
 
 /// Most notes the status message's hover and access information list.
@@ -940,10 +947,10 @@ pub(super) fn listed_notes(ui: &crate::state::UiState, notes: &[String], most: u
         .take(most)
         .enumerate()
         .map(|(index, note)| {
-            let shown = match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
+            let shown = reveal_status(ui, note).unwrap_or_else(|| match ui.status_startup_note_text.get(index).and_then(Option::as_ref) {
                 Some(text) => text.localized(lang, note),
                 None => crate::i18n::message(lang, note),
-            };
+            });
             format!("• {shown}")
         })
         .collect();

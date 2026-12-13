@@ -885,8 +885,11 @@ fn an_export_status_keeps_the_folder_and_translates_the_reveal_error() {
     assert_ne!(expected_error, "no file manager here");
     crate::i18n::set_current(swedish);
     let shown = super::status_bar::status_message(&app);
+    let notes = [app.ui.status.clone(), "Saved".to_string()];
+    let hover = super::status_bar::listed_notes(&app.ui, &notes, 5);
     crate::i18n::set_current(previous);
     assert!(shown.contains(&folder) && shown.ends_with(&format!("({expected_error})")), "{shown}");
+    assert!(hover.contains(&format!("• {shown}")), "{hover}");
     app.status("Saved");
     assert!(app.ui.status_reveal_error.is_none());
 }
@@ -948,8 +951,18 @@ fn swedish_startup_notes_keep_a_scripts_authored_error() {
     crate::i18n::set_current(swedish);
     let notes = &app.ui.status_notes.as_ref().unwrap().1;
     let hover = super::status_bar::listed_notes(&app.ui, notes, 5);
+    let failure = "Script print failed: offline".to_string();
+    let (status, notes) = app.ui.status_notes.as_mut().unwrap();
+    let startup_index = notes.iter().position(|note| note.contains(error)).unwrap();
+    notes.swap(0, startup_index);
+    app.ui.status_startup_note_text.swap(0, startup_index);
+    status.clone_from(&failure);
+    notes.push(failure.clone());
+    app.ui.status.clone_from(&failure);
+    let print_status = super::status_bar::status_message(&app);
     crate::i18n::set_current(previous);
     assert!(hover.lines().any(|line| line.contains(name) && line.contains(error) && !line.contains("(thrown)")), "{hover}");
+    assert_eq!(print_status, crate::i18n::message(swedish, &failure));
 }
 
 /// A plug-in run's notice shows in the status bar after the plug-in's name once its output is
