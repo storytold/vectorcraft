@@ -85,6 +85,39 @@ fn keyboard_and_checkbox_edits_reach_font_sheet_preview_ok_and_cancel() {
     }
 }
 
+#[test]
+fn typing_several_sizes_previews_the_ladder_and_refuses_duplicates() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let undo = app.session.active().unwrap().history.undo.len();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(820.0, 720.0));
+    crate::menus::invoke(&mut panel.app(), super::COMMAND, json!({}));
+    panel.frame();
+    let type_field = |panel: &mut Panel, label, value| {
+        panel.click_role(label, Role::TEXT_INPUT);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(value);
+        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
+    };
+    type_field(&mut panel, "Font Names Containing", "Source Serif 4");
+    type_field(&mut panel, "Sizes (pt, comma-separated)", "12, 12");
+    assert!(!panel.enabled("OK"));
+    assert!(panel.app().session.active().unwrap().doc == before);
+
+    type_field(&mut panel, "Sizes (pt, comma-separated)", "12, 24, 36");
+    assert!(panel.enabled("OK"));
+    panel.click_role("Preview", Role::CHECK_BOX);
+    panel.frame();
+    let samples = sheet(&panel.app());
+    let actual = samples.iter().map(|entry| entry.runs.last().unwrap().style.size).collect::<Vec<_>>();
+    assert_eq!(actual, [12.0, 24.0, 36.0]);
+    assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
+    panel.click("Cancel");
+    assert!(panel.app().session.active().unwrap().doc == before);
+}
+
 /// Asserts that every entry of the selected font sheet starts on artboard `index`.
 fn assert_on_artboard(app: &VectorcraftApp, index: usize, case: &str) {
     let board = app.session.active().unwrap().doc.artboards[index].rect;
