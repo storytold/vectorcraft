@@ -65,6 +65,7 @@ mod live;
 pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
+pub mod mojikumi_sets;
 pub(crate) mod newart;
 pub mod newdoc;
 mod object;
@@ -420,6 +421,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(fonts::specs());
         v.extend(compositefonts::specs());
         v.extend(kinsokusets::specs());
+        v.extend(mojikumi_sets::specs());
         v.extend(fontfiles::specs());
         v.extend(help::specs());
         v.extend(toast::specs());
