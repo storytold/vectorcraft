@@ -28,6 +28,7 @@ mod find_replace_paras;
 mod graph_design_patterns;
 mod group3_reference;
 mod inline_text;
+mod interaction_paints;
 mod js_lexer_vs_scriptcheck;
 mod known_bugs;
 mod lossy_overwrite;

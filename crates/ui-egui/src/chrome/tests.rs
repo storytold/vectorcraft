@@ -867,6 +867,104 @@ fn german_script_status_preserves_authored_error_and_translates_native_error() {
     assert_eq!(app.session.script_authored_failure(), None);
 }
 
+#[test]
+fn an_export_status_keeps_the_folder_and_translates_the_reveal_error() {
+    let mut app = crate::testing::windowed(crate::VectorcraftApp::new(Session::new(), Default::default()));
+    let dir = vectorcraft_testkit::TempDir::new("status-reveal-error");
+    let folder = dir.join("out is not available");
+    std::fs::create_dir(&folder).unwrap();
+    let folder = folder.to_string_lossy().replace('\\', "/");
+    app.run("file.new", json!({"width": 60, "height": 40})).unwrap();
+    app.run("shape.ellipse", json!({"x": 5, "y": 4, "width": 30, "height": 20})).unwrap();
+    app.run("file.exportForScreens", json!({"folder": folder, "formats": [{"format": "png", "scale": "1x", "suffix": ""}], "openLocation": true}))
+        .unwrap();
+    assert!(app.ui.status.contains("no file manager here"), "{}", app.ui.status);
+    let previous = crate::i18n::current();
+    let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    let expected_error = crate::i18n::message(swedish, "no file manager here");
+    assert_ne!(expected_error, "no file manager here");
+    crate::i18n::set_current(swedish);
+    let shown = super::status_bar::status_message(&app);
+    let notes = [app.ui.status.clone(), "Saved".to_string()];
+    let hover = super::status_bar::listed_notes(&app.ui, &notes, 5);
+    crate::i18n::set_current(previous);
+    assert!(shown.contains(&folder) && shown.ends_with(&format!("({expected_error})")), "{shown}");
+    assert!(hover.contains(&format!("• {shown}")), "{hover}");
+    app.status("Saved");
+    assert!(app.ui.status_reveal_error.is_none());
+}
+
+#[test]
+fn swedish_script_status_keeps_the_name_and_translates_a_native_error() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.script_frames = false;
+    let name = "script file read refused: demo.js";
+    assert!(app.run("script.run", json!({"source": "const = 1;", "name": name})).is_err());
+    assert!(app.ui.status.starts_with(name), "{}", app.ui.status);
+
+    let previous = crate::i18n::current();
+    let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    let sample = app.ui.status.replacen(name, "proof.js", 1);
+    let translated = crate::i18n::message(swedish, &sample);
+    assert_ne!(sample, translated);
+    assert_ne!(crate::i18n::message(swedish, &app.ui.status), translated.replacen("proof.js", name, 1));
+    crate::i18n::set_current(swedish);
+    let shown = super::status_bar::status_message(&app);
+    crate::i18n::set_current(previous);
+    assert_eq!(shown, translated.replacen("proof.js", name, 1));
+}
+
+#[test]
+fn swedish_startup_status_keeps_script_names_after_the_round() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let name = "script file read refused: demo.js";
+    let error = "line 1, column 1: SyntaxError (syntax)";
+    crate::script_runs::reply_notes(&mut app, &json!({"failed": [{"name": name, "error": error}], "truncated": true}));
+    assert!(app.ui.startup_notes.is_empty());
+    assert_eq!(app.ui.status, format!("{name}: {error}"));
+    crate::script_runs::reply_notes(&mut app, &json!({}));
+
+    let previous = crate::i18n::current();
+    crate::i18n::set_current(crate::i18n::Lang::from_code("sv").expect("Swedish is bundled"));
+    let shown = super::status_bar::status_message(&app);
+    let notes = &app.ui.status_notes.as_ref().unwrap().1;
+    let hover = super::status_bar::listed_notes(&app.ui, notes, 5);
+    crate::i18n::set_current(previous);
+    assert!(shown.starts_with(name) && shown != app.ui.status, "{shown}");
+    assert!(hover.contains(&format!("• {shown}")), "{hover}");
+}
+
+#[test]
+fn swedish_startup_notes_keep_a_scripts_authored_error() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.script_frames = false;
+    let name = "script file read refused: now.js";
+    let error = "a new document has no artboard";
+    let result = app.run("script.run", json!({"name": name, "source": format!("throw {error:?}")})).unwrap_err();
+    crate::script_runs::ended_with_error(&mut app, true, result);
+    app.run("script.run", json!({"name": "next.js", "source": "1"})).unwrap();
+    crate::script_runs::stopped_between_runs(&mut app);
+
+    let previous = crate::i18n::current();
+    let swedish = crate::i18n::Lang::from_code("sv").expect("Swedish is bundled");
+    assert_ne!(crate::i18n::message(swedish, error), error);
+    crate::i18n::set_current(swedish);
+    let notes = &app.ui.status_notes.as_ref().unwrap().1;
+    let hover = super::status_bar::listed_notes(&app.ui, notes, 5);
+    let failure = "Script print failed: offline".to_string();
+    let (status, notes) = app.ui.status_notes.as_mut().unwrap();
+    let startup_index = notes.iter().position(|note| note.contains(error)).unwrap();
+    notes.swap(0, startup_index);
+    app.ui.status_startup_note_text.swap(0, startup_index);
+    status.clone_from(&failure);
+    notes.push(failure.clone());
+    app.ui.status.clone_from(&failure);
+    let print_status = super::status_bar::status_message(&app);
+    crate::i18n::set_current(previous);
+    assert!(hover.lines().any(|line| line.contains(name) && line.contains(error) && !line.contains("(thrown)")), "{hover}");
+    assert_eq!(print_status, crate::i18n::message(swedish, &failure));
+}
+
 /// A plug-in run's notice shows in the status bar after the plug-in's name once its output is
 /// applied: the words around it are translated and the notice itself never is, even when it reads
 /// like one of the app's own messages. A run whose output is refused shows no notice, and the next
@@ -1617,6 +1715,22 @@ fn the_circle_tool_s_from_center_checkbox_sets_the_option() {
         let target = bar.named("From Center");
         assert_eq!(bar.checked(&target), want, "the checkbox shows the option");
     }
+}
+
+/// With the Circle tool, Round Sizes sets its option, and the Control bar has the Size list only while From Center is
+/// on.
+#[test]
+fn the_circle_tool_s_control_bar_has_round_sizes_and_the_size_from_a_center() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.select_tool("circle");
+    let mut bar = control_shown(app);
+    bar.click("Round Sizes").settle();
+    assert_eq!(bar.app().session.tool_options()["roundSizes"], json!(true));
+    assert!(!bar.shows("Size:"));
+    bar.click("From Center").settle();
+    assert!(bar.shows("Size:"));
 }
 
 /// With the Trim at Crossings Tool, the Control bar shows Join checked; a click on it turns the option off and
@@ -3085,10 +3199,69 @@ fn the_control_bar_leaves_members_out_in_its_priority_order() {
     select(&mut bar, json!([rect]));
     let [x, y, w, h] = BAR_FIELDS;
     let seen = control_bar_widths(&mut bar, &["Horizontal Align Left", x, y, w, h]);
-    assert!(seen.iter().all(|s| s[2..].iter().all(|f| *f == s[1])), "the four fields show or go together");
+    assert_eq!(seen.len(), 226);
     assert!(seen.iter().any(|s| s[0] && s[1]), "a wide bar shows the fields and the Align buttons");
-    assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows the Align buttons without the fields");
+    assert!(seen.iter().any(|s| s[0] && !s[1]), "some width shows the Align buttons without X and Y");
+    assert!(seen.iter().all(|s| !s[0] || s[3] && s[4]), "the Align buttons leave before Width and Height");
     left_first(&mut bar, "a rectangle", x, "Opacity:");
+}
+
+#[test]
+fn the_control_bar_keeps_size_and_aspect_lock_when_position_does_not_fit() {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.ui_scaling = 1.25;
+    app.run("file.new", json!({"width": 400, "height": 200})).unwrap();
+    app.run("window.workspace", json!({"name": "Touch"})).unwrap();
+    let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [rect]})).unwrap();
+    let mut bar = control_shown(app);
+    let [x, y, w, h] = BAR_FIELDS;
+    let lock = "Maintain aspect ratio";
+    let reference = "Reference point";
+    for units in ["Points", "Millimeters"] {
+        bar.app().run("document.setUnits", json!({"units": units})).unwrap();
+        // The reported window was 1026 pixels wide at 125% UI scaling.
+        bar.room(egui::vec2(1026.0 / 1.25, 300.0)).settle();
+        assert!([w, lock, h].into_iter().all(|name| bar.find(name).is_some()), "{units}: dimensions at the reported width: {:?}", bar.names());
+        let seen = control_bar_widths(&mut bar, &[x, y, w, lock, h, reference]);
+        assert_eq!(seen.len(), 226);
+        assert!(seen.iter().any(|s| s[5]), "{units}: a wide bar shows the reference point");
+        assert!(seen.iter().all(|s| s[0] == s[1]), "{units}: X and Y fit together");
+        assert!(seen.iter().all(|s| s[2] == s[3] && s[2] == s[4]), "{units}: Width, Height and the lock fit together");
+        assert!(seen.iter().all(|s| !s[0] || s[2]), "{units}: X and Y only fit with the size");
+        assert!(seen.iter().all(|s| !s[5] || s[0]), "{units}: the reference point leaves before X and Y");
+        assert!(seen.iter().any(|s| s[2] && !s[0]), "{units}: some width keeps size without the position");
+    }
+
+    bar.app().run("document.setUnits", json!({"units": "Points"})).unwrap();
+    bar.app().run("prefs.set", json!({"key": "constrainProportions", "value": false})).unwrap();
+    bar.room(egui::vec2(1026.0 / 1.25, 300.0)).settle();
+    let width = [Role::SPIN_BUTTON, Role::TEXT_INPUT]
+        .into_iter()
+        .flat_map(|role| bar.fixture.by_role(role))
+        .find(|t| bar.tree().name_of(t.node) == Some(w))
+        .expect("the Width input");
+    bar.click(lock).settle();
+    assert!(bar.app().session.prefs.constrain_proportions, "the lock enables proportional resizing");
+    bar.fixture.click(&width).key(egui::Key::A, egui::Modifiers::COMMAND).type_text("60");
+    bar.run_fired();
+    assert_eq!(bar.fixture.target(width.node).unwrap().rect, width.rect, "typing a value keeps the editing field in place");
+    bar.key(egui::Key::Enter).settle();
+    let bounds = bar.app().selection_box().unwrap().rect;
+    assert!((bounds.width() - 60.0).abs() < 0.01, "Width changed to 60 points");
+    assert!((bounds.height() - 40.0).abs() < 0.01, "Height kept the original proportions");
+    assert!(bar.shows("Transform"), "the popover link is still available");
+
+    let from = caption(&bar, w).expect("the Width caption").rect.center();
+    let by = egui::vec2(24.0, 0.0);
+    bar.fixture.drag_hold_at(from, by);
+    bar.run_fired();
+    assert_eq!(bar.fixture.target(width.node).unwrap().rect, width.rect, "scrubbing keeps the Width field in place");
+    bar.fixture.release_at(from + by);
+    bar.run_fired();
+    let scrubbed = bar.app().selection_box().unwrap().rect;
+    assert!((scrubbed.width() - bounds.width()).abs() > 0.01, "dragging the Width caption resized the object");
 }
 
 /// At every width the Control bar shows a shape tool's number fields on its one line, each label beside its box, or
@@ -4245,15 +4418,13 @@ fn check_paint_chips_toggle(draw: impl FnMut(&mut crate::VectorcraftApp, &mut eg
         bar.click(other).advance(1.0).settle();
         assert!(paint_chip_popover(&bar, other).is_none(), "{place} {other}: a second click closes the moved popover");
     }
-    // The mixer adds a Panel menu button of its own beside the ones the bar or panel already shows.
-    let menus = |bar: &Shown| bar.tree().keys().into_iter().filter(|k| bar.tree().name_of(*k) == Some("Panel menu")).count();
-    let closed = menus(&bar);
-    let mixer_menu = |bar: &Shown| menus(bar) > closed;
+    // The swatches have a footer with Show Swatch Kinds; the mixer has none.
+    let swatches = |bar: &Shown| bar.find("Show Swatch Kinds").is_some();
     bar.click("Fill").settle();
-    assert!(!mixer_menu(&bar), "{place}: a plain click opens the swatches");
+    assert!(swatches(&bar), "{place}: a plain click opens the swatches");
     bar.fixture.hold(egui::Modifiers::SHIFT);
     bar.click("Fill").settle();
-    assert!(paint_chip_popover(&bar, "Fill").is_some() && mixer_menu(&bar), "{place}: a Shift-click switches the open popover to the mixer");
+    assert!(paint_chip_popover(&bar, "Fill").is_some() && !swatches(&bar), "{place}: a Shift-click switches the open popover to the mixer");
     bar.click("Fill").advance(1.0).settle();
     bar.fixture.hold(egui::Modifiers::NONE);
     assert!(paint_chip_popover(&bar, "Fill").is_none(), "{place}: a second Shift-click closes the mixer");
@@ -4274,8 +4445,8 @@ fn properties_paint_chips_close_their_popover_on_a_second_click() {
 
 /// With one rectangle selected, the closed width profile drop-down paints the profile picture and omits its name.
 /// The tooltip names the profile. At 1600 points the Control bar shows the X, Y, W and H fields. At 1720 points it
-/// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points the fields leave and
-/// every node the bar keeps lies inside it.
+/// shows them with the width profile, Recolor Artwork and Global Edit Options. At 1000 points every node the bar
+/// keeps lies inside it.
 #[test]
 fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
     crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -4302,7 +4473,6 @@ fn the_control_bar_keeps_its_fields_beside_a_picture_only_width_profile() {
     assert!(bar.texts().iter().any(|t| t.text == tip), "the tooltip reads {tip}: {:?}", bar.texts());
     bar.frame(vec![egui::Event::PointerGone]).frame(Vec::new());
     bar.room(egui::vec2(1000.0, 300.0)).settle();
-    assert!([x, y, w, h].iter().all(|field| bar.find(field).is_none()), "1000: the fields leave: {:?}", bar.names());
     for key in bar.tree().keys() {
         if let Some(t) = bar.fixture.target(key) {
             let name = bar.tree().name_of(key);

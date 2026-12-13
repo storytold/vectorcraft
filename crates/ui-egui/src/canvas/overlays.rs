@@ -4,14 +4,17 @@
 //! `show` runs once per pass after the tool host took the pass's input, so the list
 //! it shows is the one the tool just updated. None of these controls takes a press.
 
+use std::sync::Arc;
+
 use craft::behavior::{CanvasView, HitLevel, HitPriority, HitShape, PartKey, Sense};
 use craft::draw::ui::{HandleStyle, PathOptionsSettings};
 use craft::ui::canvas::{CanvasSpace, canvas_space, hud};
 use craft::ui::canvas_controls::{Marquee, MarqueeLook, Measure, SelectionOutline, SmartGuides, path_runs};
-use craft::ui::contract::{Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Politeness, Role, Show as _, announce};
+use craft::ui::contract::{Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Politeness, Remember as _, Role, Show as _, announce};
 use craft::ui::primitives::{Dashes, DataWidth, Draw, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, Metrics, StyleColor, StyleCx, TypeRole, UiTokens};
+use craft_geom::BezPath;
 use egui::{Color32, CornerRadius, Pos2, Rect as ScreenRect, Response, Vec2};
 use vectorcraft_tools::Overlay;
 
@@ -40,6 +43,9 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     let (overlays, extra) = (overlays.as_ref(), extra.as_ref());
     announce_grid_snap(ui, overlays, in_gesture);
     let lists = [extra, overlays];
+    ui.push_id("tool-lines", |ui| {
+        KeptLines { common: Common::new(), lists }.show_at(ui, rect);
+    });
     // Only the overlays that are controls get a child `Ui`: a list of 10,000 path marks makes none.
     for (i, o) in extra.iter().chain(overlays).enumerate().filter(|(_, o)| is_control(o)) {
         ui.push_id(("tool-control", i), |ui| show_control(ui, rect, o));
@@ -49,6 +55,8 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
             ToolMarks { common: Common::new(), overlays: list, options }.show_at(ui, rect);
         });
     }
+    // Over the marks, which run through it.
+    super::value_box::show(ui, rect, overlays);
     ui.push_id("tool-tips", |ui| {
         HoverTips { common: Common::new(), lists, quiet }.show_at(ui, rect);
     });
@@ -93,19 +101,25 @@ fn announce_grid_snap(ui: &egui::Ui, overlays: &[Overlay], in_gesture: bool) {
     }
 }
 
-/// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`].
+/// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`] or
+/// [`KeptLines`].
 fn is_control(o: &Overlay) -> bool {
     match o {
-        Overlay::Marquee(_) | Overlay::SelectionMarquee { .. } | Overlay::SharedPath { .. } | Overlay::Outlines { .. } | Overlay::Distance { .. } => {
-            true
-        }
+        Overlay::Marquee(_)
+        | Overlay::SelectionMarquee { .. }
+        | Overlay::SharedPath { dash: None, .. }
+        | Overlay::Outlines { .. }
+        | Overlay::Distance { .. } => true,
         Overlay::Path { .. }
+        | Overlay::SharedPath { dash: Some(_), .. }
+        | Overlay::Band { .. }
         | Overlay::Line { .. }
         | Overlay::Anchor { .. }
         | Overlay::CurvePoint { .. }
         | Overlay::Handle { .. }
         | Overlay::Label { .. }
         | Overlay::Measure { .. }
+        | Overlay::ValueBox { .. }
         | Overlay::Highlight { .. }
         | Overlay::Swatch { .. }
         | Overlay::GridLine { .. }
@@ -124,12 +138,10 @@ fn show_control(ui: &mut egui::Ui, rect: ScreenRect, o: &Overlay) {
             let look = if *enclosed { MarqueeLook::Contrast(DataColor::new(Color32::WHITE)) } else { MarqueeLook::Ants };
             Marquee::rect(name(*enclosed), *r).look(look).show_at(ui, rect);
         }
-        Overlay::SharedPath { path, color, width, dash } => {
+        Overlay::SharedPath { path, color, dash: None } => {
             let paths = std::slice::from_ref(&**path);
-            // The outline has no width prop, so `width` only keys the revision.
-            let revision = super::selection::outline_revision(paths, None, (*color, width.to_bits(), dash.map(f64::to_bits)));
-            let outline = if dash.is_some() { SelectionOutline::dashed(Label::Empty, paths) } else { SelectionOutline::solid(Label::Empty, paths) };
-            outline.color(data(*color)).revision(revision).show_at(ui, rect);
+            let revision = super::selection::outline_revision(paths, None, color);
+            SelectionOutline::solid(Label::Empty, paths).color(data(*color)).revision(revision).show_at(ui, rect);
         }
         Overlay::Outlines { paths, color, revision } => {
             // The overlay's revision changes whenever its paths do, so the lines are stroked again only then or when
@@ -319,14 +331,211 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
                     draw.stroke(&PaintShape::Circle(c, CHIP_RING), StrokeWidth::Medium, style.accent);
                 }
             }
-            // Controls of their own, or a tip: nothing to paint here.
+            // Controls of their own, a kept line, or a tip: nothing to paint here.
             Overlay::Marquee(_)
             | Overlay::SelectionMarquee { .. }
             | Overlay::SharedPath { .. }
+            | Overlay::Band { .. }
             | Overlay::Outlines { .. }
             | Overlay::Distance { .. }
+            | Overlay::ValueBox { .. }
             | Overlay::HoverText { .. } => {}
         }
+    }
+}
+
+/// The style of the kept lines: the theme's dashed line.
+#[derive(Clone, Debug, PartialEq, ComponentStyle)]
+#[non_exhaustive]
+pub struct KeptLinesStyle {
+    #[style(metrics)]
+    metrics: Metrics,
+    /// The length of a dash and of the gap after it.
+    dash: f32,
+    gap: f32,
+    /// The width of a dashed line.
+    medium: f32,
+}
+
+/// The bands ([`Overlay::Band`]) and dashed shared paths ([`Overlay::SharedPath`]) of the tools, each drawn as a mesh
+/// that is kept from pass to pass while its path stays the same allocation and nothing else it is made from changes:
+/// a step of a long drag tessellates only the pieces it changed.
+#[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
+#[component(canvas_control, content_painter)]
+struct KeptLines<'a> {
+    #[common]
+    common: Common,
+    lists: [&'a [Overlay]; 2],
+}
+
+/// How a kept line is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LineLook {
+    /// Solid, as wide as `0` screen points, with round ends.
+    Band(f32),
+    /// In the theme's dashes, whose pattern starts `0` document units before the line does.
+    Dashed(f64),
+}
+
+/// One line as the tool gave it, and the mesh that draws it.
+#[derive(Clone)]
+struct KeptLine {
+    path: Arc<BezPath>,
+    color: [u8; 3],
+    look: LineLook,
+    mesh: Arc<egui::Mesh>,
+}
+
+/// What every mesh of [`KeptMeshes`] is made from besides its line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LinesKey {
+    view: CanvasView,
+    pixels_per_point: f32,
+    options: egui::epaint::TessellationOptions,
+    dashes: Dashes,
+    dashed_width: f32,
+}
+
+/// The lines [`KeptLines`] drew in the last pass, in order.
+#[derive(Clone, Default)]
+struct KeptMeshes {
+    key: Option<LinesKey>,
+    lines: Vec<KeptLine>,
+}
+
+impl KeptMeshes {
+    /// Takes the lines of `lists` for `key`. A line keeps the mesh of the one at its place in the last pass when that
+    /// one has the same shared path, color and look under the same key.
+    fn update(&mut self, lists: &[&[Overlay]], key: LinesKey) {
+        if self.key != Some(key) {
+            self.lines.clear();
+            self.key = Some(key);
+        }
+        let mut count = 0;
+        for (path, color, look) in lists.iter().flat_map(|list| list.iter()).filter_map(kept_line) {
+            let kept = self.lines.get(count).is_some_and(|l| Arc::ptr_eq(&l.path, path) && l.color == color && l.look == look);
+            if !kept {
+                let shapes = line_shapes(path, color, look, &key);
+                let mesh = Arc::new(super::selection::tessellate(shapes, key.pixels_per_point, key.options, key.view.rect));
+                let line = KeptLine { path: Arc::clone(path), color, look, mesh };
+                match self.lines.get_mut(count) {
+                    Some(at) => *at = line,
+                    None => self.lines.push(line),
+                }
+            }
+            count += 1;
+        }
+        self.lines.truncate(count);
+    }
+}
+
+/// The path, color and look of an overlay that [`KeptLines`] draws, else `None`.
+fn kept_line(o: &Overlay) -> Option<(&Arc<BezPath>, [u8; 3], LineLook)> {
+    match o {
+        Overlay::Band { path, color, width } => Some((path, *color, LineLook::Band(*width))),
+        Overlay::SharedPath { path, color, dash: Some(from) } => Some((path, *color, LineLook::Dashed(*from))),
+        _ => None,
+    }
+}
+
+/// Whether the step `to` turns from the step `from` by more than 20°. The miter of a smaller turn reaches at most 1.6%
+/// past the round edge of a band.
+fn turns_sharply(from: Vec2, to: Vec2) -> bool {
+    const COS_20_DEGREES: f32 = 0.939_692_6;
+    from.dot(to) < from.length() * to.length() * COS_20_DEGREES
+}
+
+/// The shapes that draw `path` with `look`. A band is a line with a disc on each end and on each sharp corner, where
+/// the line is parted: a stroked line joins its corners with a miter or cuts them off. At a shallow turn, the band
+/// keeps a miter that reaches slightly past the round footprint, by about 0.7% of the width at a 19 degree turn.
+fn line_shapes(path: &BezPath, color: [u8; 3], look: LineLook, key: &LinesKey) -> Vec<egui::Shape> {
+    let color = data(color).0;
+    let mut shapes = vec![];
+    for (points, _) in path_runs(&key.view, path) {
+        match look {
+            LineLook::Band(width) => {
+                let disc = |c: Pos2| egui::Shape::circle_filled(c, width / 2.0, color);
+                shapes.extend(points.first().map(|start| disc(*start)));
+                let mut run = vec![];
+                for (i, &p) in points.iter().enumerate() {
+                    run.push(p);
+                    let turns = i > 0 && points.get(i + 1).is_some_and(|next| turns_sharply(p - points[i - 1], *next - p));
+                    if turns || i + 1 == points.len() {
+                        shapes.push(egui::Shape::line(std::mem::replace(&mut run, vec![p]), egui::Stroke::new(width, color)));
+                        shapes.push(disc(p));
+                    }
+                }
+            }
+            LineLook::Dashed(from) => {
+                let pattern = dashes_from(key.dashes, from * key.view.zoom);
+                // What is left of a dash that starts before the line does.
+                let left = pattern.phase - pattern.gap;
+                if left > 0.0 {
+                    shapes.push(egui::Shape::line(run_start(&points, left), egui::Stroke::new(key.dashed_width, color)));
+                }
+                shapes.extend(craft::ui::primitives::dashed(&points, pattern, key.dashed_width, color));
+            }
+        }
+    }
+    shapes
+}
+
+/// The first `length` points of the line through `points`.
+fn run_start(points: &[Pos2], length: f32) -> Vec<Pos2> {
+    let mut left = length;
+    let mut out: Vec<Pos2> = points.first().copied().into_iter().collect();
+    for w in points.windows(2) {
+        let step = w[0].distance(w[1]);
+        if step >= left {
+            out.push(w[0] + (w[1] - w[0]) * (left / step));
+            break;
+        }
+        out.push(w[1]);
+        left -= step;
+    }
+    out
+}
+
+impl Component for KeptLines<'_> {
+    const ROLE: Role = Role::None;
+    const INPUT: Input = Input::Display;
+    const PARTS: bool = false;
+    const STOPS: bool = false;
+    const SHOWS_LABEL: bool = false;
+    const OVERLAYS: bool = false;
+    type Style = KeptLinesStyle;
+    type Output = Response;
+
+    fn style(cx: &StyleCx<'_>, _: KeptLinesStyleKey) -> KeptLinesStyle {
+        let stroke = &cx.tokens.stroke;
+        KeptLinesStyle { metrics: Metrics::new(), dash: stroke.dash, gap: stroke.dash_gap, medium: stroke.medium }
+    }
+
+    fn measure(&mut self, _: &MeasureCx<'_, Self>) -> Vec2 {
+        Vec2::ZERO
+    }
+
+    fn update(&mut self, cx: &mut Cx<'_, Self>) {
+        let Some(space) = canvas_space(&cx.env) else { return };
+        let key = LinesKey {
+            view: space.view,
+            pixels_per_point: cx.ctx.pixels_per_point(),
+            options: cx.ctx.tessellation_options(|options| *options),
+            dashes: Dashes::new(cx.style.dash, cx.style.gap),
+            dashed_width: cx.style.medium,
+        };
+        cx.memory::<KeptMeshes>().update(&self.lists, key);
+    }
+
+    fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
+        let painter = ui.content_painter(cx);
+        for line in &cx.recall::<KeptMeshes>().lines {
+            painter.painter.add(egui::Shape::Mesh(Arc::clone(&line.mesh)));
+        }
+    }
+
+    fn finish(self, cx: Cx<'_, Self>) -> Response {
+        cx.response.clone()
     }
 }
 
