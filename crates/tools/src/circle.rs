@@ -852,13 +852,13 @@ impl Tool for CircleTool {
         let guides = if self.values.typed(cx, ANGLE) == Typed::Nothing { self.snap.guides() } else { &[] };
         let mut o = guides.to_vec();
         let points = self.shown_points(cx);
-        if let [_, endpoint] = points.as_slice()
-            && o.iter().any(|overlay| matches!(overlay, Overlay::GridSnapGuide { .. }))
-        {
+        if let [first, endpoint] = points.as_slice() {
             // On two points, typed units or Alt can move the endpoint after snapping the pointer.
             // On three points, the snap guides already follow the active third point.
             o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
-            o.extend(crate::guides::grid_snap_guides(cx, [*endpoint]));
+            if first != endpoint {
+                o.extend(crate::guides::grid_snap_guides(cx, [*endpoint]));
+            }
         }
         let color = crate::draw2::FEEDBACK;
         let circle = drawn_circle(&points, self.centered, self.options.standard_anchors);
@@ -896,7 +896,10 @@ impl Tool for CircleTool {
             o.push(label(p, cx.position_label(p)));
         }
         o.extend(values);
-        for p in self.first.into_iter().chain(self.second()) {
+        // A pending second point uses the same resolved endpoint as the outline. A placed second
+        // point in a three-point circle stays fixed while the third point follows the pointer.
+        let second = self.second().map(|cached| self.reaimed(cx).unwrap_or(cached));
+        for p in self.first.into_iter().chain(second) {
             o.push(Overlay::Anchor { p, color, filled: true, size: 6.0 });
         }
         o

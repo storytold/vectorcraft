@@ -238,13 +238,15 @@ impl PointSnap {
     fn drawing_hit(&self, cx: &ToolContext, p: Point, from: Option<&Leave>) -> (Point, Vec<Overlay>, bool) {
         let keep = |q: Point| from.and_then(|f| f.constrained(q)).unwrap_or(q);
         if cx.snaps_to_pixel(self.op) {
-            return (keep(Point::new(p.x.round(), p.y.round())), vec![], true);
+            let q = keep(Point::new(p.x.round(), p.y.round()));
+            let hit = aligned_grid_line(q.x, 1.0).is_some() && aligned_grid_line(q.y, 1.0).is_some();
+            return (q, vec![], hit);
         }
         if cx.snap_to_grid {
             let raw = cx.snap_grid_point(p);
             let q = keep(raw);
             let step = cx.grid_step();
-            let hit = raw.x == craft_geom::snap::snap_to_grid(p.x, step, 0.0) || raw.y == craft_geom::snap::snap_to_grid(p.y, step, 0.0);
+            let hit = aligned_grid_line(q.x, step).is_some() || aligned_grid_line(q.y, step).is_some();
             return (q, grid_snap_guides(cx, [q]), hit);
         }
         match &self.targets {

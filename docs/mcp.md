@@ -10759,6 +10759,7 @@ Escape, a dropped press, and an edit, Undo or Redo made outside the tool drop th
 screen points of the first point, or one that snaps to it, is a press on it: let go there (a double-click), it places no second point, and
 dragged out, it draws the circle on the diameter it drags out.
 
+When no layer is shown and unlocked, the first press is refused before it places a point or accepts typed values.
 After the first point, a box on the canvas shows the Diameter, and after Tab the Angle of the line from that point,
 counterclockwise. What is typed goes to it with no click: digits, a decimal sign, `+ - * /` and, after a digit, the
 letters of a unit (`30`, `3cm`, `10+5`). A number without a unit is in the document's unit, as in the other length
@@ -10788,7 +10789,7 @@ default except `fromCenter` and `roundSizes`, which are off, `color` is `"blue"`
 
 - `center`, `radii` and `diameter` (Show Center, Show Radii, Show Diameter) show or hide the cross at the center, the
   lines from the center to the points, and the diameter: its label and the box on the canvas, which then shows only once
-  something is typed. The diameter also needs Measurement Labels on.
+  something is typed. With nothing typed, the box also needs Measurement Labels on.
 - `color` (Color) is the color of the cross and the lines: `"red"`, `"blue"`, `"magenta"`, `"green"`, `"black"` or
   `"gray"`. The outline stays blue.
 - `standardAnchors` (Anchors at Standard Positions) off draws the circle with `anchors: "points"`, so its anchors are

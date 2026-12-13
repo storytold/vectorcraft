@@ -1105,6 +1105,10 @@ impl Session {
         }
         let ev = &ev;
         let lent = self.lender.is_some();
+        // Refuse an unavailable drawing target before Circle accepts its first point and values.
+        if self.tool.id() == vectorcraft_tools::circle::ID && !self.tool.busy() && ev.kind == PointerKind::Down {
+            self.doc()?.target_parent()?;
+        }
         let mut acts = self.with_tool_cx(view, |t, cx| t.pointer(cx, ev));
         if !keep {
             acts.retain(|a| matches!(a, Action::Cancel | Action::Notify(_)));
@@ -1460,13 +1464,15 @@ impl Session {
 
     /// Whether the active tool's on-canvas value box is open (see `Tool::value_box_open`): typed
     /// digits then go to [`Self::tool_typed_text`].
-    pub fn tool_value_box_open(&self) -> bool {
+    pub fn tool_value_box_open(&mut self) -> bool {
+        self.tell_tool_history_moved();
         self.tool.value_box_open()
     }
 
     /// Whether the active tool's open value box takes a character of `text` (see
     /// `Tool::value_box_takes`).
-    pub fn tool_value_box_takes(&self, text: &str) -> bool {
+    pub fn tool_value_box_takes(&mut self, text: &str) -> bool {
+        self.tell_tool_history_moved();
         self.tool.value_box_takes(text)
     }
 
@@ -1616,12 +1622,14 @@ impl Session {
 
     /// Does the active tool take `key` ahead of the shortcuts bound to it (see `Tool::claims_key`)?
     pub fn tool_claims_key(&mut self, key: ToolKey, view: ViewInfo) -> bool {
+        self.tell_tool_history_moved();
         self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key(cx, key))
     }
 
     /// Does the active tool take `key`, pressed with `mods` held, ahead of the shortcuts bound to it
     /// (see `Tool::claims_key_with`)?
     pub fn tool_claims_key_with(&mut self, key: ToolKey, mods: Mods, view: ViewInfo) -> bool {
+        self.tell_tool_history_moved();
         self.plane_key(key).is_some() || self.with_tool_cx(view, |t, cx| t.claims_key_with(cx, key, mods))
     }
 

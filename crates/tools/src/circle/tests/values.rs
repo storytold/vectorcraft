@@ -898,3 +898,97 @@ fn circle_unit_changes_refresh_preview_and_commit_together() {
         }
     }
 }
+
+/// A stationary second marker follows option changes, while a placed marker stays put.
+#[test]
+fn circle_second_marker_follows_the_resolved_endpoint() {
+    let (d, _) = doc_with_rect();
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { unit: Unit::Points, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    for drag_third in [false, true] {
+        for rounded in [false, true] {
+            let mut t = CircleTool::default();
+            t.set_option("dragThird", &json!(drag_third));
+            click(&mut t, &cx, (300.0, 300.0));
+            t.pointer(&cx, &ev(PointerKind::Down, (401.0, 300.0), Mods::default()));
+            t.set_option("roundSizes", &json!(rounded));
+            let endpoint = t.shown_points(&cx)[1];
+            let overlays = t.overlays(&cx);
+            assert!(overlays.iter().any(|o| matches!(o, Overlay::Anchor { p, .. } if close(*p, endpoint))));
+            if drag_third {
+                t.pointer(&cx, &ev(PointerKind::Drag, (300.0, 360.0), Mods::default()));
+                let overlays = t.overlays(&cx);
+                assert!(overlays.iter().any(|o| matches!(o, Overlay::Anchor { p, .. } if *p == Point::new(401.0,300.0))));
+                assert_eq!(t.shown_points(&cx).len(), 3);
+            } else {
+                assert_eq!(ends(&keys(&mut t, &cx, &["Enter"])).1, endpoint);
+            }
+        }
+    }
+}
+
+/// Typed angles keep grid marks only on grid axes reached by the resolved endpoint.
+#[test]
+fn circle_typed_angle_grid_markers_follow_the_final_endpoint() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    let cx = ToolContext { snap_to_grid: true, smart_guides: false, snap_to_point: false, ..cx(&d, &s, &p) };
+    for angle in ["0", "90", "45", "0+"] {
+        for alignment in [false, true] {
+            let cx = ToolContext { alignment_guides: alignment, ..cx };
+            let mut t = CircleTool::default();
+            click(&mut t, &cx, (300.0, 300.0));
+            step(&mut t, &cx, (400.0, 300.0));
+            keys(&mut t, &cx, &["Tab", angle]);
+            let overlays = t.overlays(&cx);
+            let marks: Vec<_> = overlays
+                .iter()
+                .filter_map(|o| match o {
+                    Overlay::GridSnapGuide { a, b, .. } => Some(a.midpoint(*b)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(!marks.is_empty(), alignment && matches!(angle, "0" | "90"), "{angle}, {alignment}: {marks:?}");
+            assert!(marks.iter().all(|p| close(*p, t.shown_points(&cx)[1])));
+        }
+    }
+}
+
+/// Shift must leave a real pixel or grid hit to suppress automatic size rounding; Alt still rounds.
+#[test]
+fn circle_shift_snap_hits_describe_the_constrained_endpoint() {
+    let (mut d, _) = doc_with_rect();
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 100.0, subdivisions: 5 };
+    let (s, p) = (Selection::default(), paint());
+    for pixel in [false, true] {
+        let cx = ToolContext {
+            unit: Unit::Points,
+            constrain_angle: 15.0,
+            snap_to_grid: !pixel,
+            force_snap_to_grid: true,
+            snap_to_pixel: pixel,
+            smart_guides: false,
+            snap_to_point: false,
+            ..cx(&d, &s, &p)
+        };
+        for (pointer, angle, expected_hit) in [((399.0, 321.0), 15.0, false), ((400.0, 400.0), 0.0, true)] {
+            let cx = ToolContext { constrain_angle: angle, ..cx };
+            for alt in [false, true] {
+                let mut t = CircleTool::default();
+                t.set_option("roundSizes", &json!(true));
+                click(&mut t, &cx, (300.0, 300.0));
+                t.pointer(&cx, &ev(PointerKind::Move, pointer, Mods { shift: true, alt, ..Mods::default() }));
+                let aim = t.aim.unwrap();
+                assert_eq!(aim.snapped, expected_hit, "pixel={pixel}, {pointer:?}: {aim:?}");
+                let endpoint = t.shown_points(&cx)[1];
+                let diameter = Point::new(300.0, 300.0).distance(endpoint);
+                if alt || !expected_hit {
+                    assert!((diameter - cx.unit.snap_to_ruler_tick(diameter, cx.zoom)).abs() < 1e-9);
+                } else {
+                    assert!(close(endpoint, aim.at));
+                }
+            }
+        }
+    }
+}
