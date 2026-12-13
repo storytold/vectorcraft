@@ -1938,7 +1938,7 @@ fn color_below(
     let st = s.active().ok_or("no document open")?;
     let ids = st.selection.objects.clone();
     let (center, picked) = read_point(&st.doc, &st.selection)?;
-    let picked = picked.map(|sp| (sp, center));
+    let picked = picked.as_ref().map(|sp| (sp, center));
     let stack = Stack::of(&st.doc, &ids, picked.map(|(sp, _)| sp));
     // The objects the proxy's color comes from, with the row each shows (`proxy_color`); for a picked
     // object, the object itself at `sp.path`, with its topmost row of the kind.
@@ -2100,16 +2100,28 @@ fn color_below(
 }
 
 /// The point [`color_below`] reads: the center of the selection's bounds, or of the picked object of
-/// a dynamic symbol instance, with that pick.
-fn read_point<'a>(
+/// a dynamic symbol instance, with the pick shortened to its outermost compound owner.
+fn read_point(
     doc: &Document,
-    selection: &'a vectorcraft_doc::Selection,
-) -> std::result::Result<(kurbo::Point, Option<&'a vectorcraft_doc::SymbolPart>), String> {
+    selection: &vectorcraft_doc::Selection,
+) -> std::result::Result<(kurbo::Point, Option<vectorcraft_doc::SymbolPart>), String> {
     let picked = selection.symbol_part.as_ref().and_then(|sp| {
         let inst = doc.node(sp.instance)?;
         let center = kurbo::Shape::bounding_box(&vectorcraft_doc::hit::symbol_part_outline(doc, inst, &sp.path)?).center();
-        vectorcraft_doc::symbol_overrides::part(inst_art(doc, sp.instance)?, &sp.path)?;
-        Some((sp, center))
+        let art = inst_art(doc, sp.instance)?;
+        vectorcraft_doc::symbol_overrides::part(art, &sp.path)?;
+        // As in appearance_owner, the outermost compound draws every member. Keep the
+        // member's sample point, but classify and hide the art that actually draws it.
+        let mut path = sp.path.clone();
+        let mut n: &Node = art;
+        for (k, &at) in sp.path.iter().enumerate() {
+            if super::owns_members_appearance(n) {
+                path.truncate(k);
+                break;
+            }
+            n = n.children()?.get(usize::try_from(at).ok()?)?;
+        }
+        Some((vectorcraft_doc::SymbolPart { instance: sp.instance, path }, center))
     });
     match picked {
         Some((sp, center)) => Ok((center, Some(sp))),
@@ -2118,8 +2130,8 @@ fn read_point<'a>(
 }
 
 /// The art the renderer draws before and after the selection: the objects before and after the last
-/// selected object (for a picked object of a dynamic symbol instance, the instance), apart from the
-/// groups and layers around the selection, and for a picked object, the objects of its instance's art
+/// selected appearance owner (for a picked object of a dynamic symbol instance, the instance), apart
+/// from the groups and layers around the selection, and for a picked object, the objects of its instance's art
 /// before and after it, by their paths in the art. A clipping group draws its clipping path's fill
 /// before the art it clips and the path's stroke after it, so the clipping path of a clipping group
 /// around the selection is below it, and its stroke can be above it. Container appearance rows
@@ -2156,7 +2168,7 @@ impl Stack {
     fn of(doc: &Document, selected: &[NodeId], picked: Option<&vectorcraft_doc::SymbolPart>) -> Self {
         let targets: HashSet<NodeId> = match picked {
             Some(sp) => HashSet::from([sp.instance]),
-            None => selected.iter().copied().collect(),
+            None => selected.iter().map(|id| doc.node(*id).map_or(*id, |n| super::appearance_owner(doc, n).id)).collect(),
         };
         let around: HashSet<NodeId> = targets.iter().flat_map(|t| doc.ancestry(*t).unwrap_or_default()).filter(|a| !targets.contains(a)).collect();
         let mut order = vec![];
@@ -2293,6 +2305,7 @@ fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black:
     let st = s.active().ok_or("no document open")?;
     let ids = &st.selection.objects;
     let (center, picked) = read_point(&st.doc, &st.selection)?;
+    let picked = picked.as_ref();
     let stack = Stack::of(&st.doc, ids, picked);
     if stack.above.is_empty()
         && stack.art_above.is_empty()
@@ -2329,7 +2342,7 @@ fn covered(s: &Session, renderer: &mut vectorcraft_render::Renderer, rich_black:
         Some(sp) => {
             hidden.insert(sp.instance);
         }
-        None => hidden.extend(ids.iter().copied()),
+        None => hidden.extend(ids.iter().map(|id| st.doc.node(*id).map_or(*id, |n| super::appearance_owner(&st.doc, n).id))),
     }
     let h = BELOW_SIDE / 2.0;
     let region = craft_geom::Rect::new(center.x - h, center.y - h, center.x + h, center.y + h);
