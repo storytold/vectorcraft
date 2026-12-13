@@ -1783,3 +1783,44 @@ fn a_fitted_floating_window_moved_to_another_density_keeps_fitting() {
     assert_ne!(v.zoom, zoom, "the move to a denser display keeps the zoom percentage");
     assert_eq!(crate::canvas::panes::fit_of(&app, win), Some((body, v.zoom, v.center)), "and the fit kept is the settled zoom");
 }
+
+#[test]
+fn a_file_dropped_on_an_inactive_floating_document_window_places_in_that_document() {
+    #[derive(Debug)]
+    struct DroppedPng(std::path::PathBuf, Vec<u8>);
+    impl egui::DroppedFile for DroppedPng {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(self.1.clone())
+        }
+    }
+
+    let img = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255u8; 16])
+        .unwrap();
+    let png_bytes = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+    let ctx = crate::testing::ui_context();
+    let mut app = floating_pair(&ctx);
+    assert_eq!(app.session.active_index(), Some(0));
+    let drop_pos = in_noted(&app, (1, 1), craft_geom::Point::new(150.0, 100.0));
+
+    // OS drag-and-drop onto the inactive floating document window places the PNG in doc 1.
+    let dropped: egui::DroppedFileHandle = std::sync::Arc::new(DroppedPng(std::path::PathBuf::from("photo.png"), png_bytes));
+    let hovered = vec![egui::HoveredFile { path: Some(std::path::PathBuf::from("photo.png")), mime: "image/png".into() }];
+    let raw = |events, hovered_files, dropped_files| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+        events,
+        hovered_files,
+        dropped_files,
+        ..Default::default()
+    };
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![egui::Event::PointerMoved(drop_pos)], hovered, vec![]));
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![egui::Event::PointerMoved(drop_pos)], vec![], vec![dropped]));
+    crate::testing::app_frame(&mut app, &ctx, raw(vec![], vec![], vec![]));
+
+    assert_eq!(app.session.documents().len(), 2, "file placed in floating doc, not opened as a new tab");
+    assert_eq!(app.session.active_index(), Some(1), "floating document became active");
+    assert_eq!(objects(&app, 0), 1, "main document untouched");
+    assert_eq!(objects(&app, 1), 2, "image placed in floating document");
+}

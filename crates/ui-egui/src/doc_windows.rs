@@ -480,6 +480,9 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             } else {
                 pressed |= crate::canvas::pane(app, ui, win, areas[0].1);
             }
+            if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+                crate::place::window_files(app, ui);
+            }
             crate::canvas::panes::note_fits(app, &areas, &unfitted);
         });
         take_window_ppi(app, &ctx, ((w.uid, w.view), os_windows), win, found);

@@ -953,6 +953,7 @@ impl VectorcraftApp {
 pub struct CanvasDrop {
     files: Vec<OsFile>,
     at: Point,
+    doc: Option<u64>,
 }
 
 /// The canvas accepts a file drop when [`VectorcraftApp::drop_target`] would place any member and
@@ -962,12 +963,14 @@ pub struct CanvasFiles<'a> {
     app: &'a VectorcraftApp,
     rect: egui::Rect,
     view: &'a CanvasView,
+    doc: Option<u64>,
 }
 
 impl<'a> CanvasFiles<'a> {
-    /// The target over `rect`, showing the document through `view`.
-    pub fn new(app: &'a VectorcraftApp, rect: egui::Rect, view: &'a CanvasView) -> Self {
-        CanvasFiles { app, rect, view }
+    /// The target over `rect`, showing the document through `view` (`doc` names a non-active pane
+    /// or floating document window's document; `None` targets the active canvas).
+    pub fn new(app: &'a VectorcraftApp, rect: egui::Rect, view: &'a CanvasView, doc: Option<u64>) -> Self {
+        CanvasFiles { app, rect, view, doc }
     }
 }
 
@@ -977,11 +980,13 @@ impl FilesTarget<OsFiles> for CanvasFiles<'_> {
     fn accept(&self, payload: &OsFiles, at: egui::Pos2, _op: DropOperation) -> Option<CanvasDrop> {
         let doc = self.view.to_doc(at);
         let at = Point::new(doc.x, doc.y);
-        let accepts = payload
-            .files
-            .iter()
-            .any(|file| file.name.is_empty() || matches!(self.app.drop_target(&file.name, DropSpot::Canvas(at), false), DropTarget::Place(_)));
-        accepts.then(|| CanvasDrop { files: payload.files.clone(), at })
+        let spot = match self.doc {
+            Some(uid) => DropSpot::TiledCanvas { doc: uid, at },
+            None => DropSpot::Canvas(at),
+        };
+        let accepts =
+            payload.files.iter().any(|file| file.name.is_empty() || matches!(self.app.drop_target(&file.name, spot, false), DropTarget::Place(_)));
+        accepts.then(|| CanvasDrop { files: payload.files.clone(), at, doc: self.doc })
     }
 
     fn mark(&self, _: &CanvasDrop) -> DropMark {
@@ -998,7 +1003,11 @@ impl FilesTarget<OsFiles> for CanvasFiles<'_> {
 // PLAN: `DropOperation` has no Shift, so the held modifiers of the drop's frame are read here.
 pub fn canvas_drop(app: &mut VectorcraftApp, ctx: &egui::Context, dropped: CanvasDrop) {
     let shift = ctx.input(|i| i.modifiers.shift);
-    os_drop(app, dropped.files, DropSpot::Canvas(dropped.at), shift);
+    let spot = match dropped.doc {
+        Some(doc) => DropSpot::TiledCanvas { doc, at: dropped.at },
+        None => DropSpot::Canvas(dropped.at),
+    };
+    os_drop(app, dropped.files, spot, shift);
 }
 
 /// Files the OS dropped at `spot`, each placed or opened as [`VectorcraftApp::drop_target`] says for it, Shift held
@@ -1071,7 +1080,26 @@ impl Component for WindowFiles<'_> {
     }
 
     fn update(&mut self, cx: &mut Cx<'_, Self>) {
-        *self.out.borrow_mut() = cx.window_drop_target::<OsFiles, _>(&UnderAlerts(WholeWindow::new(cx.rect)));
+        let vp = cx.ctx.viewport_id();
+        let has_raw = cx.ctx.input(|i| !i.raw.hovered_files.is_empty() || !i.raw.dropped_files.is_empty());
+        let owner_key = egui::Id::unique("vectorcraft::os_drop_viewport");
+        let allowed = cx.ctx.data_mut(|d| {
+            if has_raw {
+                d.insert_temp(owner_key, vp);
+            }
+            let owner = d.get_temp::<egui::ViewportId>(owner_key);
+            owner.is_none() || owner == Some(vp)
+        });
+        if !allowed {
+            return;
+        }
+        let dropped = cx.window_drop_target::<OsFiles, _>(&UnderAlerts(WholeWindow::new(cx.rect)));
+        if dropped.is_some() {
+            cx.ctx.data_mut(|d| {
+                d.remove::<egui::ViewportId>(owner_key);
+            });
+        }
+        *self.out.borrow_mut() = dropped;
     }
 
     fn finish(self, cx: Cx<'_, Self>) -> Response {
