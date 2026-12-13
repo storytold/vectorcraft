@@ -19,6 +19,53 @@ use crate::panels::actions::tests_support::{cancel_dialog, is_open};
 use crate::tests::taskbar::{BAR, click, offer, on_canvas};
 
 #[test]
+fn canvas_accessibility_exposes_an_angled_ruler_guide() {
+    let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 480, "height": 400})).unwrap();
+    app.ui.view.guides = true;
+    let st = app.session.active_mut().unwrap();
+    let guide = vectorcraft_doc::Guide { angle: 45.0, ..vectorcraft_doc::Guide::new(false, 300.0) };
+    let id = std::sync::Arc::make_mut(&mut st.doc).add_ruler_guide(&guide);
+    let frame = |app: &mut VectorcraftApp| {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1260.0, 850.0))), ..Default::default() };
+        crate::testing::app_frame(app, &ctx, raw)
+            .platform_output
+            .accesskit_update
+            .expect("the canvas publishes accessibility nodes")
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.role() == egui::accesskit::Role::GraphicsObject && node.label() == Some("Angled Guide"))
+            .expect("the angled guide is in the accessibility tree")
+    };
+    let (node_id, node) = frame(&mut app);
+    assert_eq!(node.is_selected(), Some(false));
+    assert!(!node.is_read_only());
+
+    app.session.active_mut().unwrap().selection.set_guides([id]);
+    let (selected_id, node) = frame(&mut app);
+    assert_eq!(selected_id, node_id);
+    assert_eq!(node.is_selected(), Some(true));
+
+    app.run("view.guides.lock", json!({"locked": true})).unwrap();
+    let (locked_id, node) = frame(&mut app);
+    assert_eq!(locked_id, node_id);
+    assert!(node.is_read_only());
+
+    app.run("view.guides.lock", json!({"locked": false})).unwrap();
+    let (unlocked_id, node) = frame(&mut app);
+    assert_eq!(unlocked_id, node_id);
+    assert!(!node.is_read_only());
+
+    let st = app.session.active_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).node_mut(id).unwrap().locked = true;
+    let (locked_id, node) = frame(&mut app);
+    assert_eq!(locked_id, node_id);
+    assert!(node.is_read_only());
+}
+
+#[test]
 fn canvas_accessibility_describes_selection_and_announces_committed_changes() {
     let ctx = crate::testing::ui_context();
     ctx.enable_accesskit();
