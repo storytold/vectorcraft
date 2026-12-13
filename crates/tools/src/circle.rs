@@ -846,6 +846,13 @@ impl Tool for CircleTool {
         // With an angle typed, what the pointer lines up with does not set the second point.
         let guides = if self.values.typed(cx, ANGLE) == Typed::Nothing { self.snap.guides() } else { &[] };
         let mut o = guides.to_vec();
+        if let Some(endpoint) = self.pointer
+            && o.iter().any(|overlay| matches!(overlay, Overlay::GridSnapGuide { .. }))
+        {
+            // Alt can round the diameter after snapping the pointer.
+            o.retain(|overlay| !matches!(overlay, Overlay::GridSnapGuide { .. }));
+            o.extend(crate::guides::grid_snap_guides(cx, [endpoint]));
+        }
         let points = self.shown_points(cx);
         let color = crate::draw2::FEEDBACK;
         let circle = drawn_circle(&points, self.centered, self.options.standard_anchors);

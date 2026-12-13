@@ -399,10 +399,12 @@ fn same_effect(original_before: &Document, original_after: &Document, before: &D
 /// (`FrameOutput::removed_gestures`), whose `Cancel` never comes: what they applied or showed stays, as one
 /// step. A preview that the gesture joined stays open. The Gradient panel's Location field stops tracking the stop of a
 /// removed gesture, and its own tracking settles that gesture's preview. Removed gestures leave no settled preview record.
+/// The Tabs ruler discards its unapplied drag.
 pub(crate) fn end_removed(app: &mut VectorcraftApp, removed: &[GestureId]) {
     let location = crate::panels::gradient::location_gesture(app);
     crate::panels::gradient::end_removed_location_scrub(app, removed);
     crate::panels::layers::end_removed_sweep(app, removed);
+    crate::panels::tabs::end_removed_ruler_drag(app, removed);
     if let Some(open) = app.open_preview.take_if(|open| removed.contains(&open.id))
         && location != Some(open.id)
         && interaction_mark(app).is_some_and(|now| now.ptr_eq(&open.interaction))

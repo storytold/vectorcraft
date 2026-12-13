@@ -8,7 +8,7 @@ use craft::behavior::{CanvasView, HitLevel, HitPriority, HitShape, PartKey, Sens
 use craft::draw::ui::{HandleStyle, PathOptionsSettings};
 use craft::ui::canvas::{CanvasSpace, canvas_space, hud};
 use craft::ui::canvas_controls::{Marquee, MarqueeLook, Measure, SelectionOutline, SmartGuides, path_runs};
-use craft::ui::contract::{Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Role, Show as _};
+use craft::ui::contract::{Common, Component, Cx, Input, MeasureCx, PaintUi, PartsCx, Politeness, Role, Show as _, announce};
 use craft::ui::primitives::{Dashes, DataWidth, Draw, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, Metrics, StyleColor, StyleCx, TypeRole, UiTokens};
@@ -33,7 +33,12 @@ pub(super) const BADGE_OFFSET: Vec2 = Vec2::new(14.0, 14.0);
 pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace, overlays: &[Overlay], extra: &[Overlay]) {
     let rect = space.view.rect;
     let options = super::selection::path_options(&app.session.prefs, app.session.tool_id());
-    let quiet = tool_adapter::in_gesture(app, ui.ctx()) || tool_adapter::view_tool_held(app);
+    let in_gesture = tool_adapter::in_gesture(app, ui.ctx());
+    let quiet = in_gesture || tool_adapter::view_tool_held(app);
+    let overlays = visible_grid_marks(overlays, app.session.prefs.alignment_guides);
+    let extra = visible_grid_marks(extra, app.session.prefs.alignment_guides);
+    let (overlays, extra) = (overlays.as_ref(), extra.as_ref());
+    announce_grid_snap(ui, overlays, in_gesture);
     let lists = [extra, overlays];
     // Only the overlays that are controls get a child `Ui`: a list of 10,000 path marks makes none.
     for (i, o) in extra.iter().chain(overlays).enumerate().filter(|(_, o)| is_control(o)) {
@@ -49,6 +54,45 @@ pub(super) fn show(app: &VectorcraftApp, ui: &mut egui::Ui, space: &CanvasSpace,
     ui.push_id("tool-tips", |ui| {
         HoverTips { common: Common::new(), lists, quiet }.show_at(ui, rect);
     });
+}
+
+/// Filter cached feedback with the current preference before painting or announcing it.
+fn visible_grid_marks(overlays: &[Overlay], alignment_guides: bool) -> std::borrow::Cow<'_, [Overlay]> {
+    if alignment_guides || !overlays.iter().any(|o| matches!(o, Overlay::GridSnapGuide { .. })) {
+        std::borrow::Cow::Borrowed(overlays)
+    } else {
+        std::borrow::Cow::Owned(overlays.iter().filter(|o| !matches!(o, Overlay::GridSnapGuide { .. })).cloned().collect())
+    }
+}
+
+/// Report changes in the snapped axes through the same status service as other canvas updates.
+fn announce_grid_snap(ui: &egui::Ui, overlays: &[Overlay], in_gesture: bool) {
+    let (mut horizontal, mut vertical) = (false, false);
+    for overlay in overlays {
+        if let Overlay::GridSnapGuide { a, b, .. } = overlay {
+            horizontal |= a.y == b.y;
+            vertical |= a.x == b.x;
+        }
+    }
+    let axes = (horizontal, vertical);
+    let id = ui.scope_id().with("grid-snap-feedback");
+    let changed = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<(bool, bool)>(id).unwrap_or_default();
+        if axes != previous {
+            data.insert_temp(id, axes);
+        }
+        axes != previous
+    });
+    if changed {
+        let text = match axes {
+            (true, true) => tl!("Snapped to the horizontal and vertical gridlines"),
+            (true, false) => tl!("Snapped to a horizontal gridline"),
+            (false, true) => tl!("Snapped to a vertical gridline"),
+            (false, false) if in_gesture => tl!("No longer aligned to the grid"),
+            (false, false) => return,
+        };
+        announce(ui.ctx(), text, Politeness::Polite);
+    }
 }
 
 /// Whether `o` is shown as a framework control of its own ([`show_control`]) rather than painted by [`ToolMarks`].
@@ -68,6 +112,7 @@ fn is_control(o: &Overlay) -> bool {
         | Overlay::Highlight { .. }
         | Overlay::Swatch { .. }
         | Overlay::GridLine { .. }
+        | Overlay::GridSnapGuide { .. }
         | Overlay::HoverText { .. } => false,
     }
 }
@@ -235,6 +280,11 @@ fn paint(draw: &Draw<'_>, view: &CanvasView, overlays: &[Overlay], options: &Pat
             }
             Overlay::GridLine { a, b, color } => {
                 stroke_run(draw, vec![view.to_screen(*a), view.to_screen(*b)], false, false, StrokeWidth::Thin, data_rgba(*color));
+            }
+            Overlay::GridSnapGuide { a, b, color } => {
+                let pattern = Dashes::new(draw.width(StrokeWidth::Thin), draw.dashes().gap);
+                let run = [view.to_screen(*a), view.to_screen(*b)];
+                draw.dashed(&run, pattern, StrokeWidth::Thin, data(*color));
             }
             Overlay::Anchor { p, color, filled, size } => {
                 let size = options.anchor_size.unwrap_or(*size);
