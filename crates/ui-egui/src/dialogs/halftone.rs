@@ -355,7 +355,7 @@ mod tests {
             ("angle", json!(23)),
             ("screening", json!("hybrid")),
             ("minDot", json!(15)),
-            ("color", json!("#123456")),
+            ("color", json!([0.2, 0.4, 0.6])),
             ("keepOriginal", json!(true)),
             ("preview", json!(true)),
         ]
@@ -366,6 +366,7 @@ mod tests {
         panel.frame();
         panel.frame();
         let confirmed = options_in_dialog(&panel);
+        assert_eq!(confirmed["color"], json!("#336699"), "the dialog sends the chosen color with the command options");
         assert_ne!(doc(&panel), original, "the chosen options preview on this drawing");
         panel.click("OK");
         panel.frame();
@@ -428,7 +429,8 @@ mod tests {
         let (before, undo) = (doc(&panel), undo_steps(&panel));
         panel.click("OK");
         panel.frame();
-        let held = panel.app().dialogs().unwrap().with(|host| host.held_state(id(&panel)));
+        let dialog = id(&panel);
+        let held = panel.app().dialogs().unwrap().with(|host| host.held_state(dialog));
         assert!(matches!(held, Some(craft::ui::dialog::HeldOk::Refused(_))), "{held:?}");
         assert_eq!(doc(&panel), before, "the refused command changes no art");
         assert_eq!(undo_steps(&panel), undo, "the refused command adds no undo step");
