@@ -14876,10 +14876,10 @@ past the widest media the machine loads is refused (for a Graphtec machine, the 
 width), and a `mediaLength` past the longest cut the machine makes along the feed is refused, however short the cut
 (3,000 mm for a CAMEO 4). `tool` is one of `blade`, `ratchet`, `autoblade`, `deepCut`, `kraft`, `rotary`,
 `punch` and `pen`; a pen has no blade offset. With a machine, tools that need the second carriage are refused.
-`toolSpeed` and `toolForce` are set only in the GP-GL languages, `toolAcceleration` and `toolCondition` only in
-`"gpgl"`, and `bladeOffset` (mm, from 0 to 2; default 0.9) only in the Silhouette ones: given in another language, or
-for a machine that takes the setting from its panel, each is refused, and a step outside the machine's range is
-refused too. Without a machine, a Silhouette language takes only the forces every machine of that generation
+`toolSpeed` and `toolForce` are supported in HP-GL and the GP-GL languages. `toolAcceleration` and `toolCondition`
+are supported in `"gpgl"`. `bladeOffset` (0 to 2 mm) is supported in HP-GL and the Silhouette languages.
+A job rejects unsupported settings and speed or force values outside the machine's range. Without a machine,
+a Silhouette language takes only the forces every machine of that generation
 takes: 1 to 33 for `"silhouetteLegacy"`, `"silhouetteCameo3"` and `"silhouetteCameo4"`. Other steps are from 1 to
 255 without a machine. In `"gpgl"`, `toolForce` and `toolAcceleration` are given together or not at
 all, and `toolCondition` names the machine's tool condition to cut with (from 1 to the machine's `conditions`, or 1
@@ -14891,7 +14891,8 @@ its speed in cm/s and only the speeds its `speeds` lists, as each series' user m
 itself (64 cm/s with acceleration 3 on the CE6000-60, CE7000-60, CE8000-40 and CE8000-60, and 65 cm/s or faster with
 acceleration 2 on the CE6000-120, CE7000-130, CE7000-160 and CE8000-130), the job is made with a warning. Left out,
 the tool condition, speed, force and acceleration are set on the machine's panel; a Silhouette job with a blade, not a
-pen, and without `bladeOffset` writes a blade offset of 0.9 mm. `toolDepth` sets
+pen, and without `bladeOffset` writes a blade offset of 0.9 mm. HP-GL writes the supplied speed, force and
+blade offset as `VS`, `FS` and `FC` before cutting. Omitted settings stay on the machine. `toolDepth` sets
 the depth of a blade the machine adjusts, in the machine's own steps (`TF`): `autoblade` takes 1 to 10. The `ratchet`,
 `deepCut` and `kraft` blades are adjusted by hand and take no `toolDepth`. `toolDepth` is set only in `"silhouetteCameo3"` and `"silhouetteCameo4"`; given in another language,
 for another tool or outside the tool's range, it is refused, and left out, the machine keeps its own depth.

@@ -675,6 +675,23 @@ fn hpgl_leaves_out_the_job_origin_offsets() {
     assert_eq!(encoded(&plan, Language::Hpgl).0, plain);
 }
 
+#[test]
+fn hpgl_writes_only_requested_tool_settings_before_cutting() {
+    let line = poly(1, &[(0.0, 0.0), (72.0, 0.0)], false);
+    let transcript = |tooling| {
+        let options = Options { tooling, ..Options::default() };
+        program(&plan(&[&line], &options).unwrap()).unwrap().0.transcript()
+    };
+    let set = transcript(Tooling { speed: Some(20), force: Some(80), blade_offset_mm: Some(0.9), ..Tooling::default() });
+    let select = set.iter().position(|line| line == "SP1;").unwrap();
+    let first_move = set.iter().position(|line| line.starts_with("PU")).unwrap();
+    assert_eq!(set.get(select + 1..first_move).unwrap(), ["VS20;", "FS80;", "FC36,0;"]);
+
+    let plain = transcript(Tooling::default());
+    assert!(plain.iter().any(|line| line.starts_with("PD")), "{plain:?}");
+    assert!(!plain.iter().any(|line| ["VS", "FS", "FC"].into_iter().any(|prefix| line.starts_with(prefix))), "{plain:?}");
+}
+
 /// `plan` encoded in `language`.
 fn encoded(plan: &Plan, language: Language) -> (Vec<u8>, Vec<String>) {
     encode(&Plan { language, ..plan.clone() }).unwrap()
@@ -761,9 +778,11 @@ fn a_machine_refuses_what_its_language_tools_and_panel_do_not_take() {
     assert!(refused(with("graphtec-ce6000-40", Language::Hpgl, Tooling { tool: Tool::AutoBlade, ..blade })));
     // Punch needs the second carriage; a job uses tool holder 1.
     assert!(refused(with("silhouette-cameo-4", cameo, Tooling { tool: Tool::Punch, ..blade })));
-    // HP-GL and DMPL set no speed.
+    // The generic HP-GL profile leaves speed on the panel. A machine with a speed range
+    // accepts values in that range. DMPL jobs cannot set speed.
     assert!(refused(with("generic-hpgl", Language::Hpgl, Tooling { speed: Some(5), ..blade })));
-    assert!(refused(with("graphtec-ce6000-40", Language::Hpgl, Tooling { speed: Some(5), ..blade })));
+    assert!(with("graphtec-ce6000-40", Language::Hpgl, Tooling { speed: Some(5), ..blade }).is_ok());
+    assert!(refused(with("graphtec-ce6000-40", Language::Hpgl, Tooling { speed: Some(256), ..blade })));
     assert!(with("generic-dmpl", Language::Dmpl, blade).is_ok());
     assert!(refused(with("generic-dmpl", Language::Dmpl, Tooling { speed: Some(5), ..blade })));
     assert!(refused(plan(&[&sq], &Options { language: Language::Dmpl, tooling: Tooling { speed: Some(5), ..blade }, ..Options::default() })));
@@ -1248,7 +1267,7 @@ fn a_graphtec_machine_takes_only_its_own_speeds_forces_accelerations_and_conditi
     assert!(gpgl("graphtec-ce8000-130", Tooling { condition: Some(8), ..t }).is_ok());
     assert!(refused(gpgl("graphtec-ce8000-130", Tooling { condition: Some(0), ..t })));
     assert!(refused(gpgl("graphtec-ce8000-130", Tooling { condition: Some(9), ..t })));
-    // HP-GL sets none of them, and the generic GP-GL machine selects no condition.
+    // HP-GL sets neither conditions nor acceleration, and the generic GP-GL machine selects no condition.
     assert!(refused(with("graphtec-ce8000-130", Language::Hpgl, Tooling { condition: Some(1), ..t })));
     assert!(refused(with("graphtec-ce8000-130", Language::Hpgl, pair(10, 1))));
     assert!(refused(gpgl("generic-gpgl", Tooling { condition: Some(1), ..t })));

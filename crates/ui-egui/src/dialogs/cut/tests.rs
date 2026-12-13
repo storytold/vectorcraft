@@ -179,10 +179,11 @@ fn a_graphtec_gpgl_job_sends_its_tool_condition_and_acceleration() {
     let dry = app.run("ui.cutDryRun", json!({})).unwrap();
     assert_eq!(dry["transcript"].as_array().unwrap()[..3], [json!("J4"), json!("!125,4"), json!("*2,15,4")], "{dry}");
     assert_eq!(app.ui.cut["presets"]["graphtec-ce8000-60"]["toolCondition"], 4);
-    // HP-GL sets none of them: they are left out of its job.
+    // HP-GL leaves the GP-GL condition and acceleration out of its job.
     set(&mut app, "language", json!("hpgl"));
     let dry = app.run("ui.cutDryRun", json!({})).unwrap();
     assert_eq!(dry["transcript"][0], "IN;", "{dry}");
+    assert!(!dry["transcript"].as_array().unwrap().iter().any(|line| line.as_str().is_some_and(|line| line.starts_with("AS"))), "{dry}");
 }
 
 #[test]
