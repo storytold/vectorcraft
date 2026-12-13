@@ -2577,10 +2577,7 @@ mod tests {
             /StyleSheetSet << /Resources [ << /Resource << /Features << >> >> >> \
             << /Resource << /Features << /Language 14 >> >> >> ] >> >> \
             /DocumentObjects << /TextObjects [ ] /OriginalNormalStyleFeatures << /Language 2 >> >>";
-        let data = format!(
-            "%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n",
-            crate::ps::ascii85(doc),
-        );
+        let data = format!("%AI11_BeginTextDocument\n/AI11TextDocument : /ASCII85Decode ,\n{}\n%AI11_EndTextDocument\n", crate::ps::ascii85(doc));
         let texts = Texts::read(data.as_bytes()).unwrap();
         let language = |run: &[u8]| {
             let style = texts.style(Some(&read(run).unwrap()));
