@@ -775,14 +775,17 @@ fn remember(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFie
 
 /// OK: encodes the program with `cut.export`, remembers the settings and writes the program to a
 /// file asked for in a save panel (the web downloads it). A refused setting keeps the dialog open, and
-/// so does OK while a send runs.
+/// so does OK while a send or panel request runs.
 /// A machine chosen in the same request as OK has its tool settings loaded first ([`sync_machine`]).
 /// The file the document was read from, when reading it left things out, is refused when typed in
 /// Path, and asked about first when picked in the save panel.
 fn confirm(app: &mut VectorcraftApp, catalog: &Arc<Catalog>, fields: &DialogFields) -> Result<(), String> {
-    // OK closes the dialog, which would cancel the send and drop its result.
+    // OK closes the dialog, canceling any pending operation and dropping its result.
     if app.cut_dialog.as_ref().is_some_and(|o| o.sending.is_some()) {
         return Err(EXPORT_WHILE_SENDING.into());
+    }
+    if app.cut_dialog.as_ref().is_some_and(|o| o.panel.is_some()) {
+        return Err(tl!("Wait for the cutter panel request to finish before exporting a cut file.").into());
     }
     let mut fields = synced(app, fields.clone()).0;
     // The answer is taken before the frame's pump loads a machine chosen in the same request: the
@@ -1327,10 +1330,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     }
     let p = params(&catalog, &fields);
     let Some(key) = preview_key(app, &p) else {
-        // No document: what was shown belonged to the one that closed.
+        // The old preview and its error belong to the document that closed.
         if let Some(open) = app.cut_dialog.as_mut() {
-            open.shown = None;
+            let had_preview = open.shown.take().is_some();
             open.transcript = None;
+            if had_preview && !refused {
+                set_field(app, ERROR, None);
+            }
         }
         set_field(app, PREVIEW, None);
         set_field(app, TRANSCRIPT, None);

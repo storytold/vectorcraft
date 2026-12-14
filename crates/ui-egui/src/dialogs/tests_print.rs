@@ -151,9 +151,10 @@ fn pages(pdf: &[u8]) -> usize {
 fn window_texts(app: &mut VectorcraftApp) -> Vec<(String, egui::Rect)> {
     let ctx = ctx(app);
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 1000.0));
+    let start = ctx.input(|input| input.time);
     let mut texts = vec![];
-    for k in 0..4 {
-        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(k) * 0.25), ..Default::default() };
+    for k in 1..=4 {
+        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(start + f64::from(k) * 0.25), ..Default::default() };
         let out = crate::testing::app_frame(app, &ctx, raw);
         texts = crate::tests_labels::text_shapes(&out)
             .into_iter()
@@ -1633,6 +1634,31 @@ fn a_spot_inks_icon_converts_it_to_process_and_back() {
     call_raw(&mut app, "ui.click", json!({"control": {"name": "Keep Gold as spot"}}));
     pump(&mut app);
     assert_eq!(inks(&app), json!([{"name": "Gold", "print": true, "convertToProcess": false}]));
+}
+
+#[test]
+fn the_print_preview_steps_through_sheets_and_not_copies_on_one_sheet() {
+    let (mut app, _) = app();
+    app.run("file.print", json!({})).unwrap();
+    let texts = window_texts(&mut app);
+    assert!(texts.iter().any(|(text, _)| text == "1 of 3"), "the first artboard has a page counter");
+
+    press(&mut app, "Next");
+    assert_eq!(fields(&app)["sheet"], 1);
+    let texts = window_texts(&mut app);
+    assert!(texts.iter().any(|(text, _)| text.starts_with("Artboard 2\n")), "the second artboard is previewed");
+    press(&mut app, "Next");
+    assert_eq!(fields(&app)["sheet"], 2);
+    press(&mut app, "Previous");
+    assert_eq!(fields(&app)["sheet"], 1);
+
+    set(&mut app, "artboards", json!("ignore"));
+    set(&mut app, "copiesPerSheet", json!(true));
+    let texts = window_texts(&mut app);
+    assert!(texts.iter().any(|(text, _)| text.starts_with("All the art\n")), "the single sheet is previewed after shrinking the job");
+    let page_counter =
+        |text: &str| text.split_once(" of ").is_some_and(|(page, count)| page.parse::<usize>().is_ok() && count.parse::<usize>().is_ok());
+    assert!(!texts.iter().any(|(text, _)| page_counter(text)), "copies on one sheet do not get a pager");
 }
 
 #[test]

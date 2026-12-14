@@ -1215,7 +1215,6 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     // With copies per sheet, `copies` holds each copy's artboard on the page.
     let copies: Vec<egui::Rect> =
         sheet["copies"].as_array().map(|a| a.iter().filter_map(rect_of).map(|r| egui_rect(&r)).collect()).unwrap_or_default();
-    let count = copies.len().max(1);
     let outlines = if copies.is_empty() { rect_of(&sheet["trim"]).map(|r| egui_rect(&r)).into_iter().collect() } else { copies };
     let mut what = vec![];
     match sheet["artboard"].as_u64() {
@@ -1238,7 +1237,7 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
     let size = format!("{} × {}", unit.number(f64::from(paper.x)), unit.format(f64::from(paper.y)));
     let readout = format!("{}\n{size} · {scale}", what.join(" · "));
     let mut out = PrintSheet::new(paper, image, egui::load::SizedTexture::new(texture.id(), texture.size_vec2()), readout.into())
-        .count(count)
+        .count(sheets.len())
         .outlines(outlines);
     // The imageable area inside the device's margin, or the PPD's, when it is inside the page.
     if let Some(im) = rect_of(&sheet["imageable"]).map(|r| egui_rect(&r))
