@@ -1018,13 +1018,19 @@ fn drop_lost_press(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
     apply_requests(app, r);
 }
 
-/// Plain Space moves the view with the hovered pointer. Pressed buttons still belong to the tool host.
+/// The optional Space-and-move gesture. Pressed buttons still belong to the tool host.
 fn pan_with_space(app: &VectorcraftApp, ui: &Ui, pass: &ToolPass, response: &mut ToolHostResponse) {
     let id = pass.id.with("space-pan-anchor");
     let frame = ui.ctx().cumulative_frame_nr();
     let hand = app.canvas.momentary.as_ref().and_then(Momentary::held) == Some(MomentaryCommands::Hand);
     let canvas_keys = ui.memory(|m| m.focused()).is_none_or(|focus| focus == pass.id);
-    let position = if hand && canvas_keys && matches!(pass.press.phase, PressPhase::Hover) && !busy_tool(app) && !app.session.tool_wants_text() {
+    let position = if app.session.prefs.pan_with_space_without_click
+        && hand
+        && canvas_keys
+        && matches!(pass.press.phase, PressPhase::Hover)
+        && !busy_tool(app)
+        && !app.session.tool_wants_text()
+    {
         ui.input(|i| {
             i.pointer
                 .hover_pos()
