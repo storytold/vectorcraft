@@ -373,7 +373,7 @@ struct EmptyArtboards {
 struct ArtToFit {
     doc: std::sync::Weak<Document>,
     indices: Vec<usize>,
-    outside: (u64, u64),
+    outside: (u64, u64, u64),
     any: bool,
 }
 
@@ -770,14 +770,19 @@ impl DocState {
     /// menu asks on every frame it is open, and measuring builds the solids of 3D effects, so the
     /// answer is kept for this version of the document and those artboards, and a change of the
     /// selection or the view keeps it. It is measured again when what the measure reads outside the
-    /// document changes: the installed plug-ins, whose effects draw art, and the installed fonts and
-    /// the hyphenation exceptions, which set the bounds of all type.
+    /// document changes: the installed plug-ins, whose effects draw art; the installed fonts and the
+    /// hyphenation exceptions, which set the bounds of all type; and the placed files read or let
+    /// go, whose art a Pathfinder effect draws.
     pub fn any_art_to_fit(&self, indices: &[usize]) -> bool {
-        self.any_art_to_fit_with(indices, (vectorcraft_plugins::registry::revision(), vectorcraft_text::layout_inputs()))
+        self.any_art_to_fit_with(
+            indices,
+            (vectorcraft_plugins::registry::revision(), vectorcraft_text::layout_inputs(), vectorcraft_doc::placed_document::reads_revision()),
+        )
     }
-    /// [`Self::any_art_to_fit`], with `outside` the generations of the plug-ins and the layout inputs
-    /// ([`vectorcraft_text::layout_inputs`]).
-    pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64)) -> bool {
+    /// [`Self::any_art_to_fit`], with `outside` the generations of the plug-ins, the layout inputs
+    /// ([`vectorcraft_text::layout_inputs`]) and the placed files' reads
+    /// ([`vectorcraft_doc::placed_document::reads_revision`]).
+    pub(crate) fn any_art_to_fit_with(&self, indices: &[usize], outside: (u64, u64, u64)) -> bool {
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it
         // is measured without being kept rather than borrowed twice.
         let Ok(mut last) = self.art_to_fit.try_borrow_mut() else {
@@ -879,6 +884,10 @@ impl DocState {
                 e.appearance_item_remaps = e.appearance_item_remaps.saturating_add(u64::from(changed));
             }
             self.effect_step = effect;
+            if let Some(e) = self.history.undo.last_mut() {
+                e.swatch_edits.extend(it.swatch_edits);
+                e.recost_paints();
+            }
             if let Some(paints) = it.color_mode_paints
                 && let Some(e) = self.history.undo.last_mut()
             {
@@ -890,6 +899,15 @@ impl DocState {
                 self.history.trim();
             }
             self.revision += 1;
+        }
+    }
+    /// Add committed identity edits to the interaction or the step that owns the edit.
+    pub(crate) fn record_swatch_edits(&mut self, edits: &[crate::swatch_state::SwatchEdit]) {
+        if let Some(it) = &mut self.interaction {
+            it.swatch_edits.extend_from_slice(edits);
+        } else if let Some(e) = self.history.undo.last_mut() {
+            e.swatch_edits.extend_from_slice(edits);
+            e.recost_paints();
         }
     }
     /// Record an undo step: `doc` and `selection` as they were before an edit (the document now is
@@ -938,18 +956,25 @@ impl DocState {
     pub fn canceled_paints(&self, selection: &std::sync::Weak<Selection>) -> Option<(&Paint, &Paint)> {
         self.canceled_interactions.iter().find(|(s, ..)| s.as_ptr() == selection.as_ptr()).map(|(_, fill, stroke)| (fill, stroke))
     }
+    /// Discard an interaction while remembering its cancellation, without restoring its document.
+    /// Scope rollback has already restored its own baseline before calling this.
+    pub(crate) fn discard_interaction(&mut self) -> Option<Interaction> {
+        let it = self.interaction.take()?;
+        // Only a snapshot something holds a `Weak` to can be asked about. The record keeps a `Weak` too, so the
+        // selection still moves back without a copy. Once the selection moves out, a `Weak` cannot tell whether
+        // anything else still holds one, so only the most recent records are kept.
+        if Arc::weak_count(&it.selection) > 0 {
+            if self.canceled_interactions.len() >= CANCELED_INTERACTIONS_KEPT {
+                self.canceled_interactions.remove(0);
+            }
+            self.canceled_interactions.push((Arc::downgrade(&it.selection), it.paint.fill.clone(), it.paint.stroke.clone()));
+        }
+        Some(it)
+    }
+
     /// End the interaction in progress, undoing what it changed.
     pub(crate) fn undo_interaction(&mut self) {
-        if let Some(it) = self.interaction.take() {
-            // Only a snapshot something holds a `Weak` to can be asked about. The record keeps a `Weak` too, so the
-            // selection still moves back without a copy. Once the selection moves out, a `Weak` cannot tell whether
-            // anything else still holds one, so only the most recent records are kept.
-            if Arc::weak_count(&it.selection) > 0 {
-                if self.canceled_interactions.len() >= CANCELED_INTERACTIONS_KEPT {
-                    self.canceled_interactions.remove(0);
-                }
-                self.canceled_interactions.push((Arc::downgrade(&it.selection), it.paint.fill.clone(), it.paint.stroke.clone()));
-            }
+        if let Some(it) = self.discard_interaction() {
             if !Arc::ptr_eq(&self.doc, &it.doc) {
                 self.rollbacks += 1;
             }

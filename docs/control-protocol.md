@@ -809,7 +809,9 @@ Swatch Conflict: through the app, when the pasted objects' global or spot swatch
 dialog instead and answers `{dialog: "swatchConflict"}`. Fields: `conflicts` (`[{name, document, clipboard,
 spot}]`, every conflict in the order they are asked about), `choice` (`merge` or `add`) and, with more than one
 conflict, `applyToAll`. `ui.dialog.confirm` records the answer and asks about the next conflict (with `applyToAll`, answers the rest
-the same); the last one runs the paste with `swatchConflict`. `ui.dialog.cancel` pastes nothing.
+the same); the last one runs the paste with `swatchConflict`. A confirm that asks about the next conflict replies `null`
+and the dialog stays open with nothing pasted, so keep answering until it closes. The app refuses the
+confirm while a dialog opened from Swatch Conflict is open over it. `ui.dialog.cancel` pastes nothing.
 
 Paste placement: through the app, `edit.paste` and `edit.pasteWithoutFormatting` without `center`, `dx` or `dy`
 paste at the centre of the view. The Paste menu items are enabled while the system clipboard holds something to
@@ -1237,7 +1239,7 @@ Blend Options (Object › Blend › Blend Options…, `ui.blendOptions`, the Ble
 toolbar button) opens the `blendOptions` dialog on the selected blend's options: `spacing` (`smooth` | `steps` |
 `distance`), `steps`, `distance` (pt), `orientation` (`page` | `path`) and `preview`; it previews live and
 `ui.dialog.confirm` keeps the change as one undo step. With no blend selected (`__target: "defaults"`) OK sets what
-new blends start with. Object › Blend › Make and its shortcut open the same dialog (`__target: "make"`) when two or
+new blends start with. Object › Blend › Make… and its shortcut open the same dialog (`__target: "make"`) when two or
 more objects are selected, on the options new blends start with (or those of a blend among the objects): with
 `preview` on, the blend of the selected objects shows live; OK makes it as one undo step and keeps its spacing and
 orientation for new blends, and Cancel makes nothing and records no undo step. `object.blend.make` run as a command

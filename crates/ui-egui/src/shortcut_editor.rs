@@ -9,12 +9,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use craft::host::{Host, PickRequest, Picked};
+use craft::i18n::WordSet as _;
 use craft::keymap::{
     AssignError, Binding, CommandDef, CommandKind, ConflictKind, ForeignSet, ImportOptions, Keymap, Overrides, Policy, PressKind, Profiles, Trigger,
 };
-use craft::menu::shortcuts::{Area, DialogState, Format, HoldSetting, JSON_FORMAT, Options, Outcome, ShortcutsDialog, summary};
+use craft::menu::shortcuts::{Area, DialogState, Format, HoldSetting, JSON_FORMAT, Options, Outcome, ShortcutWords, ShortcutsDialog, summary};
 use craft::ui::contract::CommandSet as _;
 use craft::ui::runtime::commands;
+use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
 use serde_json::{Value, json};
 
 use crate::file_asks::{self, Owner};
@@ -1322,7 +1324,12 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     {
         state.show_error(e.to_string());
     }
-    let outcome = dialog(keymap, sets, hold, &options).show(ui, state).outcome;
+    let words = ShortcutWords::word("keyboardShortcuts.holdExplanation").map(|word| {
+        WordsOverride::Overlay(WordRows::new().row(word, tl!(
+            "Tap a key to run its usual shortcut. Hold it past the delay to run its Hold assignment once. For example, assign Hold V to Direct Selection and tap V for Selection. Hold assignments take priority over temporary tool shortcuts in Preferences › General."
+        )))
+    });
+    let outcome = with_env(ui, |env| env.words = words, |ui| dialog(keymap, sets, hold, &options).show(ui, state)).outcome;
     // An edit, and the OK after it, hand the dialog's keymap to the key stage.
     let edited = matches!(outcome, Some(Outcome::Ok | Outcome::Changed)).then(|| Arc::new(keymap.overrides().clone()));
     let setting = hold.clone();
@@ -2466,7 +2473,11 @@ mod tests {
         for _ in 0..3 {
             crate::testing::app_frame(&mut app, &ctx, raw());
         }
-        let nodes = crate::testing::app_frame(&mut app, &ctx, raw()).platform_output.accesskit_update.expect("dialog access tree").nodes;
+        let output = crate::testing::app_frame(&mut app, &ctx, raw());
+        let painted = crate::tests_labels::shapes_text(&output);
+        assert!(painted.contains("Hold it past the delay to run its Hold assignment once."));
+        assert!(painted.contains("Hold assignments take priority over temporary tool shortcuts in Preferences › General."));
+        let nodes = output.platform_output.accesskit_update.expect("dialog access tree").nodes;
         let (_, areas) = nodes.iter().find(|(_, n)| n.role() == Role::TabList && n.label() == Some("Show:")).expect("area tabs");
         let labels: Vec<_> = areas
             .children()

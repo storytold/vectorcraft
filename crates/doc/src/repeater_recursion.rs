@@ -61,7 +61,8 @@ pub fn recursion_tiles(bounds: Rect, spec: RecursionSpec, sample: impl FnMut(Poi
 
 pub(crate) fn checked_recursion_tiles(bounds: Rect, spec: RecursionSpec, mut sample: impl FnMut(Point) -> f64) -> Option<Vec<RecursionTile>> {
     let size = bounds.size();
-    if !(size.width.is_finite()
+    if !(bounds.is_finite()
+        && size.width.is_finite()
         && size.height.is_finite()
         && size.width > 0.0
         && size.height > 0.0
@@ -84,11 +85,14 @@ pub(crate) fn checked_recursion_tiles(bounds: Rect, spec: RecursionSpec, mut sam
     let tolerance = spec.tolerance.clamp(0.0, 1.0);
     let mut tiles = Vec::new();
     for row in 0..rows {
-        let y0 = bounds.y0 + row as f64 * spec.max_size;
-        let y1 = if row + 1 == rows { bounds.y1 } else { bounds.y0 + (row + 1) as f64 * spec.max_size };
+        let y0 = (bounds.y0 + row as f64 * spec.max_size).min(bounds.y1);
+        let y1 = if row + 1 == rows { bounds.y1 } else { (bounds.y0 + (row + 1) as f64 * spec.max_size).min(bounds.y1) };
         for column in 0..columns {
-            let x0 = bounds.x0 + column as f64 * spec.max_size;
-            let x1 = if column + 1 == columns { bounds.x1 } else { bounds.x0 + (column + 1) as f64 * spec.max_size };
+            let x0 = (bounds.x0 + column as f64 * spec.max_size).min(bounds.x1);
+            let x1 = if column + 1 == columns { bounds.x1 } else { (bounds.x0 + (column + 1) as f64 * spec.max_size).min(bounds.x1) };
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
             merge_tiles(Rect::new(x0, y0, x1, y1), spec.min_size, tolerance, &mut sample, &mut tiles);
         }
     }
@@ -146,6 +150,29 @@ mod tests {
 
     const BOUNDS: Rect = Rect::new(0.0, 0.0, 32.0, 32.0);
     const SPEC: RecursionSpec = RecursionSpec { min_size: 4.0, max_size: 32.0, tolerance: 0.1 };
+
+    #[test]
+    fn nonfinite_partition_bounds_do_not_sample() {
+        let bounds = Rect::new(f64::INFINITY, 0.0, f64::INFINITY, 1.0);
+        let tiles = recursion_tiles(bounds, SPEC, |_| panic!("invalid bounds must not sample"));
+        assert!(tiles.is_empty());
+    }
+
+    #[test]
+    fn partition_rounding_keeps_only_positive_tiles() {
+        for width in [0.3, 0.30000000000000004, 0.30001] {
+            let bounds = Rect::new(-width / 2.0, -width / 2.0, width / 2.0, width / 2.0);
+            let spec = RecursionSpec { min_size: 0.1, max_size: 0.1, tolerance: 0.0 };
+            let tiles = recursion_tiles(bounds, spec, |_| 0.5);
+            assert!(!tiles.is_empty());
+            assert!(tiles.iter().all(|tile| tile.bounds.width() > 0.0 && tile.bounds.height() > 0.0));
+            assert!(tiles.iter().all(|tile| bounds.contains_rect(tile.bounds)));
+            assert!((tiles.iter().map(|tile| tile.bounds.area()).sum::<f64>() - bounds.area()).abs() < 1e-14);
+            if width == 0.30001 {
+                assert!(tiles.iter().any(|tile| tile.bounds.width() < 0.0001), "retain narrow trailing tiles");
+            }
+        }
+    }
 
     #[test]
     fn uniform_tone_merges_to_one_tile_per_maximum_box() {

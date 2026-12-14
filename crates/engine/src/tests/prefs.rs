@@ -7,6 +7,35 @@ use vectorcraft_tools::{PointerEvent, PointerKind};
 use crate::cmd::prefscmds::{PREF_CATEGORIES, PREF_GROUPS, PREF_SPECS, validate};
 use crate::*;
 
+#[test]
+fn transparency_grid_appearance_preserves_document_setup_and_export() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 64, "height": 64})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 24, "height": 24})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
+    let setup = s.execute("document.setup", &json!({"gridSize": "large", "gridColors": ["#123456", "#abcdef"]})).unwrap();
+    let export = json!({"format": "png", "scale": 1, "background": "transparent"});
+    let before = s.execute("document.export", &export).unwrap();
+    let pixels = before["dataBase64"].as_str().unwrap();
+    s.execute("view.transparencyGrid", &json!({"on": true})).unwrap();
+    let settings = json!({
+        "transparencyGridOverride": true, "transparencyGridSize": "small",
+        "transparencyGridColor1": "#1E1E1E", "transparencyGridColor2": "#1e1e1e"
+    });
+    s.execute("prefs.set", &json!({"values": settings})).unwrap();
+    assert_eq!(s.execute("document.setup", &json!({})).unwrap(), setup);
+    assert_eq!(s.execute("document.export", &export).unwrap()["dataBase64"], pixels);
+    let saved = s.prefs.to_json();
+    let read: Prefs = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(read.to_json()["transparencyGridColor1"], json!("#1e1e1e"));
+    assert_eq!(read.to_json()["transparencyGridSize"], json!("small"));
+    assert!(s.execute("prefs.set", &json!({"values": {"transparencyGridOverride": false, "transparencyGridColor2": "#ffffffff"}})).is_err());
+    assert_eq!(s.prefs.to_json(), saved, "a bad color leaves the appearance and override together");
+    s.execute("prefs.reset", &json!({"category": "Guides & Grid"})).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "transparencyGridOverride"})).unwrap(), json!(false));
+    assert_eq!(s.execute("document.setup", &json!({})).unwrap(), setup);
+}
+
 /// The saved preference reaches the real tool; older preferences keep Touching and invalid
 /// values fail without changing the current setting.
 #[test]
@@ -816,6 +845,36 @@ fn caps_lock_gives_drawing_tools_the_crosshair() {
     assert_eq!(s.execute("view.capsLock", &json!({"on": false})).unwrap(), json!({"on": false}));
     assert!(s.execute("view.capsLock", &json!({"on": 1})).is_err());
     assert_eq!(s.execute("view.capsLock", &json!({})).unwrap(), json!({"on": false}));
+}
+
+/// A `command.batch` that fails puts back the Caps Lock state its `view.capsLock` step set, and that no call set it;
+/// a batch that finishes keeps both.
+#[test]
+fn a_failed_batch_puts_back_the_caps_lock_state() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let steps = json!({"commands": [{"command": "view.capsLock", "params": {"on": true}}, {"command": "no.such", "params": {}}]});
+    assert!(s.execute("command.batch", &steps).is_err());
+    assert_eq!((s.caps_lock, s.caps_lock_set), (false, false));
+    let steps = json!({"commands": [{"command": "view.capsLock", "params": {"on": true}}]});
+    s.execute("command.batch", &steps).unwrap();
+    assert_eq!((s.caps_lock, s.caps_lock_set), (true, true));
+}
+
+/// A preview of `view.capsLock` leaves the set flag clear through cancellation. A later call sets the flag.
+#[test]
+fn a_caps_lock_preview_leaves_the_set_flag_clear() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+
+    s.begin_interaction("Caps Lock").unwrap();
+    s.preview("view.capsLock", &json!({"on": false})).unwrap();
+    assert!(!s.caps_lock_set);
+    s.cancel_interaction().unwrap();
+    assert!(!s.caps_lock_set);
+
+    s.execute("view.capsLock", &json!({"on": false})).unwrap();
+    assert!(s.caps_lock_set);
 }
 
 /// Use Precise Cursors changes the pointer of the tools that have one of their own: off, each shows its own

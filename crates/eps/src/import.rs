@@ -400,7 +400,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     }
     let drew = !out.drawn.is_empty();
     let why = match (&result, drew) {
-        (Ok(()), true) if editing_data => return Ok(native::layered(ps, finish(out), trust, dsc.illustrator, ai_file, names)),
+        (Ok(()), true) if editing_data => return Ok(native::layered(ps, finish(out), page, trust, dsc.illustrator, ai_file, names)),
         (Ok(()), true) => return Ok(finish(out)),
         (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
         (Err(e), _) => reason(e, fault.as_ref()),
@@ -447,6 +447,14 @@ fn finish(mut out: Out) -> Imported {
         *c = children;
     }
     finish_with(out, vec![Arc::new(layer)])
+}
+
+pub(crate) const GRAPHIC_STYLE_TILE_UNREAD: &str = "Could not read the pattern tile in a graphic style";
+pub(crate) const GRAPHIC_STYLE_LOOK_UNREAD: &str = "Could not restore the pattern appearance of a graphic style";
+
+/// Whether a listed graphic style lost its pattern tile or the appearance drawn with it.
+pub fn is_graphic_style_tile_loss(warning: &str) -> bool {
+    warning.starts_with(GRAPHIC_STYLE_TILE_UNREAD) || warning.starts_with(GRAPHIC_STYLE_LOOK_UNREAD)
 }
 
 /// The document of what `out` drew, as `layers`: the spot inks as spot swatches, in CMYK when

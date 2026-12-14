@@ -167,6 +167,46 @@ impl WidthProfile {
     pub fn taper_start() -> Self {
         Self::preset("taperStart").unwrap_or_default()
     }
+    /// The two points at the seam of a closed path: the first point, at 0, and the last, at 1, each
+    /// the only point within `1e-6` of its place. On a closed path both sit where it starts and
+    /// ends. None when the profile has no such pair.
+    pub fn seam(&self) -> Option<(usize, usize)> {
+        seam_of(&self.points)
+    }
+    /// [`Self::seam`] of a profile's points, when it matches: the two points have the same widths,
+    /// so on a closed path they make no step. → those (left, right) factors.
+    pub fn matched_seam(points: &[(f64, f64, f64)]) -> Option<(f64, f64)> {
+        let (a, b) = seam_of(points)?;
+        let (p, q) = (points[a], points[b]);
+        (p.1 == q.1 && p.2 == q.2).then_some((p.1, p.2))
+    }
+    /// Whether the seam pair ([`Self::seam`]) has the stroke's own weight on both sides of both
+    /// points: the points a profile starts with when its first width point is added.
+    pub fn seam_is_weight(&self) -> bool {
+        self.seam().is_some_and(|(a, b)| [self.points[a], self.points[b]].iter().all(|q| q.1 == 1.0 && q.2 == 1.0))
+    }
+    /// Keep a matched seam pair on a closed path at the same width. A direct assignment sets both
+    /// entries to the given factors. Otherwise, combine the adjoining adjustments to both entries
+    /// relative to `before`, the shared factors before the edit. Leave non-finite factors for the
+    /// caller to reject.
+    pub fn rejoin_seam(points: &mut [(f64, f64, f64)], before: (f64, f64), assigned: Option<(f64, f64)>) {
+        let Some((a, b)) = seam_of(points) else { return };
+        let (p, q) = (points[a], points[b]);
+        let both = |x: f64, y: f64, old: f64| {
+            if y == old {
+                return x;
+            }
+            if x == old {
+                return y;
+            }
+            let v = if old > 1e-9 { x * (y / old) } else { x + y - old };
+            if v.is_finite() { v.max(0.0) } else { v }
+        };
+        let joined = assigned.unwrap_or_else(|| (both(p.1, q.1, before.0), both(p.2, q.2, before.1)));
+        for i in [a, b] {
+            (points[i].1, points[i].2) = joined;
+        }
+    }
     /// The (left, right) factors just before and just after `t`: they differ only at a
     /// discontinuous point (two points at `t`, within `1e-7`).
     pub fn around(&self, t: f64) -> ((f64, f64), (f64, f64)) {
@@ -314,6 +354,14 @@ impl AngleProfile {
     pub fn sample() -> Self {
         Self { points: vec![(0.0, -179.0), (1.0, 179.0)] }
     }
+}
+
+/// [`WidthProfile::seam`] of a profile's points.
+fn seam_of(p: &[(f64, f64, f64)]) -> Option<(usize, usize)> {
+    const NEAR: f64 = 1e-6;
+    let last = p.len().checked_sub(1).filter(|l| *l > 0)?;
+    let alone_at = |i: usize, t: f64| (p[i].0 - t).abs() <= NEAR && !p.iter().enumerate().any(|(j, q)| j != i && (q.0 - p[i].0).abs() <= NEAR);
+    (alone_at(0, 0.0) && alone_at(last, 1.0)).then_some((0, last))
 }
 
 /// How close two width points' positions are to make a step ([`WidthProfile::around`]).
@@ -465,6 +513,17 @@ pub struct SavedProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A step near either end prevents a seam even if only one half is within tolerance of the end.
+    #[test]
+    fn a_step_near_an_endpoint_is_not_a_seam() {
+        let near_start = 0.00000099;
+        let step = 0.00000101;
+        let mut profile = WidthProfile { points: vec![(near_start, 1.0, 1.0), (step, 2.0, 2.0), (1.0, 1.0, 1.0)] };
+        assert_eq!(profile.seam(), None);
+        profile.points = vec![(0.0, 1.0, 1.0), (1.0 - step, 2.0, 2.0), (1.0 - near_start, 1.0, 1.0)];
+        assert_eq!(profile.seam(), None);
+    }
 
     /// Widths and steps are found by search, at the ends, between points and at a step.
     #[test]

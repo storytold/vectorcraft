@@ -2061,6 +2061,45 @@ mod tests {
     }
 
     #[test]
+    fn template_accepts_tiny_sources() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        let mut source = sq(0.0, 0.0, 1e-10);
+        Arc::make_mut(&mut source).name = Some("Tile".into());
+        let mut repeat = RepeatSpec::repeater(vec![source], sq(0.0, 0.0, 30.0));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) }]).map(Box::new);
+        assert!(repeat.repeater_fit_valid(), "tiny positive sources must fit");
+        assert!(repeat.instances(None) > 0);
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Grid;
+        assert!(!repeat.repeater_fit_valid(), "ordinary size guard remains active");
+    }
+
+    #[test]
+    fn template_keeps_paint_order_after_reflection() {
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        let mut source = sq(0.0, 0.0, 10.0);
+        Arc::make_mut(&mut source).name = Some("Tile".into());
+        let mut repeat = RepeatSpec::repeater(vec![source], sq(0.0, 0.0, 30.0));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        grid.clipped = false;
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) }]).map(Box::new);
+        assert!(repeat.repeater_fit_valid());
+        let before = repeat.expand(None);
+        assert!(before.len() > 1);
+        let mirror = Affine::scale_non_uniform(1.0, -1.0);
+        repeat.transform(mirror, false);
+        let after = repeat.expand(None);
+        assert_eq!(before.len(), after.len());
+        for (before, after) in before.iter().zip(after) {
+            let expected = mirror * before.geometric_bounds().unwrap().center();
+            assert!(expected.distance(after.geometric_bounds().unwrap().center()) < 1e-6, "reflected paint order");
+        }
+    }
+
+    #[test]
     fn rotating_a_template_repeater_preserves_the_fit() {
         use crate::repeater_template::{RepeaterTemplate, TemplateArea};
 
