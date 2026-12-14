@@ -584,6 +584,7 @@ fn print_and_cut(d: &Document, marks: Option<NodeId>, cmd: &str) -> Result<Optio
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cut.preview";
     let (plan, speed) = planned(s, p, C)?;
+    vectorcraft_cut::check_rounded_fit(&plan).map_err(|e| bad(C, e.to_string()))?;
     let to_doc = |&(x, y): &(f64, f64)| {
         let q = plan.to_document * craft_geom::Point::new(x, y);
         json!([round(q.x), round(q.y)])

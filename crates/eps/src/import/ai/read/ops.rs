@@ -301,7 +301,7 @@ impl<'a> Reader<'a> {
             "W" => self.clip_next = true,
             "Mb" | "Mv" | "Md" | "ME" | "MB" | "Mi" => self.multi_mask_op(w)?,
             // A text object's frame or path.
-            "N" | "n" | "F" | "f" | "S" | "s" | "B" | "b" if self.in_text_path() => self.text_path(),
+            "N" | "n" | "F" | "f" | "S" | "s" | "B" | "b" if self.in_text_path() => self.text_path(Some(w)),
             "N" | "n" | "F" | "f" | "S" | "s" | "B" | "b" => self.paint(w, hidden, false)?,
             "*" => {
                 let op = vals.iter().rev().find_map(V::text).unwrap_or_else(|| "N".into());
@@ -413,8 +413,10 @@ impl<'a> Reader<'a> {
                     self.set_instance(&i);
                 }
                 // `1 BB` strokes the path the gradient just filled, `2 BB` closes it first (§3.5.3).
-                if matches!(Self::nums(&vals).last(), Some(f) if *f == 1.0 || *f == 2.0) {
-                    self.stroke_last();
+                if let Some(f) = Self::nums(&vals).last()
+                    && (*f == 1.0 || *f == 2.0)
+                {
+                    self.stroke_last(*f == 2.0);
                 }
             }
             // Images.

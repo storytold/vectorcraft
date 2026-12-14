@@ -785,10 +785,12 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
 /// ([`reshaped_art_effects_reach`]). With `after_reshape` false, they are measured on the art
 /// before those effects run ([`art_effects_reach`]), which `symbols` keeps for each symbol and
 /// linear part. With `brush` true, the members of a group or layer are measured with the room
-/// their brushed strokes leave for brush art ([`member_cull_bounds`]). With `painted_results` true,
-/// unpainted Pathfinder result pieces are omitted, including through effect-bearing ancestors,
-/// except where a remaining Rasterize image still needs their source geometry. `work` is shared
-/// across recursive calls and limits external art placements expanded for output measurement.
+/// their brushed strokes leave for brush art ([`member_cull_bounds`]). Text also includes its
+/// synthesized type path, measured like an ordinary path with its effects and brush art.
+/// With `painted_results` true, unpainted Pathfinder result pieces are omitted, including through
+/// effect-bearing ancestors, except where a remaining Rasterize image still needs their source
+/// geometry. `work` is shared across recursive calls and limits external art placements expanded
+/// for output measurement.
 fn cull_bounds_in(symbols: &SymbolBoxes, n: &Node, after_reshape: bool, brush: bool, painted_results: bool, work: &OutputWork) -> Option<Rect> {
     if painted_results && (!n.visible || n.is_guide() || n.is_template()) {
         return None;
@@ -1096,7 +1098,11 @@ fn placement_extent_bounds(symbols: &SymbolBoxes, n: &Node, bounds: Rect, after_
 pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let b = n.visual_bounds_with(symbols)?;
     let b = match &n.kind {
-        NodeKind::Text(t) => craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset())).unwrap_or(b),
+        NodeKind::Text(t) => {
+            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
+            craft_geom::union_opt(text, path).unwrap_or(b)
+        }
         _ => with_clip_region(symbols, n, b),
     };
     let a = live_content_reach(symbols, n);
@@ -1105,18 +1111,25 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
 
 /// `b`, the visual bounds of `n`, grown to the region a clip group's or clipping layer's clipping
 /// path clips to when geometry effects in it move or grow that region ([`effects::clip_outline`])
-/// past its plain shape, and to where its stroke paints along it. Other objects keep `b`.
+/// past its plain shape, and to where its stroke and unclipped frame background paint. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect) -> Rect {
     match &n.kind {
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => match children.first() {
-            Some(c) if effects::needs_bake(c) => {
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+            let Some(c) = children.first() else { return b };
+            let background = matches!(c.kind, NodeKind::Text(_))
+                .then(|| c.clip_paint().background)
+                .flatten()
+                .and_then(|n| crate::brush_fx::cull_bounds(symbols, &n));
+            let b = craft_geom::union_opt(Some(b), background).unwrap_or(b);
+            if effects::needs_bake(c) {
                 let s = c.appearance.outset();
                 let region = effects::clip_outline(c).map(|(bp, _)| bp.bounding_box().inflate(s, s));
                 let painted = if has_fx(c) { visual_bounds(symbols, c) } else { None };
                 craft_geom::union_opt(craft_geom::union_opt(Some(b), region), painted).unwrap_or(b)
+            } else {
+                b
             }
-            _ => b,
-        },
+        }
         _ => b,
     }
 }
@@ -1179,7 +1192,11 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         _ => n.visual_bounds_with(symbols),
     }?;
     Some(match &n.kind {
-        NodeKind::Text(t) => craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset())).unwrap_or(b),
+        NodeKind::Text(t) => {
+            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
+            craft_geom::union_opt(text, path).unwrap_or(b)
+        }
         _ => b,
     })
 }

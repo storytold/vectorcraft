@@ -67,7 +67,8 @@ impl Writer<'_> {
 
     /// Type: its characters (live text, or glyph outlines when text is exported as outlines) and,
     /// as the canvas paints them, the object's own fills and strokes on the glyph outlines: those
-    /// below the Characters row under the characters, the others over them.
+    /// below the Characters row under the characters, the others over them. The type path paints
+    /// behind the characters through the path writer, including its stack filters.
     ///
     /// Inline graphics ([`vectorcraft_doc::TextRun::inline`]) are written after the characters as
     /// instances of their symbols (a `<use>` of the symbol's def where it can be shared), all in
@@ -111,7 +112,9 @@ impl Writer<'_> {
         // Live type with an inside or outside character stroke writes that stroke apart from the
         // text, in the group.
         let apart = !outlined && t.runs.iter().any(|r| aligned(&r.style));
-        if !painted && !inline && !apart {
+        // The type path's own fills and strokes paint behind the characters, in the group.
+        let framed = n.type_path_shape();
+        if !painted && !inline && !apart && framed.is_none() {
             #[cfg(test)]
             DRAW_HANDED.with(|d| d.set(true));
             return chars(self, n);
@@ -120,6 +123,12 @@ impl Writer<'_> {
         let a = self.attrs(&css::transparency(n));
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
+        if let Some(frame) = framed {
+            let suppressed = self.suppress_identity;
+            self.suppress_identity = true;
+            self.node_body(&frame);
+            self.suppress_identity = suppressed;
+        }
         let mut all = lay.to_bezpath();
         for (_, bar) in vectorcraft_text::decorations(&lay, db, t) {
             all.extend(bar.iter());
@@ -131,7 +140,9 @@ impl Writer<'_> {
         let glyphs = |w: &mut Self, items: &[AppearanceItem]| {
             if !items.is_empty() {
                 let ap = vectorcraft_doc::Appearance { items: items.to_vec(), ..Default::default() };
-                w.shape(&Node::path(NodeId(u64::MAX), pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, tb);
+                let suppressed = std::mem::replace(&mut w.suppress_identity, true);
+                w.shape(&Node::path(n.id, pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, tb);
+                w.suppress_identity = suppressed;
             }
         };
         glyphs(self, below);
@@ -233,7 +244,9 @@ impl Writer<'_> {
             // An unnamed id: the pieces carry no id attribute (the group has it).
             let glyphs = Node::path(NodeId(u64::MAX), pd.clone(), run.style.appearance());
             let d = self.path_d(&pd, self.xf);
+            let suppressed = std::mem::replace(&mut self.suppress_identity, true);
             self.shape(&glyphs, &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
+            self.suppress_identity = suppressed;
         }
         self.xf = saved;
         self.depth -= 1;
@@ -419,7 +432,9 @@ impl Writer<'_> {
             let pd = PathData::from_bezpath(bp);
             let ap = vectorcraft_doc::Appearance { items: vec![AppearanceItem::Stroke(run.style.stroke_layer())], ..Default::default() };
             let d = self.path_d(&pd, self.xf);
+            let suppressed = std::mem::replace(&mut self.suppress_identity, true);
             self.shape(&Node::path(NodeId(u64::MAX), pd.clone(), ap), &d, None, &[&pd], FillRule::NonZero, Some(lay.bounds));
+            self.suppress_identity = suppressed;
         }
         self.xf = saved;
     }
