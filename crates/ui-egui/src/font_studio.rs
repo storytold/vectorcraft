@@ -911,6 +911,59 @@ mod tests {
     }
 
     #[test]
+    fn adding_glyph_artboards_uses_the_kept_typing_bounds() {
+        use serde_json::json;
+        use vectorcraft_doc::NodeId;
+
+        for first in [true, false] {
+            let mut doc = Document::new(100., 100.);
+            if first {
+                doc.artboards.clear();
+            } else {
+                doc.artboards[0].name = "A".into();
+            }
+            let board_count = doc.artboards.len();
+            let empty_placement = glyph_artboard_parameters(&doc, 'B').unwrap();
+            let text_x = empty_placement["x"].as_f64().unwrap() - 40.;
+            let mut session = vectorcraft_engine::Session::new();
+            session.add_document(doc, None);
+            let mut app = VectorcraftApp::new(session, Default::default());
+            app.run("prefs.set", json!({"key":"realTimeDrawing","value":false})).unwrap();
+            let value = app.run("text.create", json!({"x":text_x,"y":50,"text":"I","font":"Source Sans 3"})).unwrap();
+            let id = NodeId(value["id"].as_u64().unwrap());
+            app.run("select.set", json!({"ids":[id.0]})).unwrap();
+            app.select_tool("type");
+            app.session.apply_actions(vec![vectorcraft_tools::Action::Notify("text.editNew".into())]).unwrap();
+            app.session.set_tool_option("select", &json!({"start":1,"end":1}));
+            let mut app = crate::testing::windowed(app);
+            let ctx = app.ui_ctx.clone().unwrap();
+            crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
+
+            let artwork = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+            let short = artwork(&app);
+            let params = glyph_artboard_parameters(&app.session.active().unwrap().doc, 'B').unwrap();
+            let [x, y, width, height] = ["x", "y", "width", "height"].map(|key| params[key].as_f64().unwrap());
+            let old_placement = Rect::new(x, y, x + width, y + height);
+            crate::tests::synthetic::key_frame(&mut app, &ctx, vec![egui::Event::Text("W".repeat(48))]);
+            assert_eq!(app.session.tool_options()["typing"], json!(true));
+            assert_eq!(artwork(&app), short, "the text preview is still unapplied");
+
+            add_glyph_artboard(&mut app, 'B').unwrap();
+            let grown = artwork(&app);
+            let board = &app.session.active().unwrap().doc.artboards[board_count];
+            assert_eq!(board.name, "U+0042");
+            assert!(old_placement.intersect(grown).area() > 0., "the kept type blocks the original location");
+            assert!(board.rect.intersect(grown).area() <= 0., "first glyph artboard {first}: {:?} overlaps {grown:?}", board.rect);
+
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(app.session.active().unwrap().doc.artboards.len(), board_count);
+            assert_eq!(artwork(&app), grown, "undoing the artboard keeps the preceding typing");
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(artwork(&app), short, "the typing is its own undo step");
+        }
+    }
+
+    #[test]
     fn settings_survive_native_save_and_skip_unchanged_edits() -> Result<(), String> {
         let older: Studio = serde_json::from_value(serde_json::json!({"family":"Proof"})).map_err(|e| e.to_string())?;
         assert_eq!(older.margin, 50);
