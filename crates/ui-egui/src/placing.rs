@@ -803,9 +803,11 @@ pub(crate) fn reselect(app: &mut VectorcraftApp, back: &Reselect) {
 /// made since the paste started keeps the internal clipboard it made.
 fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     let kept = (app.clipboard_publishing.latest() != paste.copied).then(|| app.session.clipboard.clone());
+    // What another app copied replaces the internal clipboard; the formats of the app's last copy then
+    // belong to a Copy or Cut made since the paste started, when there is one.
     let adopted = match paste.pasted {
-        Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read),
-        Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center),
+        Ok(Some(Pasted::Image(mime, read))) => app.adopt_image_read(mime, paste.center, read).inspect(|_| forget_written_unless(app, kept.is_some())),
+        Ok(Some(Pasted::Flavour(f))) => app.adopt_flavour(&f, paste.center).inspect(|_| forget_written_unless(app, kept.is_some())),
         Ok(None) => {
             app.session.clipboard = paste.clipboard;
             Ok(())
@@ -861,6 +863,14 @@ fn finish_paste(app: &mut VectorcraftApp, paste: Paste) {
     }
     if let Some(kept) = kept {
         app.session.clipboard = kept;
+    }
+}
+
+/// After a paste from another app replaced the internal clipboard: the formats of the app's last copy
+/// are dropped, unless `newer_copy` (a Copy or Cut made since the paste started, whose formats they are).
+fn forget_written_unless(app: &mut VectorcraftApp, newer_copy: bool) {
+    if !newer_copy {
+        app.clipboard_publishing.forget_written_formats();
     }
 }
 
