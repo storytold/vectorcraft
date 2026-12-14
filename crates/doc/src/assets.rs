@@ -70,6 +70,11 @@ impl Document {
         v.sort();
         v.into_iter().map(|(_, id)| id).collect()
     }
+
+    /// The frontmost of the given objects that are in the document.
+    pub fn topmost_in_paint_order(&self, ids: impl IntoIterator<Item = NodeId>) -> Option<NodeId> {
+        self.index_paths(ids).into_iter().map(|(id, path)| (path, id)).max().map(|(_, id)| id)
+    }
 }
 
 #[cfg(test)]
