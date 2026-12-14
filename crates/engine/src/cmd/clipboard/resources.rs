@@ -2409,7 +2409,12 @@ mod separated_tests {
     fn pasted_separated_images_relink_names_and_preserve_metadata() {
         let separated = Separated::new(1, 1, vec![InkPlate { name: "SpotRed".into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] }]).unwrap();
         let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 0.5, 1.0));
-        let files = [vectorcraft_doc::separated::PlateFile { name: "ink.plate".into(), size: 7, modified: 11 }];
+        let files = [vectorcraft_doc::separated::PlateFile {
+            name: "ink.plate".into(),
+            size: 7,
+            modified: 11,
+            hash: Some(vectorcraft_doc::links::hash_bytes(b"inkdata")),
+        }];
         let blob = vectorcraft_doc::ImageBlob::separated_tiff_clipped(&separated, Some((144.0, 288.0)), &files, Some(&path)).unwrap();
         let clip = Clipboard { images: BTreeMap::from([("ink".into(), blob.clone())]), ..Default::default() };
         let mut used = Used::default();
