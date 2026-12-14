@@ -473,8 +473,9 @@ impl Document {
         }
     }
 
-    /// Change every image object (in the layers, symbol definitions and pattern swatches, opacity-mask
-    /// art included) for which `pick` holds; only the subtrees holding one are copied.
+    /// Change image objects that match `pick` in layers, symbols, graph designs, patterns, and
+    /// mounted art, including their opacity masks and the original pattern during pattern editing.
+    /// Copy only subtrees that contain a matching image.
     pub fn update_images(&mut self, pick: impl Fn(&ImageObject) -> bool, mut f: impl FnMut(&mut ImageObject)) {
         fn holds(n: &Node, pick: &dyn Fn(&ImageObject) -> bool) -> bool {
             let mut hit = false;
@@ -503,7 +504,9 @@ impl Document {
             .iter_mut()
             .chain(self.symbols.iter_mut().map(|s| &mut s.art))
             .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| &mut p.art));
+            .chain(self.patterns.iter_mut().flat_map(|p| &mut p.art))
+            .chain(self.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()).flat_map(|p| &mut p.art))
+            .chain(self.mounted_art.iter_mut().map(|(n, _)| n));
         for root in roots {
             update(root, &pick, &mut f);
         }

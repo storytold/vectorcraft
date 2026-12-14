@@ -2001,8 +2001,18 @@ impl DirectSelectionTool {
         }
         // A path with all its anchors selected is stored whole (no partial entry), and so is each
         // path inside a selected group.
-        let already =
-            in_selection(cx, id) && !cx.selection.segments.contains_key(&id) && cx.selection.partial(id).is_none_or(|s| s.contains(&(si, ai)));
+        // On a connector, a press on either endpoint picks the anchor even when the path is
+        // selected whole, so dragging the endpoint can release its binding immediately.
+        let connector_end = si == 0
+            && cx.selection.partial(id).is_none()
+            && cx.doc.node(id).is_some_and(|node| {
+                node.extras().connector.is_some()
+                    && node.path_data().and_then(|path| path.subpaths.first()).is_some_and(|part| ai == 0 || ai + 1 == part.anchors.len())
+            });
+        let already = !connector_end
+            && in_selection(cx, id)
+            && !cx.selection.segments.contains_key(&id)
+            && cx.selection.partial(id).is_none_or(|s| s.contains(&(si, ai)));
         // Paths all selected whole move as objects, held by this anchor, so Alt can turn
         // the copy on and off during the drag as with the Selection tool.
         self.state = if already && cx.selection.anchors.is_empty() {
