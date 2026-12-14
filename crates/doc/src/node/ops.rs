@@ -1145,14 +1145,29 @@ impl Node {
     pub fn set_clips(&mut self, on: bool) {
         if let NodeKind::Group { clip, .. } | NodeKind::Layer { clip, .. } = &mut self.kind {
             *clip = on;
-            // Keep kind-specific marks consistent with native-file deserialization.
-            let overlap = !on && matches!(self.kind, NodeKind::Group { .. });
-            let wrapper = on && matches!(self.kind, NodeKind::Group { .. });
-            if self.extras().clip_intersect && !overlap {
-                self.extras_mut().clip_intersect = false;
-            }
-            if self.extras().clip_wrapper && !wrapper {
-                self.extras_mut().clip_wrapper = false;
+            self.drop_marks_of_other_kinds();
+        }
+    }
+
+    /// Clear the marks that only another kind of node holds: [`crate::NodeExtras::clip_intersect`]
+    /// off a node that is not a plain group, [`crate::NodeExtras::clip_wrapper`] off one that is not
+    /// a clip group, and [`crate::NodeExtras::image_quad`] and [`crate::NodeExtras::embedded_profile`]
+    /// off one that is not an image. The native reader clears the same marks by kind, and also
+    /// checks an image's corners against its pixels. Call it after changing a node's kind in place.
+    pub fn drop_marks_of_other_kinds(&mut self) {
+        let plain_group = matches!(self.kind, NodeKind::Group { clip: false, .. });
+        let clip_group = matches!(self.kind, NodeKind::Group { clip: true, .. });
+        let image = matches!(self.kind, NodeKind::Image(_));
+        let e = self.extras();
+        let stray =
+            (e.clip_intersect && !plain_group) || (e.clip_wrapper && !clip_group) || (!image && (e.image_quad.is_some() || e.embedded_profile));
+        if stray {
+            let mut e = self.extras_mut();
+            e.clip_intersect &= plain_group;
+            e.clip_wrapper &= clip_group;
+            if !image {
+                e.image_quad = None;
+                e.embedded_profile = false;
             }
         }
     }
