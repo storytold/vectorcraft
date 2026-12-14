@@ -69,6 +69,61 @@ proptest! {
     }
 }
 
+/// A sequence `random_command_sequences` found: Make Clipping Mask, a drop shadow on the clip
+/// group, Expand Appearance. The group the shadow's image went into kept the clip group's mark,
+/// which a native file does not read back on a plain group.
+#[test]
+fn expanded_clip_group_shadow_sequence_round_trips() {
+    let rect = || Op::Rect(0.0, 0.0, 1.0, 1.0);
+    let ops = [rect(), rect(), Op::SelectSet(vec![12, 29]), Op::Batch(vec![Op::Clip]), Op::Effect(1), Op::ExpandAppearance, rect()];
+    run_sequence(&ops, 1).unwrap();
+}
+
+/// The only object on the first layer.
+fn only_object(s: &vectorcraft_engine::Session) -> std::sync::Arc<vectorcraft_doc::Node> {
+    let doc = &s.doc().unwrap().doc;
+    let children = doc.layers[0].children().unwrap();
+    assert_eq!(children.len(), 1, "one object on the layer");
+    children[0].clone()
+}
+
+/// Two rectangles made into a clip group, with `effect` on the group.
+fn clip_group_with(effect: &str) -> vectorcraft_engine::Session {
+    let mut s = fixtures::session();
+    for x in [0, 20] {
+        exec(&mut s, "shape.rectangle", json!({"x": x, "y": 0, "width": 30, "height": 30}));
+    }
+    exec(&mut s, "select.all", json!({}));
+    exec(&mut s, "object.clippingMask.make", json!({}));
+    exec(&mut s, "effect.apply", json!({"effect": effect, "params": {}}));
+    assert!(only_object(&s).extras().clip_wrapper, "Make Clipping Mask marks its clip group");
+    s
+}
+
+#[test]
+fn expanding_a_clip_groups_shadow_keeps_the_mark_on_the_clip_group_only() {
+    let mut s = clip_group_with("stylize.dropShadow");
+    exec(&mut s, "effect.expandAppearance", json!({}));
+    let outer = only_object(&s);
+    let children = outer.children().unwrap();
+    assert!(matches!(outer.kind, vectorcraft_doc::NodeKind::Group { clip: false, .. }), "the shadow's image and the art are grouped");
+    assert!(!outer.extras().clip_wrapper, "the group around the shadow is not a clip group");
+    let inner = children.iter().find(|c| c.clips()).expect("the clip group stays inside");
+    assert!(inner.extras().clip_wrapper, "the clip group keeps its mark, so Release still takes it apart");
+    invariants::check_native_roundtrip(&s.doc().unwrap().doc).unwrap();
+}
+
+#[test]
+fn expanding_a_blurred_clip_group_drops_the_mark_from_its_image() {
+    let mut s = clip_group_with("blur.gaussian");
+    exec(&mut s, "effect.expandAppearance", json!({}));
+    let image = only_object(&s);
+    let vectorcraft_doc::NodeKind::Image(im) = &image.kind else { panic!("the blurred clip group becomes an image: {:?}", image.kind) };
+    assert!(s.doc().unwrap().doc.images.contains_key(&im.key), "its pixels are in the document");
+    assert!(!image.extras().clip_wrapper, "an image carries no clip group mark");
+    invariants::check_native_roundtrip(&s.doc().unwrap().doc).unwrap();
+}
+
 #[test]
 fn rich_fixture_satisfies_invariants_and_undoes_to_blank() {
     let mut s = fixtures::rich_session();

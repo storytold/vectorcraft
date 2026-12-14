@@ -608,7 +608,10 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
             // Its images don't knock each other out.
             v.knockout = Default::default();
         }
-        return Node { kind: image.kind, appearance: Default::default(), ..v };
+        let mut n = Node { kind: image.kind, appearance: Default::default(), ..v };
+        // A clip group's marks do not carry over to an image or a group of images.
+        n.drop_marks_of_other_kinds();
+        return n;
     }
     v.appearance = Default::default();
     v.set_clips(false);
@@ -638,6 +641,8 @@ pub(crate) fn put_below(d: &mut Document, m: &mut Node, image: Node) {
             inner.knockout_shape = false;
             m.appearance = Default::default();
             m.kind = NodeKind::Group { children: vec![Arc::new(image), Arc::new(inner)], clip: false };
+            // A clip group's or an image's own marks stay with `inner`.
+            m.drop_marks_of_other_kinds();
         }
     }
 }
