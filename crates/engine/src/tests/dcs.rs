@@ -382,17 +382,31 @@ fn a_changed_plate_file_marks_the_link_modified() {
     assert_eq!(before.modified().unwrap(), after.modified().unwrap());
     assert_eq!(s.links_view_list(&json!({})).unwrap()["links"][0]["status"], "ok", "the panel does not hash the plate on the caller thread");
     let modified_links = |report: Value| report["findings"].as_array().unwrap().iter().filter(|finding| finding["code"] == "modifiedLink").count();
-    assert_eq!(modified_links(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), 0);
+    let link_check =
+        |report: Value| report["checks"].as_array().unwrap().iter().find(|check| check["kind"] == "links").expect("linked file check").clone();
+    let pending = json!({ "kind": "links", "status": "notChecked", "count": 0, "notChecked": 1 });
+    assert_eq!(link_check(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), pending, "the plate check has not run");
     s.start_link_scan();
     s.wait_link_scan();
     s.poll_link_scan().expect("the background scan completed").unwrap();
     assert_eq!(s.links_view_list(&json!({})).unwrap()["links"][0]["status"], "modified", "the panel uses the completed scan");
     assert_eq!(modified_links(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), 1);
     assert_eq!(s.links_view_info(&json!({ "id": id.0 })).unwrap()["status"], "modified");
+    s.execute("shape.ellipse", &json!({"x": 40, "y": 20, "width": 10, "height": 10})).unwrap();
+    assert_eq!(modified_links(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), 1, "a drawing edit keeps the warning");
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "modified");
     assert_eq!(s.execute("addon.select.byLinkStatus", &json!({"status": "modified"})).unwrap()["selected"], json!([id.0]));
     let u = s.execute("links.update", &json!({})).unwrap();
     assert_eq!(u["updated"], json!([id.0]));
+    assert_eq!(link_check(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()), pending, "an updated link has a new fingerprint");
+    s.start_link_scan();
+    s.wait_link_scan();
+    s.poll_link_scan().expect("the background scan completed").unwrap();
+    assert_eq!(
+        link_check(s.preflight_panel_report(&json!({"output": "screen"})).unwrap()),
+        json!({ "kind": "links", "status": "passed", "count": 0, "notChecked": 0 }),
+        "the new fingerprint has been checked"
+    );
     let NodeKind::Image(im) = &s.doc().unwrap().doc.node(id).unwrap().kind else { not_an_image() };
     assert_eq!(s.doc().unwrap().doc.images[&im.key].separated().unwrap().plates[0].data, [0, 0, 0, 255]);
     assert_eq!(s.execute("links.list", &json!({})).unwrap()["links"][0]["status"], "ok");
