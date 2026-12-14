@@ -3205,11 +3205,22 @@ fn a_lone_anchor_stays_occluded_when_a_stroke_is_the_top_hit() {
     assert_eq!(hit_anchor(&c, at, c.point_tol()), None);
     assert_ne!(DirectSelectionTool::new(false).cursor(&c, at, Mods::default()), Cursor::DirectAnchor);
 
-    doc.remove(fill).unwrap();
-    let c = cx(&doc, &selection, &paint);
-    assert_eq!(hovered_anchor(&c, at), Some((lone, at)));
-    assert_eq!(hit_anchor(&c, at, c.point_tol()), Some((lone, 0, 0, at)));
-    assert_eq!(DirectSelectionTool::new(false).cursor(&c, at, Mods::default()), Cursor::DirectAnchor);
+    let NodeKind::Path { guide, .. } = &mut doc.node_mut(fill).unwrap().kind else { panic!("the rectangle is a path") };
+    *guide = true;
+    for remove_stroke in [false, true] {
+        if remove_stroke {
+            doc.remove(line).unwrap();
+        }
+        let c = ToolContext { guides: true, ..cx(&doc, &selection, &paint) };
+        assert!(vectorcraft_doc::hit::hit_test_fill(&doc, at, c.selection_hit_options()).is_none());
+        assert_eq!(hovered_anchor(&c, at), Some((lone, at)));
+        assert_eq!(DirectSelectionTool::new(false).cursor(&c, at, Mods::default()), Cursor::DirectAnchor);
+        let click = PointerEvent::new(PointerKind::Down, at.x, at.y);
+        let pick = Action::Exec("select.anchors".into(), json!({"id": lone.0, "anchors": [[0, 0]], "mode": "set"}));
+        assert_eq!(DirectSelectionTool::new(false).pointer(&c, &click), vec![pick]);
+        let rim = Point::new(100.0, 150.0);
+        assert_eq!(hit_test(&doc, rim, c.selection_hit_options()).unwrap().leaf, fill, "the unlocked guide is still pickable");
+    }
 }
 
 #[test]

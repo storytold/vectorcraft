@@ -2044,7 +2044,7 @@ thread_local! {
 /// object under it. Except in outline, a path or compound path with geometry effects is hit by the
 /// art they draw ([`drawn_art`]), its own geometry only where that art lies.
 fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
-    if opt.fill_only && (opt.path_only || opt.outline) {
+    if opt.fill_only && (opt.path_only || opt.outline || n.is_guide()) {
         return None;
     }
     hit_leaf_at(n, p, opt, symbols).filter(|kind| !opt.fill_only || *kind == HitKind::Fill)

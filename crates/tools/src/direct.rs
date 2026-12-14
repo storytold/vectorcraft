@@ -702,7 +702,7 @@ fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, us
         return None;
     }
     let hit = (!cx.outline).then(|| hit_test(cx.doc, p, cx.selection_hit_options())).flatten();
-    let fill = hit.as_ref().filter(|h| h.kind == HitKind::Fill);
+    let fill = hit.as_ref().filter(|h| anchor_occluding_fill(cx, h));
     // A stroke can be the top hit even though a fill directly behind it covers a lone anchor.
     let covered = if fill.is_none() && hit.is_some() && lone_anchor_near(cx, p, tol, None) {
         vectorcraft_doc::hit::hit_test_fill(cx.doc, p, cx.selection_hit_options())
@@ -1756,6 +1756,10 @@ fn hovered_anchor_with_hit(cx: &ToolContext, p: Point, hit: Option<&Hit>) -> Opt
     hit.and_then(|h| cx.doc.node(h.leaf).and_then(|n| compound_part_at(n, p, tol)).or(Some(h.leaf))).and_then(at)
 }
 
+fn anchor_occluding_fill(cx: &ToolContext, hit: &Hit) -> bool {
+    hit.kind == HitKind::Fill && cx.doc.node(hit.leaf).is_none_or(|node| !node.is_guide())
+}
+
 /// A lone anchor has no segment for the painted hit test to pick. Cache positions and check
 /// visibility only for the anchors within the pointer's reach.
 fn lone_anchor_near(cx: &ToolContext, p: Point, tol: f64, hit: Option<&Hit>) -> bool {
@@ -1774,7 +1778,7 @@ fn lone_anchor_near(cx: &ToolContext, p: Point, tol: f64, hit: Option<&Hit>) -> 
     });
     let first = lone.partition_point(|(_, a)| a.x.total_cmp(&(p.x - tol)).is_lt());
     let last = lone.partition_point(|(_, a)| !a.x.total_cmp(&(p.x + tol)).is_gt());
-    let fill = hit.filter(|h| !cx.outline && h.kind == HitKind::Fill);
+    let fill = hit.filter(|h| !cx.outline && anchor_occluding_fill(cx, h));
     lone[first..last].iter().any(|&(id, a)| {
         a.distance(p) <= tol
             && (cx.guides || cx.doc.node(id).is_some_and(|n| !n.is_guide()))
