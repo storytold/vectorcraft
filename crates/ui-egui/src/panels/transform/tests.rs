@@ -1312,7 +1312,6 @@ fn rotate_and_shear_accept_replacement_after_clearing_their_preview() {
                 p.type_text("0");
             }
             assert_eq!(*p.app().session.doc().unwrap().doc, *original, "{name}: clear restores immediately");
-            assert!(!p.app().session.in_interaction());
             assert_eq!(undo_depth(&p.app()), depth);
             p.frame();
             if zero {

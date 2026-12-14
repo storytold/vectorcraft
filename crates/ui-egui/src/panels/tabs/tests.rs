@@ -853,7 +853,6 @@ fn typing_x_after_clearing_its_preview_stays_one_gesture() {
     panel.key(Key::A, Modifiers::COMMAND);
     panel.key(Key::Backspace, Modifiers::NONE);
     assert_eq!(led_stops(&panel, id), before, "clear restores the original stops immediately");
-    assert!(!panel.app().session.in_interaction());
     assert_eq!(undo_steps(&panel.app()), depth);
     panel.frame();
     panel.type_text("40");
@@ -870,7 +869,7 @@ fn typing_x_after_clearing_its_preview_stays_one_gesture() {
     assert_eq!(led_stops(&panel, id), before);
 }
 
-/// A format command settles the X preview on its original text; the old draft cannot overwrite the new stops.
+/// A format command changes the stops during the X preview and shares its Undo step. The old draft cannot overwrite the new stops.
 #[test]
 fn an_x_draft_does_not_replace_stops_changed_by_a_format_command() {
     use craft::ui::contract::Role;
@@ -890,11 +889,17 @@ fn an_x_draft_does_not_replace_stops_changed_by_a_format_command() {
     panel.key(egui::Key::Enter, egui::Modifiers::NONE);
     assert_eq!(stops_of(&panel.app(), ids[0]), changed, "the stale X draft does not replace the command");
     assert_eq!(stops_of(&panel.app(), ids[1]), before);
-    assert_eq!(undo_steps(&panel.app()), depth + 2);
+    assert_eq!(undo_steps(&panel.app()), depth + 1, "the preview and format command share one Undo step");
     panel.app().run("edit.undo", json!({})).unwrap();
-    assert_eq!(stops_of(&panel.app(), ids[0]), previewed, "Undo the format command keeps X's settled preview");
-    panel.app().run("edit.undo", json!({})).unwrap();
-    assert_eq!(stops_of(&panel.app(), ids[0]), before, "Undo X restores the original target");
+    assert_eq!(stops_of(&panel.app(), ids[0]), before, "Undo restores the original target's stops");
+    assert_eq!(stops_of(&panel.app(), ids[1]), before, "Undo leaves the other target's stops at their original values");
+
+    let mut fresh = before.clone();
+    fresh[0].0 = 60.0;
+    draft(&mut panel, "X:", Role::SPIN_BUTTON, "60");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(stops_of(&panel.app(), ids[0]), fresh, "a fresh X edit applies after Undo");
+    assert_eq!(stops_of(&panel.app(), ids[1]), before);
 }
 
 /// A wheel run over X in a paragraph with no stops adds one stop at its first notch and moves it.
