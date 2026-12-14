@@ -12235,7 +12235,8 @@ painted when the art covers at least half of it — while raster effects and pat
 their own Anti-aliasing option),
 `scrubNumericFields` (on: a horizontal drag on a numeric field's label steps the field, one undo step per drag; the
 control channel's `ui.drag` scrubs), `showHomeScreen` (on by default: the Home screen while no document is open;
-off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
+off, an empty window, and the Home button or `app.home` still shows the screen. On desktop, Recent Files offers List and Grid),
+`autoCollapseIconPanels` (off by
 default: on, a click away from a panel popped out of the icon column puts it away), `displayPrintSize` (on by
 default, also for saved preferences without the key: View › Actual Size / `view.actualSize` shows one document inch
 in an inch of the display that shows the document's window, measured from the physical size macOS, Windows, or on

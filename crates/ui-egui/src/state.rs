@@ -6,7 +6,7 @@ use craft::behavior::canvas::{CanvasView, ZoomScheme};
 use craft::behavior::selection::Selection;
 use craft::ui::canvas::ViewRequest;
 use craft::ui::dialog::DialogId;
-use craft::ui::shell::{RecentSort, RecentView, ScreenMode};
+use craft::ui::shell::{RecentView, ScreenMode};
 use craft_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -846,12 +846,8 @@ pub struct UiState {
     pub tab_document: Option<(u64, u32)>,
     /// Draw Normal / Behind / Inside.
     pub draw_mode: u8,
-    /// The Home screen's recent files as cards or a list. Not saved.
-    #[serde(skip)]
+    /// The Home screen's recent files as cards or a list.
     pub home_view: RecentView,
-    /// The Home screen's recent files' order. Not saved.
-    #[serde(skip)]
-    pub home_sort: RecentSort,
     /// Recorded actions (Actions panel), persisted with the UI preferences under their old key.
     #[serde(rename = "action_sets", default = "crate::panels::actions::default_list", with = "crate::panels::actions::prefs")]
     pub actions: craft::automation::actions::ActionList,
@@ -1667,8 +1663,7 @@ impl Default for UiState {
             floating: Vec::new(),
             tab_document: None,
             draw_mode: 0,
-            home_view: RecentView::default(),
-            home_sort: RecentSort::default(),
+            home_view: RecentView::List,
             actions: crate::panels::actions::default_list(),
             action_set: None,
             actions_panel: Default::default(),
