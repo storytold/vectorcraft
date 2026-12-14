@@ -380,13 +380,21 @@ fn printing_verifies_changed_sidecar_plates_inside_a_recovered_document() {
     write(&dir, "pic.C", plate_eps([255, 0, 255, 255]).as_bytes());
     let print = |s: &mut Session| s.execute("file.print", &json!({"format": "postscript"})).unwrap();
     let reply = print(&mut s);
-    assert!(reply["warnings"].to_string().contains("linked image output as its preview"), "{}", reply["warnings"]);
+    assert!(
+        reply["warnings"].to_string().contains("linked image output as its preview: its source is missing, unreadable, or has changed"),
+        "{}",
+        reply["warnings"]
+    );
     // The same changed sidecar must also be rejected when the recovered DCS link is top-level.
     std::fs::remove_file(&eps).unwrap();
     open(&mut card, &child);
     write(&dir, "pic.eps", main);
     let reply = print(&mut card);
-    assert!(reply["warnings"].to_string().contains("linked image output as its preview"), "{}", reply["warnings"]);
+    assert!(
+        reply["warnings"].to_string().contains("linked image output as its preview: its source is missing, unreadable, or has changed"),
+        "{}",
+        reply["warnings"]
+    );
 
     write(&dir, "pic.C", original.as_bytes());
     for session in [&mut s, &mut card] {

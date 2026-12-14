@@ -288,6 +288,87 @@ fn print_preview_refreshes_a_restored_raster_inside_a_held_placement() {
 }
 
 #[test]
+fn printing_recovers_raster_in_a_held_placement_without_a_cached_read() {
+    use std::sync::Arc;
+
+    let dir = Folder::new("print-cold-placed-read");
+    let photo = dir.file("photo.png");
+    let card = dir.file("card.vectorcraft");
+    let pixels = crate::tests_links::png(600, 300, RED);
+    write(&photo, &pixels);
+    let mut source = session();
+    crate::tests_links::place(&mut source, &photo);
+    save(&mut source, &card);
+    std::fs::remove_file(&photo).unwrap();
+
+    let mut job = session();
+    let id = place(&mut job, &card);
+    let placement = placed(&job, id);
+    let doc = Arc::make_mut(&mut job.doc_mut().unwrap().doc);
+    let blob = doc.images.get_mut(&placement.key).unwrap();
+    assert!(!blob.is_proxy(), "the outer placement must already hold its complete bytes");
+    // A fresh load of the same bytes needn't share the allocation used to warm the canvas.
+    blob.bytes = Arc::new(blob.bytes.as_ref().clone());
+    assert!(vectorcraft_doc::placed_document::read_cached_file(&placement, &blob.bytes).is_none());
+
+    write(&photo, &pixels);
+    let (full_size, warnings) = print_image_resolution(&mut job);
+    assert!(full_size, "Print should recover the readable nested image: {warnings}");
+    assert!(!warnings.contains("linked image output as its preview"), "{warnings}");
+}
+
+#[test]
+fn print_checks_a_child_document_before_searching_for_a_missing_raster_beside_copies() {
+    use std::sync::Arc;
+
+    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
+
+    let dir = Folder::new("print-primary-before-enclosing-copies");
+    let child = dir.file("live/child.vectorcraft");
+    let photo = dir.file("live/photo.png");
+    let card = dir.file("live/card.vectorcraft");
+    let saved = dir.file("parent.vectorcraft");
+    star_source(&child, "print-primary-before-enclosing-copies-child");
+    write(&photo, &crate::tests_links::png(600, 300, RED));
+    let mut source = session();
+    place(&mut source, &child);
+    crate::tests_links::place(&mut source, &photo);
+    save(&mut source, &card);
+    let card_bytes = std::fs::read(&card).unwrap();
+
+    let mut job = session();
+    let id = place(&mut job, &card);
+    save(&mut job, &saved);
+    std::fs::remove_file(&card).unwrap();
+    std::fs::remove_file(&photo).unwrap();
+    open(&mut job, &saved);
+
+    let placement = placed(&job, id);
+    assert!(job.doc().unwrap().doc.images[&placement.key].is_proxy());
+    let hidden = job.execute("layer.new", &json!({"top": true})).unwrap()["id"].as_u64().unwrap();
+    job.execute("layer.setProps", &json!({"id": hidden, "visible": false})).unwrap();
+    let doc = Arc::make_mut(&mut job.doc_mut().unwrap().doc);
+    for i in 0..=MAX_PLACED_READS {
+        let mut duplicate = placement.clone();
+        duplicate.link = vectorcraft_doc::LinkInfo::new(dir.file(&format!("missing-copy-{i}/card.vectorcraft")));
+        let id = doc.alloc_id();
+        doc.insert(Some(NodeId(hidden)), i, Node::new(id, NodeKind::PlacedDocument(Box::new(duplicate)))).unwrap();
+    }
+
+    write(&card, &card_bytes);
+    let reply = job.execute("file.print", &json!({})).unwrap();
+    let warnings = reply["warnings"].to_string();
+    assert!(warnings.contains("linked image output as its preview"), "{warnings}");
+    assert!(!warnings.contains("placed document output as its preview"), "the existing child must be read first: {warnings}");
+
+    std::fs::remove_file(&child).unwrap();
+    let reply = job.execute("file.print", &json!({})).unwrap();
+    let warnings = reply["warnings"].to_string();
+    assert!(warnings.contains("placed document output as its preview: the source search reached its read limit"), "{warnings}");
+    assert!(!warnings.contains("placed document output as its preview: its file can't be found"), "{warnings}");
+}
+
+#[test]
 fn printing_recovers_a_nested_image_beside_an_identical_outer_copy() {
     let dir = Folder::new("print-nested-copy-project");
     let photo = dir.file("original/primary/photo.png");
