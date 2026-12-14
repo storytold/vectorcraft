@@ -2170,6 +2170,40 @@ pub fn named_copy(inter: bool, (family, style, version, postscript): CopyNames<'
     Some(builder.build())
 }
 
+/// The bundled Source Sans 3 Regular as an installed face of `family` in `style` with PostScript
+/// name `postscript`, whose family also has the Japanese name `local` (a Windows Japanese family
+/// record, name ID 1), as fonts made for Japanese have. `None` when it can't be built.
+pub fn localized_font(family: &str, local: &str, style: &str, postscript: &str) -> Option<Vec<u8>> {
+    const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    const ENGLISH: u16 = 0x0409;
+    const JAPANESE: u16 = 0x0411;
+    let font = skrifa::FontRef::new(SOURCE).ok()?;
+    let full = format!("{family} {style}");
+    let records = [(ENGLISH, 1, family), (ENGLISH, 2, style), (ENGLISH, 4, &full), (ENGLISH, 6, postscript), (JAPANESE, 1, local)];
+    let n = u16::try_from(records.len()).ok()?;
+    let (mut name, mut strings) = (Vec::new(), Vec::new());
+    for v in [0, n, 6 + 12 * n] {
+        name.extend_from_slice(&v.to_be_bytes());
+    }
+    for (language, id, s) in records {
+        let bytes: Vec<u8> = s.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        for v in [3, 1, language, id, u16::try_from(bytes.len()).ok()?, u16::try_from(strings.len()).ok()?] {
+            name.extend_from_slice(&v.to_be_bytes());
+        }
+        strings.extend(bytes);
+    }
+    name.extend(strings);
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name);
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// The family of [`numbered_font`]: styles numbered W3 and W6, and no Regular.
 pub const NUMBERED_FAMILY: &str = "Numtest Mincho";
 

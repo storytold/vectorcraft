@@ -68,6 +68,10 @@ pub(crate) struct Studio {
     kern_right: String,
     #[serde(skip)]
     kern_delta: i16,
+    #[serde(skip)]
+    palette_notice: Option<(bool, String)>,
+    #[serde(skip)]
+    palette_focus: Option<(char, usize, bool)>,
 }
 
 fn default_margin() -> u16 {
@@ -80,6 +84,153 @@ fn proof(bytes: &[u8], sample: &str, letters: &Letters, features: &Features) -> 
     Ok(egui::ColorImage::from_rgba_premultiplied([image.width() as usize, image.height() as usize], image.data()))
 }
 
+fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, lang: crate::i18n::Lang) -> bool {
+    let features = &mut studio.features;
+    let notice = &mut studio.palette_notice;
+    let focus = &mut studio.palette_focus;
+    let tr = |s| crate::i18n::tr(lang, s);
+    let colors = features.layer_colors();
+    let mut changed = false;
+    if colors.is_empty() && features.palettes.is_empty() {
+        return false;
+    }
+    ui.collapsing(tr("Color palettes"), |ui| {
+        let mut reorder = None;
+        egui::ScrollArea::vertical().id_salt("font-layers-order").max_height(160.).show(ui, |ui| {
+            for (ch, layers) in features.color_layer_rows() {
+                ui.label(format!("{} {ch}", tr("Layers for")));
+                for (index, layer) in layers.iter().enumerate() {
+                    let occurrence = layers[..index].iter().filter(|previous| *previous == layer).count();
+                    ui.push_id((ch, layer, occurrence), |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(*layer);
+                            let number = index + 1;
+                            let glyph = ch.to_string();
+                            let number = number.to_string();
+                            let up = tr("Move {glyph} layer {number} up").replace("{number}", &number).replace("{glyph}", &glyph);
+                            let down = tr("Move {glyph} layer {number} down").replace("{number}", &number).replace("{glyph}", &glyph);
+                            let up = ui.button(up);
+                            if up.gained_focus() {
+                                up.scroll_to_me(None);
+                            }
+                            if *focus == Some((ch, index, true)) {
+                                up.request_focus();
+                                up.scroll_to_me(None);
+                                *focus = None;
+                            }
+                            if up.clicked() {
+                                if let Some(to) = index.checked_sub(1) {
+                                    reorder = Some((ch, index, to));
+                                } else {
+                                    *notice = Some((true, format!("This is the first layer for\n{ch}")));
+                                }
+                            }
+                            let down = ui.button(down);
+                            if down.gained_focus() {
+                                down.scroll_to_me(None);
+                            }
+                            if *focus == Some((ch, index, false)) {
+                                down.request_focus();
+                                down.scroll_to_me(None);
+                                *focus = None;
+                            }
+                            if down.clicked() {
+                                if index + 1 < layers.len() {
+                                    reorder = Some((ch, index, index + 1));
+                                } else {
+                                    *notice = Some((true, format!("This is the last layer for\n{ch}")));
+                                }
+                            }
+                        })
+                    });
+                }
+            }
+        });
+        if let Some((ch, from, to)) = reorder {
+            match features.move_color_layer(ch, from, to) {
+                Ok(true) => {
+                    changed = true;
+                    *focus = Some((ch, to, to < from));
+                    *notice = Some((true, format!("Layer moved to position\n{ch} {}", to + 1)));
+                    ui.ctx().request_repaint();
+                }
+                Ok(false) => {}
+                Err(error) => *notice = Some((false, error)),
+            }
+        }
+        if let Some((success, message)) = notice {
+            let tone = if *success { Tone::Good } else { Tone::Bad };
+            let (key, detail) = message.split_once('\n').unwrap_or((message.as_str(), ""));
+            let message = format!("{} {detail}", crate::i18n::tr(lang, key));
+            Notice::new(tone, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+        }
+        let count = features.palettes.len();
+        let mut entries = vec![Entry::new(0, tr("Original colors"))];
+        entries.extend((1..=count).map(|index| Entry::new(index, format!("{} {index}", tr("Palette")))));
+        let selected = Select::new(tr("Preview palette"), Bind::given(features.preview_palette), &entries)
+            .show(ui)
+            .events
+            .committed()
+            .copied()
+            .unwrap_or(features.preview_palette);
+        if selected != features.preview_palette {
+            features.preview_palette = selected;
+            changed = true;
+        }
+        ui.horizontal(|ui| {
+            if ui.add_enabled(count < 15 && !colors.is_empty(), egui::Button::new(tr("Add palette"))).clicked() {
+                features.palettes.push(Default::default());
+                features.preview_palette = count + 1;
+                changed = true;
+            }
+            if ui.add_enabled(selected > 0 && selected <= count, egui::Button::new(tr("Remove palette"))).clicked() {
+                features.palettes.remove(selected - 1);
+                features.preview_palette = 0;
+                changed = true;
+            }
+        });
+        if let Some(palette) = features.preview_palette.checked_sub(1).and_then(|i| features.palettes.get_mut(i)) {
+            egui::ScrollArea::vertical().id_salt("font-palette-colors").max_height(150.).show(ui, |ui| {
+                let stale: Vec<_> = palette.keys().filter(|code| !colors.iter().any(|(key, _)| key.eq_ignore_ascii_case(code))).cloned().collect();
+                for key in stale {
+                    let remove = ui.button(format!("{} #{key}", tr("Remove unused replacement")));
+                    if remove.gained_focus() {
+                        remove.scroll_to_me(None);
+                    }
+                    if remove.clicked() {
+                        palette.remove(&key);
+                        changed = true;
+                    }
+                }
+                for (key, original) in colors {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("#{key}"));
+                        let mut color = palette.iter().find_map(|(code, rgb)| code.eq_ignore_ascii_case(&key).then_some(*rgb)).unwrap_or(original);
+                        let mut updated = false;
+                        for (component, name) in color.iter_mut().zip(["Red", "Green", "Blue"]) {
+                            let label = ui.label(format!("{} #{key}", tr(name)));
+                            let field = ui.add(egui::DragValue::new(component).range(0..=255)).labelled_by(label.id);
+                            if field.gained_focus() {
+                                field.scroll_to_me(None);
+                            }
+                            updated |= field.changed();
+                        }
+                        if updated {
+                            palette.retain(|code, _| !code.eq_ignore_ascii_case(&key));
+                            if color != original {
+                                palette.insert(key, color);
+                            }
+                            changed = true;
+                        }
+                        let [r, g, b] = color;
+                        ui.label(format!("#{r:02X}{g:02X}{b:02X}"));
+                    });
+                }
+            });
+        }
+    });
+    changed
+}
 impl Studio {
     fn store(&mut self, session: &mut vectorcraft_engine::Session) -> Result<(), String> {
         let mut value = serde_json::to_value(&*self).map_err(|e| e.to_string())?;
@@ -465,6 +616,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 ui.label(tr("Match the regular and heavy outlines point for point. Export variable fonts as TTF, WOFF or WOFF2."));
                 changed |= ui.add(egui::Slider::new(&mut f.preview_weight, 400..=900).text(tr("Preview weight"))).changed();
             }
+            changed |= edit_palettes(ui, &mut s, lang);
         });
         if changed {
             s.suggestion = None;

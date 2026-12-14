@@ -17,10 +17,10 @@ fn completed_pathfinder_operation<'a>(id: &'a str, params: &'a Value) -> Option<
 
 /// The `warnings` list of the reply `v` of a command whose list the status bar shows, joined by "; ": `cut.export`
 /// lists its encoding's warnings, which a cut file written once the replace question is answered reports here, and Use
-/// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. `None` for other
-/// commands and for an empty list.
+/// Profile Defaults lists the color profiles and fonts of the profile's file that can't be used. Link updates
+/// and paste commands list image and swatch warnings. `None` for other commands and for an empty list.
 fn listed_warnings(id: &str, v: &Value) -> Option<String> {
-    if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults") {
+    if !matches!(id, "cut.export" | "file.newProfiles.applyDefaults" | "links.update") && !id.starts_with("edit.paste") {
         return None;
     }
     let listed = v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
@@ -59,7 +59,7 @@ fn command_status_warning<'a>(id: &'a str, params: &'a Value, v: &Value) -> Opti
 #[test]
 fn command_status_warning_keeps_preview_and_listed_warnings() {
     let reply = serde_json::json!({"warning": "Preview warning", "warnings": ["Profile warning", "Font warning"]});
-    for id in ["cut.export", "file.newProfiles.applyDefaults"] {
+    for id in ["cut.export", "file.newProfiles.applyDefaults", "links.update", "edit.paste", "edit.pasteInPlace", "edit.pasteOnAllArtboards"] {
         assert_eq!(command_status_warning(id, &Value::Null, &reply), Some(("Preview warning; Profile warning; Font warning".to_string(), id)));
     }
 }
@@ -254,9 +254,7 @@ impl VectorcraftApp {
             crate::panels::properties::cancel_inactive_focus(self);
         }
         placing::settle_swatch_paste(self);
-        for (uid, from, to) in self.session.take_swatch_renames() {
-            dialogs::gradient_stop::follow_swatch_rename(self, uid, &from, &to);
-        }
+        dialogs::color_picker::follow_swatch_renames(self);
         result
     }
 
@@ -559,6 +557,9 @@ impl VectorcraftApp {
         } else {
             self.ui.status = error.to_string();
             self.ui.profile_defaults_warning = None;
+            if id == "script.run" {
+                crate::script_runs::keep_failure_name(self);
+            }
         }
     }
 
@@ -733,6 +734,7 @@ impl VectorcraftApp {
     /// Show a transient status message.
     pub fn status(&mut self, s: impl Into<String>) {
         self.ui.status = s.into();
+        self.ui.status_reveal_error = None;
         self.ui.status_sets = self.ui.status_sets.wrapping_add(1);
     }
 

@@ -7,6 +7,7 @@ pub(crate) mod appearance;
 pub mod arrowheads;
 mod artboardalign;
 mod assets;
+pub use assets::collects_art;
 mod attributes;
 pub mod bevels;
 pub mod brushlib;
@@ -93,6 +94,7 @@ pub mod printtiling;
 pub mod rasterfx;
 mod recolor;
 pub mod recovery;
+mod repeater;
 pub mod scripts;
 pub(crate) mod select;
 pub(crate) mod shaper;
@@ -374,6 +376,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(shaper::specs());
         v.extend(brushsym::specs());
         v.extend(patterncmds::specs());
+        v.extend(repeater::specs());
         v.extend(intertwine::specs());
         v.extend(objects_on_path::specs());
         v.extend(prefscmds::specs());
@@ -953,7 +956,7 @@ pub(crate) use edit::{Unrecorded, artboard_tool_picks, settle_interaction, typin
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::locked_within;
 pub(crate) use object::bounds_rewrite;
-pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned};
+pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
 pub(crate) use paint::{asks_defaults_only, painting_tool_of};
@@ -1060,6 +1063,10 @@ pub use brushsym::reset_transformation_changes;
 /// Whether an object is a symbol set (the Symbolism Tools Options' Symbol Set Density applies to
 /// the selected ones).
 pub use brushsym::is_symbol_set;
+
+/// The objects the brush commands change, and the brush an object's top stroke draws with (the Brushes
+/// panel and Brush Options read them).
+pub use brushsym::{brush_targets, drawn_brush};
 
 /// The Symbols panel's current symbol, as `symbol.list` answers it (the panel reads it on every
 /// frame without running the command).

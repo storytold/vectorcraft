@@ -621,14 +621,18 @@ struct FontRecord {
 /// variable font the setting of each of its axes (the named instance's, or the style's own Variable
 /// Font setting, clamped to the axis as layout clamps it); else its family and style as
 /// `family-style` (the family alone for Regular), the form the reader's `family_style` splits.
+/// A family named by another of its names (a localized family name, a full name or a PostScript
+/// name) is the installed face that name gives, as [`FontDb::canonical`] finds it. When another of
+/// a family's names asks for a style the family has no face in, the record keeps the name and
+/// style the style gives.
+///
+/// [`FontDb::canonical`]: vectorcraft_text::FontDb::canonical
 fn font_name(st: &CharStyle) -> FontRecord {
     let db = vectorcraft_text::FontDb::global();
+    let (family, style) = db.canonical(&st.font_family, &st.font_style);
     // The face of that family and style (the font database gives a fallback face for others).
     let record = |name: String| FontRecord { name, truetype: false, design: vec![], version: String::new() };
-    match db
-        .face_version(&st.font_family, &st.font_style, st.font_version.as_deref())
-        .filter(|f| f.family == st.font_family && f.style == st.font_style)
-    {
+    match db.face_version(&family, &style, st.font_version.as_deref()).filter(|f| f.family == family && f.style == style) {
         Some(face) => {
             let axes = face.axes();
             let design: Vec<f32> = axes
@@ -685,14 +689,19 @@ fn fixed(v: f32) -> i64 {
 /// the record it is written as (its name, and its version as the reader takes it, as its
 /// `char_style` does) the style's own, and the face they and the version read back resolve to the
 /// face of the style? A version that isn't installed draws in the face the font resolves to anyway.
+/// A family named by another of its names may come back under the family's own name
+/// ([`FontDb::canonical`]), which counts as itself.
+///
+/// [`FontDb::canonical`]: vectorcraft_text::FontDb::canonical
 fn font_kept(st: &CharStyle) -> bool {
     let record = font_name(st);
     let version = crate::import::record_version(&record.version);
     let (family, style, read) = crate::import::document_font(&record.name, version, None);
     let db = vectorcraft_text::FontDb::global();
     let face = |family: &str, style: &str, version: Option<&str>| db.face_version(family, style, version).map(|f| f.id());
-    family == st.font_family
-        && style == st.font_style
+    let named = |f: &str, s: &str| family == f && style == s;
+    let (own_family, own_style) = db.canonical(&st.font_family, &st.font_style);
+    (named(&st.font_family, &st.font_style) || named(&own_family, &own_style))
         && face(&family, &style, read.as_deref()) == face(&st.font_family, &st.font_style, st.font_version.as_deref())
 }
 

@@ -121,6 +121,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
         // The path's transparency and raster effects stay on the group of its pieces.
         p.appearance.items.clear();
         p.kind = NodeKind::Group { children, clip: false };
+        p.set_clipping_path(n.is_clipping_path());
         return Some(p);
     }
     if !crate::has_geometry(&n.appearance.effects) {
@@ -139,11 +140,8 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
     }
     // A path or compound path, as an export bakes it.
     if let Some((g, rule, _, mut p)) = crate::bake::leaf_base(cur) {
-        let clipping = match &cur.kind {
-            NodeKind::Path { clipping, .. } => *clipping,
-            NodeKind::Compound { children, .. } => children.iter().any(|c| matches!(c.kind, NodeKind::Path { clipping: true, .. })),
-            _ => false,
-        };
+        let clipping =
+            cur.is_clipping_path() || matches!(&cur.kind, NodeKind::Compound { children, .. } if children.iter().any(|c| c.is_clipping_path()));
         p.kind = Node::path(n.id, g, Appearance::default()).kind;
         if let NodeKind::Path { rule: r, clipping: c, .. } = &mut p.kind {
             (*r, *c) = (rule, clipping);
@@ -167,6 +165,7 @@ fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Nod
         *r = rule;
     }
     p.visible = n.visible;
+    p.set_clipping_path(n.is_clipping_path());
     Some(p)
 }
 
@@ -191,6 +190,33 @@ pub fn knockout_silhouette(n: &Node, color: Color) -> Option<Node> {
     Some(p)
 }
 
+/// The alpha grid that pieces of a prepared mesh-warped image draw. The PDF writer uses the
+/// opacity mask as the alpha of a CMYK image when the mask is on the image's own pixel grid.
+/// The writer resamples the mask with the image.
+pub struct PieceAlpha<'a> {
+    /// The key of the image as it is shown ([`Document::shown_image`]).
+    pub key: &'a str,
+    /// The grid's width in pixels.
+    pub width: u32,
+    /// The grid's height in pixels.
+    pub height: u32,
+    /// The grid holds `width` × `height` samples, one byte per pixel in rows from the top.
+    /// Overlap checks treat missing samples as less than opaque.
+    pub alpha: &'a [u8],
+}
+
+impl PieceAlpha<'_> {
+    /// Whether it fills its pixel grid with opaque pixels only.
+    fn opaque(&self) -> bool {
+        self.alpha.len() as u64 == u64::from(self.width) * u64::from(self.height) && self.alpha.iter().all(|a| *a == 255)
+    }
+
+    /// Whether it lies over the pixels of `im`, the image of piece image node `image`.
+    fn over(&self, doc: &Document, image: &Node, im: &vectorcraft_doc::ImageObject) -> bool {
+        doc.shown_image(image, im).key == self.key
+    }
+}
+
 /// Whether any of `pieces`, pieces of a mesh-warped image ([`Node::warp_piece_image`]), paints less
 /// than opaque anywhere inside its triangle: it or its image is partly transparent, a color mask
 /// clears some of its colors, a colorize paint draws its light pixels partly transparent, or the
@@ -198,12 +224,22 @@ pub fn knockout_silhouette(n: &Node, color: Color) -> Option<Node> {
 /// image's pixels are scanned once. Pieces of an opaque image overlap without showing it, so the SVG
 /// and PDF writers draw them one over another without masks.
 pub fn warp_pieces_translucent(doc: &Document, pieces: &[&Node]) -> bool {
+    warp_pieces_translucent_under(doc, pieces, None)
+}
+
+/// [`warp_pieces_translucent`], with the pieces of image `under.key` drawn through alpha `under`:
+/// an alpha with a less than opaque pixel makes them translucent.
+pub fn warp_pieces_translucent_under(doc: &Document, pieces: &[&Node], under: Option<&PieceAlpha>) -> bool {
+    let under = under.filter(|a| !a.opaque());
     let mut scanned: Vec<*const vectorcraft_doc::ImageBlob> = vec![];
     for n in pieces {
         let Some(image) = n.warp_piece_image() else { continue };
         let NodeKind::Image(im) = &image.kind else { continue };
         let e = image.extras();
         if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() {
+            return true;
+        }
+        if under.is_some_and(|a| a.over(doc, image, im)) {
             return true;
         }
         let Some(blob) = doc.image_blob(im) else { continue };
@@ -245,8 +281,17 @@ impl WarpSeams {
     /// The overlaps of `pieces` (pieces of a mesh-warped image, in paint order), with the pixels of
     /// their images looked up in `doc`. Each distinct image is decoded once.
     pub fn new(doc: &Document, pieces: &[&Node]) -> Self {
-        let mut images: Vec<*const vectorcraft_doc::ImageBlob> = vec![];
+        Self::under(doc, pieces, None)
+    }
+
+    /// Checks overlaps as in [`Self::new`] and uses only the supplied alpha grid `under` for
+    /// pieces of image `under.key`. All matching pieces share one copy of the grid.
+    pub fn under(doc: &Document, pieces: &[&Node], under: Option<&PieceAlpha>) -> Self {
+        // Each decoded image and the index of its alpha in `alphas`.
+        let mut images: Vec<(*const vectorcraft_doc::ImageBlob, usize)> = vec![];
         let mut alphas = vec![];
+        // The index of the supplied grid in `alphas`.
+        let mut combined = None;
         let pieces = pieces
             .iter()
             .map(|n| {
@@ -257,13 +302,21 @@ impl WarpSeams {
                     return None;
                 }
                 let triangle = triangle(n.knockout_outline()?)?;
-                let blob = doc.image_blob(im)?;
-                let alpha = match images.iter().position(|b| std::ptr::eq(*b, blob)) {
-                    Some(i) => i,
-                    None => {
-                        alphas.push(blob.alpha()?);
-                        images.push(std::ptr::from_ref(blob));
+                let alpha = match under.filter(|a| a.over(doc, image, im)) {
+                    Some(a) => *combined.get_or_insert_with(|| {
+                        alphas.push((a.width, a.height, a.alpha.to_vec()));
                         alphas.len() - 1
+                    }),
+                    None => {
+                        let blob = doc.image_blob(im)?;
+                        match images.iter().find(|(b, _)| std::ptr::eq(*b, blob)) {
+                            Some((_, i)) => *i,
+                            None => {
+                                alphas.push(blob.alpha()?);
+                                images.push((std::ptr::from_ref(blob), alphas.len() - 1));
+                                alphas.len() - 1
+                            }
+                        }
                     }
                 };
                 let (w, h, _) = &alphas[alpha];

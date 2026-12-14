@@ -165,6 +165,50 @@ fn the_documented_swatch_conflict_fields_are_the_ones_it_lists() {
     assert_eq!(paints(&app), (linked("#ff0000", "Brand 2"), linked("#000000", "Ink 2")), "Add answers both conflicts");
 }
 
+/// `ui.dialog.confirm` on a conflict before the last, and a `ui.dialog.set` that confirms it, reply ok: the answer is
+/// recorded and the next conflict is asked about.
+#[test]
+fn confirm_through_the_control_channel_asks_about_the_next_conflict() {
+    let mut app = conflicting();
+    run(&mut app, "edit.paste", json!({}));
+    let id = question(&app);
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({"choice": "add"}));
+    assert_eq!(r["ok"], true, "the first conflict's OK is refused: {r}");
+    assert_eq!(dialogs::swatch_conflict::id(&app), Some(id), "the next conflict is asked about");
+    host::frame(&mut app);
+    assert!(objects(&app).is_empty(), "nothing is pasted before the last answer");
+    host::set(&app, id, "choice", json!("merge"));
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({"choice": null}));
+    assert_eq!(r["ok"], true, "a null choice is left out: {r}");
+    host::frame(&mut app);
+    assert!(dialogs::swatch_conflict::id(&app).is_none());
+    assert_eq!(paints(&app), (linked("#ff0000", "Brand 2"), linked("#00ff00", "Ink")));
+
+    run(&mut app, "edit.undo", json!({}));
+    run(&mut app, "edit.paste", json!({}));
+    let id = question(&app);
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "choice", "value": "add", "action": "confirm"}));
+    assert_eq!(r["ok"], true, "the set's OK on the first conflict is refused: {r}");
+    assert_eq!(r["result"]["dialog"]["key"], dialogs::swatch_conflict::KIND, "{r}");
+    assert_eq!(dialogs::swatch_conflict::id(&app), Some(id), "the next conflict is asked about");
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({"index": 1}));
+    assert_eq!(r["ok"], false, "a confirm with a key it does not take is refused: {r}");
+    assert_eq!(dialogs::swatch_conflict::id(&app), Some(id));
+    let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({"choice": "merge"}));
+    assert_eq!(r["ok"], true, "the last conflict's OK is refused: {r}");
+    host::frame(&mut app);
+    assert!(dialogs::swatch_conflict::id(&app).is_none());
+    assert_eq!(paints(&app), (linked("#ff0000", "Brand 2"), linked("#00ff00", "Ink")));
+
+    run(&mut app, "edit.undo", json!({}));
+    run(&mut app, "edit.paste", json!({}));
+    let id = question(&app);
+    assert!(!host::confirm(&app, id));
+    host::cancel(&app, id);
+    host::frame(&mut app);
+    assert!(dialogs::swatch_conflict::id(&app).is_none() && objects(&app).is_empty(), "Cancel on the last conflict pastes nothing");
+}
+
 #[test]
 fn ok_pastes_nothing_after_another_document_became_active() {
     let mut app = conflicting();

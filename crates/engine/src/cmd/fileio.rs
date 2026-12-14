@@ -96,8 +96,8 @@ pub use load::{
     Loaded, RasterImage, ReadFile, detect, file_name, load, load_with, open_bytes, open_bytes_with, open_read, open_template, raster_image,
     read_for_open, read_for_open_asking, texture_image,
 };
-pub(crate) use load::{check_files_not_lossy_overwrite, check_not_lossy_overwrite, lossy_source, same_file};
-pub use load::{losses_summary, overwrite_losses};
+pub(crate) use load::{check_files_not_lossy_overwrite, check_not_lossy_overwrite, same_file};
+pub use load::{losses_summary, lossy_source, overwrite_losses, source_overwrite_losses};
 #[cfg(test)]
 pub(crate) use mesh3d::MAX_TEXTURE_PIXELS;
 pub use mesh3d::{DEFAULT_FORMAT_3D, FORMATS_3D, draws_textures, format_3d_label};
@@ -163,7 +163,7 @@ pub use access::{check_linked_images, check_linked_scripts, write_file_with, wri
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use access::{Placed, copy_new, file_metadata};
+pub(crate) use access::{Placed, copy_new, file_metadata, hash_read_allowed};
 pub(crate) use access::{
     absolute_path, create_dir, document_path, file_created, file_stamp, naming_in_error, read_file, read_file_head, shown_link, shown_path,
     write_file, write_new_file,
