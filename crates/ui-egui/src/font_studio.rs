@@ -529,8 +529,9 @@ fn glyph_artboard_room(doc: &vectorcraft_doc::Document, mut obstacles: Vec<craft
     use craft_geom::Rect;
     use vectorcraft_doc::{ARTBOARD_GAP, ArtboardSide, MAX_COORD};
 
-    let beside = doc.artboards.iter().find_map(|board| {
-        let r = board.rect;
+    let pasteboard = if doc.artboards.is_empty() { obstacles.iter().copied().reduce(|a, b| a.union(b)) } else { None };
+    let mut nearby = doc.artboards.iter().map(|board| board.rect).chain(pasteboard);
+    let beside = nearby.find_map(|r| {
         ArtboardSide::ALL.into_iter().find_map(|side| {
             let (x, y) = match side {
                 ArtboardSide::Bottom => (r.x0, r.y1 + ARTBOARD_GAP),
@@ -572,14 +573,16 @@ fn glyph_artboard_parameters(doc: &vectorcraft_doc::Document, ch: char) -> Resul
     use vectorcraft_doc::ARTBOARD_GAP;
 
     let name = format!("U+{:04X}", u32::from(ch));
-    let Some(right) = doc.artboards.iter().map(|board| board.rect.x1).reduce(f64::max) else {
-        return Ok(serde_json::json!({"name": name}));
+    let (proposed, width, height) = if let Some(right) = doc.artboards.iter().map(|board| board.rect.x1).reduce(f64::max) {
+        let index = glyph_artboards(doc, "").ok().and_then(|mapped| mapped.first().map(|&(_, index)| index)).unwrap_or(0);
+        let bounds = doc.artboards[index].rect;
+        let (width, height) = (bounds.width(), bounds.height());
+        let x = right + ARTBOARD_GAP;
+        (Rect::new(x, bounds.y0, x + width, bounds.y1), width, height)
+    } else {
+        let bounds = doc.default_new_artboard_rect();
+        (bounds, bounds.width(), bounds.height())
     };
-    let index = glyph_artboards(doc, "").ok().and_then(|mapped| mapped.first().map(|&(_, index)| index)).unwrap_or(0);
-    let bounds = doc.artboards[index].rect;
-    let (width, height) = (bounds.width(), bounds.height());
-    let x = right + ARTBOARD_GAP;
-    let proposed = Rect::new(x, bounds.y0, x + width, bounds.y1);
     let obstacles = glyph_artboard_obstacles(doc);
     let room = if glyph_artboard_clear(proposed, &obstacles) {
         proposed
@@ -842,6 +845,24 @@ mod tests {
         let x = params["x"].as_f64().ok_or("Missing x coordinate")?;
         let y = params["y"].as_f64().ok_or("Missing y coordinate")?;
         let placed = Rect::new(x, y, x + 100., y + 100.);
+        assert_eq!(params["name"], "U+0042");
+        assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_glyph_artboard_avoids_existing_pasteboard_artwork() -> Result<(), String> {
+        let mut doc = Document::new(100., 100.);
+        doc.artboards.clear();
+        let no_artwork = glyph_artboard_parameters(&doc, 'B')?;
+        assert_eq!(no_artwork, serde_json::json!({"name": "U+0042", "x": 632., "y": 0., "width": 612., "height": 792.}));
+        let artwork = Rect::new(700., 50., 730., 80.);
+        let node = Node::path(doc.alloc_id(), shapes::rectangle(artwork), Appearance::default_art());
+        doc.insert(Some(doc.layers[0].id), 0, node).map_err(|error| error.to_string())?;
+        let params = glyph_artboard_parameters(&doc, 'B')?;
+        let x = params["x"].as_f64().ok_or("Missing x coordinate")?;
+        let y = params["y"].as_f64().ok_or("Missing y coordinate")?;
+        let placed = Rect::new(x, y, x + 612., y + 792.);
         assert_eq!(params["name"], "U+0042");
         assert!(placed.intersect(artwork).area() <= 0., "{placed:?} overlaps {artwork:?}");
         Ok(())
