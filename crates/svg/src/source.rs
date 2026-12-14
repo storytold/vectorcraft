@@ -26,8 +26,8 @@ pub struct SourceEdit {
 
 pub struct SourceChanges {
     pub edits: Vec<SourceEdit>,
-    /// The draft's emitted IDs, collected only after an ID change.
-    pub ids: Option<HashMap<NodeId, String>>,
+    /// The projected nodes and their IDs, including nodes without an ID, after an ID change.
+    pub ids: Option<HashMap<NodeId, Option<String>>>,
     pub patches: Vec<SourcePatch>,
 }
 
@@ -53,6 +53,14 @@ impl SourceAttribute {
             Self::Id | Self::Class => key(element),
             Self::D if element.tag_name().name() == "path" => key(element).or_else(|| path_owner(element)),
             Self::D => None,
+        }
+    }
+
+    fn same_projected_value(self, first: Option<&str>, second: Option<&str>) -> bool {
+        match self {
+            Self::Id => first.unwrap_or_default() == second.unwrap_or_default(),
+            Self::Class => first.unwrap_or_default().split_ascii_whitespace().eq(second.unwrap_or_default().split_ascii_whitespace()),
+            Self::D => first == second,
         }
     }
 }
@@ -119,6 +127,10 @@ fn valid_id(value: &str) -> bool {
     chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+pub(crate) fn valid_class_token(value: &str) -> bool {
+    !value.is_empty() && !value.chars().any(|ch| ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}'))
+}
+
 fn point_in_range(point: Point) -> bool {
     point.x.abs() <= MAX_COORD && point.y.abs() <= MAX_COORD
 }
@@ -180,7 +192,7 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
             return Err("SVG Source can edit the ID, classes, and path data on existing objects".into());
         }
         parents.insert(a.id(), (b.id(), include_space));
-        if let Some(id) = b.attribute("id")
+        if let Some(id) = b.attribute("id").filter(|id| !id.is_empty())
             && !all_ids.insert(id)
         {
             return Err("SVG element IDs must be unique".into());
@@ -194,6 +206,9 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
         let class = edit_key.and_then(|_| different("class")).map(|classes| classes.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>());
         if class.as_ref().is_some_and(|classes| classes.len() > 128 || classes.iter().any(|c| c.len() > 256)) {
             return Err("SVG Source supports up to 128 classes per object, each up to 256 bytes".into());
+        }
+        if class.as_ref().is_some_and(|classes| classes.iter().any(|class| !valid_class_token(class))) {
+            return Err("SVG Source classes must use characters that SVG export can preserve".into());
         }
         let path = different("d")
             .map(|value| -> Result<SourcePathEdit, String> {
@@ -218,12 +233,12 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
                 [(SourceAttribute::Id, id.is_some()), (SourceAttribute::Class, class.is_some()), (SourceAttribute::D, path.is_some())];
             for (attribute, changed) in attribute_edits {
                 if changed {
-                    patches.push(SourcePatch {
-                        node,
-                        attribute,
-                        before: a.attribute(attribute.name()).map(str::to_owned),
-                        after: b.attribute(attribute.name()).map(str::to_owned),
-                    });
+                    let after = match attribute {
+                        SourceAttribute::Id => id.as_ref().filter(|value| !value.is_empty()).cloned(),
+                        SourceAttribute::Class => class.as_ref().filter(|classes| !classes.is_empty()).map(|classes| classes.join(" ")),
+                        SourceAttribute::D => path.as_ref().map(|edit| crate::export::source_path_data(&edit.path)),
+                    };
+                    patches.push(SourcePatch { node, attribute, before: a.attribute(attribute.name()).map(str::to_owned), after });
                 }
             }
             let index = *indices.entry(node).or_insert(changes.len());
@@ -244,8 +259,8 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
             .filter(|n| n.is_element())
             .filter_map(|n| {
                 let node = key(n).filter(|id| keys.get(id) == Some(&1))?;
-                let id = n.attribute("id").filter(|id| !id.is_empty())?;
-                Some((node, id.to_owned()))
+                let id = n.attribute("id").filter(|id| !id.is_empty()).map(str::to_owned);
+                Some((node, id))
             })
             .collect()
     });
@@ -276,10 +291,10 @@ pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, Str
             }
             let current = element.attribute_node(name);
             let value = current.map(|attr| attr.value());
-            if value == patch.after.as_deref() {
+            if attribute.same_projected_value(value, patch.after.as_deref()) {
                 continue;
             }
-            if value != patch.before.as_deref() {
+            if !attribute.same_projected_value(value, patch.before.as_deref()) {
                 return Err("A recorded SVG Source attribute has changed".into());
             }
             let range = match current {
@@ -315,13 +330,16 @@ pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, Str
 }
 
 /// Records the emitted IDs with the name inputs that still own them after the edit.
-pub fn retain_ids(doc: &mut NativeDocument, ids: &HashMap<NodeId, String>) {
+pub fn retain_ids(doc: &mut NativeDocument, ids: &HashMap<NodeId, Option<String>>) {
     let mut retained = Vec::with_capacity(ids.len());
     doc.walk(|node| {
-        if let Some(id) = ids.get(&node.id)
-            && let Some(base) = object_id_name(node, true)
-        {
-            retained.push(SvgSourceId { node: node.id, base: sanitize_id(base), id: id.clone() });
+        let Some(base) = object_id_name(node, true).map(sanitize_id) else { return };
+        let id = match ids.get(&node.id) {
+            Some(projected) => projected.as_deref(),
+            None => doc.svg_source_id(node.id, &base),
+        };
+        if let Some(id) = id {
+            retained.push(SvgSourceId { node: node.id, id: id.to_owned(), base });
         }
     });
     doc.retain_svg_source_ids(retained);
@@ -351,6 +369,15 @@ mod tests {
     fn svg_source_refuses_classes_that_export_would_discard() {
         let rejected = SOURCE.replace("id=\"mark\"", "id=\"mark\" class=\"a&#x7f;b\"");
         assert!(changes(SOURCE, &rejected).is_err());
+    }
+
+    #[test]
+    fn empty_ids_clear_multiple_projected_objects() {
+        let original = SOURCE.replace("</svg>", "<path data-vc-source-node=\"43\" id=\"other\"/></svg>");
+        let draft = original.replace("id=\"mark\"", "id=\"\"").replace("id=\"other\"", "id=\"\"");
+        let changes = changes_with_ids(&original, &draft).unwrap();
+        assert_eq!(changes.edits.len(), 2);
+        assert_eq!(changes.ids.unwrap(), HashMap::from([(NodeId(42), None), (NodeId(43), None)]));
     }
 
     #[test]

@@ -202,7 +202,7 @@ mod tests {
         let edited = add_named_path(&mut session, "Original", None);
         let original = session.execute(QUERY, &json!({})).unwrap();
         let source = original["source"].as_str().unwrap();
-        let draft = source.replace("id=\"Original\"", "id=\"Updated\" class=\"replayed\"").replace("C20 10 30 50 50 10", "C20 10 30 70 50 10");
+        let draft = source.replace("id=\"Original\"", "id=\"Updated\" class=\"replayed\"").replace("C20 10 30 50 50 10", "C 20,10 30,70 50,10");
         let recording = session.journal.len();
         assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
         let action = session.journal_for_action(recording);

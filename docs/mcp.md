@@ -20900,14 +20900,16 @@ Swatch choice lists the document's global and spot swatches.
 
 ### SVG Source
 
-Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, or ordinary path `d`
-attribute update the canvas after a brief pause. Invalid XML, an unsupported edit, or a change to the drawing
-while a draft is open leaves the artwork as it was. Refresh reloads the canvas version.
+Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, or the `d` attribute of
+an ordinary path that shows its native geometry update the canvas after a brief pause. Invalid XML, an unsupported
+edit, or a change to the drawing while a draft is open leaves the artwork as it was. Refresh reloads the canvas version.
 
 `document.svgSource` returns `{uid, revision, source}`. `document.editSvgSource` accepts the same keys with edited
 source and applies supported changes in one undo step. Use the `data-vc-source-node` markers as supplied so the
-editor can identify the original objects. For a path with multiple fills, edit the `d` attribute on the path marked
-`data-vc-source-path="true"`. The geometry of all its fills updates together. The editor accepts up to 1 MiB of SVG source.
+editor can identify the original objects. For a single visible native fill, edit the `d` attribute on the path carrying
+`data-vc-source-node`. When multiple visible fills produce separate paths, edit the path marked `data-vc-source-path="true"`
+to update their geometry together. A path filled entirely with conic gradients projects wedges or images. Edit its
+path geometry on the canvas. The editor accepts up to 1 MiB of SVG source.
 Actions record the object edits and replay them on their original open drawing.
 
 ### Selection Tools

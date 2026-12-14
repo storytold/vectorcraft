@@ -242,7 +242,7 @@ impl Writer<'_> {
             .map_or(&[][..], |a| a.classes.as_slice())
             .iter()
             .map(String::as_str)
-            .filter(|c| !c.is_empty() && !c.chars().any(|ch| ch.is_control() || matches!(ch, '\u{fffe}' | '\u{ffff}')))
+            .filter(|class| crate::source::valid_class_token(class))
             .collect();
         // SVG Tiny 1.2 has `class` among its core attributes, so every profile writes them.
         if !classes.is_empty() {
