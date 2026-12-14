@@ -174,6 +174,47 @@ mod tests {
     }
 
     #[test]
+    fn a_path_with_multiple_fills_has_one_editable_geometry() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{AppearanceItem, FillLayer};
+
+        let mut session = editing_session();
+        let id = add_named_path(&mut session, "Layered", None);
+        session
+            .edit("Stack fills", |doc, _| {
+                let mut top = FillLayer::new(Paint::solid(Color::rgb8(20, 30, 200)));
+                top.opacity = 0.5;
+                doc.node_mut(id).unwrap().appearance.items = vec![
+                    AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(200, 20, 30)))),
+                    AppearanceItem::Fill(top),
+                ];
+                Ok(())
+            })
+            .unwrap();
+        let appearance = session.doc().unwrap().doc.node(id).unwrap().appearance.clone();
+        let original = session.execute(QUERY, &json!({})).unwrap();
+        let source = original["source"].as_str().unwrap();
+        let old_curve = "C20 10 30 50 50 10";
+        let new_curve = "C20 10 30 70 50 10";
+        assert_eq!(source.matches(old_curve).count(), 2);
+        let editable = source.lines().find(|line| line.contains("data-vc-source-path=")).expect("one path projects the native edit");
+        assert_eq!(source.matches("data-vc-source-path=").count(), 1);
+        let copy = source.lines().find(|line| line.contains(old_curve) && *line != editable).unwrap();
+        let copy_only = source.replacen(copy, &copy.replace(old_curve, new_curve), 1);
+        assert!(session.execute(EDIT, &json!({"uid":original["uid"],"revision":original["revision"],"source":copy_only})).is_err());
+
+        let edited = source.replacen(editable, &editable.replace(old_curve, new_curve), 1).replacen("id=\"Layered\"", "id=\"Renamed\"", 1);
+        assert_eq!(apply_source(&mut session, &original, edited)["changed"], 1);
+        let current = session.execute(QUERY, &json!({})).unwrap();
+        let source = current["source"].as_str().unwrap();
+        assert!(marked_element(source, id).contains("id=\"Renamed\""));
+        assert_eq!(source.matches(new_curve).count(), 2);
+        assert_eq!(session.doc().unwrap().doc.node(id).unwrap().appearance, appearance);
+        session.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(session.execute(QUERY, &json!({})).unwrap()["source"], original["source"]);
+    }
+
+    #[test]
     fn renaming_a_projected_id_preserves_the_other_objects_id_through_undo() {
         let mut session = editing_session();
         let renamed = add_named_path(&mut session, "C", None);

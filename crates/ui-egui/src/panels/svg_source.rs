@@ -128,4 +128,55 @@ mod tests {
         let painted = panel.texts().into_iter().find(|(text, _)| text.contains(FIRST_PATH)).expect("the source is painted");
         assert!(painted.1.intersects(clip), "the painted SVG overlaps the visible editor");
     }
+
+    #[test]
+    fn switching_documents_preserves_pending_and_invalid_svg_drafts() {
+        const SOURCE: &str = "SVG Source";
+        const INPUT: Role = Role::MULTILINE_TEXT_INPUT;
+        let document = |id| {
+            vectorcraft_svg::import(&format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><path id="{id}" d="M10 10 L50 50"/></svg>"#
+            ))
+            .unwrap()
+        };
+        let mut session = Session::new();
+        session.add_document(document("first"), None);
+        session.add_document(document("second"), None);
+        assert!(session.set_active(0));
+        let mut panel = Panel::new(VectorcraftApp::new(session, Default::default()), show);
+        panel.room(egui::vec2(400.0, 360.0)).frame();
+
+        let original = panel.value_role(SOURCE, INPUT).unwrap();
+        let pending = original.replace("id=\"first\"", "id=\"first-edited\"");
+        assert_ne!(pending, original);
+        panel.click_role(SOURCE, INPUT);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(&pending);
+        assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(pending.as_str()));
+
+        assert!(panel.app().session.set_active(1));
+        panel.frame();
+        let other = panel.value_role(SOURCE, INPUT).unwrap();
+        assert!(other.contains("id=\"second\""));
+        let invalid = format!("{other}<unfinished");
+        panel.click_role(SOURCE, INPUT);
+        panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+        panel.type_text(&invalid);
+        panel.advance(0.4);
+        panel.frame();
+        assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(invalid.as_str()));
+
+        assert!(panel.app().session.set_active(0));
+        panel.frame();
+        panel.advance(0.4);
+        panel.frame();
+        let source = panel.app().run("document.svgSource", json!({})).unwrap();
+        assert!(source["source"].as_str().unwrap().contains("id=\"first-edited\""));
+
+        assert!(panel.app().session.set_active(1));
+        panel.frame();
+        assert_eq!(panel.value_role(SOURCE, INPUT).as_deref(), Some(invalid.as_str()));
+        let source = panel.app().run("document.svgSource", json!({})).unwrap();
+        assert_eq!(source["source"].as_str().unwrap(), other);
+    }
 }

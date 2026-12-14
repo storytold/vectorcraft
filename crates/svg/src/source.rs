@@ -239,4 +239,12 @@ mod tests {
         assert!(changes(original, &formatted.replace("> a<", ">a<")).is_err());
         assert!(changes(original, &formatted.replace("<g>", "<g/>").replace("</g>", "")).is_err());
     }
+
+    #[test]
+    fn stylesheet_processing_instructions_are_rejected() {
+        let draft = format!("<?xml-stylesheet type=\"text/css\"?>\n{SOURCE}");
+        assert_eq!(changes(SOURCE, &draft).err().as_deref(), Some("SVG Source cannot apply stylesheet processing instructions"));
+        let comment = format!("<!-- <?xml-stylesheet type=\"text/css\"?> -->\n{SOURCE}");
+        assert!(changes(SOURCE, &comment).unwrap().is_empty());
+    }
 }
