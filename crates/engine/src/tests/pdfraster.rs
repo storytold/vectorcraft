@@ -8,7 +8,7 @@ use craft_geom::{Affine, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, Node, NodeKind, Symbol, TextObject,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, FillLayer, ImageBlob, ImageObject, LiveShape, Node, NodeKind, Symbol, TextObject,
 };
 use vectorcraft_render::{Rendered, Renderer, effects};
 
@@ -125,6 +125,84 @@ fn raster_pass_keeps_layers_and_a_previously_generated_image() {
     let at = (60 * rendered.width as usize + 60) * 4;
     let pixel = &rendered.pixels[at..at + 4];
     assert!(pixel[0] > 240 && pixel[1] < 15 && pixel[2] < 15, "the second pass still reads the first pass's image: {pixel:?}");
+}
+
+fn shadow_passes(d: &Document) -> usize {
+    use crate::cmd::rasterfx::SHADOW_RENDER_PASSES;
+
+    SHADOW_RENDER_PASSES.with(|count| count.set(0));
+    let pdf = crate::cmd::rasterfx::export_pdf(d, &Default::default()).unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    SHADOW_RENDER_PASSES.with(std::cell::Cell::get)
+}
+
+#[test]
+fn pdf_reuses_isolated_shadows_of_integrally_translated_rectangles() {
+    let mut d = Document::new(240.0, 100.0);
+    for x in [10.0, 60.0, 110.0, 160.0] {
+        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
+        add(&mut d, with(n, shadow()));
+    }
+    assert_eq!(shadow_passes(&d), 1);
+    d.raster_effects_ppi = 300.0;
+    assert_eq!(shadow_passes(&d), 4);
+}
+
+fn live_rectangle_shadow_passes(radius: f64) -> usize {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 240, "height": 100})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#4080BF", "defaultsOnly": true})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true, "defaultsOnly": true})).unwrap();
+    let ids = [10, 60, 110, 160].map(|x| {
+        let mut params = json!({"x": x, "y": 10, "width": 24, "height": 24});
+        if radius > 0.0 {
+            params["radius"] = json!(radius);
+        }
+        let result = s.execute("shape.rectangle", &params).unwrap();
+        result["id"].as_u64().unwrap()
+    });
+    s.execute("effect.apply", &json!({"effect": "stylize.dropShadow", "item": null, "ids": ids, "params": shadow().params})).unwrap();
+
+    let d = &s.doc().unwrap().doc;
+    for id in ids {
+        let node = d.node(NodeId(id)).unwrap();
+        let NodeKind::Path { live: Some(live), .. } = &node.kind else { panic!("expected a live rectangle") };
+        assert!(matches!(live.as_ref(), LiveShape::Rectangle { radii, .. } if radii == &[radius; 4]));
+    }
+    shadow_passes(d)
+}
+
+#[test]
+fn pdf_reuses_shadows_of_live_square_rectangles() {
+    assert_eq!(live_rectangle_shadow_passes(0.0), 1);
+}
+
+#[test]
+fn pdf_does_not_reuse_shadows_of_live_rounded_rectangles() {
+    assert_eq!(live_rectangle_shadow_passes(4.0), 4);
+}
+
+#[test]
+fn pdf_does_not_reuse_isolated_shadows_across_colors_phases_or_effects() {
+    let mut d = Document::new(340.0, 100.0);
+    for (x, fill, blur) in [
+        (10.0, Color::rgb(0.25, 0.5, 0.75), 3.0),
+        (60.0, Color::rgb(0.75, 0.5, 0.25), 3.0),
+        (110.5, Color::rgb(0.25, 0.5, 0.75), 3.0),
+        (160.0, Color::rgb(0.25, 0.5, 0.75), 3.0),
+        (210.0, Color::rgb(0.25, 0.5, 0.75), 4.0),
+    ] {
+        let n = rect(&mut d, Rect::new(x, 10.0, x + 24.0, 34.0), fill);
+        let mut effect = shadow();
+        effect.params["blur"] = json!(blur);
+        add(&mut d, with(n, effect));
+    }
+    let n = rect(&mut d, Rect::new(260.0, 10.0, 284.0, 34.0), Color::rgb(0.25, 0.5, 0.75));
+    let mut effect = shadow();
+    effect.params["color"] = json!("#B23F1F");
+    effect.params["shade"] = json!("color");
+    add(&mut d, with(n, effect));
+    assert_eq!(shadow_passes(&d), 5);
 }
 
 #[test]

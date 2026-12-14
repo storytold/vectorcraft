@@ -14,9 +14,10 @@ use craft::ui::layout_components::Row;
 use craft::ui::patterns::preferences::{GroupSpec, PageSpec, PathSetting, PrefValue, PreferencesDraft, PreferencesModel, RowKind, RowSpec};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::GridSize;
+use vectorcraft_doc::{GridSize, Unit};
 use vectorcraft_engine::Prefs;
 use vectorcraft_engine::cmd::prefscmds::{PrefKind, PrefSpec, folder_check, spec};
+use vectorcraft_engine::units::{Measure, named_type_unit};
 
 use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, controls, descriptions, placement, script_access};
 use crate::VectorcraftApp;
@@ -184,9 +185,11 @@ impl Live<'_> {
         matches!(Brightness::parse(self.text_of("uiBrightness")).unwrap_or_default(), Brightness::Dark | Brightness::MediumDark)
     }
 
-    /// Is one of the Units (General, Stroke, Type, East Asian Type) Picas?
+    /// Can the draft or a workspace override supply picas to a length field?
     fn picas_in_use(&self) -> bool {
-        ["unitsGeneral", "unitsStroke", "unitsType", "unitsAsianType"].iter().any(|k| self.text_of(k) == vectorcraft_doc::Unit::Picas.key())
+        let overrides = self.app.session.unit_overrides;
+        [overrides.stroke, overrides.type_size].contains(&Some(Unit::Picas))
+            || ["unitsGeneral", "unitsStroke", "unitsType", "unitsAsianType"].iter().any(|k| self.text_of(k) == Unit::Picas.key())
     }
 
     /// Whether the row `key` acts now: a setting that works only while another allows it is dimmed otherwise.
@@ -325,9 +328,11 @@ impl Live<'_> {
             }
             PrefKind::Length { min, max, measure } => {
                 // In the window's own Units choice, so a change there shows right away.
-                let shown = crate::canvas::rulers::unit_kind(vectorcraft_doc::Unit::named(self.text_of(measure.pref_key())).unwrap_or_default());
+                let name = self.text_of(measure.pref_key());
+                let unit = if measure == Measure::Type { named_type_unit(name) } else { Unit::named(name) };
+                let shown = crate::canvas::rulers::unit_kind(unit.unwrap_or_default());
                 let lengths = LengthUnits::new(UnitKind::Points, shown, PIXELS_PER_INCH);
-                let lengths = crate::fields::bare_points(lengths, self.app.session.prefs.numbers_without_units_are_points);
+                let lengths = crate::fields::bare_points(lengths, self.bool_of("numbersWithoutUnitsArePoints"));
                 RowKind::length(self.num_of(key).unwrap_or(min), min..=max, lengths)
             }
             PrefKind::Int { min, max } => {
