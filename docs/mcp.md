@@ -14898,9 +14898,9 @@ prints. The warnings also give the ids of the area type and type on a path that 
 (objects of the document only, not type in the art of symbols, patterns, brushes, opacity masks or placed documents;
 see [Fitting area type](#fitting-area-type-auto-size-shrink-text-to-fit-overflow)). The warnings of `file.print`
 and `print.preview` list what the job leaves out of the document or prints differently first (art outside the
-imageable area, type in a fallback font, transparency flattened for PostScript). The notes on the options follow: an
-option not applied or applied another way, such as halftone screens, a fixed flatness or copies per sheet that don't
-fit. Each kind keeps the order it is given in.
+imageable area or type in a fallback font). Only the PostScript writer reports when it flattens transparency.
+Notes on settings follow. They describe an option not applied or applied another way, including halftone screens,
+fixed flatness, and copies per sheet that don't fit. Each kind keeps the order it is given in.
 
 ```json
 {"name":"run_command","arguments":{"command":"print.setup","params":{"settings":{"media":"a4","scaling":"fit","marks":{"trim":true}}}}}
@@ -16170,11 +16170,12 @@ current ones): the copies, artboards, paper, orientation, placement, scaling and
 bleed, composite or separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. `print.preview
-{settings?}` lays the job out without printing: `pages`, then one copy's `sheets`, each with its page size, scale, the
+{settings?, format?}` lays the job out without printing: `pages`, then one copy's `sheets`, each with its page size, scale, the
 `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`), plus `tiles`, the
-`inks` of a separation and `warnings`. `file.print {settings?, path?}` writes the job as a print-ready PDF (one page per
-sheet, tile, ink and copy); headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
+`inks` of a separation and `warnings`. The option notes use `format`, which defaults to `pdf` and also accepts `postscript`.
+`file.print {settings?, path?}` writes the job as a print-ready PDF (one page per sheet, tile, ink and copy).
+Headless it answers `dataBase64`. With `maxPages`, the job is composed only when it
 prints at most that many pages, copies counted; with more, `file.print` composes and writes nothing and answers
 `{pages, format}`. A composite job without `skipBlank` that prints its artboards is counted on the artboards before
 its raster effects are rendered. With `spoolerCopies`, for a PDF that goes to a print queue, the PDF holds one copy and

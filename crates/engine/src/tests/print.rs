@@ -71,6 +71,14 @@ fn print_preview_reports_when_postscript_ignores_a_printer_profile() {
         let ignores_profile = warnings.iter().filter_map(Value::as_str).any(|w| w.starts_with("the printer profile converts"));
         assert_eq!(ignores_profile, ignored, "{format} {mode} {profile}: {warnings:?}");
     }
+
+    let params = json!({"format": "postscript", "settings": {"color": {"profile": "unavailable printer profile"}}});
+    let err = s.execute("print.preview", &params).expect_err("an unknown profile is invalid");
+    assert!(err.to_string().contains("color.profile"), "{err}");
+
+    let (_, printed) = print(&mut s, json!({"format": "postscript", "settings": {"color": {"profile": vectorcraft_color::cms::SRGB}}}));
+    let warnings = printed["warnings"].as_array().unwrap();
+    assert_eq!(warnings.iter().filter_map(Value::as_str).filter(|w| w.starts_with("the printer profile converts")).count(), 1);
 }
 
 #[test]
@@ -630,13 +638,15 @@ fn print_preview_shows_reversed_sheets_in_actual_print_order() {
         let expected = if reverse { ["612 792", "792 612"] } else { ["792 612", "612 792"] };
         assert_eq!(pages, [expected[0]; 3].into_iter().chain([expected[1]; 3]).collect::<Vec<_>>());
 
-        let preview = s.execute("print.preview", &json!({"settings": settings})).unwrap();
-        assert_eq!(preview["pages"], printed["pages"]);
-        let sheets = preview["sheets"].as_array().unwrap();
-        assert_eq!(sheets.len(), 2, "preview lists each sheet only once");
-        let sizes =
-            sheets.iter().map(|sheet| format!("{} {}", sheet["width"].as_f64().unwrap(), sheet["height"].as_f64().unwrap())).collect::<Vec<_>>();
-        assert_eq!(sizes, expected, "preview should start with the first printed sheet (reverse={reverse})");
+        for format in ["pdf", "postscript"] {
+            let preview = s.execute("print.preview", &json!({"settings": settings, "format": format})).unwrap();
+            assert_eq!(preview["pages"], printed["pages"]);
+            let sheets = preview["sheets"].as_array().unwrap();
+            assert_eq!(sheets.len(), 2, "preview lists each sheet only once");
+            let sizes: Vec<_> =
+                sheets.iter().map(|sheet| format!("{} {}", sheet["width"].as_f64().unwrap(), sheet["height"].as_f64().unwrap())).collect();
+            assert_eq!(sizes, expected, "{format}: preview should start with the first printed sheet (reverse={reverse})");
+        }
     }
 }
 
