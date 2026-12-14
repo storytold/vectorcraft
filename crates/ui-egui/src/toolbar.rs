@@ -16,7 +16,7 @@ use craft::color_ui::ui::{PaintChip, PaintChipSize};
 use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, TransformGroups, TransformRow, TransformSource};
 use craft::ui::buttons::{ActiveLook, Button, ControlPlace, IconButton, RibbonLook};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, BodyCx, Entry, Gap, Props as _, Show as _, ShowContainer as _, Tracked};
+use craft::ui::contract::{Bind, BodyCx, Entry, Gap, MemoProps, MemoView, Outbox, Props as _, Show as _, ShowContainer as _, Tracked};
 use craft::ui::display::Divider;
 use craft::ui::docking::{DockGrid, GroupAt};
 use craft::ui::form::Field;
@@ -895,32 +895,27 @@ fn quad_bounds(quad: &[Point; 4]) -> craft_geom::Rect {
 /// section hides any of them. The rail draws the rule that parts them from the tools, and they scroll with the tools
 /// in a short rail.
 fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
-    let two = footer.columns > 1;
     let show = app.ui.toolbar_show;
+    let lang = crate::i18n::current();
+    // Each part is replayed while what it reads holds still and nothing reaches it (`MemoView`), so frames that change
+    // none of it, such as the frames of a pointer move over the canvas, do not lay the controls out again. A part the
+    // rail scrolled out of view still runs or replays, as the tool buttons do, so its accessibility nodes stay.
     if show.fill_stroke {
-        crate::panels::rail_proxy(app, ui, footer.columns);
+        crate::panels::proxy_replayed(app, ui, "rail-proxy", footer.columns > 1);
     }
     // Color (the last solid colour), Gradient (the last gradient) and None, as commands, in small chips.
     if show.coloring {
-        let chips = [
-            (tl!("Color (, or Shift+,)"), "paint.lastColor", Paint::solid(app.session.last_solid)),
-            (tl!("Gradient (. or Shift+.)"), "paint.lastGradient", Paint::Gradient(Box::new(app.session.last_gradient.clone()))),
-            (tl!("None (/)"), "paint.none", Paint::None),
-        ];
-        let fallback = crate::panels::srgba(&app.session.last_solid);
-        let mut clicked = None;
-        // A tight gap apart, as the drawing modes, so the three share one line in a one-column rail.
-        Row::new().gap(Gap::Tight).wrap(true).show(ui, |ui, _| {
-            for (label, cmd, paint) in &chips {
-                let shown = Mixed::Same(well_paint(paint, &|_| None));
-                let out =
-                    PaintChip::new(*label, Bind::given(shown), fallback).popover(false).chip_size(PaintChipSize::Swatch).tooltip(*label).show(ui);
-                if let Some(mods) = out.clicked {
-                    clicked = Some((*cmd, mods.cmd));
-                }
-            }
-        });
-        match clicked {
+        let mut clicked = Vec::new();
+        let chips = ColorChips {
+            paints: format!("{:?}\n{:?}", app.session.last_solid, app.session.last_gradient),
+            last_solid: app.session.last_solid,
+            last_gradient: app.session.last_gradient.clone(),
+            color: crate::panels::color_key(),
+            lang,
+            picked: Outbox::new(&mut clicked),
+        };
+        let _ = MemoView::new("rail-color-chips", chips, show_color_chips).shown_out_of_view().show(ui);
+        match clicked.pop() {
             // Cmd/Ctrl-click on Gradient resets the gradient to White, Black.
             Some(("paint.lastGradient", true)) => crate::panels::gradient::reset_to_linear_white_black(app),
             Some((cmd, _)) => {
@@ -929,11 +924,83 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
             None => {}
         }
     }
-    let modes = [
-        (vectorcraft_engine::DrawMode::Normal, "dc-draw-normal", "Draw Normal", "normal"),
-        (vectorcraft_engine::DrawMode::Behind, "dc-draw-behind", "Draw Behind", "behind"),
-        (vectorcraft_engine::DrawMode::Inside, "dc-draw-inside", "Draw Inside", "inside"),
+    let mut run = Vec::new();
+    let current = DRAW_MODES.iter().position(|m| m.0 == app.session.draw_mode);
+    let modes =
+        DrawModes { two: footer.columns > 1, current, draw_mode: show.draw_mode, screen_mode: show.screen_mode, lang, picked: Outbox::new(&mut run) };
+    let _ = MemoView::new("rail-draw-modes", modes, show_draw_modes).shown_out_of_view().show(ui);
+    if let Some((cmd, params)) = run.pop() {
+        app.run(cmd, params).ok();
+    }
+}
+
+/// What the rail's Color, Gradient and None chips show: the last solid color and the last gradient.
+#[derive(MemoProps)]
+struct ColorChips<'a> {
+    /// The last solid color and the last gradient as `Debug` writes them, which differ whenever those differ.
+    paints: String,
+    #[memo_props(covered_by = "paints", reason = "written out in full in paints")]
+    last_solid: vectorcraft_color::Color,
+    #[memo_props(covered_by = "paints", reason = "written out in full in paints")]
+    last_gradient: vectorcraft_color::GradientPaint,
+    /// The color settings the chips convert the paints with (`panels::color_key`).
+    color: u64,
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+    /// The command of the chip clicked in the pass, and whether Cmd/Ctrl was held.
+    picked: Outbox<'a, (&'static str, bool)>,
+}
+
+/// The rail's Color, Gradient and None chips, from [`ColorChips`].
+fn show_color_chips(p: &mut ColorChips<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::CHIP_RUNS.with(|n| n.set(n.get() + 1));
+    let chips = [
+        (tl!("Color (, or Shift+,)"), "paint.lastColor", Paint::solid(p.last_solid)),
+        (tl!("Gradient (. or Shift+.)"), "paint.lastGradient", Paint::Gradient(Box::new(p.last_gradient.clone()))),
+        (tl!("None (/)"), "paint.none", Paint::None),
     ];
+    let fallback = crate::panels::srgba(&p.last_solid);
+    // A tight gap apart, as the drawing modes, so the three share one line in a one-column rail.
+    Row::new().gap(Gap::Tight).wrap(true).show(ui, |ui, _| {
+        for (label, cmd, paint) in &chips {
+            let shown = Mixed::Same(well_paint(paint, &|_| None));
+            let out = PaintChip::new(*label, Bind::given(shown), fallback).popover(false).chip_size(PaintChipSize::Swatch).tooltip(*label).show(ui);
+            if let Some(mods) = out.clicked {
+                p.picked.send((*cmd, mods.cmd));
+            }
+        }
+    });
+}
+
+/// The drawing modes: each mode, its icon, its name and its `view.drawMode` id.
+const DRAW_MODES: [(vectorcraft_engine::DrawMode, &str, &str, &str); 3] = [
+    (vectorcraft_engine::DrawMode::Normal, "dc-draw-normal", "Draw Normal", "normal"),
+    (vectorcraft_engine::DrawMode::Behind, "dc-draw-behind", "Draw Behind", "behind"),
+    (vectorcraft_engine::DrawMode::Inside, "dc-draw-inside", "Draw Inside", "inside"),
+];
+
+/// What the rail's drawing mode and screen mode buttons show.
+#[derive(MemoProps)]
+struct DrawModes<'a> {
+    /// The rail has two columns: each drawing mode shows; in one, only the current one, which cycles them.
+    two: bool,
+    /// The current drawing mode, an index into [`DRAW_MODES`].
+    current: Option<usize>,
+    /// The All Tools drawer shows the drawing modes.
+    draw_mode: bool,
+    /// The All Tools drawer shows Change Screen Mode.
+    screen_mode: bool,
+    #[memo_props(hash = "an interface language: an index into the languages offered")]
+    lang: crate::i18n::Lang,
+    /// The command and params of the button clicked in the pass.
+    picked: Outbox<'a, (&'static str, Value)>,
+}
+
+/// The rail's drawing mode and screen mode buttons, from [`DrawModes`].
+fn show_draw_modes(p: &mut DrawModes<'_>, ui: &mut Ui) {
+    #[cfg(test)]
+    tests::MODE_RUNS.with(|n| n.set(n.get() + 1));
     // `on` is the pressed state of one of the three two-column buttons; the single one-column button has none.
     let mode_button = |ui: &mut Ui, icon: &'static str, name: &str, on: Option<bool>| {
         let tip = format!("{} (Shift+D)", tl!(name));
@@ -944,36 +1011,32 @@ fn bottom_controls(app: &mut VectorcraftApp, ui: &mut Ui, footer: RailFooter) {
         };
         button.show(ui).clicked()
     };
-    let mut run = None;
     // A tight gap apart, as the tools, so two buttons share a line of a two-column rail at either density; a third
     // wraps under them.
     Row::new().gap(Gap::Tight).wrap(true).show(ui, |ui, _| {
-        if show.draw_mode {
-            if two {
+        if p.draw_mode {
+            if p.two {
                 // Each mode one click away.
-                for (mode, icon, name, id) in modes {
-                    if mode_button(ui, icon, name, Some(app.session.draw_mode == mode)) {
-                        run = Some(("view.drawMode", json!({ "mode": id })));
+                for (i, (_, icon, name, id)) in DRAW_MODES.into_iter().enumerate() {
+                    if mode_button(ui, icon, name, Some(p.current == Some(i))) {
+                        p.picked.send(("view.drawMode", json!({ "mode": id })));
                     }
                 }
-            } else if let Some((_, icon, name, _)) = modes.into_iter().find(|m| m.0 == app.session.draw_mode)
+            } else if let Some((_, icon, name, _)) = p.current.and_then(|i| DRAW_MODES.get(i))
                 && mode_button(ui, icon, name, None)
             {
                 // One column: the current mode's button, named for it, which cycles them; it is always the
                 // current mode, so it has no pressed state.
-                run = Some(("view.drawMode", json!({})));
+                p.picked.send(("view.drawMode", json!({})));
             }
         }
-        if show.screen_mode {
+        if p.screen_mode {
             let tip = tl!("Change Screen Mode (F)");
             if IconButton::new(IconId::new("dc-screen-mode")).label(tip).tooltip(tip).show(ui).clicked() {
-                run = Some(("view.screenMode", json!({})));
+                p.picked.send(("view.screenMode", json!({})));
             }
         }
     });
-    if let Some((cmd, params)) = run {
-        app.run(cmd, params).ok();
-    }
 }
 
 /// The Puppet Warp tool's Control bar: Expand (how far the mesh reaches past the art), Show Mesh

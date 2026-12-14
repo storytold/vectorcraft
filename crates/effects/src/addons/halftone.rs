@@ -4,7 +4,8 @@
 //!
 //! The art is sampled from pixels ([`Samples`], drawn by the renderer) once per halftone cell on a
 //! grid turned by the screen angle. AM sizes each cell's shape by its tone; Hybrid keeps the
-//! smallest dots and holes in a share of cells and corners ([`Screening`]). Mono
+//! smallest dots and holes in a share of cells and corners; Scattered has no grid: its round dots
+//! sit at irregular positions and run together into blobs ([`Screening`]). Mono
 //! screens follow lightness in one colour (or, with `fromArt`, each dot takes the art's colour under
 //! it); CMYK screens follow the art's ink amounts (as CMYK output separates it), one screen per ink at
 //! the classic angles, multiplied over each other. The dots can be clipped to the art's outline as
@@ -27,6 +28,8 @@ use vectorcraft_doc::{Appearance, Document, Node, NodeId};
 use crate::catalog::{EffectInfo, Lengths};
 use crate::util::{flag, num, text};
 
+mod scattered;
+
 /// Vector Halftone, the live effect.
 pub const HALFTONE: &str = "addon.color.halftone";
 
@@ -34,6 +37,8 @@ pub const HALFTONE: &str = "addon.color.halftone";
 pub const MAX_CELLS: f64 = 100_000.0;
 /// Most pixels the tone is sampled from.
 pub const MAX_SAMPLE_PIXELS: f64 = 16.0e6;
+/// Sampling stays below the renderer's 32,768-pixel side limit, with room for rounding.
+const MAX_SAMPLE_SIDE: f64 = 32_766.0;
 /// AM omits cell tones below this; shared corners can still contribute ink.
 /// Hybrid snaps highlights before this cutoff.
 const MIN_TONE: f64 = 0.01;
@@ -45,6 +50,12 @@ const ALL_SAMPLES: u16 = 0x1FF;
 pub const MIN_DOT_RANGE: std::ops::RangeInclusive<f64> = 1.0..=20.0;
 /// The `minDot` hybrid screening uses when none is given, in percent of the cell.
 pub const MIN_DOT_DEFAULT: f64 = 10.0;
+/// The `spread` values scattered screening takes, in percent.
+pub const SPREAD_RANGE: std::ops::RangeInclusive<f64> = 0.0..=100.0;
+/// The `spread` scattered screening uses when none is given, in percent.
+pub const SPREAD_DEFAULT: f64 = 50.0;
+/// The largest `seed` scattered screening takes.
+pub const MAX_SEED: u64 = 999_999;
 
 /// How a screen turns tones into dots.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,17 +69,44 @@ pub enum Screening {
     /// threshold per grid point ([`hybrid_threshold`]), so the coverage over an area follows the
     /// tone.
     Hybrid { min_dot: f64 },
+    /// Round dots at irregular positions, about one per cell area, that join into blobs as the tone
+    /// rises ([`scattered`]). The dot shape and the screen angle are not read. `spread` (0..1) is how
+    /// readily neighbors join, and `seed` picks the positions; each screen has its own.
+    Scattered { spread: f64, seed: u64 },
+}
+
+/// What the screenings read besides the tones, as the parameters give them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreeningSettings {
+    /// [`Screening::Hybrid`]'s smallest dot, in percent of the cell ([`MIN_DOT_RANGE`]).
+    pub min_dot: f64,
+    /// [`Screening::Scattered`]'s spread, in percent ([`SPREAD_RANGE`]).
+    pub spread: f64,
+    /// [`Screening::Scattered`]'s seed, up to [`MAX_SEED`].
+    pub seed: u64,
+}
+
+impl Default for ScreeningSettings {
+    fn default() -> Self {
+        Self { min_dot: MIN_DOT_DEFAULT, spread: SPREAD_DEFAULT, seed: 0 }
+    }
 }
 
 impl Screening {
-    /// The screening `name` names (`am` or `hybrid`, in any letter case), with the smallest dot
-    /// `min_dot` in percent of the cell for `hybrid`. `None` for an unknown name, or for `hybrid`
-    /// with a `min_dot` outside [`MIN_DOT_RANGE`]; `am` does not read `min_dot`.
-    pub fn parse(name: &str, min_dot: f64) -> Option<Self> {
-        if name.eq_ignore_ascii_case("am") {
-            return Some(Screening::Am);
+    /// The ids [`Self::parse`] takes.
+    pub const NAMES: [&str; 3] = ["am", "hybrid", "scattered"];
+
+    /// The screening `name` names ([`Self::NAMES`], in any letter case) with those of `settings` it
+    /// reads: `hybrid` the smallest dot, `scattered` the spread and the seed. `None` for an unknown
+    /// name, or when a setting it reads is out of range.
+    pub fn parse(name: &str, settings: ScreeningSettings) -> Option<Self> {
+        let ScreeningSettings { min_dot, spread, seed } = settings;
+        match name.to_ascii_lowercase().as_str() {
+            "am" => Some(Screening::Am),
+            "hybrid" => MIN_DOT_RANGE.contains(&min_dot).then_some(Screening::Hybrid { min_dot: min_dot / 100.0 }),
+            "scattered" => (SPREAD_RANGE.contains(&spread) && seed <= MAX_SEED).then_some(Screening::Scattered { spread: spread / 100.0, seed }),
+            _ => None,
         }
-        (name.eq_ignore_ascii_case("hybrid") && MIN_DOT_RANGE.contains(&min_dot)).then_some(Screening::Hybrid { min_dot: min_dot / 100.0 })
     }
 }
 
@@ -88,8 +126,8 @@ pub(crate) fn catalog() -> Vec<EffectInfo> {
         id: HALFTONE,
         label: "Vector Halftone…",
         menu: &["Effect", "Color Effects"],
-        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening from 1% up to full tone circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; euclidean: round dots that flatten into diamonds from 39% and meet corner to corner at 50%, then light holes, diamonds at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the surrounding cells, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; with AM at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the surrounding cells are at full tone too), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline), screening: \"am\"|\"hybrid\" (am: every cell's dot sized by its tone; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; effect.apply and effect.setParams refuse an unknown screening), minDot: percent of the cell 1..20 (10; the smallest dot or hole hybrid screening draws)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
-        defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true, "screening": "am", "minDot": MIN_DOT_DEFAULT}),
+        params: "{shape: \"circle\"|\"ellipse\"|\"square\"|\"diamond\"|\"line\"|\"euclidean\"|\"elliptical\"|\"merging\" (circle; with AM screening from 1% up to full tone circle, ellipse and diamond dots stay inside their cell, sized to preserve the tone's coverage; below 1% these three shapes draw no dot; euclidean: round dots that flatten into diamonds from 39% and meet corner to corner at 50%, then light holes, diamonds at first and round from 61%; elliptical: long dots that join into chains at 40% and on all sides at 60%, then long holes; merging: round dots that touch at the middle of each side at 78.5%, then merge along the sides toward each corner past touching (a little over 78.5%; a corner's tone is the mean of the surrounding cells, with clip only those that reach into the art, when any does), leaving curved holes on the corners that shrink to points; with AM at full tone every shape but line is the cell's square, for euclidean, elliptical and merging once the surrounding cells are at full tone too), style: \"custom\"|\"grid\"|\"gridAngle\"|\"gridDots\"|\"gridDotsAngle\"|\"mergingDots\"|\"mergingDotsAngle\"|\"gridEllipses\"|\"gridEllipsesAngle\"|\"gridSquares\"|\"gridSquaresAngle\"|\"gridDiamonds\"|\"gridDiamondsAngle\"|\"gridLines\"|\"gridLinesAngle\"|\"gridChains\"|\"gridChainsAngle\" (custom; a named style sets the shape and angle over the stored ones: grid euclidean, gridDots circle, mergingDots merging, gridEllipses ellipse, gridSquares square, gridDiamonds diamond, gridLines line and gridChains elliptical, each at 0°, and the same name ending in Angle at 45°; effect.apply and effect.setParams refuse an unknown style), frequency: lines per inch 1..300 (20), angle: deg (45; CMYK: the black screen's, cyan −30°, magenta +30°, yellow −45° from it), mode: \"mono\"|\"cmyk\" (mono), color: mono dot colour (\"#000000\"), fromArt: bool (false; mono: each dot takes the art's colour under it), invert: bool (false; dots for light tones), clip: bool (true; the dots clipped to the art's outline), screening: \"am\"|\"hybrid\"|\"scattered\" (am: every cell's dot sized by its tone; hybrid: below minDot dots keep that size and fewer cells get one, and above 100 − minDot the light holes keep that size and fewer corners get one, so the coverage still follows the tone; circle, ellipse, diamond, euclidean, elliptical and merging only, square and line screen as am; scattered: round dots at irregular positions, about one per cell, that run together into blobs with round necks as the tone rises, the coverage over an area following the tone; shape, style and angle are not used, and each CMYK screen has its own positions; effect.apply and effect.setParams refuse an unknown screening), minDot: percent of the cell 1..20 (10; the smallest dot or hole hybrid screening draws), spread: percent 0..100 (50; how readily scattered dots run together, from dots that join only where they touch to heavy blobs), seed: whole number 0..999999 (0; picks the positions of scattered dots)} draws the object as vector halftone dots sized by its tone, as object.vectorHalftone makes them (CMYK screens multiply); the object is sampled as drawn with its other effects; at most 100000 cells per screen, past that the object draws as it is",
+        defaults: json!({"shape": "circle", "style": "custom", "frequency": 20.0, "angle": 45.0, "mode": "mono", "color": "#000000", "fromArt": false, "invert": false, "clip": true, "screening": "am", "minDot": MIN_DOT_DEFAULT, "spread": SPREAD_DEFAULT, "seed": 0}),
         raster: false,
         lengths: Lengths::default(),
     }]
@@ -905,10 +943,14 @@ impl Halftone {
             from_art: flag(p, "fromArt", false),
             invert: flag(p, "invert", false),
             clip: flag(p, "clip", true),
-            // An unknown screening draws as AM; a hybrid `minDot` is brought into range.
+            // An unknown screening draws as AM; the settings are brought into range.
             screening: Screening::parse(
                 text(p, "screening", "am"),
-                num(p, "minDot", MIN_DOT_DEFAULT).clamp(*MIN_DOT_RANGE.start(), *MIN_DOT_RANGE.end()),
+                ScreeningSettings {
+                    min_dot: num(p, "minDot", MIN_DOT_DEFAULT).clamp(*MIN_DOT_RANGE.start(), *MIN_DOT_RANGE.end()),
+                    spread: num(p, "spread", SPREAD_DEFAULT).clamp(*SPREAD_RANGE.start(), *SPREAD_RANGE.end()),
+                    seed: (num(p, "seed", 0.0).max(0.0) as u64).min(MAX_SEED),
+                },
             )
             .unwrap_or(Screening::Am),
         }
@@ -919,20 +961,39 @@ impl Halftone {
         72.0 / self.frequency
     }
 
+    /// Whether [`Screening::Scattered`] can't place dots over `bounds`: its dots are placed in
+    /// numbered cells, which no longer tell apart past [`scattered::FARTHEST`].
+    pub fn too_far(&self, bounds: Rect) -> bool {
+        matches!(self.screening, Screening::Scattered { .. })
+            && [bounds.x0, bounds.y0, bounds.x1, bounds.y1].iter().any(|v| v.abs() / self.cell() > scattered::FARTHEST)
+    }
+
     /// Where the art over `bounds` is sampled and at how many pixels per point: about four pixels per
-    /// cell, at most [`MAX_SAMPLE_PIXELS`]. `None` when `bounds` have no area or the grid turned by
-    /// the screen angle would have more than [`MAX_CELLS`] cells.
+    /// cell, at most [`MAX_SAMPLE_PIXELS`] pixels in total and within the renderer's side limit,
+    /// including padding. `None` when `bounds` have no area, the screen would have more than
+    /// [`MAX_CELLS`] cells, or they are [`Self::too_far`]. Scattered counts its
+    /// padded whole cells; the other screenings use the largest rotated-grid estimate.
     pub fn plan(&self, bounds: Rect) -> Option<(Rect, f64)> {
         let cell = self.cell();
         if !(bounds.width() > 0.0 && bounds.height() > 0.0 && bounds.area().is_finite()) {
             return None;
         }
-        // The grid turned by the screen angle covers at most (w + h)² / 2.
-        if (bounds.width() + bounds.height()).powi(2) / 2.0 / (cell * cell) > MAX_CELLS {
+        let cells = if matches!(self.screening, Screening::Scattered { .. }) {
+            scattered::cell_count(bounds, cell)
+        } else {
+            // The grid turned by the screen angle covers at most (w + h)² / 2.
+            (bounds.width() + bounds.height()).powi(2) / 2.0 / (cell * cell)
+        };
+        if cells > MAX_CELLS {
             return None;
         }
-        let scale = (4.0 / cell).min((MAX_SAMPLE_PIXELS / bounds.area()).sqrt()).clamp(0.01, 16.0);
-        Some((bounds.inflate(cell, cell), scale))
+        if self.too_far(bounds) {
+            return None;
+        }
+        let region = bounds.inflate(cell, cell);
+        let scale =
+            (4.0 / cell).clamp(0.01, 16.0).min((MAX_SAMPLE_PIXELS / region.area()).sqrt()).min(MAX_SAMPLE_SIDE / region.width().max(region.height()));
+        Some((region, scale))
     }
 
     /// The screens, bottom to top.
@@ -951,8 +1012,12 @@ impl Halftone {
     }
 
     /// The dots of the art `samples` show over `bounds`, one path per ink (per colour with
-    /// `fromArt`) in paint order, each clipped to `outline` when given, and how many dots there are.
+    /// `fromArt`) in paint order, each clipped to `outline` when given, and how many dots there are
+    /// (with [`Screening::Scattered`], dots that have run together count as one).
     pub fn layers(&self, samples: &Samples, bounds: Rect, outline: Option<&(BezPath, FillRule)>) -> (Vec<(PathData, Color)>, usize) {
+        if let Screening::Scattered { spread, seed } = self.screening {
+            return self.scattered_layers(samples, bounds, outline, spread, seed);
+        }
         let cell = self.cell();
         let mut layers = vec![];
         let mut count = 0;
@@ -966,8 +1031,7 @@ impl Halftone {
                     by_color.entry(samples.cell_color(c, cell, rot, mask)).or_default().push(dot);
                 }
                 for (rgb, dots) in by_color {
-                    let [r, g, b] = rgb.map(|v| (f64::from(v) / COLOR_LEVELS) as f32);
-                    layers.push((merged(dots, outline), Color::rgb(r, g, b)));
+                    layers.push((merged(dots, outline), art_color(rgb)));
                 }
             } else {
                 layers.push((merged(dots.into_iter().map(|d| d.0).collect(), outline), sc.paint));
@@ -976,6 +1040,43 @@ impl Halftone {
         layers.retain(|(path, _)| !path.is_empty());
         (layers, count)
     }
+
+    /// [`Self::layers`] with [`Screening::Scattered`], making up to four screens together
+    /// according to their padded candidate scratch memory.
+    fn scattered_layers(
+        &self,
+        samples: &Samples,
+        bounds: Rect,
+        outline: Option<&(BezPath, FillRule)>,
+        spread: f64,
+        seed: u64,
+    ) -> (Vec<(PathData, Color)>, usize) {
+        let colors = self.mono && self.from_art;
+        let radii = scattered::Radii::of(spread);
+        let make = |sc: &Screen| {
+            let screen = scattered::Screen { cell: self.cell(), channel: sc.channel, radii: &radii, seed, outline, colors };
+            let ink = screen.ink(samples, bounds);
+            if !colors {
+                return (vec![(merged(ink.shapes.into_iter().map(|s| s.0).collect(), outline), sc.paint)], ink.count);
+            }
+            let mut by_color: BTreeMap<[u8; 3], Vec<PathData>> = BTreeMap::new();
+            for (shape, color) in ink.shapes {
+                by_color.entry(color).or_default().push(shape);
+            }
+            (by_color.into_iter().map(|(rgb, shapes)| (merged(shapes, outline), art_color(rgb))).collect(), ink.count)
+        };
+        let at_once = scattered::batch_size(bounds, self.cell());
+        let made: Vec<(Vec<(PathData, Color)>, usize)> =
+            self.screens().chunks(at_once).flat_map(|screens| vectorcraft_trace::parallel_map(screens, make)).collect();
+        let count = made.iter().map(|m| m.1).sum();
+        (made.into_iter().flat_map(|m| m.0).filter(|(path, _)| !path.is_empty()).collect(), count)
+    }
+}
+
+/// The color [`Samples::cell_color`] gives as `rgb`.
+fn art_color(rgb: [u8; 3]) -> Color {
+    let [r, g, b] = rgb.map(|v| (f64::from(v) / COLOR_LEVELS) as f32);
+    Color::rgb(r, g, b)
 }
 
 /// Which sample points of a screen's cells lie inside an outline: the outline turned into screen
@@ -1328,7 +1429,7 @@ mod tests {
         (Samples::new(px, (w, hh), region, scale, true, h.invert).unwrap(), b)
     }
 
-    fn effect(params: Value) -> Node {
+    pub(super) fn effect(params: Value) -> Node {
         let mut n = Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
         n.appearance.effects.push(Effect { id: HALFTONE.into(), params, visible: true });
         n
@@ -1832,7 +1933,7 @@ mod tests {
 
     /// Samples of a ramp across x, from tone `from` at the left of `w` points to `to` at the right,
     /// over a `w` × 24 point region, and bounds inside it.
-    fn ramp(w: f64, from: f64, to: f64) -> (Samples, Rect) {
+    pub(super) fn ramp(w: f64, from: f64, to: f64) -> (Samples, Rect) {
         let scale = 8.0;
         let (pw, ph) = ((w * scale) as usize, (24.0 * scale) as usize);
         let mut px = vec![255u8; pw * ph * 4];
@@ -1925,7 +2026,7 @@ mod tests {
 
     /// Samples of the art at tone `tone` on white where `art` holds, over the region `h` plans for
     /// `bounds`.
-    fn flat_art(bounds: Rect, tone: f64, h: &Halftone, art: impl Fn(Point) -> bool) -> Samples {
+    pub(super) fn flat_art(bounds: Rect, tone: f64, h: &Halftone, art: impl Fn(Point) -> bool) -> Samples {
         let (region, scale) = h.plan(bounds).unwrap();
         let (w, hh) = ((region.width() * scale).round() as usize, (region.height() * scale).round() as usize);
         let mut px = vec![255u8; w * hh * 4];
@@ -1937,16 +2038,16 @@ mod tests {
                 }
             }
         }
-        Samples::new(px, (w, hh), region, scale, true, false).unwrap()
+        Samples::new(px, (w, hh), region, scale, true, h.invert).unwrap()
     }
 
     /// The area of `path` inside `window`.
-    fn dark_in(path: &PathData, window: Rect) -> f64 {
+    pub(super) fn dark_in(path: &PathData, window: Rect) -> f64 {
         dark_within(path, &shapes::rectangle(window))
     }
 
     /// The area of `path` inside the closed path `window`.
-    fn dark_within(path: &PathData, window: &PathData) -> f64 {
+    pub(super) fn dark_within(path: &PathData, window: &PathData) -> f64 {
         po::boolean(path, FillRule::NonZero, window, FillRule::NonZero, BoolOp::Intersect).to_bezpath().area().abs()
     }
 
@@ -2454,7 +2555,8 @@ mod tests {
         assert_eq!(of(json!({"screening": "hybrid", "minDot": 60})), Screening::Hybrid { min_dot: 0.2 });
         assert_eq!(of(json!({"screening": "hybrid", "minDot": 0})), Screening::Hybrid { min_dot: 0.01 });
         assert_eq!(of(json!({"screening": "fm", "minDot": 15})), Screening::Am);
-        assert_eq!(Screening::parse("hybrid", 25.0), None);
-        assert_eq!(Screening::parse("am", 25.0), Some(Screening::Am));
+        let wide = ScreeningSettings { min_dot: 25.0, ..Default::default() };
+        assert_eq!(Screening::parse("hybrid", wide), None);
+        assert_eq!(Screening::parse("am", wide), Some(Screening::Am));
     }
 }
