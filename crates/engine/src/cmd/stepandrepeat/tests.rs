@@ -271,6 +271,47 @@ fn a_cut_contour_stays_grouped_with_its_artwork_in_every_copy() {
 }
 
 #[test]
+fn alternating_tapered_contours_nest_with_the_requested_clearance() {
+    use craft_geom::kurbo::{ParamCurve as _, ParamCurveNearest as _};
+    use craft_geom::{PathData, Point, SubPath};
+
+    let (mut s, cut) = setup();
+    let contour =
+        PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(80.0, 0.0), Point::new(60.0, 100.0), Point::new(20.0, 100.0)], true));
+    s.edit("Tapered cut fixture", |doc, _| {
+        let node = doc.node_mut(NodeId(cut)).unwrap();
+        let vectorcraft_doc::NodeKind::Path { path, live, .. } = &mut node.kind else { panic!("a path") };
+        *path = contour;
+        *live = None;
+        Ok(())
+    })
+    .unwrap();
+    let r = s.execute(CMD, &json!({"rows": 2, "columns": 3, "gap": 36, "cutId": cut, "spacing": "contour", "rotate": "columns"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let cuts: Vec<_> =
+        r["ids"].as_array().unwrap().iter().map(|id| doc.node(NodeId(id.as_u64().unwrap())).unwrap().path_data().unwrap().to_bezpath()).collect();
+    let distance = |i: usize, j: usize| {
+        let mut near = f64::INFINITY;
+        for a in cuts[i].segments() {
+            for b in cuts[j].segments() {
+                for point in [a.start(), a.end()] {
+                    near = near.min(b.nearest(point, 1e-8).distance_sq);
+                }
+                for point in [b.start(), b.end()] {
+                    near = near.min(a.nearest(point, 1e-8).distance_sq);
+                }
+            }
+        }
+        near.sqrt()
+    };
+    assert!((distance(0, 1) - 36.0).abs() < 1e-6, "the measured contour clearance is {}", distance(0, 1));
+    assert!((distance(1, 2) - 36.0).abs() < 1e-6, "the other half-turn pair also keeps exactly 36 points");
+    assert!(distance(1, 3) >= 36.0 - 1e-6, "diagonal neighbors keep the clearance");
+    let box_of = |index: usize| bounds(&s, r["ids"][index].as_u64().unwrap());
+    assert!(box_of(1).0 - box_of(0).0 < 116.0, "the tapered contours nest closer than their boxes");
+}
+
+#[test]
 fn rejects_bad_params_and_a_selection_that_does_not_fit() {
     let (mut s, _) = setup();
     assert!(s.execute(CMD, &json!({"rows": 0})).is_err());

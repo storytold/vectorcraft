@@ -4,7 +4,7 @@
 //!
 //! Fields: `rows`, `columns`, `gapX`, `gapY` (pt), `margin` (pt), `fill` (as many as fit the
 //! artboard), `rotate` (`none`, `columns` or `rows`), `cutId` (an object of the selection, or
-//! empty for the selection itself).
+//! empty for the selection itself), and `spacing` (bounds or actual cut contour).
 
 use craft::ui::contract::Bind;
 use craft::ui::dialog::DialogId;
@@ -83,6 +83,14 @@ fn rows(lengths: LengthUnits, cuts: Vec<(String, Label)>) -> Vec<Param> {
         len("gapX", tl!("Horizontal Gap")),
         len("gapY", tl!("Vertical Gap")),
         Param::new("cutId", tl!("Cut Path"), ParamKind::choice(cuts, Some(String::new()))),
+        Param::new(
+            "spacing",
+            tl!("Measure Gaps Between"),
+            ParamKind::choice(
+                vec![("bounds".into(), Label::from(tl!("Bounds"))), ("contour".into(), Label::from(tl!("Cut Contours")))],
+                Some("bounds".into()),
+            ),
+        ),
         Param::new("fill", tl!("Fill the Artboard"), ParamKind::bool(false)),
         len("margin", tl!("Margin")).enabled_when("fill", true),
         Param::new(
@@ -109,6 +117,7 @@ pub fn fields() -> DialogFields {
         ("margin", FieldValue::Number(0.0)),
         ("fill", FieldValue::Bool(false)),
         ("cutId", FieldValue::Text(String::new())),
+        ("spacing", FieldValue::Text("bounds".into())),
         ("rotate", FieldValue::Text("none".into())),
     ])
 }
@@ -128,6 +137,9 @@ fn params(f: &DialogFields) -> Value {
     p.insert("rotate".into(), json!(f.text("rotate").unwrap_or("none")));
     if let Some(id) = f.text("cutId").and_then(|t| t.parse::<u64>().ok()) {
         p.insert("cutId".into(), json!(id));
+    }
+    if f.text("spacing") == Some("contour") {
+        p.insert("spacing".into(), json!("contour"));
     }
     Value::Object(p)
 }
