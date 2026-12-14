@@ -2574,6 +2574,42 @@ fn confirming_eyedropper_options_preserves_a_staged_flag_in_the_same_tree() {
     assert_eq!(prefs["eyedropper"]["pickUp"]["paragraph"], paragraph);
 }
 
+/// OK with `pickUp: true` turns on every flag, including a flag that a command turned off while the dialog was open.
+/// The Preferences draft also records the whole branch.
+#[test]
+fn confirming_eyedropper_options_applies_a_whole_branch_assignment() {
+    let mut a = app();
+    a.run("eyedropper.setOptions", json!({"pickUp": true})).unwrap();
+    let all_enabled = a.session.prefs.to_json()["eyedropper"]["pickUp"].clone();
+    a.run("eyedropper.setOptions", json!({"pickUp": {"paragraph": false}})).unwrap();
+    open(&mut a, Some("General"));
+    set_field(&mut a, "eyedropper", json!({"pickUp": {"character": false}})).unwrap();
+    open_options_dialog(&mut a, "openEyedropperOptions");
+    a.run("eyedropper.setOptions", json!({"pickUp": {"character": false}})).unwrap();
+
+    answer_options_dialog(&mut a, Some(("pickUp", json!(true))));
+    assert_eq!(a.session.prefs.to_json()["eyedropper"]["pickUp"], all_enabled);
+    assert_eq!(field(&a, "eyedropper")["pickUp"], all_enabled);
+}
+
+/// An empty object at a boolean flag makes automation confirmation return an error and keeps Eyedropper Options open.
+#[test]
+fn confirming_eyedropper_options_rejects_an_empty_object_at_a_flag() {
+    let mut a = app();
+    open(&mut a, Some("General"));
+    open_options_dialog(&mut a, "openEyedropperOptions");
+    let before = a.session.prefs.to_json()["eyedropper"].clone();
+    let ctx = a.ui_ctx.clone().unwrap();
+    let w = a.prefs.as_mut().unwrap();
+    let id = w.options_asked.as_ref().unwrap().id;
+    w.nested.set_json_field(&ctx, id, "pickUp", json!({"character": {}})).unwrap();
+
+    let r = crate::testing::control_reply(&mut a, "ui.dialog.confirm", json!({}));
+    assert_eq!(r["ok"], false, "an object at a boolean flag returns an error: {r}");
+    assert!(a.prefs.as_ref().unwrap().nested.stack().contains(id));
+    assert_eq!(a.session.prefs.to_json()["eyedropper"], before);
+}
+
 /// OK in Preferences applies its staged field and keeps a later command's edit of the field the options dialog applied.
 #[test]
 fn confirming_preferences_preserves_a_later_edit_to_an_applied_option() {
@@ -2623,6 +2659,27 @@ fn an_options_dialog_takes_automation_and_wins_over_a_pending_reset() {
     assert_eq!(a.session.prefs.to_json()["pixelSnap"]["drawing"], json!(!on), "the dialog's option wins over the reset");
     assert_eq!(a.session.prefs.to_json()["pixelSnap"]["moving"], Prefs::default().to_json()["pixelSnap"]["moving"]);
     assert_eq!(a.session.prefs.keyboard_increment, Prefs::default().keyboard_increment, "the reset applies to the rest");
+}
+
+/// OK in an options dialog keeps the field it changed over a pending Reset All Preferences, even when a command set the
+/// same value while the dialog was open, so its OK changes no live option. The other fields still reset.
+#[test]
+fn an_options_dialog_clears_a_pending_reset_for_a_field_already_set() {
+    let mut a = app();
+    a.run("prefs.set", json!({"key": "pixelSnap", "value": {"drawing": true, "moving": false}})).unwrap();
+    open(&mut a, Some("Smart Guides"));
+    reset_preferences(&mut a, PromptChoice::Proceed);
+    open_options_dialog(&mut a, "openPixelSnapOptions");
+    a.run("prefs.set", json!({"key": "pixelSnap", "value": {"drawing": false}})).unwrap();
+    let live = a.session.prefs.to_json()["pixelSnap"].clone();
+
+    answer_options_dialog(&mut a, Some(("drawing", json!(false))));
+    assert_eq!(a.session.prefs.to_json()["pixelSnap"], live, "the dialog leaves the live options unchanged");
+    confirm(&mut a).unwrap();
+
+    let prefs = a.session.prefs.to_json();
+    assert_eq!(prefs["pixelSnap"]["drawing"], false, "the accepted value survives the reset");
+    assert_eq!(prefs["pixelSnap"]["moving"], Prefs::default().to_json()["pixelSnap"]["moving"], "the other field still resets");
 }
 
 /// OK in an options dialog with the values it opened with runs nothing; OK with a changed value runs its command once.

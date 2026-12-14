@@ -22,7 +22,7 @@ use vectorcraft_engine::units::{Measure, named_type_unit};
 
 use super::{APP_TITLE_BAR_SHOWN, PrefsWindow, UI_FIELDS, descriptions, placement, script_access};
 use crate::VectorcraftApp;
-use crate::dialogs::host::HeldOk;
+use crate::dialogs::{form, host::HeldOk};
 use crate::i18n::{Lang, LangExt as _};
 use craft::color_ui::ui::ColorPickerDialog;
 use craft::ui::dialog::{DialogId, DialogResult, PromptChoice, StandardPrompt};
@@ -68,6 +68,7 @@ pub(super) const OPTION_DIALOGS: &[(&str, &str, &str)] = &[
 /// The options dialog a row's button opened over the window.
 pub(super) struct OptionsAsked {
     pub(super) id: DialogId,
+    group: &'static str,
     /// The values it opened with: OK with the same values runs nothing.
     opening: DialogFields,
     /// What its OK runs.
@@ -96,6 +97,34 @@ fn overlay_group_changes(target: &mut Value, before: Option<&Value>, after: &Val
                 overlay_group_changes(target.entry(key.clone()).or_insert(Value::Null), old, value);
             }
         }
+    }
+}
+
+/// Compares submitted fields recursively where both values are objects.
+/// For any other difference, returns the submitted value unchanged.
+fn option_changes(opening: Option<&Value>, answer: &Value) -> Option<Value> {
+    if opening == Some(answer) {
+        return None;
+    }
+    let (Some(Value::Object(opening)), Value::Object(fields)) = (opening, answer) else {
+        return Some(answer.clone());
+    };
+    let changes: Map<_, _> =
+        fields.iter().filter_map(|(key, value)| option_changes(opening.get(key), value).map(|change| (key.clone(), change))).collect();
+    (!changes.is_empty()).then_some(Value::Object(changes))
+}
+
+/// Removes the fields named in `changes`. An object change names fields within the stored object.
+fn remove_option_changes(value: &mut Value, changes: &Value) {
+    if let Value::Object(fields) = value {
+        fields.retain(|key, value| match changes.get(key) {
+            Some(change) if change.is_object() && value.is_object() => {
+                remove_option_changes(value, change);
+                true
+            }
+            Some(_) => false,
+            None => true,
+        });
     }
 }
 
@@ -449,41 +478,42 @@ impl Live<'_> {
         let _ = self.take_options_answer();
     }
 
-    /// Opens the options dialog of the row `key` ([`OPTION_DIALOGS`]) over the window, once.
+    /// Opens the options dialog for `key` over Preferences and records its preference group and opening fields.
     pub(super) fn open_options(&mut self, key: &str) {
         if self.w.options_asked.as_ref().is_some_and(|asked| self.w.nested.stack().contains(asked.id)) {
             return;
         }
         let Some(ctx) = self.app.ui_ctx.clone() else { return };
         use crate::dialogs::{eyedropper, glyph_snap_options, pathfinder_options, perspective_options, pixel_snap_options};
-        let opened = match key {
-            "openEyedropperOptions" => Some(eyedropper::dialog(self.app, &ctx)),
-            "openPathfinderOptions" => Some(pathfinder_options::dialog(self.app, &ctx)),
-            "openPerspectiveGridOptions" => perspective_options::dialog(self.app, &ctx),
-            "openPixelSnapOptions" => Some(pixel_snap_options::dialog(self.app, &ctx)),
-            "openGlyphSnapOptions" => Some(glyph_snap_options::dialog(self.app, &ctx)),
-            _ => None,
+        let (group, opened) = match key {
+            "openEyedropperOptions" => ("eyedropper", Some(eyedropper::dialog(self.app, &ctx))),
+            "openPathfinderOptions" => ("pathfinder", Some(pathfinder_options::dialog(self.app, &ctx))),
+            "openPerspectiveGridOptions" => ("perspectiveWidget", perspective_options::dialog(self.app, &ctx)),
+            "openPixelSnapOptions" => ("pixelSnap", Some(pixel_snap_options::dialog(self.app, &ctx))),
+            "openGlyphSnapOptions" => ("glyphSnap", Some(glyph_snap_options::dialog(self.app, &ctx))),
+            _ => return,
         };
         if let Some((dialog, ok)) = opened {
             let opening = dialog.fields().clone();
             let id = self.w.nested.open(dialog.instance("preferences").held_ok());
-            self.w.options_asked = Some(OptionsAsked { id, opening, ok });
+            self.w.options_asked = Some(OptionsAsked { id, group, opening, ok });
         }
     }
 
-    /// The answer of the open options dialog: OK with changed values applies them, and a refusal keeps the dialog open
-    /// with the reason. The options it changed then show in the draft as they are now, replacing a pending reset of
-    /// them, so OK in Preferences keeps them; the window's other changes stay as they were. Returns the verdict of
-    /// the OK it ran, or `None` when no OK was filed.
+    /// Sends changed fields to the options command and copies the accepted values into the Preferences draft.
+    /// A command error keeps the dialog open with the reason. Returns the result, or `None` if there is no OK to process.
     pub(super) fn take_options_answer(&mut self) -> Option<Result<(), String>> {
         let mut asked = self.w.options_asked.take()?;
         let id = asked.id;
-        let verdict = self.w.nested.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_ok).map(|answer| {
-            let before = self.app.session.prefs.to_json();
-            let verdict = if answer.fields == asked.opening { Ok(()) } else { (asked.ok)(self.app, &answer) };
-            if verdict.is_ok() {
-                self.merge_options(&before, &self.app.session.prefs.to_json());
-            }
+        let verdict = self.w.nested.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_ok).map(|mut answer| {
+            let opening = Value::Object(form::json_of(&[], &asked.opening));
+            let accepted = Value::Object(form::json_of(&[], &answer.fields));
+            let verdict = if let Some(Value::Object(changes)) = option_changes(Some(&opening), &accepted) {
+                answer.fields = form::fields_of(&[], &changes);
+                (asked.ok)(self.app, &answer).map(|()| self.merge_options(asked.group, &Value::Object(changes)))
+            } else {
+                Ok(())
+            };
             if let Some(dialog) = self.w.nested.get_mut_by_id::<HostedParamDialog>(id) {
                 dialog.answer_ok(verdict.clone().map_err(Into::into));
             }
@@ -495,32 +525,21 @@ impl Live<'_> {
         verdict
     }
 
-    /// Puts the leaves an options dialog changed (`before` to `after`) into the draft and its baselines. Other
-    /// staged leaves stay in the draft, including defaults staged by Reset All Preferences.
-    fn merge_options(&mut self, before: &Value, after: &Value) {
-        for &key in PREF_GROUPS {
-            let (Some(new), Some(mut draft)) = (after.get(key), self.w.draft.get::<Value>(key)) else {
-                continue;
-            };
-            let old = before.get(key);
-            if old == Some(new) {
-                continue;
-            }
-            if self.w.edited(key) {
-                // For a group set in the window, every supplied leaf is staged, even one equal to the live value.
-                let mut source = if self.w.touched.remove(key) { Value::Null } else { self.w.source.get::<Value>(key).unwrap_or_default() };
-                overlay_group_changes(&mut draft, old, new);
-                overlay_group_changes(&mut source, old, new);
-                if draft != source {
-                    self.w.draft.set(key, &draft);
-                    self.w.source.set(key, &source);
-                    self.w.opened.set(key, &source);
-                    continue;
-                }
-            }
-            self.w.read(key, new);
-            self.w.opened.set(key, new);
-        }
+    /// Copies the stored values of edited fields and whole-branch assignments into the draft and its baselines.
+    /// Other staged fields, including defaults staged by Reset All Preferences, remain staged.
+    fn merge_options(&mut self, key: &str, changes: &Value) {
+        let prefs = self.app.session.prefs.to_json();
+        let (Some(current), Some(mut draft)) = (prefs.get(key), self.w.draft.get::<Value>(key)) else { return };
+        let mut unchanged = current.clone();
+        remove_option_changes(&mut unchanged, changes);
+
+        // A touched group stages every supplied leaf. An empty baseline keeps the other leaves staged.
+        let mut source = if self.w.touched.remove(key) { Value::Null } else { self.w.source.get::<Value>(key).unwrap_or_default() };
+        overlay_group_changes(&mut draft, Some(&unchanged), current);
+        overlay_group_changes(&mut source, Some(&unchanged), current);
+        self.w.draft.set(key, &draft);
+        self.w.source.set(key, &source);
+        self.w.opened.set(key, &source);
     }
 
     /// A slider over `range` for the number row `key`, which writes `to_value` of its result.
