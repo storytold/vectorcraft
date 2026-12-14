@@ -1061,6 +1061,28 @@ impl Node {
         }
     }
 
+    /// Whether this object is marked as the clipping path of the clip group or clipping layer that
+    /// holds it. A path keeps the mark in its kind, where files write it; other objects (compound
+    /// paths, type, a group of the pieces a clipping path's effects draw) keep it in their extras,
+    /// which files don't write. A path made from another object may carry the mark in either.
+    pub fn is_clipping_path(&self) -> bool {
+        matches!(self.kind, NodeKind::Path { clipping: true, .. }) || self.extras().clipping
+    }
+
+    /// Mark this object as a clipping path, or take the mark off ([`Self::is_clipping_path`]).
+    pub fn set_clipping_path(&mut self, on: bool) {
+        let in_kind = if let NodeKind::Path { clipping, .. } = &mut self.kind {
+            *clipping = on;
+            true
+        } else {
+            false
+        };
+        let in_extras = on && !in_kind;
+        if self.extras().clipping != in_extras {
+            self.extras_mut().clipping = in_extras;
+        }
+    }
+
     /// Where the ruler guides at the end of `children` (a layer's) begin: the index past the last
     /// child that is not one. Art goes below this index and ruler guides at or above it.
     pub fn guide_run_start(children: &[Arc<Node>]) -> usize {

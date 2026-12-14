@@ -2572,11 +2572,16 @@ fn knife_alt_cuts_along_a_straight_line() {
     // Alt let go: the cut stays straight.
     let a = t.pointer(&cx, &ev(PointerKind::Up, 250.0, 160.0, none));
     assert_eq!(knife_points(&a), vec![(50.0, 150.0), (250.0, 160.0)]);
+    assert!(matches!(&a[..], [Action::Exec(_, params)] if params.get("fidelity").is_none()), "an Alt cut keeps its exact straight edge");
     // Alt pressed on the first Drag event leaves the cut freehand.
     t.pointer(&cx, &ev(PointerKind::Down, 50.0, 150.0, none));
     t.pointer(&cx, &ev(PointerKind::Drag, 100.0, 120.0, alt));
     let a = t.pointer(&cx, &ev(PointerKind::Up, 250.0, 160.0, alt));
     assert_eq!(knife_points(&a), vec![(50.0, 150.0), (100.0, 120.0), (250.0, 160.0)]);
+    assert!(
+        matches!(&a[..], [Action::Exec(_, params)] if params["fidelity"] == json!(fit_tolerance(&cx, 1.0))),
+        "a freehand cut asks for compact edges"
+    );
     // Alt pressed after the drag moved: the cut follows the drag.
     t.pointer(&cx, &ev(PointerKind::Down, 50.0, 150.0, none));
     t.pointer(&cx, &ev(PointerKind::Drag, 100.0, 120.0, none));

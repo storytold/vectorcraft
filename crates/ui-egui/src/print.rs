@@ -512,12 +512,14 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                         .map(|(_, notes)| notes)
                         .unwrap_or_else(|| {
                             failures.clear();
+                            app.ui.status_startup_note_text.clear();
                             Vec::new()
                         });
                     if failures.len() >= 64 {
                         let (_, index) = failures.remove(0);
                         if kept.get(index).is_some_and(|n| n.starts_with(SCRIPT_PRINT_FAILED)) {
                             kept.remove(index);
+                            app.ui.remove_note_slot(index);
                         }
                         for (_, i) in &mut failures {
                             if *i > index {
@@ -529,8 +531,9 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                         *i += 1;
                     }
                     kept.insert(0, failure.clone());
+                    app.ui.insert_note_slot(0);
                     failures.push((app.ui.script_print_failures, 0));
-                    io::show_with_notes(app, failure, kept);
+                    show_with_kept_notes(app, failure, kept);
                     app.ui.script_print_failure_notes = failures;
                 })?;
                 let noted = app.ui.status_notes.as_ref().is_some_and(|(_, notes)| notes.iter().any(|n| n.starts_with(SCRIPT_PRINT_FAILED)));
@@ -549,12 +552,14 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                                 if !note.is_empty() {
                                     if kept.len() > 1 && kept.first() == app.ui.script_print_receipt.as_ref() {
                                         kept.remove(0);
+                                        app.ui.remove_note_slot(0);
                                     }
                                     kept.insert(0, note.clone());
+                                    app.ui.insert_note_slot(0);
                                     app.ui.script_print_receipt = Some(note);
                                 }
                                 if let Some(first) = kept.first().cloned() {
-                                    io::show_with_notes(app, first, kept);
+                                    show_with_kept_notes(app, first, kept);
                                 }
                             }
                             None => app.status(note),
@@ -572,6 +577,7 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                         continue;
                     }
                     kept.remove(index);
+                    app.ui.remove_note_slot(index);
                     for (_, i) in &mut failures {
                         if *i > index {
                             *i -= 1;
@@ -579,20 +585,22 @@ pub(crate) fn send_script_prints(app: &mut VectorcraftApp, jobs: Vec<PreparedPri
                     }
                 }
                 if let Some(failure) = kept.iter().find(|n| n.starts_with(SCRIPT_PRINT_FAILED)).cloned() {
-                    io::show_with_notes(app, failure, kept);
+                    show_with_kept_notes(app, failure, kept);
                 } else {
                     let note = notes["notes"].as_array().and_then(|n| n.last()).and_then(Value::as_str).unwrap_or_default().to_string();
                     if !note.is_empty() && !kept.is_empty() {
                         if kept.first() == app.ui.script_print_receipt.as_ref() {
                             kept.remove(0);
+                            app.ui.remove_note_slot(0);
                         }
                         if !kept.is_empty() {
                             kept.insert(0, note.clone());
+                            app.ui.insert_note_slot(0);
                             app.ui.script_print_receipt = Some(note.clone());
                         }
                     }
                     match kept.first().cloned() {
-                        Some(first) => io::show_with_notes(app, first, kept),
+                        Some(first) => show_with_kept_notes(app, first, kept),
                         None => app.status(note),
                     }
                 }
@@ -747,11 +755,18 @@ fn show_failure(app: &mut VectorcraftApp, failure: String) {
         return;
     }
     notes.insert(0, failure.clone());
+    app.ui.insert_note_slot(0);
     for (_, index) in &mut tracked {
         *index += 1;
     }
-    io::show_with_notes(app, failure, notes);
+    show_with_kept_notes(app, failure, notes);
     app.ui.script_print_failure_notes = tracked;
+}
+
+fn show_with_kept_notes(app: &mut VectorcraftApp, status: String, notes: Vec<String>) {
+    let startup_text = std::mem::take(&mut app.ui.status_startup_note_text);
+    io::show_with_notes(app, status, notes);
+    app.ui.status_startup_note_text = startup_text;
 }
 
 #[cfg(test)]

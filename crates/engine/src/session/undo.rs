@@ -112,6 +112,8 @@ impl Session {
         let mut kept = self.gradient_marks();
         let paint_before = self.paint.clone();
         let mut paints_restored = false;
+        let tool_paints = self.tool_paints(false) || self.tool_paints(true);
+        let new_art_basic = self.prefs.new_art_basic;
         let mut swatches_restored = vec![];
         let active = self.active().map(|st| st.uid);
         let mut restored_item = None;
@@ -144,14 +146,31 @@ impl Session {
                     restored_item = Some(scope_item.clone().unwrap_or(item));
                 }
                 kept = kept.without_art_in(st.uid);
+                let canceled_paint = st.interaction.as_ref().and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
                 if let Some(m) = e.gradient_marks {
-                    marks.push((st.uid, m, g.paint, e.color_mode_paints.is_some()));
+                    // Restoring tentative defaults also restores their saved stop and midpoint marks.
+                    marks.push((st.uid, m, g.paint, canceled_paint.is_some() || e.color_mode_paints.is_some()));
+                }
+                if let Some(paint) = canceled_paint {
+                    self.paint = paint;
+                    paints_restored = true;
                 }
                 if let Some((before, _)) = e.color_mode_paints {
                     self.paint = before;
                     paints_restored = true;
                 }
                 let undone = std::mem::replace(&mut st.doc, e.doc);
+                // The restored document no longer belongs to the open preview's snapshot.
+                // Discard it so a later update, cancel or commit cannot resurrect the canceled group.
+                if active == Some(st.uid)
+                    && let Some(changed) = st.interaction.as_mut().and_then(|it| it.active_appearance_item.take())
+                    && self.active_appearance_item == changed.after
+                {
+                    self.active_appearance_item = changed.before;
+                }
+                if st.discard_interaction().is_some() {
+                    self.pending_paint = None;
+                }
                 st.selection = Arc::unwrap_or_clone(e.selection);
                 st.selections = st.selections.wrapping_add(1);
                 deselect_hidden(&self.menu, &st.doc, &mut st.selection);
@@ -406,6 +425,8 @@ impl Session {
             return;
         };
         let menu = self.menu.clone();
+        let tool_paints = self.tool_paints(false) || self.tool_paints(true);
+        let new_art_basic = self.prefs.new_art_basic;
         let active = self.active().map(|st| st.uid);
         let Some(st) = self.document_mut(scope.uid) else { return };
         let Some(g) = &mut st.undo_group else { return };
@@ -444,6 +465,11 @@ impl Session {
             Some(_) => return,
         }
         let undone = std::mem::replace(&mut st.doc, doc);
+        // A joined scope restores its own baseline, just as a canceled group does.
+        let interaction = st.discard_interaction();
+        let discarded_preview = interaction.is_some();
+        let preview_item = interaction.as_ref().and_then(|it| it.active_appearance_item.clone());
+        let canceled_paint = interaction.and_then(|it| it.canceled_paint(tool_paints, new_art_basic));
         st.selection = selection;
         st.selections = st.selections.wrapping_add(1);
         st.restore_isolation(scope.isolation, &undone, scope.isolation_changes);
@@ -455,12 +481,23 @@ impl Session {
             st.history_restores += 1;
         }
         st.revision += 1;
+        if discarded_preview {
+            self.pending_paint = None;
+        }
+        if active == Some(scope.uid)
+            && let Some(changed) = preview_item
+            && self.active_appearance_item == changed.after
+        {
+            self.active_appearance_item = changed.before;
+        }
         self.deliver_swatch_changes(scope.uid, &swatch_edits, Delivery::Undo);
         if rows_changed && active == Some(scope.uid) {
             self.restore_appearance_item(scope.appearance_item);
         }
         if colors_changed {
             self.paint = scope.paint;
+        } else if let Some(paint) = canceled_paint {
+            self.paint = paint;
         }
         self.journal.truncate(scope.journal);
         // The next commands take the cut entries' numbers, so no open undo group keeps them.

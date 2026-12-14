@@ -524,15 +524,24 @@ fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
         return;
     };
     let status = app.ui.status.clone();
-    let tracked = &mut app.ui.script_print_failure_notes;
-    let mut notes =
-        app.ui.status_notes.take().filter(|(noted, _)| *noted == status || !tracked.is_empty()).map(|(_, notes)| notes).unwrap_or_default();
+    let mut notes = app
+        .ui
+        .status_notes
+        .take()
+        .filter(|(noted, _)| *noted == status || !app.ui.script_print_failure_notes.is_empty())
+        .map(|(_, notes)| notes)
+        .unwrap_or_else(|| {
+            app.ui.status_startup_note_text.clear();
+            Vec::new()
+        });
     let prepend_status = notes.first() != Some(&status);
     if prepend_status {
         notes.insert(0, status.clone());
+        app.ui.insert_note_slot(0);
     }
     notes.insert(1, note);
-    for (_, index) in tracked {
+    app.ui.insert_note_slot(1);
+    for (_, index) in &mut app.ui.script_print_failure_notes {
         if prepend_status {
             *index += 2;
         } else if *index >= 1 {
