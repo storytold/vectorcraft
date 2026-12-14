@@ -800,6 +800,55 @@ impl Document {
         }
     }
 
+    /// Copy related artwork with fresh IDs, retaining only connector targets inside the copy.
+    /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork.
+    pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
+        let mut copies: Vec<_> = parts.iter().map(|part| self.reid(part)).collect();
+        let mut renamed = std::collections::HashMap::new();
+        let mut connectors = std::collections::HashMap::new();
+        let mut pairs: Vec<_> = parts.iter().zip(&copies).map(|(a, b)| (&**a, b)).collect();
+        while let Some((source, copy)) = pairs.pop() {
+            renamed.insert(source.id, copy.id);
+            if let Some(connector) = source.extras().connector {
+                connectors.insert(copy.id, connector);
+            }
+            if let (Some(a), Some(b)) = (source.children(), copy.children()) {
+                pairs.extend(a.iter().zip(b).map(|(a, b)| (&**a, &**b)));
+            }
+        }
+        fn restore(
+            node: &mut Node,
+            renamed: &std::collections::HashMap<NodeId, NodeId>,
+            connectors: &std::collections::HashMap<NodeId, crate::connector::Connector>,
+        ) {
+            if let Some(mut connector) = connectors.get(&node.id).copied() {
+                for binding in [&mut connector.start, &mut connector.end] {
+                    *binding = binding.and_then(|mut b| {
+                        b.object = *renamed.get(&b.object)?;
+                        Some(b)
+                    });
+                }
+                node.extras_mut().connector = Some(connector);
+            }
+            if let Some(children) = node.children_mut() {
+                for child in children {
+                    restore(Arc::make_mut(child), renamed, connectors);
+                }
+            }
+        }
+        for copy in &mut copies {
+            restore(copy, &renamed, &connectors);
+        }
+        self.connectors |= !connectors.is_empty();
+        copies
+    }
+
+    /// Copy one artwork tree, preserving connector bindings within that tree.
+    pub fn reid_with_connectors(&mut self, node: &Node) -> Node {
+        // A one-element input always produces one copy.
+        self.reid_connector_parts(&[Arc::new(node.clone())]).pop().unwrap_or_else(|| self.reid(node))
+    }
+
     /// Deep-clone `node` with fresh ids for it and all descendants, its images' own pixels taken
     /// in ([`Self::adopt_pixels`]).
     pub fn reid(&mut self, node: &Node) -> Node {
@@ -845,7 +894,7 @@ impl Document {
         }
         // Opacity-mask art is stored art too: the copy's gets ids of its own.
         if let Some(art) = n.extras().mask.as_ref().map(|m| Arc::clone(&m.art)) {
-            let art = Arc::new(self.reid(&art));
+            let art = Arc::new(self.reid_with_connectors(&art));
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
                 m.art = art;
             }

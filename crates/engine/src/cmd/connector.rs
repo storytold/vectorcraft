@@ -411,6 +411,159 @@ mod tests {
     use vectorcraft_doc::connector::Port;
 
     #[test]
+    fn revision_command_rejects_hidden_envelope_source() {
+        use craft_geom::{Affine, Rect};
+        use vectorcraft_doc::NodeKind;
+        use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, grid_points};
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
+        let target = NodeId(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap());
+        let envelope = s
+            .edit("Envelope fixture", |doc, _| {
+                let rect = doc.node(target).unwrap().clone();
+                doc.remove(target)?;
+                let id = doc.alloc_id();
+                doc.insert(
+                    Some(doc.layers[0].id),
+                    0,
+                    Node::new(
+                        id,
+                        NodeKind::Envelope {
+                            content: vec![Arc::new(rect)],
+                            kind: Box::new(EnvelopeKind::Mesh {
+                                rows: 1,
+                                cols: 1,
+                                points: grid_points(Rect::new(300.0, 300.0, 400.0, 400.0), 1, 1),
+                                handles: vec![],
+                            }),
+                            fidelity: 50.0,
+                            editing: false,
+                            options: EnvelopeOptions::NEW,
+                            frame: Box::new(Affine::IDENTITY),
+                        },
+                    ),
+                )?;
+                Ok(id)
+            })
+            .unwrap();
+        let params = json!({"start": [20, 20], "end": {"object": target.0, "port": "right"}});
+        assert!(s.execute("connector.create", &params).is_err());
+        s.edit("Edit envelope contents", |doc, _| {
+            if let NodeKind::Envelope { editing, .. } = &mut doc.node_mut(envelope).unwrap().kind {
+                *editing = true;
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(s.execute("connector.create", &params).is_ok());
+        assert!(s.execute("connector.create", &json!({"start": [20,20], "end": {"object": 999999, "port": "right"}})).is_err());
+    }
+
+    fn revision_editing_mask() -> (Session, NodeId) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
+        let obj = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 500, "height": 400})).unwrap()["id"].as_u64().unwrap();
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [obj]})).unwrap();
+        assert!(s.doc().unwrap().doc.mask_edit.is_some());
+        (s, NodeId(obj))
+    }
+
+    #[test]
+    fn revision_mask_stores_final_dimension_route() {
+        let (mut s, obj) = revision_editing_mask();
+        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
+        let dimension = s
+            .execute(
+                "dimension.create",
+                &json!({"source": {"kind": "extent", "node": target}, "orientation": "horizontal", "options": {"units": "pt"}}),
+            )
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let line = horizontal_dimension_line(&s.doc().unwrap().doc, NodeId(dimension));
+        let wire =
+            s.execute("connector.create", &json!({"start": [140, 350], "end": {"object": line, "port": "center"}})).unwrap()["id"].as_u64().unwrap();
+        s.execute("object.move", &json!({"ids": [target], "dx": 25, "dy": 0})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let live = doc.node(NodeId(wire)).unwrap().path_data().unwrap();
+        let mut stored = None;
+        doc.node(obj).unwrap().extras().mask.as_ref().unwrap().art.walk(&mut |n| {
+            if n.id == NodeId(wire) {
+                stored = n.path_data().cloned();
+            }
+        });
+        assert_eq!(stored.as_ref(), Some(live));
+    }
+
+    #[test]
+    fn revision_mask_reentry_keeps_internal_bindings() {
+        let (mut s, obj) = revision_editing_mask();
+        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
+        s.execute("connector.create", &json!({"start": [140, 350], "end": {"object": target, "port": "right"}})).unwrap();
+        s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+        s.execute("transparency.editOpacityMask", &json!({"id": obj.0})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let mut wire = None;
+        doc.node(doc.mask_edit.unwrap().layer).unwrap().walk(&mut |n| {
+            if n.extras().connector.is_some() {
+                wire = Some(n.id);
+            }
+        });
+        let wire = wire.expect("reopened connector");
+        let binding = doc.node(wire).unwrap().extras().connector.unwrap().end.unwrap();
+        let old = binding.resolve(doc, &doc.symbol_boxes()).unwrap().0;
+        s.execute("object.move", &json!({"ids": [binding.object.0], "dx": 25, "dy": 0})).unwrap();
+        assert_eq!(s.execute("connector.get", &json!({"id": wire.0})).unwrap()["points"][1], json!([old.x + 25.0, old.y]));
+    }
+
+    #[test]
+    fn revision_symbol_creation_update_and_duplicate_keep_bindings() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 480})).unwrap();
+        let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
+        let wire = s.execute("connector.create", &json!({"start": [140, 350], "end": {"object": target, "port": "right"}})).unwrap()["id"].clone();
+        s.execute("symbol.new", &json!({"name": "Bound", "ids": [target, wire]})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let art = &doc.symbols.iter().find(|x| x.name == "Bound").unwrap().art;
+        let mut binding = None;
+        art.walk(&mut |n| {
+            if let Some(c) = n.extras().connector {
+                binding = c.end;
+            }
+        });
+        let binding = binding.expect("stored binding");
+        let mut found = false;
+        art.walk(&mut |n| found |= n.id == binding.object);
+        assert!(found);
+        s.execute("symbol.edit", &json!({"name": "Bound"})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let mut count = 0;
+        doc.node(doc.symbol_edit.as_ref().unwrap().layer).unwrap().walk(&mut |n| {
+            count += usize::from(n.extras().connector.is_some());
+        });
+        assert_eq!(count, 1);
+        s.execute("symbol.exitEditing", &json!({})).unwrap();
+        s.execute("symbol.duplicate", &json!({"name": "Bound", "newName": "Copy"})).unwrap();
+        let target = s.execute("shape.rectangle", &json!({"x": 200, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
+        let wire = s.execute("connector.create", &json!({"start": [240, 350], "end": {"object": target, "port": "right"}})).unwrap()["id"].clone();
+        s.execute("symbol.update", &json!({"name": "Bound", "ids": [target, wire]})).unwrap();
+        for name in ["Bound", "Copy"] {
+            let doc = &s.doc().unwrap().doc;
+            let art = &doc.symbols.iter().find(|x| x.name == name).unwrap().art;
+            let mut binding = None;
+            art.walk(&mut |n| {
+                if let Some(c) = n.extras().connector {
+                    binding = c.end;
+                }
+            });
+            let binding = binding.expect("retained definition binding");
+            let mut found = false;
+            art.walk(&mut |n| found |= n.id == binding.object);
+            assert!(found);
+        }
+    }
+
+    #[test]
     fn a_connector_follows_its_bound_port_and_undo_restores_both() {
         for route in ["straight", "curved", "elbow"] {
             let mut session = Session::new();

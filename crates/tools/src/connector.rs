@@ -16,6 +16,16 @@ struct End {
 }
 
 impl End {
+    fn current(self, cx: &ToolContext) -> Option<Self> {
+        let Some(binding) = self.binding else { return Some(self) };
+        if !cx.doc.is_editable(binding.object) {
+            return None;
+        }
+        let (at, direction) = binding.resolve(cx.doc, &cx.doc.symbol_boxes())?;
+        let hit = HitOptions { scope: cx.isolation, outline: cx.outline, skip_guides: true, ..HitOptions::default() };
+        AncestorClips::new(cx.doc, binding.object, hit).contains_inclusive(at).then_some(Self { at, direction, ..self })
+    }
+
     fn params(self) -> Value {
         self.binding.map_or_else(|| json!([self.at.x, self.at.y]), |b| json!(b))
     }
@@ -152,6 +162,7 @@ impl Tool for ConnectorTool {
             self.cursor = None;
             return vec![];
         }
+        self.start = self.start.and_then(|start| start.current(cx));
         let end = self.snap(cx, ev.pos);
         self.cursor = Some(end);
         match ev.kind {
@@ -189,14 +200,15 @@ impl Tool for ConnectorTool {
     }
 
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
-        let Some(end) = self.cursor else { return vec![] };
+        let Some(end) = self.cursor.and_then(|end| end.current(cx)) else { return vec![] };
         let color = cx.smart_guide_color;
         let mut overlays = Vec::new();
-        if let Some(start) = self.start {
+        let start = self.start.and_then(|start| start.current(cx));
+        if let Some(start) = start {
             let path = self.route.path(start.at, end.at, start.direction, end.direction).to_bezpath();
             overlays.push(Overlay::Path { path, color, width: 1.0, dashed: false });
         }
-        for point in [self.start, Some(end)].into_iter().flatten().filter(|p| p.binding.is_some()) {
+        for point in [start, Some(end)].into_iter().flatten().filter(|p| p.binding.is_some()) {
             overlays.push(Overlay::CurvePoint { p: point.at, color, filled: true, size: 5.0 });
         }
         overlays
@@ -214,6 +226,36 @@ mod tests {
     use craft_geom::{Rect, shapes};
     use vectorcraft_doc::Selection;
     use vectorcraft_doc::connector::Port;
+
+    #[test]
+    fn revision_held_start_tracks_edits_and_cancels_deleted_targets() {
+        let (mut doc, object) = doc_with_live_rect();
+        let selection = Selection::default();
+        let paint = paint();
+        let mut tool = ConnectorTool::default();
+        tool.pointer(&cx(&doc, &selection, &paint), &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
+        doc.node_mut(object).unwrap().transform(craft_geom::Affine::translate((50.0, 0.0)), false);
+        let ctx = ToolContext { revision: (1, 1), ..cx(&doc, &selection, &paint) };
+        let overlays = tool.overlays(&ctx);
+        let Overlay::Path { path, .. } = &overlays[0] else { panic!("missing preview") };
+        assert_eq!(path.elements()[0], craft_geom::PathEl::MoveTo(Point::new(200.0, 150.0)));
+        // Release at the new start must not commit a zero-length connector.
+        assert!(tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 200.0, 150.0)).is_empty());
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 200.0, 150.0));
+        doc.node_mut(object).unwrap().locked = true;
+        let locked = ToolContext { revision: (2, 2), ..cx(&doc, &selection, &paint) };
+        assert!(tool.overlays(&locked).is_empty());
+        assert!(tool.pointer(&locked, &PointerEvent::new(PointerKind::Up, 300.0, 300.0)).is_empty());
+        doc.node_mut(object).unwrap().locked = false;
+        let ctx = ToolContext { revision: (3, 3), ..cx(&doc, &selection, &paint) };
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 200.0, 150.0));
+        doc.remove(object).unwrap();
+        let ctx = ToolContext { revision: (4, 4), ..cx(&doc, &selection, &paint) };
+        assert!(tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 300.0, 300.0)).is_empty());
+        // Free starts survive document revisions.
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, 20.0, 20.0));
+        assert_eq!(tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 40.0, 40.0)).len(), 1);
+    }
 
     #[test]
     fn unpainted_rectangle_center_can_start_a_bound_connector() {
@@ -269,9 +311,12 @@ mod tests {
         let at = Point::new(450.0, 450.0);
         let ctx = cx(&doc, &selection, &paint);
         assert_eq!(tool.snap(&ctx, at).binding, Some(Binding { object: art, port: Port::Center }));
+        tool.pointer(&ctx, &PointerEvent::new(PointerKind::Down, at.x, at.y));
         *doc.node_mut(clip).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(400.0, 400.0, 430.0, 500.0));
         let ctx = ToolContext { revision: (1, 1), ..cx(&doc, &selection, &paint) };
         assert_eq!(tool.snap(&ctx, at).binding, None, "the clipping mask now hides the center port");
+        assert!(tool.overlays(&ctx).is_empty());
+        assert!(tool.pointer(&ctx, &PointerEvent::new(PointerKind::Up, 550.0, 550.0)).is_empty());
     }
     #[test]
     fn review_clipping_boundary_ports_snap_but_outside_ports_do_not() {
@@ -318,10 +363,18 @@ mod tests {
         let paint = paint();
         let mut tool = ConnectorTool::default();
         assert!(tool.snap(&cx(&doc, &selection, &paint), Point::new(150.0, 150.0)).binding.is_none());
+        let isolated = ToolContext { isolation: Some(object), ..cx(&doc, &selection, &paint) };
+        assert!(tool.snap(&isolated, Point::new(150.0, 150.0)).binding.is_none());
         if let NodeKind::Envelope { editing, .. } = &mut doc.node_mut(id).unwrap().kind {
             *editing = true;
         }
         let ctx = ToolContext { revision: (1, 1), ..cx(&doc, &selection, &paint) };
         assert!(tool.snap(&ctx, Point::new(150.0, 150.0)).binding.is_some());
+        let isolated = ToolContext { isolation: Some(object), ..ctx };
+        assert!(tool.snap(&isolated, Point::new(150.0, 150.0)).binding.is_some());
+        let rect = doc.node(object).unwrap().clone();
+        *doc.node_mut(id).unwrap() = Node::group(id, vec![Arc::new(rect)]);
+        let isolated = ToolContext { revision: (3, 3), isolation: Some(object), ..cx(&doc, &selection, &paint) };
+        assert!(tool.snap(&isolated, Point::new(150.0, 150.0)).binding.is_some(), "ordinary group isolation retains ports");
     }
 }

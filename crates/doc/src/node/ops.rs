@@ -1,7 +1,7 @@
 use super::extras::Extras;
 use super::ids::{LayerColor, NodeId};
 use super::kind::NodeKind;
-use super::live_shape::{Scaling, moves_only};
+use super::live_shape::{LiveShape, Scaling, moves_only};
 use super::opacity::Knockout;
 use super::{Affine, Appearance, Arc, BlendMode, EnvelopeKind, FillRule, Node, PathData, Point, Rect, RepeatSpec, SYMBOL_SQUARE, Shape, SymbolBoxes};
 
@@ -662,11 +662,14 @@ impl Node {
         }
     }
 
+    /// Whether this node uses a port frame for its path geometry.
+    fn uses_port_frame(&self) -> bool {
+        matches!(self.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && matches!(self.live_shape(), None | Some(LiveShape::Path { .. }))
+    }
+
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling) {
         let [xx, yx, xy, yy, _, _] = a.as_coeffs();
-        if matches!(self.kind, NodeKind::Path { live: None, .. } | NodeKind::Compound { .. })
-            && (self.extras().port_frame.is_some() || (xx, yx, xy, yy) != (1.0, 0.0, 0.0, 1.0))
-        {
+        if self.uses_port_frame() && (self.extras().port_frame.is_some() || (xx, yx, xy, yy) != (1.0, 0.0, 0.0, 1.0)) {
             let frame = self.extras().port_frame.unwrap_or_else(|| crate::orient::OrientedBox { angle: self.bbox_angle, rect: Rect::ZERO }.to_doc());
             let [xx, yx, xy, yy, _, _] = (a * frame).as_coeffs();
             self.extras_mut().port_frame = Some(Affine::new([xx, yx, xy, yy, 0.0, 0.0]));

@@ -58,7 +58,7 @@ pub struct NodeExtras {
     pub dimension: Option<Box<crate::dimension::Dimension>>,
     /// The path endpoints linked to ports on other objects, with the routing rule.
     pub connector: Option<crate::connector::Connector>,
-    /// Local axes for plain-path and compound ports, preserving shear and handedness across bounding-box resets.
+    /// Local axes for generic path and compound ports, preserving shear and handedness across bounding-box resets.
     pub port_frame: Option<craft_geom::Affine>,
     /// Flare object: the settings its group was drawn with (the Flare tool); its ordinary group
     /// children hold its art.

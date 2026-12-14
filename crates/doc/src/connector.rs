@@ -1,6 +1,6 @@
 //! A connector is a path with optional bindings to ports on other objects.
 
-use craft_geom::{Affine, BezPath, PathData, Point, Rect, Vec2};
+use craft_geom::{Affine, BezPath, Homography, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
 use crate::{Document, LiveShape, Node, NodeId, NodeKind, SymbolBoxes};
@@ -59,6 +59,7 @@ struct PortFrame {
     bounds: Rect,
     xf: Affine,
     drawn_center: Option<Point>,
+    projection: Option<Homography>,
 }
 
 impl PortFrame {
@@ -69,11 +70,13 @@ impl PortFrame {
         {
             return None;
         }
+        // Hidden envelope sources and clipping masks have no displayed source ports.
         // Compound and imported masks may have no path-level clipping flag.
         if doc.ancestry(node.id).is_some_and(|chain| {
             chain.windows(2).any(|pair| {
                 doc.node(pair[0]).is_some_and(|parent| {
-                    parent.clips() && parent.children().and_then(|children| children.first()).is_some_and(|mask| mask.id == pair[1])
+                    matches!(parent.kind, NodeKind::Envelope { editing: false, .. })
+                        || parent.clips() && parent.children().and_then(|children| children.first()).is_some_and(|mask| mask.id == pair[1])
                 })
             })
         }) {
@@ -107,11 +110,11 @@ impl PortFrame {
             }
             _ => return None,
         };
-        Some(Self { bounds, xf, drawn_center: live.and_then(LiveShape::center) })
+        Some(Self { bounds, xf, drawn_center: live.and_then(LiveShape::center), projection: node.projection() })
     }
 
     fn resolve(self, port: Port) -> Option<(Point, Vec2)> {
-        let Self { bounds, xf, drawn_center } = self;
+        let Self { bounds, xf, drawn_center, projection } = self;
         let direction = port.direction();
         let center = bounds.center();
         let position = if port == Port::Center {
@@ -119,7 +122,11 @@ impl PortFrame {
         } else {
             xf * (center + Vec2::new(bounds.width() * direction.x / 2.0, bounds.height() * direction.y / 2.0))
         };
-        let direction = xf * (center + direction) - xf * center;
+        let flat_direction = xf * (center + direction) - xf * center;
+        let (position, direction) = match projection {
+            Some(h) => (h.apply(position)?, h.apply(position + flat_direction)? - h.apply(position)?),
+            None => (position, flat_direction),
+        };
         let len = direction.hypot();
         position.is_finite().then_some((position, if len > 0.0 { direction / len } else { Vec2::ZERO }))
     }
@@ -181,6 +188,76 @@ pub struct Connector {
 mod tests {
     use super::*;
     use crate::{Appearance, Node};
+
+    #[test]
+    fn revision_projected_symbol_ports_and_invalid_projection() {
+        use crate::{PerspectiveAttachment, Symbol};
+        use craft_geom::Homography;
+        use std::sync::Arc;
+        let mut doc = Document::new(500.0, 500.0);
+        let art = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::default_art());
+        doc.symbols.push(Symbol { name: "S".into(), dynamic: false, art: Arc::new(art) });
+        let xf = Affine::translate((80.0, 90.0)) * Affine::rotate(0.3);
+        let mut node = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
+        let h = Homography([[1.0, 0.2, 30.0], [0.1, 1.0, 20.0], [0.002, 0.001, 1.0]]);
+        node.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection: Some(h.to_array()), ..PerspectiveAttachment::default() }));
+        let id = doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+        let binding = Binding { object: id, port: Port::Right };
+        let flat = xf * Point::new(40.0, 10.0);
+        let (at, dir) = binding.resolve(&doc, &doc.symbol_boxes()).unwrap();
+        assert!(at.distance(h.apply(flat).unwrap()) < 1e-8);
+        let expected = h.apply(xf * Point::new(41.0, 10.0)).unwrap() - at;
+        assert!((dir - expected / expected.hypot()).hypot() < 1e-8);
+        doc.node_mut(id).unwrap().extras_mut().perspective.as_mut().unwrap().editing = true;
+        assert!(binding.resolve(&doc, &doc.symbol_boxes()).unwrap().0.distance(flat) < 1e-8);
+        let mut extras = doc.node_mut(id).unwrap().extras_mut();
+        let attachment = extras.perspective.as_mut().unwrap();
+        attachment.editing = false;
+        attachment.projection = Some(Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, -flat.x]]).to_array());
+        drop(extras);
+        assert!(binding.resolve(&doc, &doc.symbol_boxes()).is_none());
+    }
+
+    #[test]
+    fn revision_live_corners_keep_reflected_port_frame() {
+        let mut doc = Document::new(500.0, 500.0);
+        let mut n = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::default_art());
+        let reflect = Affine::scale_non_uniform(-1.0, 1.0);
+        n.transform(reflect, false);
+        let base = n.path_data().unwrap().clone();
+        if let NodeKind::Path { live, .. } = &mut n.kind {
+            *live = Some(Box::new(LiveShape::Path { base, radii: vec![], kinds: vec![], radii_relative: false }));
+        }
+        let turn = Affine::rotate(std::f64::consts::FRAC_PI_2);
+        n.transform(turn, false);
+        let id = doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
+        let (at, dir) = Binding { object: id, port: Port::Right }.resolve(&doc, &doc.symbol_boxes()).unwrap();
+        assert!(at.distance(turn * reflect * Point::new(40.0, 10.0)) < 1e-8);
+        assert!((dir - Vec2::new(0.0, -1.0)).hypot() < 1e-8);
+    }
+
+    #[test]
+    fn revision_art_copy_remaps_internal_and_drops_external_bindings() {
+        use std::sync::Arc;
+        let mut doc = Document::new(500.0, 500.0);
+        let target = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), Appearance::default_art());
+        let mut wire =
+            Node::path(doc.alloc_id(), Route::Straight.path(Point::ZERO, Point::new(40.0, 10.0), Vec2::ZERO, Vec2::ZERO), Appearance::default_art());
+        wire.extras_mut().connector = Some(Connector {
+            route: Route::Straight,
+            start: Some(Binding { object: NodeId(999999), port: Port::Top }),
+            end: Some(Binding { object: target.id, port: Port::Right }),
+        });
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(target), Arc::new(wire)]);
+        assert!(doc.reid(&group).children().unwrap()[1].extras().connector.is_none());
+        let copy = doc.reid_with_connectors(&group);
+        let ch = copy.children().unwrap();
+        let c = ch[1].extras().connector.unwrap();
+        assert!(c.start.is_none());
+        assert_eq!(c.end.unwrap().object, ch[0].id);
+        assert_ne!(ch[0].id, group.children().unwrap()[0].id);
+        assert!(doc.connectors);
+    }
 
     fn insert_live(doc: &mut Document, shape: LiveShape) -> NodeId {
         let id = doc.alloc_id();

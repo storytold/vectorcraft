@@ -303,6 +303,9 @@ impl Session {
                             if st.doc.symbol_edit.is_some() {
                                 cmd::symboledit::sync(&before_route, Arc::make_mut(&mut st.doc))?;
                             }
+                            if st.doc.mask_edit.is_some() {
+                                cmd::maskedit::sync(Arc::make_mut(&mut st.doc));
+                            }
                         }
                         Ok(())
                     });
