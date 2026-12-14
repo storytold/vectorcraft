@@ -322,6 +322,8 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     };
     let strokes = options.strokes;
     let geometric_size = [g.width(), g.height()];
+    let stroke_axes = std::array::from_fn::<_, 2, _>(|axis| page && strokes && geometric_size[axis] <= 1e-9 && scaling_margins[axis] > 1e-9);
+    let scalable_axis = |axis: usize| geometric_size[axis] > 1e-9 || stroke_axes[axis];
     // A stroke can supply all of a line's measured width or height.
     let linked_axis = if page && proportional {
         let requested = |axis: usize| given(p, keys[axis]);
@@ -425,12 +427,11 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
             let page_fit = || page && (w < 0.0 || h < 0.0 || rebuilds_corners(false));
             // The drawn fit can change the stroke on a zero-width or zero-height path by
             // scaling that axis. The geometric span solver leaves such an axis fixed.
-            let stroke_only =
-                geometric_size.map(|side| side <= 1e-9).into_iter().zip(scaling_margins).any(|(empty, margin)| empty && strokes && margin > 1e-9);
+            let stroke_only = stroke_axes.into_iter().any(|scales| scales);
             measure_art = reflows_area || preview_fit && (stroke_only || drawn() || fixed_stroke_needs_measure()) || page_fit();
             if measure_art {
                 let size = std::array::from_fn(|i| drawn_size([w, h][i], scaling_margins[i], fixed_margins[i], strokes));
-                let free = std::array::from_fn(|i| geometric_size[i] > 1e-9 || strokes && scaling_margins[i] > 1e-9);
+                let free = std::array::from_fn(scalable_axis);
                 fit_drawn_size(measure, refi, size, v, free, least, closed).unwrap_or(closed)
             } else if preview_fit {
                 Spans::measure(d, &ids, &frame, strokes).refit(rp, refi, [w, h], closed).unwrap_or(closed)
@@ -440,8 +441,8 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         }
     };
     // Apply the preview minimum to both axes of a linked scale, even if one has no geometry.
-    let keep = |s: f64, geo: f64| if (linked_axis.is_some() || geo > 1e-9) && (0.0..least).contains(&s) { least } else { s };
-    let (kx, ky) = (keep(sx, g.width()), keep(sy, g.height()));
+    let keep = |s: f64, axis| if (linked_axis.is_some() || scalable_axis(axis)) && (0.0..least).contains(&s) { least } else { s };
+    let (kx, ky) = (keep(sx, 0), keep(sy, 1));
     let scale = about(rp, Affine::scale_non_uniform(kx, ky));
     let new_rp = if (kx, ky) == (sx, sy) {
         new_rp
@@ -469,7 +470,7 @@ fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::TextObjec
     if node.extras().perspective.is_some() {
         return None;
     }
-    crate::cmd::typecmd::area_text(Some(node))
+    crate::cmd::typecmd::area_text(Some(node)).filter(|text| text.can_reshape_path())
 }
 
 /// A lone anchor can extend the geometric box without drawing anything. That difference follows

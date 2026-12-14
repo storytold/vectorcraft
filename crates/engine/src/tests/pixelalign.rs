@@ -375,6 +375,23 @@ fn set_bounds_checks_area_type_at_the_requested_origin() {
     assert_eq!(t.xf.as_coeffs()[..4], [1.0, 0.0, 0.0, 1.0]);
 }
 
+#[test]
+fn set_bounds_does_not_require_a_degenerate_area_frame_to_reflow() {
+    let mut s = new_doc();
+    s.prefs.use_preview_bounds = false;
+    let area = json!({"x": 15, "y": 20, "size": 12, "area": {"width": 80, "height": 20}, "text": "Area type"});
+    let id = NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+    let text = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected area type") };
+    t.xf *= craft_geom::Affine::scale_non_uniform(1e-13, 1.0);
+    let rect = NodeId(path(&mut s, "M100 100 L180 100 L180 140 L100 140 Z", 1.0));
+    s.execute("select.set", &json!({"ids": [id.0, rect.0]})).unwrap();
+    let params = json!({"width": 120, "origin": [0, 0], "basis": "page", "typeAreas": true});
+    s.execute("object.setBounds", &params).unwrap();
+    let selection = s.transform_box(&[id, rect]).unwrap().rect;
+    assert!((selection.width() - 120.0).abs() < 1e-6, "{selection:?}");
+}
+
 /// A path of a pixel-aligned compound path given a width on its own (Group Selection) snaps with
 /// the compound path, and `object.setBounds` measures it after that snap: 3 pt asked for 5.67 pt
 /// comes out 6 pt wide, not the 5 pt that snapping each edge gives.

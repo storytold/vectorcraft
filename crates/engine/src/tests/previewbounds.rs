@@ -945,6 +945,36 @@ fn page_bounds_can_scale_an_unlinked_axis_made_only_by_a_stroke() {
 }
 
 #[test]
+fn default_box_size_keeps_the_geometrically_empty_axis_fixed() {
+    let mut s = session();
+    let id = butt_line(&mut s, (100.0, 100.0), (100.0, 200.0));
+    run(&mut s, "stroke.set", json!({"weight": 10}));
+    run(&mut s, "object.setBounds", json!({"height": 200, "strokes": true}));
+    let fitted = s.transform_bounds(&[id]).unwrap();
+    assert!((fitted.width() - 10.0 * 2.0_f64.sqrt()).abs() < 1e-6 && (fitted.height() - 200.0).abs() < 1e-6, "{fitted:?}");
+}
+
+#[test]
+fn page_preview_clamps_a_stroke_only_axis_unless_numeric_sizing_opts_out() {
+    let mut s = session();
+    let id = butt_line(&mut s, (100.0, 100.0), (100.0, 200.0));
+    run(&mut s, "stroke.set", json!({"weight": 10}));
+    let params = json!({"width": 0.05, "basis": "page", "strokes": true});
+    s.begin_interaction("Set Bounds").unwrap();
+    s.preview("object.setBounds", &params).unwrap();
+    let clamped = s.transform_bounds(&[id]).unwrap();
+    assert!((clamped.width() - 0.1).abs() < 1e-6 && (clamped.height() - 100.0).abs() < 1e-6, "{clamped:?}");
+    s.cancel_interaction().unwrap();
+
+    let mut params = params;
+    params["clampPreview"] = json!(false);
+    s.begin_interaction("Set Bounds").unwrap();
+    s.preview("object.setBounds", &params).unwrap();
+    let numeric = s.transform_bounds(&[id]).unwrap();
+    assert!((numeric.width() - 0.05).abs() < 1e-6 && (numeric.height() - 100.0).abs() < 1e-6, "{numeric:?}");
+}
+
+#[test]
 fn set_bounds_gives_a_diagonal_butt_line_the_size_out_of_proportion() {
     // The stroke's corners follow the line's slope, which a scale out of proportion changes.
     let mut s = session();
