@@ -231,7 +231,7 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let set = preset_or_saved(C, s, doc, p)?;
     super::printadvanced::flattener(C, &set, &s.prefs.flattener_presets)?;
     let (laid, ppd) = laid_out(C, set.clone())?;
-    let mut pv = vectorcraft_pdf::preview(doc, &laid).map_err(|e| pdf_error(C, e))?;
+    let mut pv = preview_printed_art(C, doc, &laid)?;
     if laid.advanced.print_as_bitmap && laid.advanced.bitmap_resolution > 0.0 {
         // Print as Bitmap renders placed documents' art and the artboards' background colors too.
         let (full, _) = super::place::document::full_documents(doc);
@@ -250,6 +250,12 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(v)
 }
 
+/// The print job counts backgrounds as artwork when finding blank pages or the bounds of all art.
+fn preview_printed_art(cmd: &str, doc: &Document, set: &PrintSettings) -> Result<PrintPreview> {
+    let filled = doc.with_artboard_fills(0..doc.artboards.len());
+    vectorcraft_pdf::preview(filled.as_ref().unwrap_or(doc), set).map_err(|e| pdf_error(cmd, e))
+}
+
 /// Reuse the Print dialog's saved settings and page geometry for production preflight, without
 /// printing, writing a file or duplicating its type warnings.
 pub(super) struct PreflightContext {
@@ -263,7 +269,7 @@ pub(super) fn preflight_context(s: &Session, indices: &[usize]) -> Result<Prefli
         json!({ "settings": { "artboards": "range", "range": indices.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(",") } });
     let (set, _) = laid_out("document.preflight", preset_or_saved("document.preflight", s, &s.doc()?.doc, &settings)?)?;
     super::printadvanced::flattener("document.preflight", &set, &s.prefs.flattener_presets)?;
-    let mut pv = vectorcraft_pdf::preview(&s.doc()?.doc, &set).map_err(|e| pdf_error("document.preflight", e))?;
+    let mut pv = preview_printed_art("document.preflight", &s.doc()?.doc, &set)?;
     let pages = pv
         .sheets
         .iter()
