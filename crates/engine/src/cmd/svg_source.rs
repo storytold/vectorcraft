@@ -1,11 +1,11 @@
+use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::LazyLock;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use vectorcraft_doc::NodeKind;
-use vectorcraft_svg::source::{DECIMALS, MAX_BYTES, SourceChanges, SourcePatch, changes_with_ids, replay_draft, retain_ids};
-use vectorcraft_svg::{ExportOptions, ImageMode};
+use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_svg::source::{MAX_BYTES, Projection, SourceChanges, SourceEdit, SourcePatch, changes_with_ids, project, replay_draft, retain_ids};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc};
 
@@ -21,6 +21,8 @@ struct RecordedEdit {
     scope: String,
     uid: u64,
     reverts: u64,
+    rollbacks: u64,
+    targets: BTreeMap<NodeId, u64>,
     patches: Vec<SourcePatch>,
 }
 
@@ -39,21 +41,20 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-fn encode(st: &crate::DocState, cmd: &str) -> Result<String> {
-    let opts = ExportOptions { artboard: None, editor_markers: true, decimals: DECIMALS, images: ImageMode::Link, ..Default::default() };
+fn encode(st: &crate::DocState, cmd: &str) -> Result<Projection> {
     let params = json!({"svg":{"images":"link"}});
     super::fileio::check_linked_scripts(cmd, "svg", st, &params)?;
     super::fileio::check_linked_images(cmd, "svg", st, &st.doc, &params)?;
-    let source = vectorcraft_svg::export(&st.doc, &opts);
-    if source.len() > MAX_BYTES {
+    let projection = project(&st.doc);
+    if projection.source.len() > MAX_BYTES {
         return Err(bad(cmd, "SVG Source is limited to 1 MiB"));
     }
-    Ok(source)
+    Ok(projection)
 }
 
 fn query(s: &mut Session, _: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let source = encode(st, QUERY)?;
+    let source = encode(st, QUERY)?.source;
     Ok(json!({"uid":st.uid,"revision":st.revision,"source":source}))
 }
 
@@ -72,9 +73,21 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let source = p.get("source").and_then(Value::as_str).ok_or_else(|| bad(EDIT, "SVG Source must be text"))?;
     let old = encode(st, EDIT)?;
-    let changes = changes_with_ids(&old, source).map_err(|e| bad(EDIT, e))?;
-    let recorded = json!({"scope": ACTION_SCOPE.as_str(), "uid": st.uid, "reverts": st.reverts, "patches": &changes.patches});
-    let result = apply_changes(s, changes)?;
+    let changes = changes_with_ids(&old.source, source).map_err(|e| bad(EDIT, e))?;
+    let SourceChanges { edits, ids, patches } = changes;
+    let result = apply_changes(s, &old, edits, ids)?;
+    let st = s.doc_mut()?;
+    let targets: BTreeMap<_, _> = patches
+        .iter()
+        .map(|patch| {
+            let stamp = *st.svg_source_targets.entry(patch.node).or_insert(st.revision);
+            (patch.node, stamp)
+        })
+        .collect();
+    let recorded = json!({
+        "scope": ACTION_SCOPE.as_str(), "uid": st.uid, "reverts": st.reverts, "rollbacks": st.rollbacks,
+        "targets": targets, "patches": patches
+    });
     s.note_journal("recorded", recorded);
     Ok(result)
 }
@@ -85,14 +98,21 @@ fn edit_recorded(s: &mut Session, value: &Value) -> Result<Value> {
     if recorded.scope != ACTION_SCOPE.as_str() || recorded.uid != st.uid || recorded.reverts != st.reverts {
         return Err(bad(EDIT, "This SVG Source action belongs to its original open drawing"));
     }
+    if recorded.rollbacks != st.rollbacks
+        || recorded.patches.iter().any(|patch| {
+            let expected = recorded.targets.get(&patch.node);
+            expected.is_none() || st.svg_source_targets.get(&patch.node) != expected
+        })
+    {
+        return Err(bad(EDIT, "A recorded SVG Source object is missing"));
+    }
     let old = encode(st, EDIT)?;
-    let draft = replay_draft(&old, &recorded.patches).map_err(|e| bad(EDIT, e))?;
-    let changes = changes_with_ids(&old, &draft).map_err(|e| bad(EDIT, e))?;
-    apply_changes(s, changes)
+    let draft = replay_draft(&old.source, &recorded.patches).map_err(|e| bad(EDIT, e))?;
+    let changes = changes_with_ids(&old.source, &draft).map_err(|e| bad(EDIT, e))?;
+    apply_changes(s, &old, changes.edits, changes.ids)
 }
 
-fn apply_changes(s: &mut Session, changes: SourceChanges) -> Result<Value> {
-    let SourceChanges { edits, ids, .. } = changes;
+fn apply_changes(s: &mut Session, old: &Projection, edits: Vec<SourceEdit>, ids: Option<HashMap<NodeId, Option<String>>>) -> Result<Value> {
     if edits.is_empty() {
         return Ok(json!({"changed":0}));
     }
@@ -130,7 +150,7 @@ fn apply_changes(s: &mut Session, changes: SourceChanges) -> Result<Value> {
             }
         }
         if let Some(ids) = &ids {
-            retain_ids(doc, ids).map_err(|error| bad(EDIT, error))?;
+            retain_ids(doc, ids, &old.assigned_ids).map_err(|error| bad(EDIT, error))?;
         }
         Ok(())
     })?;
@@ -140,7 +160,7 @@ fn apply_changes(s: &mut Session, changes: SourceChanges) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_doc::NodeId;
+    use vectorcraft_svg::ExportOptions;
 
     fn editing_session() -> Session {
         let mut session = Session::new();
@@ -341,10 +361,12 @@ mod tests {
         let mut session = editing_session();
         let visible = add_named_path(&mut session, "Visible", None);
         let hidden = add_named_path(&mut session, "Hidden", None);
-        session.edit("Hide path", |doc, _| {
-            doc.node_mut(hidden).unwrap().visible = false;
-            Ok(())
-        }).unwrap();
+        session
+            .edit("Hide path", |doc, _| {
+                doc.node_mut(hidden).unwrap().visible = false;
+                Ok(())
+            })
+            .unwrap();
         let original = session.execute(QUERY, &json!({})).unwrap();
         let source = original["source"].as_str().unwrap();
         assert!(marked_element(source, visible).contains("id=\"Visible\""));
@@ -369,7 +391,7 @@ mod tests {
         let start = session.journal.len();
         assert_eq!(apply_source(&mut session, &original, draft)["changed"], 1);
         let action = session.journal_for_action(start);
-        let (command, params) = &action[0];
+        let [(command, params)] = action.as_slice() else { panic!("expected exactly one recorded SVG Source edit") };
         session.execute("edit.undo", &json!({})).unwrap();
         session.execute("edit.undo", &json!({})).unwrap();
         let replacement = session.execute("path.create", &path).unwrap();

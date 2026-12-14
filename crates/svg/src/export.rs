@@ -44,10 +44,16 @@ pub(crate) fn source_path_data(path: &PathData) -> String {
 }
 
 pub(crate) fn export(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
-    vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native))
+    vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, native).0)
 }
 
-fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> Output {
+pub(crate) fn source_projection(doc: &Document, opts: &ExportOptions) -> crate::source::Projection {
+    let _lent = FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    let (output, assigned_ids) = vectorcraft_doc::symbol_overrides::with_source_inks(|| export_scoped(doc, opts, None));
+    crate::source::Projection { source: output.svg, assigned_ids }
+}
+
+fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) -> (Output, HashMap<NodeId, String>) {
     // Live geometry effects (Roughen, Warp, Offset Path, Effect → Pathfinder…) export as their result.
     // An instance of a symbol whose art has such effects is written as that art placed by the
     // instance and then baked, as the canvas draws it; other symbols keep one `<symbol>` def.
@@ -62,13 +68,13 @@ fn export_scoped(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>) ->
     }
     // Unique ids: write the body once with a placeholder prefix ([`UNIQUE_PLACEHOLDER`]),
     // hash the result, and replace the placeholder with the computed prefix in a single pass.
-    let mut out = write(doc, opts, native, UNIQUE_PLACEHOLDER);
+    let (mut out, ids) = write(doc, opts, native, UNIQUE_PLACEHOLDER);
     let prefix = format!("u{:010x}-", fnv1a(out.svg.as_bytes()) & 0xff_ffff_ffff);
     out.svg = out.svg.replace(UNIQUE_PLACEHOLDER, &prefix);
     if opts.preserve_editing && native.is_some() {
         update_editing_hash(&mut out.svg);
     }
-    out
+    (out, ids)
 }
 
 /// After replacing the unique placeholder prefix, recompute the editing body hash so that
@@ -110,7 +116,7 @@ fn physical_num(v: f64) -> String {
 
 /// `doc` as SVG with `opts`, the native file `native` embedded for Preserve Editing, its generated
 /// ids starting with `id_prefix`.
-fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix: &str) -> Output {
+fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix: &str) -> (Output, HashMap<NodeId, String>) {
     let rect = opts
         .artboard
         .and_then(|i| doc.artboards.get(i))
@@ -294,7 +300,7 @@ fn write(doc: &Document, opts: &ExportOptions, native: Option<&[u8]>, id_prefix:
     out.push_str("</svg>");
     out.push_str(nl);
     w.warn_converted_colors();
-    Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, encoding }
+    (Output { svg: out, linked: w.linked, warnings: w.warnings, setting_notes: w.setting_notes, encoding }, w.names)
 }
 
 /// A colorized image's pixels as written: the image's key and size, the color when it is in the

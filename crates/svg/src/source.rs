@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use vectorcraft_doc::{Document as NativeDocument, MAX_COORD, NodeId, SvgSourceId};
 
 use crate::export::{object_id_name, sanitize_id};
+use crate::{ExportOptions, ImageMode};
 
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const DECIMALS: u8 = 7;
@@ -69,10 +70,21 @@ impl SourceAttribute {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SourcePatch {
-    node: NodeId,
+    pub node: NodeId,
     attribute: SourceAttribute,
     before: Option<String>,
     after: Option<String>,
+}
+
+/// The live editor's SVG along with the writer's reserved object IDs, including hidden art.
+pub struct Projection {
+    pub source: String,
+    pub assigned_ids: HashMap<NodeId, String>,
+}
+
+pub fn project(doc: &NativeDocument) -> Projection {
+    let opts = ExportOptions { artboard: None, editor_markers: true, decimals: DECIMALS, images: ImageMode::Link, ..Default::default() };
+    crate::export::source_projection(doc, &opts)
 }
 
 pub struct SourcePathEdit {
@@ -330,29 +342,22 @@ pub fn replay_draft(source: &str, patches: &[SourcePatch]) -> Result<String, Str
 }
 
 /// Records the emitted IDs, preserving names still assigned outside the projection.
-pub fn retain_ids(doc: &mut NativeDocument, ids: &HashMap<NodeId, Option<String>>) -> Result<(), String> {
+pub fn retain_ids(doc: &mut NativeDocument, ids: &HashMap<NodeId, Option<String>>, previous: &HashMap<NodeId, String>) -> Result<(), String> {
     let projected: HashSet<_> = ids.values().filter_map(Option::as_deref).collect();
-    let mut collision = None;
-    let mut retained = Vec::with_capacity(ids.len());
+    if let Some(id) = previous.iter().filter_map(|(node, id)| (!ids.contains_key(node) && projected.contains(id.as_str())).then_some(id)).min() {
+        return Err(format!("SVG ID is already assigned to an object outside SVG Source: {id}"));
+    }
+    let mut retained = Vec::with_capacity(previous.len());
     doc.walk(|node| {
         let Some(base) = object_id_name(node, true).map(sanitize_id) else { return };
         let id = match ids.get(&node.id) {
             Some(id) => id.as_deref(),
-            None => {
-                let id = doc.svg_source_id(node.id, &base);
-                if let Some(id) = id.filter(|id| projected.contains(id)) {
-                    collision = Some(id.to_owned());
-                }
-                id
-            }
+            None => previous.get(&node.id).map(String::as_str),
         };
         if let Some(id) = id {
             retained.push(SvgSourceId { node: node.id, id: id.to_owned(), base });
         }
     });
-    if let Some(id) = collision {
-        return Err(format!("SVG ID is already assigned to an object outside SVG Source: {id}"));
-    }
     doc.retain_svg_source_ids(retained);
     Ok(())
 }

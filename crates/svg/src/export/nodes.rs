@@ -270,12 +270,18 @@ impl Writer<'_> {
         let a = self.attrs(&css::transparency(n));
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
-        // The group keeps the object's ID and classes. One native fill carries the editable path.
-        let mut editable_geometry = fills > 1
-            && self.opts.editor_markers
+        // The group keeps the object's ID and classes. A native fill, or a native stroke when
+        // there is no native fill, carries its single editable path.
+        let mut editable_geometry = self.opts.editor_markers
             && !self.anonymous
+            && tag == "path"
             && n.appearance.effects.is_empty()
             && matches!(&n.kind, NodeKind::Path { live: None, guide: false, clipping: false, .. });
+        let native_fill = editable_geometry
+            && items.iter().any(|item| match item {
+                AppearanceItem::Fill(fill) => pixel_gradient(&fill.paint, true).zip(bounds).is_none(),
+                AppearanceItem::Stroke(_) => false,
+            });
         for (it, plan) in items.into_iter().zip(plans) {
             // The item's own raster effects filter that item alone.
             let filters = self.open_filters(n, it.effects());
@@ -349,7 +355,12 @@ impl Writer<'_> {
                             self.stroke_props(s, *width, paint_bounds(s), &mut p);
                             p.extend(blend);
                             let a = self.attrs(&p);
-                            self.line(&format!("<{tag}{geom}{a}{side}/>"));
+                            let editable = if !native_fill && std::mem::take(&mut editable_geometry) {
+                                format!(" {}=\"true\"", crate::source::PATH_KEY)
+                            } else {
+                                String::new()
+                            };
+                            self.line(&format!("<{tag}{geom}{editable}{a}{side}/>"));
                         }
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.

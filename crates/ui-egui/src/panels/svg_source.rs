@@ -16,7 +16,6 @@ pub const ID: &str = "svgSource";
 pub(crate) struct Editor {
     current: Draft,
     parked: HashMap<u64, Draft>,
-    document_count: usize,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -30,10 +29,7 @@ struct Draft {
 
 impl Editor {
     fn show_document(&mut self, uid: u64, documents: &[vectorcraft_engine::DocState]) {
-        if self.document_count != documents.len() {
-            self.parked.retain(|uid, _| documents.iter().any(|doc| doc.uid == *uid));
-            self.document_count = documents.len();
-        }
+        self.parked.retain(|uid, _| documents.iter().any(|doc| doc.uid == *uid));
         if let Some((previous, _)) = self.current.key
             && previous != uid
         {
@@ -216,9 +212,9 @@ mod tests {
     fn replacing_a_closed_document_prunes_its_draft_even_with_the_same_count() {
         let mut session = Session::new();
         session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
+        let first = session.active().unwrap().uid;
         session.add_document(vectorcraft_doc::Document::new(100.0, 100.0), None);
-        let first = session.documents()[0].uid;
-        let second = session.documents()[1].uid;
+        let second = session.active().unwrap().uid;
         let mut editor = Editor::default();
         editor.show_document(first, session.documents());
         editor.current = Draft { key: Some((first, 1)), source: "source".into(), draft: "partial".into(), ..Default::default() };

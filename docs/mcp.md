@@ -20928,11 +20928,11 @@ edit, or a change to the drawing while a draft is open leaves the artwork as it 
 
 `document.svgSource` returns `{uid, revision, source}`. `document.editSvgSource` accepts the same keys with edited
 source and applies supported changes in one undo step. Use the `data-vc-source-node` markers as supplied so the
-editor can identify the original objects. For a single visible native fill, edit the `d` attribute on the path carrying
-`data-vc-source-node`. When multiple visible fills produce separate paths, edit the path marked `data-vc-source-path="true"`
-to update their geometry together. A path filled entirely with conic gradients projects wedges or images. Edit its
-path geometry on the canvas. The editor accepts up to 1 MiB of SVG source.
-Actions record the object edits and replay them on their original open drawing.
+editor can identify the original objects. Edit `d` on a path carrying `data-vc-source-node` or on its child marked
+`data-vc-source-path="true"` when an appearance such as Multiply, stacked fills, or blended strokes needs a group.
+The marked path updates the geometry of the whole object. Use the canvas when the projection has no marked path,
+such as artwork drawn only with conic-gradient wedges or images. The editor accepts up to 1 MiB of SVG source.
+Actions record the object edits and replay them on the original objects in their original open drawing.
 
 ### Selection Tools
 

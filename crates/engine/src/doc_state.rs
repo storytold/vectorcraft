@@ -140,6 +140,8 @@ pub struct DocState {
     /// Advances when Undo, Redo or a canceled undo group restores an older document snapshot. The same node ID can name different objects
     /// across that boundary.
     pub history_restores: u64,
+    /// SVG Source Actions only track nodes they edit. History restores discard IDs that can be allocated again.
+    pub(crate) svg_source_targets: std::collections::BTreeMap<NodeId, u64>,
     /// `Weak`s to the selection snapshots of canceled interactions ([`crate::Session::cancel_interaction`]) that
     /// something else held a `Weak` to, also when their previews changed only the tool's paints and left the document
     /// in place, each with the new-art fill and stroke the interaction began with. [`DocState::was_canceled`] tells
@@ -552,6 +554,12 @@ impl SameContent {
 }
 
 impl DocState {
+    pub(crate) fn note_history_restore(&mut self) {
+        self.history_restores += 1;
+        let next_id = self.doc.peek_next_id();
+        self.svg_source_targets.retain(|node, _| node.0 < next_id);
+    }
+
     /// Cached missing links still present and visible in the current art. Geometry-only edits
     /// keep their markers moving with the objects; relinking or embedding drops them immediately.
     pub fn marked_missing_links(&self) -> Vec<NodeId> {
@@ -621,6 +629,7 @@ impl DocState {
             activated: 0,
             reverts: 0,
             history_restores: 0,
+            svg_source_targets: Default::default(),
             canceled_interactions: Vec::new(),
             rollbacks: 0,
             opened_as_tab: true,
