@@ -184,10 +184,8 @@ mod tests {
             .edit("Stack fills", |doc, _| {
                 let mut top = FillLayer::new(Paint::solid(Color::rgb8(20, 30, 200)));
                 top.opacity = 0.5;
-                doc.node_mut(id).unwrap().appearance.items = vec![
-                    AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(200, 20, 30)))),
-                    AppearanceItem::Fill(top),
-                ];
+                doc.node_mut(id).unwrap().appearance.items =
+                    vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(200, 20, 30)))), AppearanceItem::Fill(top)];
                 Ok(())
             })
             .unwrap();

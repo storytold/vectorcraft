@@ -270,6 +270,12 @@ impl Writer<'_> {
         let a = self.attrs(&css::transparency(n));
         self.line(&format!("<g{id}{a}>"));
         self.depth += 1;
+        // The group keeps the object's ID and classes. One native fill carries the editable path.
+        let mut editable_geometry = fills > 1
+            && self.opts.editor_markers
+            && !self.anonymous
+            && n.appearance.effects.is_empty()
+            && matches!(&n.kind, NodeKind::Path { live: None, guide: false, clipping: false, .. });
         for (it, plan) in items.into_iter().zip(plans) {
             // The item's own raster effects filter that item alone.
             let filters = self.open_filters(n, it.effects());
@@ -286,7 +292,9 @@ impl Writer<'_> {
                         self.fill_props(f, rule, bounds, &mut p);
                         p.extend(blend);
                         let a = self.attrs(&p);
-                        self.line(&format!("<{tag}{geom}{a}/>"));
+                        let editable =
+                            std::mem::take(&mut editable_geometry).then(|| format!(" {}=\"true\"", crate::source::PATH_KEY)).unwrap_or_default();
+                        self.line(&format!("<{tag}{geom}{editable}{a}/>"));
                     }
                 }
                 (AppearanceItem::Stroke(s), Some(StrokePlan::Brush { art })) => {

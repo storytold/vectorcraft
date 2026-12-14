@@ -1,5 +1,7 @@
 //! The dockable live SVG editor.
 
+use std::collections::HashMap;
+
 use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Props as _, Show as _};
 use craft::ui::display::Text;
@@ -12,6 +14,13 @@ pub const ID: &str = "svgSource";
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Editor {
+    current: Draft,
+    parked: HashMap<u64, Draft>,
+    document_count: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Draft {
     key: Option<(u64, u64)>,
     source: String,
     draft: String,
@@ -19,7 +28,26 @@ pub(crate) struct Editor {
     error: Option<String>,
 }
 
-fn load(app: &mut VectorcraftApp, editor: &mut Editor, key: (u64, u64)) {
+impl Editor {
+    fn show_document(&mut self, uid: u64, documents: &[vectorcraft_engine::DocState]) {
+        if self.document_count != documents.len() {
+            self.parked.retain(|uid, _| documents.iter().any(|doc| doc.uid == *uid));
+            self.document_count = documents.len();
+        }
+        if let Some((previous, _)) = self.current.key
+            && previous != uid
+        {
+            let restored = self.parked.remove(&uid).unwrap_or_default();
+            let leaving = std::mem::replace(&mut self.current, restored);
+            // A clean projection can be regenerated. Keep unsaved text only for open documents.
+            if leaving.draft != leaving.source && documents.iter().any(|doc| doc.uid == previous) {
+                self.parked.insert(previous, leaving);
+            }
+        }
+    }
+}
+
+fn load(app: &mut VectorcraftApp, editor: &mut Draft, key: (u64, u64)) {
     editor.key = Some(key);
     editor.try_at = None;
     match app.run("document.svgSource", json!({})) {
@@ -38,12 +66,16 @@ fn load(app: &mut VectorcraftApp, editor: &mut Editor, key: (u64, u64)) {
 
 pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let Some(key) = app.session.active().map(|st| (st.uid, st.revision)) else {
+        if app.session.documents().is_empty() {
+            app.ui.svg_source_editor = Editor::default();
+        }
         Text::new(tl!("Open a document to edit its SVG source.")).show(ui);
         return;
     };
-    let mut editor = std::mem::take(&mut app.ui.svg_source_editor);
+    app.ui.svg_source_editor.show_document(key.0, app.session.documents());
+    let mut editor = std::mem::take(&mut app.ui.svg_source_editor.current);
     let refresh = Button::new(tl!("Refresh")).show(ui).clicked();
-    if refresh || editor.key.is_none_or(|old| old.0 != key.0) || (editor.key != Some(key) && editor.draft == editor.source) {
+    if refresh || editor.key.is_none() || (editor.key != Some(key) && editor.draft == editor.source) {
         load(app, &mut editor, key);
     } else if editor.key != Some(key) {
         editor.error = Some(tl!("The document changed. Refresh SVG Source before editing.").to_string());
@@ -87,7 +119,7 @@ pub(crate) fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     if let Some(error) = &editor.error {
         Text::new(error.clone()).show(ui);
     }
-    app.ui.svg_source_editor = editor;
+    app.ui.svg_source_editor.current = editor;
 }
 
 #[cfg(test)]

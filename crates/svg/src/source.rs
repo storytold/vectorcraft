@@ -13,7 +13,7 @@ use crate::export::{object_id_name, sanitize_id};
 pub const MAX_BYTES: usize = 1024 * 1024;
 pub const DECIMALS: u8 = 7;
 const KEY: &str = "data-vc-source-node";
-const EDITABLE: [&str; 3] = ["id", "class", "d"];
+pub(crate) const PATH_KEY: &str = "data-vc-source-path";
 const MAX_PATH_ELEMENTS: usize = 60_000;
 
 pub struct SourceEdit {
@@ -58,13 +58,20 @@ fn key(node: Node<'_, '_>) -> Option<NodeId> {
     node.attribute(KEY)?.parse().ok().map(NodeId)
 }
 
+fn path_owner(node: Node<'_, '_>) -> Option<NodeId> {
+    if node.tag_name().name() != "path" || node.attribute(PATH_KEY) != Some("true") || node.attribute(KEY).is_some() {
+        return None;
+    }
+    node.ancestors().find_map(key)
+}
+
 fn payload_text<'a>(node: Node<'a, '_>, include_space: bool) -> impl Iterator<Item = &'a str> {
     node.children().filter(|n| n.is_text()).filter_map(|n| n.text()).filter(move |t| include_space || !t.trim().is_empty())
 }
 
-fn other_attrs<'a, 'input>(node: Node<'a, 'input>, editable: bool) -> BTreeMap<(Option<&'a str>, &'a str), &'a str> {
+fn other_attrs<'a, 'input>(node: Node<'a, 'input>, identity: bool, path: bool) -> BTreeMap<(Option<&'a str>, &'a str), &'a str> {
     node.attributes()
-        .filter(|a| !editable || a.namespace().is_some() || !EDITABLE.contains(&a.name()))
+        .filter(|a| a.namespace().is_some() || !(identity && matches!(a.name(), "id" | "class") || path && a.name() == "d"))
         .map(|a| ((a.namespace(), a.name()), a.value()))
         .collect()
 }
@@ -99,27 +106,37 @@ pub fn changes(original: &str, draft: &str) -> Result<Vec<SourceEdit>, String> {
 pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, String> {
     let old = parse(original)?;
     let new = parse(draft)?;
+    if draft.contains("<?xml-stylesheet") && new.descendants().any(|node| node.pi().is_some_and(|pi| pi.target == "xml-stylesheet")) {
+        return Err("SVG Source cannot apply stylesheet processing instructions".into());
+    }
     let mut keys = HashMap::new();
+    let mut paths = HashMap::new();
     for n in old.descendants().filter(|n| n.is_element()) {
         if let Some(key) = key(n) {
             *keys.entry(key).or_insert(0_u32) += 1;
+        }
+        if let Some(owner) = path_owner(n) {
+            *paths.entry(owner).or_insert(0_u32) += 1;
         }
     }
     let mut all_ids = HashSet::new();
     let mut parents = HashMap::new();
     let mut after = new.descendants().filter(|n| n.is_element());
-    let mut changes = Vec::new();
+    let mut changes: Vec<SourceEdit> = Vec::new();
+    let mut indices = HashMap::new();
     let mut remaining_path_elements = MAX_PATH_ELEMENTS;
     for a in old.descendants().filter(|n| n.is_element()) {
         let Some(b) = after.next() else { return Err("Adding or removing SVG elements is unavailable in SVG Source".into()) };
         let edit_key = key(a).filter(|id| keys.get(id) == Some(&1));
+        let geometry_key = path_owner(a).filter(|id| keys.get(id) == Some(&1) && paths.get(id) == Some(&1));
+        let path_key = edit_key.or(geometry_key);
         let parent = a.parent_element().and_then(|parent| parents.get(&parent.id())).copied();
         let include_space = parent.is_some_and(|(_, include_space)| include_space) || matches!(a.tag_name().name(), "text" | "tspan" | "textPath");
         if a.tag_name() != b.tag_name()
             || parent.map(|(id, _)| id) != b.parent_element().map(|parent| parent.id())
             || a.attribute(KEY) != b.attribute(KEY)
             || !payload_text(a, include_space).eq(payload_text(b, include_space))
-            || other_attrs(a, edit_key.is_some()) != other_attrs(b, edit_key.is_some())
+            || other_attrs(a, edit_key.is_some(), path_key.is_some()) != other_attrs(b, edit_key.is_some(), path_key.is_some())
         {
             return Err("SVG Source can edit the ID, classes, and path data on existing objects".into());
         }
@@ -129,13 +146,13 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
         {
             return Err("SVG element IDs must be unique".into());
         }
-        let Some(node) = edit_key else { continue };
+        let Some(node) = path_key else { continue };
         let different = |name| (a.attribute(name) != b.attribute(name)).then(|| b.attribute(name).unwrap_or_default());
-        let id = different("id").map(str::to_owned);
+        let id = edit_key.and_then(|_| different("id")).map(str::to_owned);
         if id.as_ref().is_some_and(|id| !id.is_empty() && (id.len() > 256 || !valid_id(id))) {
             return Err("Use an SVG ID beginning with a letter or underscore, with letters, numbers, periods, hyphens or underscores".into());
         }
-        let class = different("class").map(|classes| classes.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>());
+        let class = edit_key.and_then(|_| different("class")).map(|classes| classes.split_ascii_whitespace().map(str::to_owned).collect::<Vec<_>>());
         if class.as_ref().is_some_and(|classes| classes.len() > 128 || classes.iter().any(|c| c.len() > 256)) {
             return Err("SVG Source supports up to 128 classes per object, each up to 256 bytes".into());
         }
@@ -158,7 +175,14 @@ pub fn changes_with_ids(original: &str, draft: &str) -> Result<SourceChanges, St
             })
             .transpose()?;
         if id.is_some() || class.is_some() || path.is_some() {
-            changes.push(SourceEdit { node, id, class, path });
+            let index = *indices.entry(node).or_insert(changes.len());
+            if let Some(change) = changes.get_mut(index) {
+                change.id = id.or(change.id.take());
+                change.class = class.or(change.class.take());
+                change.path = path.or(change.path.take());
+            } else {
+                changes.push(SourceEdit { node, id, class, path });
+            }
         }
     }
     if after.next().is_some() {
