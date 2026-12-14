@@ -11,7 +11,7 @@ use super::{
     doc_sane, objects_in_range,
 };
 use crate::doc_state::{kept_from, objects_only};
-use vectorcraft_doc::NodeId;
+use vectorcraft_doc::{Node, NodeId};
 
 #[cfg(test)]
 thread_local! {
@@ -23,6 +23,66 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn previews_run() -> usize {
     PREVIEWS.get()
+}
+
+fn refresh_shaper_and_dimensions(before: &Document, doc: &mut Document) -> Result<(bool, bool)> {
+    let shaper_changed = cmd::shaper::refresh(before, doc)?;
+    // A dimension on a generated face measures the geometry from this edit.
+    let dimension_changed = cmd::dimension::refresh(before, doc)?;
+    Ok((shaper_changed, dimension_changed))
+}
+
+fn refresh_connectors_after_art(doc: &mut Arc<Document>, selection: &mut Selection) -> Result<()> {
+    let Some(mut before_route) = cmd::connector::refresh(doc, None, selection, None) else { return Ok(()) };
+    let first_route = before_route.clone();
+    let mut remaining = None;
+    loop {
+        let current = Arc::make_mut(doc);
+        let shaper_changed = cmd::shaper::refresh(&before_route, current)?;
+        let placed = cmd::objects_on_path::refresh(&before_route, current);
+        cmd::keep_aligned_in(current, &placed);
+        let dim_changed = cmd::dimension::refresh(&before_route, current)?;
+        if !shaper_changed && !dim_changed && placed.is_empty() {
+            break;
+        }
+        // Each round advances at least one link in an acyclic dependency chain. Explicit
+        // cycles keep their endpoints in connector::refresh. This also guards against a
+        // malformed dependency that the connector graph cannot recognize.
+        let budget = remaining.get_or_insert_with(|| {
+            let mut count = 0;
+            current.walk(|node| {
+                let extras = node.extras();
+                count += usize::from(
+                    extras.connector.is_some() || extras.shaper.is_some() || extras.dimension.is_some() || extras.objects_on_path.is_some(),
+                );
+            });
+            count
+        });
+        let Some(previous) = cmd::connector::refresh(doc, None, selection, None) else { break };
+        *budget = budget.checked_sub(1).ok_or_else(|| EngineError::Other("Connector dependencies did not settle".into()))?;
+        before_route = previous;
+    }
+    let current = Arc::make_mut(doc);
+    cmd::textwrap::refresh(&first_route, current);
+    if !current.text_threads.is_empty() {
+        cmd::threads::reflow(&first_route, current);
+    }
+    Ok(())
+}
+
+fn bound_art_changed(doc: &Document, before: &[(NodeId, Option<Arc<Node>>)]) -> bool {
+    before.iter().any(|(id, old)| match (old, doc.node(*id)) {
+        (Some(old), Some(new)) => !std::ptr::eq(old.as_ref(), new),
+        (None, None) => false,
+        _ => true,
+    })
+}
+
+fn bound_node(doc: &Document, id: NodeId) -> Option<Arc<Node>> {
+    let path = doc.index_path(id)?;
+    let (&index, parent) = path.split_last()?;
+    let siblings = if parent.is_empty() { &doc.layers } else { doc.node_at(parent)?.children()? };
+    siblings.get(index).cloned()
 }
 
 impl Session {
@@ -195,12 +255,13 @@ impl Session {
         let mut swatch_edits = vec![];
         let before = st.doc.clone();
         let before_sel = st.selection.clone();
-        let doc = Arc::make_mut(&mut st.doc);
         // The Global Edit members the edit reached besides the selection.
         let mut spread = Propagation::default();
-        let mut dim_changed = false;
+        let mut bound_art = vec![];
         // Objects attached to a path follow it, and dimensions follow the art they measure.
-        let result = match f(doc, &mut st.selection).and_then(|v| {
+        let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection);
+        let result = match edited.map(|v| {
+            let doc = Arc::make_mut(&mut st.doc);
             // Global Edit: the other members take what the edit changed about the one it edited.
             if let Some(ge) = &st.global_edit {
                 let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
@@ -214,12 +275,17 @@ impl Session {
             let placed = cmd::objects_on_path::refresh(&before, doc);
             // Pixel-aligned members that placing moved go back on the pixel grid.
             cmd::keep_aligned_in(doc, &placed);
-            dim_changed = cmd::dimension::refresh(&before, doc)?;
-            Ok(v)
+            if let Some(before_route) = cmd::connector::refresh(&mut st.doc, Some((&before, &before_sel)), &mut st.selection, Some(&mut bound_art)) {
+                let doc = Arc::make_mut(&mut st.doc);
+                let placed = cmd::objects_on_path::refresh(&before_route, doc);
+                cmd::keep_aligned_in(doc, &placed);
+            }
+            let bound_art = bound_art.into_iter().map(|id| (id, bound_node(&st.doc, id))).collect::<Vec<_>>();
+            (v, bound_art)
         }) {
-            Ok(v) => match cmd::shaper::refresh(&before, Arc::make_mut(&mut st.doc)) {
+            Ok((v, bound_art)) => match refresh_shaper_and_dimensions(&before, Arc::make_mut(&mut st.doc)) {
                 Err(e) => Err(e),
-                Ok(shaper_changed) => {
+                Ok((shaper_changed, dim_changed)) => {
                     if shaper_changed {
                         cmd::refresh_positional_masks(&before, Arc::make_mut(&mut st.doc));
                     }
@@ -231,8 +297,17 @@ impl Session {
                     }
                     // Symbol editing: the symbol follows its art on the editing layer, before
                     // inline graphics follow their symbols.
-                    let mut symbol_synced =
-                        if st.doc.symbol_edit.is_some() { cmd::symboledit::sync(&before, Arc::make_mut(&mut st.doc)) } else { Ok(()) };
+                    let mut symbol_synced = if st.doc.symbol_edit.is_some() {
+                        // Store internal routes before instance bounds and inline graphics follow the symbol.
+                        let refreshed = if (shaper_changed || dim_changed) && bound_art_changed(&st.doc, &bound_art) {
+                            refresh_connectors_after_art(&mut st.doc, &mut st.selection)
+                        } else {
+                            Ok(())
+                        };
+                        refreshed.and_then(|()| cmd::symboledit::sync(&before, Arc::make_mut(&mut st.doc)))
+                    } else {
+                        Ok(())
+                    };
                     // Inline graphics in text follow their symbols.
                     let measured = cmd::inline::refresh(st.inline_resolved.as_ref(), &before, Arc::make_mut(&mut st.doc));
                     let mut resolved = measured.map(|m| (st.doc.clone(), m));
@@ -277,6 +352,20 @@ impl Session {
                             }
                         }
                     }
+                    let synced_art = symbol_synced.and_then(|()| {
+                        // Final symbol art, Shaper fills and Dimension lines can move ports.
+                        if st.doc.symbol_edit.is_some() || ((shaper_changed || dim_changed) && bound_art_changed(&st.doc, &bound_art)) {
+                            let before_route = st.doc.clone();
+                            refresh_connectors_after_art(&mut st.doc, &mut st.selection)?;
+                            if st.doc.symbol_edit.is_some() {
+                                cmd::symboledit::sync(&before_route, Arc::make_mut(&mut st.doc))?;
+                            }
+                            if st.doc.mask_edit.is_some() {
+                                cmd::maskedit::sync(Arc::make_mut(&mut st.doc));
+                            }
+                        }
+                        Ok(())
+                    });
                     // Asset Export: assets let go of deleted art.
                     if !st.doc.assets.is_empty() {
                         Arc::make_mut(&mut st.doc).prune_assets();
@@ -289,7 +378,7 @@ impl Session {
                     if let MeshEffect::Create { requested, .. } = mesh_effect {
                         spread.created_meshes = select_created_meshes(&before, &st.doc, &mut st.selection, requested);
                     }
-                    if let Err(e) = symbol_synced {
+                    if let Err(e) = synced_art {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {
                         // Deeper trees overflow the stack of what walks them.

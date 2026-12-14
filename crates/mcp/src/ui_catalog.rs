@@ -1048,7 +1048,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "tool.switchSelectionTools",
         "Switch Selection Tools",
         "",
-        "{} choose Direct Selection while Selection is active, otherwise choose Selection; this is a persistent explicit tool choice, as selecting the tool from the toolbar, and can be assigned a key in Keyboard Shortcuts with no default key. Normal tool deactivation finishes pending work; returns the actual active {tool}",
+        "{} choose Direct Selection while Selection is active, otherwise choose Selection. Normal tool deactivation finishes pending work. With the opt-in Selection preference enabled, holding Cmd/Ctrl with a drawing tool switches the temporary selection tool until the modifier is released. Assign a key in Keyboard Shortcuts; there is no default key. Returns {tool}",
     ),
     (
         "tool.setOption",

@@ -62,6 +62,12 @@ pub struct NodeExtras {
     /// Dimension object: the live measurement it draws; its ordinary group children hold its
     /// exportable appearance (Object › Dimensions, the Dimension tool).
     pub dimension: Option<Box<crate::dimension::Dimension>>,
+    /// The path endpoints linked to ports on other objects, with the routing rule.
+    pub connector: Option<crate::connector::Connector>,
+    /// Local axes for generic path and compound ports, preserving shear and handedness across bounding-box resets.
+    pub port_frame: Option<craft_geom::Affine>,
+    /// The straight segment's local vector from first to last anchor before its frame became singular.
+    pub port_segment_delta: Option<craft_geom::Vec2>,
     /// Flare object: the settings its group was drawn with (the Flare tool); its ordinary group
     /// children hold its art.
     pub flare: Option<Box<crate::flare::FlareSpec>>,
@@ -166,6 +172,9 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     slice: None,
     perspective: None,
     dimension: None,
+    connector: None,
+    port_frame: None,
+    port_segment_delta: None,
     flare: None,
     intertwine: None,
     intertwine_tiers: Vec::new(),
