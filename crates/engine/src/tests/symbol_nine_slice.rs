@@ -405,7 +405,7 @@ fn break_link_turns_the_cells_of_a_sliced_instance_with_its_box() {
 }
 
 #[test]
-fn cx_expansion_detaches_split_targets_and_keeps_one_to_one_targets() {
+fn expansion_detaches_split_targets_and_keeps_one_to_one_targets() {
     use std::sync::Arc;
     use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
 

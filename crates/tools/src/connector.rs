@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_shaper_source_gesture_survives_only_while_the_source_is_shown() {
+    fn shaper_source_gesture_survives_only_while_the_source_is_shown() {
         use std::sync::Arc;
 
         let (mut doc, object) = doc_with_live_rect();
@@ -296,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_retained_start_must_still_be_in_the_view_scope() {
+    fn retained_start_must_still_be_in_the_view_scope() {
         let (mut doc, object) = doc_with_live_rect();
         let group = doc.alloc_id();
         doc.insert(Some(doc.layers[0].id), 0, Node::group(group, vec![])).unwrap();

@@ -324,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_projected_port_direction_stays_finite_at_the_horizon() {
+    fn projected_port_direction_stays_finite_at_the_horizon() {
         let frame = PortFrame {
             geometry: PortGeometry::Bounds(Rect::new(0.0, 0.0, 40.0, 20.0)),
             xf: Affine::IDENTITY,
@@ -349,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_live_line_ports_follow_a_reflection() {
+    fn live_line_ports_follow_a_reflection() {
         let mut doc = Document::new(500.0, 500.0);
         let a = Point::new(100.0, 40.0);
         let b = Point::new(140.0, 40.0);
@@ -363,7 +363,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_live_line_ports_survive_axis_flattening() {
+    fn live_line_ports_survive_axis_flattening() {
         let mut doc = Document::new(500.0, 500.0);
         let object = insert_live(&mut doc, LiveShape::Line { a: Point::new(100.0, 20.0), b: Point::new(140.0, 20.0) });
         let right = Binding { object, port: Port::Right };

@@ -412,7 +412,7 @@ mod tests {
     use vectorcraft_doc::connector::Port;
 
     #[test]
-    fn cx_envelope_ports_suspend_existing_links_and_reject_new_ones() {
+    fn envelope_ports_suspend_existing_links_and_reject_new_ones() {
         use craft_geom::{Affine, Rect};
         use vectorcraft_doc::NodeKind;
         use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, grid_points};
@@ -470,6 +470,7 @@ mod tests {
         .unwrap();
         assert!(s.execute("connector.get", &query).unwrap()["end"].is_null());
         assert!(s.execute("connector.create", &params).is_err());
+        assert!(s.execute("connector.create", &json!({"start": [20, 20], "end": {"object": 999999, "port": "right"}})).is_err());
     }
 
     fn revision_editing_mask() -> (Session, NodeId) {
@@ -509,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_mask_release_remaps_only_internal_links() {
+    fn mask_release_remaps_only_internal_links() {
         let (mut s, obj) = revision_editing_mask();
         let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
         let wire =
@@ -538,7 +539,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_mask_copy_keeps_the_route_after_dropping_an_external_link() {
+    fn mask_copy_keeps_the_route_after_dropping_an_external_link() {
         for reenter in [false, true] {
             let (mut s, obj) = revision_editing_mask();
             let target = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 80, "height": 40})).unwrap()["id"].clone();
@@ -585,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_reroute_keeps_endpoint_identity_and_clears_generated_bends() {
+    fn reroute_keeps_endpoint_identity_and_clears_generated_bends() {
         for (picks, key, expected, expected_key, shrink, segment) in [
             (vec![(0, 0), (0, 2)], (0, 2), vec![(0, 0)], None, true, false),
             (vec![(0, 3)], (0, 3), vec![(0, 2)], Some((0, 2)), true, false),
@@ -1249,7 +1250,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_connector_stays_bound_to_a_flattened_live_line() {
+    fn connector_stays_bound_to_a_flattened_live_line() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
         let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].clone();
@@ -1262,7 +1263,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_edited_flattened_line_keeps_its_port_endpoint_through_shear() {
+    fn edited_flattened_line_keeps_its_port_endpoint_through_shear() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
         let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].clone();
@@ -1281,7 +1282,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_subdividing_a_flattened_line_keeps_its_binding() {
+    fn subdividing_a_flattened_line_keeps_its_binding() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
         let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].clone();
@@ -1306,7 +1307,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_singular_shear_preserves_the_port_position() {
+    fn singular_shear_preserves_the_port_position() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
         let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 40})).unwrap()["id"].as_u64().map(NodeId).unwrap();
@@ -1341,7 +1342,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_rebuilt_live_line_has_usable_ports_after_collapse() {
+    fn rebuilt_live_line_has_usable_ports_after_collapse() {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
         let line = s.execute("shape.line", &json!({"x1": 100, "y1": 20, "x2": 140, "y2": 20})).unwrap()["id"].as_u64().map(NodeId).unwrap();
@@ -1358,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_flattening_keeps_the_reflected_line_port() {
+    fn flattening_keeps_the_reflected_line_port() {
         for (end, port, reflection, flatten) in
             [((140, 20), "right", [-1, 0, 0, 1, 240, 0], [1, 0, 0, 0, 0, 20]), ((100, 60), "bottom", [1, 0, 0, -1, 0, 80], [0, 0, 0, 1, 100, 0])]
         {
@@ -1379,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_expanding_a_flattened_line_keeps_its_connector_bound() {
+    fn expanding_a_flattened_line_keeps_its_connector_bound() {
         for (command, options) in [("object.expand", json!({"object": true, "stroke": false, "fill": false})), ("object.expandShape", json!({}))] {
             let mut s = Session::new();
             s.execute("file.new", &json!({"width": 500, "height": 400})).unwrap();
@@ -1406,7 +1407,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_command_binds_only_visible_shaper_art() {
+    fn command_binds_only_visible_shaper_art() {
         let (mut s, group, original, fill) = shaper_original_move_case();
         let to = |id| json!({"start": [350, 350], "end": {"object": id, "port": "center"}});
         assert!(s.execute("connector.create", &to(original)).is_err());
@@ -1419,7 +1420,7 @@ mod tests {
     }
 
     #[test]
-    fn cx_command_binds_an_individually_isolated_shaper_original() {
+    fn command_binds_an_individually_isolated_shaper_original() {
         let (mut s, _, original, _) = shaper_original_move_case();
         let other = {
             let doc = &s.doc().unwrap().doc;
