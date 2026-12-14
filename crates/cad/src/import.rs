@@ -155,7 +155,7 @@ fn tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
     dxf_tags(bytes)
 }
 
-/// The tags of a DXF file and where it is damaged.
+/// The tags of a DXF file and any warning about incomplete input.
 fn dxf_tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> {
     let (tags, damaged) = craft_dxf::parse_recovering(bytes).map_err(|e| match e {
         craft_dxf::DxfError::TooLarge { .. } => "the drawing is too large to open".to_string(),
@@ -165,7 +165,13 @@ fn dxf_tags(bytes: &[u8]) -> Result<(Vec<craft_dxf::Tag>, Vec<String>), String> 
     if tags.is_empty() {
         return Err("not a DXF drawing".into());
     }
-    Ok((tags, damaged.map(|line| format!("the file is damaged at line {line}: what follows is left out")).into_iter().collect()))
+    let has_eof = tags.last().is_some_and(|tag| tag.code == 0 && tag.str_ref().is_some_and(|value| value.trim_end() == "EOF"));
+    let warning = match damaged {
+        Some(line) => Some(format!("the file is damaged at line {line}: what follows is left out")),
+        None if !has_eof => Some("the DXF end-of-file marker is missing: the drawing may be incomplete".into()),
+        None => None,
+    };
+    Ok((tags, warning.into_iter().collect()))
 }
 
 /// The unit of `$INSUNITS` code `code` and the scale that shows the drawing 1:1 in it.

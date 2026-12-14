@@ -752,6 +752,7 @@ fn with_path(l: &Node, path: PathData) -> Node {
         NodeKind::Compound { rule, .. } => NodeKind::Path { path, rule: *rule, live: None, clipping: false, guide: false },
         k => k.clone(),
     };
+    m.set_clipping_path(l.is_clipping_path());
     m
 }
 
