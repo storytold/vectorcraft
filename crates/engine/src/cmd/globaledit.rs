@@ -1058,7 +1058,7 @@ type MeshTransform<'a> = dyn Fn(&Document, NodeId) -> Option<(Affine, Scaling)> 
 #[derive(Clone, Copy)]
 pub(crate) enum MeshEffect<'a> {
     None,
-    Create(super::live::MeshCreate),
+    Create { settings: super::live::MeshCreate, requested: &'a [NodeId] },
     Expand,
     Transform(&'a MeshTransform<'a>),
 }
@@ -1080,7 +1080,7 @@ impl GiveContext<'_> {
 
     fn apply_mesh_effect(&mut self, before: &Node, after: &Node, peer: &mut Node) -> bool {
         match self.mesh_effect {
-            MeshEffect::Create(settings) if !matches!(before.kind, NodeKind::Mesh(_)) && matches!(after.kind, NodeKind::Mesh(_)) => {
+            MeshEffect::Create { settings, .. } if !matches!(before.kind, NodeKind::Mesh(_)) && matches!(after.kind, NodeKind::Mesh(_)) => {
                 self.convert_mesh_peer(settings, after, peer);
                 true
             }
@@ -1171,6 +1171,8 @@ pub(crate) struct Propagation {
     pub edited: Vec<NodeId>,
     pub mesh_refusals: std::collections::BTreeMap<NodeId, &'static str>,
     pub mesh_indices: std::collections::BTreeMap<NodeId, usize>,
+    /// Requested conversions confirmed by the session before it saves the edit to history.
+    pub created_meshes: Vec<NodeId>,
 }
 
 /// After an edit made while Global Edit is on (`before` → `d`): the first member selected before

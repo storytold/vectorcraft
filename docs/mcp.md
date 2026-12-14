@@ -3061,8 +3061,14 @@ message, as in `` `steps` must be a number, not "8" ``, and change nothing: `ste
 Saved steps retain the older behavior: an `at` of `null` means omitted.
 `object.mesh.create` leaves a path or compound path with more than one drawable subpath as it is
 ([help page](https://web.archive.org/web/20220302121432/https://helpx.adobe.com/illustrator/using/meshes.html), Create
-mesh objects). A compound path with a single drawable outline can still convert. A closed subpath with one anchor counts
-when a round or projecting stroke cap draws a visible dot. A dashed stroke draws a dot there only if its pattern places
+mesh objects). A compound path with a single drawable outline can still convert. To convert a compound path, target the
+whole object. An explicit ID for one of its members is refused, including during Global Edit.
+Expand a Shaper group before converting its generated paths, including those wrapped in another group. To convert one
+of its original paths, remove that source from the group first. The command refuses artwork inside a live dimension
+at any nesting depth.
+
+A closed subpath with one anchor counts when a round or projecting stroke cap draws a visible dot.
+A dashed stroke draws a dot there only if its pattern places
 one there. An invalid or too-fine dash pattern draws the stroke solid. A solid stroke with a width profile draws no dot
 there. If the path's last nonempty subpath is closed, an inside-aligned dot counts only if it overlaps the fill area. An
 outside-aligned dot counts only if it extends past the fill area. This check uses the document's stroke width and ignores
@@ -3070,12 +3076,13 @@ the canvas's zoom-dependent minimum. A path stays unchanged if the dot check rea
 cannot determine which dots are visible. A gradient fill's colors are sampled over the bounds of the path's segments,
 excluding lone anchors.
 
-On success, `ids` lists the requested objects that converted. With `at`, `index` identifies the point in the mesh
-for the last ID in that list, including a peer that converted at its mapped click. Global Edit preserves peers with multiple drawable
-subpaths or an inconclusive dot check during conversion. After a partial conversion, paths and meshes keep their own
-geometry when the other type is edited. Shared changes such as opacity scrubs still reach both.
-Global Edit builds each eligible peer's mesh from its own outline and fill in the model's frame, including peers in
-the same request. It maps `at` to the peer and preserves object metadata such as notes, URLs, and compositing settings.
+On success, `ids` lists the requested objects that converted. The command selects those meshes, including peers
+converted by Global Edit. With `at`, `index` identifies the point in the mesh for the last ID in that list.
+Global Edit builds each peer's mesh from its own outline and fill in the model's frame, maps `at` to the peer,
+and preserves object metadata such as notes, URLs, and compositing settings. Peers with multiple drawable subpaths
+or an inconclusive dot check stay as they are.
+After a partial conversion, paths and meshes keep their own geometry when the other type is edited. Shared changes
+such as opacity scrubs still reach both.
 The peer's bounding box follows the grid's rotation. A requested peer can convert at its mapped click even if the
 page click falls outside it. If a mapped click misses, the peer keeps its original outline and a requested peer
 appears in `skipped`. Later point edits reach peers with corresponding grids. A point
@@ -3086,9 +3093,10 @@ after expansion, including an affine Free Distort, keep each peer's own pieces a
 the Global Edit session that expanded them. Paths that could not convert keep their own geometry after
 the meshes expand. A new Global Edit session matches expanded groups by their contents, as it does other groups.
 
-`skipped` lists paths and compound paths with multiple drawable subpaths, an inconclusive dot check, or no outline a mesh
-can follow, and distorted, linked, or unreadable images. With `at`, it also lists eligible paths, compound paths, and images
-beyond the point's tolerance.
+`skipped` lists compound-path members, live Shaper artwork, artwork inside a live dimension, and paths or compound paths with
+multiple drawable subpaths, an inconclusive dot check, or no outline a mesh can follow. It also lists distorted or linked
+images and images with unreadable pixels or unusable geometry. With `at`, it lists eligible paths, compound paths, and
+images beyond the point's tolerance.
 Other object kinds are ignored. Each skipped entry has an `id` and a `reason`. For multi-subpath refusals, the reason contains
 `` a path of several subpaths can't become a gradient mesh: release it first `` or
 `` a compound path can't become a gradient mesh: release it first ``. Other path reasons include

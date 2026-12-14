@@ -112,9 +112,10 @@ impl Session {
         &mut self,
         label: &str,
         settings: cmd::MeshCreate,
+        requested: &[NodeId],
         f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
     ) -> Result<(T, Propagation)> {
-        self.revealing(|s| s.edit_unwatched(label, None, true, &[], MeshEffect::Create(settings), f))
+        self.revealing(|s| s.edit_unwatched(label, None, true, &[], MeshEffect::Create { settings, requested }, f))
     }
 
     /// Run an edit that expands a mesh or transforms the entire mesh or its expanded pieces.
@@ -204,7 +205,6 @@ impl Session {
             if let Some(ge) = &st.global_edit {
                 let selected_before = if propagate_from_before { before_sel.objects.as_slice() } else { &[] };
                 spread = cmd::globaledit::propagate(&before, doc, ge, [selected_before, &st.selection.objects], mesh_effect);
-                st.selection.remove_all(spread.mesh_refusals.keys().copied());
             }
             cmd::refresh_positional_masks(&before, doc);
             // Pixel-aligned objects the edit changed go back on the pixel grid.
@@ -286,6 +286,9 @@ impl Session {
                         Arc::make_mut(&mut st.doc).prune_variable_bindings();
                     }
                     st.inline_resolved = resolved;
+                    if let MeshEffect::Create { requested, .. } = mesh_effect {
+                        spread.created_meshes = select_created_meshes(&before, &st.doc, &mut st.selection, requested);
+                    }
                     if let Err(e) = symbol_synced {
                         Err(e)
                     } else if st.doc.too_deep(Some(&before)) {
@@ -1316,6 +1319,15 @@ impl Session {
     pub fn in_interaction(&self) -> bool {
         self.active().is_some_and(|d| d.interaction.is_some())
     }
+}
+
+/// Keep direct conversions first and append requested peers that became meshes at their mapped clicks.
+fn select_created_meshes(before: &Document, doc: &Document, selection: &mut Selection, requested: &[NodeId]) -> Vec<NodeId> {
+    let direct = std::mem::take(&mut selection.objects);
+    selection.set(direct.into_iter().chain(requested.iter().copied()).filter(|id| {
+        doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Mesh(_))) && before.node(*id).is_some_and(|n| !matches!(n.kind, NodeKind::Mesh(_)))
+    }));
+    selection.objects.clone()
 }
 
 /// Copy into `target` each field of `now` that differs from `left`. The pattern lists every field,

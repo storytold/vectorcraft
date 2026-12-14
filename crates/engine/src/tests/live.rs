@@ -1340,6 +1340,37 @@ fn create_gradient_mesh_checks_fill_under_an_inside_aligned_dot() {
     }
 }
 
+#[test]
+fn mesh_create_uses_document_width_for_clipped_dots() {
+    use vectorcraft_doc::{LineCap, StrokeAlign};
+
+    let mut s = session();
+    let id = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setStroke", &json!({"ids": [id.0], "color": "#000000"})).unwrap();
+    s.edit("Add an outside-aligned dot", |d, _| {
+        let n = d.node_mut(id).unwrap();
+        let stroke = n.appearance.stroke_mut().unwrap();
+        stroke.cap = LineCap::Square;
+        stroke.align = StrokeAlign::Outside;
+        stroke.width = 1.0;
+        let NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
+        path.subpaths.push(craft_geom::SubPath::polyline(&[Point::new(99.75, 50.0)], true));
+        Ok(())
+    })
+    .unwrap();
+    let params = json!({"ids": [id.0], "rows": 1, "cols": 1});
+    let before = (s.doc().unwrap().doc.clone(), undo_len(&s));
+    assert!(s.execute("object.mesh.create", &params).unwrap_err().to_string().contains("several subpaths"));
+    assert_eq!((s.doc().unwrap().doc.clone(), undo_len(&s)), before);
+
+    s.edit("Narrow the dot", |d, _| {
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().width = 0.1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(s.execute("object.mesh.create", &params).unwrap()["ids"], json!([id.0]));
+}
+
 /// Saved null points retain omission semantics; malformed points still fail atomically.
 #[test]
 fn mesh_create_replays_a_null_point() {
@@ -1385,6 +1416,149 @@ fn mesh_create_reports_global_edit_conversions() {
     assert_eq!(r["skipped"][0]["id"], json!(c.0));
     assert!(r["warning"].as_str().unwrap().contains("point is outside"));
     assert!(matches!(node(&s, c).kind, NodeKind::Path { .. }));
+}
+
+#[test]
+fn mesh_create_selects_requested_mapped_conversions_through_redo() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let b = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let c = rect(&mut s, 400.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 3);
+    let result = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0], "at": [50, 50]})).unwrap();
+    assert_eq!(result["ids"], json!([a.0, b.0]));
+    assert!(matches!(node(&s, c).kind, NodeKind::Mesh(_)));
+    assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [a]);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [a, b]);
+}
+
+#[test]
+fn mesh_create_preserves_compound_members_during_global_edit() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let compound_a = one_member_compound(&mut s, a);
+    let b = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    let compound_b = one_member_compound(&mut s, b);
+    let c = rect(&mut s, 400.0, 0.0, 100.0, 100.0);
+    let compound_c = one_member_compound(&mut s, c);
+    let [a, b] = [compound_a, compound_b].map(|id| node(&s, id).children().unwrap()[0].id);
+    sel(&mut s, &[compound_a]);
+    assert_eq!(s.execute("select.globalEdit", &json!({})).unwrap()["count"], 3);
+
+    let before = s.doc().unwrap().doc.clone();
+    let undos = undo_len(&s);
+    let attempted = s.execute("object.mesh.create", &json!({"ids": [a.0, b.0], "at": [25, 75]}));
+    assert!(s.doc().unwrap().doc == before, "refused members must keep their compound outlines");
+    assert!(attempted.unwrap_err().to_string().contains("select the compound path"));
+    assert_eq!(undo_len(&s), undos);
+    assert_eq!(s.doc().unwrap().selection.objects, [compound_a]);
+
+    let result = s.execute("object.mesh.create", &json!({"ids": [compound_a.0, compound_b.0], "at": [25, 75]})).unwrap();
+    let NodeKind::Mesh(peer) = &node(&s, compound_b).kind else { panic!("expected the whole compound to convert") };
+    assert!(matches!(node(&s, compound_c).kind, NodeKind::Mesh(_)));
+    assert_eq!(result["ids"], json!([compound_a.0, compound_b.0]));
+    assert!(result.get("skipped").is_none(), "{result}");
+    assert!(result.get("warning").is_none(), "{result}");
+    let index = result["index"].as_u64().unwrap() as usize;
+    assert!(peer.points[index].p.distance(Point::new(225.0, 75.0)) < 0.1);
+    assert_eq!(s.doc().unwrap().selection.objects, [compound_a, compound_b]);
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().doc, before);
+    assert_eq!(s.doc().unwrap().selection.objects, [compound_a]);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(matches!(node(&s, compound_b).kind, NodeKind::Mesh(_)));
+    assert_eq!(s.doc().unwrap().selection.objects, [compound_a, compound_b]);
+}
+
+#[test]
+fn mesh_create_skips_explicit_compound_members_alongside_eligible_paths() {
+    let mut s = session();
+    let member = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let compound = one_member_compound(&mut s, member);
+    let member = node(&s, compound).children().unwrap()[0].id;
+    let before = node(&s, compound);
+    let existing = rect(&mut s, 200.0, 0.0, 100.0, 100.0);
+    s.execute("object.mesh.create", &json!({"ids": [existing.0], "rows": 1, "cols": 1})).unwrap();
+    let existing_mesh = node(&s, existing);
+    let plain = rect(&mut s, 400.0, 0.0, 100.0, 100.0);
+
+    let result = s.execute("object.mesh.create", &json!({"ids": [member.0, existing.0, plain.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(node(&s, compound), before);
+    assert_eq!(node(&s, existing), existing_mesh);
+    assert_eq!(result["ids"], json!([plain.0]));
+    let skipped = result["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["id"], member.0);
+    assert!(skipped[0]["reason"].as_str().unwrap().contains("select the compound path"));
+    assert_eq!(result["warning"], skipped[0]["reason"]);
+    assert_eq!(s.doc().unwrap().selection.objects, [plain]);
+}
+
+#[test]
+fn mesh_create_skips_generated_dimension_art() {
+    let mut s = session();
+    let shape = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let source = json!({"kind": "segment", "edge": {"node": shape.0, "subpath": 0, "segment": 0}});
+    let dimension = id_of(&s.execute("dimension.create", &json!({"source": source})).unwrap());
+    let line = node(&s, dimension).children().unwrap()[0].id;
+
+    let result = s.execute("object.mesh.create", &json!({"ids": [shape.0, line.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(result["ids"], json!([shape.0]));
+    assert_eq!(result["skipped"][0]["id"], line.0);
+    assert_eq!(result["skipped"][0]["reason"], result["warning"]);
+    assert!(result["warning"].as_str().unwrap().contains("inside a live dimension"));
+    assert!(matches!(node(&s, shape).kind, NodeKind::Mesh(_)));
+    assert!(node(&s, line).path_data().is_some());
+}
+
+#[test]
+fn mesh_create_skips_nested_dimension_art_during_redraw() {
+    let mut s = session();
+    let shape = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let source = json!({"kind": "segment", "edge": {"node": shape.0, "subpath": 0, "segment": 0}});
+    let dimension = id_of(&s.execute("dimension.create", &json!({"source": source})).unwrap());
+    let line = node(&s, dimension).children().unwrap()[0].id;
+    sel(&mut s, &[line]);
+    let group = id_of(&s.execute("object.group", &json!({})).unwrap());
+    let outer = id_of(&s.execute("object.group", &json!({})).unwrap());
+    assert_eq!(s.doc().unwrap().doc.parent_of(line), Some(group));
+    assert_eq!(s.doc().unwrap().doc.parent_of(group), Some(outer));
+    assert_eq!(s.doc().unwrap().doc.parent_of(outer), Some(dimension));
+
+    let result = s.execute("object.mesh.create", &json!({"ids": [shape.0, line.0], "rows": 1, "cols": 1})).unwrap();
+    assert_eq!(result["ids"], json!([shape.0]));
+    let skipped = result["skipped"].as_array().expect("the grouped line must be reported as skipped");
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0]["id"], line.0);
+    assert_eq!(skipped[0]["reason"], result["warning"]);
+    assert!(result["warning"].as_str().unwrap().contains("inside a live dimension"));
+    assert!(matches!(node(&s, shape).kind, NodeKind::Mesh(_)));
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.node(group).is_none());
+    assert!(doc.node(dimension).unwrap().children().unwrap()[0].path_data().is_some());
+    assert_eq!(s.doc().unwrap().selection.objects, [shape]);
+}
+
+#[test]
+fn mesh_create_refuses_an_image_inside_a_dimension() {
+    let mut s = session();
+    let shape = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    let source = json!({"kind": "segment", "edge": {"node": shape.0, "subpath": 0, "segment": 0}});
+    let dimension = id_of(&s.execute("dimension.create", &json!({"source": source})).unwrap());
+    let image = two_colour_image(&mut s, false, false);
+    s.execute("layer.move", &json!({"id": image.0, "target": dimension.0})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(image), Some(dimension));
+    let before = s.doc().unwrap().doc.clone();
+
+    let attempted = s.execute("object.mesh.create", &json!({"ids": [image.0], "rows": 1, "cols": 1}));
+    assert!(s.doc().unwrap().doc == before, "the dimension's artwork must stay intact");
+    assert!(attempted.unwrap_err().to_string().contains("inside a live dimension"));
 }
 
 #[test]

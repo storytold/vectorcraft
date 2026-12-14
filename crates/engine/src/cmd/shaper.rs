@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-fn source_group(n: &Node) -> Option<&Node> {
+pub(super) fn source_group(n: &Node) -> Option<&Node> {
     n.extras().shaper.as_ref()?;
     n.children()?.first().map(AsRef::as_ref).filter(|g| g.name.as_deref() == Some(SOURCES))
 }

@@ -35,7 +35,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     let global_edit = s.doc()?.global_edit.is_some();
     // Keep each object's refusal with its cause, which may be shared by other objects.
     let mut skipped = BTreeMap::new();
-    let ((mut ids, direct_indices), propagation) = s.edit_with_mesh_creation("Create Gradient Mesh", settings, |d, sel| {
+    let (direct_indices, propagation) = s.edit_with_mesh_creation("Create Gradient Mesh", settings, &roots, |d, sel| {
         let mut out = vec![];
         let mut indices = BTreeMap::new();
         let mut refused = None;
@@ -50,7 +50,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
                     continue;
                 }
                 // An embedded image: the points take the picture's colours there.
-                image_mesh(d, im, rows, cols).and_then(|mut m| {
+                check_mesh_target(d, n.id).and_then(|()| image_mesh(d, im, rows, cols)).and_then(|mut m| {
                     m.highlight(app, highlight);
                     settings.place_lines(m)
                 })
@@ -78,25 +78,19 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(refused.unwrap_or_else(|| bad(C, "select a path, a compound path or an embedded image")));
         }
         sel.set(out.iter().copied());
-        Ok((out, indices))
+        Ok(indices)
     })?;
-    ids.retain(|id| !propagation.mesh_refusals.contains_key(id));
-    // Reconcile requested results with the mapped conversion before reporting them.
-    // A peer outside the original page click may have converted at its mapped point.
-    let doc = &s.doc()?.doc;
+    let ids = propagation.created_meshes;
+    for id in &ids {
+        skipped.remove(id);
+    }
     let skipped: Vec<_> = roots
         .iter()
         .filter_map(|id| {
             if let Some(&reason) = propagation.mesh_refusals.get(id) {
                 return Some((*id, bad(C, reason).to_string(), None));
             }
-            let (reason, status) = skipped.remove(id)?;
-            if doc.node(*id).is_some_and(is_mesh) {
-                ids.push(*id);
-                None
-            } else {
-                Some((*id, reason, status))
-            }
+            skipped.remove(id).map(|(reason, status)| (*id, reason, status))
         })
         .collect();
     let index = ids.last().and_then(|id| propagation.mesh_indices.get(id).or_else(|| direct_indices.get(id)));
@@ -151,6 +145,7 @@ impl MeshCreate {
         mut path: PathData,
         placement: Affine,
     ) -> std::result::Result<(GradientMesh, Option<usize>), &'static str> {
+        check_mesh_target(d, n.id)?;
         check_mesh_path(n, &path)?;
         let bounds = path.drawn_bounds(false);
         // The mesh builder can fall back to the outline's bounds. Keep lone anchors
@@ -179,6 +174,29 @@ impl MeshCreate {
         let index = self.at.map(|p| mesh.add_lines_at(p, self.tol).ok_or("point is outside the object")).transpose()?;
         Ok((mesh, index))
     }
+}
+
+fn check_mesh_target(d: &Document, id: NodeId) -> std::result::Result<(), &'static str> {
+    let Some(path) = d.index_path(id) else { return Ok(()) };
+    for depth in (1..path.len()).rev() {
+        let Some(ancestor) = d.node_at(&path[..depth]) else { continue };
+        // A compound draws its immediate members' outlines as one shape.
+        if depth + 1 == path.len() && matches!(ancestor.kind, NodeKind::Compound { .. }) {
+            return Err("a compound path member can't become a gradient mesh: select the compound path or release it first");
+        }
+        // Redraws replace the generated subtree, including artwork wrapped in another group.
+        if ancestor.extras().dimension.is_some() {
+            return Err("artwork inside a live dimension can't become a gradient mesh");
+        }
+        if ancestor.extras().shaper.is_some() {
+            // The source group is the first child. Shaper needs those paths' original outlines.
+            if path[depth] == 0 && super::super::shaper::source_group(ancestor).is_some() {
+                return Err("a Shaper source can't become a gradient mesh: remove the source from the Shaper group first");
+            }
+            return Err("generated Shaper artwork can't become a gradient mesh: expand the Shaper group first");
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn set_mesh(n: &mut Node, mesh: GradientMesh, grid: Option<u64>) {
@@ -412,8 +430,8 @@ impl DotFill {
             work.spend_checked()?;
             let Some(t) = cap_interior(curve, half, square) else { return Ok(false) };
             let q = curve.eval(t);
-            // Partition axial chords at the actual outline crossings. Midpoints sample each
-            // region, even when its thickness is far below the cap's floating-point spacing.
+            // Partition axial chords at outline crossings so the probes sample the regions
+            // between nearby boundaries instead of relying on a fixed offset from an edge.
             for (horizontal, sign) in [(true, 1.0), (true, -1.0), (false, 1.0), (false, -1.0)] {
                 let across = if horizontal { q.y } else { q.x };
                 let reach = if square { half } else { half * (1.0 - (across / half).powi(2)).max(0.0).sqrt() };
