@@ -1133,20 +1133,75 @@ fn the_documented_title_bar_state_is_not_a_preferences_field() {
     }
 }
 
+/// Preferences does not show the scratch disk and legacy vector clipboard settings, which nothing reads, nor the
+/// Scratch Disks section. Their values stay stored: prefs.set and prefs.get, OK, Reset Section of their pages and the
+/// saved UI state keep all four, prefs.export with prefs.import keeps the legacy clipboard ones, and prefs.import
+/// reads the scratch disk choices.
 #[test]
-fn preferences_explains_unavailable_scratch_disk_and_legacy_clipboard_controls() {
+fn unread_scratch_disk_and_legacy_clipboard_settings_are_stored_but_not_shown() {
+    const UNREAD: [&str; 4] = ["scratchPrimary", "scratchSecondary", "copyAicb", "aicbMode"];
     let mut a = app();
-    open(&mut a, None);
-    for (key, explanation) in [
-        ("scratchPrimary", "does not use scratch disks yet"),
-        ("scratchSecondary", "does not use scratch disks yet"),
-        ("copyAicb", "do not use a legacy vector clipboard format yet"),
-        ("aicbMode", "does not use it yet"),
-    ] {
-        let (enabled, help) = row_state(&mut a, key).unwrap_or_else(|| panic!("missing row {key}"));
-        assert!(!enabled, "{key} is disabled until its feature is available");
-        assert!(help.is_some_and(|h| h.contains(explanation)), "{key} explains why it is unavailable");
+    let values = json!({"scratchPrimary": "None", "scratchSecondary": "Startup", "copyAicb": true, "aicbMode": "preservePaths"});
+    a.run("prefs.set", json!({"values": values})).unwrap();
+    for key in UNREAD {
+        assert_eq!(a.run("prefs.get", json!({"key": key})).unwrap(), values[key], "prefs.get {key}");
     }
+
+    open(&mut a, None);
+    for key in UNREAD {
+        assert!(row_state(&mut a, key).is_none(), "{key} is not shown");
+    }
+    for key in ["pluginsFolder", "copyAsSvg", "pasteTextFormatting"] {
+        assert!(row_state(&mut a, key).is_some(), "{key} is still shown");
+    }
+    let titles = with_pages(&mut a, |pages| {
+        pages
+            .iter()
+            .flat_map(|p| &p.groups)
+            .filter(|g| g.rows.iter().any(|r| r.visible))
+            .filter_map(|g| g.title.map(str::to_string))
+            .collect::<Vec<_>>()
+    });
+    assert!(!titles.iter().any(|t| t == "Scratch Disks"), "no Scratch Disks section: {titles:?}");
+    let stored = a.session.prefs.clone();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs, stored, "OK keeps them");
+    for (page, shown, default) in
+        [("Plug-ins & Scratch Disks", "pluginInstructionBudget", json!("normal")), ("Clipboard Handling", "copyAsSvg", json!(true))]
+    {
+        a.run("prefs.set", json!({"values": {"pluginInstructionBudget": "large", "copyAsSvg": false}})).unwrap();
+        open(&mut a, Some(page));
+        let mut w = a.prefs.take().expect("Preferences is open");
+        model::Live { app: &mut a, w: &mut w }.reset_page(page);
+        a.prefs = Some(w);
+        confirm(&mut a).unwrap();
+        for key in UNREAD {
+            assert_eq!(a.run("prefs.get", json!({"key": key})).unwrap(), values[key], "Reset Section of {page} keeps {key}");
+        }
+        assert_eq!(a.run("prefs.get", json!({"key": shown})).unwrap(), default, "Reset Section of {page} resets {shown}");
+    }
+
+    snapshot(&mut a);
+    let saved = serde_json::to_vec(&a.ui).unwrap();
+    let mut b = app();
+    b.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
+    restore(&mut b);
+    for key in UNREAD {
+        assert_eq!(b.run("prefs.get", json!({"key": key})).unwrap(), values[key], "the saved UI state keeps {key}");
+    }
+
+    let data = a.run("prefs.export", json!({})).unwrap()["data"].as_str().expect("the file's text").to_string();
+    let mut c = app();
+    c.run("prefs.import", json!({"data": data})).unwrap();
+    assert!(c.session.prefs.copy_aicb, "the exported file keeps copyAicb");
+    assert_eq!(c.session.prefs.aicb_mode, "preservePaths", "the exported file keeps aicbMode");
+    let file = json!({"format": "vectorcraft-preferences", "version": 1, "prefs": {"scratchPrimary": "None", "scratchSecondary": "Startup"}});
+    c.run("prefs.import", json!({"data": file.to_string()})).unwrap();
+    assert_eq!(
+        (c.session.prefs.scratch_primary.as_str(), c.session.prefs.scratch_secondary.as_str()),
+        ("None", "Startup"),
+        "import reads the choices"
+    );
 }
 
 /// Rows that depend on another setting are dimmed while it does not hold; a row the platform does

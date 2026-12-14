@@ -1362,6 +1362,30 @@ fn options_of_selected_object_keep_the_modes_they_show_when_a_value_changes() {
     assert_eq!(drawn_modes(&app, c, "6 pt. Flat")[0], Variation::Fixed);
 }
 
+/// With a member of a compound selected, Brush Options opens on the compound's brush and Options of
+/// Selected Object edits the compound's stroke.
+#[test]
+fn a_compounds_member_opens_the_compounds_brush() {
+    for make in ["object.compoundPath.make", "object.compoundShape.make"] {
+        let mut app = app();
+        let members = [50.0, 100.0].map(|y| brushed_line(&mut app, y, "6 pt. Flat"));
+        select(&mut app, &members);
+        let compound = app.run(make, json!({})).unwrap()["id"].as_u64().unwrap();
+        let member_appearance = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(NodeId(members[0])).unwrap().appearance.clone();
+        let before = member_appearance(&app);
+        app.run("brush.apply", json!({"name": "Arrow", "ids": [compound]})).unwrap();
+        app.run("brush.setCurrent", json!({"name": "Dots"})).unwrap();
+        select(&mut app, &members[..1]);
+        assert_eq!(target(&app).as_deref(), Some("Arrow"), "{make}");
+        assert!(object_available(&app), "{make}");
+        app.run("ui.brushObjectOptions", json!({})).unwrap();
+        set(&mut app, json!({"width": 150}));
+        confirm(&mut app).unwrap();
+        assert_eq!(own_options(&app, compound), json!({"width": 150.0}), "{make}");
+        assert_eq!(member_appearance(&app), before, "{make}: the selected member keeps its appearance");
+    }
+}
+
 #[test]
 fn options_of_selected_object_show_what_a_path_can_set_for_each_type() {
     let mut app = app();
@@ -1422,4 +1446,26 @@ fn options_of_selected_object_change_nothing_after_another_document_became_activ
     assert_eq!(own_options(&app, other), json!({}), "the second document's path keeps the brush's settings");
     app.run("document.activate", json!({"index": 0})).unwrap();
     assert_eq!(own_options(&app, a), json!({}), "the first document's path keeps the brush's settings");
+}
+
+#[test]
+fn object_options_follow_targeted_layers_selected_objects() {
+    let mut app = app();
+    let path = NodeId(brushed_line(&mut app, 40.0, "Arrow"));
+    app.run("brush.setCurrent", json!({"name": "Dots"})).unwrap();
+    let layer = app.session.active().unwrap().doc.parent_of(path).unwrap();
+    for (visible, locked, available) in [(true, false, true), (false, false, false), (true, true, false)] {
+        app.session
+            .edit("Object availability", |d, _| {
+                let n = d.node_mut(path).unwrap();
+                n.visible = visible;
+                n.locked = locked;
+                Ok(())
+            })
+            .unwrap();
+        app.run("layer.target", json!({"id": layer.0})).unwrap();
+        assert_eq!(object_available(&app), available, "visible={visible}, locked={locked}");
+        assert_eq!(target(&app).as_deref(), Some(if available { "Arrow" } else { "Dots" }));
+        assert_eq!(app.run("brush.objectOptions", json!({})).is_ok(), available);
+    }
 }
