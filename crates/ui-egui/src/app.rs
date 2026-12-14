@@ -167,6 +167,7 @@ impl VectorcraftApp {
                 selection_document_uid: None,
                 selection_marks: None,
                 content_bounds: Vec::new(),
+                content_bounds_sources: Default::default(),
                 variable_rows: None,
                 three_d_exportable: None,
                 pixel_aligned: None,
@@ -188,6 +189,8 @@ impl VectorcraftApp {
                 host_caps_lock: None,
                 theme_handle_side: None,
                 committed_preview: false,
+                value_keys: vec![],
+                value_said: None,
                 contour_edit: None,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
@@ -521,6 +524,7 @@ impl VectorcraftApp {
             menu.poll(ctx);
         }
         crate::type_editing::keep_layout_text(self, ctx, raw, removed);
+        crate::canvas::value_box::note_keys(self, ctx, raw);
     }
 
     /// What the runtime gets before each frame, from `embed::before_input`: the commands the last

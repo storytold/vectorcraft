@@ -209,6 +209,7 @@ fn pump_commit(app: &mut VectorcraftApp) {
     let Some(open) = app.addon_dialogs.open else { return };
     let Some(host) = app.dialogs() else { return };
     let Open { id, spec, .. } = open;
+    let tracks_preview_error = matches!(spec.command, super::select::points_only::COMMAND | super::typetools::font_sheet::COMMAND);
     let on_document = open.on_document(app);
     let missing_artboard = spec.pin_opening_artboard
         && on_document
@@ -243,7 +244,7 @@ fn pump_commit(app: &mut VectorcraftApp) {
             preview.keep_outside_edits(app);
         }
         app.addon_dialogs.preview = preview;
-        if spec.command == super::select::points_only::COMMAND {
+        if tracks_preview_error {
             match &answer {
                 Some(Err(_)) => app.addon_dialogs.preview_error = Some((app.ui.status_sets, app.ui.status.clone())),
                 Some(Ok(_)) => clear_preview_error(app),
@@ -280,7 +281,7 @@ fn pump_commit(app: &mut VectorcraftApp) {
                 };
                 if let Err(error) = answer {
                     app.status(error);
-                } else if spec.command == super::select::points_only::COMMAND {
+                } else if tracks_preview_error {
                     clear_preview_error(app);
                 }
             }
