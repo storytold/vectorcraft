@@ -2494,6 +2494,34 @@ fn a_typed_folder_is_saved() {
     }
 }
 
+/// A folder row picked away from the saved folder and back to it is not written on OK: nothing changed.
+#[test]
+fn restoring_the_saved_folder_skips_prefs_set() {
+    let mut a = app();
+    let picker = crate::tests::picks::scripted(&mut a);
+    let key = "pluginsFolder";
+    let saved = temp_folder("browse-saved-plugins");
+    let other = temp_folder("browse-other-plugins");
+    let saved_path = saved.to_str().unwrap();
+    let other_path = other.to_str().unwrap();
+    a.run("prefs.set", json!({"key": key, "value": saved_path})).unwrap();
+    open(&mut a, Some("Plug-ins & Scratch Disks"));
+    let (browse, _) = folder_row(&mut a, key, "Additional Plug-ins Folder");
+    for path in [other_path, saved_path] {
+        act(&mut a, browse, egui::accesskit::Action::Click);
+        picker.answer(&[path]);
+        settled_tree(&mut a);
+        assert_eq!(field(&a, key), json!(path));
+    }
+    assert!(a.prefs.as_ref().unwrap().touched.contains(key));
+    a.take_prefs_changed();
+    confirm(&mut a).unwrap();
+    assert_eq!(a.session.prefs.to_json()[key], json!(saved_path));
+    assert!(!a.take_prefs_changed());
+    let _ = std::fs::remove_dir_all(&saved);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
 /// A folder picked after Reset Section, from a Browse… clicked before it, is in the field: the person's later choice.
 /// The page's other rows keep their reset values.
 #[test]

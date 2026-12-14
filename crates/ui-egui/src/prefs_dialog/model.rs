@@ -596,8 +596,9 @@ impl PreferencesDraft for Live<'_> {
             .to::<Map<String, Value>>()
             .unwrap_or_default()
             .into_iter()
-            .filter(|(k, _)| {
+            .filter(|(k, v)| {
                 self.w.edited(k)
+                    && (!FOLDER_ROWS.contains(&k.as_str()) || current.get(k) != Some(v))
                     && (k != "keyHoldDelay"
                         || self.w.explicitly_edited(k)
                         || current.get(k).and_then(Value::as_f64) == self.w.source.get::<Value>(k).as_ref().and_then(Value::as_f64))

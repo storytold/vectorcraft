@@ -169,16 +169,21 @@ fn documents_folder() -> Option<std::path::PathBuf> {
     Some(home.join("Documents"))
 }
 
-/// Returns the text if `path` resolves to a readable regular file of at most 64 KiB.
+/// Reads up to 64 KiB of text from a regular file and replaces invalid UTF-8 with replacement characters.
+/// If the file exceeds 64 KiB, only lines ending within the limit are returned.
 fn read_small(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
-    const LIMIT: u64 = 64 * 1024;
+    const LIMIT: usize = 64 * 1024;
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
-    let mut text = String::new();
-    std::fs::File::open(path).ok()?.take(LIMIT + 1).read_to_string(&mut text).ok()?;
-    (text.len() as u64 <= LIMIT).then_some(text)
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    (&mut file).take(LIMIT as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() == LIMIT && file.metadata().ok()?.len() > LIMIT as u64 {
+        bytes.truncate(bytes.iter().rposition(|&byte| byte == b'\n').map_or(0, |last| last + 1));
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// A Save As after a refused Save starts in Documents, else home, never the refused folder.
@@ -1605,9 +1610,10 @@ mod tests_folders {
         assert_eq!(super::xdg_documents("XDG_MUSIC_DIR=\"$HOME/Musica\"", home), None);
     }
 
-    /// A `user-dirs.dirs` that is not a regular file, or is over 64 KiB, is not read, so its documents folder is not used.
+    /// A `user-dirs.dirs` over 64 KiB is read up to the last complete line within 64 KiB, so a documents folder set
+    /// near its top is still used.
     #[test]
-    fn an_oversized_user_dirs_file_is_not_read() {
+    fn an_oversized_user_dirs_file_keeps_complete_lines_within_the_limit() {
         let base = std::env::temp_dir().join(format!("vc-user-dirs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
@@ -1617,7 +1623,9 @@ mod tests_folders {
         std::fs::write(&file, line).unwrap();
         assert_eq!(super::read_small(&file).as_deref(), Some(line));
         std::fs::write(&file, format!("{line}{}", "#".repeat(64 * 1024))).unwrap();
-        assert_eq!(super::read_small(&file), None);
+        let text = super::read_small(&file).unwrap();
+        assert_eq!(text, line);
+        assert_eq!(super::xdg_documents(&text, Path::new("/home/david")), Some(PathBuf::from("/home/david/Documenti")));
         let _ = std::fs::remove_dir_all(&base);
     }
 
