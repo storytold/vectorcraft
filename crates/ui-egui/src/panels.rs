@@ -1079,23 +1079,34 @@ pub(crate) fn proxy_wells(app: &VectorcraftApp, ctx: &egui::Context) -> [PairWel
     [well(tl!("Fill"), &fill, mixed.0), well(tl!("Stroke"), &stroke, mixed.1).ring(true)]
 }
 
-/// The Fill/Stroke proxy: fill and stroke wells ([`proxy_wells`]), the active one in front, with
-/// the Swap and Default buttons. Its clicks run commands ([`proxy_events`]); a paint dropped on a
-/// well that is not "?" paints that proxy.
+/// The Fill/Stroke proxy ([`draw_proxy`]), whose clicks and drops run at once ([`run_proxy`]).
 pub(crate) fn proxy(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let out = draw_proxy(app, ui);
+    run_proxy(app, &out);
+}
+
+/// Draws the Fill/Stroke proxy: fill and stroke wells ([`proxy_wells`]), the active one in front, with the Swap and
+/// Default buttons. Nothing changes until [`run_proxy`] runs what it returns, so a closure that only borrows the app
+/// can draw it.
+pub(crate) fn draw_proxy(app: &VectorcraftApp, ui: &mut Ui) -> SwatchPairOutput<PanelDrag> {
     let (fill, stroke) = current_paints(app);
     let mixed = mixed_paints(app, ui.ctx());
     let wells = proxy_wells(app, ui.ctx());
     let active = if app.session.fill_active { Well::Primary } else { Well::Secondary };
     let current = app.session.active().map(|st| (st.uid, st.reverts));
-    let out = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
+    SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
         .swap_button(tl!("Swap Fill and Stroke"))
         .default_button(tl!("Default Fill and Stroke"))
         .popover(false)
         .drags([Some(PanelDrag::paint_from(fill, current.map(|c| c.0))), Some(PanelDrag::paint_from(stroke, current.map(|c| c.0)))])
         .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
-        .show(ui);
-    proxy_events(app, &out);
+        .show(ui)
+}
+
+/// Runs what [`draw_proxy`] reported: its clicks run commands ([`proxy_events`]), and a paint dropped on a well that
+/// is not "?" paints that proxy.
+pub(crate) fn run_proxy(app: &mut VectorcraftApp, out: &SwatchPairOutput<PanelDrag>) {
+    proxy_events(app, out);
     if let Some((well, drag)) = &out.dropped {
         drop_paint(app, *well, drag);
     }
