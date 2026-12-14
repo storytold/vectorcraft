@@ -1751,10 +1751,8 @@ pub(crate) fn paragraph_target(app: &VectorcraftApp) -> Option<ParagraphTarget> 
 fn size_field(app: &mut VectorcraftApp, ui: &mut Ui, name: &'static str) {
     let target = character_target(app, false);
     let unit = type_unit(app);
-    let lengths = crate::fields::bare_points(
-        LengthUnits::new(UnitKind::Points, unit.kind, unit.pixels_per_inch),
-        app.session.prefs.numbers_without_units_are_points,
-    );
+    let mut lengths = LengthUnits::new(UnitKind::Points, unit.kind, unit.pixels_per_inch);
+    lengths.bare = unit.bare;
     let scale = unit_scale(unit);
     let units = Env::of(ui).units();
     let presets: Vec<Entry<NumberPick>> = SIZE_PRESETS

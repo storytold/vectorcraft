@@ -1638,6 +1638,7 @@ mod tests {
         assert_eq!(panel.value_role("Stroke", Role::COMBO_BOX).as_deref(), Some("Picas"));
         assert_eq!(panel.value_role("Type", Role::COMBO_BOX).as_deref(), Some("Follow Preferences"));
         panel.click_role("Type", Role::COMBO_BOX);
+        assert!(!panel.shows("Ha"));
         panel.click("Q");
         panel.click_role("Stroke", Role::COMBO_BOX);
         assert!(!panel.shows("Q") && !panel.shows("Ha"));

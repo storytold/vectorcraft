@@ -196,11 +196,15 @@ fn east_asian_type_unit_leaves_the_document_in_points() {
     assert_eq!(size(after), size(&before));
     assert_eq!(size(after), (12.0, Some(15.0)));
     // Typed in Q or Ha, the value is stored in points.
-    s.execute("text.setStyle", &json!({"size": "17 Q", "leading": "20 H"})).unwrap();
-    let (sz, lead) = size(&s.doc().unwrap().doc);
-    assert!((sz - Unit::Q.to_pt(17.0)).abs() < 1e-9, "{sz}");
-    assert!((lead.unwrap() - Unit::Ha.to_pt(20.0)).abs() < 1e-9, "{lead:?}");
-    assert!((sz - 17.0 * 72.0 / 101.6).abs() < 1e-9);
+    for leading in ["20Ha", "20 H", "20h"] {
+        // Reset the style so each spelling must change the stored values.
+        s.execute("text.setStyle", &json!({"size": 12, "leading": 15})).unwrap();
+        s.execute("text.setStyle", &json!({"size": "17 Q", "leading": leading})).unwrap();
+        let (sz, lead) = size(&s.doc().unwrap().doc);
+        assert!((sz - Unit::Q.to_pt(17.0)).abs() < 1e-9, "{sz}");
+        assert!((lead.unwrap() - Unit::Ha.to_pt(20.0)).abs() < 1e-9, "{leading}: {lead:?}");
+        assert!((sz - 17.0 * 72.0 / 101.6).abs() < 1e-9);
+    }
 }
 
 #[test]

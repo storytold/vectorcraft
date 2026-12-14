@@ -194,6 +194,12 @@ fn character_font_size_and_leading_use_separate_units() {
     let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected type") };
     assert!((text.first_style().leading.unwrap() - 20.0 * 72.0 / 101.6).abs() < 0.0001);
     assert_eq!(text.first_style().size, 24.0);
+    drop(app);
+    panel.type_into("Font size", "13H");
+    let app = panel.app();
+    let node = app.session.active().unwrap().doc.node(id).unwrap();
+    let vectorcraft_doc::NodeKind::Text(text) = &node.kind else { panic!("expected type") };
+    assert!((text.first_style().size - Unit::Ha.to_pt(13.0)).abs() < 0.0001);
 }
 
 #[test]
