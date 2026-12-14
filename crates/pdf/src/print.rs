@@ -542,7 +542,7 @@ impl<'a> Job<'a> {
 /// What printing `doc` with `set` makes: pages, tiles, inks and warnings.
 pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfError> {
     let job = Job::new(doc, set, false)?;
-    let sheets = job
+    let mut sheets: Vec<_> = job
         .sheets
         .iter()
         .filter_map(|(l, plate)| {
@@ -565,6 +565,9 @@ pub fn preview(doc: &Document, set: &PrintSettings) -> Result<PrintPreview, PdfE
             })
         })
         .collect();
+    if set.reverse {
+        sheets.reverse();
+    }
     Ok(PrintPreview {
         pages: job.sheets.len() * set.copies.max(1) as usize,
         sheets,

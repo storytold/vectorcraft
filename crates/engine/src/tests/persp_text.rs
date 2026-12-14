@@ -2,7 +2,7 @@
 //! attachment bookkeeping (copy, paste, duplicate, Selection-tool moves, release) and drawing in
 //! perspective (flare, spiral, polar grid, click-to-size dialogs).
 
-use craft_geom::{Point, Rect};
+use craft_geom::{Homography, Point, Rect, Shape};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
 use vectorcraft_tools::Mods;
@@ -57,6 +57,198 @@ fn type_in_perspective_is_projected_and_stays_type() {
     let hit = vectorcraft_doc::hit::hit_test(&s.doc().unwrap().doc, b.center(), Default::default()).unwrap();
     assert_eq!(hit.leaf, id);
     let _ = h;
+}
+
+/// A Type click and drag use the caret and range shown on the perspective plane.
+#[test]
+fn the_type_tool_places_the_caret_and_selects_in_projected_point_type() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    s.execute("perspective.transform", &json!({"ids": [id.0], "matrix": [1, 0, 0, 1, 520, 0]})).unwrap();
+    // The grid uses highlight quads for its own controls.
+    s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+    let projected = node(&s, id);
+    let NodeKind::Text(t) = &projected.kind else { panic!("type") };
+    let h = projected.projection().unwrap();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let page = |p| h.apply(t.xf * p).unwrap();
+    let caret = |byte| {
+        let (a, b) = vectorcraft_text::caret_position(&layout, byte);
+        (page(a), page(b))
+    };
+    let at = |byte| {
+        let (a, b) = caret(byte);
+        Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5)
+    };
+    let start = at(0);
+    assert!(start.x > t.bounds().unwrap().x1, "the projected start is beyond the end of the flat label");
+
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, start.x, start.y), v).unwrap();
+    }
+    assert_eq!(s.tool_options()["editing"], id.0);
+    assert_eq!(s.tool_options()["caret"], 0, "the projected start places the caret before the first character");
+    let (a, b) = caret(0);
+    let (ime_a, ime_b) = s.tool_ime_caret(v).unwrap();
+    assert!(ime_a.distance(a) < 1e-6 && ime_b.distance(b) < 1e-6, "the system text editor follows the projected caret");
+    assert!(
+        s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { a: p, b: q, .. } if p.distance(a) < 1e-6 && q.distance(b) < 1e-6)),
+        "the caret is drawn where the projected text is edited"
+    );
+
+    for (kind, p) in [(PointerKind::Down, at(1)), (PointerKind::Drag, at(3)), (PointerKind::Up, at(3))] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+    }
+    let options = s.tool_options();
+    assert_eq!((options["start"].as_u64(), options["end"].as_u64()), (Some(1), Some(3)));
+    let expected = vectorcraft_text::selection_quads(&layout, 1, 3);
+    let shown: Vec<_> = s
+        .overlays(v)
+        .into_iter()
+        .filter_map(|mark| match mark {
+            Overlay::Highlight { quad, .. } => Some(quad),
+            _ => None,
+        })
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(shown, expected.iter().map(|quad| quad.map(page)).collect::<Vec<_>>());
+    s.tool_typed_text("X", v).unwrap();
+    let after = node(&s, id);
+    let NodeKind::Text(t) = &after.kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "HXLO");
+    assert!(after.projection().is_some());
+}
+
+fn editing_projected_point_type() -> (Session, NodeId, Homography, ViewInfo) {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+    let projected = node(&s, id);
+    let NodeKind::Text(t) = &projected.kind else { panic!("type") };
+    let h = projected.projection().unwrap();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (a, b) = vectorcraft_text::caret_position(&layout, 0);
+    let p = h.apply(t.xf * a.midpoint(b)).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+    }
+    (s, id, h, v)
+}
+
+#[test]
+fn projected_point_type_draws_the_marked_text_and_active_clause_on_the_plane() {
+    use vectorcraft_tools::Overlay;
+
+    let (mut s, id, h, v) = editing_projected_point_type();
+    s.tool_preedit("AB", Some(1..2), v).unwrap();
+    let preview = node(&s, id);
+    let NodeKind::Text(t) = &preview.kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "ABHELLO");
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let page = |p| h.apply(t.xf * p).unwrap();
+    let (a, b) = vectorcraft_text::caret_position(&layout, 1);
+    assert_eq!(s.tool_ime_caret(v), Some((page(a), page(b))));
+    let marks = s.overlays(v);
+    let underline_width = |start| {
+        let quads = vectorcraft_text::selection_quads(&layout, start, 2);
+        let [q] = quads.as_slice() else { panic!("one underline for this range") };
+        let expected = craft_geom::Line::new(page(q[3]), page(q[2])).to_path(0.1);
+        marks
+            .iter()
+            .find_map(|mark| match mark {
+                Overlay::Path { path, width, .. } if *path == expected => Some(*width),
+                _ => None,
+            })
+            .expect("underline follows the projected text range")
+    };
+    assert!(underline_width(1) > underline_width(0), "the active clause has a thicker underline");
+}
+
+#[test]
+fn projected_point_type_places_a_collapsed_ime_caret_inside_marked_text() {
+    use vectorcraft_tools::Overlay;
+
+    let (mut s, id, h, v) = editing_projected_point_type();
+    s.tool_preedit("AB", Some(1..1), v).unwrap();
+    let preview = node(&s, id);
+    let NodeKind::Text(t) = &preview.kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "ABHELLO");
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let caret = |byte| {
+        let (a, b) = vectorcraft_text::caret_position(&layout, byte);
+        (h.apply(t.xf * a).unwrap(), h.apply(t.xf * b).unwrap())
+    };
+    let (a, b) = caret(1);
+    assert_ne!((a, b), caret(2), "the interior caret is distinct from the end of the marked text");
+    assert_eq!(s.tool_ime_caret(v), Some((a, b)));
+    assert!(s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { a: p, b: q, .. } if *p == a && *q == b)));
+}
+
+#[test]
+fn projected_point_type_skips_a_drag_and_caret_at_the_projection_horizons() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let (mut s, _) = persp_session();
+    let id = persp_text(&mut s);
+    s.execute("perspective.grid.show", &json!({"visible": false})).unwrap();
+    // This projection has its inverse horizon at canvas x = 2048.
+    let h = Homography([[1.0, 0.0, 512.0], [0.0, 1.0, 0.0], [1.0 / 2048.0, 0.0, 1.0]]);
+    let set_projection = |s: &mut Session, h: Homography| {
+        let doc = &mut s.doc_mut().unwrap().doc;
+        let mut extras = std::sync::Arc::make_mut(doc).node_mut(id).unwrap().extras_mut();
+        extras.perspective.as_deref_mut().unwrap().projection = Some(h.to_array());
+    };
+    set_projection(&mut s, h);
+    let projected = node(&s, id);
+    let NodeKind::Text(t) = &projected.kind else { panic!("type") };
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (a, b) = vectorcraft_text::caret_position(&layout, 0);
+    let p = h.apply(t.xf * a.midpoint(b)).unwrap();
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, p.x, p.y), v).unwrap();
+    assert_eq!(s.tool_options()["editing"], id.0);
+    assert_eq!(s.tool_options()["caret"], 0);
+    let horizon = Point::new(2048.0, p.y);
+    assert!(h.inverse().unwrap().apply(horizon).is_none());
+    s.pointer(&PointerEvent::new(PointerKind::Drag, horizon.x, horizon.y), v).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, horizon.x, horizon.y), v).unwrap();
+    assert_eq!(s.tool_options()["caret"], 0, "an unmappable drag leaves the caret at its last valid position");
+
+    let end = t.plain_text().len();
+    let (a, _) = vectorcraft_text::caret_position(&layout, end);
+    let x = (t.xf * a).x;
+    let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, -x]]);
+    assert!(h.apply(t.xf * a).is_none());
+    set_projection(&mut s, h);
+    s.set_tool_option("select", &json!({"start": end, "end": end}));
+    assert!(s.tool_ime_caret(v).is_none(), "there is no finite caret for the system text editor");
+    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Line { color: [0, 0, 0], .. })));
+    s.set_tool_option("select", &json!({"start": 0, "end": end}));
+    assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Highlight { .. })));
+    s.tool_preedit("AB", Some(0..2), v).unwrap();
+    assert!(s.tool_composing());
+    let preview = node(&s, id);
+    let NodeKind::Text(t) = &preview.kind else { panic!("type") };
+    assert_eq!(t.plain_text(), "AB");
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let quads = vectorcraft_text::selection_quads(&layout, 0, 2);
+    let [q] = quads.as_slice() else { panic!("one underline for the marked text") };
+    let (left, right) = (t.xf * q[3], t.xf * q[2]);
+    for (on_horizon, finite, slope) in [(left, right, 1.0), (right, left, -1.0)] {
+        let h = Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [slope, 0.0, -slope * on_horizon.x]]);
+        assert!(h.apply(on_horizon).is_none() && h.apply(finite).is_some(), "exactly one underline endpoint is on the horizon");
+        set_projection(&mut s, h);
+        assert!(!s.overlays(v).iter().any(|mark| matches!(mark, Overlay::Path { color: [0, 0, 0], .. })));
+    }
 }
 
 #[test]
@@ -150,6 +342,8 @@ fn moving_type_whose_projection_would_overflow_is_refused() {
 
 #[test]
 fn edit_text_shows_it_flat_in_isolation_then_projects_it_again() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+
     let (mut s, _) = persp_session();
     let id = persp_text(&mut s);
     let drawn = node(&s, id).geometric_bounds().unwrap();
@@ -161,6 +355,17 @@ fn edit_text_shows_it_flat_in_isolation_then_projects_it_again() {
     assert!(n.projection().is_none(), "flat while editing");
     // Shown where it is drawn in perspective.
     assert!(n.geometric_bounds().unwrap().center().distance(drawn.center()) < 1e-6);
+    let NodeKind::Text(t) = &n.kind else { panic!("type") };
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let (a, b) = vectorcraft_text::caret_position(&layout, 2);
+    let p = t.xf * a.midpoint(b);
+    let v = ViewInfo::default();
+    s.select_tool("type", v).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, p.x, p.y), v).unwrap();
+    }
+    assert_eq!(s.tool_options()["caret"], 2);
+    assert_eq!(s.tool_ime_caret(v), Some((t.xf * a, t.xf * b)));
     s.execute("text.setText", &json!({"id": id.0, "text": "HELLO WORLD"})).unwrap();
     s.execute("object.exitIsolation", &json!({})).unwrap();
     let n = node(&s, id);

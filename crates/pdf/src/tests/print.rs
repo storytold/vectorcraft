@@ -271,6 +271,57 @@ fn fit_to_letter_scales_the_artboard_into_the_paper() {
 }
 
 #[test]
+fn fit_to_page_finds_the_largest_scale_that_fits_bleed_and_marks() {
+    let mut doc = doc(200.0, 100.0, &[(Rect::new(0.0, 0.0, 200.0, 100.0), rgb(1.0, 0.0, 0.0))]);
+    let asymmetric_bleed = [49.0, 10.0, 60.0, 55.0];
+    let roman_trim = json!({"trim": true, "offset": 6, "kind": "roman"});
+    let japanese_trim = json!({"trim": true, "kind": "japanese"});
+    let cases = [
+        (asymmetric_bleed, json!({}), (100.0, 140.0), true, false),
+        (asymmetric_bleed, roman_trim, (100.0, 140.0), true, false),
+        (asymmetric_bleed, japanese_trim.clone(), (100.0, 140.0), true, false),
+        // A narrow sheet can still fit when the scaled bleed is smaller than the zero-bleed gap.
+        (asymmetric_bleed, japanese_trim.clone(), (50.0, 140.0), true, false),
+        (asymmetric_bleed, json!({"pageInfo": true}), (650.0, 350.0), false, true),
+        ([0.0; 4], japanese_trim, (100.0, 140.0), true, false),
+    ];
+    let margin = 5.0;
+    for (bleed, marks, (width, height), width_limits_scale, enlarges) in cases {
+        doc.setup.bleed = bleed;
+        let opts = json!({
+            "media": "custom", "width": width, "height": height, "autoRotate": false,
+            "scaling": "fit", "margin": margin, "marks": marks
+        });
+        let set = settings(opts.clone());
+        let pv = preview(&doc, &set).expect("the art and scaled bleed fit onto the sheet");
+        let sheet = &pv.sheets[0];
+        let s = sheet.scale[0] / 100.0;
+        assert_eq!(sheet.scale[0], sheet.scale[1]);
+        assert!(s > 0.0 && (s > 1.0) == enlarges, "{opts}: {s}");
+        let trim = Rect::from_points((sheet.trim[0], sheet.trim[1]), (sheet.trim[2], sheet.trim[3]));
+        let bleed = doc.setup.bleed.map(|side| side * s);
+        let reach = printer_marks(&set.marks).reach(bleed);
+        let room = Rect::new(margin, margin, set.width - margin, set.height - margin);
+        let extent = vectorcraft_doc::marks::outset(trim, std::array::from_fn(|i| bleed[i].max(reach[i])));
+        assert!(room.inflate(0.000001, 0.000001).contains_rect(extent), "{opts}: {extent:?} fits {room:?}");
+        let remaining = if width_limits_scale { room.width() - extent.width() } else { room.height() - extent.height() };
+        assert!(remaining.abs() < 0.000001, "{opts}: {extent:?} fills {room:?}");
+        assert!(pv.warnings.is_empty(), "{opts}: {:?}", pv.warnings);
+        assert_eq!(job(&doc, opts).pages, 1);
+    }
+
+    doc.setup.bleed = asymmetric_bleed;
+    let too_small = settings(json!({
+        "media": "custom", "width": 100, "height": 100, "autoRotate": false,
+        "scaling": "fit", "margin": 35, "marks": {"trim": true}
+    }));
+    let preview_error = preview(&doc, &too_small).expect_err("fixed marks alone cannot fit");
+    assert!(matches!(preview_error, PdfError::BadSetting(message) if message.contains("doesn't fit the paper with its bleed and marks")));
+    let opts = PrintOptions { settings: too_small, ..Default::default() };
+    assert!(matches!(print(&doc, &opts), Err(PdfError::BadSetting(_))));
+}
+
+#[test]
 fn placement_and_custom_scale() {
     let d = doc(100.0, 100.0, &[(Rect::new(0.0, 0.0, 100.0, 100.0), rgb(0.0, 0.0, 1.0))]);
     let at = |v| pages(&job(&d, v).bytes)[0].1[0].0;
