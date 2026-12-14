@@ -7,7 +7,7 @@ use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, Entry, Politeness, Show as _};
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::pickers::Select;
-use vectorcraft_engine::font_export::{Features, GlyphMetrics, KEY, Letters, collect_with_metrics, export};
+use vectorcraft_engine::font_export::{Features, GlyphMetrics, KEY, Letters, collect_for_metric_defaults, collect_with_metrics, export};
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -211,25 +211,27 @@ impl Studio {
         let result = (|| {
             let mut chars = self.metric_character.chars();
             let ch = chars.next().filter(|_| chars.next().is_none()).ok_or("Enter one mapped character.")?;
-            let glyphs = collect_with_metrics(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features)?;
+            let glyphs = collect_for_metric_defaults(doc, &self.sequence, self.baseline.unwrap_or(800), self.auto_space, self.margin, &self.features)?;
             let (outline, advance) = glyphs.get(&ch).ok_or("Enter one mapped character.")?;
             if outline.is_empty() {
                 return Err("Draw the glyph before setting custom metrics.".to_owned());
+            }
+            if self.features.glyph_metrics.contains_key(&ch) {
+                return Ok(None);
             }
             let left_bearing = self.features.default_bearing(&glyphs, ch)?;
             if !(-16000..=16000).contains(&left_bearing) {
                 return Err("Use a left bearing between -16,000 and 16,000 font units.".into());
             }
-            Ok((ch, GlyphMetrics { advance: *advance, left_bearing }))
+            Ok(Some((ch, GlyphMetrics { advance: *advance, left_bearing })))
         })();
         match result {
-            Ok((ch, metrics)) => {
-                if let std::collections::btree_map::Entry::Vacant(entry) = self.features.glyph_metrics.entry(ch) {
-                    entry.insert(metrics);
-                    true
-                } else {
-                    false
+            Ok(new_metrics) => {
+                self.error.clear();
+                if let Some((ch, metrics)) = new_metrics {
+                    self.features.glyph_metrics.insert(ch, metrics);
                 }
+                new_metrics.is_some()
             }
             Err(error) => {
                 self.error = error;
@@ -400,41 +402,47 @@ pub(crate) fn show(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ui.label(tr("Suggestions use the first 80 characters before substitutions and keep existing pairs."));
         ui.collapsing(tr("Glyph metrics"), |ui| {
             let label = ui.label(tr("Character for custom metrics"));
-            ui.text_edit_singleline(&mut s.metric_character).labelled_by(label.id);
+            let character = ui.text_edit_singleline(&mut s.metric_character).labelled_by(label.id);
             if ui.button(tr("Set custom metrics")).clicked() {
                 changed |= s.set_custom_metrics(&st.doc);
             }
             let mut remove = None;
             egui::ScrollArea::vertical().id_salt("imported-glyph-metrics").max_height(170.).show(ui, |ui| {
                 for (ch, metrics) in &mut s.features.glyph_metrics {
-                    ui.horizontal(|ui| {
-                        ui.label(ch.to_string());
-                        let advance = ui.label(format!("{} {ch}", tr("Advance")));
-                        let advance = ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id);
-                        if advance.gained_focus() {
-                            advance.scroll_to_me(None);
-                        }
-                        changed |= advance.changed();
+                    ui.push_id(*ch, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(ch.to_string());
+                            let advance = ui.label(format!("{} {ch}", tr("Advance")));
+                            let advance = ui.add(egui::DragValue::new(&mut metrics.advance).range(0..=16000)).labelled_by(advance.id);
+                            if advance.gained_focus() {
+                                advance.scroll_to_me(None);
+                            }
+                            changed |= advance.changed();
 
-                        let bearing = ui.label(format!("{} {ch}", tr("Left bearing")));
-                        let bearing = ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id);
-                        if bearing.gained_focus() {
-                            bearing.scroll_to_me(None);
-                        }
-                        changed |= bearing.changed();
+                            let bearing = ui.label(format!("{} {ch}", tr("Left bearing")));
+                            let bearing = ui.add(egui::DragValue::new(&mut metrics.left_bearing).range(-16000..=16000)).labelled_by(bearing.id);
+                            if bearing.gained_focus() {
+                                bearing.scroll_to_me(None);
+                            }
+                            changed |= bearing.changed();
 
-                        let reset = ui.button(format!("{} {ch}", tr("Reset metrics")));
-                        if reset.gained_focus() {
-                            reset.scroll_to_me(None);
-                        }
-                        if reset.clicked() {
-                            remove = Some(*ch);
-                        }
+                            let reset = ui.button(format!("{} {ch}", tr("Reset metrics")));
+                            if reset.gained_focus() {
+                                reset.scroll_to_me(None);
+                            }
+                            if reset.clicked() {
+                                remove = Some((*ch, reset.has_focus()));
+                            }
+                        });
                     });
                 }
             });
-            if let Some(ch) = remove {
+            if let Some((ch, had_focus)) = remove {
                 s.features.glyph_metrics.remove(&ch);
+                if had_focus {
+                    character.request_focus();
+                    character.scroll_to_me(None);
+                }
                 changed = true;
             }
         });
@@ -542,7 +550,7 @@ mod tests {
     #[test]
     fn custom_metrics_can_replace_an_out_of_range_default_advance() -> Result<(), String> {
         let doc = metrics_document(16_001.)?;
-        let mut studio = Studio { metric_character: "A".into(), ..Default::default() };
+        let mut studio = Studio { family: "Metric Proof".into(), metric_character: "A".into(), ..Default::default() };
         assert!(studio.set_custom_metrics(&doc), "{}", studio.error);
         assert_eq!(studio.features.glyph_metrics[&'A'], GlyphMetrics { advance: 16_000, left_bearing: 20 });
         studio.features.glyph_metrics.get_mut(&'A').ok_or("Missing A")?.advance = 600;
