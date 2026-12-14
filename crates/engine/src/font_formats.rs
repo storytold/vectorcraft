@@ -104,14 +104,14 @@ fn cubic_path(path: &BezPath) -> BezPath {
     result
 }
 
-pub(crate) fn charstring(path: &BezPath, width: u16) -> Result<Vec<u8>, String> {
+fn charstring(path: &BezPath, width: u16) -> Result<Vec<u8>, String> {
     let mut bytes = vec![28];
     bytes.extend(width.to_be_bytes());
     let mut at = [0i16; 2];
-    for el in cubic_path(path).iter() {
+    for el in path.iter() {
         let mut delta = |p: Point| {
             for (prev, val) in at.iter_mut().zip([p.x, p.y]) {
-                let n = val.round() as i16;
+                let n = val as i16;
                 bytes.push(28);
                 bytes.extend((n - *prev).to_be_bytes());
                 *prev = n;
@@ -147,8 +147,12 @@ fn glyph_name(c: char) -> String {
     if c as u32 <= 65535 { format!("uni{:04X}", c as u32) } else { format!("u{:X}", c as u32) }
 }
 
-fn rounded_cubic(path: &BezPath) -> BezPath {
-    cubic_path(path)
+fn rounded_cubic(path: &BezPath) -> Result<BezPath, String> {
+    crate::font_design::validate_coordinates(path)?;
+    if path.is_empty() || !matches!(path.elements().last(), Some(PathEl::ClosePath)) {
+        return Err("Use closed outlines for every glyph.".into());
+    }
+    Ok(cubic_path(path)
         .iter()
         .map(|el| match el {
             PathEl::MoveTo(p) => PathEl::MoveTo(p.round()),
@@ -156,19 +160,18 @@ fn rounded_cubic(path: &BezPath) -> BezPath {
             PathEl::CurveTo(a, b, p) => PathEl::CurveTo(a.round(), b.round(), p.round()),
             other => other,
         })
-        .collect()
+        .collect())
 }
 
 pub(crate) fn cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
-    crate::font_design::validate_coordinates(path)?;
-    if path.is_empty() || !matches!(path.elements().last(), Some(PathEl::ClosePath)) {
-        return Err("Use closed outlines for every glyph.".into());
-    }
-    let rounded = rounded_cubic(path);
-    if !crate::font_design::has_fill(&rounded)? {
+    measured_cubic_bounds(&rounded_cubic(path)?)
+}
+
+fn measured_cubic_bounds(path: &BezPath) -> Result<Bbox, String> {
+    if !crate::font_design::has_fill(path)? {
         return Err("Remove stray points and collapsed contours.".into());
     }
-    let b = rounded.bounding_box().expand();
+    let b = path.bounding_box().expand();
     Ok(Bbox { x_min: b.x0 as i16, y_min: b.y0 as i16, x_max: b.x1 as i16, y_max: b.y1 as i16 })
 }
 
@@ -181,17 +184,23 @@ pub(crate) fn position_outline(path: &BezPath, offset: i32) -> Result<std::borro
     Ok(std::borrow::Cow::Owned(path))
 }
 
-pub(crate) fn cff_data(letters: &Letters, family: &str, bbox: [i16; 4]) -> Result<Vec<u8>, String> {
+pub(crate) fn cff_glyph(path: &BezPath, width: u16, offset: i32) -> Result<(Bbox, Vec<u8>), String> {
+    // Quantize before translating so crossing the origin preserves the glyph's width.
+    let rounded = rounded_cubic(path)?;
+    let positioned = position_outline(&rounded, offset)?;
+    Ok((measured_cubic_bounds(&positioned)?, charstring(&positioned, width)?))
+}
+
+pub(crate) fn cff_data(glyphs: Vec<(char, Vec<u8>)>, family: &str, bbox: [i16; 4]) -> Result<Vec<u8>, String> {
     let mut missing = Rect::new(50., 0., 550., 700.).to_path(0.1);
     missing.extend(Rect::new(100., 50., 500., 650.).to_path(0.1).reverse_subpaths());
     let mut programs = vec![charstring(&missing, 600)?, charstring(&BezPath::new(), 300)?];
     let mut names = Vec::new();
     let mut charset = vec![0, 0, 1];
-    for (&ch, (p, w)) in letters.iter() {
+    for (ch, program) in glyphs {
         charset.extend((391 + names.len() as u16).to_be_bytes());
         names.push(glyph_name(ch).into_bytes());
-        let path = position_outline(p, letters.plan.bearing_offset(ch))?;
-        programs.push(charstring(&path, *w).map_err(|e| format!("{e}\n{ch}"))?);
+        programs.push(program);
     }
     let strings = index(&names)?;
     let chars = index(&programs)?;
@@ -328,6 +337,29 @@ mod tests {
         p.close_path();
         Letters::from([('A', (p, 600))])
     }
+
+    #[test]
+    fn cff_fractional_outline_keeps_its_width_at_a_custom_bearing() -> Result<(), String> {
+        use crate::font_opentype::{Features, GlyphMetrics};
+        use std::collections::BTreeMap;
+        let outline = Rect::new(20.5, 0., 120.5, 300.).to_path(0.1);
+        for left_bearing in [30, -10] {
+            let mut letters = Letters::from([('A', (outline.clone(), 600))]);
+            let features = Features {
+                glyph_metrics: BTreeMap::from([('A', GlyphMetrics { advance: 600, left_bearing })]),
+                true_type_bearings: Some(false),
+                ..Default::default()
+            };
+            features.apply(&mut letters)?;
+            let bytes = export(&letters, "Proof", "", "otf")?;
+            let face = ttf_parser::Face::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            let id = face.glyph_index('A').ok_or("Missing A")?;
+            let bounds = face.glyph_bounding_box(id).ok_or("Missing outline")?;
+            assert_eq!((face.glyph_hor_side_bearing(id), bounds.x_min, bounds.x_max), (Some(left_bearing), left_bearing, left_bearing + 100));
+        }
+        Ok(())
+    }
+
     #[test]
     fn disjoint_rounded_contours_keep_their_fill() -> Result<(), String> {
         let mut path = Rect::new(20., 0., 100., 100.).to_path(0.1);

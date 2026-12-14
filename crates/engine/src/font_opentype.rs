@@ -57,8 +57,13 @@ pub(crate) struct Plan {
     pub alternates: BTreeMap<char, Vec<char>>,
     pub layers: BTreeMap<char, Vec<(char, [u8; 3])>>,
     pub masters: BTreeMap<char, char>,
-    bearing_offsets: BTreeMap<char, i32>,
+    bearing_placements: BTreeMap<char, BearingPlacement>,
     pub palettes: Vec<BTreeMap<[u8; 3], [u8; 3]>>,
+}
+
+struct BearingPlacement {
+    offset: i32,
+    point_bearing: Option<i16>,
 }
 
 use write_fonts::{
@@ -77,7 +82,7 @@ use write_fonts::{
 
 impl Plan {
     pub(crate) fn bearing_offset(&self, character: char) -> i32 {
-        self.bearing_offsets.get(&character).copied().unwrap_or_default()
+        self.bearing_placements.get(&character).map_or(0, |placement| placement.offset)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -236,7 +241,13 @@ impl Features {
                 continue;
             }
             let reference = self.bearing_reference(letters, ch, &plan.masters)?;
-            plan.bearing_offsets.insert(ch, i32::from(metric.left_bearing) - i32::from(reference));
+            plan.bearing_placements.insert(
+                ch,
+                BearingPlacement {
+                    offset: i32::from(metric.left_bearing) - i32::from(reference),
+                    point_bearing: (self.true_type_bearings != Some(false)).then_some(metric.left_bearing),
+                },
+            );
         }
         self.apply_advances(letters);
         letters.plan = plan;
@@ -287,10 +298,17 @@ impl Features {
         Ok(outline.bbox.x_min)
     }
 
-    pub(crate) fn metric_contour_glyphs(&self) -> Result<std::collections::BTreeSet<char>, String> {
-        let masters = self.metric_masters()?;
-        let measured = self.glyph_metrics.keys().copied();
-        Ok(measured.clone().chain(measured.filter_map(|ch| masters.get(&ch).copied())).collect())
+    pub(crate) fn metric_contour_glyphs(&self, is_sample: bool) -> Result<std::collections::BTreeSet<char>, String> {
+        let mut preserved = std::collections::BTreeSet::new();
+        for (base, master) in self.metric_masters()? {
+            if self.glyph_metrics.contains_key(&base) || (!is_sample && self.glyph_metrics.contains_key(&master)) {
+                preserved.extend([base, master]);
+            }
+        }
+        if is_sample {
+            preserved.extend(self.glyph_metrics.keys().copied());
+        }
+        Ok(preserved)
     }
 
     pub(crate) fn apply_kerning_metrics(&self, letters: &mut Letters, sample: &str) -> Result<(), String> {
@@ -305,7 +323,7 @@ impl Features {
         }
         // The bearing comparison needs compatible masters. Resolve their fills only after positioning them.
         if !self.glyph_metrics.is_empty() {
-            for ch in self.metric_contour_glyphs()?.intersection(&sampled) {
+            for ch in self.metric_contour_glyphs(true)?.intersection(&sampled) {
                 let Some((path, _)) = letters.glyphs.get_mut(ch) else { continue };
                 let outline = craft_geom::PathData::from_bezpath(path);
                 *path = craft_pathops::try_boolean_n(&[(&outline, craft_geom::FillRule::NonZero)], |inside| !inside.is_empty())
@@ -333,7 +351,12 @@ fn weight_deltas(letters: &Letters, base: char, master: char) -> Result<Vec<Glyp
     }
     let (a, b) = crate::font_design::masters(a, b)?;
     let a = crate::font_design::translate_glyph(a, letters.plan.bearing_offset(base))?;
-    let b = crate::font_design::translate_glyph(b, letters.plan.bearing_offset(master))?;
+    // Pairing can change the quadratic approximation and thus the heavy outline's point bounds.
+    let heavy_offset = letters.plan.bearing_placements.get(&master).map_or(0, |placement| match placement.point_bearing {
+        Some(bearing) => crate::font_design::bearing_translation(&b, bearing),
+        None => placement.offset,
+    });
+    let b = crate::font_design::translate_glyph(b, heavy_offset)?;
     if a.contours.len() != b.contours.len() {
         return Err(invalid());
     }
