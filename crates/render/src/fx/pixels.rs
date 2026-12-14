@@ -474,9 +474,10 @@ impl Renderer {
         }
     }
 
-    /// Paint content into `ctx` with `paint`: in both planes of `separated` (see
-    /// [`Self::paint_in_inks`]) when it is an ink plane and no other transparent Bitmap effect is
-    /// painting its planes, and in `frame` otherwise.
+    /// Paint content into `ctx` with `paint`. For a transparent Bitmap being separated in a CMYK
+    /// document, blend in both ink planes unless another Bitmap effect is painting its planes
+    /// ([`Self::paint_in_inks`]). Otherwise paint once in `frame`, which holds screen colors when
+    /// separating a transparent Bitmap.
     fn paint_content(
         &mut self,
         ctx: &mut RenderContext,
@@ -485,7 +486,9 @@ impl Renderer {
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) {
         match separated {
-            Some(ink) if !self.bitmap_ink_pass => self.paint_in_inks(ctx, frame, ink, paint),
+            Some(ink) if frame.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk && !self.bitmap_ink_pass => {
+                self.paint_in_inks(ctx, frame, ink, paint)
+            }
             _ => paint(self, ctx, frame),
         }
     }
@@ -716,9 +719,9 @@ impl Renderer {
     }
 
     /// The inputs a raster of `n`'s content, which reads `reads`, is drawn with in frame `f`: the
-    /// color settings, the render mode ([`crate::RenderOptions::precise`]), the image mip option
-    /// ([`crate::RenderOptions::image_mips`]), the edge
-    /// smoothing mode, the hidden objects and the instance left out during symbol editing, whether
+    /// document's color mode, the color settings, the render mode ([`crate::RenderOptions::precise`]),
+    /// the image mip option ([`crate::RenderOptions::image_mips`]), the edge smoothing mode,
+    /// the hidden objects and the instance left out during symbol editing, whether
     /// guides and template layers are left out, the guide color and style, whether Layer Options
     /// show on screen, whether dashed strokes draw as solid lines,
     /// the document's raster effects resolution (which a Rasterize or De-Interlace anywhere in the
@@ -754,6 +757,7 @@ impl Renderer {
         // an installed plug-in paints its pieces.
         let hashed = if plugins && !f.doc.patterns.is_empty() && self.painting_plugins { reads.with_definitions() } else { reads };
         let mut h = DefaultHasher::new();
+        std::mem::discriminant(&f.doc.color_mode).hash(&mut h);
         (doc.cms, f.opts.precise, f.opts.image_mips, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits())
             .hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide

@@ -153,6 +153,109 @@ fn transparent_bitmap() -> vectorcraft_doc::Effect {
     vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true }
 }
 
+/// In an RGB document, the ink planes of a CMYK export hold ink where a transparent Bitmap effect
+/// is black on the canvas and none where it is clear: the cutoff reads screen colors in both.
+#[test]
+fn rgb_transparent_bitmap_inks_follow_canvas_alpha() {
+    let black = Color::gray(1.0);
+    let white = Color::gray(0.0);
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    // White in Difference clears on screen. At 48% opacity in Screen, it stays below the
+    // screen-color cutoff, while the corresponding 52% black ink displays as a light gray.
+    for (blend, opacity, expected_alpha) in [(Blend::Difference, 1.0, 0), (Blend::Screen, 0.48, 255)] {
+        let mut d = doc(ColorMode::Rgb, Some(black), white, blend, opacity);
+        let layer = d.layers[0].id;
+        let members = std::mem::take(d.children_mut(Some(layer)).unwrap());
+        let mut group = Node::group(d.alloc_id(), members);
+        group.appearance.effects.push(transparent_bitmap());
+        add(&mut d, group);
+
+        let mut r = Renderer::new();
+        let canvas = r.render(&d, 20, 20, Affine::IDENTITY, &opts);
+        let canvas_alpha = canvas.pixel(10, 10)[3];
+        assert_eq!(canvas_alpha, expected_alpha, "white over black in {blend:?} at {opacity}: unexpected canvas alpha");
+        let inks = r.render_region_inks(&d, d.artboards[0].rect, 1.0, &opts);
+        let center_inks = inks.as_chunks::<4>().0[10 * 20 + 10];
+        let has_ink = center_inks.iter().any(|&ink| ink > 0);
+        assert_eq!(has_ink, canvas_alpha > 0, "{blend:?} at {opacity}: inks {center_inks:?} disagree with canvas alpha {canvas_alpha}");
+    }
+}
+
+/// A renderer that has drawn an effect around a transparent Bitmap effect in one color mode draws
+/// the document in the other mode as a new renderer does.
+#[test]
+fn effects_around_a_transparent_bitmap_refresh_when_document_color_mode_changes() {
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    for (id, params) in [
+        ("blur.gaussian", serde_json::json!({"radius": 1.0})),
+        ("stylize.dropShadow", serde_json::json!({"x": 4.0, "y": 4.0, "blur": 0.5, "opacity": 100.0})),
+    ] {
+        let mut d = Document::new_with_mode(20.0, 20.0, ColorMode::Rgb);
+        let bitmap = difference_bitmap(&mut d);
+        let mut outer = Node::group(d.alloc_id(), vec![Arc::new(bitmap)]);
+        outer.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        add(&mut d, outer);
+
+        let draw = |r: &mut Renderer, d: &Document| r.render_region_inks(d, d.artboards[0].rect, 1.0, &opts);
+        let rgb = draw(&mut Renderer::new(), &d);
+        d.color_mode = ColorMode::Cmyk;
+        let cmyk = draw(&mut Renderer::new(), &d);
+        assert!(rgb != cmyk, "{id}: the two modes produce different ink amounts");
+        for (first, next, expected) in [(ColorMode::Rgb, ColorMode::Cmyk, &cmyk), (ColorMode::Cmyk, ColorMode::Rgb, &rgb)] {
+            let mut r = Renderer::new();
+            d.color_mode = first;
+            draw(&mut r, &d);
+            d.color_mode = next;
+            assert!(&draw(&mut r, &d) == expected, "{id}: {first:?} to {next:?} matches a fresh renderer");
+        }
+    }
+}
+
+fn difference_bitmap(d: &mut Document) -> Node {
+    // White in Difference over black makes white on screen and keeps black in the ink planes.
+    let area = Rect::new(5.0, 5.0, 12.0, 12.0);
+    let black = rect(d, area, Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let mut white = rect(d, area, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    white.blend = Blend::Difference;
+    let mut bitmap = Node::group(d.alloc_id(), vec![Arc::new(black), Arc::new(white)]);
+    bitmap.appearance.effects.push(transparent_bitmap());
+    bitmap
+}
+
+/// A kept pattern tile that holds a transparent Bitmap effect is drawn again in the document's
+/// other color mode.
+#[test]
+fn pattern_with_a_transparent_bitmap_refreshes_when_document_color_mode_changes() {
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+
+    let pattern_doc = |mode| {
+        let area = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let mut d = Document::new(20.0, 20.0);
+        d.color_mode = mode;
+        let bitmap = difference_bitmap(&mut d);
+        let mut pattern = PatternDef::new("Bitmap tile", vec![Arc::new(bitmap)]);
+        pattern.tile = area;
+        d.patterns.push(pattern);
+        let fill = Node::path(d.alloc_id(), shapes::rectangle(area), Appearance::basic(pattern_paint("Bitmap tile"), Paint::None, 0.0));
+        add(&mut d, fill);
+        d
+    };
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let draw = |r: &mut Renderer, d: &Document| r.render_region_inks(d, d.artboards[0].rect, 1.0, &opts);
+    // Each reference has its own pattern art, so the thread-local cache draws a new tile.
+    let rgb = draw(&mut Renderer::new(), &pattern_doc(ColorMode::Rgb));
+    let cmyk = draw(&mut Renderer::new(), &pattern_doc(ColorMode::Cmyk));
+    assert_ne!(rgb, cmyk, "the two modes produce different ink amounts");
+
+    for (first, next, before, after) in [(ColorMode::Rgb, ColorMode::Cmyk, &rgb, &cmyk), (ColorMode::Cmyk, ColorMode::Rgb, &cmyk, &rgb)] {
+        let mut d = pattern_doc(first);
+        let mut r = Renderer::new();
+        assert_eq!(&draw(&mut r, &d), before, "the initial {first:?} draw matches its reference");
+        d.color_mode = next;
+        assert_eq!(&draw(&mut r, &d), after, "{first:?} to {next:?} matches a fresh tile");
+    }
+}
+
 /// A group with a transparent Bitmap effect reads its content blended in inks when it is the
 /// outermost one and in screen colors inside another, so a renderer that has drawn it one way
 /// draws the other as a new renderer does: for the group's own image, for a blur before it, and
