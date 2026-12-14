@@ -85,6 +85,10 @@ fn outline_points(font: &skrifa::FontRef<'_>, gid: GlyphId, depth: usize, visits
 /// The family used when a requested family is unknown (Illustrator's Myriad Pro analogue).
 pub const FALLBACK_FAMILY: &str = "Source Sans 3";
 
+/// Inter Regular, one of the [`BUNDLED`] fonts, which the interface's font stack uses too.
+#[cfg(feature = "bundled-fonts")]
+pub(crate) static INTER_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/Inter-Regular.ttf");
+
 /// The fonts every database starts with (feature `bundled-fonts`, on by default).
 #[cfg(feature = "bundled-fonts")]
 pub(super) static BUNDLED: &[&[u8]] = &[
@@ -93,7 +97,7 @@ pub(super) static BUNDLED: &[&[u8]] = &[
     include_bytes!("../../../../assets/fonts/SourceSans3-Bold.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSans3-It.ttf"),
     include_bytes!("../../../../assets/fonts/SourceSerif4-Regular.ttf"),
-    include_bytes!("../../../../assets/fonts/Inter-Regular.ttf"),
+    INTER_REGULAR,
     include_bytes!("../../../../assets/fonts/Inter-Medium.ttf"),
     include_bytes!("../../../../assets/fonts/Inter-SemiBold.ttf"),
     include_bytes!("../../../../assets/fonts/JetBrainsMono-Regular.ttf"),

@@ -808,6 +808,14 @@ pub fn paints(item: &AppearanceItem) -> bool {
         }
 }
 
+/// Can the effects of `item`, a fill or stroke of `n`, change what `n` draws? Those of a visible
+/// one that has a paint can, a stroke of no weight included (Rasterize's white background draws
+/// for it), and those of any visible one of a symbol instance, whose art takes them on its own
+/// fills and strokes.
+pub fn draws_effects(n: &Node, item: &AppearanceItem) -> bool {
+    item.visible() && (!item.paint().is_none() || matches!(n.kind, NodeKind::SymbolInstance { .. }))
+}
+
 /// Has `n` a visible fill that paints, as the Pathfinder panel's Remove Unpainted Artwork counts it?
 fn has_visible_fill(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if f.visible && !f.paint.is_none()))

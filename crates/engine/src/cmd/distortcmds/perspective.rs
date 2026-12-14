@@ -677,11 +677,7 @@ pub(super) fn persp_draw(s: &mut Session, p: &Value) -> Result<Value> {
     // One undo step for the whole gesture.
     let st = s.doc_mut()?;
     if st.interaction.is_none() && st.history.undo.len() > undo_before + 1 {
-        st.history.undo.truncate(undo_before + 1);
-        if let Some(e) = st.history.undo.last_mut() {
-            e.label = "Draw in Perspective".into();
-        }
-        st.history.recost_last(&st.doc);
+        crate::cmd::menucmds::squash(s, undo_before, "Draw in Perspective");
     }
     res?;
     crate::cmd::perspgrid::plane_positioning_used(s, plane)?;
@@ -745,7 +741,7 @@ pub(super) fn edit_text(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     let st = s.doc_mut()?;
-    st.isolation = Some(id);
+    st.choose_isolation(Some(id));
     st.selection.set([id]);
     st.revision += 1;
     Ok(json!({ "id": id.0 }))

@@ -339,6 +339,12 @@ pub(crate) fn updated_status(n: usize) -> String {
     crate::i18n::msg_n(n as u64, "Updated {n} image", "Updated {n} images", &[])
 }
 
+pub(crate) fn update_reply_status(reply: &Value) -> String {
+    let count = updated_status(reply["updated"].as_array().map_or(0, Vec::len));
+    let warnings = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(". ");
+    if warnings.is_empty() { count } else { format!("{count}. {warnings}") }
+}
+
 /// The status bar's line for `n` relinked images, naming the files `missed` that weren't found.
 pub(crate) fn relinked_status_missed(n: usize, missed: &[&str]) -> String {
     if missed.is_empty() {
@@ -695,7 +701,7 @@ fn can(app: &VectorcraftApp, act: Act, f: &Facts, row: Option<&Value>) -> bool {
     let any = !f.rows.is_empty();
     let editable = f.rows.iter().any(|r| r["linked"] == true && !status_is(r, "missing"));
     match act {
-        Act::Relink => any && file_asks::can(app, PickKind::Open),
+        Act::Relink => any && crate::dialogs::relink::can_ask(app),
         Act::RelinkToFolder => (any || f.missing_any) && file_asks::can(app, PickKind::Folder),
         Act::FindInFolder => (!f.linked().is_empty() || f.missing_any) && file_asks::can(app, PickKind::Folder),
         Act::GoTo => row.map_or(f.rows.len() == 1, |r| in_canvas(app, r)),
@@ -729,7 +735,7 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
         }
         Act::Update => {
             let r = app.run("links.update", json!({ "ids": f.modified() }));
-            report(app, r, |v| updated_status(v["updated"].as_array().map_or(0, Vec::len)));
+            report(app, r, update_reply_status);
         }
         Act::Edit => crate::menus::invoke(app, "links.editOriginal", file_arg()),
         Act::Reveal => crate::menus::invoke(app, "links.reveal", file_arg()),
@@ -933,13 +939,28 @@ fn show_row_menu(ui: &mut Ui, opener: &egui::Response, app: &VectorcraftApp, f: 
 
 /// Break Link (`links.embed`) of `ids`: images keep their files' pixels, placed documents become
 /// editable copies of their art.
-fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
+pub(crate) fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
     let r = app.run("links.embed", json!({ "ids": ids }));
+    let clip_groups = r.as_ref().is_ok_and(|v| embedded_clip_groups(app, v));
     report(app, r, |v| {
         let missing = v["missing"].as_array().map_or(0, Vec::len);
         let n = v["embedded"].as_array().map_or(0, Vec::len);
-        if missing == 0 {
+        if missing == 0 && clip_groups {
+            crate::i18n::msg_n(
+                n as u64,
+                "Broke {n} link; placed art is in a clip group: double-click it to edit its contents, or use Object › Clipping Mask › Release",
+                "Broke {n} links; placed art is in clip groups: double-click one to edit its contents, or use Object › Clipping Mask › Release",
+                &[],
+            )
+        } else if missing == 0 {
             crate::i18n::msg_n(n as u64, "Broke {n} link", "Broke {n} links", &[])
+        } else if clip_groups {
+            crate::i18n::msg_n(
+                n as u64,
+                "Broke {n} link; {missing} can't be read: relink or update them first; placed art is in a clip group: double-click it to edit its contents, or use Object › Clipping Mask › Release",
+                "Broke {n} links; {missing} can't be read: relink or update them first; placed art is in clip groups: double-click one to edit its contents, or use Object › Clipping Mask › Release",
+                &[("missing", &missing.to_string())],
+            )
         } else {
             crate::i18n::msg_n(
                 n as u64,
@@ -958,12 +979,27 @@ pub(crate) fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
         ids.iter().any(|id| st.doc.node(vectorcraft_doc::NodeId(*id)).is_some_and(|n| matches!(n.kind, vectorcraft_doc::NodeKind::PlacedDocument(_))))
     });
     let r = app.run("links.embed", json!({ "ids": ids }));
+    let clip_groups = r.as_ref().is_ok_and(|v| embedded_clip_groups(app, v));
     report(app, r, |v| {
         let missing = v["missing"].as_array().map_or(0, Vec::len);
         let n = v["embedded"].as_array().map_or(0, Vec::len);
         if documents {
-            if missing == 0 {
+            if missing == 0 && clip_groups {
+                crate::i18n::msg_n(
+                    n as u64,
+                    "Embedded {n} linked file; placed art is in a clip group: double-click it to edit its contents, or use Object › Clipping Mask › Release",
+                    "Embedded {n} linked files; placed art is in clip groups: double-click one to edit its contents, or use Object › Clipping Mask › Release",
+                    &[],
+                )
+            } else if missing == 0 {
                 crate::i18n::msg_n(n as u64, "Embedded {n} linked file", "Embedded {n} linked files", &[])
+            } else if clip_groups {
+                crate::i18n::msg_n(
+                    n as u64,
+                    "Embedded {n} linked file; {missing} missing: relink or update them first; placed art is in a clip group: double-click it to edit its contents, or use Object › Clipping Mask › Release",
+                    "Embedded {n} linked files; {missing} missing: relink or update them first; placed art is in clip groups: double-click one to edit its contents, or use Object › Clipping Mask › Release",
+                    &[("missing", &missing.to_string())],
+                )
             } else {
                 crate::i18n::msg_n(
                     n as u64,
@@ -983,6 +1019,14 @@ pub(crate) fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
             )
         }
     });
+}
+
+/// Did `links.embed` reply `v` turn a placed document of the active document into a clip group the
+/// user can edit ([`crate::placing::editable_clip_group`])? Embedded images are not clip groups, and
+/// template art stays on its locked layer.
+fn embedded_clip_groups(app: &VectorcraftApp, v: &Value) -> bool {
+    let ids = v["embedded"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(vectorcraft_doc::NodeId);
+    app.session.active().is_some_and(|st| ids.into_iter().any(|id| crate::placing::editable_clip_group(&st.doc, id)))
 }
 
 /// Bytes as B, KB or MB.

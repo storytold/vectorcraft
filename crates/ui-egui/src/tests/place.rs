@@ -445,7 +445,21 @@ fn the_loaded_place_cursor_shows_its_file_and_the_files_left_beside_the_pointer(
                 canvas.intersects(rect).then_some((label, n.role(), rect))
             })
             .collect();
-        let thumbs = nodes.iter().filter(|(l, role, _)| l == name && *role == egui::accesskit::Role::Image).map(|n| n.2).collect();
+        let thumbs: Vec<_> = nodes.iter().filter(|(l, role, _)| l == name && *role == egui::accesskit::Role::Image).map(|n| n.2).collect();
+        for thumb in &thumbs {
+            assert!(
+                crate::tests_labels::painted_shapes(&out.shapes).into_iter().any(|(shape, transform, clip)| {
+                    let egui::Shape::Mesh(mesh) = shape else { return false };
+                    if mesh.texture_id == egui::TextureId::default() {
+                        return false;
+                    }
+                    let points: Vec<_> = mesh.vertices.iter().map(|vertex| transform * vertex.pos).collect();
+                    let painted = egui::Rect::from_points(&points);
+                    painted.is_positive() && thumb.contains_rect(painted) && clip.contains_rect(painted) && canvas.contains_rect(painted)
+                }),
+                "{name}: thumbnail {thumb:?} has a painted image inside its clip and canvas"
+            );
+        }
         let is_count =
             |l: &str| l.split_once('/').is_some_and(|(a, b)| [a, b].iter().all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())));
         let counts = nodes.into_iter().filter(|(l, ..)| is_count(l)).map(|(l, _, r)| (l, r)).collect();
@@ -453,7 +467,7 @@ fn the_loaded_place_cursor_shows_its_file_and_the_files_left_beside_the_pointer(
     };
     // Beside the pointer: below and to the right of it, inside the canvas, the count under the thumbnail.
     let beside = |thumbs: &[egui::Rect], counts: &[(String, egui::Rect)], want: Option<&str>| {
-        assert_eq!(thumbs.len(), 1, "one thumbnail: {thumbs:?}");
+        assert_eq!(thumbs.len(), 1, "one thumbnail for {want:?}: {thumbs:?}");
         let thumb = thumbs[0];
         assert!(thumb.min.x >= pointer.x && thumb.min.y >= pointer.y && canvas.contains_rect(thumb), "{thumb:?} beside {pointer:?} in {canvas:?}");
         match want {
@@ -494,6 +508,16 @@ fn the_loaded_place_cursor_shows_its_file_and_the_files_left_beside_the_pointer(
     let (thumbs, counts) = shown(&mut app, Some(pointer), "only.png");
     beside(&thumbs, &counts, None);
 
+    click(&mut app);
+    assert_ne!(app.session.tool_id(), "place");
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "only.png");
+    assert!(thumbs.is_empty() && counts.is_empty());
+    let undo = undo_steps(&app);
+    load(&mut app, &["only.png"]);
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "only.png");
+    beside(&thumbs, &counts, None);
+    assert_eq!(undo_steps(&app), undo, "loading and showing the cursor does not edit the document");
+
     // A press on the canvas dragged across it keeps the thumbnail, and dragged off the canvas shows nothing.
     let press = egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
     crate::testing::app_frame(&mut app, &ctx, raw_input(vec![egui::Event::PointerMoved(pointer), press], vec![], vec![]));
@@ -503,6 +527,37 @@ fn the_loaded_place_cursor_shows_its_file_and_the_files_left_beside_the_pointer(
     assert!(outside.y > 0.0, "{canvas:?} leaves room above it");
     let (thumbs, counts) = shown(&mut app, Some(outside), "only.png");
     assert!(thumbs.is_empty() && counts.is_empty(), "dragged off the canvas: {thumbs:?} {counts:?}");
+    assert_eq!(undo_steps(&app), undo, "the held gesture does not add an undo step");
+    let release = egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw_input(vec![egui::Event::PointerMoved(pointer), release], vec![], vec![]));
+    assert_ne!(app.session.tool_id(), "place", "one release finishes the one-file load");
+    assert_eq!(undo_steps(&app), undo + 1, "one normal gesture places once");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(undo_steps(&app), undo, "one undo removes the placement");
+
+    let _ = shown(&mut app, Some(pointer), "only.png");
+    load(&mut app, &["again-first.png", "again-second.png"]);
+    let presented = crate::testing::app_frame(&mut app, &ctx, raw_input(vec![], vec![], vec![]));
+    assert!(
+        presented
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .any(|(_, node)| { node.label() == Some("again-first.png") && node.role() == egui::accesskit::Role::Image }),
+        "the loaded cursor is displayed before the next press"
+    );
+    assert_eq!(app.session.tool_options()["count"], 2, "displaying the load does not place a file");
+    let press = egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw_input(vec![egui::Event::PointerMoved(pointer), press], vec![], vec![]));
+    let release = egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() };
+    crate::testing::app_frame(&mut app, &ctx, raw_input(vec![release], vec![], vec![]));
+    assert_eq!(app.session.tool_options()["count"], 1, "the first press after displaying the load places only one queued file");
+    assert_eq!(undo_steps(&app), undo + 1, "the discarded pass does not duplicate the placement");
+    let (thumbs, counts) = shown(&mut app, Some(pointer), "again-second.png");
+    beside(&thumbs, &counts, Some("1/2"));
 }
 
 /// A tiny SVG document.
@@ -1206,6 +1261,197 @@ fn the_place_dialog_offers_a_postscript_ai_and_an_eps_file_as_a_locked_object() 
     assert!(!flag(&app, "__documents") && flag(&app, "__others"), "{:?}", fields(&app));
 }
 
+#[test]
+fn links_tooltip_for_documents_and_images_says_what_link_off_gives_a_document() {
+    let mixed = crate::dialogs::place::link_tip(true, true);
+    let documents = mixed.lines().find(|l| l.contains("PDF")).unwrap_or_else(|| panic!("no line for PDF documents: {mixed}"));
+    assert!(documents.contains("one locked object") && documents.contains("editable copy"), "{mixed}");
+    // Images alone keep the image wording, with nothing about documents.
+    assert!(!crate::dialogs::place::link_tip(false, true).contains("locked object"));
+}
+
+/// A one-artboard document with a rectangle, as `format` (`pdf` or `ai`).
+fn rectangle_file(format: &str) -> Vec<u8> {
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();
+    src.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 50})).unwrap();
+    let r = src.execute("document.serialize", &json!({"format": format})).unwrap();
+    vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn a_document_placed_without_link_says_how_to_edit_its_clip_group() {
+    let mut app = app();
+    let ctx = window(&app);
+    let dir = Folder::new("ui-place-clip-hint");
+    let ps = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n1 0 0 setrgbcolor 10 10 50 50 rectfill\nshowpage\n%%EOF\n";
+    let files = [dir.file("flyer.pdf", &rectangle_file("pdf")), dir.file("flyer.ai", &rectangle_file("ai")), dir.file("flyer.eps", ps)];
+    for path in &files {
+        app.status("");
+        place_picked(&mut app, &ctx, path);
+        answer(&mut app, &[("link", json!(false))]);
+        let st = app.session.active().unwrap();
+        assert_eq!(st.doc.node(st.selection.objects[0]).unwrap().kind_label(), "Clip Group", "{path}");
+        // A placed PDF page also notes that art past the page was clipped; the hint comes first.
+        let hint = app.ui.status == crate::placing::PLACED_CLIP_GROUP
+            || app
+                .ui
+                .status
+                .starts_with("Placed in a clip group (double-click it to edit its contents, or use Object › Clipping Mask › Release) with 1 note: ");
+        assert!(hint, "{path}: {}", app.ui.status);
+    }
+    // The EPS file, placed last, has no notes: the hint alone.
+    assert_eq!(app.ui.status, crate::placing::PLACED_CLIP_GROUP);
+    // An image is selected with one click: no hint.
+    app.status("");
+    place_picked(&mut app, &ctx, &dir.file("pic.png", &png(10, 10, 72.0)));
+    answer(&mut app, &[("link", json!(false))]);
+    assert_eq!(app.ui.status, "");
+    // With Link the document is one locked object: no hint either.
+    place_picked(&mut app, &ctx, &files[0]);
+    answer(&mut app, &[("link", json!(true))]);
+    assert!(app.ui.status.starts_with("Placed with 1 note: "), "{}", app.ui.status);
+}
+
+#[test]
+fn an_image_clipped_by_its_files_clipping_path_gives_no_clip_group_hint() {
+    let mut app = app();
+    let dir = Folder::new("ui-place-clip-hint-image");
+    let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+    let mut r = app.run("file.place", json!({"path": path, "link": false})).unwrap();
+    assert!(crate::placing::in_clip_group(&app, &r), "{r}");
+    // The same clip group, named as an image's by the reply (a PSD or DCS file's clipping path).
+    r["image"] = json!(r["ids"][0]);
+    assert!(!crate::placing::in_clip_group(&app, &r), "{r}");
+}
+
+#[test]
+fn template_art_placed_from_a_document_gives_no_clip_group_hint() {
+    let mut app = app();
+    let ctx = window(&app);
+    let dir = Folder::new("ui-place-clip-hint-template");
+    place_picked(&mut app, &ctx, &dir.file("flyer.pdf", &rectangle_file("pdf")));
+    answer(&mut app, &[("link", json!(false)), ("template", json!(true))]);
+    let st = app.session.active().unwrap();
+    assert!(st.selection.objects.is_empty(), "template art is locked and not selected");
+    assert!(app.ui.status.starts_with("Placed with 1 note: "), "{}", app.ui.status);
+    // A linked template document embedded later stays on its locked layer: no hint either.
+    let path = dir.file("linked.pdf", &rectangle_file("pdf"));
+    let r = app.run("file.place", json!({"path": path, "link": true, "template": true})).unwrap();
+    let id = r["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![id]);
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind_label(), "Clip Group");
+    assert_eq!(app.ui.status, "Embedded 1 linked file");
+}
+
+#[test]
+fn embedding_a_placed_document_says_how_to_edit_its_clip_group() {
+    let mut app = app();
+    let dir = Folder::new("ui-embed-clip-hint");
+    let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+    let r = app.run("file.place", json!({"path": path, "link": true})).unwrap();
+    let id = r["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![id]);
+    let st = app.session.active().unwrap();
+    assert_eq!(st.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind_label(), "Clip Group");
+    assert!(app.ui.status.starts_with("Embedded 1 linked file; placed art is in a clip group"), "{}", app.ui.status);
+    // Break Link expands a placed document the same way.
+    let r = app.run("file.place", json!({"path": path, "link": true})).unwrap();
+    crate::panels::links::break_link(&mut app, vec![r["ids"][0].as_u64().unwrap()]);
+    assert!(app.ui.status.starts_with("Broke 1 link; placed art is in a clip group"), "{}", app.ui.status);
+    // A linked image becomes an embedded image, not a clip group.
+    let png = dir.file("pic.png", &png(10, 10, 72.0));
+    let r = app.run("file.place", json!({"path": png, "link": true})).unwrap();
+    crate::panels::links::embed_images(&mut app, vec![r["ids"][0].as_u64().unwrap()]);
+    assert_eq!(app.ui.status, "Embedded 1 image");
+}
+
+/// Partial success keeps both the unreadable-file warning and the editing instructions.
+fn embedding_with_missing_links(break_link: bool) {
+    for template in [false, true] {
+        for documents in 0..=2 {
+            let mut app = app();
+            let dir = Folder::new("ui-embed-partial-clip-hint");
+            let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+            let mut ids = Vec::new();
+            for _ in 0..documents {
+                let r = app.run("file.place", json!({"path": path, "link": true, "template": template})).unwrap();
+                ids.push(r["ids"][0].as_u64().unwrap());
+            }
+            let image = dir.file("missing.png", &png(10, 10, 72.0));
+            let r = app.run("file.place", json!({"path": image, "link": true})).unwrap();
+            let missing = r["ids"][0].as_u64().unwrap();
+            // A saved preview with its original file unavailable.
+            app.session
+                .edit("Use preview", |doc, _| {
+                    let NodeKind::Image(im) = &doc.node(vectorcraft_doc::NodeId(missing)).unwrap().kind else { panic!("image") };
+                    let key = im.key.clone();
+                    let blob = doc.images.get_mut(&key).unwrap();
+                    blob.proxy = Some(blob.bytes.clone());
+                    Ok(())
+                })
+                .unwrap();
+            std::fs::remove_file(&image).unwrap();
+            ids.push(missing);
+            if break_link {
+                crate::panels::links::break_link(&mut app, ids.clone());
+            } else {
+                crate::panels::links::embed_images(&mut app, ids.clone());
+            }
+            let status = &app.ui.status;
+            let verb = if break_link { "Broke" } else { "Embedded" };
+            assert!(status.starts_with(&format!("{verb} {documents} ")) && status.contains("relink"), "{status}");
+            assert!(status.contains("1 missing") || status.contains("1 can't be read"), "{status}");
+            assert_eq!(status.contains("Object › Clipping Mask › Release"), documents > 0 && !template, "{status}");
+            assert_eq!(status.contains("double-click"), documents > 0 && !template, "{status}");
+            for id in ids.iter().take(documents) {
+                assert_eq!(crate::placing::editable_clip_group(&app.session.active().unwrap().doc, vectorcraft_doc::NodeId(*id)), !template);
+            }
+            let info = app.run("links.info", json!({"id": missing})).unwrap();
+            assert_eq!(info["status"], "missing", "{info}");
+            // A command error must remain an error, without successful-placement guidance.
+            if break_link {
+                crate::panels::links::break_link(&mut app, vec![u64::MAX]);
+            } else {
+                crate::panels::links::embed_images(&mut app, vec![u64::MAX]);
+            }
+            assert!(app.ui.status.contains("not an image or a placed document"), "{}", app.ui.status);
+            assert!(!app.ui.status.contains("double-click"), "{}", app.ui.status);
+        }
+    }
+}
+
+#[test]
+fn embedding_documents_keeps_clip_group_guidance_when_some_links_are_missing() {
+    embedding_with_missing_links(false);
+}
+
+#[test]
+fn breaking_links_keeps_clip_group_guidance_when_some_links_are_missing() {
+    embedding_with_missing_links(true);
+}
+
+/// Notes retain their count and full hover details alongside both editing instructions.
+#[test]
+fn placed_clip_group_notes_keep_release_guidance_and_hover_details() {
+    let mut app = app();
+    let dir = Folder::new("ui-place-notes-clip-hint");
+    let path = dir.file("flyer.pdf", &rectangle_file("pdf"));
+    for linked in [false, true] {
+        let mut r = app.run("file.place", json!({"path": path, "link": linked})).unwrap();
+        for notes in [vec!["First note"], vec!["First note", "Second note"]] {
+            r["warnings"] = json!(notes);
+            crate::placing::Placed::of(&app, &r).report(&mut app);
+            assert_eq!(app.ui.status.contains("Object › Clipping Mask › Release"), !linked, "{}", app.ui.status);
+            assert_eq!(app.ui.status.contains("double-click"), !linked, "{}", app.ui.status);
+            assert!(app.ui.status.contains(&format!("with {} note", notes.len())), "{}", app.ui.status);
+            assert!(app.ui.status.ends_with(": First note"), "{}", app.ui.status);
+            assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes.into_iter().map(str::to_string).collect())));
+        }
+    }
+}
+
 /// Tool key `key` as the Control bar's Apply (Enter) and Cancel (Escape) send it.
 fn tool_key(app: &mut VectorcraftApp, key: vectorcraft_tools::ToolKey) {
     let view = app.view_info();
@@ -1644,6 +1890,39 @@ fn the_place_cursors_files_ask_for_their_import_options_when_show_import_options
     assert_eq!(dialog_kind(&app), None);
 }
 
+/// A PDF the place cursor places embedded without asking takes the PDF Text preference.
+#[test]
+fn the_place_cursors_embedded_pdf_takes_the_pdf_text_preference() {
+    use vectorcraft_testkit::pdf::{first_extra, pdf_with};
+    let mut app = app();
+    let dir = Folder::new("ui-place-cursor-pdf-text");
+    let font = format!("/Font << /F1 {} 0 R >>", first_extra(1));
+    let page = PdfPage { resources: font, ..PdfPage::new(100.0, 100.0, "BT /F1 20 Tf 1 0 0 1 10 40 Tm (AB) Tj ET") };
+    let one = dir.file("one.pdf", &pdf_with(&[page], &["<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"], None));
+    let a = dir.file("a.png", &png(10, 10, 72.0));
+    // (type objects, paths and compound paths)
+    let count = |app: &VectorcraftApp| {
+        let (mut types, mut paths) = (0, 0);
+        app.session.active().unwrap().doc.walk(|node| {
+            types += usize::from(matches!(node.kind, NodeKind::Text(_)));
+            paths += usize::from(matches!(node.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        });
+        (types, paths)
+    };
+    for (pref, want) in [("outlines", 0), ("text", 1)] {
+        let before = count(&app);
+        app.run("prefs.set", json!({"key": "pdfTextAs", "value": pref})).unwrap();
+        app.run("file.place.queue", json!({"paths": [a, one]})).unwrap();
+        crate::place::place_from_cursor(&mut app, &json!({"path": one, "link": false, "rect": [10, 10, 110, 110]}));
+        assert_eq!(dialog_kind(&app), None, "{pref}");
+        let (types, paths) = count(&app);
+        assert_eq!(types, want, "{pref}");
+        if want == 0 {
+            assert!(paths > before.1, "outlines: the glyphs are placed as paths");
+        }
+    }
+}
+
 /// A Shift-click of the place cursor asks for the current file's import options however the
 /// cursor was loaded; a file without import options, and a Shift-drag, place as before.
 #[test]
@@ -1915,4 +2194,78 @@ fn a_look_whose_worker_stopped_does_not_stop_later_looks() {
         matches!(&st.doc.node(id).unwrap().kind, NodeKind::Image(im) if im.link.as_ref().and_then(|l| l.hash.as_deref()) == Some(hash.as_str()))
     };
     assert!(idle(&mut app, &ctx, &mut time, 10.0, &updated), "the changed file was never read again");
+}
+
+/// While a panel shows in its icon column's flyout, the looks at linked files go on, and Ask When Modified asks about a
+/// file changed on disk over the flyout. A look that finishes while another confirmation is open waits for its answer.
+#[test]
+fn a_changed_link_asks_while_a_panel_shows_in_its_flyout() {
+    let mut app = app();
+    // Every frame renders on this thread: a frame finished by the render worker asks for a repaint.
+    app.canvas.worker_started = true;
+    app.run("prefs.set", json!({"key": "updateLinks", "value": "askWhenModified"})).unwrap();
+    let dir = Folder::new("ui-place-flyout-watch");
+    let path = dir.file("flyout-watch.png", &png(40, 30, 72.0));
+    app.run("file.place", json!({"path": path})).unwrap();
+    app.now_override = Some(0.0);
+    let (mut app, mut frame) = crate::opening::tests::panel_in_flyout(app);
+    app.session.wait_link_scan();
+    frame(&mut app);
+    let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, png(60, 30, 72.0)).unwrap();
+    // The rewritten file is dated 2 s later, however fast it was written.
+    let later = std::fs::FileTimes::new().set_modified(stamp + std::time::Duration::from_secs(2));
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_times(later).unwrap();
+    // The scan finishes before another confirmation opens. Its result must wait for that answer,
+    // rather than replacing the confirmation with the linked file's question.
+    app.session.start_link_scan();
+    app.session.wait_link_scan();
+    crate::dialogs::confirm::ask(&mut app, "Keep this question", "", "select.none", json!({}));
+    frame(&mut app);
+    let (_, _, command) = crate::dialogs::confirm::open_question(&app).expect("the existing confirmation stays open");
+    assert_eq!(command, "select.none", "the finished scan must not replace the existing confirmation");
+    assert!(app.session.link_scan.is_some(), "the finished scan waits for the confirmation");
+    dismiss(&mut app);
+    // Half a second of app time a frame, for at most 10 s: a look is due every 2 s.
+    let mut asked = None;
+    for k in 1..=20 {
+        app.now_override = Some(f64::from(k) * 0.5);
+        frame(&mut app);
+        if app.session.link_scan.is_some() {
+            app.session.wait_link_scan();
+            frame(&mut app);
+        }
+        asked = crate::dialogs::confirm::open_question(&app);
+        if asked.is_some() {
+            break;
+        }
+    }
+    let (_, _, command) = asked.expect("Ask When Modified asks about the changed file");
+    assert_eq!(command, "links.update");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
+
+    // A later change must start its own scan over the flyout, without the explicit start above.
+    dismiss(&mut app);
+    frame(&mut app);
+    frame(&mut app);
+    std::fs::write(&path, png(80, 30, 72.0)).unwrap();
+    let later = std::fs::FileTimes::new().set_modified(stamp + std::time::Duration::from_secs(4));
+    std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_times(later).unwrap();
+    let now = app.now_override.unwrap();
+    let mut asked = None;
+    for k in 1..=20 {
+        app.now_override = Some(now + f64::from(k) * 0.5);
+        frame(&mut app);
+        if app.session.link_scan.is_some() {
+            app.session.wait_link_scan();
+            frame(&mut app);
+        }
+        asked = crate::dialogs::confirm::open_question(&app);
+        if asked.is_some() {
+            break;
+        }
+    }
+    let (_, _, command) = asked.expect("a new scan asks about the later change");
+    assert_eq!(command, "links.update");
+    assert_eq!(app.ui.open_panel.as_deref(), Some("imageTrace"), "the flyout stays open");
 }

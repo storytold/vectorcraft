@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use serde::{Deserialize, Serialize};
 
 use crate::{Document, NodeId, NodeKind};
@@ -165,6 +166,70 @@ impl Selection {
             self.key_anchor = None;
         }
     }
+    /// Clear path `id`'s direct-selected anchors and segments and any key anchor on it after an
+    /// edit renumbered its anchors. If the path was selected, it stays selected whole.
+    pub fn select_path_whole(&mut self, id: NodeId) {
+        self.anchors.remove(&id);
+        self.segments.remove(&id);
+        self.renumber_key_anchor(id, |_| None);
+    }
+    /// Point a key anchor on path `id` at `to` of its (subpath, anchor): where the same point is
+    /// after an edit numbered the path's anchors again, or `None` to clear it when the point is
+    /// gone.
+    pub fn renumber_key_anchor(&mut self, id: NodeId, to: impl FnOnce(AnchorRef) -> Option<AnchorRef>) {
+        if let Some((key, r)) = self.key_anchor
+            && key == id
+        {
+            self.key_anchor = to(r).map(|r| (id, r));
+        }
+    }
+    /// Follow the points of path `id` through an edit that made it `path`: `to` lists, for each
+    /// anchor of each subpath it had, where the same point is in that subpath now, or `None` for
+    /// one that is gone. The direct-selected anchors and the key anchor move with their points, and
+    /// a selected segment goes, with its ends, unless it still joins two of them. With none of its
+    /// anchors left selected, the path is selected whole.
+    pub fn renumber_anchors(&mut self, id: NodeId, to: &[Vec<Option<usize>>], path: &PathData) {
+        let at = |(si, ai): AnchorRef| to.get(si)?.get(ai).copied().flatten().map(|ai| (si, ai));
+        self.renumber_key_anchor(id, at);
+        // Segment `k` runs from anchor `k` to the one after it, or from the last to the first.
+        let ends = |(si, k): SegmentRef| [(si, k), (si, if to.get(si).is_some_and(|t| k + 1 < t.len()) { k + 1 } else { 0 })];
+        let reversed: Vec<bool> = to
+            .iter()
+            .map(|t| {
+                let mapped: Vec<_> = t.iter().flatten().copied().collect();
+                // Descending cyclic order has one rise at the wrap; two points leave direction ambiguous.
+                mapped.len() > 2 && mapped.iter().zip(mapped.iter().cycle().skip(1)).filter(|(a, b)| a <= b).count() == 1
+            })
+            .collect();
+        let joined = |(si, k): SegmentRef| {
+            let ([Some(a), Some(b)], Some(sp)) = (ends((si, k)).map(at), path.subpaths.get(si)) else { return None };
+            let adjacent = |a: AnchorRef, b: AnchorRef| b.1 == a.1 + 1 || (sp.closed && b.1 == 0 && a.1 > 0 && a.1 + 1 == sp.anchors.len());
+            if adjacent(a, b) {
+                Some(a)
+            } else if reversed[si] && adjacent(b, a) {
+                Some(b)
+            } else {
+                None
+            }
+        };
+        let segments = self.segments.remove(&id).unwrap_or_default();
+        let kept: BTreeSet<SegmentRef> = segments.iter().filter_map(|s| joined(*s)).collect();
+        if let Some(mut anchors) = self.anchors.remove(&id) {
+            for s in &segments {
+                for end in ends(*s) {
+                    anchors.remove(&end);
+                }
+            }
+            let mut now: BTreeSet<AnchorRef> = anchors.into_iter().filter_map(at).collect();
+            now.extend(segments.iter().filter(|s| joined(**s).is_some()).flat_map(|s| ends(*s)).filter_map(at));
+            if !now.is_empty() {
+                self.anchors.insert(id, now);
+            }
+        }
+        if !kept.is_empty() {
+            self.segments.insert(id, kept);
+        }
+    }
     /// [`Self::remove`] for each of `ids`, going through the selected objects once.
     pub fn remove_all(&mut self, ids: impl IntoIterator<Item = NodeId>) {
         let ids: HashSet<NodeId> = ids.into_iter().collect();
@@ -202,31 +267,72 @@ impl Selection {
     /// object, is inside one that is partly selected (anchors or segments), is one of a selected
     /// Shaper Group's original shapes, or is hidden, locked or on a locked artboard itself.
     pub fn expand_to(&mut self, doc: &Document, id: NodeId) -> bool {
-        let Some(chain) = doc.ancestry(id) else { return false };
-        let Some(top) = chain.iter().position(|a| self.contains(*a)) else { return false };
-        let holder = chain[top];
-        if self.anchors.contains_key(&holder) || self.segments.contains_key(&holder) {
+        self.expand_to_each(doc, [id])
+    }
+    /// [`Self::expand_to`] for all of `ids` at once, going through the selected objects once: the
+    /// objects around every one of them leave the selection, and the objects inside those take
+    /// their place. Returns whether the selection changed.
+    pub fn expand_to_each(&mut self, doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> bool {
+        // The objects around each id, outermost first.
+        let chains: Vec<(NodeId, Vec<NodeId>)> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let mut chain = doc.ancestry(id)?;
+                chain.pop();
+                Some((id, chain))
+            })
+            .collect();
+        if chains.is_empty() || self.objects.is_empty() {
+            return false;
+        }
+        let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
+        if !chains.iter().any(|(_, around)| around.iter().any(|a| selected.contains(a))) {
             return false;
         }
         let editable = doc.editable();
-        let mut members = Vec::new();
-        for pair in chain[top..].windows(2) {
-            let Some(n) = doc.node(pair[0]) else { return false };
-            let originals = usize::from(n.extras().shaper.is_some());
-            let children = n.children().map(Vec::as_slice).unwrap_or_default();
-            if children.iter().take(originals).any(|c| c.id == pair[1]) {
-                return false;
+        // The objects inside `id`: first a Shaper Group's original shapes, which never take its
+        // place, then those that can.
+        let inside = |id: NodeId| {
+            let n = doc.node(id);
+            let originals = usize::from(n.is_some_and(|n| n.extras().shaper.is_some()));
+            let children = n.and_then(|n| n.children()).map(Vec::as_slice).unwrap_or_default();
+            children.split_at(originals.min(children.len()))
+        };
+        let (mut outermost, mut opened) = (HashSet::new(), HashSet::new());
+        for (id, around) in &chains {
+            let Some(top) = around.iter().position(|a| selected.contains(a)) else { continue };
+            let holders = &around[top..];
+            if self.anchors.contains_key(&holders[0]) || self.segments.contains_key(&holders[0]) || !editable(*id) {
+                continue;
             }
-            members.extend(children.iter().skip(originals).map(|c| c.id).filter(|c| editable(*c) && (*c == id || *c != pair[1])));
+            let below = holders.iter().skip(1).chain([id]);
+            if holders.iter().zip(below).all(|(holder, next)| inside(*holder).0.iter().all(|original| original.id != *next)) {
+                outermost.insert(holders[0]);
+                opened.extend(holders.iter().copied());
+            }
         }
-        if !members.contains(&id) {
+        if outermost.is_empty() {
             return false;
         }
-        let around: HashSet<NodeId> = chain[top..chain.len() - 1].iter().copied().collect();
-        let at = self.objects.iter().take_while(|o| **o != holder).filter(|o| !around.contains(o)).count();
-        self.remove_all(around);
-        let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
-        self.objects.splice(at..at, members.into_iter().filter(|m| !selected.contains(m)));
+        let mut objects = Vec::with_capacity(self.objects.len());
+        for o in &self.objects {
+            if !opened.contains(o) {
+                objects.push(*o);
+            } else if outermost.remove(o) {
+                let mut level = std::collections::VecDeque::from([*o]);
+                while let Some(holder) = level.pop_front() {
+                    for c in inside(holder).1.iter().map(|c| c.id) {
+                        if opened.contains(&c) {
+                            level.push_back(c);
+                        } else if editable(c) && !selected.contains(&c) {
+                            objects.push(c);
+                        }
+                    }
+                }
+            }
+        }
+        self.remove_all(opened);
+        self.objects = objects;
         true
     }
     /// [`Self::add`] for each of `ids` in order, going through the selected objects once.

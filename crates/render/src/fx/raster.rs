@@ -1,5 +1,5 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
-use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, Ink, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
+use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
     Filter::from_primitive(FilterPrimitive::DropShadowOnly {
@@ -22,8 +22,12 @@ pub(super) fn silhouette(pm: &vello_cpu::Pixmap, colored: bool) -> Vec<u8> {
     if colored { pm.data().iter().flat_map(|p| [p.r, p.g, p.b, p.a]).collect() } else { pm.data().iter().map(|p| p.a).collect() }
 }
 
-pub(super) fn pcolor(ink: Ink, c: &vectorcraft_doc::color::Color) -> peniko::Color {
-    let [r, g, b] = ink.rgb(c);
+pub(super) fn effect_rgb(f: &Frame, color: vectorcraft_doc::color::Color) -> [f32; 3] {
+    f.ink.rgb(&crate::proof::effect_color(f.doc, f.opts, color))
+}
+
+pub(super) fn effect_paint(f: &Frame, color: vectorcraft_doc::color::Color) -> peniko::Color {
+    let [r, g, b] = effect_rgb(f, color);
     peniko::Color::new([r, g, b, 1.0])
 }
 

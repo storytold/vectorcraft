@@ -360,7 +360,8 @@ pub(crate) fn recently_added_set(app: &mut VectorcraftApp, now: SystemTime) -> A
 
 /// `text` (or [`FALLBACK_SAMPLE`] when the family lacks some of its characters) set in `family`'s
 /// `style`, filling `rect`'s height: black on white paper with `on_white`, else in the interface's text
-/// colour. Nothing is painted while the face loads or when it cannot be loaded.
+/// colour. Its glyphs are centered in `rect` whatever the face's vertical metrics, and clipped to it. Nothing is
+/// painted while the face loads or when it cannot be loaded.
 pub(crate) fn paint_family_sample(cx: &ContentPainterCx, rect: Rect, family: &str, style: &str, text: Option<&str>, on_white: bool) {
     let db = FontDb::global();
     let catalog = db.catalog();
@@ -398,8 +399,12 @@ pub(crate) fn paint_family_sample(cx: &ContentPainterCx, rect: Rect, family: &st
     let color = DataColor::new(if on_white { Color32::BLACK } else { cx.ink() });
     let runs = [DocRun::new(text, font, area.height() * SAMPLE_SCALE, color)];
     let layout = cx.layout(&DocText { wrap: Some((area.width() - pad).max(0.0)), ..DocText::new(&runs).elide() });
-    let at = egui::pos2(area.left() + pad, area.center().y - layout.galley.size().y / 2.0);
-    cx.painter.galley(at, layout.galley.clone(), color.0);
+    // The glyphs, not the face's line box, are centered: a face with a tall ascent or a deep descent sets its baseline
+    // far from the middle of its line box. Text with no ink is centered by its line box.
+    let ink = layout.galley.mesh_bounds;
+    let middle = if ink.is_positive() { ink.center().y } else { layout.galley.size().y / 2.0 };
+    let at = egui::pos2(area.left() + pad, area.center().y - middle);
+    cx.painter.with_clip_rect(area).galley(at, layout.galley.clone(), color.0);
 }
 
 /// A menu row's sample of `family` in its regular style; two samples of one family and paper are equal.

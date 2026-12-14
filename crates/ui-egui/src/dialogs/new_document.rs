@@ -21,14 +21,12 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Background, ColorMode, Unit};
 use vectorcraft_engine::cmd::newdoc::{self, ArtboardLayout, DocSettings, MAX_ARTBOARDS, PreviewMode, ProfileFile, RASTER_PPI};
 
-use craft::behavior::{ColumnWidth, CursorIcon, IconId, Input, Metrics, PartKey, Sense};
+use craft::behavior::{ColumnWidth, IconId};
+use craft::color_ui::ui::{Paint, PaintChip};
 use craft::theme::Srgba;
 use craft::ui::buttons::Button;
-use craft::ui::choice::{Checkbox, Segmented, SwatchMetrics};
-use craft::ui::contract::{
-    Access, Bind, Common, Component, Cx, Entry, FieldLayout, Gap, MeasureCx, PaintUi, PartsCx, Props as _, Role, Show as _, ShowContainer as _,
-    SideLabel, Sizing, clicked,
-};
+use craft::ui::choice::{Checkbox, Segmented};
+use craft::ui::contract::{Bind, Entry, FieldLayout, Gap, Props as _, Show as _, ShowContainer as _, SideLabel, Sizing, clicked};
 use craft::ui::display::{Shade, Text};
 use craft::ui::form::Field;
 use craft::ui::layout::CellAlign;
@@ -39,12 +37,10 @@ use craft::ui::patterns::form_dialogs::{
 use craft::ui::patterns::presets::{GroupPath, NamedPresetEvent, PresetLibrary};
 use craft::ui::pickers::Select;
 use craft::ui::popover::Popover;
-use craft::ui::primitives::{PaintShape, StrokeWidth};
 use craft::ui::runtime::env::{Env, Label, LengthUnits, UnitKind, WordRows};
 use craft::ui::sections::Section;
-use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole};
+use craft::ui::style::TypeRole;
 use craft::ui::text::{LinkMode, LinkedWords, NumberField, follow_equal, link_toggle};
-use egui::{Color32, Rect, Response, Vec2};
 
 use super::host::open_held;
 use crate::VectorcraftApp;
@@ -278,7 +274,7 @@ impl DocumentSettings for VcNewDocument {
                 let from = cx.values.entry_units.unwrap_or(now.units);
                 let chosen = (s.name.as_str(), s.width, s.height, s.units) == (now.name.as_str(), now.width, now.height, from);
                 let shown = DocSettings { units: if chosen { now.units } else { s.units }, ..s.clone() };
-                DocumentCard::new(text(preset_name(&s.name)), card_line(&shown), recent.clone(), CardSource::Recent)
+                DocumentCard::new(text(card_name(&s.name)), card_line(&shown), recent.clone(), CardSource::Recent)
             })
             .collect()
     }
@@ -446,7 +442,7 @@ fn built_in_card(preset: &DocSettings, values: &VcNewDocument, orientation: Opti
     }
     let line = s.size_label();
     let value = VcNewDocument { title: values.title.clone(), settings: s, turn: None, entry_units: None };
-    DocumentCard::new(text(preset_name(&preset.name)), line, value, CardSource::preset(None))
+    DocumentCard::new(text(card_name(&preset.name)), line, value, CardSource::preset(None))
 }
 
 /// The longest size line, in characters, that a Recent card shows whole in a narrow dialog.
@@ -475,121 +471,11 @@ fn card_line(s: &DocSettings) -> String {
 /// nothing. It is display-only: it is not a Tab stop, offers no click and draws in full color.
 fn background_chip(ui: &mut egui::Ui, background: Background) {
     let name = crate::i18n::fmt(tl!("{row} swatch"), &[("row", tl!("Background Contents"))]);
-    BackgroundChip::new(name, background).show(ui);
-}
-
-// TEMPORARY: craft-libs on the pinned rev has no display-only PaintChip, so this chip draws the swatch-size well
-// itself. Replace it with `PaintChip::chip_size(PaintChipSize::Swatch).display_only()` once storytold/craft-libs#4953
-// merges and the pin moves past it.
-
-/// The No Color diagonal stops this many well heights short of the chip's edges, as PaintChip's does.
-const NO_COLOR_INSET: f32 = 0.15;
-/// A one-column rail's cell holds this many swatch chips to a row, as PaintChip's swatch size does.
-const SWATCHES_PER_RAIL_BUTTON: f32 = 3.0;
-/// The chip's well, which keeps the arrow cursor: the chip opens nothing.
-const BACKGROUND_WELL: PartKey = PartKey::new("well");
-
-/// The style of a [`BackgroundChip`].
-#[derive(Clone, Debug, PartialEq, ComponentStyle)]
-pub(crate) struct BackgroundChipStyle {
-    #[style(metrics)]
-    metrics: Metrics,
-    /// The well's side.
-    side: f32,
-    /// The well's corners.
-    radius: egui::CornerRadius,
-    /// The ring on the well's outline.
-    edge: StyleColor,
-    /// The fill of No Color.
-    none_fill: StyleColor,
-    /// The No Color diagonal.
-    none_mark: StyleColor,
-}
-
-/// A swatch-size color well that shows the Background Contents choice: white, or No Color for transparent.
-///
-/// - Pointer and keys: none; it is not a Tab stop and draws as an enabled chip.
-/// - AccessKit: a color well named by the label, its value the hex or "No Color".
-#[derive(craft::ui::contract::Component, craft::ui::contract::Props)]
-#[component(sample = background_chip_sample)]
-pub(crate) struct BackgroundChip {
-    #[common]
-    common: Common,
-    background: Background,
-}
-
-impl BackgroundChip {
-    /// A chip named `label` that shows `background`.
-    fn new(label: impl Into<Label>, background: Background) -> Self {
-        BackgroundChip { common: Common::new(), background }.label(label).read_only(true)
-    }
-}
-
-/// A white chip, for the suite.
-fn background_chip_sample() -> BackgroundChip {
-    BackgroundChip::new("Background Contents swatch", Background::White)
-}
-
-impl Component for BackgroundChip {
-    const ROLE: Role = Role::COLOR_WELL;
-    const STOPS: bool = false;
-    const INPUT: Input = Input::Display;
-    const SHOWS_LABEL: bool = false;
-    const OVERLAYS: bool = false;
-    type Style = BackgroundChipStyle;
-    type Output = Response;
-
-    fn style(cx: &StyleCx<'_>, _: BackgroundChipStyleKey) -> BackgroundChipStyle {
-        let colors = &cx.tokens.color;
-        let gap = cx.tokens.space.gap.tight;
-        BackgroundChipStyle {
-            metrics: Metrics::new(),
-            side: ((cx.tokens.size.rail.button - (SWATCHES_PER_RAIL_BUTTON * gap)) / SWATCHES_PER_RAIL_BUTTON).max(1.0),
-            radius: SwatchMetrics::of(cx).radius,
-            edge: cx.color(colors.line.control_edge),
-            none_fill: cx.color(colors.surface.sunken),
-            none_mark: cx.color(colors.status.bad.solid),
-        }
-    }
-
-    fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
-        Vec2::splat(cx.style.side)
-    }
-
-    fn sense(&self) -> Sense {
-        Sense::empty()
-    }
-
-    fn parts(&mut self, rect: Rect, cx: &mut PartsCx<'_, Self>) {
-        let _ = cx.part(BACKGROUND_WELL, rect).cursor(CursorIcon::Default);
-    }
-
-    fn access(&self, access: &mut Access, _: &Cx<'_, Self>) {
-        access.value(match self.background {
-            Background::White => Srgba::WHITE.to_hex(),
-            Background::Transparent => tl!("No Color").to_owned(),
-        });
-    }
-
-    fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
-        let well = Rect::from_center_size(cx.rect.center(), Vec2::splat(cx.style.side));
-        let shape = PaintShape::Rect(well, cx.style.radius);
-        match self.background {
-            Background::White => ui.draw().data_fill(&shape, DataColor::new(Color32::WHITE)),
-            Background::Transparent => {
-                let draw = ui.draw();
-                draw.fill(&shape, cx.style.none_fill);
-                let inner = well.shrink(cx.style.side * NO_COLOR_INSET);
-                let (from, to) = if cx.flow.is_rtl() { (inner.right_bottom(), inner.left_top()) } else { (inner.left_bottom(), inner.right_top()) };
-                draw.stroke(&PaintShape::Path(vec![from, to]), StrokeWidth::Medium, cx.style.none_mark);
-            }
-        }
-        ui.draw().stroke(&shape, StrokeWidth::Thin, cx.style.edge);
-    }
-
-    fn finish(self, cx: Cx<'_, Self>) -> Response {
-        cx.response.clone()
-    }
+    let paint = match background {
+        Background::White => Paint::Solid(Srgba::WHITE),
+        Background::Transparent => Paint::None,
+    };
+    PaintChip::new(name, Bind::given(paint), Srgba::WHITE).display_only().show(ui);
 }
 
 /// A label with the text `s`, already translated.
@@ -1048,6 +934,19 @@ pub(crate) fn preset_name(name: &str) -> &str {
     if is_builtin_preset(name) { tl!(name) } else { name }
 }
 
+/// A preset's name on its card: [`preset_name`] without the pixel size it ends with, which the card's size line shows.
+/// A built-in name that only its size tells from another of its category (Phone 390×844, Web 1920×1080) keeps it.
+fn card_name(name: &str) -> &str {
+    let whole = preset_name(name);
+    let size_only_repeats = newdoc::CATEGORIES.iter().any(|(_, _, _, presets)| {
+        let kind = presets.iter().find(|(n, ..)| *n == name).and_then(|&(n, w, h, _)| n.strip_suffix(format!(" {w}×{h}").as_str()));
+        kind.is_some_and(|kind| presets.iter().filter(|(n, ..)| n.starts_with(kind)).count() == 1)
+    });
+    // A translation may write the size in its own digits, or with spaces round the ×.
+    let kind = whole.trim_end_matches(|c: char| c.is_numeric() || c.is_whitespace() || c == '×');
+    if size_only_repeats && !kind.is_empty() && whole[kind.len()..].contains('×') { kind } else { whole }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::tests::panel_harness::Panel;
@@ -1132,6 +1031,17 @@ mod tests {
     fn click_shown_role(panel: &mut Panel, name: &str, role: Role) {
         panel.access_role(name, role, craft::ui::testing::focus::AccessActionKind::ScrollIntoView);
         panel.click_role(name, role);
+    }
+
+    /// The side and bleed fields show a length with the unit's decimals, four in millimeters.
+    #[test]
+    fn sides_and_bleed_show_the_units_decimals() {
+        let mut panel = actual_preset_dialog();
+        set(&panel.app(), "units", json!("Millimeters")).unwrap();
+        set(&panel.app(), "bleed", json!([10, 10, 10, 10])).unwrap();
+        panel.frame();
+        assert_eq!(panel.value("Height"), Some("35.2778 mm".to_owned()));
+        assert_eq!(panel.value("Top"), Some("3.5278 mm".to_owned()));
     }
 
     fn canceled_detail_choice(label: &str) {
@@ -1529,6 +1439,21 @@ mod tests {
         // Next time it opens on the document just made, named after the next untitled one.
         open(&mut app);
         assert_eq!(fields(&app)["name"], json!("Untitled-2"));
+    }
+
+    /// Create with the Film & Video profile in the fields opens the document with the transparency
+    /// grid shown; with the Print profile or none it stays hidden.
+    #[test]
+    fn a_film_and_video_profile_creates_a_document_with_the_transparency_grid() {
+        let mut app = app();
+        for (profile, shown) in [(json!("Film & Video"), true), (json!("Print"), false), (Value::Null, false)] {
+            open(&mut app);
+            set(&app, "profile", profile.clone()).unwrap();
+            assert_eq!(fields(&app)["profile"], profile);
+            create(&mut app);
+            assert!(app.dialogs().unwrap().with(|h| !h.is_open::<Hosted>()), "{:?}", app.ui.status);
+            assert_eq!(app.session.active().unwrap().transparency_grid, shown, "{profile}");
+        }
     }
 
     /// The New Document key and fields in docs/control-protocol.md.
@@ -1997,6 +1922,51 @@ mod tests {
         assert_eq!(card_line(&thin), "0.25 × 1000 pt", "no side reads 0");
     }
 
+    /// A Social card's name leaves its size to the card's size line, so a long translation is not cut. Presets that
+    /// only their sizes tell apart keep them in their names.
+    #[test]
+    fn social_cards_draw_their_names_whole_in_german() {
+        use crate::i18n::LangExt as _;
+        let lang = crate::i18n::Lang::from_code("de").unwrap();
+        let mut app = app();
+        app.session.prefs.interface_language = "de".into();
+        crate::i18n::set_current(lang);
+        let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(1440.0, 900.0));
+        open(&mut panel.app());
+        panel.frame();
+        panel.frame();
+        panel.click(crate::i18n::tr(lang, "Social"));
+        panel.frame();
+        let cut = panel.cut_texts();
+        let shown = panel.texts();
+        let post = crate::i18n::tr(lang, "Social Square Post 1080×1080").strip_suffix(" 1080×1080").unwrap();
+        assert_eq!(panel.painted(post).len(), 1, "the name without its size: {shown:?}");
+        assert!(!cut.iter().any(|t| t == post), "the name is whole: {cut:?}");
+        let size = |t: &str| t.starts_with("1080 × 1080 ");
+        assert_eq!(shown.iter().filter(|(t, _)| size(t)).count(), 1, "the size is on its own line: {shown:?}");
+        assert!(!cut.iter().any(|t| size(t)), "the size is whole: {cut:?}");
+        panel.click(crate::i18n::tr(lang, "Mobile"));
+        panel.frame();
+        let phone = crate::i18n::tr(lang, "Phone 390×844");
+        assert!(phone.ends_with("390×844"));
+        assert_eq!(panel.painted(phone).len(), 1, "one phone of several keeps its size: {:?}", panel.texts());
+    }
+
+    /// Every language's Social names drop the size they end with, whatever digits it is written in.
+    #[test]
+    fn social_card_names_drop_the_size_in_every_language() {
+        use crate::i18n::{Lang, LangExt as _};
+        let social = newdoc::CATEGORIES.iter().find(|c| c.0 == "Social").unwrap().3;
+        for lang in Lang::all() {
+            crate::i18n::set_current(lang);
+            for (name, ..) in social {
+                let shown = card_name(name);
+                assert!(!shown.is_empty() && !shown.contains('×'), "{name} in {}: {shown}", lang.code());
+            }
+        }
+    }
+
     /// Edit opens a profile as a document and closes the dialog, Reset does not; the rows list every
     /// profile and say which were edited.
     #[test]
@@ -2137,8 +2107,8 @@ mod tests {
         assert!(sides[3].x1 <= link.x0 && link.y0 < sides[3].y1 && sides[3].y0 < link.y1, "the link button {link:?} follows Right {sides:?}");
     }
 
-    /// A chip follows Background Contents in its row: No Color while the list says Transparent, white once it says
-    /// White. Before, the list stood alone.
+    /// A chip as tall as the Background Contents list follows it in its row: No Color while the list says Transparent,
+    /// white once it says White. Before, the list stood alone.
     #[test]
     fn new_document_background_contents_shows_its_chip() {
         use egui::accesskit::{Action, Role};
@@ -2165,6 +2135,8 @@ mod tests {
             let dialog = nodes.iter().find(|(_, n)| n.role() == Role::Dialog).and_then(|(_, n)| n.bounds()).expect("the dialog");
             assert!(list.x1 <= chip.x0, "the chip {chip:?} follows the list {list:?}");
             assert!(chip.y0 < list.y1 && list.y0 < chip.y1, "the chip {chip:?} shares the list's row {list:?}");
+            let (high, list_high) = (chip.y1 - chip.y0, list.y1 - list.y0);
+            assert!((high - list_high).abs() <= 1.0, "the chip {chip:?} is as tall as the list {list:?}");
             assert!(chip.x1 <= dialog.x1, "the chip {chip:?} ends inside the dialog {dialog:?}");
             value.expect("the chip names its paint")
         };

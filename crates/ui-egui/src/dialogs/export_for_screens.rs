@@ -1,5 +1,5 @@
 //! File → Export → Export for Screens: on the left the Artboards and
-//! Assets tabs (thumbnails with checkboxes, in a grid or a list), Clear Selection and the prefix;
+//! Assets tabs (thumbnails with checkboxes, in a grid or a list), Clear Selection and file naming;
 //! on the right Select (All, a range or Full Document, Include Bleed, Include Artboard Fill), the destination (folder
 //! picker, Open Location after Export, Create Sub-folders by scale or by format; the web downloads
 //! instead), Export PDFs As (one file of every artboard or a file each), and the format rows
@@ -14,14 +14,13 @@
 //! it shows from the app (the document, the artboard thumbnails, the presets) and runs what it asks
 //! for (a preset pick, an artboard or asset rename, the export on OK).
 //!
-//! `document.exportForScreens` does more than the dialog shows (layers, the selection, file name
-//! patterns, a folder per item): those are for scripts and MCP.
+//! `document.exportForScreens` also supports layers, the selection and custom counter settings in scripts.
 //!
 //! Fields (`ui.dialog.set`): `tab` (artboards|assets), `select` (all|range|full), `range`,
 //! `boards` ([bool] per artboard), `assets` ([asset id] checked on the Assets tab), `includeBleed`,
 //! `includeArtboardFill`,
 //! `folder`, `openLocation`, `subfolders`, `subfolderBy` (scale|format), `pdfs` (single|multiple),
-//! `prefix`, `preset` (""|mobile|density: where the rows came from), `formats` (rows of
+//! `prefix`, `name` (filename pattern), `preset` (""|mobile|density: where the rows came from), `formats` (rows of
 //! `document.exportForScreens`, `scale` as text), `settings` ({png|png8|jpg|webp|gif|tiff|svg|pdf:
 //! {…}}), `view` (grid|list), `exportPreset` (the format preset applied last, "" for none);
 //! `__settings` names the format whose Format Settings show ("" when closed), `__savePreset` is the
@@ -68,7 +67,7 @@ pub const KIND: &str = "exportForScreens";
 const TABS: [&str; 2] = ["artboards", "assets"];
 
 /// The fields `ui.dialog.set` takes and `ui.inspect` lists; the other `__` keys are the dialog's own.
-const SETTABLE: [&str; 20] = [
+const SETTABLE: [&str; 21] = [
     "tab",
     "view",
     "boards",
@@ -80,6 +79,7 @@ const SETTABLE: [&str; 20] = [
     "subfolderBy",
     "pdfs",
     "prefix",
+    "name",
     "preset",
     "formats",
     "settings",
@@ -90,6 +90,9 @@ const SETTABLE: [&str; 20] = [
     "__settings",
     "__savePreset",
 ];
+
+/// Naming settings that may already be present in a document or export preset.
+pub(super) const NAMING_KEYS: [&str; 4] = ["name", "counterStart", "counterPer", "date"];
 
 /// The check column of the list view and its name column.
 const CHECK: ColumnKey = ColumnKey::new("check");
@@ -201,6 +204,7 @@ pub fn open(app: &mut VectorcraftApp) {
         "__itemFolders": folders.filter(|f| matches!(*f, "item" | "itemFormat")).unwrap_or_default(),
         "pdfs": if get("pdfs").and_then(Value::as_str) == Some("single") { "single" } else { "multiple" },
         "prefix": get("prefix").and_then(Value::as_str).unwrap_or_default(),
+        "name": get("name").and_then(Value::as_str).unwrap_or_default(),
         "preset": preset.unwrap_or_default(),
         "formats": rows,
         "settings": settings,
@@ -208,7 +212,17 @@ pub fn open(app: &mut VectorcraftApp) {
         "__settings": "",
         "exportPreset": "",
     });
-    let Value::Object(fields) = fields else { return };
+    let Value::Object(mut fields) = fields else { return };
+    for key in NAMING_KEYS.into_iter().filter(|&key| key != "name") {
+        if let Some(value) = get(key) {
+            match fileio::validate_screen_naming(&json!({(key): value})) {
+                Ok(()) => {
+                    fields.insert(key.into(), value.clone());
+                }
+                Err(error) => app.ui.status = error.to_string(),
+            }
+        }
+    }
     let Some(ctx) = app.ui_ctx.clone() else { return };
     let (doc, thumbs) = document_view(app, &ctx);
     let dialog = ExportForScreensDialog {
@@ -402,6 +416,11 @@ fn selection_params(doc: Option<&Document>, fields: &Map<String, Value>) -> Resu
     p.insert("folders".into(), json!(folders));
     p.insert("pdfs".into(), json!(if single { "single" } else { "multiple" }));
     p.insert("prefix".into(), json!(text(fields, "prefix")));
+    for key in NAMING_KEYS {
+        if let Some(value) = fields.get(key) {
+            p.insert(key.into(), value.clone());
+        }
+    }
     p.insert("formats".into(), Value::Array(rows));
     p.insert("settings".into(), fields.get("settings").cloned().unwrap_or(json!({})));
     Ok((p, files, pieces))
@@ -585,7 +604,7 @@ impl ExportForScreensDialog {
         self.presets.as_array().map_or(&[], Vec::as_slice)
     }
 
-    /// The left pane: the tabs, the artboards or assets, the view switch, Clear Selection and the prefix.
+    /// The left pane: the tabs, item selection, the view switch and file naming.
     fn items_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let tab = TABS.iter().position(|k| *k == text(fields, "tab")).unwrap_or(0);
         // A tab set from the fields (`ui.dialog.set`) while the keyboard focus is on the grid or list of the tab shown
@@ -636,6 +655,15 @@ impl ExportForScreensDialog {
                 TextField::new(tl!("Prefix:"), Bind::given(prefix.clone())).id_salt("efs-prefix").show(ui).value().filter(|p| **p != prefix)
             {
                 fields.insert("prefix".into(), json!(p));
+            }
+        });
+        Row::new().show(ui, |ui, _| {
+            let label = tl!("Filename Pattern");
+            Text::new(label).shade(Shade::Muted).show(ui);
+            let pattern = text(fields, "name").to_owned();
+            let edited = TextField::new(label, Bind::given(pattern.clone())).id_salt("efs-name").placeholder("<name>-####").show(ui);
+            if let Some(pattern) = edited.value().filter(|value| **value != pattern) {
+                fields.insert("name".into(), json!(pattern));
             }
         });
     }
@@ -1027,6 +1055,9 @@ impl StackDialog for ExportForScreensDialog {
     fn set_json_field(&mut self, _: &Context, field: &str, value: Value) -> Result<(), String> {
         if !SETTABLE.contains(&field) {
             return Err(FieldRefusal::Unknown.message(field));
+        }
+        if field == "name" && !value.is_string() {
+            return Err(FieldRefusal::Rejects(&value).message(field));
         }
         if field == "exportPreset" {
             let mut next = self.fields.clone();

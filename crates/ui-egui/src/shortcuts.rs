@@ -137,9 +137,19 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         }
         return;
     }
+    #[cfg(windows)]
+    let original_read = if fired.source == FireSource::Key && command.id.starts_with("edit.paste") {
+        crate::sysclip::shortcut_offer(ctx, fired.time).map(|offer| app.services.clipboard_read_later.replace(offer))
+    } else {
+        None
+    };
     match menu_target(command).or_else(|| clicked_row(app, fired.source, command)) {
         Some((id, params)) => crate::menus::invoke(app, &id, params),
         None => crate::menus::invoke(app, &command.id, shortcut_params(command)),
+    }
+    #[cfg(windows)]
+    if let Some(original_read) = original_read {
+        app.services.clipboard_read_later = original_read;
     }
     if picked {
         crate::palette::record_pick(app, command);
@@ -350,11 +360,12 @@ fn clicked_row(app: &VectorcraftApp, source: FireSource, c: &CommandRef) -> Opti
     Some(crate::menus::click_target(&row.label, &c.id, &c.params))
 }
 
-/// Params used when a shortcut invokes its command. The named panel function keys retain their
-/// toggle action when their bindings are reassigned.
+/// The named panel function keys toggle the tab group even when their bindings are reassigned.
+/// This function adds `toggle` and `toggleGroup` only when the command omits `toggle`.
 fn shortcut_params(c: &CommandRef) -> serde_json::Value {
     let mut params = if c.params.is_null() { json!({}) } else { c.params.clone() };
     if c.id == "window.panel"
+        && params.get("toggle").is_none()
         && matches!(
             params.get("panel").and_then(serde_json::Value::as_str),
             Some(

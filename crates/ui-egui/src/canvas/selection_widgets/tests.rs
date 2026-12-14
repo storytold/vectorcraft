@@ -203,6 +203,41 @@ fn grid_repeat_handles_set_rows_and_spacing_in_one_undo_step_each() {
     assert_eq!(grid_of(&app, id).0, rows, "and the rows theirs");
 }
 
+/// At Selection & Anchor Display › Size 7 the bounding box's handles are drawn bigger, and the repeat grid's controls
+/// leave the whole drawn square of each handle to the handle, its corners included.
+#[test]
+fn grid_repeat_controls_leave_a_large_handles_whole_square_to_it() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 40, "y": 40, "width": 40, "height": 40})).unwrap();
+    app.run("object.repeat.grid", json!({"hSpacing": 10, "vSpacing": 10})).unwrap();
+    app.run("prefs.set", json!({"key": "anchorSize", "value": 7})).unwrap();
+    let (v, info) = (view(&app), app.view_info());
+    let (handles, half) = app.session.with_tool_context(info, |cx| {
+        let points: Vec<Pos2> = select::bbox_handle_points(cx).into_iter().map(|p| v.to_screen(p)).collect();
+        (points, (cx.box_handle_side() / 2.0) as f32)
+    });
+    assert!(!handles.is_empty(), "the selection shows its bounding box");
+    let l = layout(&mut app, ALL);
+    let holes: Vec<(Pos2, f32)> = l
+        .items
+        .iter()
+        .filter(|i| i.widget == Widget::Grid)
+        .filter_map(|i| match &i.hit {
+            HitShape::Excluding { holes, .. } => Some(holes.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(!holes.is_empty(), "the grid controls leave room for the box's handles");
+    for h in &handles {
+        let corner = *h + Vec2::splat(half);
+        assert!(
+            holes.iter().any(|(c, r)| c.distance(*h) < 0.01 && c.distance(corner) <= *r),
+            "the drawn corner {corner:?} of the handle at {h:?} is left to the handle"
+        );
+    }
+}
+
 #[test]
 fn radial_repeat_handles_set_instances_and_radius_in_one_undo_step_each() {
     let mut app = app();
@@ -402,4 +437,46 @@ fn cmd_held_with_direct_selection_shows_the_selection_tools_widgets() {
     assert_eq!(lent, "selection");
     let visible = shown(&app, lent);
     assert!(widgets(&layout(&mut app, visible), Widget::Mirror) > 0, "the Selection tool's, lent by Cmd");
+}
+
+#[test]
+fn escape_cancels_a_repeater_handle_preview_without_an_undo_step() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("object.repeater.make", json!({})).unwrap();
+    let before = app.session.active().unwrap().doc.clone();
+    let steps = app.session.active().unwrap().history.undo.len();
+    let info = app.view_info();
+    let at = app.session.with_tool_context(info, |cx| repeater::RepeaterHandles::of(cx.doc, cx.selection).unwrap().spacing_at);
+    let mut held = None;
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Press(at), Mods::default());
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Move(at + DocVec::new(5.0, 0.0)), Mods::default());
+    assert_ne!(app.session.active().unwrap().doc, before, "the drag applied a preview");
+    // The press arena sends Cancel for Escape.
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Cancel, Mods::default());
+    assert!(held.is_none());
+    assert_eq!(app.session.active().unwrap().doc, before);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), steps);
+}
+
+#[test]
+fn repeater_review_repeater_widgets_survive_overlapping_box_handles() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x":0,"y":0,"width":5,"height":5})).unwrap();
+    app.run("shape.rectangle", json!({"x":20,"y":0,"width":1,"height":1})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.run("object.repeater.make", json!({"extentW":1,"extentH":1,"spaceX":39,"spaceY":39})).unwrap();
+    let info = app.view_info();
+    let at = app.session.with_tool_context(info, |cx| repeater::RepeaterHandles::of(cx.doc, cx.selection).unwrap().spacing_at);
+    let mut held = None;
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Press(at), Mods::default());
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Move(craft_geom::Point::new(3.0, 3.0)), Mods::default());
+    let shown = shown(&app, "selection");
+    let rebuilt = layout(&mut app, shown);
+    end_hidden(&mut app, &mut held, &rebuilt);
+    assert!(held.is_some());
+    advance(&mut app, &mut held, Widget::Repeater, Gesture::Release(craft_geom::Point::new(3.0, 3.0)), Mods::default());
+    assert_eq!(app.session.execute("object.repeater.info", &json!({})).unwrap()["repeaters"][0]["spaceX"], json!(0.0));
 }

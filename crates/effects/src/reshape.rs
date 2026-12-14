@@ -76,10 +76,14 @@ fn paints_copies_apart(a: &Appearance, rule: FillRule) -> bool {
 /// Is `n` a path or compound path with a visible Transform effect that makes copies? Expand
 /// Appearance makes each copy an object of its own ([`expand_outlined`]).
 pub fn has_transform_copies(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. })
-        && geometry_effects(n)
-            .iter()
-            .any(|e| e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0)
+    matches!(n.kind, NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. }) && geometry_makes_copies(&n.appearance.effects)
+}
+
+/// Does a visible Transform in `effects` make geometry copies with Transform Objects on?
+pub fn geometry_makes_copies(effects: &[Effect]) -> bool {
+    effects
+        .iter()
+        .any(|e| e.visible && e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0)
 }
 
 /// Is `n` a path or compound path with a visible Transform effect whose Transform Patterns or
@@ -808,6 +812,7 @@ fn filled_stroke(piece: &Node, ap: &mut Appearance) -> Option<Node> {
         return None;
     }
     let fill = vectorcraft_doc::FillLayer {
+        source_inks: st.source_inks.clone(),
         opacity: st.opacity,
         blend: st.blend,
         effects: st.effects.clone(),
@@ -1273,7 +1278,8 @@ fn as_art_opts(
             };
             let mut image = Node::new(n.id, n.kind.clone());
             // Its pixels draw as the image's do: colorized by a grayscale image's fill color,
-            // smoothed or not, with its color mask's masked pixels, and distorted. Its color
+            // smoothed or not, with its color mask's masked pixels, with its inks through the
+            // profile it shows them through, and distorted. Its color
             // overprints only when every fill and stroke that draws overprints too, as it does
             // while they are the image's own rows.
             {
@@ -1283,8 +1289,10 @@ fn as_art_opts(
                     let discard_white = paint_doc.map_or_else(|| DiscardWhite::new(false), DiscardWhite::of);
                     image_rows_overprint(n, &discard_white)
                 };
+                e.colorize_opaque = n.extras().colorize_opaque;
                 e.pixelated = n.extras().pixelated;
                 e.color_mask = n.extras().color_mask.clone();
+                e.embedded_profile = n.extras().embedded_profile;
                 e.image_quad = n.extras().image_quad.clone();
             }
             let clipped = || {
