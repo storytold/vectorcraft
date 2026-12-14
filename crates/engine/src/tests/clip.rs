@@ -631,3 +631,90 @@ fn review_cleanup_keeps_reshaped_masks() {
     plain.execute("addon.cleanup.fix", &json!({"scope": "document", "kinds": ["needlessClipGroups"]})).unwrap();
     assert!(plain.doc().unwrap().doc.node(g).is_none(), "disjoint plain masks still clean up");
 }
+
+/// Make Clipping Mask marks compound paths and type. Releasing or ungrouping the clip clears the mark.
+#[test]
+fn the_clipping_path_is_marked_whatever_its_kind_until_the_clip_goes() {
+    let marked = |s: &Session, id: NodeId| s.doc().unwrap().doc.node(id).unwrap().is_clipping_path();
+    // A compound path, then Release.
+    let mut s = session();
+    let (art, donut) = art_and_donut(&mut s);
+    select(&mut s, &[art, donut]);
+    let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    assert!(marked(&s, donut) && !marked(&s, art));
+    select(&mut s, &[g]);
+    s.execute("object.clippingMask.release", &json!({})).unwrap();
+    assert!(!marked(&s, donut), "Release takes it off");
+    // Copies of a standalone mask are ordinary artwork.
+    let mut s = session();
+    let (art, donut) = art_and_donut(&mut s);
+    select(&mut s, &[art, donut]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    select(&mut s, &[donut]);
+    let result = s.execute("edit.duplicate", &json!({})).unwrap();
+    let copy = NodeId(result["ids"][0].as_u64().unwrap());
+    assert!(marked(&s, donut));
+    assert!(!marked(&s, copy));
+    select(&mut s, &[donut]);
+    s.execute("object.arrange.sendToCurrentLayer", &json!({})).unwrap();
+    assert!(!marked(&s, donut));
+    // Clear keeps the existing first-member fallback and marks the fallback object.
+    let mut s = session();
+    let (_, donut) = art_and_donut(&mut s);
+    let t = id_of(&s.execute("text.create", &json!({"x": 5, "y": 80, "text": "O", "size": 90})).unwrap());
+    select(&mut s, &[donut, t]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [t.0]})).unwrap();
+    assert!(marked(&s, donut));
+    let mut s = session();
+    let (art, donut) = art_and_donut(&mut s);
+    select(&mut s, &[art, donut]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [donut.0]})).unwrap();
+    assert!(marked(&s, art));
+    // Grouping the mask transfers its mark to the parent that now clips.
+    let mut s = session();
+    let (art, donut) = art_and_donut(&mut s);
+    select(&mut s, &[art, donut]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    select(&mut s, &[donut]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    assert!(marked(&s, g) && !marked(&s, donut));
+    s.execute("object.ungroup", &json!({})).unwrap();
+    assert!(marked(&s, donut));
+    // The middle object becomes the first member when the two ends are wrapped together.
+    let mut s = session();
+    let (art, donut) = art_and_donut(&mut s);
+    let front = ellipse(&mut s, 5.0, 25.0);
+    select(&mut s, &[art, front, donut]);
+    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    assert!(marked(&s, front));
+    select(&mut s, &[donut, front]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    assert!(marked(&s, art) && !marked(&s, g) && !marked(&s, front));
+    // Type, then Ungroup.
+    let mut s = session();
+    let art = id_of(&s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap());
+    let t = id_of(&s.execute("text.create", &json!({"x": 5, "y": 80, "text": "O", "size": 90})).unwrap());
+    select(&mut s, &[art, t]);
+    let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    assert!(marked(&s, t) && !marked(&s, art));
+    select(&mut s, &[g]);
+    s.execute("object.ungroup", &json!({})).unwrap();
+    assert!(!marked(&s, t), "Ungroup takes it off");
+    // A compound path, then Deep Ungroup with its clip groups.
+    let mut s = session();
+    let (art, donut) = art_and_donut(&mut s);
+    select(&mut s, &[art, donut]);
+    let g = id_of(&s.execute("object.clippingMask.make", &json!({})).unwrap());
+    s.execute("addon.cleanup.deepUngroup", &json!({"includeClipGroups": true, "ids": [g.0]})).unwrap();
+    assert!(!marked(&s, donut), "Deep Ungroup takes it off");
+    // The Layers panel's button: the layer's top object, a compound path, clips the layer.
+    let mut s = session();
+    let (_, donut) = art_and_donut(&mut s);
+    let layer = s.doc().unwrap().doc.layers[0].id;
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+    assert!(marked(&s, donut));
+    s.execute("layer.clippingMask.toggle", &json!({"id": layer.0})).unwrap();
+    assert!(!marked(&s, donut), "releasing the layer's clip takes it off");
+}

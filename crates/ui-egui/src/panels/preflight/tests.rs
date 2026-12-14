@@ -276,6 +276,7 @@ fn preflight_panel_rechecks_missing_files_on_its_timer_and_on_request() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
     app.run("file.new", json!({ "width": 500, "height": 400 })).unwrap();
     app.run("file.place", json!({ "path": path.to_string_lossy(), "at": [100, 100] })).unwrap();
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
     let mut panel = Panel::new(app, show);
     panel.frame();
     let rev = panel.app().session.active().unwrap().revision;
@@ -300,6 +301,35 @@ fn preflight_panel_rechecks_missing_files_on_its_timer_and_on_request() {
     std::fs::remove_file(&path).unwrap();
     panel.click("Recheck");
     assert!(panel.shows(&missing), "Recheck notices a newly missing file before the timer");
+}
+
+/// A missing file's finding offers Relink… under its row and in its menu where a file can be picked, and neither in
+/// the web build, whose picks give no path to relink to.
+#[test]
+fn missing_link_offers_relink_only_outside_the_web_build() {
+    let dir = vectorcraft_testkit::temp_dir("ui-preflight-web-relink");
+    let path = dir.join("picture.png");
+    let image = craft_image_codecs::Image::from_raw(2, 2, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, vec![255; 16])
+        .unwrap();
+    std::fs::write(&path, craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &Default::default()).unwrap()).unwrap();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({ "width": 500, "height": 400 })).unwrap();
+    app.run("file.place", json!({ "path": path.to_string_lossy(), "at": [100, 100] })).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    crate::tests::picks::install_files(&mut app, std::sync::Arc::new(craft::host::ScriptedFiles::held()));
+    let mut panel = Panel::new(app, show);
+    panel.frame();
+    let missing = row(&mut panel.app(), "missingLink");
+    assert!(panel.shows(&missing));
+    assert!(panel.shows_role("Relink…", craft::ui::contract::Role::BUTTON), "the desktop offers Relink…");
+    panel.app().services.download = Some(Box::new(|_, _| Ok(())));
+    panel.frame();
+    assert!(panel.shows(&missing));
+    assert!(!panel.shows("Relink…"), "no Relink… button in the web build");
+    panel.secondary_click(&missing);
+    panel.frame();
+    assert!(panel.shows("Select and Zoom"));
+    assert!(!panel.shows("Relink…"), "no Relink… menu item in the web build");
 }
 
 /// The Screen output never shows the blend mode's translation of the plain "Screen" row: it shows
